@@ -52,6 +52,12 @@
   composes: action from "../../components/ui/Tabs/TabAppearance.module.css";
 }
 
+.favicon {
+  width: var(--rf-icon-sm);
+  height: var(--rf-icon-sm);
+  object-fit: contain;
+}
+
 .title {
   min-width: 0;
   overflow: hidden;

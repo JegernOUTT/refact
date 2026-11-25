@@ -939,6 +939,7 @@ mod tests {
                     topic,
                     scope: Scope::Daemon,
                     cursor: None,
+                    credits: None,
                 })
                 .collect();
             let mut feed = chat_client::subscribe_bus(

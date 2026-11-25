@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use headless_chrome::browser::transport::Transport;
 use headless_chrome::protocol::cdp::types::Event;
@@ -9,11 +9,20 @@ use std::time::{Duration, Instant};
 use headless_chrome::Tab;
 use headless_chrome::protocol::cdp::DOM;
 use refact_integrations::browser_models::{DownloadInfo, DownloadState, UploadInfo};
+use refact_privacy::builtin::user_files_changed;
 use serde_json::{Value, json};
 
 use crate::{ElementHandle, WorldManager};
 
 const CANCELED_REASON: &str = "canceled";
+
+thread_local! { static DOWNLOAD_SESSION_LOSSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+/// Closures of the download monitor's own CDP session seen on this thread. That session is
+/// separate from the tab's, so callers count its loss as a transport failure of their own.
+pub fn download_session_losses_on_this_thread() -> u64 {
+    DOWNLOAD_SESSION_LOSSES.with(std::cell::Cell::get)
+}
 const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,13 +49,17 @@ pub fn set_input_files(
         .map_err(|error| error.to_string())?;
     let result = input_metadata(tab, world, &target).and_then(|metadata| {
         let files = validate_input_paths(&metadata, paths)?;
-        tab.call_method(DOM::SetFileInputFiles {
-            files: files.clone(),
-            node_id: None,
-            backend_node_id: None,
-            object_id: Some(target.object_id.clone()),
-        })
-        .map_err(|error| format!("Failed to set input files: {error}"))?;
+        if files.is_empty() {
+            clear_input_files(tab, world, &target)?;
+        } else {
+            tab.call_method(DOM::SetFileInputFiles {
+                files: files.clone(),
+                node_id: None,
+                backend_node_id: None,
+                object_id: Some(target.object_id.clone()),
+            })
+            .map_err(|error| format!("Failed to set input files: {error}"))?;
+        }
         Ok(UploadInfo {
             paths: files.iter().map(|path| mask_text(path)).collect(),
             source: source.to_string(),
@@ -55,6 +68,24 @@ pub fn set_input_files(
     });
     let _ = world.release_handle(tab, &target);
     result
+}
+
+const CLEAR_INPUT_FILES: &str = "function() { this.files = new DataTransfer().files; this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); this.dispatchEvent(new Event('change', { bubbles: true })); return this.files.length; }";
+
+fn clear_input_files(
+    tab: &Tab,
+    world: &WorldManager,
+    handle: &ElementHandle,
+) -> Result<(), String> {
+    let remaining = world
+        .call_function_on(tab, handle, CLEAR_INPUT_FILES, Vec::new())
+        .map_err(|error| format!("Failed to clear input files: {error}"))?;
+    match remaining.as_u64() {
+        Some(0) => Ok(()),
+        _ => Err(format!(
+            "Failed to clear input files: {remaining} file(s) are still selected"
+        )),
+    }
 }
 
 fn input_metadata(
@@ -127,11 +158,40 @@ fn validate_input_paths(metadata: &InputMetadata, paths: &[String]) -> Result<Ve
     Ok(canonical)
 }
 
+/// An agent's armed chooser: only a chooser that opens on its tab within the window claims it.
+struct Armed {
+    tab_id: String,
+    at: Instant,
+    paths: Vec<String>,
+}
+
+const ARM_WINDOW: Duration = Duration::from_secs(10);
+
+/// Who a report entry belongs to: the batch's tab and, when known, its chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportScope {
+    tab_id: String,
+    chat_id: Option<String>,
+}
+
 #[derive(Default)]
 struct FileChooserState {
-    armed_paths: Option<Vec<String>>,
-    pending: Option<(u32, bool, Vec<String>)>,
-    uploads: Vec<UploadInfo>,
+    armed: Option<Armed>,
+    pending: Option<(u32, bool, Vec<String>, crate::shell::oopif::FrameRoute)>,
+    uploads: Vec<(ReportScope, UploadInfo)>,
+}
+
+/// A download belongs to the batch's tab and chats; without the browser shell neither is
+/// known and every report sees it.
+fn in_report_scope(
+    requested_tab: Option<&str>,
+    requested_chat: Option<&str>,
+    recorded_tab: Option<&str>,
+    recorded_chats: &[String],
+) -> bool {
+    (recorded_tab.is_none() || recorded_tab == requested_tab)
+        && (recorded_chats.is_empty()
+            || requested_chat.is_some_and(|chat| recorded_chats.iter().any(|id| id == chat)))
 }
 
 #[derive(Default)]
@@ -140,38 +200,103 @@ pub struct FileChooserManager {
 }
 
 impl FileChooserManager {
-    pub fn arm(&self, paths: &[String]) -> Result<(), String> {
+    pub fn arm(&self, tab_id: &str, paths: &[String]) -> Result<(), String> {
+        self.arm_at(tab_id, paths, Instant::now())
+    }
+
+    fn arm_at(&self, tab_id: &str, paths: &[String], now: Instant) -> Result<(), String> {
         let files = canonical_files(paths)?;
         let mut state = self.state.lock().unwrap();
-        if state.armed_paths.is_some() {
+        if state
+            .armed
+            .as_ref()
+            .is_some_and(|armed| now <= armed.at + ARM_WINDOW)
+        {
             return Err("A file chooser is already armed".to_string());
         }
-        state.armed_paths = Some(files);
+        state.armed = Some(Armed {
+            tab_id: tab_id.to_string(),
+            at: now,
+            paths: files,
+        });
         Ok(())
     }
 
     pub fn is_armed(&self) -> bool {
-        self.state.lock().unwrap().armed_paths.is_some()
+        self.state.lock().unwrap().armed.is_some()
     }
 
-    pub fn opened(&self, backend_node_id: Option<u32>, multiple: bool) {
+    /// Claims a chooser for the agent when it armed one for this tab moments ago; any other
+    /// chooser belongs to the user.
+    pub fn opened(&self, tab_id: &str, backend_node_id: Option<u32>, multiple: bool) -> bool {
+        self.opened_in(tab_id, backend_node_id, multiple, Default::default())
+    }
+
+    pub(crate) fn opened_in(
+        &self,
+        tab_id: &str,
+        backend_node_id: Option<u32>,
+        multiple: bool,
+        route: crate::shell::oopif::FrameRoute,
+    ) -> bool {
+        self.opened_with_route_at(tab_id, backend_node_id, multiple, route, Instant::now())
+    }
+
+    #[cfg(test)]
+    fn opened_at(
+        &self,
+        tab_id: &str,
+        backend_node_id: Option<u32>,
+        multiple: bool,
+        now: Instant,
+    ) -> bool {
+        self.opened_with_route_at(tab_id, backend_node_id, multiple, Default::default(), now)
+    }
+
+    fn opened_with_route_at(
+        &self,
+        tab_id: &str,
+        backend_node_id: Option<u32>,
+        multiple: bool,
+        route: crate::shell::oopif::FrameRoute,
+        now: Instant,
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
-        let Some(paths) = state.armed_paths.take() else {
-            return;
+        let Some(armed) = state.armed.as_ref() else {
+            return false;
         };
-        if let Some(backend_node_id) = backend_node_id {
-            state.pending = Some((backend_node_id, multiple, paths));
+        if armed.tab_id != tab_id {
+            return false;
         }
+        if now > armed.at + ARM_WINDOW {
+            state.armed = None;
+            return false;
+        }
+        let Some(backend_node_id) = backend_node_id else {
+            return false;
+        };
+        let paths = state
+            .armed
+            .take()
+            .map(|armed| armed.paths)
+            .unwrap_or_default();
+        state.pending = Some((backend_node_id, multiple, paths, route));
+        true
     }
 
-    pub fn complete(&self, tab: &Tab, timeout: Duration) -> Result<UploadInfo, String> {
+    pub fn complete(
+        &self,
+        tab: &Tab,
+        chat_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<UploadInfo, String> {
         let deadline = Instant::now() + timeout;
-        let (backend_node_id, multiple, paths) = loop {
+        let (backend_node_id, multiple, paths, route) = loop {
             if let Some(pending) = self.state.lock().unwrap().pending.take() {
                 break pending;
             }
             if Instant::now() >= deadline {
-                self.state.lock().unwrap().armed_paths = None;
+                self.state.lock().unwrap().armed = None;
                 return Err("Timed out waiting for file chooser".to_string());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -179,33 +304,58 @@ impl FileChooserManager {
         if paths.len() > 1 && !multiple {
             return Err("File chooser does not accept multiple files".to_string());
         }
-        tab.call_method(DOM::SetFileInputFiles {
-            files: paths.clone(),
-            node_id: None,
-            backend_node_id: Some(backend_node_id),
-            object_id: None,
-        })
-        .map_err(|error| format!("Failed to set file chooser files: {error}"))?;
+        route
+            .call(
+                tab,
+                DOM::SetFileInputFiles {
+                    files: paths.clone(),
+                    node_id: None,
+                    backend_node_id: Some(backend_node_id),
+                    object_id: None,
+                },
+            )
+            .map_err(|error| format!("Failed to set file chooser files: {error}"))?;
         let upload = UploadInfo {
             paths: paths.iter().map(|path| mask_text(path)).collect(),
             source: "file_chooser".to_string(),
             in_memory_payloads: false,
         };
-        self.state.lock().unwrap().uploads.push(upload.clone());
+        self.record_for(tab.get_target_id(), chat_id, upload.clone());
         Ok(upload)
     }
 
-    pub fn take_uploads(&self) -> Vec<UploadInfo> {
-        std::mem::take(&mut self.state.lock().unwrap().uploads)
+    /// The uploads the batch made on its tab; other tabs' and other chats' uploads stay for
+    /// their own reports.
+    pub fn take_uploads_for(&self, tab_id: Option<&str>, chat_id: Option<&str>) -> Vec<UploadInfo> {
+        let mut state = self.state.lock().unwrap();
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.uploads)
+            .into_iter()
+            .partition(|(scope, _)| {
+                Some(scope.tab_id.as_str()) == tab_id && scope.chat_id.as_deref() == chat_id
+            });
+        state.uploads = kept;
+        taken.into_iter().map(|(_, upload)| upload).collect()
     }
 
-    pub fn record(&self, upload: UploadInfo) {
-        self.state.lock().unwrap().uploads.push(upload);
+    /// Batch end: an arm the batch did not use expires with it.
+    pub fn end_batch(&self, tab_id: Option<&str>, chat_id: Option<&str>) -> Vec<UploadInfo> {
+        self.disarm();
+        self.take_uploads_for(tab_id, chat_id)
+    }
+
+    pub fn record_for(&self, tab_id: &str, chat_id: Option<&str>, upload: UploadInfo) {
+        self.state.lock().unwrap().uploads.push((
+            ReportScope {
+                tab_id: tab_id.to_string(),
+                chat_id: chat_id.map(str::to_string),
+            },
+            upload,
+        ));
     }
 
     pub fn disarm(&self) {
         let mut state = self.state.lock().unwrap();
-        state.armed_paths = None;
+        state.armed = None;
         state.pending = None;
     }
 }
@@ -225,6 +375,9 @@ struct TrackedDownload {
     sequence: u64,
     info: DownloadInfo,
     reported: bool,
+    user: bool,
+    tab_id: Option<String>,
+    chats: Vec<String>,
 }
 
 const RETAINED_TERMINAL_DOWNLOADS: usize = 50;
@@ -305,7 +458,23 @@ impl DownloadTracker {
                 failure_reason: None,
             },
             reported: false,
+            user: false,
+            tab_id: None,
+            chats: Vec::new(),
         });
+    }
+
+    /// The browser shell decides at `downloadWillBegin` whose download it is; a user's
+    /// download never reaches an agent report or wait.
+    pub fn attribute(&self, guid: &str, agent: bool, tab_id: Option<&str>, chats: Vec<String>) {
+        let mut tracker = self.state.lock().unwrap();
+        let Some(index) = tracker.indexes.get(guid).copied() else {
+            return;
+        };
+        let download = &mut tracker.downloads[index];
+        download.user = !agent;
+        download.tab_id = tab_id.map(str::to_string);
+        download.chats = chats;
     }
 
     pub fn progress(
@@ -339,6 +508,22 @@ impl DownloadTracker {
         }
     }
 
+    fn is_agent(&self, guid: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .indexes
+            .get(guid)
+            .is_some_and(|&index| !state.downloads[index].user)
+    }
+
+    fn received_bytes(&self, guid: &str) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        state
+            .indexes
+            .get(guid)
+            .map(|&index| state.downloads[index].info.received_bytes)
+    }
+
     pub fn latest_active(&self) -> Option<String> {
         self.state
             .lock()
@@ -346,11 +531,12 @@ impl DownloadTracker {
             .downloads
             .iter()
             .rev()
-            .find(|download| download.info.state == DownloadState::InProgress)
+            .find(|download| !download.user && download.info.state == DownloadState::InProgress)
             .map(|download| download.info.guid.clone())
     }
 
-    pub fn mark_canceled(&self, guid: &str, reason: &str) -> Option<DownloadInfo> {
+    #[cfg(test)]
+    fn mark_canceled(&self, guid: &str, reason: &str) -> Option<DownloadInfo> {
         let mut tracker = self.state.lock().unwrap();
         let index = tracker.indexes.get(guid).copied()?;
         let download = &mut tracker.downloads[index].info;
@@ -365,17 +551,37 @@ impl DownloadTracker {
             .unwrap()
             .downloads
             .iter()
-            .find(|download| download.sequence > cursor && is_terminal(&download.info.state))
+            .find(|download| {
+                !download.user && download.sequence > cursor && is_terminal(&download.info.state)
+            })
             .map(|download| download.info.clone())
     }
 
     pub fn take_report(&self) -> Vec<DownloadInfo> {
+        self.take_matching(|_| true)
+    }
+
+    pub fn take_report_for(
+        &self,
+        tab_id: Option<&str>,
+        chat_id: Option<&str>,
+    ) -> Vec<DownloadInfo> {
+        self.take_matching(|download| {
+            in_report_scope(tab_id, chat_id, download.tab_id.as_deref(), &download.chats)
+        })
+    }
+
+    fn take_matching(&self, scope: impl Fn(&TrackedDownload) -> bool) -> Vec<DownloadInfo> {
         let mut state = self.state.lock().unwrap();
         let downloads = state
             .downloads
             .iter_mut()
             .filter_map(|download| {
-                if download.reported || !is_terminal(&download.info.state) {
+                if download.reported
+                    || download.user
+                    || !is_terminal(&download.info.state)
+                    || !scope(download)
+                {
                     return None;
                 }
                 download.reported = true;
@@ -393,11 +599,31 @@ impl DownloadTracker {
     }
 }
 
+type ShellObserver = dyn Fn(&Event) + Send + Sync;
+
+#[derive(Clone)]
+pub struct DownloadCanceller(std::sync::Weak<Transport>);
+
+impl DownloadCanceller {
+    pub fn cancel(&self, guid: &str) -> Result<(), String> {
+        let transport = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "the browser's download session has closed".to_string())?;
+        transport
+            .call_method_json("Browser.cancelDownload", json!({"guid": guid}), None)
+            .map(|_| ())
+            .map_err(|error| format!("Download CDP command failed: {error}"))
+    }
+}
+
 pub struct DownloadMonitor {
-    transport: Transport,
+    transport: Arc<Transport>,
     events: Mutex<Receiver<Event>>,
+    shell_observer: std::sync::OnceLock<Arc<ShellObserver>>,
     tracker: DownloadTracker,
     directory: PathBuf,
+    incoming: std::sync::OnceLock<PathBuf>,
 }
 
 impl DownloadMonitor {
@@ -406,22 +632,77 @@ impl DownloadMonitor {
             .map_err(|error| format!("Failed to create downloads directory: {error}"))?;
         let url = url::Url::parse(ws_url)
             .map_err(|error| format!("Invalid download CDP URL: {error}"))?;
-        let transport = Transport::new(url, None, Duration::from_secs(86_400), None)
-            .map_err(|error| format!("Failed to connect download CDP session: {error}"))?;
+        let transport = Arc::new(
+            Transport::new(url, None, Duration::from_secs(86_400), None)
+                .map_err(|error| format!("Failed to connect download CDP session: {error}"))?,
+        );
         let events = Mutex::new(transport.listen_to_browser_events());
         Ok(Self {
             transport,
             events,
+            shell_observer: std::sync::OnceLock::new(),
             tracker: DownloadTracker::default(),
             directory,
+            incoming: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(crate) fn install_shell_observer(&self, observer: Arc<ShellObserver>) {
+        let _ = self.shell_observer.set(observer);
+    }
+
+    /// Chrome writes every download of the runtime into `dir`, which agents never read; an
+    /// agent's download moves to the agent's directory as it completes.
+    pub(crate) fn use_incoming(&self, dir: PathBuf) {
+        if let Err(error) = crate::shell::uploads::private_dir(&dir) {
+            tracing::warn!("Could not prepare the private downloads directory: {error}");
+        }
+        let _ = self.incoming.set(dir);
+    }
+
+    pub(crate) fn attribute(
+        &self,
+        guid: &str,
+        agent: bool,
+        tab_id: Option<&str>,
+        chats: Vec<String>,
+    ) {
+        self.tracker.attribute(guid, agent, tab_id, chats);
+    }
+
+    /// Where Chrome writes the download while it runs.
+    pub(crate) fn download_path(&self, guid: &str) -> PathBuf {
+        self.incoming.get().unwrap_or(&self.directory).join(guid)
+    }
+
+    /// Where an agent's download is once it completed.
+    pub(crate) fn agent_path(&self, guid: &str) -> PathBuf {
+        self.directory.join(guid)
+    }
+
+    /// Cancels downloads by Chrome guid without the runtime: the handle neither needs the
+    /// runtime lock nor keeps this monitor's session alive.
+    pub(crate) fn canceller(&self) -> DownloadCanceller {
+        DownloadCanceller(Arc::downgrade(&self.transport))
+    }
+
+    pub(crate) fn drain_shell_events(&self) {
+        self.drain_events();
+    }
+
+    pub(crate) fn refresh_shell_discovery(&self) -> Result<(), String> {
+        let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+            Instant::now() + Duration::from_millis(500),
+        );
+        self.send_command("Target.setDiscoverTargets", json!({"discover": false}))?;
+        self.send_command("Target.setDiscoverTargets", json!({"discover": true}))
     }
 
     pub fn configure_context(&self, browser_context_id: Option<&str>) -> Result<(), String> {
         let configure = |context_id: Option<&str>| {
             let mut params = json!({
                 "behavior": "allowAndName",
-                "downloadPath": self.directory.to_string_lossy(),
+                "downloadPath": self.incoming.get().unwrap_or(&self.directory).to_string_lossy(),
                 "eventsEnabled": true
             });
             if let Some(context_id) = context_id {
@@ -453,22 +734,29 @@ impl DownloadMonitor {
         if let Ok(events) = self.events.try_lock() {
             for _ in 0..256 {
                 match events.try_recv() {
-                    Ok(event) => self.handle_typed_event(event),
+                    Ok(event) => self.dispatch_event(&event),
                     Err(_) => break,
                 }
             }
         }
     }
 
-    fn handle_typed_event(&self, event: Event) {
+    fn dispatch_event(&self, event: &Event) {
+        self.handle_typed_event(event);
+        if let Some(observer) = self.shell_observer.get() {
+            observer(event);
+        }
+    }
+
+    fn handle_typed_event(&self, event: &Event) {
         let (method, params) = match event {
             Event::BrowserDownloadWillBegin(event) => (
                 "Browser.downloadWillBegin",
-                serde_json::to_value(event.params),
+                serde_json::to_value(&event.params),
             ),
             Event::BrowserDownloadProgress(event) => (
                 "Browser.downloadProgress",
-                serde_json::to_value(event.params),
+                serde_json::to_value(&event.params),
             ),
             _ => return,
         };
@@ -491,10 +779,35 @@ impl DownloadMonitor {
                 .latest_active()
                 .ok_or_else(|| "No download is in progress".to_string())?,
         };
-        self.send_command("Browser.cancelDownload", json!({"guid": guid}))?;
-        self.tracker
-            .mark_canceled(&guid, CANCELED_REASON)
-            .ok_or_else(|| format!("Unknown download id {guid}"))
+        let completed = || format!("download {guid} already completed; nothing to cancel");
+        {
+            let state = self.tracker.state.lock().unwrap();
+            let tracked = state
+                .indexes
+                .get(&guid)
+                .map(|&index| &state.downloads[index]);
+            if tracked.is_some_and(|download| download.user) {
+                return Err(format!("Unknown download id {guid}"));
+            }
+            if tracked.is_some_and(|download| download.info.state == DownloadState::Completed) {
+                return Err(completed());
+            }
+        }
+        let result = self.send_command("Browser.cancelDownload", json!({"guid": guid}));
+        self.drain_events();
+        let mut state = self.tracker.state.lock().unwrap();
+        let Some(&index) = state.indexes.get(&guid) else {
+            result?;
+            return Err(format!("Unknown download id {guid}"));
+        };
+        let download = &mut state.downloads[index].info;
+        if download.state == DownloadState::Completed {
+            return Err(completed());
+        }
+        result?;
+        download.state = DownloadState::Canceled;
+        download.failure_reason = Some(CANCELED_REASON.to_string());
+        Ok(download.clone())
     }
 
     pub fn wait_for_download(
@@ -520,9 +833,11 @@ impl DownloadMonitor {
             }
             match self.events.try_lock() {
                 Ok(events) => match events.recv_timeout(remaining.min(DOWNLOAD_POLL_INTERVAL)) {
-                    Ok(event) => self.handle_typed_event(event),
+                    Ok(event) => self.dispatch_event(&event),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
+                        DOWNLOAD_SESSION_LOSSES
+                            .with(|losses| losses.set(losses.get().saturating_add(1)));
                         return Err("Download CDP session closed".into());
                     }
                 },
@@ -542,28 +857,72 @@ impl DownloadMonitor {
         match method {
             "Browser.downloadWillBegin" => {
                 let guid = string_field(&params, "guid");
+                let shell = self.shell_observer.get().is_some() || self.incoming.get().is_some();
+                if self.incoming.get().is_some() {
+                    user_files_changed();
+                }
                 self.tracker.begin(
                     guid.clone(),
                     string_field(&params, "url"),
                     string_field(&params, "frameId"),
                     string_field(&params, "suggestedFilename"),
-                    self.directory.join(guid).to_string_lossy().into_owned(),
+                    self.agent_path(&guid).to_string_lossy().into_owned(),
                 );
+                if shell {
+                    self.tracker.attribute(&guid, false, None, Vec::new());
+                }
             }
             "Browser.downloadProgress" => {
+                let guid = string_field(&params, "guid");
                 let state = match params.get("state").and_then(Value::as_str) {
                     Some("completed") => DownloadState::Completed,
                     Some("canceled") => DownloadState::Canceled,
                     _ => DownloadState::InProgress,
                 };
+                if let Some(incoming) = self.incoming.get() {
+                    self.settle_incoming(incoming, &guid, &state);
+                }
                 self.tracker.progress(
-                    &string_field(&params, "guid"),
+                    &guid,
                     number_field(&params, "receivedBytes"),
                     number_field(&params, "totalBytes"),
                     state,
                 );
             }
             _ => {}
+        }
+    }
+
+    /// Runs before the tracker learns the progress, so an agent never sees its download
+    /// completed before the file is in the agent's directory.
+    fn settle_incoming(&self, incoming: &Path, guid: &str, state: &DownloadState) {
+        let source = incoming.join(guid);
+        match state {
+            DownloadState::InProgress => {
+                if self.tracker.received_bytes(guid) == Some(0) {
+                    user_files_changed();
+                }
+            }
+            DownloadState::Completed if source.exists() && self.tracker.is_agent(guid) => {
+                let target = self.agent_path(guid);
+                let moved = std::fs::rename(&source, &target).is_ok()
+                    || std::fs::copy(&source, &target)
+                        .map(|_| {
+                            let _ = std::fs::remove_file(&source);
+                        })
+                        .is_ok();
+                if !moved {
+                    tracing::warn!(
+                        "Could not move the agent's download {guid} out of the private directory"
+                    );
+                }
+                user_files_changed();
+            }
+            DownloadState::Completed => {}
+            DownloadState::Canceled => {
+                let _ = std::fs::remove_file(&source);
+                user_files_changed();
+            }
         }
     }
 
@@ -594,9 +953,13 @@ impl DownloadMonitor {
         Ok(download)
     }
 
-    pub fn take_report(&self) -> Vec<DownloadInfo> {
+    pub fn take_report_for(
+        &self,
+        tab_id: Option<&str>,
+        chat_id: Option<&str>,
+    ) -> Vec<DownloadInfo> {
         self.drain_events();
-        self.tracker.take_report()
+        self.tracker.take_report_for(tab_id, chat_id)
     }
 }
 
@@ -665,6 +1028,43 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_download_session_counts_as_a_transport_loss() {
+        let (monitor, _dir, peer) = mock_monitor(|mut ws| {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = ws.close(None);
+            let _ = ws.flush();
+        });
+        peer.join().unwrap();
+        let before = download_session_losses_on_this_thread();
+        let error = monitor
+            .wait_for_download(0, Duration::from_secs(3), None)
+            .unwrap_err();
+        assert_eq!(error, "Download CDP session closed");
+        assert_eq!(download_session_losses_on_this_thread(), before + 1);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert_eq!(download_session_losses_on_this_thread(), 0))
+                .join()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_download_wait_timeout_on_a_live_session_is_not_a_transport_loss() {
+        let (monitor, _dir, peer) = mock_monitor(|mut ws| {
+            let _ = ws.read();
+        });
+        let before = download_session_losses_on_this_thread();
+        let error = monitor
+            .wait_for_download(0, Duration::from_millis(100), None)
+            .unwrap_err();
+        assert!(error.contains("Timed out waiting"), "{error}");
+        assert_eq!(download_session_losses_on_this_thread(), before);
+        drop(monitor);
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn download_monitor_configures_events_and_cancels_during_wait_without_stealing_reply() {
         let (monitor, _dir, peer) = mock_monitor(|mut ws| {
             let configure = read_call(&mut ws);
@@ -702,6 +1102,41 @@ mod tests {
         });
         drop(monitor);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_download_refuses_completed_download_without_mutating_its_receipt() {
+        let (monitor, dir, peer) = mock_monitor(|mut ws| {
+            if let Ok(message) = ws.read() {
+                let call: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                send(&mut ws, json!({"id":call["id"],"result":{}}));
+            }
+        });
+        let path = dir.path().join("finished.bin");
+        std::fs::write(&path, b"done").unwrap();
+        monitor.tracker.begin(
+            "finished".into(),
+            "https://example.test/file".into(),
+            "frame".into(),
+            "finished.bin".into(),
+            path.to_string_lossy().into_owned(),
+        );
+        monitor
+            .tracker
+            .progress("finished", 4, 4, DownloadState::Completed);
+        let refusal = monitor.cancel_download(Some("finished"));
+        let receipt = monitor.tracker.completed_after(0).unwrap();
+        drop(monitor);
+        peer.join().unwrap();
+
+        assert_eq!(
+            refusal.unwrap_err(),
+            "download finished already completed; nothing to cancel"
+        );
+        assert_eq!(receipt.state, DownloadState::Completed);
+        assert_eq!(receipt.received_bytes, 4);
+        assert_eq!(receipt.failure_reason, None);
+        assert_eq!(std::fs::read(path).unwrap(), b"done");
     }
 
     #[test]
@@ -897,5 +1332,286 @@ mod tests {
             tracker.take_report()[0].failure_reason.as_deref(),
             Some(CANCELED_REASON)
         );
+    }
+
+    #[test]
+    fn user_downloads_never_reach_agent_reports_or_waits() {
+        let tracker = DownloadTracker::default();
+        let cursor = tracker.cursor();
+        begin_download(&tracker, "agent");
+        begin_download(&tracker, "user");
+        tracker.attribute("user", false, Some("tab-a"), Vec::new());
+        tracker.attribute("agent", true, Some("tab-a"), Vec::new());
+        assert_eq!(tracker.latest_active().as_deref(), Some("agent"));
+        tracker.progress("user", 1, 1, DownloadState::Completed);
+        assert_eq!(tracker.completed_after(cursor), None);
+        tracker.progress("agent", 1, 1, DownloadState::Completed);
+        assert_eq!(
+            tracker
+                .completed_after(cursor)
+                .map(|download| download.guid)
+                .as_deref(),
+            Some("agent")
+        );
+        let reported: Vec<String> = tracker
+            .take_report()
+            .into_iter()
+            .map(|download| download.guid)
+            .collect();
+        assert_eq!(reported, ["agent"]);
+        assert_eq!(tracker.latest_active(), None);
+    }
+
+    #[test]
+    fn download_reports_are_scoped_to_the_batch_tab_and_chat() {
+        let tracker = DownloadTracker::default();
+        let chats = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        for (guid, tab, owners) in [
+            ("a", Some("tab-a"), chats(&["chat-a"])),
+            ("b", Some("tab-a"), chats(&["chat-b"])),
+            ("both", Some("tab-a"), chats(&["chat-a", "chat-b"])),
+            ("other-tab", Some("tab-b"), chats(&["chat-a"])),
+            ("unscoped", None, Vec::new()),
+        ] {
+            begin_download(&tracker, guid);
+            tracker.attribute(guid, true, tab, owners);
+            tracker.progress(guid, 1, 1, DownloadState::Completed);
+        }
+        let guids = |downloads: Vec<DownloadInfo>| {
+            downloads
+                .into_iter()
+                .map(|download| download.guid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            guids(tracker.take_report_for(Some("tab-a"), Some("chat-a"))),
+            ["a", "both", "unscoped"]
+        );
+        assert!(guids(tracker.take_report_for(Some("tab-a"), None)).is_empty());
+        assert_eq!(
+            guids(tracker.take_report_for(Some("tab-a"), Some("chat-b"))),
+            ["b"]
+        );
+        assert_eq!(
+            guids(tracker.take_report_for(Some("tab-b"), Some("chat-a"))),
+            ["other-tab"]
+        );
+    }
+
+    #[test]
+    fn upload_reports_are_scoped_to_the_batch_tab_and_chat() {
+        let manager = FileChooserManager::default();
+        let upload = |source: &str| UploadInfo {
+            paths: Vec::new(),
+            source: source.into(),
+            in_memory_payloads: false,
+        };
+        manager.record_for("tab-a", Some("chat-a"), upload("a"));
+        manager.record_for("tab-a", Some("chat-b"), upload("b"));
+        manager.record_for("tab-b", Some("chat-a"), upload("other-tab"));
+        manager.record_for("tab-a", Some("chat-a"), upload("a2"));
+        manager.record_for("tab-a", None, upload("direct"));
+        let sources = |uploads: Vec<UploadInfo>| {
+            uploads
+                .into_iter()
+                .map(|upload| upload.source)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sources(manager.take_uploads_for(Some("tab-a"), Some("chat-b"))),
+            ["b"]
+        );
+        assert_eq!(
+            sources(manager.end_batch(Some("tab-a"), Some("chat-a"))),
+            ["a", "a2"]
+        );
+        assert!(sources(manager.take_uploads_for(Some("tab-a"), Some("chat-a"))).is_empty());
+        assert!(sources(manager.take_uploads_for(None, Some("chat-a"))).is_empty());
+        assert_eq!(
+            sources(manager.take_uploads_for(Some("tab-a"), None)),
+            ["direct"]
+        );
+        assert_eq!(
+            sources(manager.take_uploads_for(Some("tab-b"), Some("chat-a"))),
+            ["other-tab"]
+        );
+    }
+
+    #[test]
+    fn an_arm_is_claimed_only_on_its_tab_within_ten_seconds_of_one_batch() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let paths = vec![file.to_string_lossy().into_owned()];
+        let manager = FileChooserManager::default();
+        let start = Instant::now();
+        manager.arm_at("tab-a", &paths, start).unwrap();
+        assert!(
+            !manager.opened_at("tab-b", Some(4), false, start),
+            "another tab's chooser is the user's"
+        );
+        assert!(manager.is_armed());
+        assert!(manager.opened_at("tab-a", Some(5), false, start + ARM_WINDOW));
+        assert!(!manager.is_armed());
+        assert!(
+            !manager.opened_at("tab-a", Some(6), false, start + ARM_WINDOW),
+            "an arm claims one chooser"
+        );
+        manager.arm_at("tab-a", &paths, start).unwrap();
+        assert!(
+            !manager.opened_at(
+                "tab-a",
+                Some(7),
+                false,
+                start + ARM_WINDOW + Duration::from_millis(1)
+            ),
+            "an expired arm claims nothing"
+        );
+        assert!(!manager.is_armed());
+        manager.arm_at("tab-a", &paths, start).unwrap();
+        assert_eq!(manager.end_batch(Some("tab-a"), None), Vec::new());
+        assert!(!manager.is_armed(), "the batch end drops an unused arm");
+        assert!(!manager.opened_at("tab-a", Some(8), false, start));
+    }
+
+    #[test]
+    fn a_download_the_shell_could_not_attribute_never_reaches_the_agent() {
+        let (monitor, _dir, peer) = mock_monitor(|mut ws| {
+            send(
+                &mut ws,
+                json!({"method":"Browser.downloadWillBegin", "params":{
+                "guid":"gap", "url":"https://example.test/gap", "frameId":"frame", "suggestedFilename":"gap.bin"}}),
+            );
+            send(
+                &mut ws,
+                json!({"method":"Browser.downloadProgress", "params":{
+                "guid":"gap", "receivedBytes":3, "totalBytes":3, "state":"completed"}}),
+            );
+            let _ = ws.read();
+        });
+        monitor.install_shell_observer(Arc::new(|_| {}));
+        let error = monitor
+            .wait_for_download(0, Duration::from_millis(300), None)
+            .unwrap_err();
+        assert!(error.contains("Timed out waiting"), "{error}");
+        assert!(monitor.take_report_for(None, None).is_empty());
+        assert_eq!(monitor.tracker.latest_active(), None);
+        drop(monitor);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn downloads_land_in_the_private_directory_and_only_an_agents_moves_to_the_agent_directory() {
+        let (resume, resumed) = std::sync::mpsc::channel::<()>();
+        let (monitor, dir, peer) = mock_monitor(move |mut ws| {
+            let configure = read_call(&mut ws);
+            assert_eq!(configure["method"], "Browser.setDownloadBehavior");
+            let written = PathBuf::from(configure["params"]["downloadPath"].as_str().unwrap());
+            for guid in ["agent", "user"] {
+                send(
+                    &mut ws,
+                    json!({"method":"Browser.downloadWillBegin", "params":{
+                    "guid": guid, "url": format!("https://example.test/{guid}"), "frameId":"frame",
+                    "suggestedFilename": format!("{guid}.bin")}}),
+                );
+            }
+            send(&mut ws, json!({"id": configure["id"], "result": {}}));
+            resumed.recv_timeout(Duration::from_secs(3)).unwrap();
+            for guid in ["agent", "user"] {
+                std::fs::write(written.join(guid), guid).unwrap();
+                send(
+                    &mut ws,
+                    json!({"method":"Browser.downloadProgress", "params":{
+                    "guid": guid, "receivedBytes": guid.len(), "totalBytes": guid.len(),
+                    "state":"completed"}}),
+                );
+            }
+            let _ = ws.read();
+        });
+        let incoming = dir.path().join("refact-shell").join("incoming").join("rt");
+        let agent_dir = dir.path().join("downloads");
+        monitor.use_incoming(incoming.clone());
+        monitor.configure_context(None).unwrap();
+        monitor.drain_events();
+        monitor.attribute("agent", true, None, Vec::new());
+        resume.send(()).unwrap();
+        let agent = monitor
+            .wait_for_download(0, Duration::from_secs(3), None)
+            .unwrap();
+        assert_eq!(agent.guid, "agent");
+        assert_eq!(PathBuf::from(&agent.local_path), agent_dir.join("agent"));
+        assert_eq!(std::fs::read(agent_dir.join("agent")).unwrap(), b"agent");
+        assert!(!incoming.join("agent").exists());
+        let user_done = || {
+            monitor.drain_events();
+            let state = monitor.tracker.state.lock().unwrap();
+            state
+                .indexes
+                .get("user")
+                .is_some_and(|&index| state.downloads[index].info.state == DownloadState::Completed)
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !user_done() {
+            assert!(Instant::now() < deadline, "the user's download completes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            incoming.join("user").is_file() && !agent_dir.join("user").exists(),
+            "a user's download stays where only the shell reads it"
+        );
+        assert_eq!(
+            monitor
+                .take_report_for(None, None)
+                .into_iter()
+                .map(|download| download.guid)
+                .collect::<Vec<_>>(),
+            ["agent"]
+        );
+        drop(monitor);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn the_shell_cancels_through_a_handle_that_does_not_keep_the_session_alive() {
+        let (monitor, _dir, peer) = mock_monitor(|mut ws| {
+            let call = read_call(&mut ws);
+            assert_eq!(call["method"], "Browser.cancelDownload");
+            assert_eq!(call["params"]["guid"], "user-guid");
+            send(&mut ws, json!({"id": call["id"], "result": {}}));
+            let _ = ws.read();
+        });
+        let canceller = monitor.canceller();
+        assert_eq!(canceller.cancel("user-guid"), Ok(()));
+        drop(monitor);
+        peer.join().unwrap();
+        assert_eq!(
+            canceller.cancel("user-guid").unwrap_err(),
+            "the browser's download session has closed"
+        );
+    }
+
+    #[test]
+    fn the_agent_cannot_cancel_a_users_download() {
+        let (monitor, _dir, peer) = mock_monitor(|mut ws| {
+            let _ = ws.read();
+        });
+        monitor.tracker.begin(
+            "user".into(),
+            "https://example.test/u".into(),
+            "frame".into(),
+            "u.bin".into(),
+            "/tmp/u.bin".into(),
+        );
+        monitor.attribute("user", false, Some("tab"), Vec::new());
+        assert_eq!(
+            monitor.cancel_download(Some("user")).unwrap_err(),
+            "Unknown download id user"
+        );
+        assert_eq!(
+            monitor.cancel_download(None).unwrap_err(),
+            "No download is in progress"
+        );
+        drop(monitor);
+        peer.join().unwrap();
     }
 }

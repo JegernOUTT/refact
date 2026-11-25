@@ -33,6 +33,7 @@ pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicK
                             topic: key.topic,
                             scope: key.scope,
                             cursor: None,
+                            credits: None,
                         })
                         .collect(),
                 ),

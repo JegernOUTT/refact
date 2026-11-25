@@ -20,7 +20,7 @@ pub struct ViewportState {
     pub has_touch: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaState {
     pub color_scheme: Option<String>,
     pub reduced_motion: Option<String>,
@@ -149,7 +149,6 @@ pub struct ContextState {
     pub geolocation: Option<(f64, f64, f64)>,
     pub offline: bool,
     pub network_conditions: Option<NetworkConditions>,
-    pub cpu_throttling_rate: Option<f64>,
     pub extra_http_headers: BTreeMap<String, String>,
     pub permissions: Vec<String>,
     pub http_credentials: Option<(String, String)>,
@@ -178,6 +177,14 @@ impl ContextState {
     }
 
     pub fn apply_to_tab(&self, tab: &Tab) -> Result<(), String> {
+        self.apply_to_tab_with_user_agent(tab, true)
+    }
+
+    pub fn apply_to_tab_with_user_agent(
+        &self,
+        tab: &Tab,
+        update_user_agent: bool,
+    ) -> Result<(), String> {
         if let Some(viewport) = &self.viewport {
             apply_viewport(tab, viewport)?;
         }
@@ -206,19 +213,13 @@ impl ContextState {
             .as_ref()
             .and_then(|(_, accept_language)| accept_language.clone())
             .or_else(|| self.locale.clone());
-        let user_agent = match (&self.user_agent, &accept_language) {
-            (Some((user_agent, _)), _) => Some(user_agent.clone()),
-            (None, Some(_)) => Some(current_user_agent(tab)?),
-            (None, None) => None,
-        };
-        if let Some(user_agent) = user_agent {
-            tab.call_method(Emulation::SetUserAgentOverride {
-                user_agent,
-                accept_language,
-                platform: None,
-                user_agent_metadata: None,
-            })
-            .map_err(|error| format!("Failed to set user agent: {error}"))?;
+        if update_user_agent && (self.user_agent.is_some() || accept_language.is_some()) {
+            let user_agent = self
+                .user_agent
+                .as_ref()
+                .map(|(ua, _)| ua.clone())
+                .unwrap_or_default();
+            apply_user_agent(tab, user_agent, accept_language)?;
         }
         if let Some((latitude, longitude, accuracy)) = self.geolocation {
             tab.call_method(Emulation::SetGeolocationOverride {
@@ -234,7 +235,6 @@ impl ContextState {
         }
         apply_block_service_workers(tab, self.block_service_workers)?;
         apply_network_conditions(tab, self.offline, self.network_conditions.as_ref())?;
-        apply_cpu_throttling(tab, self.cpu_throttling_rate)?;
         apply_extra_http_headers(tab, &self.extra_http_headers)?;
         if let Some((username, password)) = &self.http_credentials {
             tab.authenticate(Some(username.clone()), Some(password.clone()))
@@ -243,7 +243,11 @@ impl ContextState {
         Ok(())
     }
 
-    pub fn clear_overrides(&mut self, tabs: &[std::sync::Arc<Tab>]) -> Result<(), String> {
+    pub fn clear_overrides(
+        &mut self,
+        tabs: &[std::sync::Arc<Tab>],
+        launch: &LaunchEmulation,
+    ) -> Result<(), String> {
         let mut candidate = self.clone();
         candidate.viewport = None;
         candidate.media = MediaState::default();
@@ -253,33 +257,14 @@ impl ContextState {
         candidate.geolocation = None;
         candidate.offline = false;
         candidate.network_conditions = None;
-        candidate.cpu_throttling_rate = None;
         candidate.permissions.clear();
         candidate.block_service_workers = false;
         for tab in tabs {
-            tab.call_method(Emulation::ClearDeviceMetricsOverride(None))
-                .map_err(|error| format!("Failed to clear viewport: {error}"))?;
-            tab.call_method(Emulation::SetTouchEmulationEnabled {
-                enabled: false,
-                max_touch_points: None,
-            })
-            .map_err(|error| format!("Failed to clear touch emulation: {error}"))?;
+            restore_viewport(tab, launch.viewport.as_ref())?;
             apply_media(tab, &candidate.media)?;
-            tab.call_method(Emulation::SetLocaleOverride {
-                locale: None,
-            })
-            .map_err(|error| format!("Failed to clear locale: {error}"))?;
-            tab.call_method(Emulation::SetTimezoneOverride {
-                timezone_id: String::new(),
-            })
-            .map_err(|error| format!("Failed to clear timezone: {error}"))?;
-            tab.call_method(Emulation::SetUserAgentOverride {
-                user_agent: String::new(),
-                accept_language: None,
-                platform: None,
-                user_agent_metadata: None,
-            })
-            .map_err(|error| format!("Failed to clear user agent: {error}"))?;
+            clear_locale(tab)?;
+            clear_timezone(tab)?;
+            apply_user_agent(tab, launch.user_agent.clone().unwrap_or_default(), None)?;
             tab.call_method(Emulation::ClearGeolocationOverride(None))
                 .map_err(|error| format!("Failed to clear geolocation: {error}"))?;
             apply_block_service_workers(tab, candidate.block_service_workers)?;
@@ -288,7 +273,7 @@ impl ContextState {
                 candidate.offline,
                 candidate.network_conditions.as_ref(),
             )?;
-            apply_cpu_throttling(tab, candidate.cpu_throttling_rate)?;
+            apply_cpu_throttling(tab, None)?;
             clear_permissions(tab)?;
         }
         *self = candidate;
@@ -325,13 +310,70 @@ impl ContextState {
     }
 }
 
-fn current_user_agent(tab: &Tab) -> Result<String, String> {
+#[derive(Debug, Clone, Default)]
+pub struct LaunchEmulation {
+    pub viewport: Option<ViewportState>,
+    pub user_agent: Option<String>,
+}
+
+impl LaunchEmulation {
+    pub fn has_overrides(&self) -> bool {
+        self.viewport.is_some() || self.user_agent.is_some()
+    }
+}
+
+pub fn apply_user_agent(
+    tab: &Tab,
+    user_agent: String,
+    accept_language: Option<String>,
+) -> Result<(), String> {
+    tab.call_method(Emulation::SetUserAgentOverride {
+        user_agent,
+        accept_language,
+        platform: None,
+        user_agent_metadata: None,
+    })
+    .map(|_| ())
+    .map_err(|error| format!("Failed to set user agent: {error}"))
+}
+
+pub fn clear_locale(tab: &Tab) -> Result<(), String> {
+    tab.call_method(Emulation::SetLocaleOverride {
+        locale: None,
+    })
+    .map(|_| ())
+    .map_err(|error| format!("Failed to clear locale: {error}"))
+}
+
+pub fn clear_timezone(tab: &Tab) -> Result<(), String> {
+    tab.call_method(Emulation::SetTimezoneOverride {
+        timezone_id: String::new(),
+    })
+    .map(|_| ())
+    .map_err(|error| format!("Failed to clear timezone: {error}"))
+}
+
+pub fn current_user_agent(tab: &Tab) -> Result<String, String> {
     tab.evaluate("navigator.userAgent", false)
         .map_err(|error| format!("Failed to read the current user agent: {error}"))?
         .value
         .and_then(|value| value.as_str().map(str::to_string))
         .filter(|user_agent| !user_agent.is_empty())
         .ok_or_else(|| "Failed to read the current user agent".to_string())
+}
+
+pub fn restore_viewport(tab: &Tab, launch: Option<&ViewportState>) -> Result<(), String> {
+    if let Some(viewport) = launch {
+        return apply_viewport(tab, viewport);
+    }
+    tab.call_method(Emulation::ClearDeviceMetricsOverride(None))
+        .map_err(|error| format!("Failed to clear viewport: {error}"))?;
+    tab.call_method(Emulation::SetTouchEmulationEnabled {
+        enabled: false,
+        max_touch_points: None,
+    })
+    .map(|_| ())
+    .map_err(|error| format!("Failed to clear touch emulation: {error}"))
 }
 
 pub fn apply_viewport(tab: &Tab, viewport: &ViewportState) -> Result<(), String> {
@@ -376,7 +418,7 @@ pub fn apply_media(tab: &Tab, media: &MediaState) -> Result<(), String> {
     })
     .collect::<Vec<_>>();
     tab.call_method(Emulation::SetEmulatedMedia {
-        media: media.media.clone(),
+        media: Some(media.media.clone().unwrap_or_default()),
         features: Some(features),
     })
     .map(|_| ())

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Find parity: form fields</title>
+  <style>
+    body { margin: 0; font: 16px/20px monospace; }
+    input, textarea { display: block; margin: 4px 0; font: 16px/20px monospace; padding: 2px 4px; border: 1px solid #888; box-sizing: border-box; }
+    #narrow { width: 120px; }
+    #lines { width: 240px; height: 66px; white-space: pre; overflow: auto; }
+    #wrapped { width: 200px; height: 66px; overflow: auto; }
+    .spacer { height: 900px; }
+    #pane { height: 120px; width: 360px; overflow: auto; border: 1px solid #888; }
+    #pane .gap { height: 500px; }
+    #mirror { position: absolute; left: -9999px; top: 0; visibility: hidden; font: 16px/20px monospace; box-sizing: border-box; border: 0; }
+  </style>
+</head>
+<body>
+  <p id="lead">Lead kiwi in plain text.</p>
+  <input id="text" type="text" value="text kiwi value">
+  <input id="untyped" value="untyped kiwi value">
+  <input id="search" type="search" value="Search KIWI value">
+  <input id="tel" type="tel" value="tel kiwi value">
+  <input id="url" type="url" value="https://kiwi.example/">
+  <input id="email" type="email" value="kiwi@example.com">
+  <input id="number" type="number" value="4242">
+  <input id="password" type="password" value="kiwi password">
+  <input id="masked" type="text" value="kiwi masked" style="-webkit-text-security: disc">
+  <input id="hidden" type="hidden" value="kiwi hidden">
+  <input id="display-none" type="text" value="kiwi display none" style="display: none">
+  <input id="invisible" type="text" value="kiwi invisible" style="visibility: hidden">
+  <input id="button" type="button" value="kiwi button">
+  <input id="readonly" type="text" value="readonly kiwi" readonly>
+  <input id="disabled" type="text" value="disabled kiwi" disabled>
+  <input id="accent" type="text" value="Caf&eacute; au lait cafe&#x301;">
+  <textarea id="area" rows="3" cols="30">first kiwi
+second line
+third KIWI and kiwi</textarea>
+  <div class="spacer"></div>
+  <input id="narrow" type="text" value="alpha beta gamma delta epsilon zeta eta theta needle iota kappa lambda">
+  <textarea id="lines"></textarea>
+  <textarea id="wrapped"></textarea>
+  <div id="pane">
+    <div class="gap"></div>
+    <input id="deep" type="text" value="deep pane needle">
+    <div class="gap"></div>
+  </div>
+  <div id="mirror"></div>
+  <script>
+    document.getElementById("lines").value = Array.from({ length: 40 }, (_, index) => "line " + (index + 1) + (index === 29 ? " needle here" : "")).join("\n");
+    document.getElementById("wrapped").value = Array.from({ length: 30 }, (_, index) => "para" + (index + 1) + " " + "word ".repeat(9) + (index === 22 ? "needle at the end" : "tail")).join("\n");
+    window.events = [];
+    for (const type of ["focus", "focusin", "blur", "focusout", "input", "change", "beforeinput", "select"]) {
+      document.addEventListener(type, (event) => window.events.push(type + ":" + (event.target.id || event.target.nodeName)), true);
+    }
+    window.selections = () => {
+      const out = {};
+      for (const field of document.querySelectorAll("input, textarea")) {
+        out[field.id] = field.selectionStart === null ? null : field.selectionStart + "-" + field.selectionEnd;
+      }
+      return out;
+    };
+    window.direction = (id) => document.getElementById(id).selectionDirection;
+    window.fieldView = (id, needle) => {
+      const field = document.getElementById(id);
+      const style = getComputedStyle(field);
+      const mirror = document.getElementById("mirror");
+      const start = field.value.indexOf(needle);
+      const end = start + needle.length;
+      const box = field.getBoundingClientRect();
+      const view = {
+        selection: [field.selectionStart, field.selectionEnd],
+        range: [start, end],
+        scrollLeft: field.scrollLeft,
+        scrollTop: field.scrollTop,
+        clientHeight: field.clientHeight,
+        room: field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+        top: box.top,
+        bottom: box.bottom,
+        viewport: innerHeight,
+      };
+      mirror.textContent = "";
+      mirror.style.padding = style.padding;
+      if (field.localName === "input") {
+        mirror.style.whiteSpace = "pre";
+        mirror.style.width = "auto";
+        mirror.textContent = field.value;
+        const text = mirror.firstChild;
+        const range = document.createRange();
+        range.setStart(text, start);
+        range.setEnd(text, end);
+        const origin = mirror.getBoundingClientRect().left + parseFloat(style.paddingLeft);
+        const rect = range.getBoundingClientRect();
+        view.left = rect.left - origin;
+        view.right = rect.right - origin;
+      } else {
+        const wrapping = !/^(pre|nowrap)$/.test(style.whiteSpace);
+        mirror.style.whiteSpace = wrapping ? "pre-wrap" : "pre";
+        mirror.style.overflowWrap = wrapping ? "break-word" : "normal";
+        mirror.style.width = field.clientWidth + "px";
+        mirror.textContent = field.value;
+        const text = mirror.firstChild;
+        const range = document.createRange();
+        range.setStart(text, start);
+        range.setEnd(text, end);
+        const origin = mirror.getBoundingClientRect().top;
+        const rect = range.getClientRects()[0];
+        view.rowTop = rect.top - origin;
+        view.rowBottom = rect.bottom - origin;
+      }
+      mirror.textContent = "";
+      return view;
+    };
+    window.paneView = () => {
+      const pane = document.getElementById("pane").getBoundingClientRect();
+      const field = document.getElementById("deep").getBoundingClientRect();
+      return { pane: [pane.top, pane.bottom], field: [field.top, field.bottom], viewport: innerHeight };
+    };
+  </script>
+</body>
+</html>

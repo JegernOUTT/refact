@@ -1,0 +1,17 @@
+<!doctype html>
+<title>Shell zoom</title>
+<style>
+  body { margin: 0; }
+  #stripes { height: 32px; background: repeating-linear-gradient(90deg, #000 0 .5px, #fff .5px 1px); }
+  #hit { position: absolute; left: 90px; top: 70px; width: 70px; height: 40px; }
+</style>
+<div id="stripes"></div><button id="hit">Click</button><output id="metrics"></output>
+<script>
+  const metrics = document.querySelector('#metrics');
+  function update() {
+    metrics.value = `${innerWidth},${innerHeight},${devicePixelRatio},${visualViewport.scale}`;
+    requestAnimationFrame(update);
+  }
+  requestAnimationFrame(update);
+  document.querySelector('#hit').onclick = e => document.title = `${e.clientX},${e.clientY}`;
+</script>

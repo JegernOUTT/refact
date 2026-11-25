@@ -177,6 +177,7 @@ pub struct Supervisor {
     bus_client: reqwest::Client,
     daemon_dir: PathBuf,
     daemon_auth_token: Option<String>,
+    worker_forward_key: [u8; 32],
     daemon_port: RwLock<u16>,
     cron_pending: Arc<SyncRwLock<HashMap<String, u64>>>,
     reserved_ports: Arc<SyncMutex<HashSet<u16>>>,
@@ -246,6 +247,7 @@ impl Supervisor {
                 .expect("failed to build supervisor event-bus client"),
             daemon_dir,
             daemon_auth_token,
+            worker_forward_key: rand::random(),
             daemon_port: RwLock::new(daemon_port),
             cron_pending,
             reserved_ports: Arc::new(SyncMutex::new(HashSet::new())),
@@ -799,6 +801,27 @@ impl Supervisor {
             })
             .await;
         self.drain_child_reap_tasks().await;
+    }
+
+    fn forward_token(&self, nonce: &str) -> String {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac =
+            Hmac::<sha2_observation::Sha256>::new_from_slice(&self.worker_forward_key).unwrap();
+        mac.update(b"refact project browser worker forward v1\0");
+        mac.update(nonce.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    pub(super) async fn worker_forward_token(&self, worker: &WorkerInfo) -> Option<String> {
+        let slot = self.get_slot(&worker.project_id).await?;
+        let record = slot.record.lock().await;
+        if record.info.http_port != worker.http_port
+            || record.info.pid != worker.pid
+            || record.info.state != WorkerState::Ready
+        {
+            return None;
+        }
+        Some(self.forward_token(record.instance_token.as_deref()?))
     }
 
     pub async fn worker_info(&self, project_id: &str) -> Option<WorkerInfo> {
@@ -1608,6 +1631,7 @@ impl Supervisor {
             log_path,
         ));
         command.env(event_bus::BROKER_SECRET_ENV, broker_secret);
+        command.env(super::proxy::WORKER_FORWARD_ENV, self.forward_token(nonce));
         if let Some(token) = &self.daemon_auth_token {
             command.env("REFACT_DAEMON_TOKEN", token);
         }

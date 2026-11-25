@@ -1,17 +1,22 @@
+use super::viewers::{self, TabKey};
 use super::*;
 use base64::Engine;
+use refact_browser::context_state::ViewportState;
 use refact_browser::project_frame_stream::{
     Frame, FrameStamp, ProjectFrameStream, StreamControl, StreamFailure, StreamIdentity,
 };
 use refact_browser::screencast::ScreencastBusy;
+use refact_browser::tab_gate::EffectiveEmulation;
 use refact_browser::visibility::{ADMISSION_BUDGET, LeaseKind};
 use refact_runtime_api::event_bus::browser_payloads::{BrowserFramePayload, BrowserFrameViewport};
 use refact_runtime_api::event_bus::{GapReason, TopicKey};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, Weak};
 use tokio::sync::{watch, Notify};
+use tokio::time::Instant as Clock;
 
 use crate::event_bus::hub::{Hub, Partition};
 
@@ -20,6 +25,7 @@ const MAX_FRAME_TITLE_BYTES: usize = 1024;
 const DEFAULT_STREAM_SIDE: u32 = 1600;
 const MAX_STREAM_SIDE: u32 = 2560;
 const STREAM_JPEG_QUALITY: u32 = 78;
+const OWNER_RECHECK_FLOOR: Duration = Duration::from_millis(50);
 
 pub(crate) fn stream_side(pane: Option<PaneMetrics>) -> u32 {
     pane.map_or(DEFAULT_STREAM_SIDE, |pane| {
@@ -65,7 +71,16 @@ fn frame_payload(frame: &Frame, runtime_id: &str, tab_id: &str) -> BrowserFrameP
             String::new()
         },
         data: base64::prelude::BASE64_STANDARD.encode(&frame.jpeg),
+        owner_viewer_id: None,
+        owner_epoch: None,
     }
+}
+
+/// Stamps the tab's current pane owner and owner epoch on a frame about to be published.
+fn stamp_owner(payload: &mut BrowserFramePayload) {
+    let (owner, epoch) = viewers::stamp(&TabKey::new(&payload.runtime_id, &payload.tab_id));
+    payload.owner_viewer_id = owner;
+    payload.owner_epoch = epoch;
 }
 
 #[derive(Clone)]
@@ -143,6 +158,61 @@ struct FrameSlot {
 pub(crate) struct FrameKeyState {
     slot: Arc<Mutex<FrameSlot>>,
     retry: Arc<Notify>,
+    owner: Arc<Notify>,
+}
+
+/// The owner wake-up of each tab's frame producer, by tab id.
+static OWNER_WAKERS: LazyLock<Mutex<HashMap<String, Weak<Notify>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Wakes the frame producer of the tab, which republishes its newest frame with the current
+/// pane owner and applies the owner's pane.
+pub(super) fn refresh_owner(key: &TabKey) {
+    let waker = OWNER_WAKERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key.tab_id())
+        .and_then(Weak::upgrade);
+    if let Some(waker) = waker {
+        waker.notify_one();
+    }
+}
+
+/// Keeps a tab's viewers live and its owner wake-up registered while its producer runs.
+struct Interest {
+    tab_id: String,
+    owner: Arc<Notify>,
+}
+
+impl Interest {
+    fn new(tab_id: &str, owner: &Arc<Notify>) -> Self {
+        OWNER_WAKERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(tab_id.into(), Arc::downgrade(owner));
+        viewers::set_interest(tab_id, true);
+        Self {
+            tab_id: tab_id.into(),
+            owner: owner.clone(),
+        }
+    }
+}
+
+impl Drop for Interest {
+    fn drop(&mut self) {
+        {
+            let mut wakers = OWNER_WAKERS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if wakers
+                .get(&self.tab_id)
+                .is_some_and(|waker| waker.ptr_eq(&Arc::downgrade(&self.owner)))
+            {
+                wakers.remove(&self.tab_id);
+            }
+        }
+        viewers::set_interest(&self.tab_id, false);
+    }
 }
 
 impl FrameKeyState {
@@ -210,6 +280,7 @@ fn replace_frame(
     live: bool,
 ) -> Result<bool, StreamFailure> {
     guard.check()?;
+    stamp_owner(payload);
     guard
         .identity
         .with_publication(stamp, payload.spatial_input, live, |spatial| {
@@ -249,6 +320,28 @@ fn publish_frame(
     slot.latest = Some((guard.clone(), stamp, payload));
     slot.unavailable = false;
     Ok(true)
+}
+
+/// Republishes the newest frame with the current pane owner, after the owner changed.
+fn restamp_latest(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.stopped {
+        return;
+    }
+    if let Some((guard, stamp, latest)) = &mut slot.latest {
+        if !guard.identity.is_current_revision(stamp.revision) {
+            return;
+        }
+        let (owner, epoch) = (latest.owner_viewer_id.clone(), latest.owner_epoch);
+        let mut restamped = latest.clone();
+        stamp_owner(&mut restamped);
+        if restamped.owner_viewer_id == owner && restamped.owner_epoch == epoch {
+            return;
+        }
+        if replace_frame(hub, key, guard, *stamp, &mut restamped, false).unwrap_or(false) {
+            *latest = restamped;
+        }
+    }
 }
 
 pub(crate) async fn tab_exists(app: &AppState, tab_id: &str) -> bool {
@@ -333,6 +426,7 @@ pub(crate) async fn produce(
 ) -> FrameEnd {
     let hub = app.gcx.event_bus.clone();
     let slot = &state.slot;
+    let _interest = Interest::new(&tab_id, &state.owner);
     let mut workspace = app.chat.workspace_changed_tx.subscribe();
     let follows_workspace = pinned_project_scope(&app).is_none();
     let mut reopen = false;
@@ -354,7 +448,7 @@ pub(crate) async fn produce(
             }
             result = async {
                 match open(&app, &tab_id, &mut changes, &hub, &key, slot, workspace_fence.clone()).await {
-                    Ok(opened) => stream(opened, &hub, &key, &tab_id, slot, &mut changes).await,
+                    Ok(opened) => stream(opened, &hub, &key, &tab_id, slot, &state.owner, &mut changes).await,
                     Err(failure) => failure,
                 }
             } => result,
@@ -366,7 +460,10 @@ pub(crate) async fn produce(
                 mark_unavailable(slot, &hub, &key);
                 reopen = true;
             }
-            StreamFailure::Replaced | StreamFailure::Unavailable | StreamFailure::ScopeChanged => {
+            StreamFailure::Replaced
+            | StreamFailure::Unavailable
+            | StreamFailure::CaptureUnresolved
+            | StreamFailure::ScopeChanged => {
                 reopen = false;
                 changes.borrow_and_update();
                 mark_unavailable(slot, &hub, &key);
@@ -488,12 +585,14 @@ async fn open(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream(
     opened: Opened,
     hub: &Arc<Hub>,
     key: &TopicKey,
     tab_id: &str,
     slot: &SharedFrameSlot,
+    owner: &Arc<Notify>,
     changes: &mut watch::Receiver<u64>,
 ) -> StreamFailure {
     let Opened {
@@ -506,6 +605,7 @@ async fn stream(
         control,
     } = opened;
     let _stop = StopOnDrop(control.clone());
+    let viewers_key = TabKey::new(&runtime_id, tab_id);
     let pane = Arc::new(Notify::new());
     let released = Arc::new(Notify::new());
     gate.set_release_waker(Some(Arc::new({
@@ -513,6 +613,7 @@ async fn stream(
         move || released.notify_one()
     })));
     let _release_waker = ReleaseWaker(gate.clone());
+    let lost_hint = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut pane_due = true;
     let mut pump = tokio::task::spawn_blocking({
         let control = control.clone();
@@ -521,9 +622,16 @@ async fn stream(
         let key = key.clone();
         let slot = slot.clone();
         let tab_id = tab_id.to_string();
+        let tab = fence.tab.clone();
         let guard = guard.clone();
+        let lost_hint = lost_hint.clone();
         move || {
             let publish = |frame: Frame| {
+                super::status_cache::set_viewport(
+                    &tab,
+                    &frame.url,
+                    (frame.viewport.width, frame.viewport.height),
+                );
                 let payload = frame_payload(&frame, &runtime_id, &tab_id);
                 publish_frame(&slot, &hub, &key, &guard, frame.stamp, payload)
             };
@@ -533,8 +641,18 @@ async fn stream(
                 || guard.check(),
                 || pane.notify_one(),
                 Arc::new({
-                    let (slot, hub, key) = (slot.clone(), hub.clone(), key.clone());
-                    move || forget_stale_frame(&slot, &hub, &key)
+                    let (slot, hub, key, pane, lost_hint) = (
+                        slot.clone(),
+                        hub.clone(),
+                        key.clone(),
+                        pane.clone(),
+                        lost_hint.clone(),
+                    );
+                    move || {
+                        forget_stale_frame(&slot, &hub, &key);
+                        lost_hint.store(true, Ordering::Release);
+                        pane.notify_one();
+                    }
                 }),
                 publish,
             ) {
@@ -552,7 +670,7 @@ async fn stream(
             }
             tokio::select! {
                 result = &mut pump => return result.unwrap_or(StreamFailure::Unavailable),
-                settled = sync_pane(&runtime, &fence, &gate, tab_id, &control) => {
+                settled = sync_pane(&runtime, &fence, &gate, &viewers_key, tab_id, &control, &lost_hint) => {
                     waiting_for_release = !settled;
                     pane_due = false;
                     continue;
@@ -564,6 +682,8 @@ async fn stream(
                 }
             }
         }
+        let owner_recheck = viewers::next_expiry(&viewers_key)
+            .map(|expiry| expiry.max(Clock::now() + OWNER_RECHECK_FLOOR));
         tokio::select! {
             result = &mut pump => return result.unwrap_or(StreamFailure::Unavailable),
             changed = changes.changed() => {
@@ -573,6 +693,19 @@ async fn stream(
             }
             _ = pane.notified() => pane_due = true,
             _ = released.notified(), if waiting_for_release => pane_due = true,
+            _ = owner.notified() => {
+                restamp_latest(slot, hub, key);
+                pane_due = true;
+            }
+            _ = async {
+                match owner_recheck {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                restamp_latest(slot, hub, key);
+                pane_due = true;
+            }
         }
     }
 }
@@ -585,34 +718,62 @@ impl Drop for ReleaseWaker {
     }
 }
 
+/// Applies the pane owner's size, and writes again what Chrome dropped when it answered a
+/// capture late. A late answer clears the applied pane, so only a tab without a pane or with a
+/// tool viewport is checked under its gate, after a spatial change hinted at a loss. A busy tab
+/// is retried once its gate is released.
 async fn sync_pane(
     runtime: &RuntimeArc,
     fence: &TabFence,
     gate: &Arc<TabGate>,
+    key: &TabKey,
     tab_id: &str,
     control: &StreamControl,
+    lost_hint: &std::sync::atomic::AtomicBool,
 ) -> bool {
+    let lost_possible = lost_hint.swap(false, Ordering::AcqRel);
     let (desired, tool_override) = {
-        let rt = runtime.lock().await;
+        let mut rt = runtime.lock().await;
         if fence.validate(&rt, "").is_err() {
             return true;
         }
+        viewers::sync(key, &mut rt, &fence.tab);
         (
             rt.pane.desired(Some(tab_id)),
             tool_override_active(&rt, Some(tab_id)),
         )
     };
     control.set_max_side(stream_side(desired));
-    if tool_override || desired.is_none() || gate.applied_pane() == desired {
+    let unpaned = tool_override || desired.is_none();
+    if (unpaned && !lost_possible) || (!unpaned && gate.applied_pane() == desired) {
         return true;
     }
     let Ok(guard) = gate.acquire(GateUse::Resize, Instant::now()) else {
+        if unpaned {
+            lost_hint.store(true, Ordering::Release);
+        }
         return false;
     };
-    let size = match fence.lock(runtime, "").await {
-        Ok(rt) => pane_to_apply(&rt, &guard, tab_id),
+    if unpaned && !guard.emulation_lost() {
+        return true;
+    }
+    let (size, lost, _owner_write) = match fence.lock(runtime, "").await {
+        Ok(mut rt) => {
+            let owner_write = viewers::sync_for_write(key, &mut rt, &fence.tab);
+            let lost = guard
+                .emulation_lost()
+                .then(|| lost_emulation(&rt, tab_id))
+                .flatten();
+            (pane_to_apply(&rt, &guard, tab_id), lost, owner_write)
+        }
         Err(_) => return true,
     };
+    if let Some(lost) = lost {
+        blocking_within(RENDERER_DEADLINE, || {
+            restore_emulation(&fence.tab, &guard, lost)
+        });
+        return true;
+    }
     let Some(size) = size else {
         return true;
     };
@@ -628,6 +789,7 @@ async fn sync_pane(
         Ok(mut rt) => {
             rt.pane.keep_tab_size(tab_id, size);
             guard.update_view(|view| view.applied_pane = Some(size));
+            publish_zoom(fence, size.zoom);
             true
         }
         Err(_) => {
@@ -635,6 +797,92 @@ async fn sync_pane(
             true
         }
     }
+}
+
+/// The viewport a tool set for the tab; it wins over the pane.
+fn tool_emulation(
+    rt: &BrowserRuntime,
+    tab_id: &str,
+) -> Option<(ViewportState, EffectiveEmulation)> {
+    if let Some(device) = rt.tab_devices.get(tab_id) {
+        let dpr = device.device_scale_factor;
+        return Some((
+            device.clone(),
+            EffectiveEmulation::ToolTabDevice {
+                dpr,
+            },
+        ));
+    }
+    let viewport = rt.context_state.viewport.clone()?;
+    let dpr = viewport.device_scale_factor;
+    Some((
+        viewport,
+        EffectiveEmulation::ToolContext {
+            dpr,
+        },
+    ))
+}
+
+/// What a late capture answer may have undone when no pane is to be applied: a tool's viewport,
+/// or, without one and without any pane, the viewport the tab was launched with, if any.
+enum LostEmulation {
+    Tool(ViewportState, EffectiveEmulation),
+    Default(Option<ViewportState>),
+}
+
+fn lost_emulation(rt: &BrowserRuntime, tab_id: &str) -> Option<LostEmulation> {
+    if let Some((viewport, emulation)) = tool_emulation(rt, tab_id) {
+        return Some(LostEmulation::Tool(viewport, emulation));
+    }
+    rt.pane.desired(Some(tab_id)).is_none().then(|| {
+        LostEmulation::Default(
+            rt.launch_emulation
+                .as_ref()
+                .and_then(|launch| launch.viewport.clone()),
+        )
+    })
+}
+
+/// Writes again what Chrome dropped when it answered a capture late; the gate then checks frames
+/// against the written size, or against Chrome's own viewport once no override is left.
+fn restore_emulation(tab: &headless_chrome::Tab, gate: &TabGateGuard, lost: LostEmulation) {
+    let write = gate.begin_pane_write();
+    match lost {
+        LostEmulation::Tool(viewport, emulation) => {
+            if refact_browser::context_state::apply_viewport(tab, &viewport).is_ok() {
+                write.acknowledge_tool(emulation, (viewport.width, viewport.height));
+            }
+        }
+        LostEmulation::Default(launch) => {
+            if refact_browser::context_state::restore_viewport(tab, launch.as_ref()).is_ok() {
+                match launch {
+                    Some(viewport) => write.acknowledge_tool(
+                        EffectiveEmulation::ToolContext {
+                            dpr: viewport.device_scale_factor,
+                        },
+                        (viewport.width, viewport.height),
+                    ),
+                    None => write.acknowledge_default(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn wait_for_producer_stop(tab_id: &str) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while OWNER_WAKERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(tab_id)
+            .is_some_and(|waker| waker.strong_count() > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the last subscriber stops the tab's frame producer");
 }
 
 #[cfg(test)]
@@ -706,6 +954,7 @@ mod tests {
                 width,
                 height,
                 device_scale_factor: dpr,
+                zoom: 1.0,
             })
         };
         assert_eq!(stream_side(None), DEFAULT_STREAM_SIDE);
@@ -764,5 +1013,42 @@ mod tests {
         assert!(!display_only.spatial_input);
         assert!(display_only.spatial_revision.is_empty());
         assert_eq!(display_only.data, payload.data);
+    }
+
+    #[test]
+    fn frame_payloads_carry_the_pane_owner_with_its_epoch_only_when_the_tab_has_viewers() {
+        let frame = Frame {
+            stamp: FrameStamp {
+                revision: 3,
+                raster: 1,
+            },
+            spatial_input: true,
+            width: 4,
+            height: 3,
+            url: "https://example.test/".into(),
+            title: "t".into(),
+            viewport: Viewport {
+                width: 4.0,
+                height: 3.0,
+                device_scale_factor: 1.0,
+            },
+            jpeg: Arc::from([0xff, 0xd8, 0xff, 0xd9]),
+        };
+        let mut payload = frame_payload(&frame, "frames-unit-runtime", "frames-unit-tab");
+        stamp_owner(&mut payload);
+        let legacy = serde_json::to_value(&payload).unwrap();
+        assert!(legacy.get("owner_viewer_id").is_none() && legacy.get("owner_epoch").is_none());
+        payload.owner_viewer_id = Some("viewer-a".into());
+        payload.owner_epoch = Some(7);
+        let viewer = serde_json::to_value(&payload).unwrap();
+        assert_eq!(viewer["owner_viewer_id"], "viewer-a");
+        assert_eq!(viewer["owner_epoch"], 7);
+        payload.owner_viewer_id = None;
+        let unowned = serde_json::to_value(&payload).unwrap();
+        assert!(unowned.get("owner_viewer_id").is_none());
+        assert_eq!(
+            unowned["owner_epoch"], 7,
+            "a tab with viewers but no owner keeps its epoch"
+        );
     }
 }

@@ -8,6 +8,7 @@ import {
   type ProjectBrowserInputFence,
   type ProjectBrowserInputHealth,
 } from "../../services/refact/browser";
+import { busBindingReset } from "../../services/refact/eventBus/store";
 import { applyChatEvent } from "../Chat/Thread/actions";
 import {
   projectBrowserStatusObserved,
@@ -107,6 +108,7 @@ type ProjectTabInput = {
   warningEpisode?: ProjectBrowserInputHealth;
   warningAnnounced?: boolean;
   closed?: boolean;
+  toolViewport?: boolean;
 };
 
 export type BrowserState = {
@@ -567,6 +569,9 @@ export const browserSlice = createSlice({
       }
     });
     builder
+      .addCase(busBindingReset, (state) => {
+        delete state.projectInput;
+      })
       .addCase(projectBrowserStatusObserved, (state, { payload }) => {
         const { key, status } = payload;
         if (!status.running && !status.busy) {
@@ -582,10 +587,12 @@ export const browserSlice = createSlice({
             : (state.projectInput = { key, runtimeId, tabs: {} });
         if (status.busy) return;
         const tabs: typeof project.tabs = {};
-        for (const { tab_id, input } of status.tabs) {
+        for (const { tab_id, input, tool_viewport_override } of status.tabs) {
           const tabKey = projectTabKey(tab_id);
           const tab = (tabs[tabKey] = project.tabs[tabKey] ?? {});
           if (input) acceptInputHealth(tab, input);
+          if (tool_viewport_override !== undefined)
+            tab.toolViewport = tool_viewport_override;
         }
         if (status.connected) {
           for (const [tabKey, tab] of Object.entries(project.tabs)) {
@@ -594,6 +601,24 @@ export const browserSlice = createSlice({
           project.tabs = tabs;
         } else project.tabs = { ...project.tabs, ...tabs };
       })
+      .addMatcher(
+        browserApi.endpoints.projectBrowserResize.matchFulfilled,
+        (state, action) => {
+          const { runtime_id, tab_id } = action.meta.arg.originalArgs;
+          const { toolOverride } = action.payload;
+          const project = state.projectInput;
+          if (
+            !runtime_id ||
+            !tab_id ||
+            toolOverride === undefined ||
+            !project ||
+            project.runtimeId !== runtime_id
+          )
+            return;
+          const tab = (project.tabs[projectTabKey(tab_id)] ??= {});
+          if (!tab.closed) tab.toolViewport = toolOverride;
+        },
+      )
       .addMatcher(
         browserApi.endpoints.projectBrowserInput.matchFulfilled,
         (state, action) => {
@@ -691,3 +716,10 @@ export const selectProjectTabInput = (
   runtimeId && state.browser.projectInput?.key === selectBrowserStatusKey(state)
     ? projectTabInput(state.browser, runtimeId, tabId)
     : undefined;
+
+export const selectProjectTabToolViewport = (
+  state: RootState,
+  runtimeId: string | null | undefined,
+  tabId: string,
+): boolean =>
+  selectProjectTabInput(state, runtimeId, tabId)?.toolViewport ?? false;

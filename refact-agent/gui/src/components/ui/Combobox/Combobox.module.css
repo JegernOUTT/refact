@@ -129,3 +129,11 @@
   font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line)
     var(--rf-font-ui);
 }
+
+.control.unstyled {
+  min-height: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  outline: 0;
+}

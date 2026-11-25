@@ -1525,7 +1525,7 @@ async fn run_logs(
             event_follow_client(),
             &url,
             daemon.auth_token.as_deref(),
-            vec![Interest { topic, scope, cursor: None }],
+            vec![Interest { topic, scope, cursor: None, credits: None }],
         ).await.map_err(bus_error)?;
         let mut chunk = None;
         let mut previous = Vec::<String>::new();
@@ -1593,7 +1593,7 @@ fn bus_error(error: crate::daemon::chat_client::ChatClientError) -> CliError {
 
 async fn daemon_feed(daemon: &DaemonInfo, topics: &[Topic]) -> Result<futures::stream::BoxStream<'static, Result<refact_runtime_api::event_bus::DataEnvelope, crate::daemon::chat_client::ChatClientError>>, CliError> {
     let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(daemon));
-    let interests = topics.iter().map(|&topic| Interest { topic, scope: Scope::Daemon, cursor: None }).collect();
+    let interests = topics.iter().map(|&topic| Interest { topic, scope: Scope::Daemon, cursor: None, credits: None }).collect();
     crate::daemon::chat_client::subscribe_bus(event_follow_client(), &url, daemon.auth_token.as_deref(), interests).await.map_err(bus_error)
 }
 
@@ -1612,6 +1612,7 @@ async fn project_bus_snapshot(
             variant: None,
         },
         cursor: None,
+        credits: None,
     }];
     let mut feed = crate::daemon::chat_client::subscribe_bus(
         event_follow_client(), &url, daemon.auth_token.as_deref(), interests,

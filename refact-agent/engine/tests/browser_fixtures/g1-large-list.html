@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>G1 large list</title>
+</head>
+<body>
+  <main id="rows" aria-label="Rows"></main>
+  <script>
+    const rows = document.querySelector('#rows');
+    const fragment = document.createDocumentFragment();
+    for (let index = 0; index < 6000; index += 1) {
+      const button = document.createElement('button');
+      button.textContent = `Row ${index}`;
+      fragment.append(button);
+    }
+    rows.append(fragment);
+  </script>
+</body>
+</html>

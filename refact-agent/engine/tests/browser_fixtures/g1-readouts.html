@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>G1 readouts</title>
+</head>
+<body>
+  <p id="small">tiny</p>
+  <div id="big"></div>
+  <div id="rows"></div>
+  <script>
+    document.querySelector('#big').textContent = 'x'.repeat(6000);
+    const rows = document.querySelector('#rows');
+    for (let index = 0; index < 600; index += 1) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const link = document.createElement('a');
+      link.href = `/item/${index}`;
+      link.textContent = `Item ${index}`;
+      row.append(link);
+      rows.append(row);
+    }
+  </script>
+</body>
+</html>

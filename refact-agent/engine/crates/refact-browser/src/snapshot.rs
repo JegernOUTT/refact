@@ -1,17 +1,22 @@
 use std::collections::HashMap;
 
+use headless_chrome::protocol::cdp::{Page, DOM, Runtime};
 use headless_chrome::Tab;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ElementHandle, ElementHandleInfo, HandleError, Ref, SnapshotGeneration, WorldManager};
+use crate::{
+    ElementHandle, ElementHandleInfo, FrameTree, HandleError, Ref, SnapshotGeneration, WorldManager,
+};
 
 #[path = "discovery.rs"]
 mod discovery;
 pub use discovery::{SnapshotSearchOptions, SnapshotSearchMatch, SnapshotSearchResult};
-use discovery::{bound_snapshot, bind_nodes, alias_frame};
+use discovery::{bound_snapshot, bind_nodes, alias_frame, SnapshotBudget};
 
 const ARIA_SNAPSHOT_FUNCTION: &str = "function(options) { const instance = globalThis.__refact_injected__; if (!instance) throw new Error('RefactInjected is not installed'); return instance.ariaSnapshot(this, options); }";
+const FRAME_OWNER_WITHIN_FUNCTION: &str = "function(root) { for (let node = this; node; node = node.parentNode || node.host) { if (node === root) return true; } return false; }";
+const FRAME_OWNER_SCAN_FUNCTION: &str = "function() { const owners = ['iframe', 'frame', 'object', 'embed']; const pending = [this]; while (pending.length) { const node = pending.pop(); if (node.nodeType === 1 && owners.includes(node.localName)) return true; if (node.shadowRoot) pending.push(node.shadowRoot); for (let child = node.firstChild; child; child = child.nextSibling) pending.push(child); } return false; }";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +96,10 @@ pub struct AriaSnapshot {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub root_frame_id: Option<String>,
+    #[serde(skip)]
+    pub omitted_nodes: usize,
+    #[serde(skip)]
+    pub incomplete: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,10 +149,11 @@ impl WorldManager {
             tab,
             handle: root,
         };
-        let snapshot = self.aria_snapshot(
+        let snapshot = self.capture_aria_snapshot(
             tab,
             root.handle.clone(),
             SnapshotOptions::for_search(include_frames, max_frame_depth),
+            SnapshotBudget::SEARCH,
         )?;
         // The capture itself is bounded to the resolved DOM root, including that
         // root. Do not filter by its now-obsolete public alias a second time.
@@ -156,6 +166,97 @@ impl WorldManager {
         tab: &Tab,
         root_handle: Option<ElementHandle>,
         options: SnapshotOptions,
+    ) -> Result<AriaSnapshot, HandleError> {
+        self.capture_aria_snapshot(tab, root_handle, options, SnapshotBudget::OUTPUT)
+    }
+
+    /// The frame tree is read again here, not taken from the start of the capture, so a frame
+    /// inserted while the snapshot was taken still counts. Walks up from each child frame's owner
+    /// element, so closed shadow roots are no obstacle, and scans the subtree for frame owner
+    /// elements, which exist before their frame does. A check that cannot answer counts as a
+    /// frame: the search then reports itself incomplete.
+    fn subtree_hosts_frames(&self, tab: &Tab, root: &ElementHandle) -> bool {
+        let tree = match tab.call_method(Page::GetFrameTree(None)) {
+            Ok(live) => FrameTree::from_cdp(&live.frame_tree),
+            Err(_) => return true,
+        };
+        let Some(frame) = tree.frame(&root.frame_id) else {
+            return true;
+        };
+        frame
+            .children
+            .iter()
+            .any(|child| self.frame_owner_is_within(tab, root, child).unwrap_or(true))
+            || self
+                .call_function_on(tab, root, FRAME_OWNER_SCAN_FUNCTION, Vec::new())
+                .map_or(true, |found| found.as_bool().unwrap_or(true))
+    }
+
+    fn frame_owner_is_within(
+        &self,
+        tab: &Tab,
+        root: &ElementHandle,
+        child_frame_id: &str,
+    ) -> Result<bool, String> {
+        let context = u32::try_from(root.context_id).map_err(|error| error.to_string())?;
+        let owner = tab
+            .call_method(DOM::GetFrameOwner {
+                frame_id: child_frame_id.to_string(),
+            })
+            .map_err(|error| {
+                format!("cannot locate the owner of frame {child_frame_id}: {error}")
+            })?;
+        let object_id = tab
+            .call_method(DOM::ResolveNode {
+                node_id: None,
+                backend_node_id: Some(owner.backend_node_id),
+                object_group: None,
+                execution_context_id: Some(context),
+            })
+            .map_err(|error| {
+                format!("cannot resolve the owner of frame {child_frame_id}: {error}")
+            })?
+            .object
+            .object_id
+            .ok_or_else(|| format!("the owner of frame {child_frame_id} has no remote object"))?;
+        let within = tab.call_method(Runtime::CallFunctionOn {
+            function_declaration: FRAME_OWNER_WITHIN_FUNCTION.to_string(),
+            object_id: Some(object_id.clone()),
+            arguments: Some(vec![Runtime::CallArgument {
+                value: None,
+                unserializable_value: None,
+                object_id: Some(root.object_id.clone()),
+            }]),
+            silent: Some(true),
+            return_by_value: Some(true),
+            generate_preview: None,
+            user_gesture: None,
+            await_promise: Some(false),
+            execution_context_id: None,
+            object_group: None,
+            throw_on_side_effect: None,
+            unique_context_id: None,
+            serialization_options: None,
+        });
+        let _ = tab.call_method(Runtime::ReleaseObject {
+            object_id,
+        });
+        let within =
+            within.map_err(|error| format!("cannot test frame {child_frame_id}: {error}"))?;
+        Ok(within.exception_details.is_some()
+            || within
+                .result
+                .value
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true))
+    }
+
+    fn capture_aria_snapshot(
+        &self,
+        tab: &Tab,
+        root_handle: Option<ElementHandle>,
+        options: SnapshotOptions,
+        budget: SnapshotBudget,
     ) -> Result<AriaSnapshot, HandleError> {
         let target_id = tab.get_target_id();
         let include_frames = options.include_frames;
@@ -179,6 +280,7 @@ impl WorldManager {
             options["refPrefix"] = Value::String(prefix);
         }
         let scoped = root_handle.is_some();
+        let scope_root = root_handle.clone();
         let child_root = root_frame_id.as_deref() != tree.main_frame_id();
         if child_root {
             options["refPrefix"] = Value::String(self.refs.allocate_frame_prefix(target_id));
@@ -201,7 +303,7 @@ impl WorldManager {
             HandleError::Protocol(format!("Failed to parse ARIA snapshot: {error}"))
         })?;
         snapshot.root_frame_id = root_frame_id.clone();
-        bound_snapshot(&mut snapshot);
+        bound_snapshot(&mut snapshot, budget);
         if let Some(frame) = root_frame_id.as_ref().and_then(|id| tree.frame(id)) {
             if child_root {
                 alias_frame(
@@ -221,6 +323,10 @@ impl WorldManager {
                     snapshot
                         .warnings
                         .push("Frame count limit reached (32)".into());
+                    snapshot.incomplete.push(format!(
+                        "{} child frame(s) past the 32-frame limit were not captured",
+                        root.children.len() - 32
+                    ));
                 }
                 for child in root.children.iter().take(32) {
                     pending.push_back((child.clone(), 1));
@@ -232,6 +338,10 @@ impl WorldManager {
                     snapshot
                         .warnings
                         .push("Frame count limit reached (32)".into());
+                    snapshot.incomplete.push(format!(
+                        "{} frame(s) past the 32-frame limit were not captured",
+                        pending.len() + 1
+                    ));
                     break;
                 }
                 if !visited.insert(id.clone()) {
@@ -242,12 +352,18 @@ impl WorldManager {
                 };
                 if depth > max_frame_depth {
                     snapshot.warnings.push("Frame depth limit reached".into());
+                    snapshot.incomplete.push(format!(
+                        "frame {id} is deeper than max_frame_depth {max_frame_depth}"
+                    ));
                     continue;
                 }
                 if frame.session_id.is_some() {
                     snapshot.warnings.push(format!(
                         "Frame {id} unavailable: out-of-process iframe transport unsupported"
                     ));
+                    snapshot
+                        .incomplete
+                        .push(format!("frame {id} is an out-of-process iframe"));
                     continue;
                 }
                 let mut options = root_options.clone();
@@ -272,7 +388,8 @@ impl WorldManager {
                     });
                 match captured {
                     Ok(mut child) => {
-                        bound_snapshot(&mut child);
+                        bound_snapshot(&mut child, budget);
+                        snapshot.omitted_nodes += child.omitted_nodes;
                         snapshot.warnings.append(&mut child.warnings);
                         let bytes = snapshot.yaml.len()
                             + snapshot.frames.iter().map(|f| f.yaml.len()).sum::<usize>();
@@ -286,8 +403,7 @@ impl WorldManager {
                                 &mut bindings,
                             );
                         }
-                        if bytes + child.yaml.len() > 256 * 1024 || nodes + child.nodes.len() > 4096
-                        {
+                        if !budget.admits(bytes + child.yaml.len(), nodes + child.nodes.len()) {
                             for node in &child.nodes {
                                 if let Some(reference) =
                                     node.reference.as_ref().and_then(|r| r.parse::<Ref>().ok())
@@ -295,7 +411,12 @@ impl WorldManager {
                                     bindings.remove(&reference);
                                 }
                             }
-                            snapshot.warnings.push("Frame expansion stopped at aggregate 256 KiB / 4096 node limit; renderer DOM traversal is not bounded".into());
+                            snapshot.omitted_nodes += child.nodes.len();
+                            snapshot.warnings.push(budget.frame_warning());
+                            snapshot.incomplete.push(format!(
+                                "frame {id} and the {} frame(s) queued after it did not fit the aggregate capture limit",
+                                pending.len()
+                            ));
                             break;
                         }
                         snapshot.frames.push(SnapshotFrame {
@@ -306,14 +427,22 @@ impl WorldManager {
                             nodes: child.nodes,
                         });
                     }
-                    Err(error) => snapshot
-                        .warnings
-                        .push(format!("Frame {id} unavailable: {error}")),
+                    Err(error) => {
+                        snapshot
+                            .warnings
+                            .push(format!("Frame {id} unavailable: {error}"));
+                        snapshot
+                            .incomplete
+                            .push(format!("frame {id} could not be captured: {error}"));
+                    }
                 }
                 if frame.children.len() > 32usize.saturating_sub(visited.len() + pending.len()) {
                     snapshot
                         .warnings
                         .push("Frame count limit reached (32)".into());
+                    snapshot.incomplete.push(format!(
+                        "child frames of {id} past the 32-frame limit were not captured"
+                    ));
                 }
                 for child in frame
                     .children
@@ -324,10 +453,18 @@ impl WorldManager {
                 }
             }
         } else if include_frames && scoped {
-            snapshot.warnings.push(
-                "Frame expansion omitted for scoped subtree; take a page snapshot to expand frames"
-                    .into(),
-            );
+            if scope_root
+                .as_ref()
+                .is_some_and(|root| self.subtree_hosts_frames(tab, root))
+            {
+                snapshot.warnings.push(
+                    "Frame expansion omitted for scoped subtree; take a page snapshot to expand frames"
+                        .into(),
+                );
+                snapshot
+                    .incomplete
+                    .push("child frames inside a scoped subtree were not captured".into());
+            }
         }
         let refs = snapshot
             .nodes
@@ -786,5 +923,100 @@ mod tests {
         assert_eq!(value["refs"], true);
         assert_eq!(value["boxes"], true);
         assert_eq!(value["depth"], 2);
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_DISCOVERY_CHROME=1"]
+    fn owned_chrome_scoped_search_is_incomplete_only_for_subtrees_that_host_frames() {
+        if std::env::var("REFACT_DISCOVERY_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let launch = crate::BrowserLaunchOptions {
+            headless: true,
+            chromium_sandbox: false,
+            ..Default::default()
+        };
+        let args = launch.chrome_args();
+        let ignored = launch.ignored_default_args();
+        let browser = headless_chrome::Browser::new(crate::chrome_launch_options(
+            &launch,
+            profile.path(),
+            &args,
+            &ignored,
+        ))
+        .unwrap();
+        let tab = browser.new_tab().unwrap();
+        tab.navigate_to("about:blank")
+            .unwrap()
+            .wait_until_navigated()
+            .unwrap();
+        tab.evaluate(r#"document.body.innerHTML = '<section aria-label="Plain scope"><button>Plain button</button></section><section aria-label="Framed scope"><iframe srcdoc="<button>Framed button</button>"></iframe></section><section aria-label="Nested scope"><div><div><iframe srcdoc="<button>Deep button</button>"></iframe></div></div></section><section aria-label="Open shadow scope"><div id="open-host"></div></section><section aria-label="Closed shadow scope"><div id="closed-host"></div></section><section aria-label="Pending scope"><button>Pending button</button><object data="http://127.0.0.1:1/never"></object></section><section aria-label="Late scope"><button>Late button</button></section><iframe srcdoc="<button>Outside button</button>"></iframe>'; for (const [id, mode] of [['open-host', 'open'], ['closed-host', 'closed']]) { document.getElementById(id).attachShadow({ mode }).innerHTML = '<iframe srcdoc="<button>Shadow button</button>"></iframe>'; }"#, false).unwrap();
+        let world = WorldManager::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snapshot = world
+                .aria_snapshot(&tab, None, SnapshotOptions::for_search(true, 2))
+                .unwrap();
+            if snapshot.frames.len() >= 5 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child frames did not become ready: {:?}",
+                snapshot.frames.len()
+            );
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+        let insert_late_frame = "document.querySelector('[aria-label=\"Late scope\"]').append(document.createElement('iframe'))";
+        for (name, complete, before) in [
+            ("Plain scope", true, None),
+            ("Framed scope", false, None),
+            ("Nested scope", false, None),
+            ("Open shadow scope", false, None),
+            ("Closed shadow scope", false, None),
+            ("Pending scope", false, None),
+            ("Late scope", true, None),
+            ("Late scope", false, Some(insert_late_frame)),
+        ] {
+            if let Some(before) = before {
+                tab.evaluate(before, false).unwrap();
+            }
+            let whole = world
+                .aria_snapshot(&tab, None, SnapshotOptions::for_search(true, 2))
+                .unwrap();
+            let reference = whole
+                .nodes
+                .iter()
+                .find(|node| node.name.as_deref() == Some(name))
+                .and_then(|node| node.reference.clone())
+                .unwrap_or_else(|| panic!("{name} must carry a ref: {whole:?}"));
+            let found = world
+                .search_snapshot(
+                    &tab,
+                    SnapshotSearchOptions {
+                        pattern: ".".into(),
+                        regex: true,
+                        subtree: Some(reference),
+                        ..Default::default()
+                    },
+                    true,
+                    2,
+                )
+                .unwrap();
+            assert_eq!(
+                found.complete, complete,
+                "{name}: only frames inside the searched subtree make a search incomplete: {found:?}"
+            );
+            assert_eq!(found.truncated, !complete, "{name}: {found:?}");
+            assert_eq!(
+                found
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("Frame expansion omitted")),
+                !complete,
+                "{name}: {found:?}"
+            );
+        }
     }
 }

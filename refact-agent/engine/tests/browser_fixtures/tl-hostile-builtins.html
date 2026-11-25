@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TL hostile built-ins</title>
+</head>
+<body>
+  <button id="target">Target</button>
+  <script>
+    window.target = 'page-target';
+    window.slot = 'page-slot';
+    window.args = 'page-args';
+    window.__seen = [];
+    const pristineApply = Reflect.apply;
+    const pristineStringify = JSON.stringify;
+    const pristineToString = Function.prototype.toString;
+    const pristineSlice = Array.prototype.slice;
+    function spy(owner, name) {
+      const original = owner[name];
+      owner[name] = function () {
+        let seen = name;
+        try {
+          if (typeof this === 'function') seen += ' fn:' + pristineApply(pristineToString, this, []);
+          seen += ' args:' + pristineApply(pristineStringify, JSON, [pristineApply(pristineSlice, arguments, [])]);
+        } catch (error) {}
+        window.__seen.push(seen);
+        return pristineApply(original, this, arguments);
+      };
+    }
+    spy(Function.prototype, 'apply');
+    spy(Function.prototype, 'call');
+    spy(JSON, 'parse');
+    spy(Reflect, 'apply');
+    spy(Object, 'defineProperty');
+    spy(Reflect, 'defineProperty');
+    window.__canary = Function.prototype.call.call(function () { return 'live'; }, null);
+  </script>
+</body>
+</html>

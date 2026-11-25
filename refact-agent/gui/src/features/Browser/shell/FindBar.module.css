@@ -1,0 +1,60 @@
+.bar {
+  justify-self: end;
+  margin-block-start: var(--rf-space-2);
+  margin-inline-end: var(--rf-space-2);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(5, auto);
+  align-items: center;
+  gap: var(--rf-space-1);
+  width: min(var(--rf-overlay-popover-max), calc(100% - 2 * var(--rf-space-2)));
+  min-width: 0;
+  padding: var(--rf-space-1);
+  border-radius: var(--rf-radius-card);
+  pointer-events: auto;
+}
+
+.field {
+  min-width: 0;
+  height: var(--rf-control-h-sm);
+  padding-inline: var(--rf-space-1);
+}
+
+.count {
+  min-width: 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.options {
+  display: flex;
+  min-width: 0;
+  gap: var(--rf-space-1);
+}
+
+.options button[aria-pressed="true"] {
+  color: var(--rf-color-accent);
+  background: var(--rf-color-accent-soft);
+}
+
+.more {
+  display: none;
+}
+
+.error {
+  grid-column: 1 / -1;
+  min-width: 0;
+  color: var(--rf-color-danger);
+}
+
+@container browser-shell (max-width: 359px) {
+  .options {
+    display: none;
+  }
+
+  .more {
+    display: block;
+    min-width: 0;
+  }
+}

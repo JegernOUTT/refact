@@ -51,6 +51,7 @@ impl std::error::Error for PolicyError {}
 struct PrefixedPattern {
     pattern: Pattern,
     literal_end: usize,
+    required: Option<&'static str>,
 }
 
 impl PrefixedPattern {
@@ -62,13 +63,21 @@ impl PrefixedPattern {
         Self {
             pattern,
             literal_end,
+            required: None,
         }
+    }
+
+    fn requiring(mut self, required: &'static str) -> Self {
+        self.required = Some(required);
+        self
     }
 
     fn matches(&self, candidate: &str) -> bool {
         #[cfg(test)]
         count_work(2);
-        candidate.starts_with(&self.pattern.as_str()[..self.literal_end])
+        self.required
+            .is_none_or(|required| candidate.contains(required))
+            && candidate.starts_with(&self.pattern.as_str()[..self.literal_end])
             && self.pattern.matches(candidate)
     }
 }
@@ -232,19 +241,21 @@ fn canonical_pattern_aliases(pattern: &str) -> Vec<String> {
 
 impl PrivacyPolicy {
     pub fn compile(&self) -> Result<CompiledPolicy, PolicyError> {
-        let mut zones =
-            Vec::with_capacity(self.zones.len() + usize::from(!self.blocked.is_empty()) + 1);
-        if !self.blocked.is_empty() {
-            zones.push(CompiledZone {
-                zone: Zone {
-                    name: "blocked".to_string(),
-                    patterns: self.blocked.clone(),
-                    send_to: Vec::new(),
-                    on_shell_read: ShellBehavior::Deny,
-                },
-                patterns: compile_zone_patterns(&self.blocked)?,
-            });
-        }
+        let mut zones = Vec::with_capacity(self.zones.len() + 2);
+        let mut blocked = compile_patterns(&crate::builtin::deny_patterns())?
+            .into_iter()
+            .map(|pattern| PrefixedPattern::new(pattern).requiring(crate::builtin::PROFILES_DIR))
+            .collect::<Vec<_>>();
+        blocked.extend(compile_zone_patterns(&self.blocked)?);
+        zones.push(CompiledZone {
+            zone: Zone {
+                name: "blocked".to_string(),
+                patterns: self.blocked.clone(),
+                send_to: Vec::new(),
+                on_shell_read: ShellBehavior::Deny,
+            },
+            patterns: blocked,
+        });
 
         for zone in &self.zones {
             if zone.name.starts_with("effective:") || zone.name.contains('+') {
@@ -886,12 +897,17 @@ mod tests {
             assert_eq!(counts[0], repeats, "every path is freshly canonicalized");
             work.push(counts);
         }
-        assert_eq!(work[0][2], 6);
+        let probes = 2 * (crate::builtin::deny_patterns().len() + 3);
+        assert_eq!(work[0][2], probes);
         assert_eq!(
-            work[1][2], 300,
+            work[1][2],
+            50 * probes,
             "no mid-call reset rescues first saturation"
         );
-        assert_eq!(work[2][2], 6, "next record recovers bounded lexical reuse");
+        assert_eq!(
+            work[2][2], probes,
+            "next record recovers bounded lexical reuse"
+        );
         assert_eq!(work[2][1], 1);
     }
 

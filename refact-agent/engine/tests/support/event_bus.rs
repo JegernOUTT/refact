@@ -77,6 +77,7 @@ impl TestBus {
                 topic: *topic,
                 scope: scope.clone(),
                 cursor: None,
+                credits: None,
             })
             .collect();
         let keys = replace.iter().map(Interest::key).collect();

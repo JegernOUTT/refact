@@ -55,7 +55,7 @@ use crate::util;
 
 use crate::types::{Bounds, CurrentBounds, PrintToPdfOptions, RemoteError};
 
-use super::transport::{PendingTargetCall, SessionId, Transport};
+use super::transport::{PendingTargetCall, SessionId, TargetCallPoll, Transport};
 use std::thread::sleep;
 
 pub mod dialog;
@@ -125,6 +125,105 @@ where
 
 type RequestIntercept = dyn RequestInterceptor + Send + Sync;
 
+pub type AuthRequiredHook = dyn Fn(&Fetch::events::AuthRequiredEvent, &AuthChallengeResponse) -> Option<AuthChallengeResponse>
+    + Send
+    + Sync;
+
+const CREDENTIAL_MEMORY: usize = 256;
+const PAUSED_REPLIES_IN_FLIGHT: usize = 256;
+
+enum PausedReply {
+    Continue(PendingTargetCall<ContinueRequest>),
+    Fulfill(PendingTargetCall<FulfillRequest>),
+    Fail(PendingTargetCall<FailRequest>),
+}
+
+impl PausedReply {
+    fn send(
+        transport: &Transport,
+        session_id: &SessionId,
+        request_id: String,
+        decision: RequestPausedDecision,
+    ) -> Result<Self> {
+        match decision {
+            RequestPausedDecision::Continue(request) => transport
+                .send_method_on_target(
+                    session_id,
+                    request.unwrap_or(ContinueRequest {
+                        request_id,
+                        url: None,
+                        method: None,
+                        post_data: None,
+                        headers: None,
+                        intercept_response: None,
+                    }),
+                )
+                .map(Self::Continue),
+            RequestPausedDecision::Fulfill(request) => transport
+                .send_method_on_target(session_id, request)
+                .map(Self::Fulfill),
+            RequestPausedDecision::Fail(request) => transport
+                .send_method_on_target(session_id, request)
+                .map(Self::Fail),
+        }
+    }
+
+    fn poll(self) -> Result<Option<Self>> {
+        fn step<C: Method>(
+            call: PendingTargetCall<C>,
+            wrap: fn(PendingTargetCall<C>) -> PausedReply,
+        ) -> Result<Option<PausedReply>> {
+            match call.poll() {
+                TargetCallPoll::Pending(call) => Ok(Some(wrap(call))),
+                TargetCallPoll::Settled(result) => result.map(|_| None),
+            }
+        }
+        match self {
+            Self::Continue(call) => step(call, Self::Continue),
+            Self::Fulfill(call) => step(call, Self::Fulfill),
+            Self::Fail(call) => step(call, Self::Fail),
+        }
+    }
+}
+
+fn settle_paused_replies(in_flight: &mut std::collections::VecDeque<PausedReply>) {
+    while let Some(reply) = in_flight.pop_front() {
+        match reply.poll() {
+            Ok(Some(reply)) => {
+                in_flight.push_front(reply);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => warn!("A paused request could not be resumed: {error}"),
+        }
+    }
+    while in_flight.len() > PAUSED_REPLIES_IN_FLIGHT {
+        in_flight.pop_front();
+    }
+}
+
+fn answer_once(
+    credentialed: &mut std::collections::VecDeque<String>,
+    request_id: &str,
+    configured: AuthChallengeResponse,
+) -> AuthChallengeResponse {
+    if configured.response != Fetch::AuthChallengeResponseResponse::ProvideCredentials {
+        return configured;
+    }
+    if credentialed.iter().any(|id| id == request_id) {
+        return AuthChallengeResponse {
+            response: Fetch::AuthChallengeResponseResponse::CancelAuth,
+            username: None,
+            password: None,
+        };
+    }
+    if credentialed.len() == CREDENTIAL_MEMORY {
+        credentialed.pop_front();
+    }
+    credentialed.push_back(request_id.to_owned());
+    configured
+}
+
 pub trait EventListener<T> {
     fn on_event(&self, event: &T);
 }
@@ -149,6 +248,8 @@ pub type SafeBinding = dyn Binding + Send + Sync;
 
 pub type FunctionBinding = HashMap<String, Arc<SafeBinding>>;
 
+pub type ChildEventListener = dyn Fn(&str, &Event) + Send + Sync;
+
 // type SyncSendEvent = dyn EventListener<Event> + Send + Sync;
 
 /// A handle to a single page. Exposes methods for simulating user actions (clicking,
@@ -163,9 +264,11 @@ pub struct Tab {
     response_handler: Arc<Mutex<HashMap<String, ResponseHandler>>>,
     loading_failed_handler: Arc<Mutex<HashMap<String, LoadingFailedHandler>>>,
     auth_handler: Arc<Mutex<AuthChallengeResponse>>,
+    auth_hook: Arc<Mutex<Option<Arc<AuthRequiredHook>>>>,
     default_timeout: Arc<RwLock<Duration>>,
     page_bindings: Arc<Mutex<FunctionBinding>>,
     event_listeners: Arc<Mutex<Vec<Arc<SyncSendEvent>>>>,
+    child_event_listener: Arc<Mutex<Option<Arc<ChildEventListener>>>>,
     slow_motion_multiplier: Arc<RwLock<f64>>, // there's no AtomicF64, otherwise would use that
 }
 
@@ -243,8 +346,10 @@ impl Tab {
                 username: None,
                 password: None,
             })),
+            auth_hook: Arc::new(Mutex::new(None)),
             default_timeout: Arc::new(RwLock::new(Duration::from_secs(20))),
             event_listeners: Arc::new(Mutex::new(Vec::new())),
+            child_event_listener: Arc::new(Mutex::new(None)),
             slow_motion_multiplier: Arc::new(RwLock::new(0.0)),
         };
 
@@ -318,20 +423,32 @@ impl Tab {
         let transport: Arc<Transport> = Arc::clone(&self.transport);
         let incoming_events_rx = self
             .transport
-            .listen_to_target_events(self.session_id.clone());
+            .listen_to_routed_target_events(self.session_id.clone());
         let navigating = Arc::clone(&self.navigating);
         let interceptor_mutex = Arc::clone(&self.request_interceptor);
         let response_handler_mutex = self.response_handler.clone();
         let loading_failed_handler_mutex = self.loading_failed_handler.clone();
         let auth_handler_mutex = self.auth_handler.clone();
+        let auth_hook_mutex = self.auth_hook.clone();
+        let mut credentialed = std::collections::VecDeque::new();
         let session_id = self.session_id.clone();
         let listeners_mutex = Arc::clone(&self.event_listeners);
+        let child_listener = Arc::clone(&self.child_event_listener);
 
         let bindings_mutex = Arc::clone(&self.page_bindings);
         let received_event_params = Arc::new(Mutex::new(HashMap::new()));
 
         thread::spawn(move || {
-            for event in incoming_events_rx {
+            let mut in_flight = std::collections::VecDeque::new();
+            for incoming in incoming_events_rx {
+                let event = incoming.event;
+                if let Some(session) = incoming.session_id {
+                    let callback = child_listener.lock().unwrap().clone();
+                    if let Some(callback) = callback {
+                        callback(&session, &event);
+                    }
+                    continue;
+                }
                 let listeners = listeners_mutex.lock().unwrap();
                 listeners.iter().for_each(|listener| {
                     listener.on_event(&event);
@@ -368,50 +485,38 @@ impl Tab {
                             session_id.clone(),
                             event.clone(),
                         );
-                        let result = match decision {
-                            RequestPausedDecision::Continue(continue_request) => {
-                                if let Some(continue_request) = continue_request {
-                                    transport
-                                        .call_method_on_target(session_id.clone(), continue_request)
-                                        .map(|_| ())
-                                } else {
-                                    transport
-                                        .call_method_on_target(
-                                            session_id.clone(),
-                                            ContinueRequest {
-                                                request_id: event.params.request_id,
-                                                url: None,
-                                                method: None,
-                                                post_data: None,
-                                                headers: None,
-                                                intercept_response: None,
-                                            },
-                                        )
-                                        .map(|_| ())
-                                }
-                            }
-                            RequestPausedDecision::Fulfill(fulfill_request) => transport
-                                .call_method_on_target(session_id.clone(), fulfill_request)
-                                .map(|_| ()),
-                            RequestPausedDecision::Fail(fail_request) => transport
-                                .call_method_on_target(session_id.clone(), fail_request)
-                                .map(|_| ()),
-                        };
-                        if result.is_err() {
-                            warn!("Tried to handle request after connection was closed");
+                        match PausedReply::send(
+                            &transport,
+                            &session_id,
+                            event.params.request_id,
+                            decision,
+                        ) {
+                            Ok(reply) => in_flight.push_back(reply),
+                            Err(_) => warn!("Tried to handle request after connection was closed"),
                         }
                     }
                     Event::FetchAuthRequired(event) => {
-                        let auth_challenge_response = auth_handler_mutex.lock().unwrap().clone();
-
-                        let request_id = event.params.request_id;
-                        let method = ContinueWithAuth {
-                            request_id,
-                            auth_challenge_response,
+                        let configured = auth_handler_mutex.lock().unwrap().clone();
+                        let hook = auth_hook_mutex.lock().unwrap().clone();
+                        let decision = match hook {
+                            Some(hook) => hook(&event, &configured),
+                            None => Some(answer_once(
+                                &mut credentialed,
+                                &event.params.request_id,
+                                configured,
+                            )),
                         };
-                        let result = transport.call_method_on_target(session_id.clone(), method);
-                        if result.is_err() {
-                            warn!("Tried to handle request after connection was closed");
+                        if let Some(auth_challenge_response) = decision {
+                            let request_id = event.params.request_id;
+                            let method = ContinueWithAuth {
+                                request_id,
+                                auth_challenge_response,
+                            };
+                            let result =
+                                transport.call_method_on_target(session_id.clone(), method);
+                            if result.is_err() {
+                                warn!("Tried to handle request after connection was closed");
+                            }
                         }
                     }
                     Event::NetworkResponseReceived(ev) => {
@@ -464,6 +569,7 @@ impl Tab {
                         );
                     }
                 }
+                settle_paused_replies(&mut in_flight);
             }
             info!("finished tab's event handling loop");
         });
@@ -535,6 +641,18 @@ impl Tab {
             result_string.chars().take(70).collect::<String>()
         );
         result
+    }
+
+    pub fn set_child_event_listener(&self, listener: Arc<ChildEventListener>) {
+        *self.child_event_listener.lock().unwrap() = Some(listener);
+    }
+
+    pub fn call_method_on_child<C>(&self, child: &str, method: C) -> Result<C::ReturnObject>
+    where
+        C: Method + serde::Serialize,
+    {
+        self.transport
+            .call_method_on_child(self.session_id.clone(), child, method)
     }
 
     pub fn is_transport_open(&self) -> bool {
@@ -1307,6 +1425,10 @@ impl Tab {
         Ok(())
     }
 
+    pub fn set_auth_required_hook(&self, hook: Option<Arc<AuthRequiredHook>>) {
+        *self.auth_hook.lock().unwrap() = hook;
+    }
+
     pub fn authenticate(
         &self,
         username: Option<String>,
@@ -1923,5 +2045,274 @@ impl Tab {
     /// Get the handle of the dialog opened in this tab.
     pub fn get_dialog(&self) -> Dialog {
         Dialog::new(self.session_id.clone(), self.transport.clone())
+    }
+}
+
+#[cfg(test)]
+mod auth_hook_tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    struct Fake {
+        tab: Tab,
+        emit: mpsc::Sender<Value>,
+        auth: mpsc::Receiver<Value>,
+        continued: mpsc::Receiver<Value>,
+    }
+
+    fn challenge(request_id: &str) -> Value {
+        json!({"method": "Fetch.authRequired", "params": {
+            "requestId": request_id,
+            "request": {"url": "http://127.0.0.1/secret", "method": "GET", "headers": {},
+                        "initialPriority": "VeryHigh", "referrerPolicy": "no-referrer"},
+            "frameId": "T1",
+            "resourceType": "Document",
+            "authChallenge": {"source": "Server", "origin": "http://127.0.0.1",
+                              "scheme": "basic", "realm": "fixture"}
+        }})
+    }
+
+    fn paused(request_id: &str) -> Value {
+        json!({"method": "Fetch.requestPaused", "params": {
+            "requestId": request_id,
+            "request": {"url": "http://127.0.0.1/image", "method": "GET", "headers": {},
+                        "initialPriority": "Low", "referrerPolicy": "no-referrer"},
+            "frameId": "T1",
+            "resourceType": "Image"
+        }})
+    }
+
+    fn fake(hold_continues: usize) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "ws://{}/devtools/browser/fake",
+            listener.local_addr().unwrap()
+        );
+        let (emit, events) = mpsc::channel::<Value>();
+        let (replied, auth) = mpsc::channel::<Value>();
+        let (continued_tx, continued) = mpsc::channel::<Value>();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let mut held_continues = 0;
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let from_target = |message: Value| {
+                json!({"method": "Target.receivedMessageFromTarget", "params": {
+                    "sessionId": "S1", "targetId": "T1", "message": message.to_string()
+                }})
+                .to_string()
+            };
+            loop {
+                while let Ok(event) = events.try_recv() {
+                    if ws
+                        .send(tungstenite::Message::text(from_target(event)))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let call: Value = match ws.read() {
+                    Ok(tungstenite::Message::Text(text)) => serde_json::from_str(&text).unwrap(),
+                    Ok(_) => continue,
+                    Err(tungstenite::Error::Io(error))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let mut outgoing = vec![];
+                match call["method"].as_str() {
+                    Some("Target.attachToTarget") => {
+                        outgoing.push(
+                            json!({"id": call["id"], "result": {"sessionId": "S1"}}).to_string(),
+                        );
+                    }
+                    Some("Target.sendMessageToTarget") => {
+                        let inner: Value =
+                            serde_json::from_str(call["params"]["message"].as_str().unwrap())
+                                .unwrap();
+                        let answers = [
+                            json!({"id": call["id"], "result": {}}).to_string(),
+                            from_target(json!({"id": inner["id"], "result": {}})),
+                        ];
+                        match inner["method"].as_str() {
+                            Some("Fetch.continueWithAuth") => {
+                                replied.send(inner["params"].clone()).unwrap();
+                            }
+                            Some("Fetch.continueRequest") => {
+                                continued_tx.send(inner["params"].clone()).unwrap();
+                                if held_continues < hold_continues {
+                                    held.extend(answers);
+                                    held_continues += 1;
+                                    if held_continues == hold_continues {
+                                        outgoing.append(&mut held);
+                                    }
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                        outgoing.extend(answers);
+                    }
+                    _ => outgoing.push(json!({"id": call["id"], "result": {}}).to_string()),
+                }
+                for message in outgoing {
+                    if ws.send(tungstenite::Message::text(message)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let transport = Arc::new(
+            Transport::new(url.parse().unwrap(), None, Duration::from_secs(30), None).unwrap(),
+        );
+        let tab = Tab::new(
+            TargetInfo {
+                target_id: "T1".into(),
+                Type: "page".into(),
+                title: String::new(),
+                url: "about:blank".into(),
+                attached: true,
+                opener_id: None,
+                can_access_opener: false,
+                opener_frame_id: None,
+                parent_frame_id: None,
+                browser_context_id: None,
+                subtype: None,
+            },
+            transport,
+        )
+        .unwrap();
+        Fake {
+            tab,
+            emit,
+            auth,
+            continued,
+        }
+    }
+
+    fn reply(replies: &mpsc::Receiver<Value>) -> Value {
+        replies.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    #[test]
+    fn auth_challenges_get_the_configured_reply_unless_a_hook_decides() {
+        let Fake {
+            tab,
+            emit,
+            auth: replies,
+            ..
+        } = fake(0);
+        emit.send(challenge("default")).unwrap();
+        assert_eq!(
+            reply(&replies),
+            json!({"requestId": "default", "authChallengeResponse": {"response": "Default"}})
+        );
+
+        tab.authenticate(Some("agent".into()), Some("pw".into()))
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let observed = seen.clone();
+        tab.set_auth_required_hook(Some(Arc::new(
+            move |event: &Fetch::events::AuthRequiredEvent, configured: &AuthChallengeResponse| {
+                observed.lock().unwrap().push(configured.response.clone());
+                match event.params.request_id.as_str() {
+                    "held" => None,
+                    "configured" => Some(configured.clone()),
+                    _ => Some(AuthChallengeResponse {
+                        response: Fetch::AuthChallengeResponseResponse::CancelAuth,
+                        username: None,
+                        password: None,
+                    }),
+                }
+            },
+        )));
+        emit.send(challenge("held")).unwrap();
+        emit.send(challenge("cancel")).unwrap();
+        assert_eq!(
+            reply(&replies),
+            json!({"requestId": "cancel", "authChallengeResponse": {"response": "CancelAuth"}}),
+            "a held challenge gets no reply"
+        );
+        emit.send(challenge("configured")).unwrap();
+        assert_eq!(
+            reply(&replies),
+            json!({"requestId": "configured", "authChallengeResponse": {
+                "response": "ProvideCredentials", "username": "agent", "password": "pw"
+            }})
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Fetch::AuthChallengeResponseResponse::ProvideCredentials; 3],
+            "the hook sees the configured agent credentials"
+        );
+
+        tab.set_auth_required_hook(None);
+        emit.send(challenge("restored")).unwrap();
+        assert_eq!(reply(&replies)["requestId"], "restored");
+        assert!(replies.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn configured_credentials_answer_one_request_once_then_cancel() {
+        let Fake {
+            tab,
+            emit,
+            auth: replies,
+            ..
+        } = fake(0);
+        tab.authenticate(Some("agent".into()), Some("wrong".into()))
+            .unwrap();
+        let provided = |id: &str| {
+            json!({"requestId": id, "authChallengeResponse": {
+                "response": "ProvideCredentials", "username": "agent", "password": "wrong"
+            }})
+        };
+        emit.send(challenge("first")).unwrap();
+        assert_eq!(reply(&replies), provided("first"));
+        emit.send(challenge("first")).unwrap();
+        assert_eq!(
+            reply(&replies),
+            json!({"requestId": "first", "authChallengeResponse": {"response": "CancelAuth"}}),
+            "rejected credentials are not sent again for the same request"
+        );
+        emit.send(challenge("second")).unwrap();
+        assert_eq!(reply(&replies), provided("second"));
+        emit.send(challenge("second")).unwrap();
+        assert_eq!(
+            reply(&replies)["authChallengeResponse"]["response"],
+            "CancelAuth"
+        );
+    }
+
+    #[test]
+    fn paused_requests_are_continued_without_waiting_for_each_reply() {
+        let fake = fake(3);
+        for id in ["one", "two", "three"] {
+            fake.emit.send(paused(id)).unwrap();
+        }
+        let continued = (0..3)
+            .map(|_| {
+                fake.continued
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("each paused request is continued before the earlier replies arrive")
+                    ["requestId"]
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(continued, [json!("one"), json!("two"), json!("three")]);
+        drop(fake.tab);
     }
 }

@@ -60,6 +60,36 @@ pub struct KeyEventPayload {
     pub commands: Option<Vec<String>>,
 }
 
+impl KeyEventPayload {
+    pub fn apply_ui_metadata(
+        &mut self,
+        code: Option<&str>,
+        location: Option<u32>,
+        auto_repeat: Option<bool>,
+        commands: Option<Vec<String>>,
+    ) {
+        if let Some(code) = code {
+            self.code = code.to_owned();
+        }
+        if let Some(location) = location {
+            self.location = if location == KEYPAD_LOCATION {
+                0
+            } else {
+                location
+            };
+            self.is_keypad = Some(location == KEYPAD_LOCATION);
+        }
+        if self.event_type != KeyEventType::KeyUp {
+            if auto_repeat.is_some() {
+                self.auto_repeat = auto_repeat;
+            }
+            if commands.is_some() {
+                self.commands = commands;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyboardDispatch {
     Key(KeyEventPayload),

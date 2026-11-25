@@ -95,6 +95,7 @@ import { isPointerDragHost } from "./ChatPanes/pointerDrag";
 import { PointerDragGhost } from "./ChatPanes/PointerDragGhost";
 import { selectSurface } from "./Config/configSlice";
 import { DaemonDashboardShell } from "./DaemonDashboard";
+import { BuildMismatchBanner } from "../components/BuildMismatchBanner";
 
 const STARTUP_SPLASH_DEADLINE_MS = 12_000;
 const APP_ACCESS_LOSS_GRACE_MS = 3_000;
@@ -749,6 +750,7 @@ export const App = () => {
     <BuddyErrorBoundary>
       <Provider store={store}>
         <Theme>
+          <BuildMismatchBanner />
           <AbortControllerProvider>
             <BuddyErrorBoundary showThreadReportPanel>
               <InnerApp />

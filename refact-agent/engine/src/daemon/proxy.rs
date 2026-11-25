@@ -25,6 +25,25 @@ const PROXY_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
 const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const WORKER_FORWARD_HEADER: &str = "x-refact-worker-forward";
+pub(crate) const WORKER_FORWARD_ENV: &str = "REFACT_WORKER_FORWARD_TOKEN";
+static WORKER_FORWARD_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+pub(crate) fn read_worker_forward_token_at_startup() {
+    WORKER_FORWARD_TOKEN.get_or_init(|| {
+        let token = std::env::var(WORKER_FORWARD_ENV).ok();
+        std::env::remove_var(WORKER_FORWARD_ENV);
+        token
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    });
+}
+
+pub(crate) fn worker_forward_token_from_env() -> Option<&'static str> {
+    WORKER_FORWARD_TOKEN
+        .get()
+        .and_then(|token| token.as_deref())
+}
+
 const PROJECT_HEADER: &str = "x-refact-project-id";
 pub(crate) const RECOVERY_OPERATOR_HEADER: &str = "x-refact-owner-recovery-operator";
 struct RecoveryOperatorRequest {
@@ -149,7 +168,34 @@ async fn proxy_to_worker(
             json!({"error": "Voice command origin is not allowed"}),
         );
     }
-    let recovery = board_owner_recovery_endpoint(&worker_path);
+    let mut upstream = match parse_worker_url(&worker_path, request.uri().query()) {
+        Ok(url) => url,
+        Err(response) => return response,
+    };
+    let path = upstream.path();
+    if is_project_browser_path(path)
+        && !crate::http::routers::v1::v1_browser_project::shell::guard::daemon_host_trusted(
+            request.headers(),
+            super::server::listener_ip(&state.config),
+            || {
+                crate::daemon::auth::remote_authorized(
+                    &request,
+                    &super::server::auth_policy(&state),
+                )
+            },
+        )
+    {
+        let mut response = json_response(
+            StatusCode::FORBIDDEN,
+            json!({"detail": "Untrusted browser request Host", "code": "untrusted_caller"}),
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
+    let recovery = board_owner_recovery_endpoint(path);
     if recovery && !super::server::buddy_user_authorized(&state, request.headers()) {
         let mut response = json_response(
             StatusCode::UNAUTHORIZED,
@@ -205,8 +251,7 @@ async fn proxy_to_worker(
     if !cached_indexing_refresh {
         state.update_proxy_activity(&project_id).await;
     }
-    let use_stream_client =
-        !cached_indexing_refresh && is_sse_request(request.headers(), &worker_path);
+    let use_stream_client = !cached_indexing_refresh && is_sse_request(request.headers(), path);
     let guard = if use_stream_client {
         state.increment_live_proxy_stream(&project_id).await;
         Some(ProxyStreamGuard::new(state.clone(), project_id.clone()))
@@ -229,7 +274,7 @@ async fn proxy_to_worker(
     let body = if cached_indexing_refresh {
         hyper::body::Bytes::new()
     } else {
-        match limited_body_bytes(body, proxy_body_limit(&parts.method, &worker_path)).await {
+        match limited_body_bytes(body, proxy_body_limit(&parts.method, path)).await {
             Ok(body) => body,
             Err(response) => return response,
         }
@@ -240,11 +285,15 @@ async fn proxy_to_worker(
     } else {
         &state.proxy_client
     };
+    let recovery_operation = recovery.then(|| format!("{} {path}", parts.method));
+    upstream
+        .set_port(Some(worker.http_port))
+        .expect("HTTP URL has a port");
+    let forward_token = state.supervisor.worker_forward_token(&worker).await;
     let mut request = match worker_request(
         client,
         &project_id,
-        worker.http_port,
-        &worker_path,
+        upstream,
         &parts,
         body,
         if recovery {
@@ -256,8 +305,13 @@ async fn proxy_to_worker(
         Ok(request) => request,
         Err(response) => return response,
     };
-    let _operator_lease = if recovery {
-        let operation = format!("{} {worker_path}", parts.method);
+    if let Some(token) = forward_token {
+        let mut marker =
+            reqwest::header::HeaderValue::from_str(&token).expect("hex is a valid header");
+        marker.set_sensitive(true);
+        request = request.header(WORKER_FORWARD_HEADER, marker);
+    }
+    let _operator_lease = if let Some(operation) = recovery_operation {
         let Some(lease) = recovery_operator_lease(&state, project_id.clone(), operation) else {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -334,8 +388,7 @@ fn indexing_worker_unavailable() -> Response<Body> {
 fn worker_request(
     client: &reqwest::Client,
     project_id: &str,
-    port: u16,
-    worker_path: &str,
+    url: reqwest::Url,
     parts: &axum::http::request::Parts,
     body: hyper::body::Bytes,
     token: Option<&str>,
@@ -347,18 +400,8 @@ fn worker_request(
                 json!({"error": format!("invalid request method: {error}")}),
             )
         })?;
-    let url =
-        reqwest::Url::parse(&target_url(port, worker_path, parts.uri.query())).map_err(|_| {
-            json_response(
-                StatusCode::BAD_REQUEST,
-                json!({"error": "invalid worker request URL"}),
-            )
-        })?;
-    let protected = if board_owner_recovery_endpoint(url.path()) {
-        board_owner_recovery_endpoint(worker_path)
-    } else {
-        requires_worker_authorization(&method, url.path())
-    };
+    let protected = board_owner_recovery_endpoint(url.path())
+        || requires_worker_authorization(&method, url.path());
     let request = client
         .request(method, url)
         .headers(request_headers(&parts.headers, project_id))
@@ -410,24 +453,49 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
     }) {
         return true;
     }
-    if let Some((_, suffix)) = path.strip_prefix("/v1/chats/")
-        .and_then(|tail| tail.split_once("/tool-jobs/")) {
+    if let Some((_, suffix)) = path
+        .strip_prefix("/v1/chats/")
+        .and_then(|tail| tail.split_once("/tool-jobs/"))
+    {
         if let Some((job, action)) = suffix.split_once('/') {
-            if !job.is_empty() && matches!((method.as_str(), action), ("GET" | "HEAD", "result") | ("POST", "cancel")) {
+            if !job.is_empty()
+                && matches!(
+                    (method.as_str(), action),
+                    ("GET" | "HEAD", "result") | ("POST", "cancel")
+                )
+            {
                 return true;
             }
         }
     }
-    if method == reqwest::Method::POST && path.strip_prefix("/v1/providers/")
-        .and_then(|tail| tail.split_once('/')).is_some_and(|(provider, action)| !provider.is_empty()
-            && matches!(action, "oauth/start" | "oauth/exchange" | "oauth/logout")) {
+    if method == reqwest::Method::POST
+        && path
+            .strip_prefix("/v1/providers/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(provider, action)| {
+                !provider.is_empty()
+                    && matches!(action, "oauth/start" | "oauth/exchange" | "oauth/logout")
+            })
+    {
         return true;
     }
     if matches!(method.as_str(), "GET" | "HEAD") {
-        if let Some((task, rest)) = path.strip_prefix("/v1/task/").and_then(|tail| tail.split_once('/')) {
-            if !task.is_empty() && (matches!(rest, "memories" | "memories/facets") || rest.strip_prefix("documents/").is_some_and(|tail| {
-                !tail.is_empty() && (!tail.contains('/') || tail.strip_suffix("/history").is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
-            })) { return true; }
+        if let Some((task, rest)) = path
+            .strip_prefix("/v1/task/")
+            .and_then(|tail| tail.split_once('/'))
+        {
+            if !task.is_empty()
+                && (matches!(rest, "memories" | "memories/facets")
+                    || rest.strip_prefix("documents/").is_some_and(|tail| {
+                        !tail.is_empty()
+                            && (!tail.contains('/')
+                                || tail
+                                    .strip_suffix("/history")
+                                    .is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+                    }))
+            {
+                return true;
+            }
         }
     }
     match method.as_str() {
@@ -689,6 +757,49 @@ fn worker_v1_path(uri: &Uri) -> Option<String> {
     (tail == "v1" || tail.starts_with("v1/")).then(|| format!("/{tail}"))
 }
 
+fn parse_worker_url(raw_path: &str, query: Option<&str>) -> Result<reqwest::Url, Response<Body>> {
+    let invalid = || {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid worker request URL"}),
+        )
+    };
+    let url = reqwest::Url::parse(&target_url(0, raw_path, query)).map_err(|_| invalid())?;
+    let path = url.path();
+    if ambiguous_browser_path(path)
+        || (path != raw_path
+            && (board_owner_recovery_endpoint(raw_path) || board_owner_recovery_endpoint(path)))
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+fn is_project_browser_path(path: &str) -> bool {
+    path.starts_with("/v1/browser/project/")
+}
+
+fn ambiguous_browser_path(path: &str) -> bool {
+    if !path.contains('%') && !path.contains("//") {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+    let mut segments = Vec::new();
+    for segment in decoded.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    matches!(
+        segments.as_slice(),
+        ["v1", "browser", "project", ..] | ["v1", "gui", "subscribe"]
+    )
+}
+
 fn target_url(port: u16, path: &str, query: Option<&str>) -> String {
     match crate::daemon::auth::query_without_daemon_token(query) {
         Some(query) => format!("http://127.0.0.1:{port}{path}?{query}"),
@@ -721,7 +832,9 @@ fn is_sse_request(headers: &HeaderMap, path: &str) -> bool {
 
 fn path_is_streaming(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
-    path.ends_with("/subscribe") || path.ends_with("/chats/subscribe-many")
+    path.ends_with("/subscribe")
+        || path.ends_with("/chats/subscribe-many")
+        || path.ends_with("/browser/project/downloads/content")
 }
 
 fn request_headers(headers: &HeaderMap, project_id: &str) -> reqwest::header::HeaderMap {
@@ -731,7 +844,12 @@ fn request_headers(headers: &HeaderMap, project_id: &str) -> reqwest::header::He
         if should_strip_header(name.as_str(), &connection_tokens) {
             continue;
         }
-        if name == axum::http::header::AUTHORIZATION || name.as_str() == RECOVERY_OPERATOR_HEADER {
+        if name == axum::http::header::AUTHORIZATION
+            || matches!(
+                name.as_str(),
+                RECOVERY_OPERATOR_HEADER | WORKER_FORWARD_HEADER
+            )
+        {
             continue;
         }
         if name == COOKIE {
@@ -989,6 +1107,26 @@ mod tests {
     }
 
     #[test]
+    fn percent_encoded_paths_stay_unchanged_unless_they_spell_a_browser_route() {
+        for path in [
+            "/v1/echo/a%20b%2Fc%25d",
+            "/v1/echo/browser%2Fproject/x",
+            "/v1/echo/gui%2Fsubscribe",
+            "/v1/chats/%C3%A9/messages",
+        ] {
+            let url = parse_worker_url(path, None).unwrap_or_else(|_| panic!("{path} was refused"));
+            assert_eq!(url.path(), path);
+        }
+        for path in [
+            "/v1/browser%2Fproject/status",
+            "/v1/%67ui/subscribe",
+            "/v1/browser/project%2Fstatus",
+        ] {
+            assert!(parse_worker_url(path, None).is_err(), "{path} was accepted");
+        }
+    }
+
+    #[test]
     fn request_headers_strip_hop_by_hop_and_add_project_id() {
         let mut headers = HeaderMap::new();
         headers.insert(CONNECTION, HeaderValue::from_static("x-remove, keep-alive"));
@@ -1113,8 +1251,8 @@ mod tests {
                 let outgoing = worker_request(
                     &client,
                     "project",
-                    1234,
-                    &worker_path,
+                    reqwest::Url::parse(&target_url(1234, &worker_path, parts.uri.query()))
+                        .unwrap(),
                     &parts,
                     hyper::body::Bytes::new(),
                     token,
@@ -1180,8 +1318,7 @@ mod tests {
             let outgoing = worker_request(
                 &client,
                 "project",
-                1234,
-                &worker_path,
+                reqwest::Url::parse(&target_url(1234, &worker_path, parts.uri.query())).unwrap(),
                 &parts,
                 hyper::body::Bytes::new(),
                 token,
@@ -1216,7 +1353,8 @@ mod tests {
         let request = Request::builder()
             .method(Method::POST)
             .uri("/p/unknown-project/v1/browser/project/start")
-            .header(axum::http::header::ORIGIN, "http://devbox.lan:8488")
+            .header(axum::http::header::HOST, "127.0.0.1:8488")
+            .header(axum::http::header::ORIGIN, "http://127.0.0.1:8488")
             .body(Body::empty())
             .unwrap();
         let response = proxy_v1(

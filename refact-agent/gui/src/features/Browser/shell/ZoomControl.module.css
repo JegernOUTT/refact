@@ -1,0 +1,39 @@
+.trigger {
+  height: var(--rf-control-h-icon-sm);
+  min-width: 0;
+  padding: 0;
+}
+
+.trigger[data-hidden] {
+  width: 0;
+  visibility: hidden;
+}
+
+.panel {
+  min-width: 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-width: 0;
+  margin-block-start: var(--rf-space-2);
+}
+
+.percent {
+  font-variant-numeric: tabular-nums;
+}
+
+.reason {
+  margin-block-start: var(--rf-space-2);
+  color: var(--rf-color-muted);
+}
+
+@container browser-toolbar (max-width: 359px) {
+  .trigger {
+    width: 0;
+    visibility: hidden;
+  }
+}

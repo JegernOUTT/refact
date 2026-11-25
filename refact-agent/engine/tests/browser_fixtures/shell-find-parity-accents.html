@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Find parity: accents</title>
+  <style>body { margin: 0; font: 16px/20px sans-serif; }</style>
+</head>
+<body>
+  <p id="precomposed">Un caf&eacute; tr&egrave;s chaud, un Caf&eacute; au lait et un CAF&Eacute; noir.</p>
+  <p id="decomposed">Cafe&#x301; d&eacute;compos&eacute; avec cafe&#x301; et Re&#x301;sume&#x301;.</p>
+  <p id="plain">Plain cafe, Cafe and the cafeteria.</p>
+  <p id="angstrom">&Aring;ngstr&ouml;m, angstrom and A&#x30a;ngstro&#x308;m units.</p>
+  <p id="letters">&Lstrok;&oacute;d&zacute;, &AElig;sop, &oelig;uvre, Stra&szlig;e, &Oslash;re and &#x111;avo.</p>
+  <p id="astral">&#x1F600; caf&eacute; &#x1F600;caf&eacute;&#x1F600;</p>
+  <p id="cyrillic">&#x401;&#x43B;&#x43A;&#x430;, &#x439;&#x43E;&#x433;&#x443;&#x440;&#x442; and &#x438;&#x43E;&#x433;&#x443;&#x440;&#x442;.</p>
+  <p id="split">caf<b>&eacute;</b> across an inline boundary</p>
+</body>
+</html>

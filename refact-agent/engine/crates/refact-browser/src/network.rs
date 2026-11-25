@@ -44,6 +44,21 @@ pub struct ResponseReceived {
     pub response_start: Option<f64>,
 }
 
+pub struct CompletedRequest {
+    pub entry: NetworkEntry,
+    matching_url: String,
+}
+
+impl crate::har::HarRecordSource for CompletedRequest {
+    fn har_entry(&self) -> &NetworkEntry {
+        &self.entry
+    }
+
+    fn matches_har_url(&self, matcher: &UrlMatcher) -> bool {
+        matcher.is_match(&self.matching_url)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TrackedRequest {
     entry: NetworkEntry,
@@ -56,6 +71,8 @@ struct TrackedRequest {
 
 #[derive(Clone, Debug, Default)]
 struct FrameNetworkState {
+    loader: Option<String>,
+    committed_loader: Option<String>,
     parent_id: Option<String>,
     children: HashSet<String>,
     inflight: HashSet<String>,
@@ -96,6 +113,20 @@ impl NetworkIdleTracker {
                 .children
                 .insert(frame_id);
         }
+    }
+
+    fn subtree_ids(&self, root: &str) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        let mut pending = vec![root.to_string()];
+        while let Some(id) = pending.pop() {
+            if !ids.insert(id.clone()) {
+                continue;
+            }
+            if let Some(frame) = self.frames.get(&id) {
+                pending.extend(frame.children.iter().cloned());
+            }
+        }
+        ids
     }
 
     fn detach(&mut self, frame_id: &str) {
@@ -163,16 +194,17 @@ impl NetworkIdleTracker {
         let Some(main_frame_id) = &self.main_frame_id else {
             return false;
         };
+        self.frame_load_state(main_frame_id, state, now_ms)
+    }
+
+    fn frame_load_state(&self, frame_id: &str, state: NetworkLoadState, now_ms: u64) -> bool {
         match state {
             NetworkLoadState::Domcontentloaded => self
                 .frames
-                .get(main_frame_id)
+                .get(frame_id)
                 .is_some_and(|frame| frame.domcontentloaded),
-            NetworkLoadState::Load => self
-                .frames
-                .get(main_frame_id)
-                .is_some_and(|frame| frame.load),
-            NetworkLoadState::Networkidle => self.subtree_idle(main_frame_id, now_ms),
+            NetworkLoadState::Load => self.frames.get(frame_id).is_some_and(|frame| frame.load),
+            NetworkLoadState::Networkidle => self.subtree_idle(frame_id, now_ms),
         }
     }
 
@@ -203,8 +235,13 @@ impl NetworkIdleTracker {
     }
 }
 
+fn request_target(request_id: &str) -> &str {
+    request_id.split_once('\0').map_or("", |(tab, _)| tab)
+}
+
 #[derive(Clone, Debug)]
 struct SequencedEntry {
+    target: String,
     sequence: u64,
     matching_url: String,
     entry: NetworkEntry,
@@ -227,16 +264,17 @@ struct NetworkMonitor {
     namespace: String,
     discovery: VecDeque<DiscoveryEntry>,
     active: HashMap<String, TrackedRequest>,
+    detached_order: VecDeque<String>,
     request_extra: HashMap<String, BTreeMap<String, String>>,
     response_extra: HashMap<String, BTreeMap<String, String>>,
     response_extra_order: VecDeque<String>,
     request_extra_order: VecDeque<String>,
-    completed: Vec<NetworkEntry>,
+    completed: Vec<(String, NetworkEntry)>,
     requests: VecDeque<SequencedEntry>,
     responses: VecDeque<SequencedEntry>,
     request_sequence: u64,
     response_sequence: u64,
-    idle: NetworkIdleTracker,
+    idle: HashMap<String, NetworkIdleTracker>,
 }
 
 impl Default for NetworkMonitor {
@@ -246,6 +284,7 @@ impl Default for NetworkMonitor {
             namespace: uuid::Uuid::new_v4().to_string(),
             discovery: VecDeque::new(),
             active: HashMap::new(),
+            detached_order: VecDeque::new(),
             request_extra: HashMap::new(),
             response_extra: HashMap::new(),
             response_extra_order: VecDeque::new(),
@@ -255,7 +294,7 @@ impl Default for NetworkMonitor {
             responses: VecDeque::new(),
             request_sequence: 0,
             response_sequence: 0,
-            idle: NetworkIdleTracker::default(),
+            idle: HashMap::new(),
         }
     }
 }
@@ -275,7 +314,10 @@ impl NetworkMonitor {
         }
         let redirect_from = if let Some(redirect) = event.redirect_response.as_ref() {
             self.finish_redirect(&event.request_id, redirect.clone());
-            self.completed.last().map(|entry| entry.url.clone())
+            self.completed
+                .last()
+                .filter(|(id, _)| id == request_target(&event.request_id))
+                .map(|(_, entry)| entry.url.clone())
         } else {
             None
         };
@@ -333,6 +375,7 @@ impl NetworkMonitor {
             encoded_data_length: None,
             transfer_size: None,
             failure_text: None,
+            detached: false,
             from_service_worker: false,
             is_navigation_request,
         };
@@ -340,6 +383,8 @@ impl NetworkMonitor {
         if counted {
             if let Some(frame_id) = event.frame_id.as_deref() {
                 self.idle
+                    .entry(request_target(&event.request_id).into())
+                    .or_default()
                     .request_started(frame_id, &event.request_id, now_ms);
             }
         }
@@ -347,6 +392,7 @@ impl NetworkMonitor {
         push_recent(
             &mut self.requests,
             SequencedEntry {
+                target: request_target(&event.request_id).into(),
                 sequence: self.request_sequence,
                 matching_url: matching_url.clone(),
                 entry: entry.clone(),
@@ -415,6 +461,7 @@ impl NetworkMonitor {
             for entry in self
                 .completed
                 .iter_mut()
+                .map(|(_, entry)| entry)
                 .chain(self.requests.iter_mut().map(|event| &mut event.entry))
                 .chain(self.responses.iter_mut().map(|event| &mut event.entry))
             {
@@ -476,6 +523,7 @@ impl NetworkMonitor {
             for entry in self
                 .completed
                 .iter_mut()
+                .map(|(_, entry)| entry)
                 .chain(self.requests.iter_mut().map(|event| &mut event.entry))
                 .chain(self.responses.iter_mut().map(|event| &mut event.entry))
             {
@@ -502,6 +550,7 @@ impl NetworkMonitor {
             for entry in self
                 .completed
                 .iter_mut()
+                .map(|(_, entry)| entry)
                 .chain(self.requests.iter_mut().map(|event| &mut event.entry))
                 .chain(self.responses.iter_mut().map(|event| &mut event.entry))
                 .chain(self.active.values_mut().map(|active| &mut active.entry))
@@ -562,6 +611,7 @@ impl NetworkMonitor {
         push_recent(
             &mut self.responses,
             SequencedEntry {
+                target: request_target(&response.request_id).into(),
                 sequence: self.response_sequence,
                 matching_url: request.matching_url.clone(),
                 entry: request.entry.clone(),
@@ -578,7 +628,7 @@ impl NetworkMonitor {
         request_id: &str,
         timestamp: f64,
         encoded_data_length: Option<u64>,
-    ) -> Option<NetworkEntry> {
+    ) -> Option<CompletedRequest> {
         let Some(mut request) = self.active.remove(request_id) else {
             return None;
         };
@@ -589,10 +639,17 @@ impl NetworkMonitor {
         if let Some(timing) = request.entry.timing.as_mut() {
             timing.response_end = Some(timestamp);
         }
+        let reported_detached = std::mem::take(&mut request.entry.detached);
+        if reported_detached {
+            self.detached_order.retain(|id| id != request_id);
+        }
         self.finish_inflight(request_id, &request);
         self.update_discovery(&request.entry, true);
-        self.completed.push(request.entry.clone());
-        Some(request.entry)
+        self.report_network_update(request_id, &request.entry, reported_detached);
+        Some(CompletedRequest {
+            entry: request.entry,
+            matching_url: request.matching_url,
+        })
     }
 
     fn fail(
@@ -600,7 +657,7 @@ impl NetworkMonitor {
         request_id: &str,
         timestamp: f64,
         failure_text: String,
-    ) -> Option<NetworkEntry> {
+    ) -> Option<CompletedRequest> {
         let Some(mut request) = self.active.remove(request_id) else {
             return None;
         };
@@ -612,15 +669,40 @@ impl NetworkMonitor {
         if let Some(timing) = request.entry.timing.as_mut() {
             timing.response_end = Some(timestamp);
         }
+        let reported_detached = std::mem::take(&mut request.entry.detached);
+        if reported_detached {
+            self.detached_order.retain(|id| id != request_id);
+        }
         self.finish_inflight(request_id, &request);
         self.update_discovery(&request.entry, true);
-        self.completed.push(request.entry.clone());
-        Some(request.entry)
+        self.report_network_update(request_id, &request.entry, reported_detached);
+        Some(CompletedRequest {
+            entry: request.entry,
+            matching_url: request.matching_url,
+        })
     }
 
     fn finish_redirect(&mut self, request_id: &str, response: ResponseReceived) {
         self.record_response(response.clone());
         let _ = self.finish(request_id, response.timestamp, response.encoded_data_length);
+    }
+
+    fn report_network_update(
+        &mut self,
+        request_id: &str,
+        entry: &NetworkEntry,
+        already_reported: bool,
+    ) {
+        if let Some((_, report)) = self
+            .completed
+            .iter_mut()
+            .find(|(_, report)| report.request_id == entry.request_id)
+        {
+            *report = entry.clone();
+        } else if !already_reported {
+            self.completed
+                .push((request_target(request_id).into(), entry.clone()));
+        }
     }
 
     fn update_discovery(&mut self, entry: &NetworkEntry, finished: bool) {
@@ -634,11 +716,51 @@ impl NetworkMonitor {
         }
     }
 
+    fn remove_active(&mut self, target: &str, mut remove: impl FnMut(&NetworkEntry) -> bool) {
+        let stale: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(id, request)| {
+                request_target(id) == target && !request.entry.detached && remove(&request.entry)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            let request = &self.active[&id];
+            // CDP reports beacons as Ping but has no keepalive bit for Fetch.
+            if request.entry.resource_type.eq_ignore_ascii_case("fetch")
+                || request.entry.resource_type.eq_ignore_ascii_case("ping")
+            {
+                let mut request = self.active.remove(&id).unwrap();
+                self.finish_inflight(&id, &request);
+                request.counted = false;
+                request.entry.detached = true;
+                self.update_discovery(&request.entry, false);
+                self.report_network_update(&id, &request.entry, false);
+                self.active.insert(id.clone(), request);
+                self.detached_order.push_back(id);
+                if self.detached_order.len() > RECENT_EVENT_CAP {
+                    let expired = self.detached_order.pop_front().unwrap();
+                    self.active.remove(&expired);
+                }
+                continue;
+            }
+            let timestamp = request.entry.timestamp;
+            self.fail(
+                &id,
+                timestamp,
+                "net::ERR_ABORTED (document navigation or frame detach)".into(),
+            );
+        }
+    }
+
     fn finish_inflight(&mut self, request_id: &str, request: &TrackedRequest) {
         if request.counted {
             if let Some(frame_id) = request.entry.frame_id.as_deref() {
-                self.idle
-                    .request_finished(frame_id, request_id, self.now_ms());
+                let now = self.now_ms();
+                if let Some(idle) = self.idle.get_mut(request_target(request_id)) {
+                    idle.request_finished(frame_id, request_id, now);
+                }
             }
         }
     }
@@ -825,22 +947,102 @@ impl NetworkMonitorHandle {
         Ok(cdp_id.to_string())
     }
 
-    pub fn attach_frame(&self, frame_id: String, parent_id: Option<String>) {
+    pub fn attach_frame(&self, target: &str, frame_id: String, parent_id: Option<String>) {
         let mut state = self.state.lock().unwrap();
         let now_ms = state.now_ms();
-        state.idle.attach(frame_id, parent_id, now_ms);
+        state
+            .idle
+            .entry(target.into())
+            .or_default()
+            .attach(frame_id, parent_id, now_ms);
         self.changed.notify_all();
     }
 
-    pub fn detach_frame(&self, frame_id: &str) {
-        self.state.lock().unwrap().idle.detach(frame_id);
+    pub fn detach_frame(&self, target: &str, frame_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(idle) = state.idle.get_mut(target) {
+            let detached = idle.subtree_ids(frame_id);
+            idle.detach(frame_id);
+            state.remove_active(target, |entry| {
+                entry
+                    .frame_id
+                    .as_deref()
+                    .is_some_and(|id| detached.contains(id))
+            });
+        }
         self.changed.notify_all();
     }
 
-    pub fn lifecycle(&self, frame_id: &str, name: &str) {
+    pub fn frame_committed(&self, target: &str, frame: &str, loader: &str) {
+        let mut state = self.state.lock().unwrap();
+        let now = state.now_ms();
+        let idle = state.idle.entry(target.into()).or_default();
+        let descendants = idle.subtree_ids(frame);
+        if let Some(current) = idle.frames.get(frame) {
+            let children: Vec<_> = current.children.iter().cloned().collect();
+            for child in children {
+                idle.detach(&child);
+            }
+        }
+        let current = idle.frames.entry(frame.into()).or_default();
+        if current.loader.as_deref() != Some(loader) {
+            current.domcontentloaded = false;
+            current.load = false;
+        }
+        current.loader = Some(loader.into());
+        current.committed_loader = Some(loader.into());
+        state.remove_active(target, |entry| match entry.frame_id.as_deref() {
+            Some(id) if id == frame => entry.loader_id.as_deref() != Some(loader),
+            Some(id) => descendants.contains(id),
+            None => false,
+        });
+        let current = state
+            .idle
+            .get_mut(target)
+            .unwrap()
+            .frames
+            .get_mut(frame)
+            .unwrap();
+        if current.inflight.is_empty() {
+            current.idle_since_ms = Some(now);
+        }
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn retain_tabs(&self, live: &std::collections::BTreeSet<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.idle.retain(|tab, _| live.contains(tab));
+        state
+            .detached_order
+            .retain(|id| live.contains(request_target(id)));
+        state
+            .active
+            .retain(|id, _| live.contains(request_target(id)));
+        self.changed.notify_all();
+    }
+
+    pub fn tab_closed(&self, target: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.idle.remove(target);
+        state
+            .detached_order
+            .retain(|id| request_target(id) != target);
+        state.active.retain(|id, _| request_target(id) != target);
+        self.changed.notify_all();
+    }
+
+    pub fn lifecycle(&self, target: &str, frame_id: &str, loader: &str, name: &str) {
         let mut state = self.state.lock().unwrap();
         let now_ms = state.now_ms();
-        state.idle.lifecycle(frame_id, name, now_ms);
+        let idle = state.idle.entry(target.into()).or_default();
+        let frame = idle.frames.entry(frame_id.into()).or_default();
+        if frame.loader.as_deref() != Some(loader) {
+            if name != "init" && frame.loader.is_some() {
+                return;
+            }
+            frame.loader = Some(loader.into());
+        }
+        idle.lifecycle(frame_id, name, now_ms);
         self.changed.notify_all();
     }
 
@@ -875,7 +1077,7 @@ impl NetworkMonitorHandle {
         request_id: &str,
         timestamp: f64,
         length: Option<u64>,
-    ) -> Option<NetworkEntry> {
+    ) -> Option<CompletedRequest> {
         let entry = self
             .state
             .lock()
@@ -890,7 +1092,7 @@ impl NetworkMonitorHandle {
         request_id: &str,
         timestamp: f64,
         failure_text: String,
-    ) -> Option<NetworkEntry> {
+    ) -> Option<CompletedRequest> {
         let entry = self
             .state
             .lock()
@@ -900,7 +1102,7 @@ impl NetworkMonitorHandle {
         entry
     }
 
-    pub fn drain_completed(&self) -> Vec<NetworkEntry> {
+    pub fn drain_completed(&self) -> Vec<(String, NetworkEntry)> {
         std::mem::take(&mut self.state.lock().unwrap().completed)
     }
 
@@ -919,7 +1121,7 @@ impl NetworkMonitorHandle {
         after: u64,
         timeout: Duration,
     ) -> Result<NetworkEntry, String> {
-        self.wait_for_entry(matcher, filters, after, timeout, false)
+        self.wait_for_entry(matcher, filters, after, timeout, false, None)
     }
 
     pub fn wait_for_response(
@@ -929,7 +1131,19 @@ impl NetworkMonitorHandle {
         after: u64,
         timeout: Duration,
     ) -> Result<NetworkEntry, String> {
-        self.wait_for_entry(matcher, filters, after, timeout, true)
+        self.wait_for_entry(matcher, filters, after, timeout, true, None)
+    }
+
+    pub fn wait_for_tab_entry(
+        &self,
+        tab: &str,
+        matcher: &UrlMatcher,
+        filters: &NetworkWaitFilters,
+        after: u64,
+        timeout: Duration,
+        response: bool,
+    ) -> Result<NetworkEntry, String> {
+        self.wait_for_entry(matcher, filters, after, timeout, response, Some(tab))
     }
 
     fn wait_for_entry(
@@ -939,6 +1153,7 @@ impl NetworkMonitorHandle {
         after: u64,
         timeout: Duration,
         response: bool,
+        target: Option<&str>,
     ) -> Result<NetworkEntry, String> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap();
@@ -949,7 +1164,8 @@ impl NetworkMonitorHandle {
                 &state.requests
             };
             if let Some(found) = entries.iter().find(|event| {
-                event.sequence > after
+                target.is_none_or(|tab| event.target == tab)
+                    && event.sequence > after
                     && matcher.is_match(&event.matching_url)
                     && filters.matches(&event.entry)
             }) {
@@ -969,6 +1185,48 @@ impl NetworkMonitorHandle {
 
     pub fn wait_for_load_state(
         &self,
+        target: &str,
+        load_state: NetworkLoadState,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self.wait_for_frame_load_state(target, None, load_state, timeout)
+    }
+
+    pub(crate) fn pointer_loader_milestone(
+        &self,
+        target: &str,
+        frame: &str,
+        loader: &str,
+        load: Option<refact_integrations::browser_models::BrowserLoadState>,
+    ) -> bool {
+        use refact_integrations::browser_models::BrowserLoadState;
+        let state = self.state.lock().unwrap();
+        let Some(idle) = state.idle.get(target) else {
+            return false;
+        };
+        if !idle.frames.get(frame).is_some_and(|current| {
+            current.loader.as_deref() == Some(loader)
+                && current.committed_loader.as_deref() == Some(loader)
+        }) {
+            return false;
+        }
+        load.is_none_or(|load| {
+            idle.frame_load_state(
+                frame,
+                match load {
+                    BrowserLoadState::Domcontentloaded => NetworkLoadState::Domcontentloaded,
+                    BrowserLoadState::Load => NetworkLoadState::Load,
+                    BrowserLoadState::Networkidle => NetworkLoadState::Networkidle,
+                },
+                state.now_ms(),
+            )
+        })
+    }
+
+    pub fn wait_for_frame_load_state(
+        &self,
+        target: &str,
+        frame: Option<&str>,
         load_state: NetworkLoadState,
         timeout: Duration,
     ) -> Result<(), String> {
@@ -976,12 +1234,17 @@ impl NetworkMonitorHandle {
         let mut state = self.state.lock().unwrap();
         loop {
             let now_ms = state.now_ms();
-            if state.idle.load_state(load_state, now_ms) {
+            if state.idle.get(target).is_some_and(|idle| match frame {
+                Some(frame) => idle.frame_load_state(frame, load_state, now_ms),
+                None => idle.load_state(load_state, now_ms),
+            }) {
                 return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(load_state_timeout_message(&state, load_state, timeout));
+                return Err(load_state_timeout_message(
+                    &state, target, load_state, timeout,
+                ));
             }
             let wake = remaining.min(Duration::from_millis(NETWORK_IDLE_MS));
             let (next, _) = self.changed.wait_timeout(state, wake).unwrap();
@@ -994,6 +1257,7 @@ const LOAD_STATE_TIMEOUT_URL_SAMPLE: usize = 5;
 
 fn load_state_timeout_message(
     state: &NetworkMonitor,
+    target: &str,
     load_state: NetworkLoadState,
     timeout: Duration,
 ) -> String {
@@ -1001,7 +1265,11 @@ fn load_state_timeout_message(
     if load_state != NetworkLoadState::Networkidle {
         return message;
     }
-    let inflight = state.idle.inflight_request_ids();
+    let inflight = state
+        .idle
+        .get(target)
+        .map(NetworkIdleTracker::inflight_request_ids)
+        .unwrap_or_default();
     let sample: Vec<String> = inflight
         .iter()
         .filter_map(|request_id| state.active.get(request_id))
@@ -1299,6 +1567,9 @@ pub fn summarize_network_entry(entry: &NetworkEntry) -> String {
         line.push(' ');
         line.push_str(failure);
     }
+    if entry.detached {
+        line.push_str(" detached (completion unobserved)");
+    }
     line
 }
 
@@ -1330,6 +1601,203 @@ fn push_recent(events: &mut VecDeque<SequencedEntry>, entry: SequencedEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_fetches_and_beacons_stop_counting_but_accept_late_completion() {
+        let monitor = NetworkMonitorHandle::default();
+        monitor.attach_frame("A", "main".into(), None);
+        monitor.attach_frame("A", "child".into(), Some("main".into()));
+        for (id, frame, kind) in [
+            ("A\0fetch", "main", "Fetch"),
+            ("A\0beacon", "child", "Ping"),
+        ] {
+            monitor.request_started(request(id, frame, "https://example.test/pending", kind));
+        }
+        monitor.frame_committed("A", "main", "new-loader");
+        {
+            let state = monitor.state.lock().unwrap();
+            assert!(state.idle["A"].inflight_request_ids().is_empty());
+        }
+        let detached = monitor.drain_completed();
+        assert_eq!(detached.len(), 2);
+        for (_, entry) in detached {
+            assert!(entry.detached);
+            assert_eq!(
+                entry.failure_text, None,
+                "do not invent a failure for a request that can outlive its frame"
+            );
+            assert_eq!(entry.timing.unwrap().response_end, None);
+        }
+        monitor.response_received(response("A\0fetch", 204, BTreeMap::new()));
+        let finished = monitor
+            .loading_finished("A\0fetch", 40.0, Some(80))
+            .unwrap()
+            .entry;
+        assert!(!finished.detached);
+        assert_eq!(finished.status, Some(204));
+        assert_eq!(finished.failure_text, None);
+        assert_eq!(finished.timing.unwrap().response_end, Some(40.0));
+        let failed = monitor
+            .loading_failed("A\0beacon", 44.0, "net::ERR_CONNECTION_RESET".into())
+            .unwrap()
+            .entry;
+        assert_eq!(
+            failed.failure_text.as_deref(),
+            Some("net::ERR_CONNECTION_RESET")
+        );
+    }
+
+    #[test]
+    fn frame_detach_leaves_fetches_and_beacons_detached_not_failed() {
+        let monitor = NetworkMonitorHandle::default();
+        monitor.attach_frame("A", "main".into(), None);
+        monitor.attach_frame("A", "child".into(), Some("main".into()));
+        for (id, kind) in [
+            ("A\0fetch", "Fetch"),
+            ("A\0beacon", "Ping"),
+            ("A\0image", "Image"),
+        ] {
+            monitor.request_started(request(id, "child", "https://example.test/pending", kind));
+        }
+        monitor.detach_frame("A", "child");
+        let reported = monitor.drain_completed();
+        assert_eq!(reported.len(), 3);
+        for (_, entry) in &reported {
+            match entry.resource_type.as_str() {
+                "Fetch" | "Ping" => {
+                    assert!(entry.detached, "{entry:?}");
+                    assert_eq!(entry.failure_text, None, "{entry:?}");
+                }
+                _ => {
+                    assert!(!entry.detached, "{entry:?}");
+                    assert!(
+                        entry
+                            .failure_text
+                            .as_deref()
+                            .is_some_and(|text| text.contains("ERR_ABORTED")),
+                        "{entry:?}"
+                    );
+                }
+            }
+        }
+        assert!(monitor
+            .loading_finished("A\0fetch", 30.0, Some(1))
+            .is_some());
+        assert!(monitor
+            .loading_failed("A\0beacon", 31.0, "net::ERR_CONNECTION_RESET".into())
+            .is_some());
+    }
+
+    #[test]
+    fn a_late_completion_of_a_detached_request_adds_no_second_report_line() {
+        let monitor = NetworkMonitorHandle::default();
+        monitor.attach_frame("A", "main".into(), None);
+        for id in ["A\0done", "A\0failed"] {
+            monitor.request_started(request(id, "main", "https://example.test/pending", "Fetch"));
+        }
+        monitor.frame_committed("A", "main", "new-loader");
+        let first = monitor.drain_completed();
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first.iter().all(|(_, entry)| entry.detached));
+
+        monitor.response_received(response("A\0done", 204, BTreeMap::new()));
+        let finished = monitor
+            .loading_finished("A\0done", 40.0, Some(80))
+            .expect("a detached request still completes")
+            .entry;
+        assert_eq!(finished.status, Some(204));
+        assert!(!finished.detached);
+        let failed = monitor
+            .loading_failed("A\0failed", 41.0, "net::ERR_ABORTED".into())
+            .expect("a detached request can still fail")
+            .entry;
+        assert!(!failed.detached);
+        assert!(
+            monitor.drain_completed().is_empty(),
+            "each request is reported once; the completion only updates its entry"
+        );
+
+        let listed = monitor.network_requests_for_tab("A", 10);
+        let done = listed
+            .iter()
+            .find(|entry| entry.request_id == finished.request_id)
+            .expect("the entry stays listed");
+        assert!(!done.detached);
+        assert_eq!(done.status, Some(204));
+        assert_eq!(done.timing.as_ref().unwrap().response_end, Some(40.0));
+        let aborted = listed
+            .iter()
+            .find(|entry| entry.request_id == failed.request_id)
+            .expect("the entry stays listed");
+        assert!(!aborted.detached);
+        assert!(aborted
+            .failure_text
+            .as_deref()
+            .is_some_and(|text| text.contains("ERR_ABORTED")));
+    }
+
+    #[test]
+    fn idle_isolates_tab_and_discards_previous_loader_and_detached_frames() {
+        let monitor = NetworkMonitorHandle::default();
+        monitor.attach_frame("A", "a".into(), None);
+        monitor.attach_frame("B", "b".into(), None);
+        monitor.attach_frame("B", "child".into(), Some("b".into()));
+        let req = |id: &str, frame: &str, loader: &str| {
+            let mut event = request(id, frame, "https://example.test/pending", "Image");
+            event.frame_id = Some(frame.into());
+            event.loader_id = loader.into();
+            monitor.request_started(event);
+        };
+        req("B\0old", "b", "old-loader");
+        req("B\0child", "child", "child-loader");
+        {
+            let state = monitor.state.lock().unwrap();
+            let now = state.now_ms() + NETWORK_IDLE_MS;
+            assert!(state.idle["A"].load_state(NetworkLoadState::Networkidle, now));
+            assert!(!state.idle["B"].load_state(NetworkLoadState::Networkidle, now));
+        }
+        req("B\0new", "b", "new-loader");
+        monitor.frame_committed("B", "b", "new-loader");
+        {
+            let state = monitor.state.lock().unwrap();
+            assert_eq!(state.idle["B"].inflight_request_ids(), vec!["B\0new"]);
+            assert!(!state.active.contains_key("B\0old"));
+            assert!(!state.active.contains_key("B\0child"));
+        }
+        monitor.attach_frame("B", "next-child".into(), Some("b".into()));
+        req("B\0child2", "next-child", "child-loader");
+        monitor.detach_frame("B", "next-child");
+        assert!(!monitor
+            .state
+            .lock()
+            .unwrap()
+            .active
+            .contains_key("B\0child2"));
+        assert!(monitor
+            .loading_failed("B\0old", 15.0, "late failure".into())
+            .is_none());
+        let completed = monitor.drain_completed();
+        assert_eq!(completed.len(), 3);
+        assert!(completed.iter().all(|(target, entry)| {
+            target == "B"
+                && entry
+                    .failure_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("ERR_ABORTED"))
+        }));
+        let canceled_frames: Vec<_> = completed
+            .iter()
+            .filter_map(|(_, entry)| entry.frame_id.as_deref())
+            .collect();
+        for frame in ["b", "child", "next-child"] {
+            assert!(canceled_frames.contains(&frame));
+        }
+        monitor.tab_closed("B");
+        let state = monitor.state.lock().unwrap();
+        assert!(state.idle.contains_key("A"));
+        assert!(!state.idle.contains_key("B"));
+        assert!(!state.active.contains_key("B\0new"));
+    }
 
     fn request(id: &str, frame_id: &str, url: &str, resource_type: &str) -> RequestStarted {
         RequestStarted {
@@ -1490,7 +1958,7 @@ mod tests {
             raw.into(),
             BTreeMap::from([("x-late-response".into(), "response-extra".into())]),
         );
-        let done = monitor.loading_finished(raw, 12.0, Some(2)).unwrap();
+        let done = monitor.loading_finished(raw, 12.0, Some(2)).unwrap().entry;
         assert_eq!(
             done.request_headers
                 .get("x-late-request")
@@ -1539,6 +2007,7 @@ mod tests {
         let old = monitor
             .completed
             .iter()
+            .map(|(_, entry)| entry)
             .find(|entry| entry.request_id == old_id)
             .unwrap();
         assert!(!old.request_headers.contains_key("x-uncertain"));
@@ -1781,7 +2250,7 @@ mod tests {
     #[test]
     fn request_and_response_waits_use_raw_urls_after_the_armed_cursor() {
         let monitor = NetworkMonitorHandle::default();
-        monitor.attach_frame("main".to_string(), None);
+        monitor.attach_frame("", "main".to_string(), None);
         let request_cursor = monitor.request_cursor();
         let response_cursor = monitor.response_cursor();
         monitor.request_started(request(
@@ -1839,13 +2308,13 @@ mod tests {
         monitor.finish("nav", 12.0, Some(50));
 
         assert_eq!(monitor.completed.len(), 2);
-        assert_eq!(monitor.completed[0].status, Some(302));
+        assert_eq!(monitor.completed[0].1.status, Some(302));
         assert_eq!(
-            monitor.completed[1].redirect_from.as_deref(),
+            monitor.completed[1].1.redirect_from.as_deref(),
             Some("https://x.test/start")
         );
-        assert_eq!(monitor.completed[1].status, Some(200));
-        assert_eq!(monitor.completed[1].transfer_size, Some(50));
+        assert_eq!(monitor.completed[1].1.status, Some(200));
+        assert_eq!(monitor.completed[1].1.transfer_size, Some(50));
     }
 
     #[test]
@@ -1863,7 +2332,7 @@ mod tests {
         monitor.record_request(started);
         monitor.fail("secret", 12.0, "token=topsecret".to_string());
 
-        let entry = &monitor.completed[0];
+        let entry = &monitor.completed[0].1;
         assert!(!entry.url.contains("hunter2"));
         assert!(entry.url.contains("[REDACTED]"));
         assert_eq!(entry.request_headers["Authorization"], "[REDACTED]");

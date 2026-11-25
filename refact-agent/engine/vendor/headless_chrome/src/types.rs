@@ -54,6 +54,12 @@ where
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum Message {
+    SessionEvent {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(flatten)]
+        event: Event,
+    },
     Event(Event),
     Response(Response),
     ConnectionShutdown,

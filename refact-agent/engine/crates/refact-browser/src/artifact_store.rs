@@ -19,6 +19,41 @@ pub struct ReportChunk {
 
 pub const MAX_REPORT_CHUNK: usize = 32 * 1024;
 
+#[derive(Debug)]
+pub struct ArtifactBytes {
+    pub content: Vec<u8>,
+    pub total_bytes: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[cfg(any(unix, windows))]
+fn read_binary(
+    file: &mut std::fs::File,
+    offset: usize,
+    limit: usize,
+    bytes: usize,
+) -> Result<ArtifactBytes, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if offset > bytes || limit == 0 {
+        return Err("invalid artifact cursor or limit".into());
+    }
+    let end = offset + (bytes - offset).min(limit.min(MAX_REPORT_CHUNK));
+    let mut content = vec![0; end - offset];
+    file.seek(SeekFrom::Start(offset as u64))
+        .and_then(|_| file.read_exact(&mut content))
+        .map_err(|error| format!("artifact filesystem error: {error}"))?;
+    Ok(ArtifactBytes {
+        content,
+        total_bytes: bytes,
+        next_offset: (end < bytes).then_some(end),
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn quota_error(bytes: usize, max_file: usize, usage: usize, max_bytes: usize) -> String {
+    format!("artifact exceeds store quota: {bytes} bytes, per-artifact limit {max_file} bytes, runtime store using {usage} of {max_bytes} bytes")
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
@@ -177,7 +212,17 @@ mod platform {
             write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
         ) -> Result<StoredArtifact, String> {
             if bytes.len() > self.max_file || bytes.len() > self.max_bytes || self.max_files == 0 {
-                return Err("artifact exceeds store quota".into());
+                let usage = self
+                    .state
+                    .lock()
+                    .map_err(|_| "artifact store poisoned")?
+                    .bytes;
+                return Err(quota_error(
+                    bytes.len(),
+                    self.max_file,
+                    usage,
+                    self.max_bytes,
+                ));
             }
             if mime.len() > 256 {
                 return Err("artifact MIME too long".into());
@@ -250,6 +295,21 @@ mod platform {
                 bytes: bytes.len(),
             })
         }
+        pub fn read_bytes(
+            &self,
+            id: &str,
+            offset: usize,
+            limit: usize,
+        ) -> Result<ArtifactBytes, String> {
+            let mut state = self.state.lock().map_err(|_| "artifact store poisoned")?;
+            let now = (self.clock)();
+            self.expire(&mut state, now)?;
+            let entry = state.entries.get_mut(id).ok_or("artifact not found")?;
+            let chunk = read_binary(&mut self.valid_file(id, entry)?, offset, limit, entry.bytes)?;
+            entry.last = now;
+            Ok(chunk)
+        }
+
         pub fn read_report(
             &self,
             id: &str,
@@ -261,7 +321,9 @@ mod platform {
             self.expire(&mut state, now)?;
             let entry = state.entries.get(id).ok_or("artifact not found")?.clone();
             if !entry.mime.starts_with("text/") && entry.mime != "application/json" {
-                return Err("artifact is not text".into());
+                return Err(
+                    "artifact is not text; retry read_artifact with encoding: base64".into(),
+                );
             }
             if offset > entry.bytes || limit == 0 {
                 return Err("invalid artifact cursor or limit".into());
@@ -329,7 +391,10 @@ mod platform {
             let c = store.write(b"cc", "text/plain").unwrap();
             assert!(!b.path.exists());
             assert_eq!(store.read_report(&a.id, 0, 10).unwrap().content, "aaa");
-            assert!(store.write(b"1234567", "text/plain").is_err());
+            assert_eq!(
+                store.write(b"1234567", "application/pdf").unwrap_err(),
+                "artifact exceeds store quota: 7 bytes, per-artifact limit 6 bytes, runtime store using 5 of 6 bytes"
+            );
             let other = ArtifactStore::new(root.path()).unwrap();
             assert!(other.read_report(&c.id, 0, 10).is_err());
             ticks.store(3602, Ordering::SeqCst);
@@ -349,8 +414,19 @@ mod platform {
             assert!(store.read_report(&a.id, 2, 10).is_err());
             assert_eq!(store.read_report(&a.id, 1, 4).unwrap().content, "€b");
             assert!(store.read_report(&a.id, 1, 2).is_err());
-            let b = store.write(&[0xff], "image/png").unwrap();
-            assert!(store.read_report(&b.id, 0, 8).is_err());
+            let b = store.write(&[0xff, 0x80, 0x61], "image/png").unwrap();
+            assert!(store
+                .read_report(&b.id, 0, 8)
+                .unwrap_err()
+                .contains("encoding: base64"));
+            let middle = store.read_bytes(&b.id, 1, 1).unwrap();
+            assert_eq!(middle.content, [0x80]);
+            assert_eq!(middle.total_bytes, 3);
+            assert_eq!(middle.next_offset, Some(2));
+            let last = store.read_bytes(&b.id, 2, usize::MAX).unwrap();
+            assert_eq!(last.content, b"a");
+            assert_eq!(last.next_offset, None);
+            assert!(store.read_bytes(&b.id, 4, 1).is_err());
         }
         #[test]
         fn symlink_and_hardlink_substitution_are_rejected() {
@@ -793,7 +869,12 @@ mod windows_platform {
             write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
         ) -> Result<StoredArtifact, String> {
             if bytes.len() > MAX_FILE {
-                return Err("artifact exceeds store quota".into());
+                let usage = self
+                    .state
+                    .lock()
+                    .map_err(|_| "artifact store poisoned")?
+                    .bytes;
+                return Err(quota_error(bytes.len(), MAX_FILE, usage, MAX_BYTES));
             }
             if mime.len() > 256 {
                 return Err("artifact MIME too long".into());
@@ -869,6 +950,25 @@ mod windows_platform {
                 bytes: bytes.len(),
             })
         }
+        pub fn read_bytes(
+            &self,
+            id: &str,
+            offset: usize,
+            limit: usize,
+        ) -> Result<ArtifactBytes, String> {
+            let mut state = self.state.lock().map_err(|_| "artifact store poisoned")?;
+            let now = (self.clock)();
+            let _ = self.expire(&mut state, now);
+            let entry = state.entries.get_mut(id).ok_or("artifact not found")?;
+            if now.saturating_duration_since(entry.last) >= TTL {
+                return Err("artifact expired but cleanup is blocked".into());
+            }
+            validate(entry, entry.bytes)?;
+            let chunk = read_binary(&mut entry.file, offset, limit, entry.bytes)?;
+            entry.last = now;
+            Ok(chunk)
+        }
+
         pub fn read_report(
             &self,
             id: &str,
@@ -883,7 +983,9 @@ mod windows_platform {
                 return Err("artifact expired but cleanup is blocked".into());
             }
             if !entry.mime.starts_with("text/") && entry.mime != "application/json" {
-                return Err("artifact is not text".into());
+                return Err(
+                    "artifact is not text; retry read_artifact with encoding: base64".into(),
+                );
             }
             if offset > entry.bytes || limit == 0 {
                 return Err("invalid artifact cursor or limit".into());
@@ -1165,6 +1267,9 @@ impl ArtifactStore {
     }
     pub fn write(&self, _: &[u8], _: &str) -> Result<StoredArtifact, String> {
         Err("secure artifact store is unsupported on this platform".into())
+    }
+    pub fn read_bytes(&self, _: &str, _: usize, _: usize) -> Result<ArtifactBytes, String> {
+        Err("artifact storage is unsupported on this platform".into())
     }
     pub fn read_report(&self, _: &str, _: usize, _: usize) -> Result<ReportChunk, String> {
         Err("secure artifact store is unsupported on this platform".into())

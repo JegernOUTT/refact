@@ -36,11 +36,12 @@ const STATUS_WAIT_MS = 10_000;
 function waitForBrowserStatus(store: AppStore) {
   const ready = () => {
     const state = store.getState();
-    return Boolean(
-      selectProjectBrowserStatus(state) ??
-        selectBrowserStatusProjection(state)?.error ??
-        state.eventBus.error,
-    );
+    const projection = selectBrowserStatusProjection(state);
+    const status =
+      projection?.refreshing === true
+        ? undefined
+        : selectProjectBrowserStatus(state);
+    return Boolean(status ?? projection?.error ?? state.eventBus.error);
   };
   if (ready()) return Promise.resolve();
   return new Promise<void>((resolve) => {

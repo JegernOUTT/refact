@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>G1 assertions</title>
+</head>
+<body>
+  <ul id="list"><li>a</li><li>b</li></ul>
+  <select id="multi" multiple>
+    <option value="a" selected>A</option>
+    <option value="b" selected>B</option>
+    <option value="c">C</option>
+  </select>
+  <input class="v" value="x">
+  <input class="v" value="y">
+  <div id="h">Hello</div>
+  <script>
+    const host = document.querySelector('#h');
+    host.jsprop = 'jp';
+    host.jsobj = { n: 1, s: 'two' };
+  </script>
+</body>
+</html>

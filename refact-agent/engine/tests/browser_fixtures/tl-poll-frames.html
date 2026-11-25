@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TL poll frames</title>
+</head>
+<body>
+  <button id="top">Top button</button>
+  <script>
+    Object.defineProperty(document.getElementById('top'), 'spin', {
+      get() { while (true) {} }
+    });
+  </script>
+  <iframe id="fr" title="Child" srcdoc="<button id=inner>Inner button</button>"></iframe>
+</body>
+</html>

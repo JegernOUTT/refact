@@ -1,14 +1,15 @@
 /// <reference types="vitest" />
 import path from "path";
-import { PluginOption, UserConfig, defineConfig } from "vite";
+import { Plugin, UserConfig, createFilter, defineConfig } from "vite";
 import react from "@vitejs/plugin-react-swc";
-import eslint from "vite-plugin-eslint";
+import { existsSync } from "node:fs";
 
 import { configDefaults, coverageConfigDefaults } from "vitest/config";
 import dts from "vite-plugin-dts";
 
-import { execSync } from "child_process";
+import { execSync, spawnSync } from "node:child_process";
 import { bundledLicenses } from "./vitePlugins/bundledLicenses";
+import { guiBuildId } from "./vitePlugins/guiBuildId";
 
 function resolveCommitHash(): string {
   const envSha =
@@ -31,6 +32,63 @@ function resolveCommitHash(): string {
 }
 
 const commitHash = resolveCommitHash();
+
+function lintBuildSources(): Plugin {
+  const matches = createFilter(
+    ["**/*.js", "**/*.jsx", "**/*.ts", "**/*.tsx", "**/*.vue", "**/*.svelte"],
+    ["**/node_modules/**", "**/virtual:/**", "**/src/features/Buddy/**"],
+  );
+  const files = new Set<string>();
+
+  return {
+    name: "refact-build-eslint",
+    buildStart() {
+      files.clear();
+    },
+    transform(_code, id) {
+      const filename = id.split("?", 1)[0];
+      if (matches(filename) && existsSync(filename)) files.add(filename);
+    },
+    buildEnd(error) {
+      if (error) return;
+      if (files.size === 0) return;
+      const result = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `const { readFileSync } = require("node:fs");
+          const { ESLint } = require("eslint");
+          async function run() {
+            const eslint = new ESLint({ errorOnUnmatchedPattern: false });
+            const paths = JSON.parse(readFileSync(0, "utf8"));
+            const files = [];
+            for (const path of paths) {
+              if (!(await eslint.isPathIgnored(path))) files.push(path);
+            }
+            if (!files.length) return;
+            const results = await eslint.lintFiles(files);
+            const formatter = await eslint.loadFormatter("stylish");
+            const output = formatter.format(results);
+            if (output) process.stderr.write(output);
+            if (results.some((r) => r.errorCount || r.warningCount)) process.exitCode = 1;
+          }
+          run().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });`,
+        ],
+        {
+          input: JSON.stringify([...files]),
+          stdio: ["pipe", "inherit", "inherit"],
+        },
+      );
+      if (result.error) this.error(result.error);
+      if (result.status !== 0) {
+        this.error(`ESLint failed (${result.signal ?? result.status})`);
+      }
+    },
+  };
+}
 
 // TODO: remove extra compile step when vscode can run esmodules  https://github.com/microsoft/vscode/issues/130367
 
@@ -118,6 +176,7 @@ function makeConfig(library: "browser" | "node") {
     if (command !== "serve") {
       if (library === "browser") {
         CONFIG.plugins?.push(bundledLicenses(__dirname));
+        CONFIG.plugins?.push(guiBuildId());
       }
       CONFIG.mode = "production";
       CONFIG.define = {
@@ -125,16 +184,7 @@ function makeConfig(library: "browser" | "node") {
         "process.env.NODE_ENV": "'production'",
       };
 
-      CONFIG.plugins?.push([
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-call
-        eslint({
-          exclude: [
-            "**/node_modules/**",
-            "**/virtual:/**",
-            "**/src/features/Buddy/**",
-          ],
-        }) as PluginOption,
-      ]);
+      CONFIG.plugins?.push(lintBuildSources());
 
       CONFIG.plugins?.push([
         dts({

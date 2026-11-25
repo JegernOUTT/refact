@@ -140,6 +140,8 @@ pub struct NetworkEntry {
     pub transfer_size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
     #[serde(default)]
     pub from_service_worker: bool,
     #[serde(default)]

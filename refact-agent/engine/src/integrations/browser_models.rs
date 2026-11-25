@@ -518,4 +518,74 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn text_expectation_arrays_parse_as_lists_and_regexes_require_an_object() {
+        let request = parse_browser_action_request(serde_json::json!({"steps": [
+            {"action": "expect", "locator": {"by": "css", "value": "li"},
+             "matcher": {"type": "to_have_text", "expected": ["a", "b"]}},
+            {"action": "expect", "locator": {"by": "css", "value": "li"},
+             "matcher": {"type": "to_contain_text", "expected": ["a"]}},
+            {"action": "expect", "locator": {"by": "css", "value": "li"},
+             "matcher": {"type": "to_have_text", "expected": ["a", {"source": "^b$"}]}},
+            {"action": "expect", "locator": {"by": "css", "value": "li"},
+             "matcher": {"type": "to_have_text", "expected": {"source": "^a$", "flags": "i"}}}
+        ]}))
+        .unwrap();
+        let matchers = request
+            .steps
+            .iter()
+            .map(|step| match step {
+                BrowserStep::Expect {
+                    matcher, ..
+                } => matcher.clone(),
+                other => panic!("expected an expect step, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let text = |value: &str| BrowserExpectedText::Text(value.to_string());
+        assert_eq!(
+            matchers[0],
+            BrowserExpectation::ToHaveText {
+                expected: BrowserExpectedTextOrList::Many(vec![text("a"), text("b")]),
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            matchers[1],
+            BrowserExpectation::ToContainText {
+                expected: BrowserExpectedTextOrList::Many(vec![text("a")]),
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            matchers[2],
+            BrowserExpectation::ToHaveText {
+                expected: BrowserExpectedTextOrList::Many(vec![
+                    text("a"),
+                    BrowserExpectedText::Regex(LocatorRegex {
+                        source: "^b$".to_string(),
+                        flags: String::new(),
+                    }),
+                ]),
+                ignore_case: false,
+            }
+        );
+        assert_eq!(
+            matchers[3],
+            BrowserExpectation::ToHaveText {
+                expected: BrowserExpectedTextOrList::One(BrowserExpectedText::Regex(
+                    LocatorRegex {
+                        source: "^a$".to_string(),
+                        flags: "i".to_string(),
+                    }
+                )),
+                ignore_case: false,
+            }
+        );
+        assert_step_rejection(
+            serde_json::json!({"action": "expect",
+                "matcher": {"type": "to_have_url", "expected": ["a", "b"]}}),
+            "BrowserExpectedText",
+        );
+    }
 }

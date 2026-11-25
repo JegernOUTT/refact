@@ -1,3 +1,5 @@
+import { setUpStore } from "../../app/store";
+import { listenerMiddleware } from "../../app/middleware";
 import { http, HttpResponse } from "msw";
 import { act as testingAct } from "@testing-library/react";
 import type { act as reactDomAct } from "react-dom/test-utils";
@@ -35,6 +37,7 @@ import {
 import { framePosition } from "./projectBrowserFrame";
 import { PaneSurfaceActivityProvider } from "../Workspace/PaneHeaderContext";
 import { ProjectBrowserTabSurface } from "./ProjectBrowserTabSurface";
+import styles from "./ProjectBrowserTabSurface.module.css";
 import {
   selectBrowserStatusProjection,
   selectBrowserTabAwaitingStatus,
@@ -110,7 +113,11 @@ const inputHealth = (
   ...extra,
 });
 
+const addressText = (url: string) => url.replace(/^https:\/\//, "");
+
 const inputTarget = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
+const anyViewerId = expect.any(String) as unknown;
+const sentTarget = { ...inputTarget, viewer_id: anyViewerId };
 const spatialHint =
   "Browser geometry is not yet verified. Clicking and scrolling are unavailable for this frame.";
 const inputReceipt = (health = inputHealth(1), target = inputTarget) =>
@@ -135,6 +142,21 @@ const originalVisibility = Object.getOwnPropertyDescriptor(
 );
 let decoder: ReturnType<typeof mockFrameDecoder>;
 let migrationRequests = 0;
+const pendingResizeReplies = new Set<() => void>();
+
+function heldResizeReply<T>(
+  replies: ((response: T) => void)[],
+  cleanup: () => T,
+) {
+  return new Promise<T>((resolve) => {
+    const release = () => resolve(cleanup());
+    pendingResizeReplies.add(release);
+    replies.push((response) => {
+      pendingResizeReplies.delete(release);
+      resolve(response);
+    });
+  });
+}
 
 beforeEach(() => {
   decoder = mockFrameDecoder();
@@ -156,6 +178,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  pendingResizeReplies.forEach((reply) => reply());
+  pendingResizeReplies.clear();
   Reflect.deleteProperty(HTMLElement.prototype, "clientWidth");
   Reflect.deleteProperty(HTMLElement.prototype, "clientHeight");
   if (originalVisibility)
@@ -210,22 +234,27 @@ describe("Project browser tab surface", () => {
       tab_id: "tab-b",
       runtime_id: "runtime-a",
       device_scale_factor: 1,
+      viewer_id: anyViewerId,
     });
-    expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-      frame.url,
+    expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+      addressText(frame.url),
     );
   });
 
   it("sends ordered key and paste input fenced on the runtime and tab", async () => {
     const inputs: unknown[] = [];
-    configureBus(liveStatus, browserFrame());
+    configureBus(liveStatus, browserFrame({ spatial_revision: "page-1" }));
     server.use(
       http.post("*/v1/browser/project/resize", () =>
         HttpResponse.json({ applied: true }),
       ),
       http.post("*/v1/browser/project/input", async ({ request }) => {
         inputs.push(await request.json());
-        return HttpResponse.json({ ok: true });
+        return inputReceipt(inputHealth(inputs.length));
+      }),
+      http.post("*/v1/browser/project/clipboard/paste", async ({ request }) => {
+        inputs.push({ clipboard_paste: await request.json() });
+        return HttpResponse.json({ mode: "paste_event" });
       }),
     );
     renderBrowser(<ProjectBrowserTabSurface tabId="tab-b" />);
@@ -247,31 +276,44 @@ describe("Project browser tab surface", () => {
       target: { value: "漢字" },
       inputType: "insertFromComposition",
     });
-    fireEvent.paste(sink, { clipboardData: { getData: () => "hello" } });
-    expect(fireEvent.keyDown(sink, { key: "k", ctrlKey: true })).toBe(true);
+    fireEvent.paste(sink, {
+      clipboardData: {
+        getData: (type: string) => (type === "text/plain" ? "hello" : ""),
+      },
+    });
+    expect(fireEvent.keyDown(sink, { key: "k", ctrlKey: true })).toBe(false);
+    expect(fireEvent.keyDown(sink, { key: "Tab" })).toBe(false);
+    expect(fireEvent.keyDown(sink, { key: "Escape" })).toBe(false);
     expect(fireEvent.keyDown(sink, { key: "Tab" })).toBe(true);
-    fireEvent.keyDown(sink, { key: "Escape" });
+    const key = (name: string, modifiers: string[] = []) => ({
+      runtime_id: "runtime-a",
+      tab_id: "tab-b",
+      viewer_id: anyViewerId,
+      kind: "key",
+      key: name,
+      modifiers,
+    });
     await waitFor(() =>
       expect(inputs).toEqual([
-        {
-          runtime_id: "runtime-a",
-          tab_id: "tab-b",
-          kind: "key",
-          key: "Backspace",
-          modifiers: [],
-        },
+        key("Backspace"),
         ...["x", "世界", "漢字"].map((text) => ({
           runtime_id: "runtime-a",
           tab_id: "tab-b",
+          viewer_id: anyViewerId,
           kind: "text",
           text,
         })),
         {
-          runtime_id: "runtime-a",
-          tab_id: "tab-b",
-          kind: "text",
-          text: "hello",
+          clipboard_paste: {
+            runtime_id: "runtime-a",
+            tab_id: "tab-b",
+            spatial_revision: "page-1",
+            text: "hello",
+          },
         },
+        key("k", ["Ctrl"]),
+        key("Tab"),
+        key("Escape"),
       ]),
     );
   });
@@ -289,15 +331,15 @@ describe("Project browser tab surface", () => {
       }),
     );
     renderBrowser(<ProjectBrowserTabSurface tabId="tab-b" />);
-    const address = await screen.findByRole("textbox", { name: "Address" });
-    const go = screen.getByRole("button", { name: "Go" });
+    const address = await screen.findByRole("combobox", { name: "Address" });
+    expect(screen.queryByRole("button", { name: "Go" })).toBeNull();
     fireEvent.change(address, { target: { value: "//bad.test" } });
-    fireEvent.click(go);
+    fireEvent.keyDown(address, { key: "Enter" });
     expect(await screen.findByRole("alert")).toHaveTextContent(/address/i);
     expect(address).toHaveValue("//bad.test");
     expect(urls).toEqual([]);
     fireEvent.change(address, { target: { value: "unknown.test/path" } });
-    fireEvent.click(go);
+    fireEvent.keyDown(address, { key: "Enter" });
     await screen.findByText("Cannot resolve this host");
     expect(urls).toEqual(["https://unknown.test/path"]);
     expect(address).toHaveValue("unknown.test/path");
@@ -386,11 +428,55 @@ describe("Project browser tab surface", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     bus.frame(browserFrame({ url: "https://example.test/resumed" }));
     await waitFor(() => expect(sinkByName()).toBeEnabled());
-    expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-      "https://example.test/resumed",
+    expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+      addressText("https://example.test/resumed"),
     );
     expect(bus.controls).toHaveLength(controls);
     expect(bus.opens).toHaveLength(1);
+  });
+
+  it("keeps the last frame and retries a busy pane reassertion without replacing frame interest", async () => {
+    controlledFrames();
+    const resizes: unknown[] = [];
+    server.use(
+      http.post("*/v1/browser/project/resize", async ({ request }) => {
+        resizes.push(await request.json());
+        return resizes.length === 2
+          ? HttpResponse.json(
+              { code: "tab_busy", detail: "The browser is busy; try again" },
+              { status: 409 },
+            )
+          : HttpResponse.json({ applied: true });
+      }),
+    );
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame());
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    const controls = bus.controls.length;
+    bus.frame(
+      browserFrame({
+        viewport: { width: 1280, height: 720, device_scale_factor: 1 },
+        spatial_revision: "foreign",
+      }),
+    );
+    await screen.findByText(
+      "This tab is busy; the pane size will update when it is free",
+    );
+    expect(image).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("This browser tab is closed"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(resizes).toEqual([resizes[0], resizes[0], resizes[0]]),
+    );
+    expect(image).toBeVisible();
+    expect(bus.has(frameKey)).toBe(true);
+    expect(bus.controls).toHaveLength(controls);
+    bus.frame(browserFrame({ spatial_revision: "restored" }));
+    await waitFor(() => expect(image).not.toBeInTheDocument());
+    expect(sinkByName()).toBeEnabled();
   });
 
   it("does not treat a busy status without tabs as a closed tab", async () => {
@@ -435,9 +521,12 @@ describe("Project browser tab surface", () => {
     );
     expect(
       screen
-        .getAllByRole("textbox", { name: "Address" })
+        .getAllByRole("combobox", { name: "Address" })
         .map((input) => (input as HTMLInputElement).value),
-    ).toEqual(["https://example.test/frame-a", "https://example.test/frame-b"]);
+    ).toEqual([
+      addressText("https://example.test/frame-a"),
+      addressText("https://example.test/frame-b"),
+    ]);
     expect(bus.opens).toHaveLength(1);
   });
 });
@@ -464,9 +553,9 @@ function inputGate(
   response = (count: number) => inputReceipt(inputHealth(count)),
 ) {
   const requests: {
+    kind?: string;
     text?: string;
-    x?: number;
-    y?: number;
+    events?: { phase: string; x: number; y: number }[];
     spatial_revision?: string;
   }[] = [];
   let release: () => void = () => {
@@ -492,14 +581,31 @@ const sendText = (text: string) =>
     target: { value: text },
     inputType: "insertText",
   });
+const pressAt = (image: HTMLElement, clientX = 400, clientY = 200) => {
+  fireEvent.pointerDown(image, { clientX, clientY });
+  fireEvent.mouseDown(image, { clientX, clientY, button: 0, buttons: 1 });
+};
+const releaseAt = (clientX = 400, clientY = 200) =>
+  fireEvent.mouseUp(window, { clientX, clientY, button: 0, buttons: 0 });
 const clickInFrame = () => {
   const image = screen.getByRole("img", { name: "Browser page" });
   const bounds = vi
     .spyOn(image, "getBoundingClientRect")
     .mockReturnValue(new DOMRect(0, 0, 800, 400));
-  fireEvent.click(image, { clientX: 400, clientY: 200 });
+  pressAt(image);
+  releaseAt();
   return bounds;
 };
+const nextPaint = () =>
+  act(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+
+const pointerClick = (x: number, y: number): unknown[] => [
+  expect.objectContaining({ phase: "down", x, y, button: "left" }),
+  expect.objectContaining({ phase: "up", x, y, button: "left" }),
+];
 
 function inputStatus(
   own?: ProjectBrowserInputHealth,
@@ -597,8 +703,8 @@ describe("Project browser input health", () => {
 
     bus.frame(browserFrame({ url: "https://example.test/during-stall" }));
     await waitFor(() =>
-      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-        "https://example.test/during-stall",
+      expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+        addressText("https://example.test/during-stall"),
       ),
     );
     await publishHealth(inputHealth(3));
@@ -945,7 +1051,7 @@ describe("Project browser live frame lifetime", () => {
     sendText("already dispatched");
     await waitFor(() => expect(gate.requests).toHaveLength(1));
     clickInFrame();
-    fireEvent.pointerDown(first, { clientX: 400, clientY: 200 });
+    pressAt(first);
     act(() => {
       store.dispatch(closeTab("browser:tab-b"));
       gate.release();
@@ -954,18 +1060,18 @@ describe("Project browser live frame lifetime", () => {
     await waitFor(() => expect(first).not.toBeInTheDocument());
     bus.frame(browserFrame());
     const current = await screen.findByRole("img", { name: "Browser page" });
-    fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
     const bounds = vi
       .spyOn(current, "getBoundingClientRect")
       .mockReturnValue(new DOMRect(0, 0, 800, 400));
-    fireEvent.click(current, { detail: 1, clientX: 400, clientY: 200 });
+    releaseAt();
+    await nextPaint();
     expect(bounds).not.toHaveBeenCalled();
-    fireEvent.pointerDown(current, { clientX: 400, clientY: 200 });
-    fireEvent.click(current, { detail: 1, clientX: 400, clientY: 200 });
+    expect(gate.requests).toHaveLength(1);
+    clickInFrame();
     await waitFor(() =>
       expect(gate.requests).toMatchObject([
         { kind: "text", text: "already dispatched" },
-        { kind: "click", spatial_revision: "1" },
+        { kind: "pointer", spatial_revision: "1" },
       ]),
     );
   });
@@ -1016,29 +1122,31 @@ describe("Project browser live frame lifetime", () => {
     sendText("still available");
     await waitFor(() =>
       expect(gate.requests).toEqual([
-        { ...inputTarget, kind: "key", key: "Enter", modifiers: [] },
-        { ...inputTarget, kind: "text", text: "still available" },
+        { ...sentTarget, kind: "key", key: "Enter", modifiers: [] },
+        { ...sentTarget, kind: "text", text: "still available" },
       ]),
     );
     expect(resizes).toHaveLength(2);
 
     bus.frame(browserFrame({ viewport }));
-    expect(await screen.findByText(spatialHint)).toBeVisible();
+    await waitFor(() =>
+      expect(resizes).toEqual([resizes[0], resizes[0], resizes[0]]),
+    );
     expect(image).toBeInTheDocument();
+    expect(sink).toBeDisabled();
     expect(decoder.decode).toHaveBeenCalledTimes(1);
     bus.frame(browserFrame({ spatial_revision: "trusted" }));
-    await waitFor(() =>
-      expect(screen.queryByText(spatialHint)).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(image).not.toBeInTheDocument());
+    expect(sinkByName()).toBeEnabled();
+    expect(screen.queryByText(spatialHint)).not.toBeInTheDocument();
     expect(gate.requests).toHaveLength(2);
     clickInFrame();
     await waitFor(() =>
       expect(gate.requests[2]).toMatchObject({
-        ...inputTarget,
-        kind: "click",
+        ...sentTarget,
+        kind: "pointer",
         spatial_revision: "trusted",
-        x: 400,
-        y: 200,
+        events: pointerClick(400, 200),
       }),
     );
   });
@@ -1058,8 +1166,7 @@ describe("Project browser live frame lifetime", () => {
       await waitFor(() => expect(first).not.toBeInTheDocument());
       const expired = screen.getByRole("img", { name: "Browser page" });
       expect(resizes).toHaveLength(1);
-      if (gesture === "press")
-        fireEvent.pointerDown(expired, { clientX: 400, clientY: 200 });
+      if (gesture === "press") pressAt(expired);
       else
         fireEvent.wheel(expired, { clientX: 400, clientY: 200, deltaY: 100 });
       await waitFor(() => expect(resizes).toEqual([resizes[0], resizes[0]]));
@@ -1068,9 +1175,9 @@ describe("Project browser live frame lifetime", () => {
       await waitFor(() => expect(expired).not.toBeInTheDocument());
       const current = screen.getByRole("img", { name: "Browser page" });
       if (gesture === "press") {
-        fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
-        expect(clickInFrame()).not.toHaveBeenCalled();
-        fireEvent.pointerDown(current, { clientX: 400, clientY: 200 });
+        releaseAt();
+        await nextPaint();
+        expect(gate.requests).toHaveLength(0);
         clickInFrame();
       } else {
         vi.spyOn(current, "getBoundingClientRect").mockReturnValue(
@@ -1081,7 +1188,7 @@ describe("Project browser live frame lifetime", () => {
       await waitFor(() =>
         expect(gate.requests).toMatchObject([
           gesture === "press"
-            ? { kind: "click", spatial_revision: "after-expiry" }
+            ? { kind: "pointer", spatial_revision: "after-expiry" }
             : { kind: "wheel", spatial_revision: "after-expiry", dy: 200 },
         ]),
       );
@@ -1116,7 +1223,7 @@ describe("Project browser live frame lifetime", () => {
     clickInFrame();
     await waitFor(() =>
       expect(requests).toMatchObject([
-        { kind: "click", spatial_revision: "refused" },
+        { kind: "pointer", spatial_revision: "refused" },
       ]),
     );
     bus.frame(browserFrame({ spatial_input: false, spatial_revision: "" }));
@@ -1126,7 +1233,7 @@ describe("Project browser live frame lifetime", () => {
     release();
     await waitFor(() =>
       expect(requests).toMatchObject([
-        { kind: "click", spatial_revision: "refused" },
+        { kind: "pointer", spatial_revision: "refused" },
         { kind: "text", text: "after the new paint" },
       ]),
     );
@@ -1162,7 +1269,7 @@ describe("Project browser live frame lifetime", () => {
     expect(clickInFrame()).toHaveBeenCalled();
     fireEvent.wheel(first, { clientX: 400, clientY: 200, deltaY: 100 });
     sendText("queued text");
-    fireEvent.pointerDown(first, { clientX: 400, clientY: 200 });
+    pressAt(first);
     bus.frame({ ...trusted, spatial_input: false, spatial_revision: "" });
     bus.frame(trusted);
     await screen.findByText(spatialHint);
@@ -1171,8 +1278,8 @@ describe("Project browser live frame lifetime", () => {
     gate.release();
     await waitFor(() =>
       expect(gate.requests).toEqual([
-        { ...inputTarget, kind: "text", text: "in flight" },
-        { ...inputTarget, kind: "text", text: "queued text" },
+        { ...sentTarget, kind: "text", text: "in flight" },
+        { ...sentTarget, kind: "text", text: "queued text" },
       ]),
     );
     let releaseRecovery: () => void = () => {
@@ -1191,67 +1298,307 @@ describe("Project browser live frame lifetime", () => {
     releaseRecovery();
     await waitFor(() => expect(first).not.toBeInTheDocument());
     expect(decoder.decode).toHaveBeenCalledTimes(3);
-    const current = screen.getByRole("img", { name: "Browser page" });
-    fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
-    expect(clickInFrame()).not.toHaveBeenCalled();
-    fireEvent.pointerDown(current, { clientX: 400, clientY: 200 });
+    releaseAt();
+    await nextPaint();
+    expect(gate.requests).toHaveLength(2);
     clickInFrame();
     await waitFor(() =>
       expect(gate.requests[2]).toMatchObject({
-        kind: "click",
+        kind: "pointer",
         spatial_revision: "trusted",
       }),
     );
   });
 
-  it.each(["gap", "disconnect"] as const)(
-    "keeps old pixels read-only through a frame %s until a fresh decode",
-    async (loss) => {
+  it.each([
+    ["spatial input flag", { spatial_input: false, spatial_revision: "" }],
+    ["spatial revision", { spatial_revision: "second" }],
+  ] as const)(
+    "holds queued spatial input when a frame changes the %s before its pixels decode",
+    async (_, next) => {
+      controlledFrames();
+      const gate = inputGate();
+      renderBrowser(paneView(true));
+      await waitForFrameInterest();
+      bus.frame(browserFrame({ spatial_revision: "first" }));
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      sendText("in flight");
+      await waitFor(() => expect(gate.requests).toHaveLength(1));
+      clickInFrame();
+      fireEvent.wheel(first, { clientX: 400, clientY: 200, deltaY: 100 });
+      sendText("queued text");
+      let finishDecode: () => void = () => {
+        throw new Error("decode not held");
+      };
+      decoder.decode.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishDecode = resolve;
+          }),
+      );
+      bus.frame(browserFrame(next));
+      await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+      expect(first).toBeInTheDocument();
+      gate.release();
+      await nextPaint();
+      expect(gate.requests).toHaveLength(1);
+      finishDecode();
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      if ("spatial_input" in next) {
+        await screen.findByText("The page changed; click again");
+        await waitFor(() => expect(gate.requests).toHaveLength(2));
+        expect(gate.requests).toEqual([
+          { ...sentTarget, kind: "text", text: "in flight" },
+          { ...sentTarget, kind: "text", text: "queued text" },
+        ]);
+      } else {
+        await waitFor(() => expect(gate.requests).toHaveLength(4));
+        expect(gate.requests).toMatchObject([
+          { kind: "text", text: "in flight" },
+          {
+            kind: "pointer",
+            spatial_revision: "second",
+            events: pointerClick(400, 200),
+          },
+          { kind: "wheel", spatial_revision: "second" },
+          { kind: "text", text: "queued text" },
+        ]);
+      }
+    },
+  );
+
+  it.each([
+    [
+      "the spatial input flag changes and then recovers",
+      { spatial_input: false, spatial_revision: "" },
+      { spatial_revision: "first" },
+    ],
+    ["the spatial revision changes", { spatial_revision: "second" }, undefined],
+  ] as const)(
+    "releases a press that crossed a change of %s on the current frame",
+    async (_, next, recovered) => {
       controlledFrames();
       const gate = inputGate();
       gate.release();
       renderBrowser(paneView(true));
       await waitForFrameInterest();
-      bus.frame(browserFrame({ spatial_revision: "old" }));
-      const image = await screen.findByRole("img", { name: "Browser page" });
-      const controls = bus.controls.length;
-      if (loss === "gap") bus.gap(frameKey);
-      else bus.disconnect();
-      await screen.findByText("Reconnecting to browser…");
-      expect(image).toBeVisible();
-      expect(
-        screen.queryByText("This browser tab is closed"),
-      ).not.toBeInTheDocument();
-      expect(sinkByName()).toBeDisabled();
-      clickInFrame();
-      if (loss === "gap") {
-        await waitFor(() => expect(bus.controls).toHaveLength(controls + 1));
-        expect(bus.controls[controls]?.reset).toContainEqual(frameKey);
-        expect(bus.opens).toHaveLength(1);
-      } else {
-        await waitFor(() => expect(bus.opens).toHaveLength(2));
-      }
-      await waitForFrameInterest();
-      let decode: () => void = () => undefined;
-      decoder.decode.mockImplementationOnce(
-        () =>
-          new Promise<void>((resolve) => {
-            decode = resolve;
-          }),
+      bus.frame(browserFrame({ spatial_revision: "first" }));
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      vi.spyOn(first, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 800, 400),
       );
-      bus.frame(browserFrame({ spatial_revision: "fresh" }));
-      await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
-      expect(sinkByName()).toBeDisabled();
-      clickInFrame();
-      decode();
-      await waitFor(() => expect(sinkByName()).toBeEnabled());
-      clickInFrame();
+      pressAt(first, 100, 50);
       await waitFor(() => expect(gate.requests).toHaveLength(1));
-      expect(gate.requests[0]).toMatchObject({ spatial_revision: "fresh" });
+      expect(gate.requests[0]).toMatchObject({
+        kind: "pointer",
+        spatial_revision: "first",
+        events: [{ phase: "down", x: 100, y: 50, button: "left", buttons: 1 }],
+      });
+      bus.frame(browserFrame(next));
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      if (recovered) {
+        const displayOnly = screen.getByRole("img", { name: "Browser page" });
+        bus.frame(browserFrame(recovered));
+        await waitFor(() => expect(displayOnly).not.toBeInTheDocument());
+      }
+      const revision = recovered?.spatial_revision ?? next.spatial_revision;
+      const current = screen.getByRole("img", { name: "Browser page" });
+      vi.spyOn(current, "getBoundingClientRect").mockReturnValue(
+        new DOMRect(0, 0, 800, 400),
+      );
+      releaseAt();
+      await waitFor(() => expect(gate.requests).toHaveLength(2));
+      expect(gate.requests[1]).toMatchObject({
+        kind: "pointer",
+        spatial_revision: revision,
+        events: [{ phase: "up", x: 400, y: 200, button: "left", buttons: 0 }],
+      });
+
+      pressAt(current);
+      releaseAt();
+      await waitFor(() => expect(gate.requests).toHaveLength(3));
+      expect(gate.requests[2]).toMatchObject({
+        kind: "pointer",
+        spatial_revision: revision,
+        events: pointerClick(400, 200),
+      });
     },
   );
+
+  it("keeps old pixels read-only through a bus disconnect until a fresh decode", async () => {
+    controlledFrames();
+    const gate = inputGate();
+    gate.release();
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "old" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    bus.disconnect();
+    await screen.findByText("Reconnecting to browser…");
+    expect(image).toBeVisible();
+    expect(
+      screen.queryByText("This browser tab is closed"),
+    ).not.toBeInTheDocument();
+    expect(sinkByName()).toBeDisabled();
+    clickInFrame();
+    await waitFor(() => expect(bus.opens).toHaveLength(2));
+    await waitForFrameInterest();
+    let decode: () => void = () => undefined;
+    decoder.decode.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          decode = resolve;
+        }),
+    );
+    bus.frame(browserFrame({ spatial_revision: "fresh" }));
+    await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+    expect(sinkByName()).toBeDisabled();
+    decode();
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    expect(gate.requests[0]).toMatchObject({ spatial_revision: "fresh" });
+  });
+
+  it("holds a press made during a frame refresh and sends it with the next same-geometry token", async () => {
+    controlledFrames();
+    const gate = inputGate();
+    gate.release();
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "old" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    const controls = bus.controls.length;
+    bus.gap(frameKey);
+    await waitFor(() =>
+      expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
+    );
+    expect(image).toBeVisible();
+    clickInFrame();
+    await nextPaint();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+    expect(gate.requests).toEqual([]);
+    bus.frame(browserFrame({ spatial_revision: "new" }));
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    expect(gate.requests[0]).toMatchObject({
+      kind: "pointer",
+      spatial_revision: "new",
+      events: pointerClick(400, 200),
+    });
+    expect(
+      screen.queryByText("The page changed; click again"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("drops a held press with the quiet hint when the next frame has another geometry", async () => {
+    controlledFrames();
+    const gate = inputGate();
+    gate.release();
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "old" }));
+    await screen.findByRole("img", { name: "Browser page" });
+    const controls = bus.controls.length;
+    bus.gap(frameKey);
+    await waitFor(() =>
+      expect(bus.controls[controls]?.reset).toContainEqual(frameKey),
+    );
+    clickInFrame();
+    await nextPaint();
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(
+      640,
+    );
+    vi.spyOn(
+      HTMLImageElement.prototype,
+      "naturalHeight",
+      "get",
+    ).mockReturnValue(240);
+    bus.frame(
+      browserFrame({ spatial_revision: "resized", width: 640, height: 240 }),
+    );
+    await screen.findByText("The page changed; click again");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    expect(gate.requests).toEqual([]);
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    expect(gate.requests[0]).toMatchObject({
+      kind: "pointer",
+      spatial_revision: "resized",
+      events: pointerClick(400, 200),
+    });
+  });
+
+  it("keeps a held press when the next frame has the same viewport at another raster size", async () => {
+    controlledFrames();
+    const gate = inputGate();
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "screencast" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 800, 400),
+    );
+    sendText("in flight");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    pressAt(image);
+    await nextPaint();
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(
+      1200,
+    );
+    vi.spyOn(
+      HTMLImageElement.prototype,
+      "naturalHeight",
+      "get",
+    ).mockReturnValue(600);
+    bus.frame(
+      browserFrame({ spatial_revision: "capture", width: 1200, height: 600 }),
+    );
+    await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+    await nextPaint();
+    gate.release();
+    await waitFor(() => expect(gate.requests).toHaveLength(2));
+    expect(gate.requests[1]).toMatchObject({
+      kind: "pointer",
+      spatial_revision: "capture",
+      events: [expect.objectContaining({ phase: "down", x: 400, y: 200 })],
+    });
+  });
+
+  it("keeps a press queued behind in-flight input when a new frame paints before it is sent", async () => {
+    controlledFrames();
+    const gate = inputGate();
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "r1" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 800, 400),
+    );
+    sendText("in flight");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    pressAt(image);
+    await nextPaint();
+    bus.frame(browserFrame({ spatial_revision: "r2" }));
+    await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+    await nextPaint();
+    gate.release();
+    await waitFor(() => expect(gate.requests).toHaveLength(2));
+    expect(gate.requests[1]).toMatchObject({
+      kind: "pointer",
+      spatial_revision: "r2",
+      events: [expect.objectContaining({ phase: "down", x: 400, y: 200 })],
+    });
+    releaseAt();
+    await waitFor(() => expect(gate.requests).toHaveLength(3));
+    expect(gate.requests[2]).toMatchObject({
+      kind: "pointer",
+      spatial_revision: "r2",
+      events: [expect.objectContaining({ phase: "up", x: 400, y: 200 })],
+    });
+  });
   it.each(["deactivate", "hide"])(
-    "drops unsent input on %s and fences same-size resume until decode",
+    "drops unsent input on %s and holds same-size resume input until decode",
     async (action) => {
       controlledFrames();
       const gate = inputGate();
@@ -1293,16 +1640,19 @@ describe("Project browser live frame lifetime", () => {
       decode();
       await waitFor(() => expect(sinkByName()).toBeEnabled());
       clickInFrame();
-      await waitFor(() => expect(gate.requests).toHaveLength(2));
+      await waitFor(() => expect(gate.requests).toHaveLength(4));
       expect(gate.requests).toMatchObject([
         { text: "sent" },
-        { spatial_revision: "resumed", x: 400, y: 200 },
+        ...Array.from({ length: 3 }, () => ({
+          spatial_revision: "resumed",
+          events: pointerClick(400, 200),
+        })),
       ]);
     },
   );
 
   it.each(["displayed", "next"])(
-    "routes only while the displayed proof still matches bus receipt (%s)",
+    "routes with the displayed proof, or holds for the next same-geometry proof (%s)",
     async (next) => {
       controlledFrames();
       const gate = inputGate();
@@ -1321,19 +1671,22 @@ describe("Project browser live frame lifetime", () => {
       bus.frame(browserFrame({ spatial_revision: next }));
       await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
       expect(image).toBeInTheDocument();
-      const bounds = clickInFrame();
+      clickInFrame();
       if (next === "displayed") {
         await waitFor(() => expect(gate.requests).toHaveLength(1));
       } else {
         fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
-        expect(bounds).not.toHaveBeenCalled();
+        await nextPaint();
+        expect(gate.requests).toEqual([]);
       }
       decode();
       await waitFor(() => expect(image).not.toBeInTheDocument());
       clickInFrame();
       await waitFor(() =>
         expect(gate.requests.map((r) => r.spatial_revision)).toEqual(
-          next === "displayed" ? ["displayed", "displayed"] : ["next"],
+          next === "displayed"
+            ? ["displayed", "displayed"]
+            : ["next", "next", "next"],
         ),
       );
     },
@@ -1374,7 +1727,7 @@ describe("Project browser live frame lifetime", () => {
     width = 600;
     renderBrowser(paneView(true));
     // Wait for the newly mounted view's first measurement to complete.
-    await screen.findByRole("textbox", { name: "Address" });
+    await screen.findByRole("combobox", { name: "Address" });
     expect(bus.has(frameKey)).toBe(false);
     expect(sizes).toEqual([800, 700]);
     unblock();
@@ -1398,7 +1751,7 @@ describe("Project browser live frame lifetime", () => {
     clickInFrame();
     await waitFor(() =>
       expect(requests).toMatchObject([
-        { spatial_revision: "current", x: 300, y: 200 },
+        { spatial_revision: "current", events: pointerClick(300, 200) },
       ]),
     );
   });
@@ -1424,7 +1777,9 @@ describe("Project browser live frame lifetime", () => {
     );
     await screen.findByRole("img");
     clickInFrame();
-    await waitFor(() => expect(requests).toMatchObject([{ x: 320, y: 160 }]));
+    await waitFor(() =>
+      expect(requests).toMatchObject([{ events: pointerClick(320, 160) }]),
+    );
   });
 
   it("reconciles mounted tool viewport entry, a superseded ack, and removal via active-tab bus status", async () => {
@@ -1437,10 +1792,9 @@ describe("Project browser live frame lifetime", () => {
     server.use(
       http.post("*/v1/browser/project/resize", async ({ request }) => {
         resizes.push(await request.json());
-        if (resizes.length === 1) return HttpResponse.json({ applied: true });
-        const override = await new Promise<boolean>((resolve) =>
-          replies.push(resolve),
-        );
+        if (resizes.length <= 2 || resizes.length >= 7)
+          return HttpResponse.json({ applied: true });
+        const override = await heldResizeReply(replies, () => false);
         return HttpResponse.json(
           override
             ? { applied: false, reason: "tool_viewport_override_active" }
@@ -1469,10 +1823,11 @@ describe("Project browser live frame lifetime", () => {
     const pane = await screen.findByRole("img", { name: "Browser page" });
     await observeStatus(true, "tab-a");
     bus.frame(frameForTool("tool"));
-    await screen.findByText(spatialHint);
+    await waitFor(() => expect(resizes).toHaveLength(2));
     expect(pane).toBeInTheDocument();
+    expect(sinkByName()).toBeDisabled();
     expect(clickInFrame()).not.toHaveBeenCalled();
-    expect(resizes).toHaveLength(1);
+    expect(input.requests).toEqual([]);
 
     await observeStatus(true);
     await waitFor(() => expect(replies).toHaveLength(1));
@@ -1484,14 +1839,20 @@ describe("Project browser live frame lifetime", () => {
     clickInFrame();
     await waitFor(() =>
       expect(input.requests).toMatchObject([
-        { kind: "click", spatial_revision: "tool", x: 320, y: 160 },
+        {
+          kind: "pointer",
+          spatial_revision: "tool",
+          events: pointerClick(320, 160),
+        },
       ]),
     );
 
     await observeStatus(false);
     await waitFor(() => expect(replies).toHaveLength(2));
     bus.frame(frameForTool("untrusted-during-removal"));
-    await screen.findByText(spatialHint);
+    await screen.findByText(
+      "The agent set this tab's viewport; clicks are mapped to it once this frame is verified.",
+    );
     expect(clickInFrame()).not.toHaveBeenCalled();
     await observeStatus(true);
     replies[1](false);
@@ -1508,14 +1869,23 @@ describe("Project browser live frame lifetime", () => {
     clickInFrame();
     await waitFor(() =>
       expect(input.requests).toMatchObject([
-        { kind: "click", spatial_revision: "tool" },
-        { kind: "click", spatial_revision: "pane-restored", x: 400, y: 200 },
+        { kind: "pointer", spatial_revision: "tool" },
+        {
+          kind: "pointer",
+          spatial_revision: "pane-restored",
+          events: pointerClick(400, 200),
+        },
       ]),
     );
+    const restored = screen.getByRole("img", { name: "Browser page" });
     bus.frame(frameForTool("ordinary-mismatch"));
-    await screen.findByText(spatialHint);
+    await screen.findByText(
+      "This tab was resized elsewhere. Clicking and scrolling are paused until it matches this view.",
+    );
+    expect(restored).not.toBeInTheDocument();
+    expect(resizes).toEqual(Array.from({ length: 6 }, () => resizes[0]));
     expect(clickInFrame()).not.toHaveBeenCalled();
-    expect(resizes).toEqual(Array.from({ length: 5 }, () => resizes[0]));
+    await nextPaint();
     expect(input.requests).toHaveLength(2);
   });
 
@@ -1531,7 +1901,7 @@ describe("Project browser live frame lifetime", () => {
         resizes.push(await request.json());
         return resizes.length === 1
           ? HttpResponse.json({ applied: true })
-          : new Promise<ResizeReply>((resolve) => reply.push(resolve));
+          : heldResizeReply(reply, () => HttpResponse.json({ applied: true }));
       }),
     );
     const { store } = renderBrowser(paneView(true));
@@ -1588,7 +1958,8 @@ describe("Project browser live frame lifetime", () => {
     expect(resizes).toHaveLength(2);
     expect(input.requests).toEqual([]);
 
-    fireEvent.pointerDown(before, pointer);
+    pressAt(before);
+    releaseAt();
     wake(before);
     fireEvent.focus(sinkByName());
     await waitFor(() => expect(reply).toHaveLength(2));
@@ -1609,11 +1980,14 @@ describe("Project browser live frame lifetime", () => {
     );
     await waitFor(() => expect(before).not.toBeInTheDocument());
     const tool = screen.getByRole("img", { name: "Browser page" });
-    fireEvent.pointerDown(tool, pointer);
     clickInFrame();
     await waitFor(() =>
       expect(input.requests).toMatchObject([
-        { kind: "click", spatial_revision: "tool-current", x: 320, y: 160 },
+        {
+          kind: "pointer",
+          spatial_revision: "tool-current",
+          events: pointerClick(320, 160),
+        },
       ]),
     );
 
@@ -1626,7 +2000,7 @@ describe("Project browser live frame lifetime", () => {
     await publish(false, "tab-b", "Still removing tool override");
     expect(resizes).toHaveLength(4);
     bus.frame(browserFrame({ spatial_revision: "pane-restored" }));
-    fireEvent.pointerDown(tool, pointer);
+    pressAt(tool);
     wake(tool);
     await waitFor(() => expect(reply).toHaveLength(4));
     expect(tool).toBeInTheDocument();
@@ -1634,15 +2008,18 @@ describe("Project browser live frame lifetime", () => {
     expect(input.requests).toHaveLength(1);
     reply[3](applied());
     await waitFor(() => expect(tool).not.toBeInTheDocument());
-    const restored = screen.getByRole("img", { name: "Browser page" });
-    fireEvent.pointerUp(restored, pointer);
-    expect(clickInFrame()).not.toHaveBeenCalled();
-    fireEvent.pointerDown(restored, pointer);
+    releaseAt();
+    await nextPaint();
+    expect(input.requests).toHaveLength(1);
     clickInFrame();
     await waitFor(() =>
       expect(input.requests).toMatchObject([
-        { kind: "click", spatial_revision: "tool-current" },
-        { kind: "click", spatial_revision: "pane-restored", x: 400, y: 200 },
+        { kind: "pointer", spatial_revision: "tool-current" },
+        {
+          kind: "pointer",
+          spatial_revision: "pane-restored",
+          events: pointerClick(400, 200),
+        },
       ]),
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -1661,7 +2038,9 @@ describe("Project browser live frame lifetime", () => {
         resizes.push(await request.json());
         return resizes.length === 1
           ? HttpResponse.json({ applied: true })
-          : new Promise<ResizeReply>((resolve) => replies.push(resolve));
+          : heldResizeReply(replies, () =>
+              HttpResponse.json({ applied: true }),
+            );
       }),
     );
     const { store } = renderBrowser(paneView(true));
@@ -1760,7 +2139,11 @@ describe("Project browser live frame lifetime", () => {
     clickInFrame();
     await waitFor(() =>
       expect(input.requests).toMatchObject([
-        { kind: "click", spatial_revision: "proven", x: 320, y: 160 },
+        {
+          kind: "pointer",
+          spatial_revision: "proven",
+          events: pointerClick(320, 160),
+        },
       ]),
     );
     expect(resizes).toEqual(Array.from({ length: 4 }, () => resizes[0]));
@@ -1781,7 +2164,9 @@ describe("Project browser live frame lifetime", () => {
           resizes.push(await request.json());
           return resizes.length === 1
             ? HttpResponse.json({ applied: true })
-            : new Promise<ResizeReply>((resolve) => replies.push(resolve));
+            : heldResizeReply(replies, () =>
+                HttpResponse.json({ applied: true }),
+              );
         }),
       );
       const { store } = renderBrowser(paneView(true));
@@ -1872,10 +2257,9 @@ describe("Project browser live frame lifetime", () => {
       await waitFor(() =>
         expect(input.requests).toMatchObject([
           {
-            kind: "click",
+            kind: "pointer",
             spatial_revision: "after-interruption",
-            x: 320,
-            y: 160,
+            events: pointerClick(320, 160),
           },
         ]),
       );
@@ -1905,12 +2289,13 @@ describe("Project browser live frame lifetime", () => {
     bus.frame(browserFrame());
     await screen.findByRole("img");
     clickInFrame();
-    clickInFrame();
     await waitFor(() => expect(inputs).toBe(1));
+    clickInFrame();
+    await nextPaint();
     bus.frame(browserFrame({ url: "https://example.test/next" }));
     await waitFor(() =>
-      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-        "https://example.test/next",
+      expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+        addressText("https://example.test/next"),
       ),
     );
     const controls = bus.controls.length;
@@ -1918,12 +2303,15 @@ describe("Project browser live frame lifetime", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "the input may have been applied",
     );
+    expect(sinkByName()).toBeDisabled();
+    expect(bus.has(frameKey)).toBe(true);
     bus.frame(browserFrame({ url: "https://example.test/after-error" }));
     await waitFor(() =>
-      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-        "https://example.test/after-error",
+      expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+        addressText("https://example.test/after-error"),
       ),
     );
+    expect(sinkByName()).toBeEnabled();
     expect(inputs).toBe(1);
     expect(bus.controls).toHaveLength(controls);
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -2075,15 +2463,22 @@ describe("Project browser live frame lifetime", () => {
       .spyOn(globalThis, "ResizeObserver")
       .mockImplementation((cb) => {
         const instance = {
-          observe: vi.fn(),
+          observe: vi.fn((target: Element) => {
+            if (!target.classList.contains(styles.paneSlot)) return;
+            notify = (w, h) =>
+              cb(
+                [
+                  {
+                    target,
+                    contentRect: { width: w, height: h },
+                  } as ResizeObserverEntry,
+                ],
+                instance,
+              );
+          }),
           disconnect: vi.fn(),
           unobserve: vi.fn(),
         };
-        notify = (w, h) =>
-          cb(
-            [{ contentRect: { width: w, height: h } } as ResizeObserverEntry],
-            instance,
-          );
         return instance;
       });
     renderBrowser(<ProjectBrowserTabSurface tabId="tab-b" />);
@@ -2095,6 +2490,7 @@ describe("Project browser live frame lifetime", () => {
           tab_id: "tab-b",
           runtime_id: "runtime-a",
           device_scale_factor: 1,
+          viewer_id: anyViewerId,
         },
       ]),
     );
@@ -2106,6 +2502,7 @@ describe("Project browser live frame lifetime", () => {
       expect(resizes[resizes.length - 1]).toEqual({
         runtime_id: "runtime-a",
         device_scale_factor: 1,
+        viewer_id: anyViewerId,
         width: 777,
         height: 355,
         tab_id: "tab-b",
@@ -2138,8 +2535,8 @@ describe("Project browser live frame lifetime", () => {
     expect(decode).toHaveBeenCalledTimes(1);
     release();
     await waitFor(() =>
-      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
-        "https://example.test/frame-11",
+      expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+        addressText("https://example.test/frame-11"),
       ),
     );
     expect(decode).toHaveBeenCalledTimes(2);
@@ -2223,6 +2620,53 @@ describe("Project browser tab surface after a restart or a hint", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows the closed state after a hint expires even if another status still reports the browser stopped", async () => {
+    configureBus(stopped);
+    const chat = createDefaultChatState();
+    const chatId = chat.current_thread_id;
+    const { store } = renderBrowser(<HintSubscriber />, {
+      preloadedState: { chat },
+    });
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.running).toBe(false),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      act(() => {
+        store.dispatch(openTab(`chat:${chatId}`));
+        store.dispatch(hintFor(chatId, "tab-b"));
+      });
+      renderBrowser(paneView(true), { store });
+      expect(
+        screen.queryByText("This browser tab is closed"),
+      ).not.toBeInTheDocument();
+      const before = selectBrowserStatusProjection(store.getState())?.frame;
+      bus.status(stopped);
+      await act(async () => {
+        await vi.waitFor(() =>
+          expect(
+            selectBrowserStatusProjection(store.getState())?.frame,
+          ).not.toBe(before),
+        );
+      });
+      expect(
+        screen.queryByText("This browser tab is closed"),
+      ).not.toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(
+        screen.getByRole("heading", { name: "This browser tab is closed" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Open browser for this chat" }),
+      ).toBeInTheDocument();
+      expect(bus.has(frameKey)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("uses the existing status projection when another view mounts", async () => {
     controlledFrames();
     bus.frame(browserFrame());
@@ -2236,7 +2680,10 @@ describe("Project browser tab surface after a restart or a hint", () => {
     expect(bus.opens).toHaveLength(1);
     expect(bus.controls.slice(controlsBefore)).toEqual([
       expect.objectContaining({
-        replace: [expect.objectContaining(browserStatusKey), frameKey],
+        replace: [
+          expect.objectContaining(browserStatusKey),
+          expect.objectContaining(frameKey),
+        ],
       }),
     ]);
   });
@@ -2589,5 +3036,313 @@ describe("Project browser tab surface: review round 6", () => {
     );
     expect(starts).toBe(1);
     expect(tabRequests).toEqual([{ op: "new", chat_id: chatId }]);
+  });
+});
+
+describe("Project browser explicit clipboard gestures", () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(
+    navigator,
+    "clipboard",
+  );
+  afterEach(() => {
+    if (originalClipboard)
+      Object.defineProperty(navigator, "clipboard", originalClipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  function clipboardRoutes(paste: () => Response | Promise<Response>) {
+    const pasted: unknown[] = [];
+    const inputs: unknown[] = [];
+    const navigations: unknown[] = [];
+    server.use(
+      http.post("*/v1/browser/project/context_menu", () =>
+        HttpResponse.json({
+          prevented: false,
+          timed_out: false,
+          hit: {
+            editable: { kind: "input", is_password: false },
+            frame_url: frame.url,
+            can_go_back: false,
+            can_go_forward: false,
+          },
+        }),
+      ),
+      http.post("*/v1/browser/project/clipboard/paste", async ({ request }) => {
+        pasted.push(await request.json());
+        return paste();
+      }),
+      http.post("*/v1/browser/project/input", async ({ request }) => {
+        inputs.push(await request.json());
+        return inputReceipt(inputHealth(inputs.length));
+      }),
+      http.post("*/v1/browser/project/navigate", async ({ request }) => {
+        navigations.push(await request.json());
+        return HttpResponse.json(liveStatus);
+      }),
+    );
+    return { pasted, inputs, navigations };
+  }
+
+  function deferredClipboard() {
+    let resolveRead: (text: string) => void = () => undefined;
+    const read = vi.fn(
+      () =>
+        new Promise<unknown[]>((resolve) => {
+          resolveRead = (text) =>
+            resolve([
+              {
+                types: ["text/plain"],
+                getType: () => Promise.resolve(new Blob([text])),
+              },
+            ]);
+        }),
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { read, readText: vi.fn(), write: vi.fn(), writeText: vi.fn() },
+    });
+    return { read, resolve: (text: string) => resolveRead(text) };
+  }
+
+  async function openPasteMenu() {
+    bus.frame(browserFrame({ spatial_revision: "page-1" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    vi.spyOn(image, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 800, 400),
+    );
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    fireEvent.contextMenu(image, { clientX: 100, clientY: 50, button: 2 });
+    return screen.findByRole("menuitem", { name: "Paste" });
+  }
+
+  it.each([false, true])(
+    "pastes the clipboard only into the page the menu was opened on (navigated: %s)",
+    async (navigated) => {
+      controlledFrames();
+      const routes = clipboardRoutes(() =>
+        HttpResponse.json({ mode: "paste_event" }),
+      );
+      const { user } = renderBrowser(paneView(true));
+      const clipboard = deferredClipboard();
+      await waitForFrameInterest();
+      const item = await openPasteMenu();
+      await user.click(item);
+      await waitFor(() => expect(clipboard.read).toHaveBeenCalledTimes(1));
+      if (navigated) {
+        bus.frame(
+          browserFrame({
+            url: "https://example.test/replaced",
+            spatial_revision: "page-2",
+          }),
+        );
+        await waitFor(() =>
+          expect(screen.getByRole("combobox", { name: "Address" })).toHaveValue(
+            addressText("https://example.test/replaced"),
+          ),
+        );
+      }
+      clipboard.resolve("copied before");
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(routes.inputs).toEqual([]);
+      expect(routes.pasted).toEqual(
+        navigated
+          ? []
+          : [
+              {
+                runtime_id: "runtime-a",
+                tab_id: "tab-b",
+                spatial_revision: "page-1",
+                text: "copied before",
+              },
+            ],
+      );
+    },
+  );
+
+  it("fences an explicit paste on the page it was made on when a navigation commits before the new page paints", async () => {
+    controlledFrames();
+    const routes = clipboardRoutes(() =>
+      HttpResponse.json(
+        {
+          detail: "stale browser frame; nothing was pasted",
+          code: "stale_frame",
+        },
+        { status: 409 },
+      ),
+    );
+    const { user } = renderBrowser(paneView(true));
+    const clipboard = deferredClipboard();
+    await waitForFrameInterest();
+    const item = await openPasteMenu();
+    await user.click(item);
+    await waitFor(() => expect(clipboard.read).toHaveBeenCalledTimes(1));
+    const decodes = decoder.decode.mock.calls.length;
+    decoder.decode.mockImplementationOnce(
+      () => new Promise<void>(() => undefined),
+    );
+    bus.frame(
+      browserFrame({
+        url: "https://example.test/replaced",
+        spatial_revision: "page-2",
+      }),
+    );
+    await waitFor(() =>
+      expect(decoder.decode).toHaveBeenCalledTimes(decodes + 1),
+    );
+    clipboard.resolve("copied before");
+    await waitFor(() => expect(routes.pasted).toHaveLength(1));
+    expect(routes.pasted).toEqual([
+      {
+        runtime_id: "runtime-a",
+        tab_id: "tab-b",
+        spatial_revision: "page-1",
+        text: "copied before",
+      },
+    ]);
+    await screen.findByText("The page changed before the paste; paste again");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+    expect(routes.pasted).toHaveLength(1);
+    expect(routes.inputs).toEqual([]);
+  });
+
+  it("keeps copied and pasted clipboard contents out of the store", async () => {
+    controlledFrames();
+    const routes = clipboardRoutes(() =>
+      HttpResponse.json({ mode: "paste_event" }),
+    );
+    server.use(
+      http.post("*/v1/browser/project/clipboard/copy", () =>
+        HttpResponse.json({ text: "secret copied text", html: null }),
+      ),
+    );
+    const { store } = renderBrowser(paneView(true));
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "page-1" }));
+    await screen.findByRole("img", { name: "Browser page" });
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    fireEvent.paste(sinkByName(), {
+      clipboardData: {
+        getData: (type: string) =>
+          type === "text/plain" ? "secret pasted text" : "",
+      },
+    });
+    await waitFor(() => expect(routes.pasted).toHaveLength(1));
+    fireEvent.keyDown(sinkByName(), { key: "c", code: "KeyC", ctrlKey: true });
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("secret copied text"),
+    );
+    const state = JSON.stringify(store.getState());
+    expect(state).not.toContain("secret pasted text");
+    expect(state).not.toContain("secret copied text");
+  });
+
+  const mentions = (value: unknown, text: string) => {
+    const seen = new WeakSet();
+    return JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item !== "object" || item === null) return item;
+      if (seen.has(item)) return undefined;
+      seen.add(item);
+      return item;
+    }).includes(text);
+  };
+
+  it.each([
+    ["answered", () => HttpResponse.json({ mode: "paste_event" }), undefined],
+    [
+      "not supported by the engine (404)",
+      () => HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
+      "Pasting isn't supported by this engine version",
+    ],
+    [
+      "not supported by the engine (501)",
+      () =>
+        HttpResponse.json(
+          { detail: "Not implemented yet", code: "not_implemented" },
+          { status: 501 },
+        ),
+      "Pasting isn't supported by this engine version",
+    ],
+    [
+      "refused for a changed page (409)",
+      () =>
+        HttpResponse.json(
+          { detail: "stale browser frame", code: "stale_frame" },
+          { status: 409 },
+        ),
+      "The page changed before the paste; paste again",
+    ],
+  ] as const)(
+    "keeps a paste out of every store action and state, and off /input, when it is %s",
+    async (_, answer, hint) => {
+      const secret = "secret pasted text";
+      const recorded: unknown[] = [];
+      const stopRecording = listenerMiddleware.startListening({
+        predicate: () => true,
+        effect: (action) => {
+          recorded.push(action);
+        },
+      });
+      try {
+        controlledFrames();
+        const routes = clipboardRoutes(answer);
+        const store = setUpStore({ chat: createDefaultChatState() });
+        let leaked = false;
+        const unsubscribe = store.subscribe(() => {
+          leaked ||= JSON.stringify(store.getState()).includes(secret);
+        });
+        renderBrowser(paneView(true), { store });
+        bus.start(store);
+        await waitForFrameInterest();
+        bus.frame(browserFrame({ spatial_revision: "page-1" }));
+        await screen.findByRole("img", { name: "Browser page" });
+        await waitFor(() => expect(sinkByName()).toBeEnabled());
+        fireEvent.paste(sinkByName(), {
+          clipboardData: {
+            getData: (type: string) => (type === "text/plain" ? secret : ""),
+          },
+        });
+        await waitFor(() => expect(routes.pasted).toHaveLength(1));
+        await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+        unsubscribe();
+        expect(routes.pasted).toHaveLength(1);
+        expect(routes.inputs).toEqual([]);
+        expect(mentions(recorded, secret)).toBe(false);
+        expect(leaked).toBe(false);
+        if (hint) expect(screen.getByText(hint)).toBeInTheDocument();
+      } finally {
+        stopRecording();
+      }
+    },
+  );
+
+  it("does not let an unanswered paste hold up a navigation, and never sends it again", async () => {
+    controlledFrames();
+    const routes = clipboardRoutes(
+      () => new Promise<Response>(() => undefined),
+    );
+    renderBrowser(paneView(true));
+    await waitForFrameInterest();
+    bus.frame(browserFrame({ spatial_revision: "page-1" }));
+    await screen.findByRole("img", { name: "Browser page" });
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    fireEvent.paste(sinkByName(), {
+      clipboardData: {
+        getData: (type: string) => (type === "text/plain" ? "stuck" : ""),
+      },
+    });
+    await waitFor(() => expect(routes.pasted).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() =>
+      expect(routes.navigations).toEqual([
+        expect.objectContaining({ op: "reload", tab_id: "tab-b" }),
+      ]),
+    );
+    expect(routes.inputs).toEqual([]);
+    expect(routes.pasted).toHaveLength(1);
   });
 });

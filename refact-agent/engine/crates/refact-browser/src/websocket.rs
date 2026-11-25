@@ -93,8 +93,8 @@ impl EventDraft {
 struct WebSocketState {
     sequence: u64,
     urls: HashMap<String, String>,
-    events: VecDeque<WebSocketEvent>,
-    report_cursor: u64,
+    events: VecDeque<(Option<String>, WebSocketEvent)>,
+    report_cursors: HashMap<String, u64>,
     routes: Vec<RegisteredWebSocketRoute>,
     armed_tabs: std::collections::HashSet<String>,
     routed_sockets: HashMap<String, RoutedSocket>,
@@ -187,18 +187,19 @@ impl WebSocketRegistry {
         self.state.lock().unwrap().sequence
     }
 
-    pub fn record_created(&self, socket_id: String, url: String) {
+    pub fn record_created_on(&self, tab_target_id: &str, socket_id: String, url: String) {
         let mut state = self.state.lock().unwrap();
         let has_page_route = state
             .routed_sockets
             .values()
-            .any(|socket| socket.url == url);
+            .any(|socket| socket.url == url && socket.tab_target_id == tab_target_id);
         if has_page_route {
             return;
         }
         state.urls.insert(socket_id.clone(), url.clone());
         push_event(
             &mut state,
+            Some(tab_target_id.to_string()),
             socket_id,
             url,
             Vec::new(),
@@ -207,33 +208,45 @@ impl WebSocketRegistry {
         self.changed.notify_all();
     }
 
-    pub fn record_handshake(&self, socket_id: &str, status: u16) {
+    pub fn record_handshake(&self, tab_target_id: &str, socket_id: &str, status: u16) {
         let mut draft = EventDraft::new(WebSocketEventKind::HandshakeResponse);
         draft.status = Some(status);
-        self.record(socket_id, draft);
+        self.record(Some(tab_target_id), socket_id, draft);
     }
 
-    pub fn record_frame(&self, socket_id: &str, sent: bool, data: String, opcode: u8) {
+    pub fn record_frame(
+        &self,
+        tab_target_id: &str,
+        socket_id: &str,
+        sent: bool,
+        data: String,
+        opcode: u8,
+    ) {
         let kind = if sent {
             WebSocketEventKind::FrameSent
         } else {
             WebSocketEventKind::FrameReceived
         };
         self.record(
+            Some(tab_target_id),
             socket_id,
             EventDraft::new(kind).frame(frame_text(&data, opcode), opcode),
         );
     }
 
-    pub fn record_closed(&self, socket_id: &str) {
-        self.record(socket_id, EventDraft::new(WebSocketEventKind::Closed));
+    pub fn record_closed(&self, tab_target_id: &str, socket_id: &str) {
+        self.record(
+            Some(tab_target_id),
+            socket_id,
+            EventDraft::new(WebSocketEventKind::Closed),
+        );
         self.state.lock().unwrap().urls.remove(socket_id);
     }
 
-    pub fn record_error(&self, socket_id: &str, error: String) {
+    pub fn record_error(&self, tab_target_id: &str, socket_id: &str, error: String) {
         let mut draft = EventDraft::new(WebSocketEventKind::Error);
         draft.error = Some(mask_text(&error));
-        self.record(socket_id, draft);
+        self.record(Some(tab_target_id), socket_id, draft);
     }
 
     pub fn handle_page_event(&self, tab_target_id: &str, payload: &Value) {
@@ -250,6 +263,7 @@ impl WebSocketRegistry {
             }
             "closed" => {
                 self.record(
+                    Some(tab_target_id),
                     route_id,
                     EventDraft::new(WebSocketEventKind::Closed).routed().close(
                         payload
@@ -271,7 +285,7 @@ impl WebSocketRegistry {
                     .get("message")
                     .and_then(Value::as_str)
                     .map(mask_text);
-                self.record(route_id, draft);
+                self.record(Some(tab_target_id), route_id, draft);
             }
             _ => {}
         }
@@ -325,6 +339,7 @@ impl WebSocketRegistry {
         if route.is_some() {
             push_event(
                 &mut state,
+                Some(tab_target_id.to_string()),
                 route_id.to_string(),
                 url.to_string(),
                 protocols,
@@ -368,7 +383,7 @@ impl WebSocketRegistry {
             .frame(frame_text(data, opcode), opcode)
             .disposition(disposition_for(action));
         draft.routed = socket.routed;
-        self.record(route_id, draft);
+        self.record(None, route_id, draft);
         if matches!(action, WebSocketMessageAction::Forward) {
             self.queue_command(
                 &socket,
@@ -381,21 +396,53 @@ impl WebSocketRegistry {
         }
     }
 
-    pub fn drain_report(&self) -> Vec<WebSocketEvent> {
+    pub fn drain_report_for(&self, tab_target_id: &str) -> Vec<WebSocketEvent> {
         let mut state = self.state.lock().unwrap();
-        let cursor = state.report_cursor;
+        let oldest = state.events.front().map(|(_, event)| event.sequence);
+        state
+            .report_cursors
+            .retain(|_, cursor| oldest.is_some_and(|oldest| *cursor >= oldest));
+        let cursor = state
+            .report_cursors
+            .get(tab_target_id)
+            .copied()
+            .unwrap_or_default();
         let events = state
             .events
             .iter()
-            .filter(|event| event.sequence > cursor)
-            .cloned()
+            .filter(|(tab, event)| event.sequence > cursor && tab.as_deref() == Some(tab_target_id))
+            .map(|(_, event)| event.clone())
             .collect::<Vec<_>>();
-        state.report_cursor = state.sequence;
+        let sequence = state.sequence;
+        state
+            .report_cursors
+            .insert(tab_target_id.to_string(), sequence);
         events
     }
 
-    pub fn wait_for_frame(
+    #[cfg(test)]
+    fn wait_for_frame(
         &self,
+        matcher: Option<&UrlMatcher>,
+        after: u64,
+        timeout: Duration,
+    ) -> Result<WebSocketEvent, String> {
+        self.wait_for_frame_in(None, matcher, after, timeout)
+    }
+
+    pub fn wait_for_frame_on(
+        &self,
+        tab_target_id: &str,
+        matcher: Option<&UrlMatcher>,
+        after: u64,
+        timeout: Duration,
+    ) -> Result<WebSocketEvent, String> {
+        self.wait_for_frame_in(Some(tab_target_id), matcher, after, timeout)
+    }
+
+    fn wait_for_frame_in(
+        &self,
+        tab_target_id: Option<&str>,
         matcher: Option<&UrlMatcher>,
         after: u64,
         timeout: Duration,
@@ -403,8 +450,9 @@ impl WebSocketRegistry {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(event) = state.events.iter().find(|event| {
+            if let Some((_, event)) = state.events.iter().find(|(tab, event)| {
                 event.sequence > after
+                    && tab_target_id.is_none_or(|wanted| tab.as_deref() == Some(wanted))
                     && matches!(
                         event.kind,
                         WebSocketEventKind::FrameSent | WebSocketEventKind::FrameReceived
@@ -435,6 +483,7 @@ impl WebSocketRegistry {
                 json!({"type": "send_to_page", "data": data, "is_base64": false}),
             );
             self.record(
+                None,
                 &socket.route_id,
                 EventDraft::new(WebSocketEventKind::FrameReceived)
                     .routed()
@@ -459,6 +508,7 @@ impl WebSocketRegistry {
                 json!({"type": "close", "code": code, "reason": reason}),
             );
             self.record(
+                None,
                 &socket.route_id,
                 EventDraft::new(WebSocketEventKind::Closed)
                     .routed()
@@ -582,16 +632,28 @@ impl WebSocketRegistry {
             .collect()
     }
 
-    fn record(&self, socket_id: &str, draft: EventDraft) {
+    fn record(&self, tab_target_id: Option<&str>, socket_id: &str, draft: EventDraft) {
         let mut state = self.state.lock().unwrap();
-        let (url, protocols) = match state.routed_sockets.get(socket_id) {
-            Some(socket) => (socket.url.clone(), socket.protocols.clone()),
+        let (tab, url, protocols) = match state.routed_sockets.get(socket_id) {
+            Some(socket) => (
+                Some(socket.tab_target_id.clone()),
+                socket.url.clone(),
+                socket.protocols.clone(),
+            ),
             None => (
+                tab_target_id.map(str::to_string),
                 state.urls.get(socket_id).cloned().unwrap_or_default(),
                 Vec::new(),
             ),
         };
-        push_event(&mut state, socket_id.to_string(), url, protocols, draft);
+        push_event(
+            &mut state,
+            tab,
+            socket_id.to_string(),
+            url,
+            protocols,
+            draft,
+        );
         self.changed.notify_all();
     }
 
@@ -632,13 +694,14 @@ fn frame_text(data: &str, opcode: u8) -> String {
 
 fn push_event(
     state: &mut WebSocketState,
+    tab: Option<String>,
     socket_id: String,
     url: String,
     protocols: Vec<String>,
     draft: EventDraft,
 ) {
     state.sequence += 1;
-    state.events.push_back(WebSocketEvent {
+    let event = WebSocketEvent {
         sequence: state.sequence,
         socket_id,
         url: mask_text(&url),
@@ -652,7 +715,8 @@ fn push_event(
         disposition: draft.disposition,
         close_code: draft.close_code,
         close_reason: draft.close_reason,
-    });
+    };
+    state.events.push_back((tab, event));
     while state.events.len() > WEBSOCKET_EVENT_CAP {
         state.events.pop_front();
     }
@@ -924,15 +988,16 @@ mod tests {
     #[test]
     fn websocket_mapping_masks_frames_and_bounds_buffer() {
         let registry = WebSocketRegistry::default();
-        registry.record_created(
+        registry.record_created_on(
+            "tab-1",
             "ws-1".to_string(),
             "wss://example.test/socket?token=secret".to_string(),
         );
-        registry.record_frame("ws-1", false, "password=hunter2".to_string(), 1);
+        registry.record_frame("tab-1", "ws-1", false, "password=hunter2".to_string(), 1);
         for index in 0..WEBSOCKET_EVENT_CAP + 10 {
-            registry.record_frame("ws-1", true, format!("message-{index}"), 1);
+            registry.record_frame("tab-1", "ws-1", true, format!("message-{index}"), 1);
         }
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert_eq!(events.len(), WEBSOCKET_EVENT_CAP);
         assert!(events.iter().all(|event| !event.url.contains("secret")));
         assert!(events.iter().all(|event| {
@@ -1245,7 +1310,7 @@ mod tests {
         let event = websocket_event_from_binding_payload(&payload).unwrap();
         registry.handle_page_event("tab-1", &event);
         assert_eq!(registry.send_to_page(&pattern, "mocked-frame").unwrap(), 1);
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert!(events
             .iter()
             .any(|event| { matches!(event.kind, WebSocketEventKind::Created) && event.routed }));
@@ -1299,7 +1364,7 @@ mod tests {
             "tab-1",
             &json!({"type": "page_message", "id": "route-1", "data": "token=secret", "is_base64": false}),
         );
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].data.as_deref(), Some("token=[REDACTED]"));
     }
@@ -1335,7 +1400,7 @@ mod tests {
         assert_eq!(commands[1]["type"], json!("send_to_page"));
         assert_eq!(commands[1]["data"], json!("down"));
 
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert!(events.iter().all(|event| event.routed));
         assert_eq!(
             events
@@ -1370,7 +1435,7 @@ mod tests {
         );
 
         assert_eq!(registry.take_commands()[0]["type"], json!("send_to_server"));
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert!(events.iter().all(|event| !event.routed));
     }
 
@@ -1391,7 +1456,7 @@ mod tests {
         );
 
         assert!(registry.take_commands().is_empty());
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         let frame = events
             .iter()
             .find(|event| matches!(event.kind, WebSocketEventKind::FrameSent))
@@ -1460,7 +1525,7 @@ mod tests {
         assert_eq!(command["id"], json!("route-1"));
 
         let closed = registry
-            .drain_report()
+            .drain_report_for("tab-1")
             .into_iter()
             .find(|event| matches!(event.kind, WebSocketEventKind::Closed))
             .unwrap();
@@ -1494,7 +1559,7 @@ mod tests {
             &json!({"type": "server_message", "id": "route-1", "data": "frame", "is_base64": false}),
         );
 
-        let events = registry.drain_report();
+        let events = registry.drain_report_for("tab-1");
         assert!(!events.is_empty());
         assert!(
             events
@@ -1554,5 +1619,121 @@ mod tests {
         let remaining = registry.take_commands();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["id"], json!("route-2"));
+    }
+
+    fn frame_data(events: &[WebSocketEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| event.data.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_tab_drains_only_its_own_socket_events_with_its_own_cursor() {
+        let registry = routed_registry(
+            &UrlPattern::Text("ws://**/routed".to_string()),
+            WebSocketRouteMode::Mock,
+            WebSocketMessageAction::Capture,
+            WebSocketMessageAction::Capture,
+        );
+        registry.record_created_on("tab-a", "cdp-a".into(), "wss://a.test/live".into());
+        registry.record_created_on("tab-b", "cdp-b".into(), "wss://b.test/live".into());
+        registry.record_frame("tab-a", "cdp-a", false, "a-first".into(), 1);
+        registry.record_frame("tab-b", "cdp-b", false, "b-private".into(), 1);
+        registry.handle_page_event(
+            "tab-b",
+            &json!({"type": "created", "id": "route-b", "url": "ws://127.0.0.1:9/routed"}),
+        );
+        registry.handle_page_event(
+            "tab-b",
+            &json!({"type": "page_message", "id": "route-b", "data": "b-routed", "is_base64": false}),
+        );
+
+        let tab_a = registry.drain_report_for("tab-a");
+        assert_eq!(frame_data(&tab_a), ["a-first"]);
+        assert_eq!(
+            tab_a
+                .iter()
+                .map(|event| event.url.as_str())
+                .collect::<Vec<_>>(),
+            ["wss://a.test/live", "wss://a.test/live"]
+        );
+        registry.record_frame("tab-a", "cdp-a", true, "a-second".into(), 1);
+        assert_eq!(
+            frame_data(&registry.drain_report_for("tab-a")),
+            ["a-second"]
+        );
+
+        let tab_b = registry.drain_report_for("tab-b");
+        assert_eq!(frame_data(&tab_b), ["b-private", "b-routed"]);
+        assert!(tab_b.iter().any(|event| event.routed));
+        assert!(registry.drain_report_for("tab-b").is_empty());
+        assert!(registry.drain_report_for("tab-c").is_empty());
+    }
+
+    #[test]
+    fn frames_of_sockets_opened_before_tracking_still_reach_their_tab() {
+        let registry = WebSocketRegistry::default();
+        registry.record_frame("tab-a", "unseen", false, "late frame".into(), 1);
+        registry.record_closed("tab-a", "unseen");
+        assert_eq!(
+            registry
+                .drain_report_for("tab-a")
+                .iter()
+                .map(|event| (event.kind, event.data.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    WebSocketEventKind::FrameReceived,
+                    Some("late frame".to_string())
+                ),
+                (WebSocketEventKind::Closed, None),
+            ]
+        );
+        assert!(registry.drain_report_for("tab-b").is_empty());
+    }
+
+    #[test]
+    fn frame_waits_can_be_limited_to_one_tab() {
+        let registry = WebSocketRegistry::default();
+        registry.record_created_on("tab-b", "cdp-b".into(), "wss://b.test/live".into());
+        registry.record_frame("tab-b", "cdp-b", false, "b-only".into(), 1);
+        assert!(registry
+            .wait_for_frame_on("tab-a", None, 0, Duration::from_millis(30))
+            .is_err());
+        let frame = registry
+            .wait_for_frame_on("tab-b", None, 0, Duration::from_millis(30))
+            .unwrap();
+        assert_eq!(frame.data.as_deref(), Some("b-only"));
+    }
+
+    #[test]
+    fn closed_tabs_do_not_keep_report_cursors_once_their_events_are_evicted() {
+        let registry = WebSocketRegistry::default();
+        registry.record_created_on("tab-a", "cdp-a".into(), "wss://a.test/live".into());
+        assert_eq!(registry.drain_report_for("tab-a").len(), 1);
+        registry.record_created_on("tab-b", "cdp-b".into(), "wss://b.test/live".into());
+        for index in 0..WEBSOCKET_EVENT_CAP {
+            registry.record_frame("tab-b", "cdp-b", false, format!("b-{index}"), 1);
+        }
+        assert_eq!(
+            registry.drain_report_for("tab-b").len(),
+            WEBSOCKET_EVENT_CAP
+        );
+        assert_eq!(
+            registry
+                .state
+                .lock()
+                .unwrap()
+                .report_cursors
+                .keys()
+                .collect::<Vec<_>>(),
+            ["tab-b"],
+            "a cursor older than every buffered event is dropped"
+        );
+        assert!(registry.drain_report_for("tab-a").is_empty());
+        registry.record_frame("tab-a", "cdp-a", false, "a-late".into(), 1);
+        assert_eq!(frame_data(&registry.drain_report_for("tab-a")), ["a-late"]);
+        assert!(registry.drain_report_for("tab-a").is_empty());
     }
 }

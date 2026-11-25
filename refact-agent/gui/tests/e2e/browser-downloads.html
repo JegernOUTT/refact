@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Browser downloads fixture</title>
+    <script data-offline-env>
+      globalThis.process ??= {};
+      globalThis.process.env ??= {};
+      globalThis.process.env.NODE_ENV = "development";
+      globalThis.process.env.DEBUG = "";
+    </script>
+    <style>
+      .fixture-pane {
+        width: 240px;
+        height: 260px;
+        display: flex;
+      }
+      .fixture-pane-wide {
+        width: 600px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/tests/e2e/browser-downloads.tsx"></script>
+  </body>
+</html>

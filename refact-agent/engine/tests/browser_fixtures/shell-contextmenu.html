@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Context menu fixture</title>
+  <style>
+    html, body { margin: 0; padding: 0; font: 16px sans-serif; }
+    .box { position: absolute; left: 20px; width: 260px; height: 36px; line-height: 36px; box-sizing: border-box; border: 1px solid #888; }
+    #plain { top: 10px; }
+    #prevented { top: 56px; }
+    #link { top: 102px; display: block; }
+    #image-box { top: 148px; height: 40px; }
+    #video { position: absolute; left: 20px; top: 194px; width: 120px; height: 40px; }
+    #text { top: 240px; }
+    #area { top: 286px; height: 60px; }
+    #ce { top: 352px; }
+    #pw { top: 398px; }
+    #readonly { top: 444px; }
+    #sel { top: 490px; }
+    #shadow-host { position: absolute; left: 20px; top: 536px; width: 260px; height: 36px; }
+    #island { top: 584px; }
+    #frame { position: absolute; left: 320px; top: 10px; width: 300px; height: 120px; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="plain" class="box">plain region</div>
+  <div id="prevented" class="box">page menu region</div>
+  <a id="link" class="box" href="https://example.com/docs?page=1">Docs   link</a>
+  <div id="image-box" class="box"><img id="image" alt="Tiny pixel" width="60" height="30" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="></div>
+  <video id="video" src="/clip.mp4"></video>
+  <input id="text" class="box" type="text" value="editable text">
+  <textarea id="area" class="box">area text</textarea>
+  <div id="ce" class="box" contenteditable="true">rich editable</div>
+  <input id="pw" class="box" type="password" value="hunter2">
+  <input id="readonly" class="box" type="text" value="read only" readonly>
+  <p id="sel" class="box">Select this phrase please</p>
+  <div id="shadow-host"></div>
+  <div id="island" class="box" contenteditable="true"><span id="open">editable </span><span id="locked" contenteditable="false">locked</span></div>
+  <iframe id="frame" src="shell-contextmenu-frame.html"></iframe>
+  <script>
+    window.contexts = [];
+    document.addEventListener("contextmenu", (event) => {
+      window.contexts.push({ trusted: event.isTrusted, target: event.target.id, prevented: event.defaultPrevented, button: event.button, shift: event.shiftKey });
+    });
+    document.getElementById("prevented").addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+    });
+    const root = document.getElementById("shadow-host").attachShadow({ mode: "open" });
+    root.innerHTML = '<a id="shadow-link" href="https://example.net/shadow" style="display:block;height:36px;line-height:36px">Shadow link</a>';
+    window.selectPhrase = () => {
+      const range = document.createRange();
+      range.selectNodeContents(document.getElementById("sel"));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+    window.clearSelection = () => getSelection().removeAllRanges();
+  </script>
+</body>
+</html>

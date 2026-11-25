@@ -116,6 +116,26 @@ fn json_equal(left: &Value, right: &Value) -> bool {
     }
 }
 
+fn matching_action_variant(variants: &[Value], value: &Value) -> Option<usize> {
+    let action = value.get("action")?.as_str()?;
+    let mut matched = None;
+    for (index, variant) in variants.iter().enumerate() {
+        let field = variant.get("properties")?.get("action")?;
+        let pin = if let Some(constant) = field.get("const") {
+            constant.as_str()?
+        } else {
+            let [only] = field.get("enum")?.as_array()?.as_slice() else {
+                return None;
+            };
+            only.as_str()?
+        };
+        if pin == action && matched.replace(index).is_some() {
+            return None;
+        }
+    }
+    matched
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check(
     root: &Value,
@@ -226,6 +246,12 @@ fn check(
             if keyword == "allOf" {
                 errors.extend(results.into_iter().flatten());
             } else if matches == 0 || (keyword == "oneOf" && matches != 1) {
+                if keyword == "anyOf" {
+                    if let Some(index) = matching_action_variant(variants, value) {
+                        errors.extend(results.into_iter().nth(index).unwrap_or_default());
+                        continue;
+                    }
+                }
                 violation(
                     errors,
                     path,
@@ -387,6 +413,38 @@ fn check_size(
 mod tests {
     use super::validate;
     use serde_json::json;
+
+    #[test]
+    fn reports_only_the_matching_action_variant_errors() {
+        let schema = json!({"anyOf": [
+            {"properties": {"action": {"const": "wait_for_load_state"}, "state": {"enum": ["load"]}}, "required": ["action", "state"], "additionalProperties": false},
+            {"properties": {"action": {"enum": ["start_har_recording"]}, "mode": {"enum": ["full", "minimal"]}}, "required": ["action"], "additionalProperties": false}
+        ]});
+        for (value, path) in [
+            (
+                json!({"action":"wait_for_load_state", "state":"bogus"}),
+                "state",
+            ),
+            (
+                json!({"action":"start_har_recording", "mode":"bogus"}),
+                "mode",
+            ),
+        ] {
+            let errors = validate(&schema, &value).unwrap_err();
+            assert_eq!(
+                errors,
+                vec![super::SchemaViolation {
+                    path: path.into(),
+                    message: format!("'{path}' must be one of the enum values"),
+                }]
+            );
+        }
+        let errors = validate(&schema, &json!({"action":"unknown"})).unwrap_err();
+        assert_eq!(errors.len(), 4);
+        assert!(errors[0]
+            .message
+            .contains("must match at least one anyOf variant"));
+    }
 
     #[test]
     fn enforces_exclusive_numeric_bounds() {

@@ -193,6 +193,7 @@ jobs:
         env:
           REFACT_DISCOVERY_CHROME: "1"
           REFACT_NETWORK_CHROME: "1"
+          REFACT_RECONNECT_CHROME: "1"
         shell: bash
         run: |
           export GITHUB_SHA="$REFACT_SOURCE_SHA"

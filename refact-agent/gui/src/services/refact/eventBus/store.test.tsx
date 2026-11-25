@@ -940,4 +940,37 @@ describe("event bus store", () => {
       store.dispatch(stopEventBus());
     }
   });
+  it("never exposes the previous engine's projections or connection under a new endpoint", async () => {
+    const { bus, store, settle } = setup();
+    store.dispatch(subscribeToBus(rootsInterest, vi.fn()));
+    store.dispatch(startEventBus());
+    try {
+      await settle();
+      bus.emit(rootsFrame("/engine-a", "0", bus.streams[0].revision));
+      await settle();
+      expect(selectBusProjection(store.getState(), rootsInterest)).toEqual({
+        workspace_roots: ["/engine-a"],
+        project_root: null,
+      });
+      expect(store.getState().eventBus.status).toBe("connected");
+      const leaks: unknown[] = [];
+      const unsubscribe = store.subscribe(() => {
+        const state = store.getState();
+        if (state.config.lspUrl !== "http://replacement.test") return;
+        const { status, identity } = state.eventBus;
+        const roots = selectBusProjection(state, rootsInterest);
+        if (status === "connected" || identity !== undefined || roots)
+          leaks.push({ status, identity, roots });
+      });
+      store.dispatch(updateConfig({ lspUrl: "http://replacement.test" }));
+      unsubscribe();
+      expect(leaks).toEqual([]);
+      expect(store.getState().eventBus.byKey).toEqual({});
+      store.dispatch(updateConfig({ shiftEnterToSubmit: true }));
+      await settle();
+      expect(bus.streams).toHaveLength(2);
+    } finally {
+      store.dispatch(stopEventBus());
+    }
+  });
 });

@@ -2,6 +2,10 @@ import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { FetchArgs, FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import { RootState } from "../../app/store";
 import {
+  browserScopeChangedError,
+  browserShellGeneration,
+} from "./browserShellGeneration";
+import {
   BROWSER_ACTION,
   BROWSER_START,
   BROWSER_STOP,
@@ -633,6 +637,8 @@ export const BROWSER_PROJECT_TAB = "/v1/browser/project/tab";
 export const BROWSER_PROJECT_NAVIGATE = "/v1/browser/project/navigate";
 export const BROWSER_PROJECT_INPUT = "/v1/browser/project/input";
 export const BROWSER_PROJECT_RESIZE = "/v1/browser/project/resize";
+export const BROWSER_PROJECT_VIEWER_RELEASE =
+  "/v1/browser/project/viewer/release";
 
 type ProjectBrowserInputState =
   | { state: "ready"; reason: null }
@@ -657,6 +663,8 @@ export type ProjectBrowserTab = {
   last_chat: string | null;
   last_used_ms: number | null;
   input?: ProjectBrowserInputHealth;
+  tool_viewport_override?: boolean;
+  zoom?: number;
 };
 
 export type ProjectBrowserViewport = { width: number; height: number };
@@ -678,19 +686,62 @@ export type ProjectBrowserTabRequest =
   | { op: "new"; url?: string; chat_id?: string };
 
 export type ProjectBrowserNavigateRequest =
-  | { url: string; tab_id?: string }
-  | { op: "back" | "forward" | "reload"; tab_id?: string };
+  | {
+      url: string;
+      tab_id?: string;
+      transition?: "typed" | "link" | "bookmark" | "suggestion";
+    }
+  | { op: "back" | "forward" | "stop"; tab_id?: string }
+  | { op: "reload"; tab_id?: string; ignore_cache?: boolean };
 
 export type ProjectBrowserModifier = "Alt" | "Ctrl" | "Meta" | "Shift";
 
 export type ProjectBrowserInputFence = { runtime_id: string; tab_id: string };
 
-type ProjectBrowserInputReceipt =
+export type ProjectBrowserInputReceipt =
   | { kind: "legacy" }
-  | { kind: "sent"; input: ProjectBrowserInputHealth };
+  | {
+      kind: "sent";
+      input: ProjectBrowserInputHealth;
+      default_prevented?: boolean | null;
+      /** Pointer releases the engine dropped because this viewer did not hold the button. */
+      dropped_pointer_events?: number;
+    };
 
-export type ProjectBrowserInputRequest = ProjectBrowserInputFence &
-  (
+export const PROJECT_BROWSER_POINTER_EVENTS_MAX = 16;
+
+export type ProjectBrowserPointerEvent = {
+  phase: "move" | "down" | "up";
+  x: number;
+  y: number;
+  button: "none" | BrowserMouseButton;
+  buttons: number;
+  click_count: number;
+  t: number;
+};
+
+export type ProjectBrowserEditCommand =
+  | "copy"
+  | "cut"
+  | "paste"
+  | "selectAll"
+  | "undo"
+  | "redo";
+
+export type ProjectBrowserKeyInput = {
+  kind: "key";
+  key: string;
+  modifiers: ProjectBrowserModifier[];
+  code?: string;
+  location?: number;
+  auto_repeat?: boolean;
+  commands?: ProjectBrowserEditCommand[];
+  report_default_prevented?: boolean;
+};
+
+export type ProjectBrowserInputRequest = ProjectBrowserInputFence & {
+  viewer_id?: string;
+} & (
     | {
         kind: "click";
         spatial_revision?: string;
@@ -698,7 +749,13 @@ export type ProjectBrowserInputRequest = ProjectBrowserInputFence &
         y: number;
         button: BrowserMouseButton;
       }
-    | { kind: "key"; key: string; modifiers: ProjectBrowserModifier[] }
+    | {
+        kind: "pointer";
+        spatial_revision?: string;
+        modifiers: ProjectBrowserModifier[];
+        events: ProjectBrowserPointerEvent[];
+      }
+    | ProjectBrowserKeyInput
     | { kind: "text"; text: string }
     | {
         kind: "wheel";
@@ -707,13 +764,25 @@ export type ProjectBrowserInputRequest = ProjectBrowserInputFence &
         y: number;
         dx: number;
         dy: number;
+        modifiers?: ProjectBrowserModifier[];
       }
   );
 
 export type ProjectBrowserResizeRequest = ProjectBrowserViewport & {
   device_scale_factor?: number;
+  zoom?: number;
   runtime_id?: string;
   tab_id?: string;
+  viewer_id?: string;
+  claim?: boolean;
+};
+
+export type ProjectBrowserResizeAck = {
+  applied: boolean;
+  zoom?: number;
+  toolOverride?: boolean;
+  paneOwnedElsewhere: boolean;
+  ownerEpoch?: number;
 };
 
 export type ProjectBrowserFrame = {
@@ -728,6 +797,8 @@ export type ProjectBrowserFrame = {
   viewport: ProjectBrowserViewport & { device_scale_factor: number };
   spatial_input: boolean;
   spatial_revision: string;
+  owner_viewer_id?: string;
+  owner_epoch?: number;
 };
 
 const PROJECT_BROWSER_FRAME_MIMES = ["image/jpeg", "image/png", "image/webp"];
@@ -826,6 +897,9 @@ const optionalNonEmptyString = (value: unknown): string | null | undefined => {
   return text === "" ? null : text;
 };
 
+const isProjectBrowserZoom = (value: unknown): value is number =>
+  typeof value === "number" && value >= 0.25 && value <= 5;
+
 function normalizeProjectBrowserTab(value: unknown): ProjectBrowserTab | null {
   if (!isRecord(value)) return null;
   const { tab_id, url, title, last_used_ms } = value;
@@ -853,6 +927,10 @@ function normalizeProjectBrowserTab(value: unknown): ProjectBrowserTab | null {
         ? last_used_ms
         : null,
     ...(isProjectBrowserInputHealth(value.input) ? { input: value.input } : {}),
+    ...(typeof value.tool_viewport_override === "boolean"
+      ? { tool_viewport_override: value.tool_viewport_override }
+      : {}),
+    ...(isProjectBrowserZoom(value.zoom) ? { zoom: value.zoom } : {}),
   };
 }
 
@@ -920,6 +998,19 @@ export function normalizeProjectBrowserFrame(
   if (typeof data !== "string" || data.length === 0) return null;
   if (typeof tab_id !== "string" || tab_id.length === 0) return null;
   if (!isPositiveSize(width) || !isPositiveSize(height)) return null;
+  const { owner_viewer_id, owner_epoch } = value;
+  if (
+    owner_viewer_id !== undefined &&
+    owner_viewer_id !== null &&
+    (typeof owner_viewer_id !== "string" || owner_viewer_id.length === 0)
+  )
+    return null;
+  if (
+    owner_epoch !== undefined &&
+    owner_epoch !== null &&
+    !isNonnegativeInteger(owner_epoch)
+  )
+    return null;
   return {
     runtime_id,
     mime,
@@ -936,6 +1027,8 @@ export function normalizeProjectBrowserFrame(
     },
     spatial_input,
     spatial_revision,
+    ...(typeof owner_viewer_id === "string" ? { owner_viewer_id } : {}),
+    ...(typeof owner_epoch === "number" ? { owner_epoch } : {}),
   };
 }
 
@@ -961,6 +1054,73 @@ export const isProjectBrowserConflict = (error: unknown): boolean =>
 export const isProjectBrowserTabGone = (error: unknown): boolean =>
   isRecord(error) && error.status === 410;
 
+const isProjectBrowserConflictCode = (error: unknown, code: string) =>
+  isRecord(error) &&
+  error.status === 409 &&
+  isRecord(error.data) &&
+  error.data.code === code;
+
+export const isProjectBrowserStaleFrame = (error: unknown): boolean =>
+  isProjectBrowserConflictCode(error, "stale_frame");
+
+export const isProjectBrowserTabBusy = (error: unknown): boolean =>
+  isProjectBrowserConflictCode(error, "tab_busy");
+
+export const isProjectBrowserCapturePending = (error: unknown): boolean =>
+  isProjectBrowserConflictCode(error, "capture_pending");
+
+const INPUT_REFUSAL_CODES = new Set([
+  "stale_frame",
+  "capture_pending",
+  "capture_unresolved",
+  "tab_busy",
+  "page_not_responding",
+  "stale_runtime",
+  "untrusted_caller",
+  "invalid_request",
+  "engine_shutting_down",
+]);
+
+/**
+ * The engine refused this input before dispatching any of it (fence, gate, capture, validation or shutdown).
+ * Anything else that failed may have been applied in part, including any 410: the tab can close after dispatch.
+ */
+export function isProjectBrowserInputRefused(error: unknown): boolean {
+  if (!isRecord(error) || error.status === 410) return false;
+  if (error.status === 403 || error.status === 422) return true;
+  return (
+    typeof error.status === "number" &&
+    isRecord(error.data) &&
+    typeof error.data.code === "string" &&
+    INPUT_REFUSAL_CODES.has(error.data.code)
+  );
+}
+
+export function projectBrowserResizeAck(
+  value: unknown,
+): ProjectBrowserResizeAck | null {
+  if (!isRecord(value) || typeof value.applied !== "boolean") return null;
+  if (
+    value.owner_epoch !== undefined &&
+    !isNonnegativeInteger(value.owner_epoch)
+  )
+    return null;
+  if (value.zoom !== undefined && !isProjectBrowserZoom(value.zoom))
+    return null;
+  const paneOwnedElsewhere = value.reason === "pane_owned_by_another_viewer";
+  return {
+    applied: value.applied,
+    ...(isProjectBrowserZoom(value.zoom) ? { zoom: value.zoom } : {}),
+    paneOwnedElsewhere,
+    ...(paneOwnedElsewhere
+      ? {}
+      : { toolOverride: value.reason === "tool_viewport_override_active" }),
+    ...(typeof value.owner_epoch === "number"
+      ? { ownerEpoch: value.owner_epoch }
+      : {}),
+  };
+}
+
 type ProjectBrowserQueryResult =
   | { data: unknown; error?: undefined }
   | { error: FetchBaseQueryError; data?: undefined };
@@ -978,12 +1138,15 @@ async function postProjectBrowser<T>(
   timeout?: number,
 ): Promise<{ data: T } | { error: FetchBaseQueryError }> {
   const state = api.getState() as RootState;
+  const generation = browserShellGeneration(state);
   const response = await baseQuery({
     url: buildApiUrlFromState(state, path),
     method: "POST",
     body,
     ...(timeout !== undefined ? { timeout } : {}),
   });
+  if (browserShellGeneration(api.getState()) !== generation)
+    return { error: browserScopeChangedError() };
   if (response.error) return { error: response.error };
   const data = normalize(response.data);
   if (data === null)
@@ -1000,6 +1163,28 @@ export function prepareBrowserHeaders(headers: Headers, token?: string | null) {
   headers.set("credentials", "same-origin");
   if (token) headers.set("Authorization", `Bearer ${token}`);
   return headers;
+}
+
+export type ProjectBrowserViewerRelease = ProjectBrowserInputFence & {
+  viewer_id: string;
+};
+
+export function releaseProjectBrowserViewer(
+  url: string,
+  apiKey: string | null | undefined,
+  body: ProjectBrowserViewerRelease,
+): void {
+  void fetch(url, {
+    method: "POST",
+    keepalive: true,
+    headers: prepareBrowserHeaders(
+      new Headers({ "Content-Type": "application/json" }),
+      apiKey,
+    ),
+    body: JSON.stringify(body),
+  })
+    .then((response) => response.body?.cancel())
+    .catch(() => undefined);
 }
 
 export const browserApi = createApi({
@@ -1291,7 +1476,22 @@ export const browserApi = createApi({
             matchesInputFence(data, args) &&
             isProjectBrowserInputHealth(data.input)
           )
-            return { data: { kind: "sent", input: data.input } };
+            return {
+              data: {
+                kind: "sent",
+                input: data.input,
+                ...(args.kind === "key" &&
+                args.report_default_prevented === true &&
+                (typeof data.default_prevented === "boolean" ||
+                  data.default_prevented === null)
+                  ? { default_prevented: data.default_prevented }
+                  : {}),
+                ...(args.kind === "pointer" &&
+                isNonnegativeInteger(data.dropped_pointer_events)
+                  ? { dropped_pointer_events: data.dropped_pointer_events }
+                  : {}),
+              },
+            };
         }
         return {
           error: {
@@ -1302,7 +1502,7 @@ export const browserApi = createApi({
       },
     }),
     projectBrowserResize: builder.mutation<
-      { applied: boolean; toolOverride: boolean },
+      ProjectBrowserResizeAck,
       ProjectBrowserResizeRequest
     >({
       queryFn: (args, api, _extraOptions, baseQuery) =>
@@ -1311,14 +1511,7 @@ export const browserApi = createApi({
           baseQuery,
           BROWSER_PROJECT_RESIZE,
           args,
-          (value) =>
-            isRecord(value) && typeof value.applied === "boolean"
-              ? {
-                  applied: value.applied,
-                  toolOverride:
-                    value.reason === "tool_viewport_override_active",
-                }
-              : null,
+          projectBrowserResizeAck,
           15000,
         ),
     }),

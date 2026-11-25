@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Pointer navigation source</title>
+<button id="plain" onclick="window.plainHits = (window.plainHits || 0) + 1">plain</button>
+<a id="anchor" href="#anchor">anchor</a>
+<button id="detach-after" onclick="this.remove()">detach after click</button>
+<a id="cancelled-nav" href="nav-destination.html" onclick="window.cancelled = (window.cancelled || 0) + 1; event.preventDefault()">cancel navigation</a>
+<a id="navigate" href="nav-destination.html">cross-document</a>
+<button id="detach-before" onmousedown="this.remove()">detach before click</button>
+<a id="popup" href="nav-destination.html" target="_blank">popup</a>
+<button id="detach-and-navigate" onmousedown="this.remove(); location='nav-destination.html'">detach and navigate</button>

@@ -11,30 +11,59 @@ import {
   type ProjectBrowserStatus,
 } from "../../services/refact/browser";
 import { topicKeyId } from "../../services/refact/eventBus/protocol";
-import { busProjectionReceived } from "../../services/refact/eventBus/store";
-import { setInformation } from "../Errors/informationSlice";
-import { isValidBrowserTabId } from "../Workspace/surfaceKey";
 import {
+  busBindingReset,
+  busProjectionReceived,
+} from "../../services/refact/eventBus/store";
+import type { ShellEnvelope } from "../../services/refact/browserShellEvents";
+import { setInformation } from "../Errors/informationSlice";
+import {
+  isValidBrowserTabId,
+  makeBrowserTabSurfaceKey,
+} from "../Workspace/surfaceKey";
+import {
+  canInsertBrowserTab,
   canShowBrowserTabForChat,
+  closeTab,
+  insertBrowserTab,
   isBrowserViewHeldByVisibleChat,
   pruneBrowserTabSurfaces,
   selectBrowserViewOwners,
   selectFocusedWorkspaceChatId,
+  setActiveTab,
   showBrowserTabForChat,
 } from "../Workspace/workspaceSlice";
+import {
+  applyShellEvents,
+  browserShellScopeChanged,
+  isCurrentShellBatch,
+  selectShellTab,
+  type ShellPosition,
+} from "./shell/browserShellSlice";
 
 export const openBrowserTabForChat = createAction<{
   chatId?: string;
   tabId: string;
   automatic?: boolean;
   awaitStatus?: boolean;
+  /** The browser window to show it in (see selectBrowserPlacementWindow). */
+  leafId?: string;
 }>("browserViews/openBrowserTabForChat");
+
+/** Agent activity, closes and snapshots the shell slice accepted in one batch. */
+export const browserAgentActivityApplied = createAction<{
+  acted: string[];
+  closed: string[];
+  open: string[] | null;
+  at_ms: number;
+}>("browserViews/agentActivityApplied");
 
 const MAX_HANDLED_HINTS = 256;
 const MAX_HINT_CHATS = 64;
 const STALE_STATUS_MISSES = 2;
 const AWAITING_TAB_TIMEOUT_MS = 10_000;
 export const browserStatusInterest = { topic: "browser.status" } as const;
+export const AGENT_RECENT_ACTIVITY_MS = 10_000;
 
 export const BROWSER_VIEW_CAP_NOTICE =
   "The browser tab could not be shown next to this chat because the workspace has too many panes or tabs. Close some and try again.";
@@ -49,6 +78,8 @@ export type BrowserViewsState = {
   stableStatus?: { key: string; status: ProjectBrowserStatus };
   awaitingTabs: Partial<Record<string, true>>;
   showingChats: string[];
+  agentActedAt: Partial<Record<string, number>>;
+  closingTabs: Partial<Record<string, number>>;
 };
 
 const initialState: BrowserViewsState = {
@@ -56,6 +87,8 @@ const initialState: BrowserViewsState = {
   handledHints: {},
   awaitingTabs: {},
   showingChats: [],
+  agentActedAt: {},
+  closingTabs: {},
 };
 
 export const selectBrowserStatusKey = (state: RootState) => {
@@ -132,6 +165,18 @@ export const browserViewsSlice = createSlice({
       const index = state.showingChats.indexOf(action.payload);
       if (index >= 0) state.showingChats.splice(index, 1);
     },
+    browserTabCloseStarted: {
+      reducer: (
+        state,
+        action: PayloadAction<{ tabId: string; at_ms: number }>,
+      ) => {
+        state.closingTabs[action.payload.tabId] = action.payload.at_ms;
+      },
+      prepare: (tabId: string) => ({ payload: { tabId, at_ms: Date.now() } }),
+    },
+    browserTabCloseFinished: (state, action: PayloadAction<string>) => {
+      Reflect.deleteProperty(state.closingTabs, action.payload);
+    },
     browserHintsHandled: (
       state,
       action: PayloadAction<{
@@ -163,6 +208,28 @@ export const browserViewsSlice = createSlice({
       );
     },
   },
+  extraReducers: (builder) => {
+    builder
+      .addCase(browserShellScopeChanged, (state) => {
+        state.agentActedAt = {};
+        state.stableStatus = undefined;
+      })
+      .addCase(busBindingReset, (state) => {
+        state.stableStatus = undefined;
+      })
+      .addCase(browserAgentActivityApplied, (state, action) => {
+        const { acted, closed, open, at_ms } = action.payload;
+        if (open) {
+          const kept = new Set(open);
+          for (const tabId of Object.keys(state.agentActedAt))
+            if (!kept.has(tabId))
+              Reflect.deleteProperty(state.agentActedAt, tabId);
+        }
+        for (const tabId of acted) state.agentActedAt[tabId] = at_ms;
+        for (const tabId of closed)
+          Reflect.deleteProperty(state.agentActedAt, tabId);
+      });
+  },
   selectors: {
     selectBrowserTabHintNames: (state) => state.names,
     selectBrowserHintHandled: (state, chatId: string, toolCallId: string) =>
@@ -171,11 +238,20 @@ export const browserViewsSlice = createSlice({
       tabId in state.awaitingTabs,
     selectBrowserShowInProgress: (state, chatId: string) =>
       state.showingChats.includes(chatId),
+    selectBrowserAgentActedAt: (state, tabId: string) =>
+      state.agentActedAt[tabId],
+    selectBrowserTabClosing: (state, tabId: string) =>
+      tabId in state.closingTabs,
   },
 });
 
-export const { browserHintsHandled, browserShowStarted, browserShowFinished } =
-  browserViewsSlice.actions;
+export const {
+  browserHintsHandled,
+  browserShowStarted,
+  browserShowFinished,
+  browserTabCloseStarted,
+  browserTabCloseFinished,
+} = browserViewsSlice.actions;
 export const projectBrowserStatusObserved =
   browserViewsSlice.actions.statusObserved;
 export const {
@@ -183,9 +259,54 @@ export const {
   selectBrowserHintHandled,
   selectBrowserTabAwaitingStatus,
   selectBrowserShowInProgress,
+  selectBrowserAgentActedAt,
+  selectBrowserTabClosing,
 } = browserViewsSlice.selectors;
 
-function withStableBrowserTabs(
+/** True while the tab's current state says the agent holds it, and for AGENT_RECENT_ACTIVITY_MS after its last accepted activity. */
+export function selectBrowserAgentRecentlyActive(
+  state: RootState,
+  runtimeId: string | null | undefined,
+  tabId: string,
+  nowMs: number,
+): boolean {
+  const acting = Boolean(selectShellTab(state, runtimeId, tabId)?.agent);
+  const actedAt = selectBrowserAgentActedAt(state, tabId);
+  return (
+    acting ||
+    (actedAt !== undefined && nowMs - actedAt < AGENT_RECENT_ACTIVITY_MS)
+  );
+}
+
+/** The envelopes of `events` (snapshots included) that the shell slice applied, given its position before and after. */
+export function appliedShellEvents(
+  before: ShellPosition | null,
+  after: ShellPosition | null,
+  events: readonly ShellEnvelope[],
+): ShellEnvelope[] {
+  if (!after?.runtime_id) return [];
+  let floor =
+    before?.runtime_id === after.runtime_id && before.epoch === after.epoch
+      ? before.seq
+      : undefined;
+  const applied: ShellEnvelope[] = [];
+  for (const event of events) {
+    if (event.runtime_id !== after.runtime_id || event.epoch !== after.epoch)
+      continue;
+    if (event.type === "snapshot") {
+      floor = event.seq;
+      applied.push(event);
+      continue;
+    }
+    if (floor === undefined || event.seq <= floor || event.seq > after.seq)
+      continue;
+    floor = event.seq;
+    applied.push(event);
+  }
+  return applied;
+}
+
+export function withStableBrowserTabs(
   status: ProjectBrowserStatus | undefined,
   stable: ProjectBrowserStatus | null,
 ): ProjectBrowserStatus | undefined {
@@ -247,7 +368,13 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
   const getState = () => api.getState() as RootState;
   const pending = new Map<
     string,
-    { chatId: string; tabId: string; automatic: boolean; awaitStatus: boolean }
+    {
+      chatId: string;
+      tabId: string;
+      automatic: boolean;
+      awaitStatus: boolean;
+      leafId?: string;
+    }
   >();
   const misses = new Map<string, number>();
   const waits = new Map<string, number>();
@@ -258,6 +385,7 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
     tabId: string,
     automatic: boolean,
     awaitStatus: boolean,
+    leafId?: string,
   ) => {
     if (!isValidBrowserTabId(tabId)) {
       dispatch(setInformation(BROWSER_VIEW_INVALID_TAB_NOTICE));
@@ -271,6 +399,7 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
         tabId,
         automatic,
         awaitStatus,
+        leafId,
       });
       return;
     }
@@ -279,7 +408,9 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       isBrowserViewHeldByVisibleChat(state.workspace, chatId, tabId)
     )
       return;
-    if (!canShowBrowserTabForChat(state.workspace, chatId, tabId)) {
+    if (
+      !canShowBrowserTabForChat(state.workspace, chatId, tabId, false, leafId)
+    ) {
       dispatch(setInformation(BROWSER_VIEW_CAP_NOTICE));
       return;
     }
@@ -299,7 +430,85 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       );
       dispatch(awaitingTabStarted(tabId));
     }
-    dispatch(showBrowserTabForChat({ chatId, tabId, automatic }));
+    dispatch(showBrowserTabForChat({ chatId, tabId, automatic, leafId }));
+  };
+
+  const placeCreatedTab = (
+    event: Extract<ShellEnvelope, { type: "tab_created" }>,
+  ) => {
+    const tabId = event.tab.tab_id;
+    const opener = event.opener_tab_id ?? event.tab.opener_tab_id;
+    const state = getState();
+    const owners = selectBrowserViewOwners(state);
+    const chatId = opener ? owners[opener] : undefined;
+    if (!opener || !chatId || owners[tabId]) return;
+    if (!isValidBrowserTabId(tabId)) {
+      dispatch(setInformation(BROWSER_VIEW_INVALID_TAB_NOTICE));
+      return;
+    }
+    const byAgent = event.initiator === "agent";
+    const placement = {
+      chatId,
+      tabId,
+      afterTabId: opener,
+      activate: event.disposition === "foreground" && !byAgent,
+      automatic: byAgent,
+    };
+    if (!canInsertBrowserTab(state.workspace, placement)) {
+      dispatch(setInformation(BROWSER_VIEW_CAP_NOTICE));
+      return;
+    }
+    dispatch(insertBrowserTab(placement));
+  };
+
+  const showLeavePrompt = (
+    event: Extract<ShellEnvelope, { type: "dialog_opened" }>,
+  ) => {
+    const tabId = event.tab_id;
+    if (
+      event.dialog.kind !== "beforeunload" ||
+      event.dialog.during_agent ||
+      !isValidBrowserTabId(tabId)
+    )
+      return;
+    const state = getState();
+    const closing = selectBrowserTabClosing(state, tabId);
+    const chatId = selectBrowserViewOwners(state)[tabId] as string | undefined;
+    if (chatId && closing)
+      dispatch(setActiveTab(makeBrowserTabSurfaceKey(tabId)));
+    else if (chatId)
+      dispatch(insertBrowserTab({ chatId, tabId, activate: true }));
+    else if (closing) dispatch(openBrowserTabForChat({ tabId }));
+  };
+
+  const recordAgentActivity = (
+    events: readonly ShellEnvelope[],
+    atMs: number,
+  ) => {
+    const acted: string[] = [];
+    const closed: string[] = [];
+    let open: string[] | null = null;
+    for (const event of events) {
+      if (event.type === "snapshot") {
+        open = event.tabs.map((tab) => tab.tab_id);
+        acted.length = 0;
+        closed.length = 0;
+      } else if (event.type === "agent_activity") acted.push(event.tab_id);
+      else if (event.type === "tab_closed") closed.push(event.tab_id);
+    }
+    if (open !== null || acted.length > 0 || closed.length > 0)
+      dispatch(
+        browserAgentActivityApplied({ acted, closed, open, at_ms: atMs }),
+      );
+  };
+
+  const dropClosedTab = (tabId: string) => {
+    misses.delete(tabId);
+    if (
+      isValidBrowserTabId(tabId) &&
+      selectBrowserViewOwners(getState())[tabId]
+    )
+      dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)));
   };
 
   const pruneStale = (
@@ -341,7 +550,22 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
   return (next) => (action) => {
     const before = getState();
     const result = next(action);
-    if (openBrowserTabForChat.match(action)) {
+    if (
+      applyShellEvents.match(action) &&
+      isCurrentShellBatch(getState(), action)
+    ) {
+      const applied = appliedShellEvents(
+        before.browserShell.position,
+        getState().browserShell.position,
+        action.payload.events,
+      );
+      recordAgentActivity(applied, action.payload.at_ms);
+      for (const event of applied) {
+        if (event.type === "tab_created") placeCreatedTab(event);
+        else if (event.type === "tab_closed") dropClosedTab(event.tab_id);
+        else if (event.type === "dialog_opened") showLeavePrompt(event);
+      }
+    } else if (openBrowserTabForChat.match(action)) {
       const state = getState();
       const chatId =
         action.payload.chatId ??
@@ -355,6 +579,7 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
           action.payload.tabId,
           action.payload.automatic === true,
           action.payload.awaitStatus === true,
+          action.payload.leafId,
         );
       else dispatch(setInformation(BROWSER_VIEW_NO_CHAT_NOTICE));
     } else if (
@@ -383,7 +608,13 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
         pending.delete(key);
       } else if (state.chat.threads[intent.chatId]?.snapshot_received) {
         pending.delete(key);
-        show(intent.chatId, intent.tabId, intent.automatic, intent.awaitStatus);
+        show(
+          intent.chatId,
+          intent.tabId,
+          intent.automatic,
+          intent.awaitStatus,
+          intent.leafId,
+        );
       }
     }
     const state = getState();

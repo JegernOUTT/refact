@@ -37,6 +37,7 @@ type Interceptor = {
   result: HitTargetResult | undefined;
   progressed: boolean;
   terminal: boolean;
+  receiptSent: boolean;
 };
 
 const autoClosingTags = [
@@ -83,6 +84,7 @@ export class HitTargetController {
     action: HitTargetAction,
     hitPoint: HitTargetPoint | undefined,
     blockAllEvents = false,
+    receipt?: () => void,
   ): Readonly<{ status: 'installed'; id: number }> | HitTargetResult {
     if (!targetElement?.isConnected)
       return { status: 'not_connected' };
@@ -102,6 +104,7 @@ export class HitTargetController {
       result: undefined,
       progressed: false,
       terminal: false,
+      receiptSent: false,
       listener: (() => {}) as EventListener,
     };
     const listener: EventListener = event => {
@@ -123,13 +126,20 @@ export class HitTargetController {
           interceptor.progressed = true;
           if (event.type === 'mousedown' || event.type === 'pointerdown' || event.type === 'touchstart')
             interceptor.terminal = false;
-          interceptor.terminal = interceptor.terminal || (action === 'hover'
+          const terminal = action === 'hover'
             ? event.type === 'mousemove'
             : action === 'tap'
               ? event.type === 'touchend' || event.type === 'pointerup'
               : action === 'dblclick'
                 ? event.type === 'dblclick'
-                : ['click', 'auxclick', 'dblclick', 'contextmenu'].includes(event.type));
+                : ['click', 'auxclick', 'dblclick', 'contextmenu'].includes(event.type);
+          if (terminal && !interceptor.terminal) {
+            interceptor.terminal = true;
+            if (!interceptor.blockAllEvents && receipt && !interceptor.receiptSent) {
+              interceptor.receiptSent = true;
+              receipt();
+            }
+          }
         }
       }
       if (interceptor.blockAllEvents || interceptor.result) {
@@ -245,6 +255,7 @@ export class HitTargetController {
       'mouseup',
       'pointerdown',
       'pointerup',
+      'pointercancel',
       'click',
       'auxclick',
       'dblclick',

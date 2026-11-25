@@ -394,8 +394,11 @@ function readWireToolMessages(transport: BusTransport, chatId: string) {
           async control(request, signal) {
             try {
               const ack = await transport.control(request, signal);
-              if (signal.aborted) return;
-              if (!ack) return fail("missing HTTP ACK");
+              if (signal.aborted) return undefined;
+              if (!ack) {
+                fail("missing HTTP ACK");
+                return undefined;
+              }
               httpAck = ack;
               complete();
               return ack;
@@ -406,6 +409,7 @@ function readWireToolMessages(transport: BusTransport, chatId: string) {
                     ? error.message
                     : "invalid HTTP control response",
                 );
+              return undefined;
             }
           },
         },

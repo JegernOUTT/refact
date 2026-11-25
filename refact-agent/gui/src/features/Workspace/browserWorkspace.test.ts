@@ -20,6 +20,7 @@ import {
   focusPane,
   hideBrowserTabsForChat,
   hydrateWorkspace,
+  insertBrowserTab,
   MAX_GROUP_LEAVES,
   normalizeWorkspaceDock,
   openTab,
@@ -27,7 +28,9 @@ import {
   reconcileWorkspace,
   resizeGroupSplit,
   restoreAppWorkspace,
+  selectBrowserPlacementWindow,
   selectBrowserViewOwners,
+  selectBrowserWindows,
   selectWorkspaceFocusedChatId,
   selectWorkspaceGroups,
   showBrowserTabForChat,
@@ -736,5 +739,245 @@ describe("chat-bound browser views: review round 3", () => {
           surface.startsWith("file:"),
         ),
       ).toBe(false);
+  });
+});
+
+describe("browser tab placement (insertBrowserTab)", () => {
+  const browserLeafOf = (state: WorkspaceState, tabId: string) => {
+    const group = state.groups["chat:a"];
+    const leaf = group && findLeafByTab(group.root, `browser:${tabId}`);
+    if (!leaf) throw new Error(`missing browser leaf for ${tabId}`);
+    return leaf;
+  };
+
+  function windowWith(tabIds: string[]): WorkspaceState {
+    let state = reducer(undefined, openTab("chat:a"));
+    for (const tabId of tabIds)
+      state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId }));
+    return state;
+  }
+
+  it("puts a popup right after its opener and activates it in the foreground", () => {
+    const state = reducer(
+      windowWith(["t1", "t2"]),
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "p1",
+        afterTabId: "t1",
+        activate: true,
+      }),
+    );
+    const leaf = browserLeafOf(state, "p1");
+    expect(leaf.tabIds).toEqual(["browser:t1", "browser:p1", "browser:t2"]);
+    expect(leaf.activeTabId).toBe("browser:p1");
+  });
+
+  it("keeps the window's active tab for a background tab", () => {
+    const state = reducer(
+      windowWith(["t1", "t2"]),
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "p2",
+        afterTabId: "t1",
+        activate: false,
+      }),
+    );
+    const leaf = browserLeafOf(state, "p2");
+    expect(leaf.tabIds).toEqual(["browser:t1", "browser:p2", "browser:t2"]);
+    expect(leaf.activeTabId).toBe("browser:t2");
+  });
+
+  it("opens a popup in its opener's window when the chat has two windows", () => {
+    let state = windowWith(["t1", "t2"]);
+    state = reducer(
+      state,
+      splitPaneWithSurface({
+        tabId: "chat:a",
+        leafId: browserLeafOf(state, "t2").id,
+        surfaceKey: "browser:t2",
+        dir: "row",
+      }),
+    );
+    expect(browserLeafOf(state, "t2").id).not.toBe(
+      browserLeafOf(state, "t1").id,
+    );
+    state = reducer(
+      state,
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "p1",
+        afterTabId: "t2",
+        activate: true,
+      }),
+    );
+    expect(browserLeafOf(state, "p1").tabIds).toEqual([
+      "browser:t2",
+      "browser:p1",
+    ]);
+    expect(browserLeafOf(state, "t1").tabIds).toEqual(["browser:t1"]);
+  });
+
+  it("appends a tab without an opener to the focused browser window", () => {
+    let state = windowWith(["t1", "t2"]);
+    state = reducer(
+      state,
+      splitPaneWithSurface({
+        tabId: "chat:a",
+        leafId: browserLeafOf(state, "t2").id,
+        surfaceKey: "browser:t2",
+        dir: "row",
+      }),
+    );
+    state = reducer(
+      state,
+      focusPane({ tabId: "chat:a", leafId: browserLeafOf(state, "t2").id }),
+    );
+    state = reducer(
+      state,
+      insertBrowserTab({ chatId: "a", tabId: "n1", activate: true }),
+    );
+    expect(browserLeafOf(state, "n1").tabIds).toEqual([
+      "browser:t2",
+      "browser:n1",
+    ]);
+  });
+
+  it("creates the chat's browser window when it has none", () => {
+    const state = reducer(
+      reducer(undefined, openTab("chat:a")),
+      insertBrowserTab({ chatId: "a", tabId: "n1", activate: false }),
+    );
+    const group = state.groups["chat:a"];
+    expect(group && rowChildren(group.root)).toEqual([
+      ["chat:a"],
+      ["browser:n1"],
+    ]);
+    expect(browserLeafOf(state, "n1").activeTabId).toBe("browser:n1");
+  });
+
+  it("never duplicates a tab that is already shown, only activating it", () => {
+    let state = windowWith(["t1", "t2"]);
+    state = reducer(
+      state,
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "t1",
+        afterTabId: "t2",
+        activate: false,
+      }),
+    );
+    expect(browserLeafOf(state, "t1").tabIds).toEqual([
+      "browser:t1",
+      "browser:t2",
+    ]);
+    expect(browserLeafOf(state, "t1").activeTabId).toBe("browser:t2");
+    state = reducer(
+      state,
+      insertBrowserTab({ chatId: "a", tabId: "t1", activate: true }),
+    );
+    expect(browserLeafOf(state, "t1").activeTabId).toBe("browser:t1");
+    expect(
+      allSurfaces(state).filter((key) => key === "browser:t1"),
+    ).toHaveLength(1);
+  });
+
+  it("lists every browser window with its chat, tabs and active tab", () => {
+    let state = twoChats();
+    state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId: "t1" }));
+    state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId: "t2" }));
+    state = reducer(state, showBrowserTabForChat({ chatId: "b", tabId: "t3" }));
+    state = reducer(
+      state,
+      splitPaneWithSurface({
+        tabId: "chat:a",
+        leafId: browserLeafOf(state, "t2").id,
+        surfaceKey: "browser:t2",
+        dir: "row",
+      }),
+    );
+    const windows = selectBrowserWindows({ workspace: state });
+    const summary = (chatId: string) =>
+      windows
+        .filter((window) => window.chatId === chatId)
+        .map(({ tabIds, activeTabId }) => ({ tabIds, activeTabId }));
+    expect(windows).toHaveLength(3);
+    expect(summary("a")).toEqual([
+      { tabIds: ["t1"], activeTabId: "t1" },
+      { tabIds: ["t2"], activeTabId: "t2" },
+    ]);
+    expect(summary("b")).toEqual([{ tabIds: ["t3"], activeTabId: "t3" }]);
+    const second = windows.find((window) => window.tabIds.includes("t2"));
+    expect(second?.groupKey).toBe("chat:a");
+    expect(second?.leafId).toBe(browserLeafOf(state, "t2").id);
+  });
+});
+
+describe("browser window memory", () => {
+  function twoWindows(): WorkspaceState {
+    let state = reducer(undefined, openTab("chat:a"));
+    for (const tabId of ["t1", "t2"])
+      state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId }));
+    const group = state.groups["chat:a"];
+    const leaf = group && findLeafByTab(group.root, "browser:t2");
+    if (!leaf) throw new Error("missing browser leaf");
+    return reducer(
+      state,
+      splitPaneWithSurface({
+        tabId: "chat:a",
+        leafId: leaf.id,
+        surfaceKey: "browser:t2",
+        dir: "row",
+      }),
+    );
+  }
+  const leafOf = (state: WorkspaceState, surface: string) => {
+    const group = state.groups["chat:a"];
+    const leaf = group && findLeafByTab(group.root, surface);
+    if (!leaf) throw new Error(`missing leaf of ${surface}`);
+    return leaf.id;
+  };
+
+  it("places an unseen tab in the browser window that had focus last", () => {
+    let state = twoWindows();
+    const first = leafOf(state, "browser:t1");
+    const second = leafOf(state, "browser:t2");
+    expect(first).not.toBe(second);
+    state = reducer(state, focusPane({ tabId: "chat:a", leafId: second }));
+    state = reducer(
+      state,
+      focusPane({ tabId: "chat:a", leafId: leafOf(state, "chat:a") }),
+    );
+    expect(
+      selectBrowserPlacementWindow({ workspace: state }, "a")?.leafId,
+    ).toBe(second);
+    state = reducer(state, showBrowserTabForChat({ chatId: "a", tabId: "n1" }));
+    expect(leafOf(state, "browser:n1")).toBe(second);
+  });
+
+  it("places a tab in the window the caller chose", () => {
+    let state = twoWindows();
+    const first = leafOf(state, "browser:t1");
+    state = reducer(
+      state,
+      focusPane({ tabId: "chat:a", leafId: leafOf(state, "browser:t2") }),
+    );
+    state = reducer(
+      state,
+      insertBrowserTab({
+        chatId: "a",
+        tabId: "n2",
+        leafId: first,
+        activate: false,
+      }),
+    );
+    expect(leafOf(state, "browser:n2")).toBe(first);
+    expect(
+      selectBrowserPlacementWindow({ workspace: state }, "a", "n2")?.leafId,
+    ).toBe(first);
+  });
+
+  it("reports no window when the chat has none yet", () => {
+    const state = reducer(undefined, openTab("chat:a"));
+    expect(selectBrowserPlacementWindow({ workspace: state }, "a")).toBeNull();
   });
 });

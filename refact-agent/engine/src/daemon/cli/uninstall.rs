@@ -694,6 +694,7 @@ async fn verified_status(socket: SocketAddr, info: &DaemonInfo) -> Result<Daemon
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut feed = crate::daemon::chat_client::subscribe_bus(&http, &url, info.auth_token.as_deref(), vec![Interest {
             topic: Topic::DaemonIdentity, scope: Scope::Daemon, cursor: None,
+            credits: None,
         }]).await.map_err(|_| "cannot open authenticated daemon event bus")?;
         let mut chunks = None;
         while let Some(frame) = feed.next().await {

@@ -47,6 +47,13 @@ export const server = setupServer(
   http.get("*/v1/buddy/operator/legacy-drafts/:id/work", () =>
     HttpResponse.json({ detail: "No mapped proposal" }, { status: 404 }),
   ),
+  http.post(
+    "*/v1/browser/project/viewer/release",
+    () => new HttpResponse(null, { status: 204 }),
+  ),
+  http.post("*/v1/browser/project/events/subscribe", () =>
+    HttpResponse.json({ detail: "Not Found" }, { status: 404 }),
+  ),
 );
 
 beforeAll(() => {

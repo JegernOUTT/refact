@@ -210,6 +210,7 @@ function BrowserSettingsForm({
   const settled =
     acknowledged?.source === data ? acknowledged.edits : undefined;
   const baseline = {
+    history_enabled: settled?.history_enabled ?? data.history_enabled ?? true,
     launch: { ...data.launch, ...settled?.launch },
     lifecycle: { ...data.lifecycle, ...settled?.lifecycle },
     viewport: {
@@ -221,6 +222,7 @@ function BrowserSettingsForm({
     capture: { ...data.capture, ...settled?.capture },
   };
   const draft = {
+    history_enabled: edits.history_enabled ?? baseline.history_enabled,
     launch: { ...baseline.launch, ...edits.launch },
     lifecycle: { ...baseline.lifecycle, ...edits.lifecycle },
     viewport: {
@@ -249,6 +251,11 @@ function BrowserSettingsForm({
     edits.viewport?.tablet,
   );
   const publicChanges: PublicSettingsPatch = {
+    history_enabled:
+      edits.history_enabled !== undefined &&
+      edits.history_enabled !== baseline.history_enabled
+        ? edits.history_enabled
+        : undefined,
     launch: changedFields<PublicBrowserLaunch>(baseline.launch, edits.launch),
     lifecycle: changedFields(baseline.lifecycle, edits.lifecycle),
     viewport:
@@ -257,7 +264,9 @@ function BrowserSettingsForm({
     capture: changedFields(baseline.capture, edits.capture),
   };
   const unchanged =
-    !privateChanges && !Object.values(publicChanges).some(Boolean);
+    !privateChanges &&
+    publicChanges.history_enabled === undefined &&
+    !Object.values(publicChanges).some(Boolean);
 
   const updateLaunch = <Key extends keyof PublicBrowserLaunch>(
     key: Key,
@@ -375,6 +384,8 @@ function BrowserSettingsForm({
         setAcknowledged({
           source: data,
           edits: {
+            history_enabled:
+              publicChanges.history_enabled ?? settled?.history_enabled,
             launch: { ...settled?.launch, ...publicChanges.launch },
             lifecycle: { ...settled?.lifecycle, ...publicChanges.lifecycle },
             viewport: {
@@ -420,6 +431,21 @@ function BrowserSettingsForm({
         </Button>
       }
     >
+      <SettingsGroup title="Privacy">
+        <SettingItem
+          title="Save browsing history"
+          description="Save visits for this project on the engine host."
+        >
+          <FieldSwitch
+            aria-label="Save browsing history"
+            checked={draft.history_enabled}
+            onChange={(history_enabled) => {
+              setEdits((current) => ({ ...current, history_enabled }));
+              setSaveError(null);
+            }}
+          />
+        </SettingItem>
+      </SettingsGroup>
       <SettingsGroup title="Launch">
         <SettingItem title="Chrome path">
           <FieldText

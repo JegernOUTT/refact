@@ -1520,6 +1520,7 @@ mod tests {
                             topic: key.topic,
                             scope: key.scope,
                             cursor: None,
+                            credits: None,
                         }]),
                         reset: None,
                     },

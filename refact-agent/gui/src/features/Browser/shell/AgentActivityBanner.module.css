@@ -1,0 +1,42 @@
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1) var(--rf-space-2);
+  min-width: 0;
+  padding: var(--rf-space-1) var(--rf-space-3);
+  border-block-end: var(--rf-hairline) solid var(--rf-border);
+  border-inline-start: var(--rf-hairline) solid var(--rf-color-accent);
+  background: var(--rf-bg);
+  color: var(--rf-color-fg);
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+  pointer-events: auto;
+}
+
+.text {
+  flex: 1 1 auto;
+  max-width: 100%;
+}
+
+.actions {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+.error {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--rf-color-danger);
+  overflow-wrap: anywhere;
+}
+
+@container browser-shell (max-width: 359px) {
+  .bar {
+    padding-inline: var(--rf-space-2);
+  }
+}

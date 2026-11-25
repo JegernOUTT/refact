@@ -130,11 +130,15 @@ pub struct ObservationReason {
     pub blocked_patterns: usize,
     pub guarded_zones: usize,
     pub derived_labels: usize,
+    pub private_user_files: usize,
 }
 
 impl ObservationReason {
     pub fn needed(&self) -> bool {
-        self.blocked_patterns > 0 || self.guarded_zones > 0 || self.derived_labels > 0
+        self.blocked_patterns > 0
+            || self.guarded_zones > 0
+            || self.derived_labels > 0
+            || self.private_user_files > 0
     }
 }
 
@@ -151,6 +155,9 @@ pub fn shell_observation_reason(
             .filter(|zone| !destination.matches_send_to(&zone.send_to))
             .count(),
         derived_labels: 0,
+        private_user_files: usize::from(refact_privacy::builtin::user_files_present(
+            &gcx.cache_dir,
+        )),
     }
 }
 
@@ -1364,6 +1371,10 @@ pub fn attach_declared_output_files(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "builtin_deny_tests.rs"]
+mod builtin_deny_tests;
 
 #[cfg(test)]
 mod tests {

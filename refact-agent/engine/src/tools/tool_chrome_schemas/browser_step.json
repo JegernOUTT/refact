@@ -17,13 +17,14 @@
       "type": "string",
       "description": "navigate and open_tab URL, or the asset URL for add_script_tag and add_style_tag"
     },
+    "encoding": {
+      "type": "string",
+      "enum": ["base64"],
+      "description": "Explicit base64 allows read_artifact to read non-text bytes; offsets and limits count decoded bytes"
+    },
     "device": {
       "type": "string",
-      "enum": [
-        "desktop",
-        "mobile",
-        "tablet"
-      ]
+      "description": "open_tab device name from list_devices, or alias desktop, mobile, tablet"
     },
     "tab": {
       "type": "object",
@@ -190,7 +191,7 @@
     "timeout_ms": {
       "type": "integer",
       "minimum": 0,
-      "description": "Timeout in ms (waits/navigate/expect/click/hover default 5000; eval 30000)"
+      "description": "Timeout in ms (waits/expect/click/hover default 5000; navigate: when set it bounds the whole navigation including the load event, otherwise the load event gets 5000 after the response; eval default and max 28000)"
     },
     "ticks": {
       "oneOf": [
@@ -321,7 +322,7 @@
     "limit": {
       "type": "integer",
       "minimum": 0,
-      "description": "Maximum rows or matches returned; omitted returns all"
+      "description": "Maximum items returned (read_artifact: bytes, default 8192, max 32768). Stock defaults/caps: all_texts 50/500 (the cap is fixed; capture.default_all_texts changes only the default), extract_links 50/500 (capture.max_extract_links sets the cap), extract_table 100/100 (capture.max_extract_table_rows sets both), network_requests 50/200 (fixed). all_texts/extract_links report the applied limit, total, returned and truncated"
     },
     "clear_first": {
       "type": "boolean",
@@ -469,13 +470,7 @@
     },
     "mode": {
       "type": "string",
-      "enum": [
-        "ai",
-        "default",
-        "inner_text",
-        "text_content"
-      ],
-      "description": "accessibility_snapshot ai (default) or default; all_texts inner_text (default) or text_content"
+      "description": "HAR full|minimal; WebSocket intercept|mock; accessibility snapshot ai|default; all_texts inner_text|text_content"
     },
     "refs": {
       "type": "boolean",
@@ -498,17 +493,7 @@
       "description": "Absolute paths for set_input_files, drop_files, expect_file_chooser"
     },
     "state": {
-      "type": "string",
-      "enum": [
-        "domcontentloaded",
-        "load",
-        "networkidle",
-        "attached",
-        "detached",
-        "visible",
-        "hidden"
-      ],
-      "description": "wait_for_load_state load state, or wait_for_selector element state (attached by default)"
+      "description": "Storage state object for set_storage_state; string for load, selector, and permission states"
     },
     "status": {
       "type": "integer",

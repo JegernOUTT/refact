@@ -163,6 +163,8 @@ const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentProps>(
             scrollable={scrollable}
             style={style}
             onCloseAutoFocus={(event) => {
+              onCloseAutoFocus?.(event);
+              if (event.defaultPrevented) return;
               event.preventDefault();
               context.triggerRef.current?.focus();
             }}

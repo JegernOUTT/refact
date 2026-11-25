@@ -88,8 +88,10 @@ pub(super) fn routes() -> Router<RouteState> {
     Router::new()
         .route("/daemon/v1/event-bus", get(stream))
         .route("/daemon/v1/event-bus/control", post(control))
+        .route("/daemon/v1/event-bus/ack", post(ack))
         .route("/p/:project_id/v1/event-bus", get(stream))
         .route("/p/:project_id/v1/event-bus/control", post(control))
+        .route("/p/:project_id/v1/event-bus/ack", post(ack))
 }
 
 async fn stream(
@@ -144,51 +146,9 @@ async fn control(
     if state.is_shutting_down() {
         return error(ErrorCode::Shutdown);
     }
-    if request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| {
-            !v.split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-        })
-    {
-        return (
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(serde_json::json!({"code": ErrorCode::InvalidControl})),
-        )
-            .into_response();
-    }
-    let input = timeout(CONTROL_TIMEOUT, async {
-        let mut body = request.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_CONTROL_BYTES {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
-    })
-    .await;
-    let bytes = match input {
-        Ok(Ok(bytes)) => bytes,
-        other => {
-            let status = other
-                .ok()
-                .and_then(Result::err)
-                .unwrap_or(StatusCode::REQUEST_TIMEOUT);
-            return (
-                status,
-                Json(serde_json::json!({"code": ErrorCode::InvalidControl})),
-            )
-                .into_response();
-        }
-    };
-    let Ok(request) = serde_json::from_slice::<ControlRequest>(&bytes) else {
-        return error(ErrorCode::InvalidControl);
+    let request: ControlRequest = match read_json(request, MAX_CONTROL_BYTES).await {
+        Ok(request) => request,
+        Err(response) => return response,
     };
     let projects = state.projects.read().await;
     match state.event_bus.hub.commit_with_fresh_snapshots(
@@ -208,6 +168,74 @@ async fn control(
         Ok(ack) => Json(ack).into_response(),
         Err(code) => error(code),
     }
+}
+
+async fn ack(
+    State((state, _)): State<RouteState>,
+    Extension(access): Extension<BusAccess>,
+    request: Request<Body>,
+) -> Response {
+    if state.is_shutting_down() {
+        return error(ErrorCode::Shutdown);
+    }
+    let ack: AckRequest = match read_json(request, MAX_ACK_BYTES).await {
+        Ok(ack) => ack,
+        Err(response) => return response,
+    };
+    match state.event_bus.hub.ack(&access.principal, &ack) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(code) => error(code),
+    }
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    request: Request<Body>,
+    limit: usize,
+) -> Result<T, Response> {
+    if request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| {
+            !v.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(serde_json::json!({"code": ErrorCode::InvalidControl})),
+        )
+            .into_response());
+    }
+    let input = timeout(CONTROL_TIMEOUT, async {
+        let mut body = request.into_body();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    })
+    .await;
+    let bytes = match input {
+        Ok(Ok(bytes)) => bytes,
+        other => {
+            let status = other
+                .ok()
+                .and_then(Result::err)
+                .unwrap_or(StatusCode::REQUEST_TIMEOUT);
+            return Err((
+                status,
+                Json(serde_json::json!({"code": ErrorCode::InvalidControl})),
+            )
+                .into_response());
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|_| error(ErrorCode::InvalidControl))
 }
 
 fn fresh_snapshot(key: &TopicKey) -> bool {
@@ -808,6 +836,7 @@ async fn worker_connection(
                         } else {
                             hub.cursor(&Partition::Project, key)
                         },
+                        credits: None,
                     })
                     .collect()
             });
@@ -1458,6 +1487,7 @@ mod tests {
                 topic: key.topic,
                 scope: key.scope.clone(),
                 cursor,
+                credits: None,
             }]),
             reset: None,
         };
@@ -1890,6 +1920,7 @@ mod tests {
                     topic,
                     scope,
                     cursor: None,
+                    credits: None,
                 }]),
                 reset: None,
             };
@@ -1987,6 +2018,7 @@ mod tests {
                 topic: key.topic,
                 scope: key.scope.clone(),
                 cursor: None,
+                credits: None,
             });
             reset.push(key);
         }
@@ -2137,6 +2169,7 @@ mod tests {
                             topic: key.topic,
                             scope: key.scope,
                             cursor: None,
+                            credits: None,
                         })
                         .collect()
                 }),
@@ -2377,5 +2410,254 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn loopback(
+        uri: &str,
+        method: &str,
+        host: &str,
+        origin: Option<&str>,
+        site: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        if let Some(site) = site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+        let mut request = request.body(body).unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:38000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        request
+    }
+
+    struct SseFeed {
+        body: axum::body::BoxBody,
+        buffer: Vec<u8>,
+    }
+
+    impl SseFeed {
+        async fn record(&mut self) -> WireRecord {
+            use hyper::body::HttpBody;
+            loop {
+                if let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") {
+                    let frame: Vec<u8> = self.buffer.drain(..end + 2).collect();
+                    let text = std::str::from_utf8(&frame).unwrap();
+                    let data = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data:"))
+                        .unwrap();
+                    return serde_json::from_str(data.trim_start()).unwrap();
+                }
+                let chunk = timeout(Duration::from_secs(10), self.body.data())
+                    .await
+                    .expect("bus record in time")
+                    .expect("open bus")
+                    .unwrap();
+                self.buffer.extend_from_slice(&chunk);
+            }
+        }
+
+        async fn frame(&mut self) -> DataEnvelope {
+            loop {
+                if let WireRecord::Data(data) = self.record().await {
+                    if data.topic == Topic::BrowserFrame && data.data_type == DataType::Snapshot {
+                        return data;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_frames_on_the_daemon_bus_are_credited_and_guarded() {
+        let (_dir, state, project) = fixture().await;
+        let router = super::super::server::make_router(state.clone(), 8488);
+        let path = format!("/p/{project}/v1/event-bus");
+        let local = "127.0.0.1:8488";
+        let same_origin = Some("http://127.0.0.1:8488");
+        let response = router
+            .clone()
+            .oneshot(loopback(&path, "GET", local, None, None, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut feed = SseFeed {
+            body: response.into_body(),
+            buffer: Vec::new(),
+        };
+        let WireRecord::Control(ControlEnvelope {
+            record: ControlRecord::Hello(hello),
+            ..
+        }) = feed.record().await
+        else {
+            panic!("expected hello");
+        };
+        let id = hello.connection_id;
+        let key = TopicKey {
+            topic: Topic::BrowserFrame,
+            scope: Scope::Project {
+                project_id: project.clone(),
+                chat_id: None,
+                resource_id: Some("tab-a".into()),
+                variant: None,
+            },
+        };
+        let status = worker_key(Topic::BrowserStatus, &project);
+        let control = |credits: u32| {
+            serde_json::json!({"connection_id": id, "request_id": credits + 1, "replace": [
+                {"topic": "browser.frame", "scope": key.scope, "credits": credits},
+                {"topic": "browser.status", "scope": status.scope},
+            ]})
+        };
+        let ack = |seq: Seq| serde_json::json!({"connection_id": id, "topic": "browser.frame", "scope": key.scope, "seq": seq});
+        let ack_path = format!("{path}/ack");
+        let control_path = format!("{path}/control");
+
+        let evil = "evil.example:8488";
+        for (case, uri, method, host, origin, site, body) in [
+            ("rebinding stream", &path, "GET", evil, None, None, None),
+            (
+                "rebinding control",
+                &control_path,
+                "POST",
+                evil,
+                Some("http://evil.example:8488"),
+                None,
+                Some(control(1)),
+            ),
+            (
+                "rebinding ack",
+                &ack_path,
+                "POST",
+                evil,
+                Some("http://evil.example:8488"),
+                None,
+                Some(ack(Seq(0))),
+            ),
+            (
+                "cross-site stream",
+                &path,
+                "GET",
+                local,
+                Some("https://evil.example"),
+                Some("cross-site"),
+                None,
+            ),
+            (
+                "cross-site control",
+                &control_path,
+                "POST",
+                local,
+                Some("https://evil.example"),
+                Some("cross-site"),
+                Some(control(1)),
+            ),
+            (
+                "cross-site ack",
+                &ack_path,
+                "POST",
+                local,
+                Some("https://evil.example"),
+                Some("cross-site"),
+                Some(ack(Seq(0))),
+            ),
+        ] {
+            let status = router
+                .clone()
+                .oneshot(loopback(uri, method, host, origin, site, body))
+                .await
+                .unwrap()
+                .status();
+            assert!(
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "{case}: {status}"
+            );
+        }
+        assert!(
+            state.event_bus.hub.interests().is_empty(),
+            "nothing was subscribed"
+        );
+
+        for (credits, expected) in [(0, StatusCode::BAD_REQUEST), (1, StatusCode::OK)] {
+            let response = router
+                .clone()
+                .oneshot(loopback(
+                    &control_path,
+                    "POST",
+                    local,
+                    same_origin,
+                    Some("same-origin"),
+                    Some(control(credits)),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "credits {credits}");
+        }
+        let hub = &state.event_bus.hub;
+        hub.replace(
+            Partition::Project,
+            key.clone(),
+            &serde_json::json!({"n": 0}),
+        )
+        .unwrap();
+        let first = feed.frame().await;
+        for n in 1..=3 {
+            hub.replace(
+                Partition::Project,
+                key.clone(),
+                &serde_json::json!({"n": n}),
+            )
+            .unwrap();
+        }
+        assert!(timeout(Duration::from_millis(300), feed.frame())
+            .await
+            .is_err());
+        for (body, expected) in [
+            (ack(Seq(first.seq.0 + 1)), StatusCode::NOT_FOUND),
+            (ack(first.seq), StatusCode::NO_CONTENT),
+            (ack(first.seq), StatusCode::NOT_FOUND),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(loopback(
+                    &ack_path,
+                    "POST",
+                    local,
+                    same_origin,
+                    None,
+                    Some(body),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(feed.frame().await.payload, serde_json::json!({"n": 3}));
+        let other_route = router
+            .clone()
+            .oneshot(loopback(
+                "/daemon/v1/event-bus/ack",
+                "POST",
+                local,
+                same_origin,
+                None,
+                Some(ack(first.seq)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            other_route.status(),
+            StatusCode::NOT_FOUND,
+            "another bus base never acks this connection"
+        );
+        assert!(state.supervisor.worker_infos().await.is_empty());
     }
 }

@@ -1,15 +1,48 @@
 import { updateConfig } from "../Config/configSlice";
+import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setUpStore } from "../../app/store";
-import { fireEvent, render, screen, waitFor } from "../../utils/test-utils";
+import {
+  browserEventBus,
+  browserTestProjectId,
+} from "../../__fixtures__/browserEventBus";
+import { setUpStore, type AppStore } from "../../app/store";
+import { useAppSelector } from "../../hooks";
+import type { ShellTabState } from "../../services/refact/browserShellEvents";
+import { subscribeToBus } from "../../services/refact/eventBus/store";
+import { server } from "../../utils/mockServer";
+import {
+  createDefaultChatState,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "../../utils/test-utils";
+import {
+  applyShellFixture,
+  shellHistory,
+  shellTab,
+} from "../Browser/shell/testUtils";
+import { NOTHING_TO_REOPEN } from "../Browser/shell/useBrowserTabCommands";
+import {
+  browserStatusInterest,
+  selectProjectBrowserStatus,
+} from "../Browser/browserViews";
 import { findLeaf } from "../ChatPanes/panesTree";
 import { setTabDragData } from "../ChatPanes/tabDrag";
+import { getInformationMessage } from "../Errors/informationSlice";
 import { PaneTabStrip } from "./PaneTabStrip";
 import { displayInfoForSurface } from "./tabDisplay";
 import { GroupSplitView } from "./GroupSplitView";
 import { WorkspaceToolbarTabs } from "./WorkspacePaneTabs";
-import { addSurfaceToPane, openTab } from "./workspaceSlice";
+import {
+  addSurfaceToPane,
+  openTab,
+  selectBrowserViewOwners,
+  selectBrowserWindows,
+  showBrowserTabForChat,
+} from "./workspaceSlice";
 import { closeTask, openTask } from "../Tasks/tasksSlice";
 import { change } from "../Pages/pagesSlice";
 
@@ -654,5 +687,392 @@ describe("rich pane navigation and motion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close Buddy" }));
     expect(onClose).toHaveBeenCalledOnce();
     expect(document.querySelector("[data-pane-tab-ghost]")).toBeNull();
+  });
+});
+
+function BrowserWindowStrip({ chatId }: { chatId: string }) {
+  const browserWindow = useAppSelector((state) =>
+    selectBrowserWindows(state).find((item) => item.chatId === chatId),
+  );
+  const group = useAppSelector(
+    (state) => state.workspace.groups[`chat:${chatId}`],
+  );
+  const leaf =
+    group && browserWindow ? findLeaf(group.root, browserWindow.leafId) : null;
+  return leaf ? <PaneTabStrip leaf={leaf} tabId={`chat:${chatId}`} /> : null;
+}
+
+async function browserStrip(
+  shellTabs: ShellTabState[] | ((chatId: string) => ShellTabState[]),
+) {
+  const chat = createDefaultChatState();
+  const chatId = chat.current_thread_id;
+  chat.threads[chatId].thread.title = "Research chat";
+  const tabs = typeof shellTabs === "function" ? shellTabs(chatId) : shellTabs;
+  const store = setUpStore({ chat });
+  store.dispatch(openTab(`chat:${chatId}`));
+  for (const tab of tabs)
+    store.dispatch(showBrowserTabForChat({ chatId, tabId: tab.tab_id }));
+  store.dispatch(showBrowserTabForChat({ chatId, tabId: tabs[0].tab_id }));
+  const requests: { path: string; body: unknown }[] = [];
+  let live = tabs.map((tab) => tab.tab_id);
+  const status = (newTabId: string | null = null) => ({
+    project_id: browserTestProjectId,
+    running: true,
+    connected: true,
+    runtime_id: "runtime-a",
+    active_tab: null,
+    new_tab_id: newTabId,
+    tabs: live.map((tabId, index) => ({
+      tab_id: tabId,
+      url: `https://example.test/${tabId}`,
+      title: tabId,
+      active: false,
+      name: null,
+      opened_by_chat: chatId,
+      last_chat: chatId,
+      last_used_ms: index,
+    })),
+  });
+  const bus = browserEventBus(status());
+  server.use(
+    http.post("*/v1/browser/project/tab", async ({ request }) => {
+      const body = (await request.json()) as { op: string; tab_id?: string };
+      requests.push({ path: "tab", body });
+      if (body.op === "close") {
+        live = live.filter((tabId) => tabId !== body.tab_id);
+        bus.status(status());
+      }
+      if (body.op === "reopen_closed")
+        return HttpResponse.json(
+          { detail: "Nothing to reopen", code: "nothing_to_reopen" },
+          { status: 404 },
+        );
+      if (body.op === "new" || body.op === "duplicate") {
+        live = [...live, "t9"];
+        bus.status(status());
+        return HttpResponse.json(status("t9"));
+      }
+      return HttpResponse.json(status());
+    }),
+    http.post("*/v1/browser/project/navigate", async ({ request }) => {
+      requests.push({ path: "navigate", body: await request.json() });
+      return HttpResponse.json(status());
+    }),
+    http.get(
+      "*/v1/browser/project/favicon",
+      () =>
+        new HttpResponse(new Uint8Array([1, 2]), {
+          headers: { "Content-Type": "image/png" },
+        }),
+    ),
+  );
+  store.dispatch(subscribeToBus(browserStatusInterest, () => undefined));
+  bus.start(store);
+  await waitFor(() =>
+    expect(selectProjectBrowserStatus(store.getState())?.tabs).toHaveLength(
+      tabs.length,
+    ),
+  );
+  const history = shellHistory("runtime-a");
+  applyShellFixture(store, history.snapshot(tabs));
+  const view = render(<BrowserWindowStrip chatId={chatId} />, { store });
+  return { ...view, store, chatId, requests, history };
+}
+
+const windowTabs = (store: AppStore) =>
+  selectBrowserWindows(store.getState()).map((item) => item.tabIds);
+
+const closeRequest = (tabId: string) => ({
+  path: "tab",
+  body: { op: "close", tab_id: tabId, run_unload_handlers: true },
+});
+
+const one = shellTab("t1", { title: "One" });
+const two = shellTab("t2", { title: "Two" });
+const three = shellTab("t3", { title: "Three" });
+
+describe("browser tabs in the pane strip", () => {
+  it("shows favicon, loading, crash, agent and private markers", async () => {
+    await browserStrip([
+      shellTab("t1", {
+        title: "Shop",
+        loading: true,
+        agent_access: "user_only",
+        agent: {
+          chat_id: "agent-chat",
+          root_chat_id: null,
+          batch_id: "b1",
+          since_ms: 1,
+          step: null,
+        },
+      }),
+      shellTab("t2", { title: "Broken", crashed: true }),
+      shellTab("t3", { title: "Docs", favicon_rev: 1 }),
+    ]);
+    const shop = screen.getByRole("tab", { name: /Shop/ });
+    expect(within(shop).getByLabelText("Loading")).toBeInTheDocument();
+    expect(
+      within(shop).getByLabelText("Agent is using this tab"),
+    ).toBeInTheDocument();
+    expect(
+      within(shop).getByLabelText("Only you can use this tab"),
+    ).toBeInTheDocument();
+    const broken = screen.getByRole("tab", { name: /Broken/ });
+    expect(within(broken).getByLabelText("Tab crashed")).toBeInTheDocument();
+    expect(within(broken).queryByLabelText("Loading")).toBeNull();
+    const docs = screen.getByRole("tab", { name: /Docs/ });
+    await waitFor(() =>
+      expect(docs.querySelector("img")?.getAttribute("src")).toMatch(/^blob:/),
+    );
+    expect(
+      within(docs).getByLabelText("This chat's agent tab"),
+    ).toBeInTheDocument();
+    expect(within(docs).queryByLabelText("Agent is using this tab")).toBeNull();
+  });
+
+  it("describes the URL, owning chat and agent step on hover", async () => {
+    const { user } = await browserStrip((chatId) => [
+      shellTab("t1", {
+        title: "Shop",
+        url: "https://shop.test/cart",
+        owner: { name: null, opened_by_chat: chatId, last_chat: chatId },
+        agent: {
+          chat_id: "agent-chat",
+          root_chat_id: null,
+          batch_id: "b1",
+          since_ms: 1,
+          step: { index: 2, action: "click", summary: "Checkout" },
+        },
+      }),
+    ]);
+    await user.hover(screen.getByRole("tab", { name: /Shop/ }));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("https://shop.test/cart");
+    expect(tooltip).toHaveTextContent("Research chat");
+    expect(tooltip).toHaveTextContent("Step 2 · click: Checkout");
+  });
+
+  it("closes the Chrome tab from the close button and middle-click", async () => {
+    const { store, requests } = await browserStrip([one, two, three]);
+    fireEvent.click(screen.getByRole("button", { name: "Close One" }));
+    await waitFor(() => expect(requests).toEqual([closeRequest("t1")]));
+    await waitFor(() => expect(windowTabs(store)).toEqual([["t2", "t3"]]));
+    fireEvent(
+      screen.getByRole("tab", { name: /Two/ }),
+      new MouseEvent("auxclick", {
+        button: 1,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await waitFor(() =>
+      expect(requests).toEqual([closeRequest("t1"), closeRequest("t2")]),
+    );
+  });
+
+  it("gives focus back to the window's tabs after closing one from the keyboard", async () => {
+    const { user, store } = await browserStrip([one, two]);
+    screen.getByRole("button", { name: "Close Two" }).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(windowTabs(store)).toEqual([["t1"]]));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /One/ })).toHaveFocus(),
+    );
+  });
+
+  it("drops the agent marker and the close question once the agent moved on and ten seconds passed", async () => {
+    const agent = {
+      chat_id: "agent-chat",
+      root_chat_id: null,
+      batch_id: "b1",
+      since_ms: 1,
+      step: null,
+    };
+    const { store, requests, history } = await browserStrip([
+      shellTab("t1", { title: "One", agent }),
+      two,
+    ]);
+    const activity = (tabId: string, phase: "start" | "step" | "tab" | "end") =>
+      history.next({
+        type: "agent_activity",
+        tab_id: tabId,
+        chat_id: "agent-chat",
+        root_chat_id: null,
+        batch_id: "b1",
+        phase,
+        ...(phase === "end" ? { ok: true } : {}),
+      });
+    applyShellFixture(store, activity("t1", "start"));
+    expect(
+      within(screen.getByRole("tab", { name: /One/ })).getByLabelText(
+        "Agent is using this tab",
+      ),
+    ).toBeInTheDocument();
+    applyShellFixture(
+      store,
+      history.next({
+        type: "tab_updated",
+        tab_id: "t1",
+        patch: { agent: null },
+      }),
+      activity("t1", "step"),
+      history.next({ type: "tab_updated", tab_id: "t2", patch: { agent } }),
+      activity("t2", "tab"),
+      activity("t2", "end"),
+      history.next({
+        type: "tab_updated",
+        tab_id: "t2",
+        patch: { agent: null },
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("tab", { name: /One/ })).queryByLabelText(
+          "Agent is using this tab",
+        ),
+      ).toBeNull(),
+    );
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11_000);
+    fireEvent.click(screen.getByRole("button", { name: "Close One" }));
+    later.mockRestore();
+    await waitFor(() => expect(requests).toEqual([closeRequest("t1")]));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("asks before closing a tab the agent used in the last ten seconds", async () => {
+    const { store, requests, history } = await browserStrip([one, two]);
+    applyShellFixture(
+      store,
+      history.next({
+        type: "agent_activity",
+        tab_id: "t1",
+        chat_id: "agent-chat",
+        root_chat_id: null,
+        batch_id: "b1",
+        phase: "end",
+        ok: true,
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close One" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("The agent used this tab");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(requests).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Close One" }));
+    dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close tab" }));
+    await waitFor(() => expect(requests).toEqual([closeRequest("t1")]));
+  });
+
+  it("navigates the runtime's last tab to about:blank and hides it", async () => {
+    const { store, requests } = await browserStrip([one]);
+    fireEvent.click(screen.getByRole("button", { name: "Close One" }));
+    await waitFor(() =>
+      expect(requests).toEqual([
+        { path: "navigate", body: { url: "about:blank", tab_id: "t1" } },
+      ]),
+    );
+    await waitFor(() =>
+      expect(selectBrowserViewOwners(store.getState())).toEqual({}),
+    );
+  });
+});
+
+describe("browser tab menu", () => {
+  const openMenu = async (name: RegExp) => {
+    fireEvent.contextMenu(screen.getByRole("tab", { name }), {
+      clientX: 40,
+      clientY: 12,
+    });
+    return screen.findByRole("menu");
+  };
+  const choose = async (tab: RegExp, item: string) => {
+    const menu = await openMenu(tab);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: item }));
+  };
+
+  it("opens a new tab to the right and duplicates a tab next to it", async () => {
+    const { store, requests, chatId } = await browserStrip([one, two]);
+    await choose(/One/, "New tab to the right");
+    await waitFor(() =>
+      expect(windowTabs(store)).toEqual([["t1", "t9", "t2"]]),
+    );
+    expect(requests).toEqual([
+      { path: "tab", body: { op: "new", initiator: "user", chat_id: chatId } },
+    ]);
+    expect(selectBrowserWindows(store.getState())[0].activeTabId).toBe("t9");
+    await choose(/Two/, "Duplicate");
+    await waitFor(() =>
+      expect(requests[1]).toEqual({
+        path: "tab",
+        body: { op: "duplicate", tab_id: "t2" },
+      }),
+    );
+  });
+
+  it("reloads, copies the URL and changes agent access", async () => {
+    const writeText = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    const { requests } = await browserStrip([one, two]);
+    await choose(/One/, "Reload");
+    await choose(/One/, "Copy URL");
+    await choose(/One/, "Take over");
+    await waitFor(() =>
+      expect(requests).toEqual([
+        { path: "navigate", body: { op: "reload", tab_id: "t1" } },
+        {
+          path: "tab",
+          body: { op: "set_access", tab_id: "t1", agent_access: "user_only" },
+        },
+      ]),
+    );
+    expect(writeText).toHaveBeenCalledWith("https://example.test/t1");
+    writeText.mockRestore();
+  });
+
+  it("moves a tab to a new window and hides a tab without closing it", async () => {
+    const { store, requests } = await browserStrip([one, two, three]);
+    await choose(/Two/, "Move to new window");
+    expect(windowTabs(store)).toEqual([["t1", "t3"], ["t2"]]);
+    await choose(/Three/, "Hide from window");
+    expect(windowTabs(store)).toEqual([["t1"], ["t2"]]);
+    expect(requests).toEqual([]);
+  });
+
+  it("closes the other tabs and the tabs to the right of a tab", async () => {
+    const { requests, store } = await browserStrip([one, two, three]);
+    await choose(/Two/, "Close to the right");
+    await waitFor(() => expect(requests).toEqual([closeRequest("t3")]));
+    await waitFor(() => expect(windowTabs(store)).toEqual([["t1", "t2"]]));
+    await choose(/Two/, "Close others");
+    await waitFor(() =>
+      expect(requests).toEqual([closeRequest("t3"), closeRequest("t1")]),
+    );
+  });
+
+  it("opens from the keyboard and gives focus back to the tab", async () => {
+    const { user } = await browserStrip([one, two]);
+    const tab = screen.getByRole("tab", { name: /One/ });
+    tab.focus();
+    await user.keyboard("{Shift>}{F10}{/Shift}");
+    const menu = await screen.findByRole("menu");
+    expect(
+      within(menu).getByRole("menuitem", { name: "Hide from window" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(tab).toHaveFocus();
+  });
+
+  it("reports that there is nothing to reopen", async () => {
+    const { store, requests } = await browserStrip([one, two]);
+    await choose(/One/, "Reopen closed tab");
+    await waitFor(() =>
+      expect(getInformationMessage(store.getState())).toBe(NOTHING_TO_REOPEN),
+    );
+    expect(requests).toEqual([{ path: "tab", body: { op: "reopen_closed" } }]);
   });
 });

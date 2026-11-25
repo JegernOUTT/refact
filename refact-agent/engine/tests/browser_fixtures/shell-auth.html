@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sign-in fixture</title>
+</head>
+<body>
+  <iframe id="frame" src="/frame-secret"></iframe>
+  <output id="xhr">idle</output>
+  <script>
+    window.startXhr = () => new Promise((resolve) => {
+      const request = new XMLHttpRequest();
+      request.open('GET', '/xhr-secret');
+      request.onloadend = () => {
+        document.querySelector('#xhr').textContent = String(request.status);
+        resolve(request.status);
+      };
+      request.send();
+    });
+  </script>
+</body>
+</html>

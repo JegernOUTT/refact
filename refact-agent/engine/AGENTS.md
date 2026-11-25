@@ -85,6 +85,12 @@ Daemon clients automatically replace a running daemon when its version is older.
 
 `daemon_needs_upgrade_same_version_different_hash_upgrades` was inverted for debug builds because independently compiled local binaries commonly share a package version while having different executable hashes. The test continues to protect release hash replacement, opt-out behavior, and genuine version upgrades.
 
+## Project browser shell
+
+Only project runtimes start shell services. `refact-browser/src/shell/events.rs` owns the bounded event history and snapshots on `RuntimeOwnership`; callbacks publish with their captured connection epoch and never take the browser runtime mutex. `shell/mod.rs` pumps the existing browser-level CDP transport; `v1_browser_project/adoption.rs` owns single-flight tab setup, and `shell/journal.rs` holds only human action kinds and timestamps. Tab gates still serialize input and agent dispatch. Prompt responses bypass the gate: armed agent responses take priority; a viewer handles eligible prompts outside an agent batch, with the shell's prompt-specific fallback and timeout otherwise.
+
+`v1_browser_project/shell/guard.rs` guards project-browser routes; on the worker event bus (`/v1/event-bus`, `/control`, `/ack`) the same check only decides whether a caller may use browser topics (`browser.frame`, `browser.status`, `browser.selection`), while other topics stay open to any peer and origin (the supervised broker principal is exempt). `shell/events.rs` in that router serves the shell SSE stream at `events/subscribe`. Browser status and frames are event-bus topics (`browser.status`, `browser.frame`); a `browser.frame` interest may carry `credits` (1..=4), and the hub serving the client then holds at most that many unacknowledged frame records until `POST <bus>/ack`, so slow links get the newest frame instead of a backlog. Frame payloads carry `owner_viewer_id`/`owner_epoch` for pane ownership; viewers announce themselves through `resize`/`input` and leave with `viewer/release`. Feature routing lives next to it: favicon; dialogs/auth; chooser/uploads; downloads; find/context menu/clipboard; and history. Matching modules in `refact-browser/src/shell/` own CDP hooks, activity and key support. `integrations/browser_shell/history.rs` owns the project history store; core tab, navigation, zoom and input routes remain in `v1_browser_project.rs`.
+
 ## Chat System
 
 ### Session State Machine

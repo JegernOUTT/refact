@@ -82,7 +82,7 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    fn bit(self) -> u32 {
+    pub fn bit(self) -> u32 {
         match self {
             Self::None => 0,
             Self::Left => 1,
@@ -112,6 +112,45 @@ pub struct MouseEventPayload {
     pub force: Option<f64>,
     pub delta_x: Option<f64>,
     pub delta_y: Option<f64>,
+}
+
+impl MouseEventPayload {
+    pub fn into_cdp(self) -> Input::DispatchMouseEvent {
+        let payload = self;
+        Input::DispatchMouseEvent {
+            Type: match payload.event_type {
+                MouseEventType::Moved => Input::DispatchMouseEventTypeOption::MouseMoved,
+                MouseEventType::Pressed => Input::DispatchMouseEventTypeOption::MousePressed,
+                MouseEventType::Released => Input::DispatchMouseEventTypeOption::MouseReleased,
+                MouseEventType::Wheel => Input::DispatchMouseEventTypeOption::MouseWheel,
+            },
+            x: payload.x,
+            y: payload.y,
+            modifiers: Some(payload.modifiers),
+            timestamp: None,
+            button: payload.button.map(cdp_mouse_button),
+            buttons: payload.buttons,
+            click_count: payload.click_count,
+            force: payload.force,
+            tangential_pressure: None,
+            tilt_x: None,
+            tilt_y: None,
+            twist: None,
+            delta_x: payload.delta_x,
+            delta_y: payload.delta_y,
+            pointer_Type: None,
+        }
+    }
+
+    pub fn release(&self, button: MouseButton, remaining: u32) -> Self {
+        Self {
+            event_type: MouseEventType::Released,
+            button: Some(button),
+            buttons: Some(remaining),
+            click_count: Some(0),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,37 +325,7 @@ impl MouseDispatcher for CdpMouseDispatcher<'_> {
         match event {
             MouseDispatch::Mouse(payload) => {
                 self.tab
-                    .call_method(Input::DispatchMouseEvent {
-                        Type: match payload.event_type {
-                            MouseEventType::Moved => {
-                                Input::DispatchMouseEventTypeOption::MouseMoved
-                            }
-                            MouseEventType::Pressed => {
-                                Input::DispatchMouseEventTypeOption::MousePressed
-                            }
-                            MouseEventType::Released => {
-                                Input::DispatchMouseEventTypeOption::MouseReleased
-                            }
-                            MouseEventType::Wheel => {
-                                Input::DispatchMouseEventTypeOption::MouseWheel
-                            }
-                        },
-                        x: payload.x,
-                        y: payload.y,
-                        modifiers: Some(payload.modifiers),
-                        timestamp: None,
-                        button: payload.button.map(cdp_mouse_button),
-                        buttons: payload.buttons,
-                        click_count: payload.click_count,
-                        force: payload.force,
-                        tangential_pressure: None,
-                        tilt_x: None,
-                        tilt_y: None,
-                        twist: None,
-                        delta_x: payload.delta_x,
-                        delta_y: payload.delta_y,
-                        pointer_Type: None,
-                    })
+                    .call_method(payload.into_cdp())
                     .map_err(|error| format!("Failed to dispatch browser mouse event: {error}"))?;
             }
             MouseDispatch::Touch(payload) => {

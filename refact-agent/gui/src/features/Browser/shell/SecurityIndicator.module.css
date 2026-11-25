@@ -1,0 +1,45 @@
+.trigger {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  height: var(--rf-control-h-icon-sm);
+  padding: 0;
+  border: 0;
+  border-radius: var(--rf-radius-pill);
+  background: transparent;
+}
+
+.trigger:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset);
+}
+
+.chip {
+  min-height: var(--rf-control-h-icon-sm);
+  min-width: var(--rf-control-h-icon-sm);
+  justify-content: center;
+}
+
+.panel {
+  display: grid;
+  gap: var(--rf-space-2);
+  min-width: 0;
+}
+
+.panel p {
+  margin: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+@container browser-toolbar (max-width: 479px) {
+  .label {
+    display: none;
+  }
+}

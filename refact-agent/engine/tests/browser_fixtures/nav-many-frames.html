@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Many frame destination</title>
+<h1>Many frame destination</h1>
+<img src="/slow-echo?ms=1600" alt="">
+<script>
+for (let i = 0; i < 30; ++i) {
+  const frame = document.createElement('iframe');
+  frame.src = 'nav-frame-child.html?frame=' + i;
+  document.body.append(frame);
+}
+window.addEventListener('load', () => { window.framesLoaded = window.frames.length; });
+</script>

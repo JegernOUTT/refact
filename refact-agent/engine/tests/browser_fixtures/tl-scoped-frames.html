@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TL scoped frames</title>
+</head>
+<body>
+  <section aria-label="Plain scope"><button>Plain button</button></section>
+  <section aria-label="Framed scope"><iframe title="Inner" srcdoc="<button>Framed button</button>"></iframe></section>
+  <section aria-label="Nested scope"><div><div><iframe title="Deep" srcdoc="<button>Deep button</button>"></iframe></div></div></section>
+  <section aria-label="Open shadow scope"><div id="open-host"></div></section>
+  <section aria-label="Closed shadow scope"><div id="closed-host"></div></section>
+  <section aria-label="Pending scope"><button>Pending button</button><object title="Pending" data="http://127.0.0.1:1/never"></object></section>
+  <section aria-label="Late scope"><button>Late button</button></section>
+  <iframe title="Outside" srcdoc="<button>Outside frame button</button>"></iframe>
+  <script>
+    for (const [id, mode] of [['open-host', 'open'], ['closed-host', 'closed']]) {
+      const root = document.getElementById(id).attachShadow({ mode });
+      root.innerHTML = '<iframe title="Shadowed ' + mode + '" srcdoc="<button>Shadow ' + mode + ' button</button>"></iframe>';
+    }
+  </script>
+</body>
+</html>

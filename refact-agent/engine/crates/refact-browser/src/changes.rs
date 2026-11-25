@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 pub enum BrowserChange {
     Runtime,
     Tabs,
+    Titles,
     Input,
     Overlay,
     Screencast,

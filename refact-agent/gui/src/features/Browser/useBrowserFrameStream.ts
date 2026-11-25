@@ -1,4 +1,10 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { useStore } from "react-redux";
 import type { AppStore, RootState } from "../../app/store";
 import { useAppSelector } from "../../hooks";
@@ -17,10 +23,27 @@ import {
   selectBrowserStatusFresh,
   selectProjectBrowserStatus,
 } from "./browserViews";
-import type { AppliedPane, ReconcileToolViewport } from "./useBrowserViewport";
+import type { PaneOwnership } from "./paneOwnership";
+import type {
+  AppliedPane,
+  PaneSize,
+  ReconcileToolViewport,
+} from "./useBrowserViewport";
 
-type FrameMetadata = Omit<ProjectBrowserFrame, "data">;
+export type FrameDisplay = "other_view" | "claiming" | "foreign";
+
+type FrameMarks = { display?: FrameDisplay; promote?: number };
+type MarkedFrame = ProjectBrowserFrame & FrameMarks;
+type FrameMetadata = Omit<MarkedFrame, "data">;
 export type DisplayedBrowserFrame = FrameMetadata & { image: HTMLImageElement };
+
+export type FrameGeometry = {
+  ownership: PaneOwnership;
+  acceptViewport: (viewport: PaneSize) => boolean;
+  matchesDesired: (viewport: PaneSize) => boolean;
+  reassert: () => boolean;
+  toolOverride: () => boolean;
+};
 const useAppStore = useStore.withTypes<AppStore>();
 
 export function selectBrowserFrameRefreshing(state: RootState, tabId: string) {
@@ -33,14 +56,27 @@ export function selectBrowserFrameRefreshing(state: RootState, tabId: string) {
   return state.eventBus.byKey[id]?.refreshing === true;
 }
 
-export function useBrowserFrameStream(
-  runtimeId: string | null | undefined,
-  tabId: string,
-  pane: AppliedPane | undefined,
-  onInvalidate: () => void,
-  onGone: () => void,
-  reconcileToolViewport: ReconcileToolViewport,
-) {
+export function useBrowserFrameStream({
+  runtimeId,
+  tabId,
+  viewerId,
+  pane,
+  refresh,
+  geometry,
+  onInvalidate,
+  onGone,
+  reconcileToolViewport,
+}: {
+  runtimeId: string | null | undefined;
+  tabId: string;
+  viewerId: string;
+  pane: AppliedPane | undefined;
+  refresh: number;
+  geometry: MutableRefObject<FrameGeometry>;
+  onInvalidate: () => void;
+  onGone: () => void;
+  reconcileToolViewport: ReconcileToolViewport;
+}) {
   const store = useAppStore();
   const busStatus = useAppSelector((state) => state.eventBus.status);
   const identity = useAppSelector((state) => state.eventBus.identity);
@@ -97,6 +133,15 @@ export function useBrowserFrameStream(
   const displayed = useRef<DisplayedBrowserFrame>();
   const [fresh, setFresh] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const overridePending = useRef(false);
+  /** Input may be held for this frame's next token: no tool-viewport transition or refused proof is pending. */
+  const readSpatialHoldable = useCallback(
+    () =>
+      displayed.current?.spatial_input === true &&
+      !overridePending.current &&
+      rejectedEpoch.current !== receiptEpoch.current,
+    [],
+  );
 
   const revokePublished = useCallback(() => {
     if (published.current) URL.revokeObjectURL(published.current);
@@ -130,7 +175,7 @@ export function useBrowserFrameStream(
     const lifetime = new AbortController();
     const stopped = () => lifetime.signal.aborted;
     let animation: number | undefined;
-    let latest: { received: ProjectBrowserFrame; epoch: number } | undefined;
+    let latest: { received: MarkedFrame; epoch: number } | undefined;
     const takeLatest = () => {
       const pending = latest;
       latest = undefined;
@@ -138,13 +183,14 @@ export function useBrowserFrameStream(
     };
     let decoding: string | undefined;
     let lastProof: string | undefined;
-    let lastUrl: string | undefined;
     let gone = false;
-    let toolOverride = pane.toolOverride;
+    let toolOverride = pane.toolOverride === true;
+    const connection = geometry.current.ownership.connectionStarted();
     type OverrideTransition = { expected: boolean; attempt?: object };
     let pendingOverride: OverrideTransition | undefined;
-    let heldFrame: ProjectBrowserFrame | undefined;
-    let decodingFrame: ProjectBrowserFrame | undefined;
+    overridePending.current = false;
+    let heldFrame: MarkedFrame | undefined;
+    let decodingFrame: MarkedFrame | undefined;
     let paintedSpatialRevision: string | undefined;
     let blockedRevision: string | undefined;
     const fitsPane = ({ viewport }: ProjectBrowserFrame) =>
@@ -167,7 +213,6 @@ export function useBrowserFrameStream(
       latest = undefined;
       heldFrame = undefined;
       lastProof = undefined;
-      lastUrl = undefined;
       onInvalidate();
       setFresh(false);
     };
@@ -179,16 +224,24 @@ export function useBrowserFrameStream(
       advanceSpatialFence();
       rejectedEpoch.current = receiptEpoch.current;
     };
-    const disconnect = () => {
-      invalidate();
+    const disconnect = (cancel = true) => {
+      if (cancel) invalidate();
+      else {
+        advanceSpatialFence();
+        latest = undefined;
+        heldFrame = undefined;
+        lastProof = undefined;
+        setFresh(false);
+      }
       setError(undefined);
       setReconnecting(true);
     };
+    const streamLost = (state: RootState) =>
+      state.eventBus.status !== "connected" || !ownsStream(state);
     const busInterrupted = (state: RootState) =>
-      state.eventBus.status !== "connected" ||
-      selectBrowserFrameRefreshing(state, tabId) ||
-      !ownsStream(state);
+      streamLost(state) || selectBrowserFrameRefreshing(state, tabId);
     let interrupted = false;
+    let lost = false;
     const scopedOverride = (state: RootState) => {
       if (!selectBrowserStatusFresh(state) || !ownsStream(state)) return;
       const status = selectProjectBrowserStatus(state);
@@ -291,6 +344,7 @@ export function useBrowserFrameStream(
             return;
           }
           pendingOverride = undefined;
+          overridePending.current = true;
           setOverrideFailure(undefined);
           toolOverride = result.overridden;
           const held = heldFrame;
@@ -335,10 +389,12 @@ export function useBrowserFrameStream(
     const syncBus = () => {
       const state = store.getState();
       const next = busInterrupted(state);
+      const nowLost = streamLost(state);
       if (next && !interrupted) {
-        disconnect();
+        disconnect(nowLost);
         interruptOverride();
-      }
+      } else if (nowLost && !lost) onInvalidate();
+      lost = nowLost;
       interrupted = next;
       const expected = scopedOverride(state);
       if (expected === undefined) {
@@ -358,6 +414,7 @@ export function useBrowserFrameStream(
         ? undefined
         : heldFrame ?? latest?.received ?? decodingFrame;
       pendingOverride = transition;
+      overridePending.current = true;
       setOverrideFailure(undefined);
       blockedRevision = paintedSpatialRevision;
       heldFrame =
@@ -368,9 +425,8 @@ export function useBrowserFrameStream(
       advanceSpatialFence();
       attemptOverride(transition);
     };
-    const acceptFrame = (received: ProjectBrowserFrame) => {
-      if (lastUrl !== undefined && lastUrl !== received.url) onInvalidate();
-      lastUrl = received.url;
+    const acceptFrame = (received: MarkedFrame) => {
+      overridePending.current = pendingOverride !== undefined;
       latest = { received, epoch: receiptEpoch.current };
       scheduleDecode();
     };
@@ -397,20 +453,39 @@ export function useBrowserFrameStream(
           gone = true;
           invalidate();
           onGone();
-        } else disconnect();
+        } else disconnect(false);
         return;
       }
       if (wire.type !== "snapshot") return;
-      const received = normalizeProjectBrowserFrame(wire.payload);
-      if (!received) {
+      const parsed = normalizeProjectBrowserFrame(wire.payload);
+      if (!parsed) {
         invalidate();
         setError("Could not decode browser frame");
         return;
       }
-      if (received.runtime_id !== runtimeId || received.tab_id !== tabId) {
+      if (parsed.runtime_id !== runtimeId || parsed.tab_id !== tabId) {
         invalidate();
         return;
       }
+      const view = geometry.current;
+      const overridden = () => toolOverride || view.toolOverride();
+      const promote = view.ownership.header(
+        {
+          pane_owner:
+            parsed.owner_viewer_id === undefined ||
+            parsed.owner_viewer_id === viewerId,
+          owner_epoch: parsed.owner_epoch,
+          spatial_input: parsed.spatial_input,
+          viewport: parsed.viewport,
+          spatial_revision: parsed.spatial_revision,
+          url: parsed.url,
+        },
+        connection,
+        (viewport) => view.toolOverride() || view.matchesDesired(viewport),
+      );
+      let received: MarkedFrame =
+        promote === undefined ? parsed : { ...parsed, promote };
+      const owner = view.ownership.role() === "owner";
       if (
         received.spatial_input &&
         (received.spatial_revision === afterSpatialRevision.current ||
@@ -418,11 +493,8 @@ export function useBrowserFrameStream(
       )
         return;
       const viewport = received.viewport;
-      if (
-        received.spatial_input &&
-        (pendingOverride !== undefined ||
-          (!toolOverride && !fitsPane(received)))
-      ) {
+      const holdFrame = () => {
+        overridePending.current = true;
         if (
           !pendingOverride ||
           scopedOverride(store.getState()) === pendingOverride.expected
@@ -431,12 +503,28 @@ export function useBrowserFrameStream(
         advanceSpatialFence();
         latest = undefined;
         lastProof = undefined;
+      };
+      if (received.spatial_input && pendingOverride !== undefined) {
+        holdFrame();
         return;
+      }
+      if (
+        owner &&
+        received.spatial_input &&
+        !overridden() &&
+        !fitsPane(received) &&
+        !view.acceptViewport(viewport)
+      ) {
+        if (view.reassert()) {
+          holdFrame();
+          onInvalidate();
+          setFresh(false);
+          return;
+        }
+        received = { ...received, spatial_input: false, display: "foreign" };
       }
       heldFrame = undefined;
       const proof = JSON.stringify([
-        wire.epoch,
-        wire.subscription_revision,
         received.spatial_input,
         received.spatial_revision,
         received.url,
@@ -470,10 +558,13 @@ export function useBrowserFrameStream(
     owner,
     pane,
     projectId,
+    refresh,
     revokePublished,
     runtimeId,
     store,
     tabId,
+    viewerId,
+    geometry,
     onGone,
     onInvalidate,
     reconcileToolViewport,
@@ -497,6 +588,7 @@ export function useBrowserFrameStream(
     invalidateFrame,
     spatialInputEnabled: spatialInput === true && paintedEpoch === spatialEpoch,
     readSpatialEpoch,
+    readSpatialHoldable,
     readDisplayOnlyEpoch,
     rejectSpatialProof,
   };

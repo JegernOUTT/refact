@@ -3,11 +3,13 @@ import {
   BusProtocolError,
   MAX_RECORD_BYTES,
   encodeControl,
+  encodeFrameAck,
   isAck,
   parseBusFrame,
   type Ack,
   type BusFrame,
   type ControlRequest,
+  type FrameAck,
 } from "./protocol";
 
 export type BusTransport = {
@@ -17,12 +19,13 @@ export type BusTransport = {
     request: ControlRequest,
     signal: AbortSignal,
   ): Promise<Ack | undefined>;
+  ack?(request: FrameAck, signal: AbortSignal): Promise<void>;
 };
 
 export class BusTransportError extends Error {
   constructor(
     readonly status: number,
-    readonly phase: "open" | "control",
+    readonly phase: "open" | "control" | "ack",
   ) {
     super(`Event bus ${phase} failed (${status})`);
   }
@@ -166,6 +169,17 @@ export function fetchBusTransport(
       if (!isAck(result) || result.request_id !== request.request_id)
         throw new BusProtocolError("Invalid event bus acknowledgment");
       return result;
+    },
+    async ack(request, signal) {
+      const response = await fetch(`${url}/ack`, {
+        ...init,
+        method: "POST",
+        signal,
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: encodeFrameAck(request),
+      });
+      void response.body?.cancel().catch(() => undefined);
+      if (!response.ok) throw new BusTransportError(response.status, "ack");
     },
   };
 }

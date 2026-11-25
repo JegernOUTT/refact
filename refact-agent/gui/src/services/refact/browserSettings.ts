@@ -53,6 +53,7 @@ export interface BrowserCaptureSettings {
 }
 
 export interface BrowserSettings {
+  history_enabled?: boolean;
   launch: BrowserLaunchSettings;
   lifecycle: BrowserLifecycleSettings;
   viewport: BrowserViewportGroup;
@@ -70,6 +71,7 @@ export type PublicBrowserLaunch = Omit<
 >;
 
 export type BrowserSettingsPatch = {
+  history_enabled?: boolean;
   launch?: Partial<BrowserLaunchSettings>;
   lifecycle?: Partial<BrowserLifecycleSettings>;
   viewport?: {

@@ -11,12 +11,16 @@ export function TabHoverDetails({ display }: { display: TabDisplayInfo }) {
     display.is_buddy_chat && display.kind !== "buddy" ? "Buddy" : null,
     display.is_task_chat && display.kind !== "task" ? "Task" : null,
   ].filter(Boolean);
+  const browser = display.kind === "browser";
   const rows = [
     ["File", display.filePath],
+    ["URL", display.url],
+    ["Chat", display.ownerChat],
+    ["Agent", display.agentStep],
     [
       "Context",
       display.context ??
-        (display.tooltip !== display.title && !display.filePath
+        (display.tooltip !== display.title && !display.filePath && !browser
           ? display.tooltip
           : undefined),
     ],

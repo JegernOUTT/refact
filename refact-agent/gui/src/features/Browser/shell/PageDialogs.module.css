@@ -1,0 +1,31 @@
+.dialog {
+  composes: stack from "./TabModal.module.css";
+}
+
+.question {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-regular) var(--rf-text-3) / var(--rf-line-3)
+    var(--rf-font-ui);
+}
+
+.question strong {
+  font-weight: var(--rf-weight-semibold);
+}
+
+.note,
+.error {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: var(--rf-weight-regular) var(--rf-text-2) / var(--rf-line-2)
+    var(--rf-font-ui);
+}
+
+.note {
+  color: var(--rf-color-muted);
+}
+
+.error {
+  color: var(--rf-color-danger);
+}

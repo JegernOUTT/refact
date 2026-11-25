@@ -103,18 +103,24 @@ impl InitScriptManager {
     }
 
     pub fn apply_to_tab(&mut self, tab: &Tab) -> Result<(), String> {
+        self.apply_to_target(tab.get_target_id(), |source| add_init_script(tab, source))
+    }
+
+    fn apply_to_target(
+        &mut self,
+        target_id: &str,
+        mut register: impl FnMut(&str) -> Result<Page::ScriptIdentifier, String>,
+    ) -> Result<(), String> {
         if self.scripts.is_empty() {
             return Ok(());
         }
-        let target_id = tab.get_target_id().to_string();
-        if self.tab_scripts.contains_key(&target_id) {
-            return Ok(());
-        }
-        let mut entries = Vec::with_capacity(self.scripts.len());
+        let entries = self.tab_scripts.entry(target_id.to_string()).or_default();
         for script in &self.scripts {
-            entries.push((script.id.clone(), add_init_script(tab, &script.source)?));
+            if !entries.iter().any(|(id, _)| *id == script.id) {
+                let identifier = register(&script.source)?;
+                entries.push((script.id.clone(), identifier));
+            }
         }
-        self.tab_scripts.insert(target_id, entries);
         Ok(())
     }
 }
@@ -137,6 +143,48 @@ fn add_init_script(tab: &Tab, source: &str) -> Result<Page::ScriptIdentifier, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_init_scripts_retries_only_unregistered_scripts() {
+        let mut manager = InitScriptManager {
+            scripts: ["first", "second", "third"]
+                .into_iter()
+                .map(|name| InitScript {
+                    id: name.into(),
+                    source: name.into(),
+                })
+                .collect(),
+            ..InitScriptManager::default()
+        };
+        let mut attempted = Vec::new();
+        assert_eq!(
+            manager.apply_to_target("new-tab", |source| {
+                attempted.push(source.to_string());
+                if source == "second" {
+                    Err("injected registration failure".into())
+                } else {
+                    Ok(format!("cdp-{source}"))
+                }
+            }),
+            Err("injected registration failure".into())
+        );
+        assert_eq!(attempted, ["first", "second"]);
+        attempted.clear();
+        manager
+            .apply_to_target("new-tab", |source| {
+                attempted.push(source.to_string());
+                Ok(format!("cdp-{source}"))
+            })
+            .unwrap();
+        assert_eq!(attempted, ["second", "third"]);
+        assert_eq!(
+            manager.tab_scripts["new-tab"]
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["cdp-first", "cdp-second", "cdp-third"]
+        );
+    }
 
     #[test]
     fn init_scripts_target_the_main_world_and_do_not_run_immediately() {

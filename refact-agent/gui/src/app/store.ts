@@ -3,6 +3,9 @@ import {
   browserViewsSlice,
   browserWorkspaceMiddleware,
 } from "../features/Browser/browserViews";
+import { browserShellSlice } from "../features/Browser/shell/browserShellSlice";
+import { browserShellScopeMiddleware } from "../features/Browser/shell/browserShellScope";
+import { browserShellApi } from "../services/refact/browserShellApi";
 import { appsSlice } from "../features/Apps/appsSlice";
 import { appsApi } from "../services/refact/apps";
 import { surfaceSessionMiddleware } from "../features/Workspace/surfaceSessionState";
@@ -190,6 +193,7 @@ const rootReducer = combineSlices(
     [taskMemoriesApi.reducerPath]: taskMemoriesApi.reducer,
     [taskDocumentsApi.reducerPath]: taskDocumentsApi.reducer,
     [browserApi.reducerPath]: browserApi.reducer,
+    [browserShellApi.reducerPath]: browserShellApi.reducer,
     [worktreesApi.reducerPath]: worktreesApi.reducer,
     [gitReadApi.reducerPath]: gitReadApi.reducer,
     [reviewApi.reducerPath]: reviewApi.reducer,
@@ -229,6 +233,7 @@ const rootReducer = combineSlices(
   connectionSlice,
   browserSlice,
   browserViewsSlice,
+  browserShellSlice,
   designSlice,
   notificationsSlice,
   schedulerSlice,
@@ -338,6 +343,7 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           taskMemoriesApi.middleware,
           taskDocumentsApi.middleware,
           browserApi.middleware,
+          browserShellApi.middleware,
           worktreesApi.middleware,
           reviewApi.middleware,
           gitReadApi.middleware,
@@ -370,6 +376,7 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           listenerMiddleware.middleware,
           reviewAdmissionMiddleware,
           eventBusMiddleware,
+          browserShellScopeMiddleware,
         );
     },
   });

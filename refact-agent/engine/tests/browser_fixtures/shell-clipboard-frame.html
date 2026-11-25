@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Clipboard frame</title>
+  <style>html, body { margin: 0; font: 16px sans-serif; } #inner { position: absolute; left: 10px; top: 10px; width: 250px; height: 36px; box-sizing: border-box; }</style>
+</head>
+<body>
+  <input id="inner" type="text" value="">
+  <script>
+    window.pasteEvents = [];
+    document.addEventListener("paste", (event) => {
+      window.pasteEvents.push({ trusted: event.isTrusted, target: event.target.id, text: event.clipboardData.getData("text/plain") });
+    });
+  </script>
+</body>
+</html>

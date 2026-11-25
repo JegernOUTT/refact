@@ -72,6 +72,13 @@ struct Harness {
     state: Arc<DaemonState>,
     router: Router,
     entry: ProjectEntry,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
 }
 
 impl Harness {
@@ -83,10 +90,14 @@ impl Harness {
         let dir = tempdir().unwrap();
         let project_root = dir.path().join(name);
         std::fs::create_dir_all(&project_root).unwrap();
-        let state = DaemonState::new(
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = DaemonState::new_with_daemon_dir(
             config,
             EventBus::new(dir.path().join("events.jsonl")),
             token,
+            dir.path().join("daemon"),
+            port,
         );
         state.load_projects(dir.path().join("projects.json")).await;
         let entry = {
@@ -94,11 +105,13 @@ impl Harness {
             registry.open(project_root).await.unwrap()
         };
         let router = refact_lsp::daemon::server::make_router(state.clone(), 8488);
+        let listener = serve_daemon(listener, state.clone(), port);
         Self {
             _dir: dir,
             state,
             router,
             entry,
+            listener,
         }
     }
 
@@ -106,13 +119,20 @@ impl Harness {
         format!("/p/{}/v1{}", self.entry.id, suffix)
     }
 
-    fn build_info_uri(&self) -> String {
-        format!("/p/{}/v1/build_info", self.entry.id)
-    }
-
     async fn stop(&self) {
         self.state.supervisor.stop_all().await;
     }
+}
+
+fn signed_project_cookie(project_id: &str, token: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2_observation::Sha256>::new_from_slice(token.as_bytes()).unwrap();
+    mac.update(b"refact.daemon.project-cookie.v1\0");
+    mac.update(project_id.as_bytes());
+    format!(
+        "project:{project_id}:{}",
+        hex::encode(mac.finalize().into_bytes())
+    )
 }
 
 async fn send(router: Router, request: Request<Body>) -> Response<BoxBody> {
@@ -269,18 +289,609 @@ async fn proxy_roundtrip_preserves_method_query_headers_body_and_auto_wakes() {
         0
     );
 
-    let build_info = send(
+    let echoed = send(
         harness.router.clone(),
         Request::builder()
-            .uri(harness.build_info_uri())
+            .uri(harness.v1_uri("/echo/after-wake"))
             .body(Body::empty())
             .unwrap(),
     )
     .await;
-    assert_eq!(build_info.status(), StatusCode::OK);
-    assert_eq!(json_body(build_info).await["version"], "fake-worker");
+    assert_eq!(echoed.status(), StatusCode::OK);
+    let echoed = json_body(echoed).await;
+    assert_eq!(echoed["method"], "GET");
+    assert_eq!(echoed["path"], "/v1/echo/after-wake");
+    assert_eq!(echoed["headers"]["x-refact-project-id"], harness.entry.id);
 
     harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn proxy_replaces_a_client_forward_marker_and_admits_a_lan_gui_to_a_real_worker() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    std::env::set_var(
+        "REFACT_DAEMON_WORKER_CMD",
+        shell_words::quote(env!("CARGO_BIN_EXE_refact-lsp")).into_owned(),
+    );
+    let mut config = DaemonConfig::default();
+    config.bind = "0.0.0.0".into();
+    config.auth.enabled = true;
+    config.auth.token = Some("daemon-test-token".into());
+    let harness = Harness::with_config(
+        "browser-origin-project",
+        config,
+        Some("daemon-test-token".into()),
+    )
+    .await;
+    let release = serde_json::json!({"runtime_id": "r", "tab_id": "t", "viewer_id": "v"});
+    let response = send(
+        harness.router.clone(),
+        Request::post(harness.v1_uri("/browser/project/viewer/release"))
+            .header("host", "devbox.lan:8488")
+            .header("origin", "http://devbox.lan:8488")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer daemon-test-token")
+            .header("x-refact-worker-forward", "forged-marker")
+            .body(Body::from(release.to_string()))
+            .unwrap(),
+    )
+    .await;
+    let worker = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await
+        .expect("the daemon starts an owned worker");
+    let forwarded_status = response.status();
+    let forwarded = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    let direct = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://127.0.0.1:{}/v1/browser/project/viewer/release",
+            worker.http_port
+        ))
+        .header("host", "devbox.lan:8488")
+        .header("origin", "http://devbox.lan:8488")
+        .header("content-type", "application/json")
+        .header("x-refact-worker-forward", "forged-marker")
+        .body(release.to_string())
+        .send()
+        .await
+        .unwrap();
+    let direct_status = direct.status().as_u16();
+    let direct: serde_json::Value = direct.json().await.unwrap();
+    harness.stop().await;
+    assert_eq!(
+        forwarded_status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&forwarded)
+    );
+    assert_eq!(direct_status, 403);
+    assert_eq!(direct["code"], "untrusted_caller");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn loopback_daemon_refuses_originless_browser_host_before_waking_worker() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let mut config = DaemonConfig::default();
+    config.auth.enabled = true;
+    let harness = Harness::with_config(
+        "browser-host-boundary",
+        config,
+        Some("harness-token".into()),
+    )
+    .await;
+    let get = Request::get(harness.v1_uri("/browser/project/favicon"))
+        .header("host", "evil.example:8488")
+        .header("referer", "http://evil.example:8488/page")
+        .body(Body::empty())
+        .unwrap();
+    let post = Request::post(harness.v1_uri("/browser/project/navigate"))
+        .header("host", "evil.example:8488")
+        .header("origin", "http://evil.example:8488")
+        .header("authorization", "Bearer harness-token")
+        .body(Body::from("{}"))
+        .unwrap();
+    let mut requests = vec![(get, StatusCode::FORBIDDEN), (post, StatusCode::FORBIDDEN)];
+    for (path, expected) in [
+        (
+            "/x/../browser/project/downloads/content",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/./browser/project/downloads/content",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/x/%2e%2e/browser/project/downloads/content",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "//browser/project/downloads/content",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/browser%2fproject/downloads/content",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        requests.push((
+            Request::get(harness.v1_uri(path))
+                .header("host", "evil.example:8488")
+                .header("referer", "http://evil.example:8488/page")
+                .body(Body::empty())
+                .unwrap(),
+            expected,
+        ));
+    }
+    let mut replies = Vec::new();
+    for (request, expected) in requests {
+        let path = request.uri().path().to_owned();
+        let response = send(harness.router.clone(), request).await;
+        replies.push((
+            path,
+            expected,
+            response.status(),
+            hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        ));
+    }
+    let worker = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await;
+    harness.stop().await;
+    for (path, expected, status, body) in replies {
+        assert_eq!(status, expected, "{path}: {body:?}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if expected == StatusCode::FORBIDDEN {
+            assert_eq!(body["code"], "untrusted_caller", "{path}");
+        } else {
+            assert_eq!(body["error"], "invalid worker request URL", "{path}");
+        }
+    }
+    assert!(worker.is_none(), "guard must run before worker wake");
+}
+
+const LAN_TOKEN: &str = "lan-daemon-token";
+const LAN_BASIC: &str = "Basic bGFuLXVzZXI6bGFuLXBhc3M=";
+
+fn lan_daemon_config() -> DaemonConfig {
+    let mut config = DaemonConfig::default();
+    config.bind = "0.0.0.0".into();
+    config.port = 0;
+    config.auth.enabled = true;
+    config.auth.token = Some(LAN_TOKEN.into());
+    config.auth.username = Some("lan-user".into());
+    config.auth.password = Some("lan-pass".into());
+    config
+}
+
+fn from_peer(mut request: Request<Body>, peer: &str) -> Request<Body> {
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    request
+}
+
+fn listens_on_loopback(config: &DaemonConfig) -> bool {
+    refact_lsp::daemon::server::bind_listener(config)
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .ip()
+        .is_loopback()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn wildcard_bind_without_auth_listens_on_loopback_and_applies_the_host_rule() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let mut config = DaemonConfig::default();
+    config.bind = "0.0.0.0".into();
+    config.port = 0;
+    let loopback_listener = listens_on_loopback(&config);
+    let harness = Harness::with_config("wildcard-bind-no-auth", config, None).await;
+    let favicon = |host: &str| {
+        Request::get(harness.v1_uri("/browser/project/favicon?runtime_id=r&tab_id=t&rev=1"))
+            .header("host", host.to_owned())
+            .header("referer", format!("http://{host}/page"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let rebinding = send(harness.router.clone(), favicon("evil.example:8488")).await;
+    let rebinding_status = rebinding.status();
+    let rebinding_body = hyper::body::to_bytes(rebinding.into_body()).await.unwrap();
+    let woken = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await
+        .is_some();
+    let local = send(harness.router.clone(), favicon("127.0.0.1:8488")).await;
+    let local_status = local.status();
+    harness.stop().await;
+    assert!(
+        loopback_listener,
+        "a wildcard bind without LAN auth must fall back to a loopback listener"
+    );
+    assert_eq!(
+        rebinding_status,
+        StatusCode::FORBIDDEN,
+        "{rebinding_body:?}"
+    );
+    let error: serde_json::Value = serde_json::from_slice(&rebinding_body).unwrap();
+    assert_eq!(error["code"], "untrusted_caller");
+    assert!(!woken, "the Host rule must run before the worker wakes");
+    assert_eq!(
+        local_status,
+        StatusCode::NOT_FOUND,
+        "a loopback Host still reaches the worker"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lan_daemon_refuses_a_rebinding_host_from_a_loopback_peer_without_valid_credentials() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let config = lan_daemon_config();
+    let loopback_listener = listens_on_loopback(&config);
+    let harness = Harness::with_config("lan-rebinding", config, Some(LAN_TOKEN.into())).await;
+    let favicon = |host: &str, authorization: Option<&str>| {
+        let mut builder =
+            Request::get(harness.v1_uri("/browser/project/favicon?runtime_id=r&tab_id=t&rev=1"))
+                .header("host", host.to_owned())
+                .header("referer", format!("http://{host}/page"));
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization.to_owned());
+        }
+        from_peer(builder.body(Body::empty()).unwrap(), "127.0.0.1:41000")
+    };
+    let mut denied = Vec::new();
+    for (host, authorization) in [
+        ("evil.example:8488", None),
+        ("evil.example:8488", Some("Bearer wrong-token")),
+        ("192.168.1.5:8488", None),
+    ] {
+        let response = send(harness.router.clone(), favicon(host, authorization)).await;
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        denied.push((host, authorization, status, body));
+    }
+    let woken = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await
+        .is_some();
+    let mut admitted = Vec::new();
+    for (host, authorization) in [
+        ("evil.example:8488", Some("Bearer lan-daemon-token")),
+        ("evil.example:8488", Some(LAN_BASIC)),
+        ("127.0.0.1:8488", None),
+        ("localhost:8488", None),
+        ("[::1]:8488", None),
+    ] {
+        let response = send(harness.router.clone(), favicon(host, authorization)).await;
+        admitted.push((host, authorization, response.status()));
+    }
+    harness.stop().await;
+    assert!(
+        !loopback_listener,
+        "a LAN daemon with credentials listens on every interface"
+    );
+    for (host, authorization, status, body) in denied {
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{host} {authorization:?}: {body:?}"
+        );
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            error["code"], "untrusted_caller",
+            "{host} {authorization:?}"
+        );
+    }
+    assert!(!woken, "the Host rule must run before the worker wakes");
+    for (host, authorization, status) in admitted {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{host} {authorization:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lan_daemon_admits_an_authenticated_remote_peer_with_a_lan_host() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let harness = Harness::with_config(
+        "lan-remote-gui",
+        lan_daemon_config(),
+        Some(LAN_TOKEN.into()),
+    )
+    .await;
+    let browser_request = |authorization: Option<&str>| {
+        let mut builder = Request::post(harness.v1_uri("/browser/project/navigate"))
+            .header("host", "devbox.lan:8488")
+            .header("origin", "http://devbox.lan:8488");
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization.to_owned());
+        }
+        from_peer(builder.body(Body::from("{}")).unwrap(), "192.0.2.7:51234")
+    };
+    let mut replies = Vec::new();
+    for authorization in [Some("Bearer lan-daemon-token"), Some(LAN_BASIC), None] {
+        let response = send(harness.router.clone(), browser_request(authorization)).await;
+        replies.push((authorization, response.status()));
+    }
+    harness.stop().await;
+    assert_eq!(
+        replies,
+        vec![
+            (Some("Bearer lan-daemon-token"), StatusCode::NOT_FOUND),
+            (Some(LAN_BASIC), StatusCode::NOT_FOUND),
+            (None, StatusCode::UNAUTHORIZED),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn percent_encoded_non_browser_paths_are_forwarded_unchanged() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let harness = Harness::new("percent-encoded-paths").await;
+    let mut replies = Vec::new();
+    for path in [
+        "/echo/a%20b%2Fc%25d",
+        "/echo/browser%2Fproject/x",
+        "/echo/gui%2Fsubscribe",
+        "/echo/%C3%A9%2Fv1",
+    ] {
+        let response = send(
+            harness.router.clone(),
+            request(Method::GET, harness.v1_uri(path))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        replies.push((path, status, body));
+    }
+    harness.stop().await;
+    for (path, status, body) in replies {
+        assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
+        let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(echoed["path"], format!("/v1{path}"), "{path}");
+    }
+}
+
+fn use_browser_echo_worker(dir: &std::path::Path) {
+    let script = dir.join("browser_echo_worker.py");
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {worker_dir:?})
+import fake_worker
+handler = fake_worker.WorkerHandler
+def echoing(original):
+    def routed(self):
+        path = self.path.split('?')[0]
+        if path.startswith('/v1/browser/project/'):
+            length = int(self.headers.get('content-length', '0') or '0')
+            self.send_echo(self.rfile.read(length))
+        else:
+            original(self)
+    return routed
+handler.do_GET = echoing(handler.do_GET)
+handler.do_POST = echoing(handler.do_POST)
+fake_worker.main()
+"#,
+            worker_dir = worker_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let python = std::env::var("PYTHON3").unwrap_or_else(|_| "python3".to_string());
+    std::env::set_var(
+        "REFACT_DAEMON_WORKER_CMD",
+        shell_words::join([python.as_str(), script.to_string_lossy().as_ref()]),
+    );
+}
+
+fn serve_daemon(
+    listener: std::net::TcpListener,
+    state: Arc<DaemonState>,
+    port: u16,
+) -> tokio::task::JoinHandle<()> {
+    let router = refact_lsp::daemon::server::make_router(state.clone(), port);
+    let mut shutdown = state.shutdown_receiver();
+    tokio::spawn(async move {
+        hyper::Server::from_tcp(listener)
+            .unwrap()
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(async move {
+                if !state.is_shutting_down() {
+                    let _ = shutdown.recv().await;
+                }
+            })
+            .await
+            .unwrap();
+    })
+}
+
+async fn tcp_get(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    authorization: Option<&str>,
+) -> (u16, String) {
+    let mut request = client
+        .get(url)
+        .header("host", host.to_owned())
+        .header("referer", format!("http://{host}/page"));
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization.to_owned());
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.text().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn wildcard_listener_without_auth_is_loopback_only_and_refuses_a_rebinding_host_over_tcp() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let mut config = DaemonConfig::default();
+    config.bind = "0.0.0.0".into();
+    config.port = 0;
+    let listener = refact_lsp::daemon::server::bind_listener(&config).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let harness = Harness::with_config("tcp-wildcard-no-auth", config, None).await;
+    let mut server = serve_daemon(listener, harness.state.clone(), addr.port());
+    let port = addr.port();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!(
+        "http://127.0.0.1:{port}/p/{}/v1/browser/project/favicon?runtime_id=r&tab_id=t&rev=1",
+        harness.entry.id
+    );
+    let (rebinding_status, rebinding_body) =
+        tcp_get(&client, &url, &format!("evil.example:{port}"), None).await;
+    let woken = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await
+        .is_some();
+    let (local_status, _) = tcp_get(&client, &url, &format!("127.0.0.1:{port}"), None).await;
+    drop(client);
+    harness.state.request_shutdown("test finished".into());
+    if timeout(Duration::from_secs(10), &mut server).await.is_err() {
+        server.abort();
+    }
+    harness.stop().await;
+    assert!(
+        addr.ip().is_loopback(),
+        "a wildcard bind without LAN auth must listen on loopback only, not on {addr}"
+    );
+    assert_eq!(rebinding_status, 403, "{rebinding_body}");
+    assert!(
+        rebinding_body.contains("untrusted_caller"),
+        "{rebinding_body}"
+    );
+    assert!(!woken, "the Host rule must run before the worker wakes");
+    assert_eq!(
+        local_status, 404,
+        "a loopback Host still reaches the worker"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lan_listener_refuses_a_rebinding_host_from_a_real_loopback_peer_unless_authenticated() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let config = lan_daemon_config();
+    let listener = refact_lsp::daemon::server::bind_listener(&config).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let harness = Harness::with_config("tcp-lan", config, Some(LAN_TOKEN.into())).await;
+    let mut server = serve_daemon(listener, harness.state.clone(), addr.port());
+    let port = addr.port();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!(
+        "http://127.0.0.1:{port}/p/{}/v1/browser/project/favicon?runtime_id=r&tab_id=t&rev=1",
+        harness.entry.id
+    );
+    let rebinding = format!("evil.example:{port}");
+    let mut denied = Vec::new();
+    for authorization in [None, Some("Bearer wrong-token")] {
+        let (status, body) = tcp_get(&client, &url, &rebinding, authorization).await;
+        denied.push((authorization, status, body));
+    }
+    let woken = harness
+        .state
+        .supervisor
+        .worker_info(&harness.entry.id)
+        .await
+        .is_some();
+    let mut admitted = Vec::new();
+    for (host, authorization) in [
+        (rebinding.clone(), Some("Bearer lan-daemon-token")),
+        (format!("localhost:{port}"), None),
+    ] {
+        let (status, _) = tcp_get(&client, &url, &host, authorization).await;
+        admitted.push((host, authorization, status));
+    }
+    drop(client);
+    harness.state.request_shutdown("test finished".into());
+    if timeout(Duration::from_secs(10), &mut server).await.is_err() {
+        server.abort();
+    }
+    harness.stop().await;
+    assert!(
+        !addr.ip().is_loopback(),
+        "a LAN daemon with credentials listens on every interface, not on {addr}"
+    );
+    for (authorization, status, body) in denied {
+        assert_eq!(status, 403, "{authorization:?}: {body}");
+        assert!(
+            body.contains("untrusted_caller"),
+            "{authorization:?}: {body}"
+        );
+    }
+    assert!(!woken, "the Host rule must run before the worker wakes");
+    for (host, authorization, status) in admitted {
+        assert_eq!(status, 404, "{host} {authorization:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn lan_daemon_replaces_a_forged_forward_marker_on_non_browser_paths() {
+    let _env = EnvGuard::set().expect("python3 test tools are required");
+    let fixture = tempdir().unwrap();
+    use_browser_echo_worker(fixture.path());
+    let harness = Harness::with_config(
+        "lan-forward-marker",
+        lan_daemon_config(),
+        Some(LAN_TOKEN.into()),
+    )
+    .await;
+    let echo = |host: &str, authorization: Option<&str>| {
+        let mut builder = Request::post(harness.v1_uri("/echo"))
+            .header("host", host.to_owned())
+            .header("content-type", "application/json")
+            .header("x-refact-worker-forward", "forged-marker");
+        if let Some(authorization) = authorization {
+            builder = builder.header("authorization", authorization.to_owned());
+        }
+        from_peer(builder.body(Body::from("{}")).unwrap(), "127.0.0.1:41000")
+    };
+    let mut replies = Vec::new();
+    for (host, authorization) in [
+        ("evil.example:8488", None),
+        ("evil.example:8488", Some("Bearer lan-daemon-token")),
+        ("127.0.0.1:8488", None),
+    ] {
+        let response = send(harness.router.clone(), echo(host, authorization)).await;
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        replies.push((host, authorization, status, body));
+    }
+    harness.stop().await;
+    for (host, authorization, status, body) in replies {
+        assert_eq!(status, StatusCode::OK, "{host} {authorization:?}: {body:?}");
+        let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_ne!(
+            echoed["headers"]["x-refact-worker-forward"].as_str(),
+            Some("forged-marker"),
+            "{host} {authorization:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -592,8 +1203,8 @@ fake_worker.main()
         .map(|index| (index % 251) as u8)
         .collect();
     let cookie = format!(
-        "refact_daemon_auth=project:{}:worker-secret; theme=dark",
-        harness.entry.id
+        "refact_daemon_auth={}; theme=dark",
+        signed_project_cookie(&harness.entry.id, "worker-secret")
     );
 
     for suffix in ["/apps/commands", "/chats/workspace-chat/app-workspace"] {
@@ -702,5 +1313,92 @@ async fn proxy_upgrade_requests_return_501() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn proxy_streams_browser_download_content_with_its_range_headers() {
+    let _env = EnvGuard::set().expect("python3 fake worker is required");
+    let fixture = tempdir().unwrap();
+    let script = fixture.path().join("download_worker.py");
+    let worker_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    std::fs::write(
+        &script,
+        format!(
+            r#"import sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, {worker_dir:?})
+import fake_worker
+original_get = fake_worker.WorkerHandler.do_GET
+def content_get(self):
+    if self.path.split('?')[0] != '/v1/browser/project/downloads/content':
+        return original_get(self)
+    self.send_response(206)
+    self.send_header('content-type', 'application/octet-stream')
+    self.send_header('content-disposition', "attachment; filename*=UTF-8''report.bin")
+    self.send_header('content-range', 'bytes 2-13/40')
+    self.send_header('x-worker-range', self.headers.get('range', ''))
+    self.send_header('x-worker-path', self.path)
+    self.end_headers()
+    self.wfile.write(b'part-a')
+    self.wfile.flush()
+    time.sleep(0.8)
+    self.wfile.write(b'part-b')
+    self.wfile.flush()
+fake_worker.WorkerHandler.do_GET = content_get
+fake_worker.main()
+"#,
+            worker_dir = worker_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let python = std::env::var("PYTHON3").unwrap_or_else(|_| "python3".to_string());
+    std::env::set_var(
+        "REFACT_DAEMON_WORKER_CMD",
+        shell_words::join([python.as_str(), script.to_string_lossy().as_ref()]),
+    );
+    let harness = Harness::new("download-content-project").await;
+    harness
+        .state
+        .supervisor
+        .ensure_worker(&harness.entry)
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let response = send(
+        harness.router.clone(),
+        Request::get(harness.v1_uri("/browser/project/downloads/content?download_id=abc123"))
+            .header("host", "localhost:8488")
+            .header("range", "bytes=2-13")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let header = |name: &str| response.headers()[name].to_str().unwrap().to_owned();
+    assert_eq!(header("content-range"), "bytes 2-13/40");
+    assert_eq!(
+        header("content-disposition"),
+        "attachment; filename*=UTF-8''report.bin"
+    );
+    assert_eq!(header("x-worker-range"), "bytes=2-13");
+    assert_eq!(
+        header("x-worker-path"),
+        "/v1/browser/project/downloads/content?download_id=abc123"
+    );
+    wait_for_live_streams(&harness.state, &harness.entry.id, 1).await;
+    let mut body = response.into_body();
+    let first = read_chunk(&mut body).await;
+    assert!(first.starts_with("part-a"), "{first}");
+    assert!(started.elapsed() < Duration::from_millis(700));
+    let mut rest = first;
+    while !rest.contains("part-b") {
+        rest.push_str(&read_chunk(&mut body).await);
+    }
+    assert_eq!(rest, "part-apart-b");
+    drop(body);
+    wait_for_live_streams(&harness.state, &harness.entry.id, 0).await;
     harness.stop().await;
 }

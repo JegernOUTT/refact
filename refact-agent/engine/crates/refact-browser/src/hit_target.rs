@@ -311,11 +311,12 @@ pub enum FramePointTranslationGeometry {
     Unsupported { reason: String },
 }
 
-#[derive(Clone)]
 struct InterceptorEntry {
     handle: ElementHandle,
     remote_id: Option<u64>,
     immediate: Option<HitTargetResult>,
+    receipt: Option<crate::world::ArmedPointerReceipt>,
+    tap: bool,
 }
 
 #[derive(Clone, Default)]
@@ -359,11 +360,12 @@ impl HitTargetController {
         let point = point
             .map(|point| translated_handle_point(tab, worlds, handle, point))
             .transpose()?;
+        let receipt = worlds.arm_pointer_receipt(tab.get_target_id(), handle.context_id);
         let value = worlds.call_function_on(
             tab,
             handle,
-            "function(action, point) { const instance = globalThis.__refact_injected__; if (!instance) throw new Error('RefactInjected is not installed'); return instance.installHitTargetInterceptor(this, action, point === null ? undefined : point); }",
-            vec![json!(action), point.map_or(Value::Null, |point| json!(point))],
+            "function(action, point, token) { const instance = globalThis.__refact_injected__; if (!instance) throw new Error('RefactInjected is not installed'); const binding = globalThis.__refact_binding; return instance.installHitTargetInterceptor(this, action, point === null ? undefined : point, false, typeof binding === 'function' ? () => binding(JSON.stringify({name: 'pointer-receipt', token})) : undefined); }",
+            vec![json!(action), point.map_or(Value::Null, |point| json!(point)), json!(receipt.token())],
         )?;
         if value.get("status").and_then(Value::as_str) == Some("installed") {
             let remote_id = value.get("id").and_then(Value::as_u64).ok_or_else(|| {
@@ -371,7 +373,12 @@ impl HitTargetController {
                     "Hit-target interceptor install returned no numeric id".to_string(),
                 )
             })?;
-            return Ok(self.insert_entry(handle.clone(), Some(remote_id), None));
+            let token = self.insert_entry(handle.clone(), Some(remote_id), None);
+            if let Some(entry) = self.entries.lock().unwrap().get_mut(&token) {
+                entry.receipt = Some(receipt);
+                entry.tap = action_kind == ActionKind::Tap;
+            }
+            return Ok(token);
         }
         let result = parse_result(&value)?;
         Ok(self.insert_entry(handle.clone(), None, Some(result)))
@@ -387,6 +394,24 @@ impl HitTargetController {
         worlds: &WorldManager,
         token: InterceptorToken,
     ) -> Result<HitTargetResult, HitTargetError> {
+        let deadline = default_pointer_receipt_deadline(
+            std::time::Instant::now(),
+            headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline(),
+        );
+        self.take_result_before(tab, worlds, token, deadline)
+    }
+
+    pub fn take_result_before(
+        &self,
+        tab: &Tab,
+        worlds: &WorldManager,
+        token: InterceptorToken,
+        deadline: std::time::Instant,
+    ) -> Result<HitTargetResult, HitTargetError> {
+        use crate::world::HandleCallError;
+        use headless_chrome::browser::transport::CommandDeadlineGuard;
+        let deadline =
+            CommandDeadlineGuard::current_deadline().map_or(deadline, |outer| outer.min(deadline));
         let entry = self
             .entries
             .lock()
@@ -408,13 +433,49 @@ impl HitTargetController {
                         .min(100) as u64
                 })
                 .unwrap_or(100);
-        let value = worlds.call_function_on(
-            tab,
-            &entry.handle,
-            "function(id, timeoutMs) { const instance = globalThis.__refact_injected__; if (!instance) throw new Error('RefactInjected is not installed'); return instance.takeHitTargetInterceptor(id, timeoutMs); }",
-            vec![json!(remote_id), json!(timeout_ms)],
-        )?;
-        parse_result(&value)
+        let readback = {
+            let _deadline = CommandDeadlineGuard::local(
+                deadline.min(std::time::Instant::now() + std::time::Duration::from_millis(150)),
+            );
+            worlds.call_function_on_typed(
+                tab,
+                &entry.handle,
+                "function(id, timeoutMs) { const instance = globalThis.__refact_injected__; if (!instance) throw new Error('RefactInjected is not installed'); return instance.takeHitTargetInterceptor(id, timeoutMs); }",
+                vec![json!(remote_id), json!(timeout_ms)],
+            )
+        };
+        match readback {
+            Ok(value) => {
+                let result = parse_result(&value)?;
+                Ok(reconcile_tap_readback(result, || {
+                    entry.tap
+                        && entry.receipt.as_ref().is_some_and(|receipt| {
+                            receipt.delivered(
+                                deadline
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    .min(std::time::Duration::from_millis(100)),
+                            )
+                        })
+                }))
+            }
+            Err(HandleCallError::LocalTimeout) => {
+                let receipt = entry.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.delivered(deadline.saturating_duration_since(std::time::Instant::now()))
+                });
+                Ok(settle_local_pointer_readback_timeout(receipt))
+            }
+            Err(HandleCallError::Handle(error)) => {
+                let receipt = pointer_context_gone(&error)
+                    && entry.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.delivered(
+                            deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(std::time::Duration::from_millis(100)),
+                        )
+                    });
+                resolve_pointer_readback(error, receipt)
+            }
+        }
     }
 
     fn insert_entry(
@@ -430,10 +491,78 @@ impl HitTargetController {
                 handle,
                 remote_id,
                 immediate,
+                receipt: None,
+                tap: false,
             },
         );
         token
     }
+}
+
+fn pointer_context_gone(error: &HandleError) -> bool {
+    match error {
+        HandleError::Invalidated {
+            ..
+        } => true,
+        HandleError::Protocol(error) => [
+            "Cannot find context with specified id",
+            "Execution context was destroyed",
+            "Inspected target navigated or closed",
+            "Could not find object with given id",
+        ]
+        .iter()
+        .any(|message| error.contains(message) && error.contains("-32000")),
+        _ => false,
+    }
+}
+
+fn default_pointer_receipt_deadline(
+    now: std::time::Instant,
+    request: Option<std::time::Instant>,
+) -> std::time::Instant {
+    let cap = now + std::time::Duration::from_millis(250);
+    request.map_or(cap, |deadline| cap.min(deadline))
+}
+
+fn reconcile_tap_readback(
+    result: HitTargetResult,
+    delivered: impl FnOnce() -> bool,
+) -> HitTargetResult {
+    if matches!(result, HitTargetResult::EffectUnknown { .. }) && delivered() {
+        HitTargetResult::Done
+    } else {
+        result
+    }
+}
+
+fn settle_local_pointer_readback_timeout(receipt: bool) -> HitTargetResult {
+    if receipt {
+        HitTargetResult::Done
+    } else {
+        HitTargetResult::EffectUnknown {
+            description: "Pointer readback timed out and no trusted terminal receipt was observed; effect unknown".into(),
+        }
+    }
+}
+
+fn resolve_pointer_readback(
+    error: HandleError,
+    receipt: bool,
+) -> Result<HitTargetResult, HitTargetError> {
+    if receipt && pointer_context_gone(&error) {
+        Ok(HitTargetResult::Done)
+    } else {
+        Err(error.into())
+    }
+}
+
+pub fn complete_pointer_dispatch<E: Display>(
+    dispatch: Result<(), E>,
+    delivery: Result<HitTargetResult, HitTargetError>,
+) -> Result<HitTargetResult, HitTargetError> {
+    dispatch
+        .map_err(|error| HitTargetError::Protocol(format!("Pointer dispatch failed: {error}")))?;
+    delivery
 }
 
 fn translated_handle_point(
@@ -595,6 +724,100 @@ fn parse_result(value: &Value) -> Result<HitTargetResult, HitTargetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_receipt_is_one_shot_and_authenticated_by_tab_context_and_action() {
+        let world = WorldManager::default();
+        let receipt = world.arm_pointer_receipt("tab-a", 42);
+        let other = world.arm_pointer_receipt("tab-a", 42);
+        world.deliver_pointer_receipt(receipt.token(), "tab-b", 42);
+        world.deliver_pointer_receipt(receipt.token(), "tab-a", 43);
+        world.deliver_pointer_receipt(other.token(), "tab-a", 42);
+        assert!(!receipt.delivered(std::time::Duration::ZERO));
+        assert!(other.delivered(std::time::Duration::ZERO));
+        world.deliver_pointer_receipt(receipt.token(), "tab-a", 42);
+        assert!(receipt.delivered(std::time::Duration::ZERO));
+        world.deliver_pointer_receipt(receipt.token(), "tab-a", 42);
+        assert!(!receipt.delivered(std::time::Duration::ZERO));
+        assert_ne!(receipt.token(), other.token());
+    }
+
+    #[test]
+    fn default_receipt_deadline_never_inherits_the_full_request_budget() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let cap = now + Duration::from_millis(250);
+        let sooner = now + Duration::from_millis(30);
+        assert_eq!(default_pointer_receipt_deadline(now, None), cap);
+        assert_eq!(
+            default_pointer_receipt_deadline(now, Some(now + Duration::from_secs(60))),
+            cap
+        );
+        assert_eq!(default_pointer_receipt_deadline(now, Some(sooner)), sooner);
+    }
+
+    #[test]
+    fn tap_receipt_resolves_unknown_but_never_overrides_explicit_interception() {
+        let unknown = HitTargetResult::EffectUnknown {
+            description: "trailing touchend intercepted".into(),
+        };
+        assert_eq!(
+            reconcile_tap_readback(unknown.clone(), || true),
+            HitTargetResult::Done
+        );
+        assert_eq!(reconcile_tap_readback(unknown.clone(), || false), unknown);
+        let intercepted = HitTargetResult::Intercepted {
+            description: "pointerdown intercepted".into(),
+        };
+        assert_eq!(
+            reconcile_tap_readback(intercepted.clone(), || panic!(
+                "must not read a receipt for an intercepted action"
+            )),
+            intercepted
+        );
+    }
+
+    #[test]
+    fn local_readback_timeout_requires_delivery_receipt_and_contains_no_transport_marker() {
+        assert_eq!(
+            settle_local_pointer_readback_timeout(true),
+            HitTargetResult::Done
+        );
+        let HitTargetResult::EffectUnknown {
+            description,
+        } = settle_local_pointer_readback_timeout(false)
+        else {
+            panic!("missing receipt must fail")
+        };
+        assert!(!crate::is_transport_dead_error(&description));
+    }
+
+    #[test]
+    fn stale_pointer_readback_requires_receipt_and_dispatch_success() {
+        let stale = || {
+            HandleError::Protocol(
+                "Method call error -32000: Cannot find context with specified id".into(),
+            )
+        };
+        let receipt_with_commit = resolve_pointer_readback(stale(), true);
+        assert_eq!(receipt_with_commit, Ok(HitTargetResult::Done));
+        assert_eq!(
+            complete_pointer_dispatch(Err("press rejected"), receipt_with_commit),
+            Err(HitTargetError::Protocol(
+                "Pointer dispatch failed: press rejected".into()
+            )),
+        );
+        assert!(complete_pointer_dispatch(
+            Ok::<_, &str>(()),
+            resolve_pointer_readback(stale(), false)
+        )
+        .is_err());
+        assert!(resolve_pointer_readback(
+            HandleError::Protocol("Method call error -32000: unexpected renderer error".into()),
+            true
+        )
+        .is_err());
+    }
 
     #[test]
     fn delivery_uncertainty_is_typed_and_requires_description() {

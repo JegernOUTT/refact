@@ -157,7 +157,7 @@ const CHROME_HELP: &str = include_str!("chrome_help.md");
 
 const CHROME_HELP_TOPICS: &str = "overview, locators, navigation, input, forms, waits, network, routes, websockets, har, tabs, frames, dialogs, uploads, downloads, emulation, devices, clock, screenshots, artifacts, screencast, assertions, readouts, handlers, cdp, authenticators, reset, sessions, discovery, troubleshooting";
 
-const CHROME_DESCRIPTION: &str = concat!(
+pub(crate) const CHROME_DESCRIPTION: &str = concat!(
     "Text-first batched browser automation. You read pages as text, not as pictures. Prefer the typed `request`: ONE call can carry many steps, unlike one-action-per-call servers. ",
     "The loop is: navigate -> read the returned snapshot refs -> act by ref -> repeat. Any batch that changes the page attaches a ref-annotated ARIA snapshot under `page.snapshot` automatically, so you do NOT need an `accessibility_snapshot` step after navigating; screenshots are opt-in and cost far more than the text tree. ",
     "Each `[ref=eN]` handle in that snapshot is an element address: act with `locator.by=ref`; refs come from the most recent snapshot. Use an explicit `accessibility_snapshot` step only to re-read a page that did NOT change, or to scope to a subtree with `locator`/`depth`.\n",
@@ -171,7 +171,7 @@ const CHROME_DESCRIPTION: &str = concat!(
     "`page_context` picks the page-changed context: `snapshot` (the default) attaches the ref-annotated ARIA snapshot and NO image, `screenshot` attaches a policy-sized image instead, `both` attaches each, `none` attaches only the page header. `attach_screenshot` is the tri-state override and wins over `page_context`: true = always attach, false = never attach, omitted = follow `page_context`. `network` controls per-request report volume: `summary` (the default) emits one `method url status bytes ms` line per request, `full` keeps headers, `none` drops per-request entries.\n",
     "Click, hover, fill, clear, check, and uncheck auto-wait for actionability. Never use `wait_seconds` for readiness; use `wait_for_response`, `wait_for_load_state`, `wait_for_selector`, or `wait_for_function`.\n",
     "Result: one JSON object with `tool`, `summary`, `completion` (steps_requested/reported, failed, unknown, skipped, incomplete) plus `ok`, `steps`, `page`. Under a tight budget it is reduced as JSON: failed and effect-unknown steps are prioritized, with explicit aggregate verdicts and omission counts when step details cannot fit. If even the minimum verdict cannot fit, delivery fails explicitly rather than reporting success. At most 64 steps per call; invalid requests are rejected before the browser starts.\n",
-    "Shared browser tabs: your calls default to your own tab; give it a short human name via the request-level `tab_name`.\n",
+    "Shared browser tabs: your calls default to your own tab; give it a short human name via the request-level `tab_name`. The user watches and can take a tab over (then every step on it fails with an explicit error); `human_activity` in a report lists what the user did meanwhile on the tabs you touched; a page step on a tab with a dialog waiting for the user fails with `dialog_pending` (answer it with `handle_dialog`); `reset` only clears what your chat registered. See help topics tabs, dialogs and reset.\n",
     "Recovery: if `recovery.state_lost` is true, nothing interrupted was retried; resend with `acknowledge_session_generation` set to the report's `session_generation`, then navigate again (old refs and tab ids are invalid).\n",
     "Large redacted reports may include `full_report.id`. Read it with `read_artifact` using that opaque id and byte `offset`/`limit` (default 8192, maximum 32768). The result's `content_base64` encodes the exact UTF-8 bytes; decode and concatenate chunks using `next_offset`. Retrieval is scoped to the current runtime, does not create another report artifact, and expired or evicted ids fail explicitly. Managed artifacts are bounded to 64 files, 32 MiB total, 8 MiB per file, with one-hour idle TTL. Secure managed storage is supported on Unix and Windows."
 );
@@ -375,9 +375,8 @@ fn browser_step_schema_with_actions(
 }
 
 /// Nested per-action discriminated variants derived from [`BrowserStep::ACTION_FIELDS`].
-/// Field types stay in the flat sibling `properties`; each variant only pins which keys the
-/// strict parser accepts for its action. Providers that flatten unions (Google CloudCode
-/// `sanitize_schema`) keep the flat properties, so the flat bag is the conservative fallback.
+/// Fields with action-specific constraints are narrowed here; providers that flatten unions
+/// retain the permissive sibling `properties`.
 /// Actions with serde aliases only require `action`: the table does not map alias to field.
 fn browser_action_variants(actions: &[&str]) -> Vec<Value> {
     crate::integrations::browser_models::BrowserStep::ACTION_FIELDS
@@ -387,7 +386,10 @@ fn browser_action_variants(actions: &[&str]) -> Vec<Value> {
             let mut properties = serde_json::Map::new();
             properties.insert("action".to_string(), serde_json::json!({"enum": [action]}));
             for field in required.iter().chain(optional.iter()).chain(aliases.iter()) {
-                properties.insert((*field).to_string(), serde_json::json!({}));
+                properties.insert(
+                    (*field).to_string(),
+                    browser_variant_field_schema(action, field),
+                );
             }
             let mut required_fields = vec![Value::String("action".to_string())];
             if aliases.is_empty() {
@@ -400,6 +402,28 @@ fn browser_action_variants(actions: &[&str]) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn browser_variant_field_schema(action: &str, field: &str) -> Value {
+    let values: &[&str] = match (action, field) {
+        ("start_har_recording", "mode") => &["full", "minimal"],
+        ("start_har_recording", "content") => &["omit", "embed", "attach"],
+        ("route_web_socket", "mode") => &["intercept", "mock"],
+        ("accessibility_snapshot", "mode") => &["ai", "default"],
+        ("all_texts", "mode") => &["inner_text", "text_content"],
+        ("wait_for_selector", "state") => &["attached", "detached", "visible", "hidden"],
+        ("wait_for_load_state", "state") => &["domcontentloaded", "load", "networkidle"],
+        ("grant_permissions", "state") => &["granted", "denied", "prompt"],
+        ("set_storage_state", "state") => {
+            return serde_json::json!({"type": "object", "properties": {
+                "cookies": {"type": "array", "items": {"type": "object"}},
+                "origins": {"type": "array", "items": {"type": "object"}}
+            }})
+        }
+        ("open_tab", "device") => return serde_json::json!({"type": "string"}),
+        _ => return serde_json::json!({}),
+    };
+    serde_json::json!({"type": "string", "enum": values})
 }
 
 fn route_handler_schema() -> serde_json::Value {
@@ -719,7 +743,7 @@ impl Tool for ToolChrome {
         let mut tool_failed = false;
         let mut browser_project_hint = None;
 
-        if let Some((mut request, tab_name)) = preflight_request {
+        if let Some((request, tab_name)) = preflight_request {
             let steps_requested = request.steps.len();
             let shared_default = request.session
                 == crate::integrations::browser_models::SessionPolicy::SharedDefault;
@@ -751,29 +775,23 @@ impl Tool for ToolChrome {
                 })?
             };
 
-            if project_default
-                && request.target == crate::integrations::browser_models::TabTarget::Active
-            {
-                let mut rt = runtime_arc.lock().await;
-                request.target = tokio::task::block_in_place(|| {
-                    let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(
-                        Instant::now() + CHAT_TAB_SETUP_DEADLINE,
-                    );
-                    project_browser::chat_default_target(&mut rt, &chat_id)
-                })?;
-            }
             let request_tab = match &request.target {
                 crate::integrations::browser_models::TabTarget::Id {
                     id,
                 } => Some(id.clone()),
                 crate::integrations::browser_models::TabTarget::Active => None,
             };
-            match browser_controller::execute_request_with_project_chat(
+            let actor = refact_browser::shell::activity::AgentActor {
+                chat_id: chat_id.clone(),
+                root_chat_id: Some(root_chat_id.clone()).filter(|root| !root.is_empty()),
+            };
+            match browser_controller::execute_request_for_chat(
                 runtime_arc.clone(),
                 request,
                 &image_policy,
                 gcx.clone(),
-                project_default.then_some(chat_id.as_str()),
+                Some(&actor),
+                project_default,
             )
             .await
             {
@@ -1136,6 +1154,172 @@ mod tests {
     }
 
     #[test]
+    fn browser_step_schema_snapshot_for_tool_caller() {
+        insta::assert_snapshot!(serde_json::to_string(&browser_step_schema_with_actions(
+            crate::integrations::browser_models::BrowserStep::ACTION_NAMES,
+            true,
+        ))
+        .unwrap());
+    }
+
+    #[test]
+    fn action_enum_schema_agrees_with_serde_wire_names() {
+        use crate::integrations::browser_models::*;
+
+        fn assert_enum<
+            V: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        >(
+            action: &str,
+            field: &str,
+            variants: &[V],
+        ) {
+            let actual = browser_variant_field_schema(action, field);
+            let mut expected: Vec<_> = variants
+                .iter()
+                .map(|variant| serde_json::to_value(variant).unwrap())
+                .collect();
+            let mut advertised = actual["enum"].as_array().unwrap().clone();
+            for (variant, wire) in variants.iter().zip(&expected) {
+                assert_eq!(&serde_json::from_value::<V>(wire.clone()).unwrap(), variant);
+            }
+            expected.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            advertised.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            assert_eq!(advertised, expected, "{action}.{field}");
+        }
+        macro_rules! assert_exhaustive_enum {
+            ($action:literal, $field:literal, $enum:ident { $($variant:ident),+ $(,)? }) => {{
+                let exhaustive = |value: $enum| match value {
+                    $($enum::$variant => ()),+
+                };
+                let variants = [$($enum::$variant),+];
+                variants.iter().copied().for_each(exhaustive);
+                assert_enum($action, $field, &variants);
+            }};
+        }
+
+        assert_exhaustive_enum!(
+            "start_har_recording",
+            "mode",
+            HarMode {
+                Full,
+                Minimal
+            }
+        );
+        assert_exhaustive_enum!(
+            "start_har_recording",
+            "content",
+            HarContentPolicy {
+                Omit,
+                Embed,
+                Attach
+            }
+        );
+        assert_exhaustive_enum!(
+            "route_web_socket",
+            "mode",
+            WebSocketRouteMode {
+                Intercept,
+                Mock
+            }
+        );
+        assert_exhaustive_enum!(
+            "accessibility_snapshot",
+            "mode",
+            AccessibilitySnapshotMode {
+                Ai,
+                Default
+            }
+        );
+        assert_exhaustive_enum!(
+            "all_texts",
+            "mode",
+            BrowserTextMode {
+                InnerText,
+                TextContent
+            }
+        );
+        assert_exhaustive_enum!(
+            "wait_for_selector",
+            "state",
+            BrowserWaitState {
+                Attached,
+                Detached,
+                Visible,
+                Hidden
+            }
+        );
+        assert_exhaustive_enum!(
+            "wait_for_load_state",
+            "state",
+            BrowserLoadState {
+                Domcontentloaded,
+                Load,
+                Networkidle
+            }
+        );
+        assert_exhaustive_enum!(
+            "grant_permissions",
+            "state",
+            BrowserPermissionState {
+                Granted,
+                Denied,
+                Prompt
+            }
+        );
+    }
+
+    #[test]
+    fn overloaded_action_fields_validate_and_deserialize_by_action() {
+        use crate::integrations::browser_models::{BrowserStep, HarMode, WebSocketRouteMode};
+        use refact_tool_api::schema_validate::validate;
+
+        let schema = browser_request_schema();
+        let steps = json!([
+            {"action":"start_har_recording","mode":"full","content":"embed"},
+            {"action":"start_har_recording","mode":"minimal","content":"embed"},
+            {"action":"route_web_socket","pattern":"**/ws-echo","mode":"intercept"},
+            {"action":"route_web_socket","pattern":"**/ws-echo","mode":"mock"},
+            {"action":"set_storage_state","state":{"cookies":[],"origins":[]},"indexed_db":true},
+            {"action":"open_tab","device":"iPhone 13"},
+            {"action":"grant_permissions","permissions":["geolocation"],"state":"prompt"}
+        ]);
+        for step in steps.as_array().unwrap() {
+            let request = json!({"steps": [step]});
+            assert_eq!(validate(&schema, &request), Ok(()), "{step}");
+        }
+        let request = crate::integrations::browser_models::parse_browser_action_request(
+            json!({"steps": steps}),
+        )
+        .unwrap();
+        assert!(matches!(request.steps.as_slice(), [
+            BrowserStep::StartHarRecording { mode: HarMode::Full, .. },
+            BrowserStep::StartHarRecording { mode: HarMode::Minimal, .. },
+            BrowserStep::RouteWebSocket { mode: WebSocketRouteMode::Intercept, .. },
+            BrowserStep::RouteWebSocket { mode: WebSocketRouteMode::Mock, .. },
+            BrowserStep::SetStorageState { indexed_db: Some(true), .. },
+            BrowserStep::OpenTab { device: Some(device), .. },
+            BrowserStep::GrantPermissions { .. },
+        ] if device == "iPhone 13"));
+
+        for step in [
+            json!({"action":"start_har_recording","mode":"bogus"}),
+            json!({"action":"start_har_recording","mode":"mock"}),
+            json!({"action":"route_web_socket","pattern":"**/ws","mode":"full"}),
+            json!({"action":"wait_for_load_state","state":"bogus"}),
+            json!({"action":"wait_for_load_state","state":"visible"}),
+            json!({"action":"wait_for_selector","locator":{"by":"css","value":"#fixture"},"state":"load"}),
+            json!({"action":"set_storage_state","state":"load"}),
+            json!({"action":"open_tab","device":1}),
+        ] {
+            let request = json!({"steps": [step]});
+            assert!(validate(&schema, &request).is_err(), "{request}");
+            assert!(
+                crate::integrations::browser_models::parse_browser_action_request(request).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn provider_adapters_keep_a_usable_browser_schema() {
         use refact_llm::adapter::AdapterSettings;
         let tool = json!({"type": "function", "function": {
@@ -1215,6 +1399,17 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("read_artifact")));
+        for step in [
+            json!({"action":"start_har_recording","mode":"full","content":"embed"}),
+            json!({"action":"route_web_socket","pattern":"**/echo","mode":"intercept"}),
+            json!({"action":"set_storage_state","state":{"origins":[]}}),
+            json!({"action":"open_tab","device":"iPhone 13"}),
+        ] {
+            assert!(
+                refact_tool_api::schema_validate::validate(items, &step).is_ok(),
+                "{step}"
+            );
+        }
         for field in [
             "url", "locator", "topic", "pattern", "contains", "id", "offset", "limit",
         ] {
@@ -1567,6 +1762,129 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn legacy_device_tabs_keep_their_own_viewport_across_a_reconnect() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let cache = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let cmdline = crate::global_context::CommandLine::from_iter_safe([
+            "browser-legacy-device-e2e",
+            "--http-port",
+            "0",
+            "--lsp-port",
+            "0",
+            "--no-scheduler",
+        ])
+        .unwrap();
+        let (gcx, _) = crate::global_context::create_global_context(
+            cache.path().to_path_buf(),
+            config.path().to_path_buf(),
+            cmdline,
+        )
+        .await;
+        let chat_id = format!("browser-legacy-device-{}", uuid::Uuid::new_v4());
+        let key = get_session_hashmap_key("chrome", &chat_id);
+        let settings = SettingsChrome {
+            headless: "true".to_string(),
+            chromium_sandbox: "false".to_string(),
+            ..Default::default()
+        };
+        setup_chrome_session(gcx.clone(), &settings, &key, &chat_id)
+            .await
+            .unwrap();
+        let chrome_session = gcx
+            .integration_sessions
+            .lock()
+            .await
+            .get(&key)
+            .cloned()
+            .expect("setup registers the session");
+        let current = browser_settings::current();
+        let devices = [
+            ("desk", DeviceType::Desktop, &current.viewport.desktop),
+            ("phone", DeviceType::Mobile, &current.viewport.mobile),
+            ("slate", DeviceType::Tablet, &current.viewport.tablet),
+        ];
+        let read = |tab: &HeadlessTab, device: &DeviceType| -> Vec<f64> {
+            let rendered = tab
+                .evaluate(
+                    "JSON.stringify([screen.width, screen.height, innerWidth, innerHeight, devicePixelRatio])",
+                    false,
+                )
+                .unwrap()
+                .value
+                .unwrap();
+            let read: Vec<f64> = serde_json::from_str(rendered.as_str().unwrap()).unwrap();
+            match device {
+                DeviceType::Desktop => vec![read[2], read[3], read[4]],
+                DeviceType::Mobile | DeviceType::Tablet => vec![read[0], read[1], read[4]],
+            }
+        };
+        let mut opened = Vec::new();
+        for (tab_id, device, viewport) in &devices {
+            session_open_tab(
+                &chrome_session,
+                gcx.clone(),
+                &tab_id.to_string(),
+                device,
+                &settings,
+            )
+            .await
+            .unwrap();
+            let tab = {
+                let mut locked = chrome_session.lock().await;
+                let session = locked.as_any_mut().downcast_mut::<ChromeSession>().unwrap();
+                let tab = session.tabs.get(*tab_id).unwrap().lock().await;
+                tab.headless_tab.clone()
+            };
+            let expected = vec![
+                f64::from(viewport.width),
+                f64::from(viewport.height),
+                viewport.scale_factor,
+            ];
+            opened.push((
+                read(&tab, device),
+                tab.get_target_id().to_string(),
+                expected,
+            ));
+        }
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let (generation, runtime) = find_runtime_by_chat_id(app.clone(), &chat_id)
+            .await
+            .unwrap();
+        let reconnected = {
+            let mut rt = runtime.lock().await;
+            rt.checkpoint_document_identity().unwrap();
+            rt.browser.disconnect_transport();
+            rt.reconnect_same_process().map(|_| {
+                devices
+                    .iter()
+                    .zip(&opened)
+                    .map(|((_, device, _), (_, target_id, _))| {
+                        read(&rt.find_tab(target_id).unwrap(), device)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        gcx.integration_sessions.lock().await.remove(&key);
+        remove_browser_runtime(app, &generation).await;
+        for ((tab_id, _, _), (at_open, _, expected)) in devices.iter().zip(&opened) {
+            assert_eq!(
+                at_open, expected,
+                "{tab_id}: the tool opens a tab with the device profile it was asked for"
+            );
+        }
+        let after =
+            reconnected.unwrap_or_else(|error| panic!("a live session must reattach: {error}"));
+        for (((tab_id, _, _), (_, _, expected)), after) in devices.iter().zip(&opened).zip(&after) {
+            assert_eq!(
+                after, expected,
+                "{tab_id}: Chrome drops a tab's emulation with its CDP session, so its device profile is replayed"
+            );
+        }
+    }
+
     async fn managed_app(
         pinned_root: &std::path::Path,
     ) -> (Arc<GlobalContext>, crate::app_state::AppState) {
@@ -1854,8 +2172,6 @@ mod tests {
         );
     }
 }
-
-const CHAT_TAB_SETUP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// The live tabs a chat call may claim: new tabs it opened itself (by a step that reported
 /// them or as popups of a tab it used) and the tab it ended on.
@@ -2253,7 +2569,7 @@ async fn session_open_tab(
             };
             let current_settings = browser_settings::current();
             let browser_viewport = &current_settings.viewport;
-            let method = match device {
+            let (width, height, scale_factor, mobile) = match device {
                 DeviceType::Desktop => {
                     let (width, height) = match (
                         settings_chrome.window_width.parse::<u32>(),
@@ -2269,7 +2585,7 @@ async fn session_open_tab(
                         Ok(scale_factor) => scale_factor,
                         _ => browser_viewport.desktop.scale_factor,
                     };
-                    set_device_metrics_method(width, height, scale_factor, false)
+                    (width, height, scale_factor, false)
                 }
                 DeviceType::Mobile => {
                     let (width, height) = match (
@@ -2286,7 +2602,7 @@ async fn session_open_tab(
                         Ok(scale_factor) => scale_factor,
                         _ => browser_viewport.mobile.scale_factor,
                     };
-                    set_device_metrics_method(width, height, scale_factor, true)
+                    (width, height, scale_factor, true)
                 }
                 DeviceType::Tablet => {
                     let (width, height) = match (
@@ -2303,9 +2619,10 @@ async fn session_open_tab(
                         Ok(scale_factor) => scale_factor,
                         _ => browser_viewport.tablet.scale_factor,
                     };
-                    set_device_metrics_method(width, height, scale_factor, true)
+                    (width, height, scale_factor, true)
                 }
             };
+            let method = set_device_metrics_method(width, height, scale_factor, mobile);
             let target_id = headless_tab.get_target_id().clone();
             let gate = runtime.tab_gate(&target_id);
             let _guard = gate
@@ -2328,6 +2645,9 @@ async fn session_open_tab(
             gate.set_effective_emulation(EffectiveEmulation::ToolTabDevice {
                 dpr: viewport.device_scale_factor,
             });
+            runtime
+                .legacy_tab_viewports
+                .insert(target_id.clone(), viewport.clone());
             runtime.tab_devices.insert(target_id.clone(), viewport);
             let tab_lock = ChromeTab::new(headless_tab.clone(), device, tab_id);
             let tab_log = Arc::clone(&tab_lock.tab_log);

@@ -312,6 +312,7 @@ pub async fn ensure_project_runtime(
             })?;
     runtime.enable_project_visibility(app.gcx.shutdown_flag.clone(), wake_visibility_scheduler);
     runtime.reattach(&owner);
+    prepare_shell_services(app, &mut runtime);
     if let Err(error) = command_before(deadline, || setup_recording_for_runtime(&mut runtime)) {
         warn!("Project browser recording setup failed (non-fatal): {error}");
     }
@@ -321,11 +322,48 @@ pub async fn ensure_project_runtime(
         scope.project_id()
     );
     let runtime = runtime_arc(app, &runtime_id).await?;
+    start_shell_adoption(app, &runtime, &owner).await;
     Ok(EnsuredProjectRuntime {
         runtime_id,
         runtime,
         launched: true,
     })
+}
+
+pub(super) fn prepare_shell_services(
+    app: &crate::app_state::AppState,
+    runtime: &mut BrowserRuntime,
+) {
+    if let Err(error) = runtime.start_project_shell(
+        app.gcx.shutdown_flag.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+    ) {
+        warn!("Project browser shell setup failed: {error}");
+    }
+}
+
+pub(super) async fn start_shell_adoption(
+    app: &crate::app_state::AppState,
+    runtime: &Arc<AMutex<BrowserRuntime>>,
+    owner: &str,
+) {
+    let mut guard = runtime.lock().await;
+    if let Some(wake) = guard.ownership.shell_adoption_wake().cloned() {
+        let handle = crate::http::routers::v1::v1_browser_project::adoption::start(
+            Arc::downgrade(runtime),
+            Arc::downgrade(&guard.ownership),
+            owner.to_owned(),
+            app.gcx.shutdown_flag.clone(),
+            wake,
+        );
+        guard.store_shell_adoption(handle);
+        if let Some(history) = crate::integrations::browser_shell::history::start(
+            Arc::downgrade(&guard.ownership),
+            app.gcx.shutdown_flag.clone(),
+        ) {
+            guard.store_shell_history(history);
+        }
+    }
 }
 
 pub fn now_ms() -> u64 {
@@ -339,22 +377,55 @@ pub fn open_project_tab(
     runtime: &mut BrowserRuntime,
     chat_id: Option<&str>,
 ) -> Result<Arc<headless_chrome::Tab>, String> {
-    let tab = runtime.open_tab()?;
-    if let Err(error) = setup_recording_for_tab(runtime, tab.clone()) {
-        let _ = tab.close(false);
-        return Err(error);
-    }
-    if let Some(chat_id) = chat_id {
-        let id = tab.get_target_id().to_string();
-        refact_browser::record_chat_tab_use(
-            &mut runtime.tab_meta,
-            chat_id,
-            std::slice::from_ref(&id),
-            Some(&id),
-            None,
-            now_ms(),
+    open_project_tab_with(
+        runtime,
+        chat_id,
+        refact_browser::shell::events::Initiator::Agent,
+        None,
+        false,
+        refact_browser::shell::events::AgentAccess::Shared,
+    )
+}
+
+pub fn open_project_tab_with(
+    runtime: &mut BrowserRuntime,
+    chat_id: Option<&str>,
+    initiator: refact_browser::shell::events::Initiator,
+    opener: Option<&str>,
+    background: bool,
+    agent_access: refact_browser::shell::events::AgentAccess,
+) -> Result<Arc<headless_chrome::Tab>, String> {
+    use refact_browser::shell::{events::Disposition, tab_state};
+    let ownership = runtime.ownership.clone();
+    let opening = tab_state::begin_explicit_open(&ownership);
+    let tab = runtime.open_tab_with_background(background)?;
+    let id = tab.get_target_id();
+    let meta = refact_browser::TabMeta {
+        agent_access,
+        ..refact_browser::TabMeta::for_open(chat_id, initiator, now_ms())
+    };
+    runtime.tab_meta.insert(id.clone(), meta.clone());
+    if let Some(opener) = opener {
+        runtime.tab_openers.insert(
+            id.clone(),
+            crate::integrations::browser_models::TabOpener {
+                tab_id: opener.to_owned(),
+                frame_id: None,
+            },
         );
     }
+    let disposition = if background {
+        Disposition::Background
+    } else {
+        Disposition::Foreground
+    };
+    tab_state::sync_open_meta(&ownership, id, &meta, opener, Some(disposition));
+    if let Err(error) = setup_recording_for_tab(runtime, tab.clone()) {
+        let _ = tab.close(false);
+        runtime.select_tab_after_close(id);
+        return Err(error);
+    }
+    opening.publish(&tab.cached_target_info());
     Ok(tab)
 }
 
@@ -368,7 +439,7 @@ pub fn chat_default_target(
     use crate::integrations::browser_models::TabTarget;
     use refact_browser::ChatTabChoice;
     if runtime.recovery_fence.is_some() {
-        return Ok(TabTarget::Active);
+        return Err("Project browser state was lost. Use open_tab first to create a fresh tab owned by this chat".to_string());
     }
     refact_browser::adopt_new_tabs(runtime, None);
     let live = runtime
@@ -394,6 +465,9 @@ pub fn chat_default_target(
                     None,
                     now_ms(),
                 );
+                if let Some(meta) = runtime.tab_meta.get(&id) {
+                    refact_browser::shell::tab_state::sync_meta(&runtime.ownership, &id, meta);
+                }
                 TabTarget::Id {
                     id,
                 }

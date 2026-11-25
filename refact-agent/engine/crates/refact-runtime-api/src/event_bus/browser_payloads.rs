@@ -12,6 +12,66 @@ pub struct BrowserTabStatus {
     pub last_used_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<BrowserInputHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_viewport_override: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_or_null"
+    )]
+    pub opener_tab_id: Option<Option<String>>,
+}
+
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod opener_tests {
+    use super::BrowserTabStatus;
+
+    fn row(opener_tab_id: Option<Option<String>>) -> BrowserTabStatus {
+        BrowserTabStatus {
+            tab_id: "t".into(),
+            url: "about:blank".into(),
+            title: String::new(),
+            active: true,
+            name: None,
+            opened_by_chat: None,
+            last_chat: None,
+            last_used_ms: None,
+            input: None,
+            tool_viewport_override: None,
+            zoom: None,
+            agent_access: None,
+            initiator: None,
+            opener_tab_id,
+        }
+    }
+
+    #[test]
+    fn a_known_missing_opener_is_sent_as_null_and_an_unset_one_is_omitted() {
+        for (opener, json) in [
+            (None, None),
+            (Some(None), Some(serde_json::Value::Null)),
+            (Some(Some("o".to_string())), Some(serde_json::json!("o"))),
+        ] {
+            let value = serde_json::to_value(row(opener.clone())).unwrap();
+            assert_eq!(value.get("opener_tab_id").cloned(), json);
+            let back: BrowserTabStatus = serde_json::from_value(value).unwrap();
+            assert_eq!(back.opener_tab_id, opener);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +167,10 @@ pub struct BrowserFramePayload {
     pub spatial_input: bool,
     pub spatial_revision: String,
     pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_viewer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

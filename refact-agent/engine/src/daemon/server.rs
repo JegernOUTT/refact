@@ -49,21 +49,38 @@ fn default_log_tail() -> usize {
     200
 }
 
-pub fn bind_listener(config: &DaemonConfig) -> Result<TcpListener, String> {
-    let requested_ip = config
+fn requested_bind_ip(config: &DaemonConfig) -> Result<IpAddr, String> {
+    config
         .bind
         .parse::<IpAddr>()
-        .map_err(|error| format!("invalid daemon bind address '{}': {error}", config.bind))?;
+        .map_err(|error| format!("invalid daemon bind address '{}': {error}", config.bind))
+}
+
+fn effective_bind_ip(config: &DaemonConfig, requested_ip: IpAddr) -> IpAddr {
+    if !requested_ip.is_loopback() && !crate::daemon::auth::daemon_lan_auth_ok(config) {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        requested_ip
+    }
+}
+
+pub(crate) fn listener_ip(config: &DaemonConfig) -> IpAddr {
+    requested_bind_ip(config).map_or_else(
+        |_| IpAddr::from([127, 0, 0, 1]),
+        |requested_ip| effective_bind_ip(config, requested_ip),
+    )
+}
+
+pub fn bind_listener(config: &DaemonConfig) -> Result<TcpListener, String> {
+    let requested_ip = requested_bind_ip(config)?;
     crate::daemon::auth::validate_hooks_auth_policy(config, requested_ip)?;
-    let ip = if !requested_ip.is_loopback() && !crate::daemon::auth::daemon_lan_auth_ok(config) {
+    let ip = effective_bind_ip(config, requested_ip);
+    if ip != requested_ip {
         tracing::warn!(
             "daemon bind {requested_ip} is non-loopback but no auth credentials are configured; \
              falling back to 127.0.0.1 (enable auth with a username/password to allow LAN access)"
         );
-        IpAddr::from([127, 0, 0, 1])
-    } else {
-        requested_ip
-    };
+    }
     let addr = SocketAddr::new(ip, config.port);
     let listener = TcpListener::bind(addr)
         .map_err(|error| format!("failed to bind daemon control API at {addr}: {error}"))?;
@@ -73,8 +90,8 @@ pub fn bind_listener(config: &DaemonConfig) -> Result<TcpListener, String> {
     Ok(listener)
 }
 
-pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
-    let (auth_token, auth_username, auth_password) = if state.config.auth.enabled {
+pub(crate) fn auth_policy(state: &DaemonState) -> crate::daemon::auth::DaemonAuthPolicy {
+    let (token, username, password) = if state.config.auth.enabled {
         (
             state.auth_token.clone(),
             state.config.auth.username.clone(),
@@ -83,9 +100,19 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
     } else {
         (None, None, None)
     };
-    let hook_token = state.config.hooks.token.clone();
-    let open_hooks_allowed =
-        crate::daemon::auth::hooks_unauthenticated_allowed_for_bind(&state.config.bind);
+    crate::daemon::auth::DaemonAuthPolicy {
+        token,
+        username,
+        password,
+        hook_token: state.config.hooks.token.clone(),
+        open_hooks_allowed: crate::daemon::auth::hooks_unauthenticated_allowed_for_bind(
+            &state.config.bind,
+        ),
+    }
+}
+
+pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
+    let policy = auth_policy(&state);
     let control = Router::new()
         .merge(runtime_routes::routes())
         .merge(crate::daemon::console::routes(state.clone()))
@@ -229,14 +256,7 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
     control
         .merge(proxy)
         .layer(middleware::from_fn(move |req, next| {
-            let policy = crate::daemon::auth::DaemonAuthPolicy {
-                token: auth_token.clone(),
-                username: auth_username.clone(),
-                password: auth_password.clone(),
-                hook_token: hook_token.clone(),
-                open_hooks_allowed,
-            };
-            crate::daemon::auth::enforce(policy, req, next)
+            crate::daemon::auth::enforce(policy.clone(), req, next)
         }))
         .layer(
             CorsLayer::new()
@@ -2753,6 +2773,86 @@ mod tests {
         };
         let listener = bind_listener(&wildcard).unwrap();
         assert!(listener.local_addr().unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn listener_ip_is_the_address_bind_listener_binds() {
+        use crate::daemon::config::AuthConfig;
+        let with_token = AuthConfig {
+            enabled: true,
+            token: Some("lan-token".into()),
+            ..AuthConfig::default()
+        };
+        let with_basic = AuthConfig {
+            enabled: true,
+            username: Some("user".into()),
+            password: Some("pass".into()),
+            ..AuthConfig::default()
+        };
+        let without_credentials = AuthConfig {
+            enabled: true,
+            ..AuthConfig::default()
+        };
+        for (bind, auth, expected) in [
+            ("127.0.0.1", AuthConfig::default(), "127.0.0.1"),
+            ("0.0.0.0", AuthConfig::default(), "127.0.0.1"),
+            ("0.0.0.0", without_credentials, "127.0.0.1"),
+            ("0.0.0.0", with_token, "0.0.0.0"),
+            ("0.0.0.0", with_basic, "0.0.0.0"),
+        ] {
+            let config = DaemonConfig {
+                bind: bind.into(),
+                port: 0,
+                auth,
+                ..DaemonConfig::default()
+            };
+            let expected: IpAddr = expected.parse().unwrap();
+            assert_eq!(listener_ip(&config), expected, "{bind}");
+            let bound = bind_listener(&config).unwrap().local_addr().unwrap().ip();
+            assert_eq!(bound, expected, "{bind}");
+        }
+    }
+
+    #[test]
+    fn listener_ip_falls_back_to_loopback_for_ipv6_wildcards_and_unparsable_binds() {
+        let config = |bind: &str| DaemonConfig {
+            bind: bind.into(),
+            ..DaemonConfig::default()
+        };
+        let loopback = IpAddr::from([127, 0, 0, 1]);
+        assert_eq!(listener_ip(&config("::")), loopback);
+        assert_eq!(
+            listener_ip(&config("::1")),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(listener_ip(&config("devbox.lan")), loopback);
+        assert!(bind_listener(&config("devbox.lan")).is_err());
+    }
+
+    #[test]
+    fn auth_policy_carries_credentials_only_while_daemon_auth_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::default();
+        config.auth.username = Some("user".into());
+        config.auth.password = Some("pass".into());
+        let events = || EventBus::new(dir.path().join("events.jsonl"));
+        let disabled = auth_policy(&DaemonState::new(
+            config.clone(),
+            events(),
+            Some("daemon-token".into()),
+        ));
+        assert_eq!(disabled.token, None);
+        assert_eq!(disabled.username, None);
+        assert_eq!(disabled.password, None);
+        config.auth.enabled = true;
+        let enabled = auth_policy(&DaemonState::new(
+            config,
+            events(),
+            Some("daemon-token".into()),
+        ));
+        assert_eq!(enabled.token.as_deref(), Some("daemon-token"));
+        assert_eq!(enabled.username.as_deref(), Some("user"));
+        assert_eq!(enabled.password.as_deref(), Some("pass"));
     }
 
     #[cfg(target_os = "linux")]

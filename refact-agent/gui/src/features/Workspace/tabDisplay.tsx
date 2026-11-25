@@ -1,10 +1,27 @@
-import { useAppSelector } from "../../hooks";
+import { useEffect, useMemo, useState } from "react";
+import { shallowEqual } from "react-redux";
+import type { RootState } from "../../app/store";
+import { visibleText } from "../../components/ChatContent/ToolCard/safeText";
+import { useAppDispatch, useAppSelector } from "../../hooks";
 import {
+  browserFaviconBlob,
+  tabsApi,
+  type BrowserFaviconRequest,
+} from "../../services/refact/browserShell/tabs";
+import type { ShellTabState } from "../../services/refact/browserShellEvents";
+import {
+  browserAgentStepLabel,
+  browserTabOwnerChatId,
   browserTabTitle,
+  mostRecentChatTab,
   nonBlank,
   type BrowserTabTitleSource,
 } from "../Browser/browserTabTitle";
 import { selectBrowserTabHintNames } from "../Browser/browserViews";
+import {
+  selectAgentActivity,
+  selectShellTabs,
+} from "../Browser/shell/browserShellSlice";
 import { useProjectBrowserProjection } from "../Browser/useProjectBrowserStatus";
 import {
   selectAllThreads,
@@ -26,6 +43,7 @@ import {
   gitDiffTooltip,
   joinRepoPath,
 } from "./GitPanel/diff/gitDiffDescriptor";
+import { selectBrowserViewOwners } from "./workspaceSlice";
 
 type TabSurfaceKind =
   | "app"
@@ -65,7 +83,29 @@ export type TabDisplayInfo = {
   is_buddy_chat?: boolean;
   is_task_chat?: boolean;
   unreadNotificationCount: number;
+  url?: string;
+  faviconUrl?: string;
+  busy?: boolean;
+  agentActive?: boolean;
+  agentTab?: boolean;
+  privateTab?: boolean;
+  crashed?: boolean;
+  ownerChat?: string;
+  agentStep?: string;
 };
+
+export type BrowserTabDisplaySource = BrowserTabTitleSource &
+  Pick<
+    TabDisplayInfo,
+    | "faviconUrl"
+    | "busy"
+    | "agentActive"
+    | "agentTab"
+    | "privateTab"
+    | "crashed"
+    | "ownerChat"
+    | "agentStep"
+  >;
 
 function fallbackSurfaceTitle(surfaceKey: SurfaceKey): string {
   try {
@@ -109,7 +149,7 @@ export function displayInfoForSurface(
   tabsById: ReadonlyMap<string, TabDisplayData>,
   threads: ReturnType<typeof selectAllThreads>,
   tasksById: ReadonlyMap<string, OpenTask>,
-  browserTabs: ReadonlyMap<string, BrowserTabTitleSource> = new Map(),
+  browserTabs: ReadonlyMap<string, BrowserTabDisplaySource> = new Map(),
 ): TabDisplayInfo {
   let parsed: ReturnType<typeof parseSurfaceKey>;
   try {
@@ -127,11 +167,21 @@ export function displayInfoForSurface(
 
   if (parsed.kind === "browser") {
     const tab = browserTabs.get(parsed.id);
+    const url = nonBlank(tab?.url);
     return {
       title: browserTabTitle(tab),
-      tooltip: nonBlank(tab?.url),
+      tooltip: url && visibleText(url),
+      url: url && visibleText(url),
       kind: "browser",
       unreadNotificationCount: 0,
+      faviconUrl: tab?.faviconUrl,
+      busy: tab?.busy,
+      agentActive: tab?.agentActive,
+      agentTab: tab?.agentTab,
+      privateTab: tab?.privateTab,
+      crashed: tab?.crashed,
+      ownerChat: tab?.ownerChat,
+      agentStep: tab?.agentStep,
     };
   }
 
@@ -255,23 +305,138 @@ export function displayInfoForSurface(
 
 export type TabDisplayInput = TabDisplayInfo;
 
+const selectHistoryChats = (state: RootState) => state.history.chats;
+
+const NO_FAVICONS: ReadonlyMap<string, string> = new Map();
+
+/** Object URLs of the shell tabs' favicons, fetched while the caller is mounted and revoked when replaced or unmounted. */
+function useBrowserFavicons(
+  runtimeId: string | null | undefined,
+  tabs: readonly ShellTabState[],
+): ReadonlyMap<string, string> {
+  const dispatch = useAppDispatch();
+  const key = JSON.stringify(
+    runtimeId
+      ? tabs.flatMap((tab): BrowserFaviconRequest[] =>
+          tab.favicon_rev === null
+            ? []
+            : [
+                {
+                  runtime_id: runtimeId,
+                  tab_id: tab.tab_id,
+                  rev: tab.favicon_rev,
+                },
+              ],
+        )
+      : [],
+  );
+  const requests = useMemo(
+    () => JSON.parse(key) as BrowserFaviconRequest[],
+    [key],
+  );
+  useEffect(() => {
+    const subscriptions = requests.map((request) =>
+      dispatch(tabsApi.endpoints.browserFavicon.initiate(request)),
+    );
+    return () => {
+      for (const subscription of subscriptions) subscription.unsubscribe();
+    };
+  }, [dispatch, requests]);
+  const favicons = useAppSelector(
+    (state) =>
+      requests.map(
+        (request) =>
+          tabsApi.endpoints.browserFavicon.select(request)(state).data,
+      ),
+    shallowEqual,
+  );
+  const [urls, setUrls] = useState(NO_FAVICONS);
+  useEffect(() => {
+    const created = new Map<string, string>();
+    requests.forEach((request, index) => {
+      const favicon = favicons[index];
+      if (favicon)
+        created.set(
+          request.tab_id,
+          URL.createObjectURL(browserFaviconBlob(favicon)),
+        );
+    });
+    setUrls(created.size > 0 ? created : NO_FAVICONS);
+    return () => {
+      for (const url of created.values()) URL.revokeObjectURL(url);
+    };
+  }, [requests, favicons]);
+  return urls;
+}
+
 export function useTabDisplay() {
   const views = useAppSelector((state) => state.apps.views);
   const tabs = useAppSelector(selectTabsDisplayData);
   const threads = useAppSelector(selectAllThreads);
+  const history = useAppSelector(selectHistoryChats);
   const tasks = useAppSelector(selectOpenTasksFromRoot);
   const { status: browserStatus } = useProjectBrowserProjection();
   const browserNames = useAppSelector(selectBrowserTabHintNames);
+  const viewOwners = useAppSelector(selectBrowserViewOwners);
+  const runtimeId = browserStatus?.runtime_id;
+  const shellTabs = useAppSelector((state) =>
+    selectShellTabs(state, runtimeId),
+  );
+  const activities = useAppSelector(
+    (state) =>
+      shellTabs.map((tab) => selectAgentActivity(state, runtimeId, tab.tab_id)),
+    shallowEqual,
+  );
+  const favicons = useBrowserFavicons(runtimeId, shellTabs);
   const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
-  const browserTabs = new Map<string, BrowserTabTitleSource>(
+  const chatTitle = (chatId: string | null) =>
+    chatId
+      ? nonBlank(threads[chatId]?.thread.title) ??
+        nonBlank(chatId in history ? history[chatId].title : undefined) ??
+        "Untitled chat"
+      : undefined;
+  const browserTabs = new Map<string, BrowserTabDisplaySource>(
     Object.entries(browserNames).map(([tabId, name]) => [tabId, { name }]),
   );
   for (const tab of browserStatus?.tabs ?? [])
     browserTabs.set(tab.tab_id, {
       ...tab,
       name: tab.name ?? browserNames[tab.tab_id],
+      ownerChat: chatTitle(browserTabOwnerChatId(tab)),
     });
+  shellTabs.forEach((tab, index) => {
+    const activity = activities[index];
+    const current = tab.agent;
+    const agentActive = current !== null;
+    const step =
+      (current &&
+      activity?.batch_id === current.batch_id &&
+      activity.phase !== "end"
+        ? activity.step
+        : null) ?? current?.step;
+    const viewChat = viewOwners[tab.tab_id] as string | undefined;
+    browserTabs.set(tab.tab_id, {
+      name:
+        tab.owner.name ??
+        browserTabs.get(tab.tab_id)?.name ??
+        browserNames[tab.tab_id],
+      title: tab.title,
+      url: tab.url,
+      faviconUrl: favicons.get(tab.tab_id),
+      busy: tab.loading,
+      agentActive,
+      agentTab:
+        tab.agent_access === "shared" &&
+        viewChat !== undefined &&
+        mostRecentChatTab(browserStatus?.tabs ?? [], viewChat)?.tab_id ===
+          tab.tab_id,
+      privateTab: tab.agent_access === "user_only",
+      crashed: tab.crashed,
+      ownerChat: chatTitle(tab.owner.last_chat ?? tab.owner.opened_by_chat),
+      agentStep: agentActive && step ? browserAgentStepLabel(step) : undefined,
+    });
+  });
   return (key: SurfaceKey) =>
     views[key]
       ? {

@@ -47,6 +47,8 @@ export type WorkspaceState = {
   liveEditsByChat?: Record<string, boolean>;
   /** Sticky default for chats without an explicit toggle; last manual choice wins. */
   liveEditsDefault?: boolean;
+  /** Per chat, the browser window (leaf) that had focus last. */
+  browserLeafByChat?: Record<string, string>;
   dock?: WorkspaceDockState;
   drawer?: WorkspaceDrawerState;
 };
@@ -1580,15 +1582,86 @@ export const isBrowserViewHeldByVisibleChat = (
   return Boolean(owner && owner !== chatId);
 };
 
-export const showBrowserTabInWorkspace = (
+export type BrowserTabPlacement = {
+  chatId: string;
+  tabId: string;
+  afterTabId?: string;
+  /** The browser window to use when there is no `afterTabId` anchor. */
+  leafId?: string;
+  activate: boolean;
+  automatic?: boolean;
+};
+
+const isBrowserLeaf = (leaf: LeafPane | null): leaf is LeafPane =>
+  Boolean(leaf?.tabIds.some(isBrowserTabSurface));
+
+const placementLeaf = (
+  group: PaneGroup,
+  afterSurface: SurfaceKey | null,
+  explicitLeafId: string | undefined,
+  rememberedLeafId: string | undefined,
+): LeafPane | null => {
+  const anchor = afterSurface ? findLeafByTab(group.root, afterSurface) : null;
+  if (anchor) return anchor;
+  for (const leafId of [
+    explicitLeafId,
+    group.focusedLeafId,
+    rememberedLeafId,
+  ]) {
+    const leaf = leafId ? findLeaf(group.root, leafId) : null;
+    if (isBrowserLeaf(leaf)) return leaf;
+  }
+  return findBrowserLeaf(group.root);
+};
+
+const rememberedBrowserLeaf = (
   state: WorkspaceState,
   chatId: string,
-  tabId: string,
-  automatic = false,
+): string | undefined => state.browserLeafByChat?.[chatId];
+
+const rememberFocusedBrowserLeaves = (state: WorkspaceState): void => {
+  for (const [key, group] of Object.entries(state.groups)) {
+    if (!group) continue;
+    const focused = findLeaf(group.root, group.focusedLeafId);
+    if (!isBrowserLeaf(focused)) continue;
+    const chatId = browserGroupOwner(key, group);
+    if (!chatId || state.browserLeafByChat?.[chatId] === focused.id) continue;
+    state.browserLeafByChat = {
+      ...state.browserLeafByChat,
+      [chatId]: focused.id,
+    };
+  }
+};
+
+const insertAfter = (
+  tabIds: SurfaceKey[],
+  surface: SurfaceKey,
+  afterSurface: SurfaceKey | null,
+): SurfaceKey[] => {
+  const index = afterSurface ? tabIds.indexOf(afterSurface) + 1 : 0;
+  const at = index > 0 ? index : tabIds.length;
+  return [...tabIds.slice(0, at), surface, ...tabIds.slice(at)];
+};
+
+export const insertBrowserTabInWorkspace = (
+  state: WorkspaceState,
+  placement: BrowserTabPlacement,
 ): boolean => {
+  const {
+    chatId,
+    tabId,
+    afterTabId,
+    leafId,
+    activate,
+    automatic = false,
+  } = placement;
   if (!isValidBrowserTabId(tabId) || !chatId) return false;
   const chatKey = `chat:${chatId}`;
   const surface = `browser:${tabId}`;
+  const afterSurface =
+    afterTabId && afterTabId !== tabId && isValidBrowserTabId(afterTabId)
+      ? `browser:${afterTabId}`
+      : null;
   if (automatic && isBrowserViewHeldByVisibleChat(state, chatId, tabId))
     return false;
   if (!ensureChatOwnGroup(state, chatKey)) return false;
@@ -1603,11 +1676,18 @@ export const showBrowserTabInWorkspace = (
   const group = state.groups[chatKey];
   if (!group) return false;
   const existing = findLeafByTab(group.root, surface);
-  const browserLeaf = findBrowserLeaf(group.root);
+  const browserLeaf = placementLeaf(
+    group,
+    afterSurface,
+    leafId,
+    rememberedBrowserLeaf(state, chatId),
+  );
   const chatLeaf = findLeafByTab(group.root, chatKey);
   let root: PaneNode;
   if (existing) {
-    root = setLeafActiveSurface(group.root, existing.id, surface);
+    root = activate
+      ? setLeafActiveSurface(group.root, existing.id, surface)
+      : group.root;
   } else if (
     collectTabIds(group.root).length >= MAX_WORKSPACE_SURFACES ||
     (!browserLeaf && collectLeafIds(group.root).length >= MAX_GROUP_LEAVES)
@@ -1616,7 +1696,11 @@ export const showBrowserTabInWorkspace = (
   } else if (browserLeaf) {
     root = mapLeaves(group.root, (leaf) =>
       leaf.id === browserLeaf.id
-        ? { ...leaf, tabIds: [...leaf.tabIds, surface], activeTabId: surface }
+        ? {
+            ...leaf,
+            tabIds: insertAfter(leaf.tabIds, surface, afterSurface),
+            activeTabId: activate ? surface : leaf.activeTabId,
+          }
         : leaf,
     );
   } else if (chatLeaf) {
@@ -1643,24 +1727,53 @@ export const showBrowserTabInWorkspace = (
   return true;
 };
 
+export const showBrowserTabInWorkspace = (
+  state: WorkspaceState,
+  chatId: string,
+  tabId: string,
+  automatic = false,
+  leafId?: string,
+): boolean =>
+  insertBrowserTabInWorkspace(state, {
+    chatId,
+    tabId,
+    leafId,
+    activate: true,
+    automatic,
+  });
+
+export const canInsertBrowserTab = (
+  workspace: WorkspaceState,
+  placement: BrowserTabPlacement,
+): boolean => {
+  const trial = structuredClone(workspace);
+  const group = () => trial.groups[`chat:${placement.chatId}`];
+  return (
+    insertBrowserTabInWorkspace(trial, placement) &&
+    Boolean(
+      group() &&
+        findLeafByTab(
+          group()?.root ?? createLeaf("check"),
+          `browser:${placement.tabId}`,
+        ),
+    )
+  );
+};
+
 export const canShowBrowserTabForChat = (
   workspace: WorkspaceState,
   chatId: string,
   tabId: string,
   automatic = false,
-): boolean => {
-  const trial = structuredClone(workspace);
-  return (
-    showBrowserTabInWorkspace(trial, chatId, tabId, automatic) &&
-    Boolean(
-      trial.groups[`chat:${chatId}`] &&
-        findLeafByTab(
-          trial.groups[`chat:${chatId}`]?.root ?? createLeaf("check"),
-          `browser:${tabId}`,
-        ),
-    )
-  );
-};
+  leafId?: string,
+): boolean =>
+  canInsertBrowserTab(workspace, {
+    chatId,
+    tabId,
+    leafId,
+    activate: true,
+    automatic,
+  });
 
 export const reconcileWorkspaceState = (
   state: WorkspaceState,
@@ -1947,6 +2060,7 @@ export const workspaceSlice = createSlice({
         chatId: string;
         tabId: string;
         automatic?: boolean;
+        leafId?: string;
       }>,
     ) => {
       showBrowserTabInWorkspace(
@@ -1954,7 +2068,11 @@ export const workspaceSlice = createSlice({
         action.payload.chatId,
         action.payload.tabId,
         action.payload.automatic === true,
+        action.payload.leafId,
       );
+    },
+    insertBrowserTab: (state, action: PayloadAction<BrowserTabPlacement>) => {
+      insertBrowserTabInWorkspace(state, action.payload);
     },
     hideBrowserTabsForChat: (state, action: PayloadAction<string>) => {
       const located = findGroupWithSurface(state, `chat:${action.payload}`);
@@ -2639,6 +2757,12 @@ export const workspaceSlice = createSlice({
         : hydratedState;
     },
   },
+  extraReducers: (builder) => {
+    builder.addMatcher(
+      (action: { type: string }) => action.type.startsWith("workspace/"),
+      rememberFocusedBrowserLeaves,
+    );
+  },
 });
 
 export const {
@@ -2659,6 +2783,7 @@ export const {
   bindSurfaceToChat,
   openTab,
   showBrowserTabForChat,
+  insertBrowserTab,
   hideBrowserTabsForChat,
   pruneBrowserTabSurfaces,
   closeTab,
@@ -2756,6 +2881,75 @@ export const selectBrowserViewOwners = createSelector(
     return owners;
   },
 );
+
+export type BrowserWindow = {
+  chatId: string;
+  groupKey: SurfaceKey;
+  leafId: string;
+  tabIds: string[];
+  activeTabId: string | null;
+  focused: boolean;
+};
+
+const browserTabIdOf = (surface: SurfaceKey | null): string | null =>
+  surface && isBrowserTabSurface(surface)
+    ? surface.slice("browser:".length)
+    : null;
+
+const browserLeaves = (node: PaneNode): LeafPane[] =>
+  node.kind === "leaf"
+    ? node.tabIds.some(isBrowserTabSurface)
+      ? [node]
+      : []
+    : node.children.flatMap(browserLeaves);
+
+export const selectBrowserWindows = createSelector(
+  [(state: WorkspaceRootState) => state.workspace.groups],
+  (groups): BrowserWindow[] =>
+    Object.entries(groups).flatMap(([groupKey, group]) => {
+      const chatId = group ? browserGroupOwner(groupKey, group) : null;
+      if (!group || !chatId) return [];
+      return browserLeaves(group.root).map((leaf) => ({
+        chatId,
+        groupKey,
+        leafId: leaf.id,
+        tabIds: leaf.tabIds.flatMap((surface) => {
+          const tabId = browserTabIdOf(surface);
+          return tabId ? [tabId] : [];
+        }),
+        activeTabId: browserTabIdOf(leaf.activeTabId),
+        focused: group.focusedLeafId === leaf.id,
+      }));
+    }),
+);
+
+/**
+ * The browser window a tab for `chatId` would be placed in: the window of
+ * `afterTabId`, else the focused or last-focused browser window of the chat,
+ * else its first one; null when placing it would create a new window.
+ */
+export const selectBrowserPlacementWindow = (
+  state: WorkspaceRootState,
+  chatId: string,
+  afterTabId?: string,
+): BrowserWindow | null => {
+  const groupKey = `chat:${chatId}`;
+  const group = state.workspace.groups[groupKey];
+  if (!group || browserGroupOwner(groupKey, group) !== chatId) return null;
+  const leaf = placementLeaf(
+    group,
+    afterTabId && isValidBrowserTabId(afterTabId)
+      ? `browser:${afterTabId}`
+      : null,
+    undefined,
+    rememberedBrowserLeaf(state.workspace, chatId),
+  );
+  return leaf
+    ? selectBrowserWindows(state).find(
+        (window) => window.groupKey === groupKey && window.leafId === leaf.id,
+      ) ?? null
+    : null;
+};
 
 const selectAppSurfaceVisibility = createSelector(
   [

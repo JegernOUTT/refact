@@ -254,12 +254,23 @@ const DISMISS_OVERLAY_REMOVAL_JS: &str = r#"
     }
   });"#;
 
-pub fn js_dismiss_overlays(dry_run: bool, aggressive: bool) -> String {
-    let selectors = DISMISS_OVERLAY_SELECTORS
+fn overlay_selectors_js() -> String {
+    DISMISS_OVERLAY_SELECTORS
         .iter()
         .map(|selector| js_string_literal(selector))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+const FIRST_VISIBLE_DISMISS_TARGET_JS: &str = "(doc, selector) => Array.from(doc.querySelectorAll(selector)).find(node => node.offsetWidth > 0 && node.offsetHeight > 0)";
+
+pub fn js_is_overlay_dismiss_target() -> String {
+    let selectors = overlay_selectors_js();
+    format!("function() {{ const firstVisibleDismissTarget = {FIRST_VISIBLE_DISMISS_TARGET_JS}; return [{selectors}].some(selector => firstVisibleDismissTarget(this.ownerDocument, selector)?.contains(this)); }}")
+}
+
+pub fn js_dismiss_overlays(dry_run: bool, aggressive: bool) -> String {
+    let selectors = overlay_selectors_js();
     let removal = if aggressive {
         DISMISS_OVERLAY_REMOVAL_JS
     } else {
@@ -271,10 +282,11 @@ pub fn js_dismiss_overlays(dry_run: bool, aggressive: bool) -> String {
   var count = 0;
   var removed = 0;
   var selectors = [{selectors}];
+  const firstVisibleDismissTarget = {FIRST_VISIBLE_DISMISS_TARGET_JS};
   selectors.forEach(function(sel) {{
     try {{
-      var btn = document.querySelector(sel);
-      if (btn && btn.offsetWidth > 0 && btn.offsetHeight > 0) {{
+      var btn = firstVisibleDismissTarget(document, sel);
+      if (btn) {{
         if (!dryRun) btn.click();
         count++;
       }}
@@ -316,6 +328,17 @@ pub fn js_string_literal(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_probe_dismissal_and_target_check_share_visible_candidate_rule() {
+        for script in [
+            js_dismiss_overlays(false, false),
+            js_dismiss_overlays(true, false),
+            js_is_overlay_dismiss_target(),
+        ] {
+            assert!(script.contains(FIRST_VISIBLE_DISMISS_TARGET_JS));
+        }
+    }
 
     #[test]
     fn test_js_string_literal_with_backslash() {

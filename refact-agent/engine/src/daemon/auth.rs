@@ -586,11 +586,17 @@ pub(super) struct BusAccess {
 
 fn bus_project(path: &str) -> Option<Option<&str>> {
     match path {
-        "/daemon/v1/event-bus" | "/daemon/v1/event-bus/control" => Some(None),
+        "/daemon/v1/event-bus" | "/daemon/v1/event-bus/control" | "/daemon/v1/event-bus/ack" => {
+            Some(None)
+        }
         _ => {
             let (id, tail) = path.strip_prefix("/p/")?.split_once('/')?;
-            (!id.is_empty() && matches!(tail, "v1/event-bus" | "v1/event-bus/control"))
-                .then_some(Some(id))
+            (!id.is_empty()
+                && matches!(
+                    tail,
+                    "v1/event-bus" | "v1/event-bus/control" | "v1/event-bus/ack"
+                ))
+            .then_some(Some(id))
         }
     }
 }
@@ -674,6 +680,12 @@ fn bus_authorize<B>(
         }
         "cookie"
     } else if peer_is_loopback(request) && local_bus_host {
+        if headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin" && site != "none")
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
         "loopback"
     } else {
         return Err(StatusCode::UNAUTHORIZED);
@@ -955,6 +967,117 @@ mod tests {
         assert!(!request_authorized(&other_project, "secret-token"));
         assert!(!request_authorized(&control_plane, "secret-token"));
         assert!(request_authorized(&asset, "secret-token"));
+    }
+
+    #[test]
+    fn bus_auth_covers_the_frame_ack_path_and_refuses_rebinding_and_cross_site_callers() {
+        assert_eq!(bus_project("/daemon/v1/event-bus/ack"), Some(None));
+        assert_eq!(bus_project("/p/a/v1/event-bus/ack"), Some(Some("a")));
+        assert_eq!(bus_project("/p/a/v1/event-bus/ack/x"), None);
+        let policy = DaemonAuthPolicy::default();
+        let bus =
+            |method: Method, path: &str, host: &str, origin: Option<&str>, site: Option<&str>| {
+                let mut builder = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, host);
+                if let Some(origin) = origin {
+                    builder = builder.header(header::ORIGIN, origin);
+                }
+                if let Some(site) = site {
+                    builder = builder.header("sec-fetch-site", site);
+                }
+                let mut request = builder.body(Body::empty()).unwrap();
+                request.extensions_mut().insert(ConnectInfo(
+                    "127.0.0.1:41000".parse::<SocketAddr>().unwrap(),
+                ));
+                bus_authorize(&policy, &request, bus_project(path).unwrap()).map(|_| ())
+            };
+        for path in [
+            "/p/a/v1/event-bus",
+            "/p/a/v1/event-bus/control",
+            "/p/a/v1/event-bus/ack",
+        ] {
+            let post = if path.ends_with("event-bus") {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            assert!(bus(
+                post.clone(),
+                path,
+                "127.0.0.1:8488",
+                Some("http://127.0.0.1:8488"),
+                Some("same-origin")
+            )
+            .is_ok());
+            assert!(
+                bus(post.clone(), path, "evil.example:8488", None, None).is_err(),
+                "{path}"
+            );
+            assert!(
+                bus(
+                    post.clone(),
+                    path,
+                    "evil.example:8488",
+                    Some("http://evil.example:8488"),
+                    None
+                )
+                .is_err(),
+                "{path}"
+            );
+            assert_eq!(
+                bus(
+                    post,
+                    path,
+                    "127.0.0.1:8488",
+                    Some("https://evil.example"),
+                    Some("cross-site")
+                ),
+                Err(StatusCode::FORBIDDEN),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_bus_trust_refuses_a_cross_site_fetch_without_an_origin() {
+        let policy = DaemonAuthPolicy::default();
+        let bus = |method: Method, path: &str, site: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8488");
+            if let Some(site) = site {
+                builder = builder.header("sec-fetch-site", site);
+            }
+            let mut request = builder.body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+                "127.0.0.1:41000".parse::<SocketAddr>().unwrap(),
+            ));
+            bus_authorize(&policy, &request, bus_project(path).unwrap()).map(|_| ())
+        };
+        for (method, path) in [
+            (Method::GET, "/daemon/v1/event-bus"),
+            (Method::GET, "/p/a/v1/event-bus"),
+            (Method::POST, "/daemon/v1/event-bus/control"),
+            (Method::POST, "/p/a/v1/event-bus/ack"),
+        ] {
+            for site in ["cross-site", "same-site"] {
+                assert_eq!(
+                    bus(method.clone(), path, Some(site)),
+                    Err(StatusCode::FORBIDDEN),
+                    "{method} {path} {site}"
+                );
+            }
+            for site in [Some("same-origin"), Some("none"), None] {
+                assert_eq!(
+                    bus(method.clone(), path, site),
+                    Ok(()),
+                    "{method} {path} {site:?}"
+                );
+            }
+        }
     }
 
     #[test]

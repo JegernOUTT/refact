@@ -9,6 +9,7 @@ chrono.workspace = true
 refact-chat-api = { path = "../refact-chat-api" }
 refact-core = { path = "../refact-core" }
 refact-integrations = { path = "../refact-integrations" }
+refact-privacy = { path = "../refact-privacy" }
 headless_chrome.workspace = true
 regex.workspace = true
 reqwest.workspace = true
@@ -17,6 +18,7 @@ serde_yaml.workspace = true
 serde_json.workspace = true
 tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 url.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 image.workspace = true
 uuid.workspace = true

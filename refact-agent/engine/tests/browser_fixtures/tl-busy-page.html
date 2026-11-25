@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TL busy page</title>
+</head>
+<body>
+  <button id="probe">Probe</button>
+  <script>
+    window.__loopDone = false;
+    window.__agentRanAt = null;
+    window.__busy = function (ms) {
+      window.__loopDone = false;
+      window.__agentRanAt = null;
+      window.addEventListener('message', function run(event) {
+        if (event.data !== 'tl-busy') return;
+        window.removeEventListener('message', run);
+        const end = performance.now() + ms;
+        while (performance.now() < end) {}
+        window.__loopDone = true;
+      });
+      window.postMessage('tl-busy', '*');
+      return 'armed';
+    };
+  </script>
+</body>
+</html>

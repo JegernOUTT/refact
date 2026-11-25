@@ -33,12 +33,13 @@ fn websocket_inspection_and_har_replay_contracts_are_additive_and_masked() {
             WebSocketMessageAction::Forward,
         )
         .unwrap();
-    registry.record_created(
+    registry.record_created_on(
+        "tab-1",
         "ws-1".to_string(),
         "wss://example.test/socket?token=secret".to_string(),
     );
-    registry.record_frame("ws-1", false, "password=hunter2".to_string(), 1);
-    let events = registry.drain_report();
+    registry.record_frame("tab-1", "ws-1", false, "password=hunter2".to_string(), 1);
+    let events = registry.drain_report_for("tab-1");
     assert_eq!(events[1].kind, WebSocketEventKind::FrameReceived);
     assert!(!events[0].url.contains("secret"));
     assert!(!events[1].data.as_deref().unwrap().contains("hunter2"));

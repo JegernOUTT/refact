@@ -118,6 +118,7 @@ struct FormActionabilityDriver<'a> {
     handle: &'a ElementHandle,
     action: ActionKind,
     perform_action: bool,
+    action_deadline: std::time::Instant,
 }
 
 impl ActionabilityDriver for FormActionabilityDriver<'_> {
@@ -146,7 +147,13 @@ impl ActionabilityDriver for FormActionabilityDriver<'_> {
         if !self.perform_action {
             return Ok(());
         }
-        trusted_click(self.tab, self.world, self.handle, self.action)
+        trusted_click(
+            self.tab,
+            self.world,
+            self.handle,
+            self.action,
+            self.action_deadline,
+        )
     }
 }
 
@@ -157,13 +164,15 @@ fn run_actionability(
     action: ActionKind,
     perform_action: bool,
 ) -> Result<ActionabilityDiagnostics, FormError> {
-    let engine = ActionabilityEngine::new(SystemClock::default(), ActionabilityTimeouts::default());
+    let timeouts = ActionabilityTimeouts::default();
+    let engine = ActionabilityEngine::new(SystemClock::default(), timeouts);
     let mut driver = FormActionabilityDriver {
         tab,
         world,
         handle,
         action,
         perform_action,
+        action_deadline: std::time::Instant::now() + timeouts.action,
     };
     match engine.execute_form_logged("resolved form element", action, &mut driver) {
         Ok(success) => Ok(success.diagnostics(action)),
@@ -176,6 +185,7 @@ fn trusted_click(
     world: &WorldManager,
     handle: &ElementHandle,
     action: ActionKind,
+    action_deadline: std::time::Instant,
 ) -> Result<(), ActionabilityDiagnostic> {
     let _dispatch =
         crate::tab_gate::hold_tab_for_dispatch(tab.get_target_id()).map_err(|description| {
@@ -225,7 +235,7 @@ fn trusted_click(
     let keyboard = Keyboard::new(CdpKeyboardDispatcher::new(tab));
     let mut mouse = Mouse::new(dispatcher, &keyboard);
     let action_result = mouse.click(point.x, point.y, MouseButton::Left);
-    let hit_result = hit_target.take_result(tab, world, token);
+    let hit_result = hit_target.take_result_before(tab, world, token, action_deadline);
     action_result.map_err(|error| ActionabilityDiagnostic::EffectUnknown {
         description: error.to_string(),
     })?;
@@ -728,7 +738,10 @@ const VERIFY_VALUE: &str = concat!(
     native_value_js!(),
     r#"
   if (!el || !el.isConnected) throw new Error('Element is not attached');
-  if (el.isContentEditable) return { matches: (el.innerText || el.textContent || '') === expected };
+  if (el.isContentEditable) {
+    if (expected === '' && !el.textContent) return { matches: true };
+    return { matches: (el.innerText || el.textContent || '') === expected };
+  }
   if (!hasNativeValue(el, ['INPUT', 'TEXTAREA', 'SELECT'])) return { matches: false, reason: 'not_editable' };
   let normalized = expected;
   const type = (el.type || '').toLowerCase();

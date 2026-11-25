@@ -17,6 +17,7 @@ import {
   agentRosterAuthorityLost,
   agentRosterConsumerReleased,
 } from "../../../features/AgentsPanel/agentsPanelSlice";
+import { reducer as configReducer } from "../../../features/Config/configSlice";
 import { isRecord } from "../../../utils/isRecord";
 import { buildApiUrl, hasUsableEngineEndpoint } from "../apiUrl";
 import {
@@ -96,6 +97,12 @@ export const eventBusSlice = createSlice({
       state.byKey = {};
       state.identity = undefined;
     },
+    bindingReset(state) {
+      state.byKey = {};
+      state.identity = undefined;
+      state.error = undefined;
+      state.status = "idle";
+    },
   },
 });
 
@@ -105,8 +112,10 @@ const {
   projectionReceived,
   topicInvalidated,
   projectionsCleared,
+  bindingReset,
 } = eventBusSlice.actions;
 export const busProjectionReceived = projectionReceived;
+export const busBindingReset = bindingReset;
 
 function resolveKey(
   interest: ProjectInterest,
@@ -246,16 +255,11 @@ class BusCoordinator {
     const epoch = this.disconnect();
     if (epoch === this.epoch) this.dispatch(statusChanged({ status: "idle" }));
   }
-  configure(change?: { root: string; from: "redux" | "snapshot" }) {
-    if (!this.enabled) return;
-    const { config } = this.getState();
-    const mode =
+  private binding(config: RootState["config"]) {
+    const mode: "web" | "ide" =
       this.nativeProjectId !== undefined || config.host !== "web"
         ? "ide"
         : "web";
-    const hostBackendReady = mode === "ide" && hostReportsBackendReady(config);
-    const hostBecameReady = hostBackendReady && !this.hostBackendReady;
-    this.hostBackendReady = hostBackendReady;
     const apiKey =
       mode === "web" && config.surface !== "dashboard"
         ? config.apiKey
@@ -268,6 +272,24 @@ class BusCoordinator {
           : hasUsableEngineEndpoint(config)
             ? buildApiUrl(config, "/v1/event-bus")
             : undefined;
+    return { mode, apiKey, endpoint };
+  }
+  rebinds(config: RootState["config"]) {
+    if (!this.enabled) return false;
+    const { mode, apiKey, endpoint } = this.binding(config);
+    return (
+      mode !== this.configuredMode ||
+      endpoint !== this.endpoint ||
+      apiKey !== this.configuredKey
+    );
+  }
+  configure(change?: { root: string; from: "redux" | "snapshot" }) {
+    if (!this.enabled) return;
+    const { config } = this.getState();
+    const { mode, apiKey, endpoint } = this.binding(config);
+    const hostBackendReady = mode === "ide" && hostReportsBackendReady(config);
+    const hostBecameReady = hostBackendReady && !this.hostBackendReady;
+    this.hostBackendReady = hostBackendReady;
     const path =
       endpoint?.startsWith("/") ?? false
         ? window.location.pathname
@@ -774,6 +796,9 @@ export const eventBusMiddleware: Middleware<object, RootState> = ({
   coordinators.set(getState, coordinator);
   return (next) => (action) => {
     const before = getState();
+    const config = configReducer(before.config, action as UnknownAction);
+    if (config !== before.config && coordinator.rebinds(config))
+      dispatch(bindingReset());
     const result = next(action);
     if (startEventBus.match(action)) coordinator.start(action.payload);
     else if (stopEventBus.match(action)) coordinator.stop();

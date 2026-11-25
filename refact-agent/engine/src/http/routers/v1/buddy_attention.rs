@@ -341,6 +341,7 @@ mod tests {
                         topic: Topic::BuddyAttention,
                         scope: crate::event_bus::project_key(gcx, Topic::BuddyAttention).scope,
                         cursor,
+                        credits: None,
                     }]),
                     reset: None,
                 },

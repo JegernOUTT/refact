@@ -440,6 +440,18 @@ pub(crate) struct Visibility {
 }
 
 impl Visibility {
+    pub fn viewer_attached(&self, target: &str) -> bool {
+        let state = self.lock();
+        !state.stopped
+            && !state.reconnecting
+            && state.members.get(target).is_some_and(|member| {
+                member
+                    .leases
+                    .values()
+                    .any(|lease| matches!(lease.kind, LeaseKind::Viewer) && lease.admitted)
+            })
+    }
+
     pub(crate) fn new(epoch: u64, shutdown: Arc<AtomicBool>, wake_scheduler: fn()) -> Self {
         Self::with_clock(epoch, shutdown, wake_scheduler, Instant::now)
     }

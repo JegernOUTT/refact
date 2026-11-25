@@ -30,6 +30,7 @@ import {
   splitPaneWithSurface,
 } from "./workspaceSlice";
 import {
+  isBrowserTabSurface,
   isChatSurface,
   isSplittableSurface,
   type SurfaceKey,
@@ -417,6 +418,7 @@ function LeafView({
         className={classNames(
           styles.pane,
           surfaceKey && isChatSurface(surfaceKey) && styles.chatPane,
+          surfaceKey && isBrowserTabSurface(surfaceKey) && styles.browserPane,
           entering && styles.paneEntering,
         )}
         aria-label={`Workspace pane ${leaf.id}`}

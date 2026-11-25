@@ -32,6 +32,7 @@ mod refs;
 mod routing;
 pub mod screencast;
 pub mod sessions;
+pub mod shell;
 mod snapshot;
 pub mod tab_gate;
 mod us_keyboard_layout;
@@ -77,8 +78,8 @@ pub use files::{DownloadMonitor, DownloadTracker, FileChooserManager};
 pub use hit_target::{
     CdpFrameHitTargetDriver, FrameHitTargetDriver, FrameOwnerGeometry, FramePointTranslation,
     FramePointTranslationGeometry, HitTargetController, HitTargetError, HitTargetPoint,
-    HitTargetResult, InterceptorToken, install_interceptor, take_result, translate_point_to_frame,
-    translate_point_to_frame_cdp,
+    HitTargetResult, InterceptorToken, complete_pointer_dispatch, install_interceptor, take_result,
+    translate_point_to_frame, translate_point_to_frame_cdp,
 };
 pub use injected_source::{INJECTED_BUNDLE, wrapped_bootstrap};
 pub use keyboard::{
@@ -191,6 +192,23 @@ pub struct AgentActionEntry {
     pub summary: String,
 }
 
+fn flush_target_buffer<T: Clone>(
+    entries: &[T],
+    targets: &[Option<String>],
+    cursors: &mut HashMap<String, usize>,
+    target: &str,
+) -> Vec<T> {
+    let cursor = cursors.entry(target.into()).or_default();
+    let start = (*cursor).min(entries.len());
+    *cursor = entries.len();
+    entries
+        .iter()
+        .zip(targets)
+        .skip(start)
+        .filter_map(|(entry, id)| (id.as_deref() == Some(target)).then(|| entry.clone()))
+        .collect()
+}
+
 pub struct BrowserBuffers {
     pub action_buffer: Vec<RecorderEvent>,
     pub console_buffer: Vec<ConsoleEntry>,
@@ -213,8 +231,12 @@ pub struct BrowserBuffers {
     pub last_frame_time: Option<Instant>,
     pub mask_passwords: bool,
     pub raw_recorder_events: Arc<Mutex<Vec<String>>>,
-    pub raw_console_entries: Arc<Mutex<Vec<ConsoleEntry>>>,
-    pub raw_network_entries: Arc<Mutex<Vec<NetworkEntry>>>,
+    console_targets: Vec<Option<String>>,
+    network_targets: Vec<Option<String>>,
+    report_console_cursors: HashMap<String, usize>,
+    report_network_cursors: HashMap<String, usize>,
+    pub raw_console_entries: Arc<Mutex<Vec<(String, ConsoleEntry)>>>,
+    pub raw_network_entries: Arc<Mutex<Vec<(String, NetworkEntry)>>>,
 }
 
 impl BrowserBuffers {
@@ -241,6 +263,10 @@ impl BrowserBuffers {
             last_frame_time: None,
             mask_passwords,
             raw_recorder_events: Arc::new(Mutex::new(Vec::new())),
+            console_targets: Vec::new(),
+            network_targets: Vec::new(),
+            report_console_cursors: HashMap::new(),
+            report_network_cursors: HashMap::new(),
             raw_console_entries: Arc::new(Mutex::new(Vec::new())),
             raw_network_entries: Arc::new(Mutex::new(Vec::new())),
         }
@@ -252,11 +278,17 @@ impl BrowserBuffers {
             self.handle_recorder_event(&s);
         }
         let console = std::mem::take(&mut *self.raw_console_entries.lock().unwrap());
-        for e in console {
-            self.console_buffer.push(e);
+        self.console_targets.resize(self.console_buffer.len(), None);
+        for (target, entry) in console {
+            self.console_buffer.push(entry);
+            self.console_targets.push(Some(target));
             if self.console_buffer.len() > MAX_BUFFER_SIZE {
                 let excess = self.console_buffer.len() - MAX_BUFFER_SIZE;
                 self.console_buffer.drain(..excess);
+                self.console_targets.drain(..excess);
+                self.report_console_cursors
+                    .values_mut()
+                    .for_each(|cursor| *cursor = cursor.saturating_sub(excess));
                 self.last_send_console_cursor =
                     self.last_send_console_cursor.saturating_sub(excess);
                 self.last_report_console_cursor =
@@ -266,11 +298,17 @@ impl BrowserBuffers {
             }
         }
         let network = std::mem::take(&mut *self.raw_network_entries.lock().unwrap());
-        for e in network {
-            self.network_buffer.push(e);
+        self.network_targets.resize(self.network_buffer.len(), None);
+        for (target, entry) in network {
+            self.network_buffer.push(entry);
+            self.network_targets.push(Some(target));
             if self.network_buffer.len() > MAX_BUFFER_SIZE {
                 let excess = self.network_buffer.len() - MAX_BUFFER_SIZE;
                 self.network_buffer.drain(..excess);
+                self.network_targets.drain(..excess);
+                self.report_network_cursors
+                    .values_mut()
+                    .for_each(|cursor| *cursor = cursor.saturating_sub(excess));
                 self.last_send_network_cursor =
                     self.last_send_network_cursor.saturating_sub(excess);
                 self.last_report_network_cursor =
@@ -352,6 +390,40 @@ impl BrowserBuffers {
 
     pub fn flush_console_buffer(&mut self) -> Vec<ConsoleEntry> {
         flush_buffer_since(&self.console_buffer, &mut self.last_send_console_cursor)
+    }
+
+    pub fn tab_console<'a>(&'a self, target: &'a str) -> impl Iterator<Item = &'a ConsoleEntry> {
+        self.console_buffer
+            .iter()
+            .zip(&self.console_targets)
+            .filter_map(move |(entry, id)| (id.as_deref() == Some(target)).then_some(entry))
+    }
+
+    pub fn console_matches_target(&self, index: usize, target: &str) -> bool {
+        self.console_targets.get(index).and_then(Option::as_deref) == Some(target)
+    }
+
+    pub fn flush_tab_report_console(&mut self, target: &str) -> Vec<ConsoleEntry> {
+        flush_target_buffer(
+            &self.console_buffer,
+            &self.console_targets,
+            &mut self.report_console_cursors,
+            target,
+        )
+    }
+
+    pub fn flush_tab_report_network(&mut self, target: &str) -> Vec<NetworkEntry> {
+        flush_target_buffer(
+            &self.network_buffer,
+            &self.network_targets,
+            &mut self.report_network_cursors,
+            target,
+        )
+    }
+
+    fn retire_target_report_cursors(&mut self, target: &str) {
+        self.report_console_cursors.remove(target);
+        self.report_network_cursors.remove(target);
     }
 
     pub fn flush_report_console(&mut self) -> Vec<ConsoleEntry> {
@@ -461,9 +533,34 @@ pub struct TabMeta {
     pub opened_by_chat: Option<String>,
     pub last_chat: Option<String>,
     pub last_used_ms: Option<u64>,
+    pub initiator: shell::events::Initiator,
+    pub agent_access: shell::events::AgentAccess,
 }
 
 impl TabMeta {
+    pub fn for_open(
+        chat_id: Option<&str>,
+        initiator: shell::events::Initiator,
+        now_ms: u64,
+    ) -> Self {
+        let last_chat = chat_id.filter(|_| initiator != shell::events::Initiator::User);
+        Self {
+            opened_by_chat: chat_id.map(str::to_owned),
+            last_chat: last_chat.map(str::to_owned),
+            last_used_ms: last_chat.map(|_| now_ms),
+            initiator,
+            ..Self::default()
+        }
+    }
+
+    pub fn check_agent_access(&self, tab_id: &str) -> Result<(), String> {
+        if self.agent_access == shell::events::AgentAccess::UserOnly {
+            Err(format!("The user has taken over tab {tab_id}"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn is_unowned(&self) -> bool {
         self.opened_by_chat.is_none() && self.last_chat.is_none()
     }
@@ -475,6 +572,8 @@ pub struct PaneMetrics {
     pub height: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_scale_factor: Option<f64>,
+    #[serde(skip)]
+    pub zoom: f64,
 }
 
 /// Viewport metrics the Browser UI asked for, per tab, with the last requested size as the
@@ -498,7 +597,9 @@ impl PaneSizes {
 
     pub fn remember(&mut self, tab_id: Option<&str>, size: PaneMetrics) {
         let before = self.clone();
-        self.size = Some(size);
+        if size.zoom == 1.0 {
+            self.size = Some(size);
+        }
         if let Some(tab_id) = tab_id {
             self.tab_sizes.insert(tab_id.to_string(), size);
         }
@@ -550,13 +651,22 @@ pub fn choose_chat_tab(
     let own = live_tab_ids
         .iter()
         .filter_map(|id| Some((id, tab_meta.get(id)?)))
-        .filter(|(_, meta)| meta.last_chat.as_deref() == Some(chat_id))
+        .filter(|(_, meta)| {
+            meta.agent_access != shell::events::AgentAccess::UserOnly
+                && meta.last_chat.as_deref() == Some(chat_id)
+        })
         .max_by_key(|(_, meta)| meta.last_used_ms);
     if let Some((id, _)) = own {
         return ChatTabChoice::Own(id.clone());
     }
     match active_tab_id {
-        Some(active) if tab_meta.get(active).is_none_or(TabMeta::is_unowned) => {
+        Some(active)
+            if tab_meta.get(active).is_none_or(|meta| {
+                meta.is_unowned()
+                    && meta.initiator != shell::events::Initiator::User
+                    && meta.agent_access != shell::events::AgentAccess::UserOnly
+            }) =>
+        {
             ChatTabChoice::ClaimActive(active.to_string())
         }
         _ => ChatTabChoice::CreateNew,
@@ -607,8 +717,12 @@ fn record_tab_meta(
 pub struct BrowserRuntime {
     pub runtime_id: String,
     pub ownership: Arc<RuntimeOwnership>,
+    shell_services: Option<shell::Services>,
+    shell_adoption: Option<tokio::task::JoinHandle<()>>,
+    shell_history: Option<tokio::task::JoinHandle<()>>,
     pub recovery_fence: Option<String>,
     pub session_acknowledged: bool,
+    pub losses: u64,
     pub context_state_dirty: bool,
     pub browser: Browser,
     document_checkpoint: Option<DocumentIdentity>,
@@ -628,6 +742,7 @@ pub struct BrowserRuntime {
     pub pane: PaneSizes,
     tab_gates: HashMap<String, Arc<tab_gate::TabGate>>,
     pub tab_devices: HashMap<String, context_state::ViewportState>,
+    pub legacy_tab_viewports: HashMap<String, context_state::ViewportState>,
     pub profile_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub artifacts_dir: PathBuf,
@@ -638,12 +753,15 @@ pub struct BrowserRuntime {
     pub network_monitor: Arc<NetworkMonitorHandle>,
     pub route_registry: Arc<RouteRegistry>,
     route_interception_enabled: bool,
+    fetch_policies: HashMap<String, routing::FetchPolicy>,
     pub websocket_registry: Arc<WebSocketRegistry>,
     pub har_recorder: Arc<har::HarRecorder>,
     pub coverage_manager: coverage::CoverageManager,
     pub screencast_manager: screencast::ScreencastManager,
     pub webauthn_manager: webauthn::WebAuthnManager,
     pub context_state: ContextState,
+    pub launch_emulation: Option<context_state::LaunchEmulation>,
+    pub cpu_throttled_tabs: BTreeSet<String>,
     pub clock: ClockManager,
     pub init_scripts: InitScriptManager,
     pub mouse_states: HashMap<String, MouseState>,
@@ -670,6 +788,13 @@ pub struct RuntimeOwnership {
     probe_in_flight: std::sync::atomic::AtomicBool,
     invalidated: std::sync::atomic::AtomicBool,
     visibility: std::sync::OnceLock<Arc<visibility::Visibility>>,
+    shell_events: std::sync::OnceLock<Arc<shell::events::ShellEvents>>,
+    shell_adoption_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    shell_journal: shell::journal::ActivityJournal,
+    shell_tabs: shell::tab_state::RuntimeTabs,
+    shell_files: shell::downloads::RuntimeFiles,
+    dialogs: DialogManager,
+    shell_auth: shell::auth::RuntimeAuth,
 }
 
 impl std::fmt::Debug for RuntimeOwnership {
@@ -780,10 +905,42 @@ impl RuntimeOwnership {
             probe_in_flight: std::sync::atomic::AtomicBool::new(false),
             invalidated: std::sync::atomic::AtomicBool::new(false),
             visibility: std::sync::OnceLock::new(),
+            shell_events: std::sync::OnceLock::new(),
+            shell_adoption_wake: std::sync::OnceLock::new(),
+            shell_journal: shell::journal::ActivityJournal::default(),
+            shell_tabs: Default::default(),
+            shell_files: Default::default(),
+            dialogs: DialogManager::default(),
+            shell_auth: Default::default(),
         })
     }
 
+    pub fn shell_events(&self) -> Option<&Arc<shell::events::ShellEvents>> {
+        self.shell_events.get()
+    }
+
+    pub fn shell_adoption_wake(&self) -> Option<&Arc<tokio::sync::Notify>> {
+        self.shell_adoption_wake.get()
+    }
+
+    pub fn shell_journal(&self) -> &shell::journal::ActivityJournal {
+        &self.shell_journal
+    }
+
+    pub fn shell_files(&self) -> &shell::downloads::RuntimeFiles {
+        &self.shell_files
+    }
+
+    pub fn viewer_attached(&self, tab_id: &str) -> bool {
+        self.visibility
+            .get()
+            .is_some_and(|visibility| visibility.viewer_attached(tab_id))
+    }
+
     pub fn invalidate(&self) {
+        if let Some(events) = self.shell_events() {
+            events.retire();
+        }
         let retired = {
             let _owner = self.state.lock().unwrap_or_else(|e| e.into_inner());
             !self
@@ -844,6 +1001,9 @@ impl RuntimeOwnership {
             }
             changed
         };
+        if let Some(wake) = self.shell_adoption_wake() {
+            wake.notify_one();
+        }
         if changed {
             changes::notify(changes::BrowserChange::Runtime);
         }
@@ -1047,8 +1207,12 @@ struct DocumentIdentity {
     frames: BTreeMap<String, String>,
 }
 
-fn reconnect_context_is_default(state: &ContextState) -> bool {
-    state.viewport.is_none()
+fn reconnect_context_is_default(
+    state: &ContextState,
+    tab_devices: &HashMap<String, ViewportState>,
+) -> bool {
+    tab_devices.is_empty()
+        && state.viewport.is_none()
         && state.media.color_scheme.is_none()
         && state.media.reduced_motion.is_none()
         && state.media.forced_colors.is_none()
@@ -1060,7 +1224,6 @@ fn reconnect_context_is_default(state: &ContextState) -> bool {
         && state.geolocation.is_none()
         && !state.offline
         && state.network_conditions.is_none()
-        && state.cpu_throttling_rate.is_none()
         && state.extra_http_headers.is_empty()
         && state.permissions.is_empty()
         && state.http_credentials.is_none()
@@ -1146,6 +1309,20 @@ impl BrowserRuntime {
         Ok(())
     }
 
+    fn replay_launch_emulation(&self, tab: &headless_chrome::Tab) -> Result<(), String> {
+        let Some(launch) = self.launch_emulation.as_ref() else {
+            return Ok(());
+        };
+        let own_viewport = self.legacy_tab_viewports.get(tab.get_target_id());
+        if let Some(viewport) = own_viewport.or(launch.viewport.as_ref()) {
+            context_state::apply_viewport(tab, viewport)?;
+        }
+        if let Some(user_agent) = &launch.user_agent {
+            context_state::apply_user_agent(tab, user_agent.clone(), None)?;
+        }
+        Ok(())
+    }
+
     /// Reconnect only the pinned original browser. Never navigate, restore a URL or replay work.
     /// The caller must first verify the original process is alive and serialize by chat.
     pub fn reconnect_same_process(&mut self) -> Result<ReconnectOutcome, String> {
@@ -1155,7 +1332,8 @@ impl BrowserRuntime {
         if self.context_state_dirty || self.clock.is_installed() || !self.init_scripts.is_empty() {
             return Err("Reconnect refused: dirty context or session-bound clock/init scripts cannot be verified without replay".into());
         }
-        if !reconnect_context_is_default(&self.context_state)
+        if !self.cpu_throttled_tabs.is_empty()
+            || !reconnect_context_is_default(&self.context_state, &self.tab_devices)
             || self.route_interception_enabled
             || !self.route_registry.is_empty()
             || self.coverage_manager.has_active_session()
@@ -1269,8 +1447,12 @@ impl BrowserRuntime {
             gate.retire();
         }
         self.tab_devices.clear();
+        self.fetch_policies.clear();
         self.browser = connection;
         let epoch = self.ownership.connection.publish(self.browser.clone());
+        if let Some(events) = self.ownership.shell_events() {
+            events.reset_epoch(epoch);
+        }
         let refs = self.world_manager.refs.clone();
         for target in &self.adopted_tab_target_ids {
             refs.top_level_navigation(target);
@@ -1298,25 +1480,35 @@ impl BrowserRuntime {
         let restored = (|| {
             for tab in reconnect_tabs {
                 // Session listeners only: no startup cleanup, user-script execution or navigation.
+                shell::oopif::install(
+                    &self.ownership,
+                    &tab,
+                    &self.world_manager,
+                    self.file_chooser_manager.clone(),
+                )?;
                 self.world_manager.ensure_utility_world(&tab)?;
                 self.observe_project_tab(tab.get_target_id());
                 self.dialog_manager.install(&tab)?;
-                setup_file_chooser_capture(&tab, self.file_chooser_manager.clone())?;
+                setup_file_chooser_capture(
+                    &tab,
+                    self.file_chooser_manager.clone(),
+                    &self.ownership,
+                )?;
                 setup_console_capture(&tab, self.buffers.raw_console_entries.clone())?;
-                setup_network_capture(
+                setup_tab_network_capture(
                     tab.clone(),
                     self.network_monitor.clone(),
                     self.buffers.raw_network_entries.clone(),
                     self.websocket_registry.clone(),
                     self.har_recorder.clone(),
+                    Some(Arc::downgrade(&self.ownership)),
                 )?;
                 if self.websocket_registry.route_count() > 0 {
                     install_websocket_router(&tab, self.websocket_registry.clone())?;
                 }
-                if self.route_interception_enabled {
-                    self.route_registry
-                        .enable_for_tab(&tab, self.context_state.http_credentials.is_some())?;
-                }
+                shell::install_tab(self, &tab)?;
+                self.apply_fetch_policy(&tab)?;
+                self.replay_launch_emulation(&tab)?;
             }
             if verified
                 && !matches!((&baseline, &tab), (Some(before), Some(tab)) if document_identity(tab).is_ok_and(|after| after == *before))
@@ -1437,6 +1629,46 @@ impl BrowserRuntime {
             .clone()
     }
 
+    pub fn start_project_shell(
+        &mut self,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        adoption: Arc<tokio::sync::Notify>,
+    ) -> Result<(), String> {
+        if self.shell_services.is_some() {
+            return Ok(());
+        }
+        self.ownership.shell_events.get_or_init(|| {
+            Arc::new(shell::events::ShellEvents::new(
+                self.ownership.runtime_id(),
+                self.ownership.connection_epoch(),
+            ))
+        });
+        let adoption = self
+            .ownership
+            .shell_adoption_wake
+            .get_or_init(|| adoption)
+            .clone();
+        self.shell_services = Some(shell::Services::start(
+            &self.ownership,
+            self.download_monitor.clone(),
+            shutdown,
+            adoption,
+        )?);
+        Ok(())
+    }
+
+    pub fn store_shell_history(&mut self, history: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.shell_history.replace(history) {
+            previous.abort();
+        }
+    }
+
+    pub fn store_shell_adoption(&mut self, adoption: tokio::task::JoinHandle<()>) {
+        if let Some(previous) = self.shell_adoption.replace(adoption) {
+            previous.abort();
+        }
+    }
+
     pub fn enable_project_visibility(
         &mut self,
         shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -1497,14 +1729,18 @@ impl BrowserRuntime {
 
         Ok(Self {
             runtime_id,
+            dialog_manager: ownership.dialogs.clone(),
             ownership,
+            shell_services: None,
+            shell_adoption: None,
+            shell_history: None,
             recovery_fence: None,
             session_acknowledged: true,
+            losses: 0,
             context_state_dirty: false,
             document_checkpoint: None,
             browser,
             world_manager: WorldManager::default(),
-            dialog_manager: DialogManager::default(),
             file_chooser_manager: Arc::new(FileChooserManager::default()),
             download_monitor,
             cdp_session: None,
@@ -1519,6 +1755,7 @@ impl BrowserRuntime {
             pane: PaneSizes::default(),
             tab_gates: HashMap::new(),
             tab_devices: HashMap::new(),
+            legacy_tab_viewports: HashMap::new(),
             profile_dir,
             downloads_dir,
             artifacts_dir,
@@ -1532,12 +1769,15 @@ impl BrowserRuntime {
             network_monitor: Arc::new(NetworkMonitorHandle::default()),
             route_registry: Arc::new(RouteRegistry::default()),
             route_interception_enabled: false,
+            fetch_policies: HashMap::new(),
             websocket_registry: Arc::new(WebSocketRegistry::default()),
             har_recorder: Arc::new(har::HarRecorder::default()),
             coverage_manager: coverage::CoverageManager::default(),
             screencast_manager: screencast::ScreencastManager::default(),
             webauthn_manager: webauthn::WebAuthnManager::default(),
             context_state: ContextState::default(),
+            launch_emulation: None,
+            cpu_throttled_tabs: BTreeSet::new(),
             clock: ClockManager::default(),
             init_scripts: InitScriptManager::default(),
             mouse_states: HashMap::new(),
@@ -1582,14 +1822,18 @@ impl BrowserRuntime {
 
         Ok(Self {
             runtime_id,
+            dialog_manager: ownership.dialogs.clone(),
             ownership,
+            shell_services: None,
+            shell_adoption: None,
+            shell_history: None,
             recovery_fence: None,
             session_acknowledged: true,
+            losses: 0,
             context_state_dirty: false,
             document_checkpoint: None,
             browser,
             world_manager: WorldManager::default(),
-            dialog_manager: DialogManager::default(),
             file_chooser_manager: Arc::new(FileChooserManager::default()),
             download_monitor,
             cdp_session: None,
@@ -1604,6 +1848,7 @@ impl BrowserRuntime {
             pane: PaneSizes::default(),
             tab_gates: HashMap::new(),
             tab_devices: HashMap::new(),
+            legacy_tab_viewports: HashMap::new(),
             profile_dir: PathBuf::new(),
             downloads_dir,
             artifacts_dir,
@@ -1617,12 +1862,15 @@ impl BrowserRuntime {
             network_monitor: Arc::new(NetworkMonitorHandle::default()),
             route_registry: Arc::new(RouteRegistry::default()),
             route_interception_enabled: false,
+            fetch_policies: HashMap::new(),
             websocket_registry: Arc::new(WebSocketRegistry::default()),
             har_recorder: Arc::new(har::HarRecorder::default()),
             coverage_manager: coverage::CoverageManager::default(),
             screencast_manager: screencast::ScreencastManager::default(),
             webauthn_manager: webauthn::WebAuthnManager::default(),
             context_state: ContextState::default(),
+            launch_emulation: None,
+            cpu_throttled_tabs: BTreeSet::new(),
             clock: ClockManager::default(),
             init_scripts: InitScriptManager::default(),
             mouse_states: HashMap::new(),
@@ -1713,26 +1961,35 @@ impl BrowserRuntime {
         &mut self,
         tabs: &[Arc<headless_chrome::Tab>],
     ) -> Result<(), String> {
-        let required = self.route_interception_required();
-        if required == self.route_interception_enabled {
-            return Ok(());
-        }
-        let handle_auth = self.context_state.http_credentials.is_some();
         let mut errors = Vec::new();
         for tab in tabs {
-            let outcome = if required {
-                self.route_registry.enable_for_tab(tab, handle_auth)
-            } else {
-                self.route_registry.disable_for_tab(tab)
-            };
-            if let Err(error) = outcome {
+            if let Err(error) = self.apply_fetch_policy(tab) {
                 errors.push(error);
             }
         }
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
-        self.route_interception_enabled = required;
+        self.route_interception_enabled = self.route_interception_required();
+        Ok(())
+    }
+
+    fn apply_fetch_policy(&mut self, tab: &headless_chrome::Tab) -> Result<(), String> {
+        let id = tab.get_target_id();
+        let policy = routing::FetchPolicy::compose(
+            !self.route_registry.is_empty(),
+            self.context_state.http_credentials.is_some(),
+            self.ownership.shell_events().is_some()
+                && shell::auth::wants_document_pattern(&self.ownership, id),
+        );
+        if self.fetch_policies.get(id).copied().unwrap_or_default() != policy {
+            policy.apply(tab, &self.route_registry)?;
+            if policy == routing::FetchPolicy::Disabled {
+                self.fetch_policies.remove(id);
+            } else {
+                self.fetch_policies.insert(id.to_owned(), policy);
+            }
+        }
         Ok(())
     }
 
@@ -1885,6 +2142,7 @@ impl BrowserRuntime {
     pub fn fence_after_relaunch(&mut self, reason: impl Into<String>) {
         self.recovery_fence = Some(reason.into());
         self.session_acknowledged = false;
+        self.losses += 1;
     }
 
     pub fn acknowledge_session_generation(&mut self, generation: &str) -> Result<(), String> {
@@ -1900,6 +2158,9 @@ impl BrowserRuntime {
 
     pub fn lift_recovery_fence(&mut self) {
         self.recovery_fence = None;
+        if let Some(wake) = self.ownership.shell_adoption_wake() {
+            wake.notify_one();
+        }
     }
 
     pub fn is_idle_expired(&self) -> bool {
@@ -2023,6 +2284,12 @@ impl BrowserRuntime {
     }
 
     pub fn remove_tab_metadata(&mut self, target_id: &str) {
+        if let Some(events) = self.ownership.shell_events() {
+            events.forget_adopted(target_id);
+        }
+        self.fetch_policies.remove(target_id);
+        self.network_monitor.tab_closed(target_id);
+        self.buffers.retire_target_report_cursors(target_id);
         if let Some(visibility) = self.ownership.visibility.get() {
             visibility.close(target_id);
         }
@@ -2038,27 +2305,49 @@ impl BrowserRuntime {
             gate.retire();
         }
         self.tab_devices.remove(target_id);
+        self.legacy_tab_viewports.remove(target_id);
+        self.cpu_throttled_tabs.remove(target_id);
+        self.clock.remove_tab(target_id);
     }
 
     /// The dispatch gate of one tab of this runtime generation.
     pub fn tab_gate(&mut self, target_id: &str) -> Arc<tab_gate::TabGate> {
         self.tab_gates
             .entry(target_id.to_string())
-            .or_default()
+            .or_insert_with(|| {
+                let gate = Arc::new(tab_gate::TabGate::default());
+                if self.ownership.shell_events().is_some() {
+                    let owner = Arc::downgrade(&self.ownership);
+                    let epoch = self.ownership.connection_epoch();
+                    let tab_id = target_id.to_owned();
+                    gate.set_tool_zoom_hook(Arc::new(move || {
+                        let Some(owner) = owner.upgrade() else { return };
+                        let Some(events) = owner.shell_events() else {
+                            return;
+                        };
+                        if events.tab(&tab_id).is_some_and(|tab| tab.zoom != 1.0) {
+                            events.publish_in_epoch(
+                                epoch,
+                                shell::events::ShellEvent::TabUpdated {
+                                    tab_id: tab_id.clone(),
+                                    patch: shell::events::TabPatch {
+                                        zoom: Some(1.0),
+                                        ..Default::default()
+                                    },
+                                },
+                            );
+                        }
+                    }));
+                }
+                gate
+            })
             .clone()
     }
 
     fn observe_project_tab(&mut self, target_id: &str) -> Arc<tab_gate::TabGate> {
         let gate = self.tab_gate(target_id);
-        let spatial_gate = Arc::downgrade(&gate);
-        self.world_manager.observe_project_page(
-            target_id,
-            Arc::new(move |received| {
-                if let Some(gate) = spatial_gate.upgrade() {
-                    gate.invalidate_spatial_at(received);
-                }
-            }),
-        );
+        self.world_manager
+            .observe_project_page(target_id, gate.navigation_observer());
         gate
     }
 
@@ -2074,6 +2363,9 @@ impl BrowserRuntime {
     }
 
     pub fn select_tab_after_close(&mut self, closed_target_id: &str) -> Option<String> {
+        if let Some(events) = self.ownership.shell_events() {
+            events.mark_closing(closed_target_id);
+        }
         let fallback = tab_fallback_after_close(&mut self.adopted_tab_target_ids, closed_target_id);
         self.ownership
             .closed_tabs
@@ -2119,6 +2411,13 @@ impl BrowserRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id| listed.contains(id));
         let present = self.known_tab_ids();
+        self.network_monitor.retain_tabs(&present);
+        self.buffers
+            .report_console_cursors
+            .retain(|id, _| present.contains(id));
+        self.buffers
+            .report_network_cursors
+            .retain(|id, _| present.contains(id));
         self.adopted_tab_target_ids
             .retain(|target_id| present.contains(target_id));
         self.tab_openers
@@ -2136,6 +2435,10 @@ impl BrowserRuntime {
             live
         });
         self.tab_devices.retain(|id, _| present.contains(id));
+        self.legacy_tab_viewports
+            .retain(|id, _| present.contains(id));
+        self.cpu_throttled_tabs.retain(|id| present.contains(id));
+        self.clock.retain_tabs(&present);
         if self
             .active_tab_target_id
             .as_ref()
@@ -2155,6 +2458,13 @@ impl BrowserRuntime {
     /// Headless tabs sharing a window are hidden and throttled whenever another tab is in
     /// front, so each tab opened here gets its own window and stays visible.
     pub fn open_tab(&self) -> Result<Arc<headless_chrome::Tab>, String> {
+        self.open_tab_with_background(false)
+    }
+
+    pub fn open_tab_with_background(
+        &self,
+        background: bool,
+    ) -> Result<Arc<headless_chrome::Tab>, String> {
         self.browser
             .new_tab_with_options(headless_chrome::protocol::cdp::Target::CreateTarget {
                 url: "about:blank".to_string(),
@@ -2166,11 +2476,18 @@ impl BrowserRuntime {
                 browser_context_id: None,
                 enable_begin_frame_control: None,
                 new_window: self.headless().then_some(true),
-                background: None,
+                background: (background && !self.headless()).then_some(true),
                 for_tab: None,
                 hidden: None,
             })
             .map_err(|error| error.to_string())
+    }
+
+    pub fn get_tool_active_tab(&self) -> Option<Arc<headless_chrome::Tab>> {
+        if self.recovery_fence.is_some() {
+            return None;
+        }
+        self.get_active_tab()
     }
 
     pub fn get_active_tab(&self) -> Option<Arc<headless_chrome::Tab>> {
@@ -2297,6 +2614,21 @@ fn tab_opener(
 
 impl Drop for BrowserRuntime {
     fn drop(&mut self) {
+        if let Some(events) = self.ownership.shell_events() {
+            events.retire();
+        }
+        self.ownership.invalidate();
+        if let Some(history) = self.shell_history.take() {
+            history.abort();
+        }
+        if let Some(adoption) = self.shell_adoption.take() {
+            adoption.abort();
+        }
+        if let Some(services) = self.shell_services.take() {
+            services.stop();
+            self.ownership.shell_tabs.join_worker();
+            self.ownership.shell_files.stop();
+        }
         let tabs = self
             .browser
             .get_tabs()
@@ -2306,9 +2638,9 @@ impl Drop for BrowserRuntime {
         self.coverage_manager.cleanup(&tabs);
         self.screencast_manager.cleanup(&tabs);
         let _ = self.webauthn_manager.cleanup(&tabs);
-        if self.route_interception_enabled {
-            for tab in &tabs {
-                let _ = self.route_registry.disable_for_tab(tab);
+        for tab in &tabs {
+            if self.fetch_policies.contains_key(tab.get_target_id()) {
+                let _ = routing::FetchPolicy::Disabled.apply(tab, &self.route_registry);
             }
         }
         self.route_registry.remove(None);
@@ -2332,14 +2664,31 @@ pub fn hash_distance(a: u64, b: u64) -> u64 {
 }
 
 pub fn setup_console_capture(
-    tab: &headless_chrome::Tab,
-    console_buffer: Arc<Mutex<Vec<ConsoleEntry>>>,
+    tab: &Arc<headless_chrome::Tab>,
+    console_buffer: Arc<Mutex<Vec<(String, ConsoleEntry)>>>,
 ) -> Result<(), String> {
+    static INSTALLED: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<headless_chrome::Tab>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+    let identity = Arc::downgrade(tab);
+    if INSTALLED
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|tab| tab.ptr_eq(&identity))
+    {
+        return Ok(());
+    }
     tab.enable_log()
         .map_err(|e| format!("Failed to enable log: {}", e))?;
     tab.enable_runtime()
         .map_err(|e| format!("Failed to enable runtime: {}", e))?;
 
+    let target_id = tab.get_target_id().to_string();
+    let mut installed = INSTALLED.lock().unwrap();
+    installed.retain(|tab| tab.strong_count() > 0);
+    if installed.iter().any(|tab| tab.ptr_eq(&identity)) {
+        return Ok(());
+    }
     tab.add_event_listener(Arc::new(move |event: &Event| match event {
         Event::RuntimeConsoleAPICalled(e) => {
             let text = e
@@ -2364,7 +2713,7 @@ pub fn setup_console_capture(
                 text: cap_console_text(text),
             };
             if let Ok(mut buf) = console_buffer.lock() {
-                buf.push(entry);
+                buf.push((target_id.clone(), entry));
                 if buf.len() > MAX_BUFFER_SIZE {
                     let excess = buf.len() - MAX_BUFFER_SIZE;
                     buf.drain(..excess);
@@ -2378,7 +2727,7 @@ pub fn setup_console_capture(
                 text: cap_console_text(e.params.entry.text.clone()),
             };
             if let Ok(mut buf) = console_buffer.lock() {
-                buf.push(entry);
+                buf.push((target_id.clone(), entry));
                 if buf.len() > MAX_BUFFER_SIZE {
                     let excess = buf.len() - MAX_BUFFER_SIZE;
                     buf.drain(..excess);
@@ -2393,11 +2742,14 @@ pub fn setup_console_capture(
                 .and_then(|exception| exception.description.clone())
                 .unwrap_or_else(|| details.text.clone());
             if let Ok(mut buf) = console_buffer.lock() {
-                buf.push(ConsoleEntry {
-                    timestamp: normalize_timestamp_ms(e.params.timestamp),
-                    level: "page_error".to_string(),
-                    text: cap_console_text(error),
-                });
+                buf.push((
+                    target_id.clone(),
+                    ConsoleEntry {
+                        timestamp: normalize_timestamp_ms(e.params.timestamp),
+                        level: "page_error".to_string(),
+                        text: cap_console_text(error),
+                    },
+                ));
                 if buf.len() > MAX_BUFFER_SIZE {
                     let excess = buf.len() - MAX_BUFFER_SIZE;
                     buf.drain(..excess);
@@ -2407,17 +2759,46 @@ pub fn setup_console_capture(
         _ => {}
     }))
     .map_err(|e| format!("Failed to add console listener: {}", e))?;
-
+    installed.push(identity);
     Ok(())
 }
 
 pub fn setup_network_capture(
     tab: Arc<headless_chrome::Tab>,
     monitor: Arc<NetworkMonitorHandle>,
-    network_buffer: Arc<Mutex<Vec<NetworkEntry>>>,
+    network_buffer: Arc<Mutex<Vec<(String, NetworkEntry)>>>,
     websocket_registry: Arc<WebSocketRegistry>,
     har_recorder: Arc<har::HarRecorder>,
 ) -> Result<(), String> {
+    setup_tab_network_capture(
+        tab,
+        monitor,
+        network_buffer,
+        websocket_registry,
+        har_recorder,
+        None,
+    )
+}
+
+fn setup_tab_network_capture(
+    tab: Arc<headless_chrome::Tab>,
+    monitor: Arc<NetworkMonitorHandle>,
+    network_buffer: Arc<Mutex<Vec<(String, NetworkEntry)>>>,
+    websocket_registry: Arc<WebSocketRegistry>,
+    har_recorder: Arc<har::HarRecorder>,
+    ownership: Option<std::sync::Weak<RuntimeOwnership>>,
+) -> Result<(), String> {
+    static INSTALLED: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<headless_chrome::Tab>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+    let identity = Arc::downgrade(&tab);
+    if INSTALLED
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|tab| tab.ptr_eq(&identity))
+    {
+        return Ok(());
+    }
     tab.call_method(Network::Enable {
         max_total_buffer_size: Some(NETWORK_MAX_TOTAL_BUFFER_BYTES),
         max_resource_buffer_size: Some(NETWORK_MAX_RESOURCE_BUFFER_BYTES),
@@ -2431,23 +2812,47 @@ pub fn setup_network_capture(
         .call_method(Page::GetFrameTree(None))
         .map_err(|error| format!("Failed to read browser frame tree: {error}"))?
         .frame_tree;
+    let network_target = tab.get_target_id().to_string();
     let main_frame_id = frame_tree.frame.id.clone();
-    attach_network_frame_tree(&monitor, &frame_tree, None);
+    let main_loader = &frame_tree.frame.loader_id;
+    attach_network_frame_tree(&monitor, &network_target, &frame_tree, None);
     if let Ok(ready_state) = tab.evaluate("document.readyState", false) {
         match ready_state.value.as_ref().and_then(|value| value.as_str()) {
-            Some("interactive") => monitor.lifecycle(&main_frame_id, "DOMContentLoaded"),
+            Some("interactive") => monitor.lifecycle(
+                &network_target,
+                &main_frame_id,
+                main_loader,
+                "DOMContentLoaded",
+            ),
             Some("complete") => {
-                monitor.lifecycle(&main_frame_id, "DOMContentLoaded");
-                monitor.lifecycle(&main_frame_id, "load");
+                monitor.lifecycle(
+                    &network_target,
+                    &main_frame_id,
+                    main_loader,
+                    "DOMContentLoaded",
+                );
+                monitor.lifecycle(&network_target, &main_frame_id, main_loader, "load");
             }
             _ => {}
         }
     }
 
-    let event_tab = tab.clone();
-    let network_target = event_tab.get_target_id().to_string();
-    let request_key = move |id: &str| format!("{}\0{}", network_target, id);
+    let mut installed = INSTALLED.lock().unwrap();
+    installed.retain(|tab| tab.strong_count() > 0);
+    if installed.iter().any(|tab| tab.ptr_eq(&identity)) {
+        return Ok(());
+    }
+    let event_tab = identity.clone();
     tab.add_event_listener(Arc::new(move |event: &Event| {
+        let request_key = |id: &str| format!("{}\0{}", network_target, id);
+        let recordable = || {
+            har_recorder.is_active()
+                && !ownership
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|owner| owner.shell_events()?.tab(&network_target))
+                    .is_some_and(|tab| tab.agent_access == shell::events::AgentAccess::UserOnly)
+        };
         match event {
             Event::NetworkRequestWillBeSent(event) => {
                 let params = &event.params;
@@ -2487,17 +2892,21 @@ pub fn setup_network_capture(
                 cdp_headers(&event.params.headers),
             ),
             Event::NetworkLoadingFinished(event) => {
-                if let Some(entry) = monitor.loading_finished(
-                    &request_key(&event.params.request_id),
-                    normalize_timestamp_ms(event.params.timestamp),
-                    Some(event.params.encoded_data_length.max(0.0) as u64),
-                ) {
+                if let Some(entry) = monitor
+                    .loading_finished(
+                        &request_key(&event.params.request_id),
+                        normalize_timestamp_ms(event.params.timestamp),
+                        Some(event.params.encoded_data_length.max(0.0) as u64),
+                    )
+                    .filter(|_| recordable())
+                {
                     let request_id = event.params.request_id.clone();
                     let body_tab = event_tab.clone();
                     har_recorder.capture_body(
                         &entry,
                         Box::new(move || {
                             body_tab
+                                .upgrade()?
                                 .call_method(Network::GetResponseBody {
                                     request_id,
                                 })
@@ -2514,48 +2923,71 @@ pub fn setup_network_capture(
                 }
             }
             Event::NetworkLoadingFailed(event) => {
-                if let Some(entry) = monitor.loading_failed(
-                    &request_key(&event.params.request_id),
-                    normalize_timestamp_ms(event.params.timestamp),
-                    event.params.error_text.clone(),
-                ) {
+                if let Some(entry) = monitor
+                    .loading_failed(
+                        &request_key(&event.params.request_id),
+                        normalize_timestamp_ms(event.params.timestamp),
+                        event.params.error_text.clone(),
+                    )
+                    .filter(|_| recordable())
+                {
                     har_recorder.record(&entry, None);
                 }
             }
-            Event::NetworkWebSocketCreated(event) => websocket_registry
-                .record_created(event.params.request_id.clone(), event.params.url.clone()),
+            Event::NetworkWebSocketCreated(event) => websocket_registry.record_created_on(
+                &network_target,
+                event.params.request_id.clone(),
+                event.params.url.clone(),
+            ),
             Event::NetworkWebSocketHandshakeResponseReceived(event) => websocket_registry
                 .record_handshake(
+                    &network_target,
                     &event.params.request_id,
                     event.params.response.status as u16,
                 ),
             Event::NetworkWebSocketFrameSent(event) => websocket_registry.record_frame(
+                &network_target,
                 &event.params.request_id,
                 true,
                 event.params.response.payload_data.clone(),
                 event.params.response.opcode as u8,
             ),
             Event::NetworkWebSocketFrameReceived(event) => websocket_registry.record_frame(
+                &network_target,
                 &event.params.request_id,
                 false,
                 event.params.response.payload_data.clone(),
                 event.params.response.opcode as u8,
             ),
             Event::NetworkWebSocketClosed(event) => {
-                websocket_registry.record_closed(&event.params.request_id)
+                websocket_registry.record_closed(&network_target, &event.params.request_id)
             }
-            Event::NetworkWebSocketFrameError(event) => websocket_registry
-                .record_error(&event.params.request_id, event.params.error_message.clone()),
-            Event::PageLifecycleEvent(event) => {
-                monitor.lifecycle(&event.params.frame_id, &event.params.name)
-            }
+            Event::NetworkWebSocketFrameError(event) => websocket_registry.record_error(
+                &network_target,
+                &event.params.request_id,
+                event.params.error_message.clone(),
+            ),
+            Event::PageLifecycleEvent(event) => monitor.lifecycle(
+                &network_target,
+                &event.params.frame_id,
+                &event.params.loader_id,
+                &event.params.name,
+            ),
             Event::PageFrameAttached(event) => monitor.attach_frame(
+                &network_target,
                 event.params.frame_id.clone(),
                 Some(event.params.parent_frame_id.clone()),
             ),
-            Event::PageFrameDetached(event) => monitor.detach_frame(&event.params.frame_id),
-            Event::PageFrameNavigated(event) if event.params.frame.parent_id.is_none() => {
-                websocket_registry.top_level_navigation(event_tab.get_target_id());
+            Event::PageFrameDetached(event) => {
+                monitor.detach_frame(&network_target, &event.params.frame_id)
+            }
+            Event::PageFrameNavigated(event) => {
+                let frame = &event.params.frame;
+                monitor.attach_frame(&network_target, frame.id.clone(), frame.parent_id.clone());
+                monitor.frame_committed(&network_target, &frame.id, &frame.loader_id);
+                if frame.parent_id.is_none() {
+                    websocket_registry.top_level_navigation(&network_target);
+                }
             }
             _ => {}
         }
@@ -2571,19 +3003,21 @@ pub fn setup_network_capture(
         }
     }))
     .map_err(|error| format!("Failed to add network listener: {error}"))?;
+    installed.push(identity);
     Ok(())
 }
 
 fn attach_network_frame_tree(
     monitor: &NetworkMonitorHandle,
+    target: &str,
     tree: &Page::FrameTree,
     parent_id: Option<String>,
 ) {
     let frame_id = tree.frame.id.clone();
-    monitor.attach_frame(frame_id.clone(), parent_id);
+    monitor.attach_frame(target, frame_id.clone(), parent_id);
     if let Some(children) = &tree.child_frames {
         for child in children {
-            attach_network_frame_tree(monitor, child, Some(frame_id.clone()));
+            attach_network_frame_tree(monitor, target, child, Some(frame_id.clone()));
         }
     }
 }
@@ -2641,40 +3075,63 @@ pub fn setup_recording_for_tab(
     runtime
         .download_monitor
         .configure_context(browser_context_id.as_deref())?;
-    setup_file_chooser_capture(&tab, runtime.file_chooser_manager.clone())?;
+    setup_file_chooser_capture(
+        &tab,
+        runtime.file_chooser_manager.clone(),
+        &runtime.ownership,
+    )?;
+    shell::oopif::install(
+        &runtime.ownership,
+        &tab,
+        &runtime.world_manager,
+        runtime.file_chooser_manager.clone(),
+    )?;
     runtime.world_manager.ensure_utility_world(&tab)?;
     let gate = runtime.observe_project_tab(tab.get_target_id());
     setup_console_capture(&tab, runtime.buffers.raw_console_entries.clone())?;
-    setup_network_capture(
+    setup_tab_network_capture(
         tab.clone(),
         runtime.network_monitor.clone(),
         runtime.buffers.raw_network_entries.clone(),
         runtime.websocket_registry.clone(),
         runtime.har_recorder.clone(),
+        Some(Arc::downgrade(&runtime.ownership)),
     )?;
     if runtime.websocket_registry.route_count() > 0 {
         install_websocket_router(&tab, runtime.websocket_registry.clone())?;
     }
+    let launch = runtime
+        .launch_emulation
+        .get_or_insert_with(Default::default);
     let viewport = runtime.context_state.viewport.as_ref();
+    if viewport.is_none() {
+        let own_viewport = runtime.legacy_tab_viewports.get(tab.get_target_id());
+        if let Some(launch_viewport) = own_viewport.or(launch.viewport.as_ref()) {
+            context_state::apply_viewport(&tab, launch_viewport)?;
+        }
+    }
+    let mut effective = runtime.context_state.clone();
+    if effective.user_agent.is_none() {
+        effective.user_agent = launch.user_agent.clone().map(|ua| (ua, None));
+    }
     if viewport.is_some() {
         gate.set_effective_emulation(tab_gate::EffectiveEmulation::Unknown);
     }
-    runtime.context_state.apply_to_tab(&tab)?;
+    effective.apply_to_tab(&tab)?;
     if let Some(viewport) = viewport {
         gate.set_effective_emulation(tab_gate::EffectiveEmulation::ToolContext {
             dpr: viewport.device_scale_factor,
         });
     }
-    runtime.clock.apply_to_tab(&tab)?;
     runtime.init_scripts.apply_to_tab(&tab)?;
-    if runtime.route_interception_enabled() {
-        runtime
-            .route_registry
-            .enable_for_tab(&tab, runtime.context_state.http_credentials.is_some())?;
-    }
+    shell::install_tab(runtime, &tab)?;
+    runtime.apply_fetch_policy(&tab)?;
     let target_id = tab.get_target_id().to_string();
     if register_adopted_tab(&mut runtime.adopted_tab_target_ids, target_id.clone()) {
         changes::notify(changes::BrowserChange::Tabs);
+    }
+    if let Some(events) = runtime.ownership.shell_events() {
+        events.mark_adopted(&target_id);
     }
     if runtime.recording_tab_target_id.is_none() {
         runtime.recording_tab_target_id = Some(target_id.clone());
@@ -2689,7 +3146,69 @@ pub fn adopt_new_tabs(
     runtime: &mut BrowserRuntime,
     opened_by_step: Option<usize>,
 ) -> Vec<refact_integrations::browser_models::TabInfo> {
-    if runtime.recovery_fence.is_some() {
+    adopt_tabs(
+        runtime,
+        opened_by_step,
+        |_| true,
+        || false,
+        |runtime, target_id, success| {
+            success
+                .then(|| {
+                    runtime
+                        .list_tab_infos()
+                        .into_iter()
+                        .find(|info| info.id == target_id)
+                })
+                .flatten()
+        },
+    )
+}
+
+pub fn adopt_selected_tabs(
+    runtime: &mut BrowserRuntime,
+    targets: &BTreeSet<String>,
+    deadline: Instant,
+    shutdown: &std::sync::atomic::AtomicBool,
+) -> Vec<(String, bool)> {
+    let _budget = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
+    let ownership = runtime.ownership.clone();
+    adopt_tabs(
+        runtime,
+        None,
+        |id| targets.contains(id),
+        || {
+            shutdown.load(std::sync::atomic::Ordering::Acquire)
+                || !ownership.is_current_generation()
+                || Instant::now() >= deadline
+        },
+        |_, target_id, success| Some((target_id, success)),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn selected_adoption_excludes_unselected_and_already_adopted_targets() {
+    let targets = BTreeSet::from(["eligible", "already-adopted"]);
+    let selected = |id: &str| targets.contains(id);
+    let result = ["eligible", "already-adopted", "cooldown"]
+        .into_iter()
+        .filter(|id| should_adopt_target(id, &selected, *id == "already-adopted"))
+        .collect::<Vec<_>>();
+    assert_eq!(result, ["eligible"]);
+}
+
+fn should_adopt_target(target_id: &str, selected: &impl Fn(&str) -> bool, excluded: bool) -> bool {
+    !excluded && selected(target_id)
+}
+
+fn adopt_tabs<T>(
+    runtime: &mut BrowserRuntime,
+    opened_by_step: Option<usize>,
+    selected: impl Fn(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+    receipt: impl Fn(&BrowserRuntime, String, bool) -> Option<T>,
+) -> Vec<T> {
+    if cancelled() || runtime.recovery_fence.is_some() {
         return Vec::new();
     }
     runtime.reconcile_tabs();
@@ -2702,9 +3221,15 @@ pub fn adopt_new_tabs(
     let mut adopted = Vec::new();
     for tab in tabs {
         let target_id = tab.get_target_id().to_string();
-        if runtime.adopted_tab_target_ids.contains(&target_id)
-            || runtime.closed_tab_target_ids.contains(&target_id)
-        {
+        if cancelled() {
+            break;
+        }
+        if !should_adopt_target(
+            &target_id,
+            &selected,
+            runtime.adopted_tab_target_ids.contains(&target_id)
+                || runtime.closed_tab_target_ids.contains(&target_id),
+        ) {
             continue;
         }
         let Ok(guard) = runtime
@@ -2723,15 +3248,8 @@ pub fn adopt_new_tabs(
                 .tab_opened_by_step
                 .insert(target_id.clone(), step_index);
         }
-        if setup_recording_for_tab(runtime, tab.clone()).is_ok() {
-            if let Some(info) = runtime
-                .list_tab_infos()
-                .into_iter()
-                .find(|info| info.id == target_id)
-            {
-                adopted.push(info);
-            }
-        }
+        let success = !cancelled() && setup_recording_for_tab(runtime, tab).is_ok();
+        adopted.extend(receipt(runtime, target_id, success));
         guard.update_view(|view| view.applied_pane = None);
     }
     adopted
@@ -2787,25 +3305,61 @@ fn poll_new_tabs_until(
 }
 
 fn setup_file_chooser_capture(
-    tab: &headless_chrome::Tab,
+    tab: &Arc<headless_chrome::Tab>,
     manager: Arc<FileChooserManager>,
+    ownership: &Arc<RuntimeOwnership>,
 ) -> Result<(), String> {
+    static INSTALLED: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<headless_chrome::Tab>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+    let identity = Arc::downgrade(tab);
+    let mut installed = INSTALLED.lock().unwrap();
+    installed.retain(|tab| tab.strong_count() > 0);
+    if installed.iter().any(|tab| tab.ptr_eq(&identity)) {
+        return Ok(());
+    }
+    let epoch = ownership.connection_epoch();
+    let ownership = Arc::downgrade(ownership);
+    let tab_id = tab.get_target_id().to_owned();
     tab.add_event_listener(Arc::new(move |event: &Event| {
         if let Event::PageFileChooserOpened(event) = event {
-            manager.opened(
+            let claimed = manager.opened(
+                &tab_id,
                 event.params.backend_node_id,
                 matches!(
                     event.params.mode,
                     Page::FileChooserOpenedEventModeOption::SelectMultiple
                 ),
             );
+            if !claimed {
+                if let Some(ownership) = ownership.upgrade().filter(|owner| {
+                    owner.is_connection_epoch(epoch) && owner.shell_events().is_some()
+                }) {
+                    shell::chooser::opened(&ownership, &tab_id, epoch, event);
+                }
+            }
         }
     }))
-    .map(|_| ())
-    .map_err(|error| format!("Failed to add file chooser listener: {error}"))
+    .map_err(|error| format!("Failed to add file chooser listener: {error}"))?;
+    installed.push(identity);
+    Ok(())
+}
+
+pub fn desktop_launch_emulation() -> context_state::LaunchEmulation {
+    let desktop = devices::lookup("desktop").expect("built-in desktop device");
+    context_state::LaunchEmulation {
+        viewport: Some(desktop.viewport.clone()),
+        user_agent: Some(desktop.user_agent.clone()),
+    }
 }
 
 pub fn setup_recording_for_runtime(runtime: &mut BrowserRuntime) -> Result<(), String> {
+    if runtime.launch_emulation.is_none() {
+        runtime.launch_emulation = Some(if runtime.ownership.render_on_demand() {
+            context_state::LaunchEmulation::default()
+        } else {
+            desktop_launch_emulation()
+        });
+    }
     let startup_tabs: Vec<Arc<headless_chrome::Tab>> = runtime
         .browser
         .get_tabs()
@@ -2848,7 +3402,16 @@ pub fn setup_recording_for_runtime(runtime: &mut BrowserRuntime) -> Result<(), S
         }
         let url = tab.get_url();
         if url.starts_with("chrome://") || url == "about:blank" {
-            let _ = tab.close(false);
+            let id = tab.get_target_id();
+            let hub = runtime.ownership.shell_events();
+            if let Some(hub) = hub {
+                hub.mark_closing(id);
+            }
+            if !tab.close(false).is_ok_and(|closed| closed) {
+                if let Some(hub) = hub {
+                    hub.clear_closing(id);
+                }
+            }
         }
     }
 
@@ -2913,7 +3476,76 @@ mod tests {
             opened_by_chat: opened_by.map(str::to_string),
             last_chat: last.map(str::to_string),
             last_used_ms: used,
+            ..TabMeta::default()
         }
+    }
+
+    #[test]
+    fn claim_active_refuses_unowned_user_opened_or_private_tabs() {
+        use shell::events::{AgentAccess, Initiator};
+        let live = ["active".to_owned()];
+        for meta in [
+            TabMeta::for_open(None, Initiator::User, 0),
+            TabMeta {
+                agent_access: AgentAccess::UserOnly,
+                ..TabMeta::default()
+            },
+        ] {
+            assert!(meta.opened_by_chat.is_none() && meta.last_chat.is_none());
+            assert_eq!(
+                choose_chat_tab(
+                    "chat",
+                    &live,
+                    &HashMap::from([(live[0].clone(), meta)]),
+                    Some(&live[0])
+                ),
+                ChatTabChoice::CreateNew
+            );
+        }
+        assert_eq!(
+            choose_chat_tab("chat", &live, &HashMap::new(), Some(&live[0])),
+            ChatTabChoice::ClaimActive(live[0].clone())
+        );
+    }
+
+    #[test]
+    fn agent_default_excludes_private_tabs_and_refuses_explicit_access() {
+        let mut tab = TabMeta::for_open(Some("chat"), shell::events::Initiator::Agent, 20);
+        tab.agent_access = shell::events::AgentAccess::UserOnly;
+        let tabs = HashMap::from([("private".to_owned(), tab)]);
+        assert_eq!(
+            choose_chat_tab("chat", &["private".to_owned()], &tabs, Some("private")),
+            ChatTabChoice::CreateNew
+        );
+        assert_eq!(
+            tabs["private"].check_agent_access("private"),
+            Err("The user has taken over tab private".into())
+        );
+    }
+
+    #[test]
+    fn user_opening_a_tab_sets_owner_but_does_not_displace_agent_default() {
+        use shell::events::Initiator;
+        let user = TabMeta::for_open(Some("chat"), Initiator::User, 20);
+        assert_eq!(user.opened_by_chat.as_deref(), Some("chat"));
+        assert_eq!(user.last_chat, None);
+        assert_eq!(user.last_used_ms, None);
+        let tabs = HashMap::from([
+            (
+                "agent".to_owned(),
+                TabMeta::for_open(Some("chat"), Initiator::Agent, 10),
+            ),
+            ("user".to_owned(), user),
+        ]);
+        assert_eq!(
+            choose_chat_tab(
+                "chat",
+                &["user".to_owned(), "agent".to_owned()],
+                &tabs,
+                Some("user")
+            ),
+            ChatTabChoice::Own("agent".into())
+        );
     }
 
     #[test]
@@ -2922,6 +3554,7 @@ mod tests {
             width,
             height,
             device_scale_factor: None,
+            zoom: 1.0,
         };
         let mut pane = PaneSizes::default();
         assert_eq!(pane.desired(Some("a")), None);
@@ -3255,20 +3888,182 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_reconnect_replays_the_launch_profile() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let mut runtime = BrowserRuntime::launch(
+            profile.path().to_path_buf(),
+            BrowserLaunchOptions {
+                headless: true,
+                chromium_sandbox: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        runtime.reattach("owned-chrome-reconnect");
+        setup_recording_for_runtime(&mut runtime).unwrap();
+        let desktop = devices::lookup("desktop").unwrap();
+        let assert_desktop = |profile: serde_json::Value, context: &str| {
+            assert_eq!(profile[0], desktop.viewport.width, "{context}: {profile}");
+            assert_eq!(profile[1], desktop.viewport.height, "{context}: {profile}");
+            assert_eq!(
+                profile[2], desktop.viewport.device_scale_factor,
+                "{context}: {profile}"
+            );
+            assert_eq!(
+                profile[3],
+                desktop.user_agent.as_str(),
+                "{context}: {profile}"
+            );
+        };
+        let profile_of = |runtime: &BrowserRuntime| -> serde_json::Value {
+            let tab = runtime.get_active_tab().unwrap();
+            let rendered = tab
+                .evaluate(
+                    "JSON.stringify([innerWidth, innerHeight, devicePixelRatio, navigator.userAgent])",
+                    false,
+                )
+                .unwrap()
+                .value
+                .unwrap();
+            serde_json::from_str(rendered.as_str().unwrap()).unwrap()
+        };
+        assert_desktop(profile_of(&runtime), "a fresh per-chat session");
+        runtime.checkpoint_document_identity().unwrap();
+        runtime.browser.disconnect_transport();
+        let outcome = runtime
+            .reconnect_same_process()
+            .unwrap_or_else(|error| panic!("a live per-chat session must reattach: {error}"));
+        assert!(outcome.same_state_verified, "{outcome:?}");
+        assert_desktop(
+            profile_of(&runtime),
+            "Chrome drops a tab's emulation with its CDP session, so the launch profile is replayed",
+        );
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome; enable with REFACT_RECONNECT_CHROME=1"]
+    fn owned_chrome_legacy_tab_keeps_its_own_viewport_through_setup_and_reconnect() {
+        if std::env::var("REFACT_RECONNECT_CHROME").as_deref() != Ok("1") {
+            return;
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let mut runtime = BrowserRuntime::launch(
+            profile.path().to_path_buf(),
+            BrowserLaunchOptions {
+                headless: true,
+                chromium_sandbox: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        runtime.reattach("owned-chrome-legacy-tab");
+        setup_recording_for_runtime(&mut runtime).unwrap();
+        let primary_id = runtime
+            .get_active_tab()
+            .unwrap()
+            .get_target_id()
+            .to_string();
+        let phone = runtime.open_tab().unwrap();
+        let phone_id = phone.get_target_id().to_string();
+        let phone_viewport = ViewportState {
+            width: 390,
+            height: 844,
+            device_scale_factor: 3.0,
+            is_mobile: true,
+            has_touch: false,
+        };
+        context_state::apply_viewport(&phone, &phone_viewport).unwrap();
+        runtime
+            .legacy_tab_viewports
+            .insert(phone_id.clone(), phone_viewport);
+        setup_recording_for_tab(&mut runtime, phone).unwrap();
+        runtime.set_active_tab_target_id(phone_id.clone());
+        let read = |runtime: &BrowserRuntime, target_id: &str| -> Vec<f64> {
+            let rendered = runtime
+                .find_tab(target_id)
+                .unwrap()
+                .evaluate(
+                    "JSON.stringify([screen.width, screen.height, innerWidth, innerHeight, devicePixelRatio])",
+                    false,
+                )
+                .unwrap()
+                .value
+                .unwrap();
+            serde_json::from_str(rendered.as_str().unwrap()).unwrap()
+        };
+        let phone_profile = |runtime: &BrowserRuntime| {
+            let read = read(runtime, &phone_id);
+            vec![read[0], read[1], read[4]]
+        };
+        let desktop_profile = |runtime: &BrowserRuntime| {
+            let read = read(runtime, &primary_id);
+            vec![read[2], read[3], read[4]]
+        };
+        let desktop = devices::lookup("desktop").unwrap();
+        let expected_desktop = vec![
+            f64::from(desktop.viewport.width),
+            f64::from(desktop.viewport.height),
+            desktop.viewport.device_scale_factor,
+        ];
+        let expected_phone = vec![390.0, 844.0, 3.0];
+        assert_eq!(
+            phone_profile(&runtime),
+            expected_phone,
+            "setting a tab up keeps the viewport its opener gave it"
+        );
+        assert_eq!(
+            desktop_profile(&runtime),
+            expected_desktop,
+            "a tab without a viewport of its own gets the launch profile"
+        );
+        runtime.checkpoint_document_identity().unwrap();
+        runtime.browser.disconnect_transport();
+        let outcome = runtime
+            .reconnect_same_process()
+            .unwrap_or_else(|error| panic!("a live per-chat session must reattach: {error}"));
+        assert!(outcome.same_state_verified, "{outcome:?}");
+        assert_eq!(
+            phone_profile(&runtime),
+            expected_phone,
+            "Chrome drops a tab's emulation with its CDP session, so its own viewport is replayed"
+        );
+        assert_eq!(
+            desktop_profile(&runtime),
+            expected_desktop,
+            "the other tab is replayed with the launch profile"
+        );
+    }
+
+    #[test]
     fn reconnect_context_policy_rejects_nondefault_configuration() {
-        assert!(reconnect_context_is_default(&ContextState::default()));
+        assert!(reconnect_context_is_default(
+            &ContextState::default(),
+            &HashMap::new()
+        ));
         let mut state = ContextState::default();
         state.viewport = Some(ViewportState::default());
-        assert!(!reconnect_context_is_default(&state));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
         state = ContextState::default();
         state.offline = true;
-        assert!(!reconnect_context_is_default(&state));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
         state = ContextState::default();
         state.media.color_scheme = Some("dark".into());
-        assert!(!reconnect_context_is_default(&state));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
         state = ContextState::default();
         state.http_credentials = Some(("a".into(), "b".into()));
-        assert!(!reconnect_context_is_default(&state));
+        assert!(!reconnect_context_is_default(&state, &HashMap::new()));
+    }
+
+    #[test]
+    fn reconnect_context_policy_refuses_per_tab_device_emulation() {
+        let state = ContextState::default();
+        assert!(reconnect_context_is_default(&state, &HashMap::new()));
+        let devices = HashMap::from([("device-tab".into(), ViewportState::default())]);
+        assert!(!reconnect_context_is_default(&state, &devices));
     }
 
     #[test]

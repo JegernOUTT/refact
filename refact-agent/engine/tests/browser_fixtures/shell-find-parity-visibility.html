@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Find parity: attribute-only visibility</title>
+  <style>
+    body { margin: 0; font: 16px/20px sans-serif; }
+    .closed { display: none; }
+    .masked { visibility: hidden; }
+    dialog { position: static; margin: 0; }
+  </style>
+</head>
+<body>
+  <p id="base">base kiwi</p>
+  <div id="panel" class="closed"><p>panel kiwi</p></div>
+  <div id="styled"><p>styled kiwi</p></div>
+  <div id="flagged" hidden><p>flagged kiwi</p></div>
+  <details id="details"><summary>Summary</summary><p>details kiwi</p></details>
+  <dialog id="dialog"><p>dialog kiwi</p></dialog>
+  <div id="masked" class="masked"><p>masked kiwi</p></div>
+  <div id="noise" class="plain"><p>noise</p></div>
+</body>
+</html>

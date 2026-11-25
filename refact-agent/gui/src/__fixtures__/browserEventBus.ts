@@ -123,6 +123,10 @@ export function browserEventBus(initialStatus?: unknown) {
         headers: { "Content-Type": "text/event-stream" },
       });
     }),
+    http.post(
+      "*/v1/event-bus/ack",
+      () => new HttpResponse(null, { status: 204 }),
+    ),
     http.post("*/v1/event-bus/control", async ({ request }) => {
       const control = (await request.json()) as ControlRequest;
       controls.push(control);

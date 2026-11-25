@@ -289,6 +289,7 @@ mod tests {
                         topic: key.topic,
                         scope: key.scope,
                         cursor,
+                        credits: None,
                     }]),
                     reset: None,
                 },

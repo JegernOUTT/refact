@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Find fixture</title>
+  <style>
+    body { margin: 0; font: 16px/1.4 sans-serif; }
+    .hidden { display: none; }
+    #scroller { height: 120px; width: 320px; overflow: auto; border: 1px solid #888; }
+    #scroller .spacer { height: 600px; }
+    .page-spacer { height: 1200px; }
+  </style>
+</head>
+<body>
+  <p id="light-1">The Kiwi bird and the kiwi fruit.</p>
+  <p id="light-2">KIWI at the start; kiwifruit is not a whole word.</p>
+  <p id="split">ki<b>wi</b> across an inline boundary</p>
+  <p class="hidden">hidden kiwi must not count</p>
+  <p style="visibility:hidden">invisible kiwi must not count</p>
+  <script>var scriptText = "kiwi in script";</script>
+  <div id="host"></div>
+  <iframe id="frame" src="shell-find-frame.html" width="400" height="120"></iframe>
+  <div id="scroller">
+    <div class="spacer"></div>
+    <p id="deep">deep kiwi in a nested scroller</p>
+    <div class="spacer"></div>
+  </div>
+  <div class="page-spacer"></div>
+  <p id="far">far kiwi below the fold</p>
+  <div class="page-spacer"></div>
+  <script>
+    const root = document.getElementById("host").attachShadow({ mode: "open" });
+    root.innerHTML = '<p id="shadow-kiwi">shadow kiwi inside an open root</p>';
+    window.addKiwi = () => {
+      const paragraph = document.createElement("p");
+      paragraph.id = "dynamic";
+      paragraph.textContent = "dynamic kiwi added later";
+      document.body.insertBefore(paragraph, document.getElementById("far"));
+    };
+    window.removeKiwi = () => document.getElementById("dynamic")?.remove();
+  </script>
+</body>
+</html>

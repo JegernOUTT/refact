@@ -12,6 +12,7 @@ pub mod browser_controller;
 pub mod browser_locators;
 pub mod browser_models;
 pub mod browser_runtime;
+pub mod browser_shell;
 pub mod browser_types;
 pub mod integr_abstract;
 pub mod integr_cmdline;

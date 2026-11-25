@@ -176,6 +176,7 @@ impl ProxyChatClient {
                 variant: None,
             },
             cursor: None,
+            credits: None,
         };
         let url = format!("{}/p/{}/v1/event-bus", self.base_url, self.project_id);
         let mut feed = subscribe_bus(

@@ -67,6 +67,21 @@ pub fn e2e_launch_options(chrome_path: Option<PathBuf>) -> BrowserLaunchOptions 
     }
 }
 
+pub fn launch_chat_session(
+    profile: &FsPath,
+    chat_id: &str,
+) -> refact_lsp::refact_browser::BrowserRuntime {
+    let mut runtime = refact_lsp::refact_browser::BrowserRuntime::launch(
+        profile.to_path_buf(),
+        e2e_launch_options(discover_chrome()),
+    )
+    .expect("browser launch must succeed after e2e_enabled");
+    runtime.reattach(chat_id);
+    refact_lsp::refact_browser::setup_recording_for_runtime(&mut runtime)
+        .expect("session recording setup must succeed");
+    runtime
+}
+
 #[derive(Deserialize)]
 pub struct SlowEchoQuery {
     ms: Option<u64>,

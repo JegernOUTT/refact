@@ -18,10 +18,27 @@ import {
   AppWindow,
   Globe,
   Palette,
+  Bot,
+  LoaderCircle,
+  Lock,
+  TriangleAlert,
 } from "lucide-react";
 import { useMemo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Badge, Icon, IconButton, Menu, Tooltip } from "../../components/ui";
+import {
+  Badge,
+  Icon,
+  IconButton,
+  Menu,
+  StatusDot,
+  Tooltip,
+} from "../../components/ui";
 import { useAppDispatch } from "../../hooks";
+import {
+  BrowserTabCloseConfirm,
+  BrowserTabMenu,
+  type BrowserTabMenuTarget,
+} from "../Browser/shell/BrowserTabMenu";
+import { useBrowserTabCommands } from "../Browser/shell/useBrowserTabCommands";
 import { useTabDisplay, type TabDisplayInfo } from "./tabDisplay";
 import { TabHoverDetails } from "./TabHoverDetails";
 import { useTabMotion } from "./useTabMotion";
@@ -38,7 +55,11 @@ import {
   usePointerDragHost,
   usePointerDropZone,
 } from "../ChatPanes/usePointerDrag";
-import { isSplittableSurface, type SurfaceKey } from "./surfaceKey";
+import {
+  browserTabIdFromSurfaceKey,
+  isSplittableSurface,
+  type SurfaceKey,
+} from "./surfaceKey";
 import {
   addSurfaceToPane,
   closePane,
@@ -73,6 +94,61 @@ export type PaneNavigationEntry = {
 type RenderTab = LocalTab & { navigation?: PaneNavigationEntry };
 export type PaneTabOwner = { tabId: SurfaceKey; leaf: LeafPane };
 
+export function BrowserTabIcon({ display }: { display: TabDisplayInfo }) {
+  if (display.crashed)
+    return (
+      <Icon
+        icon={TriangleAlert}
+        size="sm"
+        tone="danger"
+        aria-label="Tab crashed"
+      />
+    );
+  if (display.busy)
+    return (
+      <Icon
+        icon={LoaderCircle}
+        size="sm"
+        tone="muted"
+        className="rf-spin"
+        aria-label="Loading"
+      />
+    );
+  if (display.faviconUrl)
+    return <img className={styles.favicon} src={display.faviconUrl} alt="" />;
+  return <Icon icon={Globe} size="sm" tone="muted" />;
+}
+
+export function BrowserTabMarkers({ display }: { display: TabDisplayInfo }) {
+  return (
+    <>
+      {display.agentActive ? (
+        <StatusDot
+          status="running"
+          pulse
+          role="img"
+          aria-label="Agent is using this tab"
+        />
+      ) : display.agentTab ? (
+        <Icon
+          icon={Bot}
+          size="sm"
+          tone="muted"
+          aria-label="This chat's agent tab"
+        />
+      ) : null}
+      {display.privateTab && (
+        <Icon
+          icon={Lock}
+          size="sm"
+          tone="muted"
+          aria-label="Only you can use this tab"
+        />
+      )}
+    </>
+  );
+}
+
 function TabDisplayContent({
   display,
   titleClassName,
@@ -80,6 +156,7 @@ function TabDisplayContent({
   display: TabDisplayInfo;
   titleClassName?: string;
 }) {
+  const browser = display.kind === "browser";
   const icon =
     display.kind === "file"
       ? FileText
@@ -91,12 +168,12 @@ function TabDisplayContent({
             ? AppWindow
             : display.kind === "design"
               ? Palette
-              : display.kind === "browser"
-                ? Globe
-                : null;
+              : null;
   return (
     <>
-      {icon ? (
+      {browser ? (
+        <BrowserTabIcon display={display} />
+      ) : icon ? (
         <Icon icon={icon} size="sm" tone="muted" />
       ) : (
         <ChatActivityStatus
@@ -119,6 +196,7 @@ function TabDisplayContent({
           </Badge>
         )}
       <span className={titleClassName}>{display.title}</span>
+      {browser && <BrowserTabMarkers display={display} />}
       {display.unreadNotificationCount > 0 && (
         <Badge
           tone="warning"
@@ -157,6 +235,7 @@ function LocalTabButton({
   headerLeafId = leaf.id,
   hasOwner = true,
   minimumWidth,
+  openMenu,
 }: {
   tab: RenderTab;
   leaf: LeafPane;
@@ -169,6 +248,7 @@ function LocalTabButton({
   headerLeafId?: string;
   hasOwner?: boolean;
   minimumWidth?: number;
+  openMenu?: (x: number, y: number) => void;
 }) {
   const dispatch = useAppDispatch();
   const pointerEnabled = usePointerDragHost();
@@ -308,7 +388,24 @@ function LocalTabButton({
               event.preventDefault();
               activate(tab.key);
             }}
+            onContextMenu={
+              openMenu &&
+              ((event) => {
+                event.preventDefault();
+                openMenu(event.clientX, event.clientY);
+              })
+            }
             onKeyDown={(event) => {
+              if (
+                openMenu &&
+                (event.key === "ContextMenu" ||
+                  (event.shiftKey && event.key === "F10"))
+              ) {
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                openMenu(rect.left, rect.bottom);
+                return;
+              }
               const index = keys.indexOf(tab.key);
               const next =
                 event.key === "Home"
@@ -381,6 +478,8 @@ export function PaneTabStrip({
 }) {
   const dispatch = useAppDispatch();
   const resolveDisplay = useTabDisplay();
+  const browserCommands = useBrowserTabCommands();
+  const [tabMenu, setTabMenu] = useState<BrowserTabMenuTarget | null>(null);
   const header = useRef<HTMLDivElement>(null);
   const measures = useRef<HTMLDivElement>(null);
   const actions = useRef<HTMLDivElement>(null);
@@ -504,6 +603,15 @@ export function PaneTabStrip({
     document.getElementById(paneTabId(leaf.id, focusKey))?.focus();
     setFocusKey(null);
   }, [focusKey, leaf.id, visibleKeys]);
+  const closingFocus = useRef<SurfaceKey | null>(null);
+  useLayoutEffect(() => {
+    const closing = closingFocus.current;
+    if (!closing || keys.includes(closing)) return;
+    closingFocus.current = null;
+    const focused = document.activeElement;
+    if (activeKey && (!focused || focused === document.body))
+      setFocusKey(activeKey);
+  }, [activeKey, keys]);
   const activate = (surfaceKey: SurfaceKey, focus = false) => {
     const navigation = tabs.find((tab) => tab.key === surfaceKey)?.navigation;
     if (navigation) navigation.onActivate();
@@ -523,7 +631,18 @@ export function PaneTabStrip({
     }
     if (focus) setFocusKey(surfaceKey);
   };
+  const browserTabOf = (tab: RenderTab) =>
+    tab.navigation ? null : browserTabIdFromSurfaceKey(tab.key);
   const close = (tab: RenderTab) => {
+    const browserTabId = browserTabOf(tab);
+    if (browserTabId) {
+      const wrapper = document.getElementById(paneTabId(leaf.id, tab.key))
+        ?.parentElement;
+      if (wrapper?.contains(document.activeElement))
+        closingFocus.current = tab.key;
+      browserCommands.close(browserTabId);
+      return;
+    }
     motion.close(
       tab.key,
       () => {
@@ -571,27 +690,35 @@ export function PaneTabStrip({
         aria-label={tablistLabel}
         className={styles.tabs}
       >
-        {renderedTabs.map((tab) => (
-          <LocalTabButton
-            key={tab.key}
-            minimumWidth={minimums[tab.key]}
-            tab={tab}
-            leaf={ownerBySurface?.[tab.key]?.leaf ?? leaf}
-            tabId={ownerBySurface?.[tab.key]?.tabId ?? tabId}
-            headerLeafId={leaf.id}
-            hasOwner={!ownerBySurface || tab.key in ownerBySurface}
-            active={activeKey === tab.key}
-            focusable={
-              activeKey === tab.key ||
-              (!activeKey &&
-                tabs.find((item) => visibleKeys.includes(item.key))?.key ===
-                  tab.key)
-            }
-            activate={activate}
-            keys={keys}
-            close={close}
-          />
-        ))}
+        {renderedTabs.map((tab) => {
+          const browserTabId = browserTabOf(tab);
+          return (
+            <LocalTabButton
+              key={tab.key}
+              minimumWidth={minimums[tab.key]}
+              tab={tab}
+              leaf={ownerBySurface?.[tab.key]?.leaf ?? leaf}
+              tabId={ownerBySurface?.[tab.key]?.tabId ?? tabId}
+              headerLeafId={leaf.id}
+              hasOwner={!ownerBySurface || tab.key in ownerBySurface}
+              active={activeKey === tab.key}
+              focusable={
+                activeKey === tab.key ||
+                (!activeKey &&
+                  tabs.find((item) => visibleKeys.includes(item.key))?.key ===
+                    tab.key)
+              }
+              activate={activate}
+              keys={keys}
+              close={close}
+              openMenu={
+                browserTabId
+                  ? (x, y) => setTabMenu({ tabId: browserTabId, x, y })
+                  : undefined
+              }
+            />
+          );
+        })}
         {motion.ghosts.map((ghost) => (
           <div
             key={`exit:${ghost.key}`}
@@ -731,6 +858,17 @@ export function PaneTabStrip({
       >
         +{tabs.length}
       </button>
+      <BrowserTabMenu
+        target={tabMenu}
+        commands={browserCommands}
+        onClose={() => setTabMenu(null)}
+        restoreFocus={(browserTabId) =>
+          document
+            .getElementById(paneTabId(leaf.id, `browser:${browserTabId}`))
+            ?.focus()
+        }
+      />
+      <BrowserTabCloseConfirm commands={browserCommands} />
     </div>
   );
 }

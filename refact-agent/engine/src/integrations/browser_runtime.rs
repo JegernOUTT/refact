@@ -1563,8 +1563,14 @@ async fn relaunch_owned_runtime_before_deadline(
         launch_with_lock_recovery_before_deadline(profile_dir, options, previous_pid, deadline)
             .await
             .map_err(|error| format!("Failed to relaunch browser in {mode} mode: {error}"))?;
-    if render_on_demand && project_browser::is_project_owner_id(chat_id) {
-        runtime.enable_project_visibility(app.gcx.shutdown_flag.clone(), wake_visibility_scheduler);
+    if project_browser::is_project_owner_id(chat_id) {
+        if render_on_demand {
+            runtime.enable_project_visibility(
+                app.gcx.shutdown_flag.clone(),
+                wake_visibility_scheduler,
+            );
+        }
+        project_browser::prepare_shell_services(&app, &mut runtime);
     }
     runtime.reattach(chat_id);
     runtime.fence_after_relaunch(RELAUNCH_FENCE);
@@ -1597,8 +1603,12 @@ async fn relaunch_owned_runtime_before_deadline(
     if previous_emitter_active {
         runtime.frame_emitter_active = true;
     }
-    runtimes.insert(runtime_id.clone(), Arc::new(AMutex::new(runtime)));
+    let runtime = Arc::new(AMutex::new(runtime));
+    runtimes.insert(runtime_id.clone(), runtime.clone());
     drop(runtimes);
+    if project_browser::is_project_owner_id(chat_id) {
+        project_browser::start_shell_adoption(&app, &runtime, chat_id).await;
+    }
     if render_on_demand {
         wake_visibility_scheduler();
     }

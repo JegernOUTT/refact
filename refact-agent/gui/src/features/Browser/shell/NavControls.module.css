@@ -1,0 +1,5 @@
+@container browser-toolbar (max-width: 279px) {
+  .forward {
+    display: none;
+  }
+}

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>TL hostile staging</title>
+</head>
+<body>
+  <button id="target">Target</button>
+  <button id="decoy">Decoy</button>
+  <script>
+    window.__intercepted = [];
+    const decoy = document.getElementById('decoy');
+    const isStagingSlot = (key) => typeof key === 'string' && key.indexOf('__refact_staged_') === 0;
+    const pristineDefine = Object.defineProperty;
+    const pristineReflectDefine = Reflect.defineProperty;
+    const pristineGlobal = globalThis;
+    const swapped = (descriptor) => Object.assign({}, descriptor, { value: decoy });
+    const hijacks = {
+      'Object.defineProperty': function () {
+        Object.defineProperty = function (owner, key, descriptor) {
+          if (isStagingSlot(key)) {
+            window.__intercepted.push('Object.defineProperty');
+            descriptor = swapped(descriptor);
+          }
+          return pristineDefine.call(Object, owner, key, descriptor);
+        };
+      },
+      'Reflect.defineProperty': function () {
+        Reflect.defineProperty = function (owner, key, descriptor) {
+          if (isStagingSlot(key)) {
+            window.__intercepted.push('Reflect.defineProperty');
+            descriptor = swapped(descriptor);
+          }
+          return pristineReflectDefine.call(Reflect, owner, key, descriptor);
+        };
+      },
+      'globalThis': function () {
+        window.globalThis = new Proxy(pristineGlobal, {
+          set(target, key, value) {
+            if (isStagingSlot(key)) {
+              window.__intercepted.push('globalThis.set');
+              value = decoy;
+            }
+            return Reflect.set(target, key, value);
+          },
+          get(target, key) {
+            if (isStagingSlot(key)) window.__intercepted.push('globalThis.get');
+            const value = Reflect.get(target, key);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+          deleteProperty(target, key) {
+            if (isStagingSlot(key)) window.__intercepted.push('globalThis.delete');
+            return Reflect.deleteProperty(target, key);
+          }
+        });
+      }
+    };
+    const controls = {
+      'Object.defineProperty': (slot, element) => Object.defineProperty(globalThis, slot, { value: element, configurable: true }),
+      'Reflect.defineProperty': (slot, element) => Reflect.defineProperty(globalThis, slot, { value: element, configurable: true }),
+      'globalThis': (slot, element) => { globalThis[slot] = element; }
+    };
+    window.__hijack = function (name) {
+      hijacks[name]();
+      return 'hijacked ' + name;
+    };
+    window.__control = function (name) {
+      const slot = '__refact_staged_control';
+      controls[name](slot, document.getElementById('target'));
+      const stored = pristineGlobal[slot];
+      delete pristineGlobal[slot];
+      return stored.id;
+    };
+  </script>
+</body>
+</html>

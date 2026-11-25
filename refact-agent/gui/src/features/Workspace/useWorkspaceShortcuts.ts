@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
 import { useAppDispatch, useAppSelector } from "../../hooks";
+import { shortcutKey } from "../Browser/shell/keyRouting";
 import { selectCapabilities, selectHost } from "../Config/configSlice";
 import { openGitLog } from "./GitPanel/gitPanelSlice";
 import { toggleTerminalWorkbench } from "./TerminalPanel/terminalSlice";
@@ -24,9 +25,44 @@ const TEXT_ENTRY_INPUT_TYPES = new Set([
   "tel",
 ]);
 
+/** The browser page declined one of these shortcuts (page-first): run it as if the key reached the workspace. */
+export const WORKSPACE_SHORTCUT_EVENT = "refact:workspace-shortcut";
+
+export type WorkspaceShortcutKey = Pick<
+  KeyboardEvent,
+  "key" | "code" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"
+> & { repeat?: boolean };
+
+type ShortcutInput = WorkspaceShortcutKey &
+  Pick<KeyboardEvent, "defaultPrevented" | "repeat" | "isComposing"> & {
+    target: EventTarget | null;
+    preventDefault: () => void;
+  };
+
+/**
+ * Runs a Workspace shortcut the browser page did not prevent, with the key's own metadata (an auto-repeat
+ * never toggles); returns whether the workspace handled it.
+ */
+export function dispatchWorkspaceShortcut(key: WorkspaceShortcutKey): boolean {
+  const { key: name, code, altKey, ctrlKey, metaKey, shiftKey } = key;
+  return !window.dispatchEvent(
+    new CustomEvent<WorkspaceShortcutKey>(WORKSPACE_SHORTCUT_EVENT, {
+      detail: {
+        key: name,
+        code,
+        altKey,
+        ctrlKey,
+        metaKey,
+        shiftKey,
+        repeat: key.repeat === true,
+      },
+      cancelable: true,
+    }),
+  );
+}
+
 function ownsWorkspaceShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
-  if (target.matches("textarea[data-browser-page-input]")) return false;
   if (target instanceof HTMLElement && target.isContentEditable) return true;
   if (
     target.closest(
@@ -58,7 +94,7 @@ export function useWorkspaceShortcuts() {
       terminal: terminalAvailable,
     } = resolveWorkspaceDockAvailability(host, capabilities, panelsForced);
 
-    const handleKeyDown = (event: KeyboardEvent) => {
+    const handleShortcut = (event: ShortcutInput) => {
       if (
         isGitLogShortcut(event) &&
         gitAvailable &&
@@ -80,7 +116,7 @@ export function useWorkspaceShortcuts() {
         return;
       }
 
-      const key = event.key.toLowerCase();
+      const key = shortcutKey(event);
       if (key === "b") {
         event.preventDefault();
         dispatch(toggleDock());
@@ -111,13 +147,44 @@ export function useWorkspaceShortcuts() {
       dispatch(setDockOpen(true));
     };
 
+    const handleKeyDown = (event: KeyboardEvent) =>
+      handleShortcut({
+        key: event.key,
+        code: event.code,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        defaultPrevented: event.defaultPrevented,
+        repeat: event.repeat,
+        isComposing: event.isComposing,
+        target: event.target,
+        preventDefault: () => event.preventDefault(),
+      });
+    const handleDeclined = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return;
+      const detail = event.detail as WorkspaceShortcutKey;
+      handleShortcut({
+        ...detail,
+        defaultPrevented: false,
+        repeat: detail.repeat === true,
+        isComposing: false,
+        target: null,
+        preventDefault: () => event.preventDefault(),
+      });
+    };
+
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener(WORKSPACE_SHORTCUT_EVENT, handleDeclined);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener(WORKSPACE_SHORTCUT_EVENT, handleDeclined);
+    };
   }, [capabilities, dispatch, focusedChatId, host, panelsForced]);
 }
 
 /** Alt+9 (JetBrains "Git" tool window). Uses `code` so macOS Option works. */
-function isGitLogShortcut(event: KeyboardEvent): boolean {
+function isGitLogShortcut(event: ShortcutInput): boolean {
   return (
     !event.defaultPrevented &&
     !event.repeat &&

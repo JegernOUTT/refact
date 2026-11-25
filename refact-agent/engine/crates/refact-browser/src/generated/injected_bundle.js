@@ -1,4 +1,4 @@
-// @refact-injected-hash 3325c0680592a059e32ce7b6ed1977e5a2ce773bc79be769b3ab06f377ee273d
+// @refact-injected-hash f8872dae9d553be44ecfb030b3c082dc58f864e1f9322b09aa8a8ef59cca9259
 
 var __export = (target, all) => { for (var name in all) target[name] = all[name]; };
 var __toCommonJS = mod => ({ ...mod, __esModule: true });
@@ -329,7 +329,7 @@ var HitTargetController = class {
       return { status: "not_connected" };
     return this.toResult(this.checkHitTarget(hitPoint, targetElement));
   }
-  install(targetElement, action, hitPoint, blockAllEvents = false) {
+  install(targetElement, action, hitPoint, blockAllEvents = false, receipt) {
     if (!(targetElement == null ? void 0 : targetElement.isConnected))
       return { status: "not_connected" };
     if (hitPoint) {
@@ -347,6 +347,7 @@ var HitTargetController = class {
       result: void 0,
       progressed: false,
       terminal: false,
+      receiptSent: false,
       listener: (() => {
       })
     };
@@ -366,7 +367,14 @@ var HitTargetController = class {
           interceptor.progressed = true;
           if (event.type === "mousedown" || event.type === "pointerdown" || event.type === "touchstart")
             interceptor.terminal = false;
-          interceptor.terminal = interceptor.terminal || (action === "hover" ? event.type === "mousemove" : action === "tap" ? event.type === "touchend" || event.type === "pointerup" : action === "dblclick" ? event.type === "dblclick" : ["click", "auxclick", "dblclick", "contextmenu"].includes(event.type));
+          const terminal = action === "hover" ? event.type === "mousemove" : action === "tap" ? event.type === "touchend" || event.type === "pointerup" : action === "dblclick" ? event.type === "dblclick" : ["click", "auxclick", "dblclick", "contextmenu"].includes(event.type);
+          if (terminal && !interceptor.terminal) {
+            interceptor.terminal = true;
+            if (!interceptor.blockAllEvents && receipt && !interceptor.receiptSent) {
+              interceptor.receiptSent = true;
+              receipt();
+            }
+          }
         }
       }
       if (interceptor.blockAllEvents || interceptor.result) {
@@ -471,6 +479,7 @@ var HitTargetController = class {
       "mouseup",
       "pointerdown",
       "pointerup",
+      "pointercancel",
       "click",
       "auxclick",
       "dblclick",
@@ -5250,8 +5259,8 @@ var RefactInjected = class {
   expectHitTarget(element, point) {
     return this.hitTargetController.expectHitTarget(point, element);
   }
-  installHitTargetInterceptor(element, action, point, blockAllEvents = false) {
-    return this.hitTargetController.install(element, action, point, blockAllEvents);
+  installHitTargetInterceptor(element, action, point, blockAllEvents = false, receipt) {
+    return this.hitTargetController.install(element, action, point, blockAllEvents, receipt);
   }
   takeHitTargetInterceptor(id, timeoutMs = 100) {
     return this.hitTargetController.take(id, timeoutMs);

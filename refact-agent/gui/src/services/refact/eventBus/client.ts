@@ -7,11 +7,13 @@ import {
   type ControlRequest,
   type Cursor,
   type DataEnvelope,
+  type FrameAck,
   type Hello,
   type Identity,
   type ProjectionFrame,
   type TopicError,
   type TopicKey,
+  supportsCredits,
   topicKeyId,
 } from "./protocol";
 import { BusTransportError, type BusTransport } from "./transport";
@@ -46,6 +48,11 @@ type Chunk = {
   count: number;
 };
 
+type AckLane = { inFlight: number; newest?: FrameAck };
+
+export const FRAME_CREDITS = 1;
+export const MAX_FRAME_ACKS_IN_FLIGHT = 4;
+export const FRAME_ACK_TIMEOUT_MS = 5_000;
 const RETAINED_CURSOR_LIMIT = 256;
 const CLIENT_SNAPSHOT_BUDGET = MAX_SNAPSHOT_BYTES;
 const CONTROL_TIMEOUT_MS = 10_000;
@@ -84,6 +91,7 @@ export class EventBusClient {
   private pending?: Pending;
   private fresh = new Set<string>();
   private reviewRemounts = new Map<string, number>();
+  private ackLanes = new Map<string, AckLane>();
   private revision = 0;
   private nextRequest = 1;
   private helloGeneration = 0;
@@ -343,6 +351,7 @@ export class EventBusClient {
     this.sourceErrors.clear();
     this.fresh.clear();
     this.reviewRemounts.clear();
+    this.ackLanes = new Map();
   }
 
   private failed(attempt: AbortController, error: unknown) {
@@ -442,6 +451,8 @@ export class EventBusClient {
     }
     if (!this.hello)
       throw new BusProtocolError("Event bus did not start with hello");
+    if (frame.type === "snapshot" || frame.type === "snapshot_end")
+      this.ackFrame(frame, this.hello.connection_id);
     if (frame.subscription_revision < this.revision) return;
     if (frame.subscription_revision > this.revision)
       throw new BusProtocolError(
@@ -645,6 +656,9 @@ export class EventBusClient {
       request.replace = [...ids].map(([id, key]) => ({
         ...key,
         cursor: this.committed.has(id) ? undefined : this.cursors.get(id),
+        ...(this.transport.ack && supportsCredits(key.topic)
+          ? { credits: FRAME_CREDITS }
+          : {}),
       }));
     if (resetTopics.length > 0) request.reset = resetTopics;
     for (const id of resets) this.resetKeys.delete(id);
@@ -674,6 +688,46 @@ export class EventBusClient {
           return;
         this.failed(attempt, error);
       });
+  }
+
+  private ackFrame({ topic, scope, seq }: DataEnvelope, connectionId: string) {
+    if (!this.transport.ack || !supportsCredits(topic)) return;
+    const id = topicKeyId({ topic, scope });
+    const lanes = this.ackLanes;
+    const lane = lanes.get(id) ?? { inFlight: 0 };
+    lanes.set(id, lane);
+    const ack = { connection_id: connectionId, topic, scope, seq };
+    if (lane.inFlight >= MAX_FRAME_ACKS_IN_FLIGHT) lane.newest = ack;
+    else this.sendAck(lanes, id, lane, ack);
+  }
+
+  private sendAck(
+    lanes: Map<string, AckLane>,
+    id: string,
+    lane: AckLane,
+    ack: FrameAck,
+  ) {
+    if (!this.transport.ack) return;
+    lane.inFlight++;
+    const request = new AbortController();
+    const timer = setTimeout(() => {
+      request.abort();
+    }, FRAME_ACK_TIMEOUT_MS);
+    const settle = () => {
+      clearTimeout(timer);
+      lane.inFlight--;
+      const next = lane.newest;
+      lane.newest = undefined;
+      if (next && lanes === this.ackLanes) this.sendAck(lanes, id, lane, next);
+      else if (lane.inFlight === 0 && lanes.get(id) === lane) lanes.delete(id);
+    };
+    let sent: Promise<void>;
+    try {
+      sent = this.transport.ack(ack, request.signal);
+    } catch (error) {
+      sent = Promise.reject(error);
+    }
+    void sent.catch(() => undefined).finally(settle);
   }
 
   private retryDeferred() {

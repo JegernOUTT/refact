@@ -850,6 +850,7 @@ mod tests {
                                 topic: key.topic,
                                 scope: key.scope.clone(),
                                 cursor: None,
+                                credits: None,
                             })
                             .collect(),
                     ),

@@ -1,18 +1,25 @@
 import { addListener } from "@reduxjs/toolkit";
 import { useEffect } from "react";
-import type { RootState } from "../../app/store";
+import type { AppDispatch, RootState } from "../../app/store";
 import { useAppDispatch } from "../../hooks";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
 import {
   browserHintsHandled,
-  openBrowserTabForChat,
   selectBrowserHintHandled,
 } from "../Browser/browserViews";
+import {
+  selectShellHealth,
+  selectShellHealthSince,
+} from "../Browser/shell/browserShellSlice";
+import { BROWSER_SHELL_HEALTHY_AFTER_MS } from "../Browser/shell/useBrowserShellEvents";
+import {
+  placeAgentTab,
+  useFollowAgentDriver,
+} from "../Browser/shell/useFollowAgent";
 import { useProjectBrowserProjection } from "../Browser/useProjectBrowserStatus";
 import { applyChatEvent } from "../Chat/Thread/actions";
 import { selectSnapshotReceivedById } from "../Chat/Thread/selectors";
 import { isValidBrowserTabId } from "./surfaceKey";
-import { selectChatHasBrowserTab } from "./workspaceSlice";
 
 export type ProjectBrowserOpenHint = {
   toolCallId: string;
@@ -77,13 +84,20 @@ const hintNames = (
   return named.length > 0 ? Object.fromEntries(named) : undefined;
 };
 
+const addTypedListener = addListener.withTypes<RootState, AppDispatch>();
+
+const shellEventsHealthy = (state: RootState): boolean =>
+  selectShellHealth(state) === "live" &&
+  Date.now() - selectShellHealthSince(state) >= BROWSER_SHELL_HEALTHY_AFTER_MS;
+
 export function useProjectBrowserAutoOpen() {
   const dispatch = useAppDispatch();
   useProjectBrowserProjection();
+  useFollowAgentDriver();
 
   useEffect(() => {
     const unsubscribe = dispatch(
-      addListener({
+      addTypedListener({
         actionCreator: applyChatEvent,
         effect: ({ payload: event }, api) => {
           const replayed = snapshotBrowserOpenHints(event);
@@ -100,7 +114,7 @@ export function useProjectBrowserAutoOpen() {
           const hint = projectBrowserOpenHint(event);
           if (!hint) return;
           const names = hintNames([hint]);
-          const state = api.getState() as RootState;
+          const state = api.getState();
           if (
             !selectSnapshotReceivedById(state, event.chat_id) ||
             selectBrowserHintHandled(state, event.chat_id, hint.toolCallId)
@@ -116,6 +130,7 @@ export function useProjectBrowserAutoOpen() {
             return;
           }
           const tabId = hint.tabId;
+          const followed = shellEventsHealthy(state);
           api.dispatch(
             browserHintsHandled({
               chatId: event.chat_id,
@@ -123,21 +138,12 @@ export function useProjectBrowserAutoOpen() {
               names,
             }),
           );
-          if (!tabId) return;
-          if (
-            !selectChatHasBrowserTab(
-              api.getState() as RootState,
-              event.chat_id,
-              tabId,
-            )
-          )
-            api.dispatch(
-              openBrowserTabForChat({
-                chatId: event.chat_id,
-                tabId,
-                automatic: true,
-              }),
-            );
+          if (!tabId || followed) return;
+          placeAgentTab(api, {
+            chat_id: event.chat_id,
+            root_chat_id: null,
+            tab_id: tabId,
+          });
         },
       }),
     );

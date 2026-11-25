@@ -1,0 +1,103 @@
+.scrim {
+  position: absolute;
+  inset: 0;
+  z-index: var(--rf-z-popover);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  min-height: 0;
+  padding: var(--rf-space-3);
+  background: var(--rf-scrim);
+}
+
+.panel {
+  composes: scrollbarThin from "../../../components/shared/scrollbar.module.css";
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  width: min(var(--rf-overlay-dialog-w), 100%);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--rf-color-fg);
+  background: var(--rf-bg);
+  border: var(--rf-hairline) solid var(--rf-border-strong);
+  border-block-start: var(--rf-space-2xs) solid var(--rf-color-muted);
+  border-radius: var(--rf-radius-card);
+  box-shadow: var(--rf-elev-overlay);
+}
+
+.panel:focus-visible {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset-inset);
+}
+
+.stack {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.stack:focus {
+  outline: none;
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-3);
+  min-width: 0;
+  padding: var(--rf-panel-pad) var(--rf-panel-pad) 0;
+}
+
+.actions {
+  position: sticky;
+  inset-block-end: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  padding: var(--rf-space-3) var(--rf-panel-pad) var(--rf-panel-pad);
+  background: var(--rf-bg);
+}
+
+.title {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  margin: 0;
+  color: var(--rf-color-fg);
+  font: var(--rf-weight-semibold) var(--rf-text-3) / var(--rf-line-3)
+    var(--rf-font-ui);
+}
+
+.titleIcon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  min-height: var(--rf-line-3);
+}
+
+.titleText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pageText {
+  min-width: 0;
+  margin: 0;
+  padding: var(--rf-space-2) var(--rf-space-3);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--rf-color-fg);
+  background: var(--rf-surface-2);
+  border-inline-start: var(--rf-space-2xs) solid var(--rf-border-strong);
+  border-radius: var(--rf-radius-chip);
+  font: var(--rf-weight-regular) var(--rf-text-3) / var(--rf-line-3)
+    var(--rf-font-ui);
+}

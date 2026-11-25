@@ -19,6 +19,9 @@ pub const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 pub const HEARTBEAT_DEADLINE_MS: u64 = 45_000;
 pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+pub const MAX_CREDITS: u32 = 4;
+pub const MAX_ACK_BYTES: usize = 4 * 1024;
+pub const ACK_TIMEOUT_MS: u64 = 3_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScopeKind {
@@ -45,6 +48,10 @@ macro_rules! catalog {
 
             pub const fn scope_kind(self) -> ScopeKind {
                 match self { $(Self::$variant => ScopeKind::$scope),+ }
+            }
+
+            pub const fn supports_credits(self) -> bool {
+                matches!(self, Self::BrowserFrame)
             }
         }
     };
@@ -329,9 +336,34 @@ pub struct Interest {
     pub scope: Scope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<u32>,
 }
 
 impl Interest {
+    pub fn key(&self) -> TopicKey {
+        TopicKey {
+            topic: self.topic,
+            scope: self.scope.clone(),
+        }
+    }
+
+    pub fn credits_valid(&self) -> bool {
+        self.credits
+            .is_none_or(|n| self.topic.supports_credits() && (1..=MAX_CREDITS).contains(&n))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AckRequest {
+    pub connection_id: String,
+    pub topic: Topic,
+    pub scope: Scope,
+    pub seq: Seq,
+}
+
+impl AckRequest {
     pub fn key(&self) -> TopicKey {
         TopicKey {
             topic: self.topic,

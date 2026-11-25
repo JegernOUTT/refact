@@ -133,11 +133,46 @@ pub struct BrowserWebAuthnCredential {
     pub user_display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LocatorRegex {
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub flags: String,
+}
+
+impl<'de> Deserialize<'de> for LocatorRegex {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            source: String,
+            #[serde(default)]
+            flags: String,
+        }
+
+        struct ObjectOnly;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+            type Value = LocatorRegex;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a regex object {source, flags}")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let fields =
+                    Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(LocatorRegex {
+                    source: fields.source,
+                    flags: fields.flags,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ObjectOnly)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1491,6 +1526,7 @@ pub enum BrowserStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_touch: Option<bool>,
     },
+    ClearViewport,
     SetWindowBounds {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<i32>,
@@ -2014,6 +2050,8 @@ pub enum BrowserStep {
         offset: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<ArtifactReadEncoding>,
     },
 
     AddLocatorHandler {
@@ -2118,6 +2156,12 @@ pub enum RouteHandler {
         #[serde(default, skip_serializing_if = "is_false")]
         body_base64: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactReadEncoding {
+    Base64,
 }
 
 fn default_fulfill_status() -> u16 {
@@ -2288,6 +2332,7 @@ impl BrowserStep {
         "clear_credentials",
         "set_user_verified",
         "set_viewport",
+        "clear_viewport",
         "set_window_bounds",
         "emulate_media",
         "set_locale",
@@ -2536,6 +2581,7 @@ impl BrowserStep {
             &["device_scale_factor", "has_touch", "is_mobile"],
             &[],
         ),
+        ("clear_viewport", &[], &[], &[]),
         (
             "set_window_bounds",
             &[],
@@ -2871,7 +2917,12 @@ impl BrowserStep {
             &[],
         ),
         ("tab_log", &[], &[], &[]),
-        ("read_artifact", &["id"], &["offset", "limit"], &[]),
+        (
+            "read_artifact",
+            &["id"],
+            &["offset", "limit", "encoding"],
+            &[],
+        ),
         (
             "add_locator_handler",
             &["handler", "locator", "name"],
@@ -3268,6 +3319,17 @@ pub struct ExecutionReport {
     pub context: Option<BrowserContextSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<BrowserScreenshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub human_activity: Vec<HumanActivityNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HumanActivityNote {
+    pub tab_id: String,
+    pub kind: String,
+    pub count: usize,
+    pub first_ms: u64,
+    pub last_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -3591,6 +3653,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn locator_regex_is_an_object_never_a_bare_array() {
+        let regex: LocatorRegex =
+            serde_json::from_value(serde_json::json!({"source": "^a$", "flags": "i"})).unwrap();
+        assert_eq!(
+            regex,
+            LocatorRegex {
+                source: "^a$".to_string(),
+                flags: "i".to_string(),
+            }
+        );
+        let bare: LocatorRegex =
+            serde_json::from_value(serde_json::json!({"source": "^a$"})).unwrap();
+        assert_eq!(bare.flags, "");
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            serde_json::json!({"source": "^a$"})
+        );
+        for array in [serde_json::json!(["a"]), serde_json::json!(["a", "b"])] {
+            assert!(
+                serde_json::from_value::<LocatorRegex>(array.clone()).is_err(),
+                "{array} must not be a regex"
+            );
+            assert!(
+                serde_json::from_value::<BrowserExpectedText>(array.clone()).is_err(),
+                "{array} must not be a single expectation"
+            );
+        }
+        let text = |value: &str| BrowserExpectedText::Text(value.to_string());
+        for (array, expected) in [
+            (serde_json::json!(["a"]), vec![text("a")]),
+            (serde_json::json!(["a", "b"]), vec![text("a"), text("b")]),
+            (
+                serde_json::json!(["a", {"source": "b"}]),
+                vec![
+                    text("a"),
+                    BrowserExpectedText::Regex(LocatorRegex {
+                        source: "b".to_string(),
+                        flags: String::new(),
+                    }),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<BrowserExpectedTextOrList>(array).unwrap(),
+                BrowserExpectedTextOrList::Many(expected)
+            );
+        }
+    }
+
+    #[test]
     fn tab_names_are_trimmed_bounded_and_free_of_control_characters() {
         assert_eq!(validate_tab_name("  docs  ").unwrap(), "docs");
         assert_eq!(validate_tab_name(&"é".repeat(64)).unwrap(), "é".repeat(64));
@@ -3821,6 +3933,7 @@ mod tests {
                 is_mobile: Some(true),
                 has_touch: Some(true),
             },
+            BrowserStep::ClearViewport,
             BrowserStep::SetWindowBounds {
                 x: Some(40),
                 y: Some(60),
@@ -4229,6 +4342,7 @@ mod tests {
                 id: "session-owned-report".to_string(),
                 offset: Some(0),
                 limit: Some(8192),
+                encoding: Some(ArtifactReadEncoding::Base64),
             },
             BrowserStep::AddLocatorHandler {
                 name: "overlay".to_string(),
@@ -5222,6 +5336,7 @@ mod tests {
             intercepted_requests: vec![],
             context: None,
             screenshot: None,
+            human_activity: vec![],
         };
         let json = serde_json::to_value(&report).unwrap();
         assert!(json["ok"].as_bool().unwrap());

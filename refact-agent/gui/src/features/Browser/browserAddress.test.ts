@@ -12,6 +12,8 @@ describe("browser address", () => {
     ["192.168.1.2", "http://192.168.1.2/"],
     ["https://localhost", "https://localhost/"],
     ["https://münchen.example/", "https://xn--mnchen-3ya.example/"],
+    ["münchen.example/a", "https://xn--mnchen-3ya.example/a"],
+    ["view-source:https://example.test", "view-source:https://example.test/"],
     ["http://example.test", "http://example.test/"],
     ["about:blank", "about:blank"],
   ])("normalizes %s", (draft, expected) =>

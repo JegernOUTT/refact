@@ -247,6 +247,25 @@ describe("BrowserSettingsSection", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("saves browsing-history opt-out without changing other settings", async () => {
+    const { user } = renderSettings();
+    const history = screen.getByRole("switch", {
+      name: "Save browsing history",
+    });
+    expect(history).toBeChecked();
+    await user.click(history);
+    expect(history).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.any(URL),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ history_enabled: false }),
+      }),
+    );
+  });
+
   it("renders a backend validation error", async () => {
     fetchMock.mockResolvedValueOnce(
       Response.json({ detail: "Idle timeout is invalid" }, { status: 400 }),

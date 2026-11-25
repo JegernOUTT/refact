@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Find slots fixture</title>
+  <style>body { margin: 8px; font: 16px sans-serif; }</style>
+</head>
+<body>
+  <div id="a"><span>slotted needle</span><em slot="named">named needle</em></div>
+  <div id="b"></div>
+  <div id="c"><u>orphan needle</u></div>
+  <div id="d"></div>
+  <script>
+    document.getElementById("a").attachShadow({ mode: "open" }).innerHTML =
+      '<section><slot></slot><slot name="named"><b>fallback needle A</b></slot></section>';
+    document.getElementById("b").attachShadow({ mode: "open" }).innerHTML =
+      '<slot name="x"><b>fallback needle B</b></slot>';
+    document.getElementById("c").attachShadow({ mode: "open" }).innerHTML =
+      '<slot name="only-named"></slot>';
+    const outer = document.getElementById("d").attachShadow({ mode: "open" });
+    outer.innerHTML = '<p>outer needle</p><div id="inner"></div>';
+    outer.getElementById("inner").attachShadow({ mode: "open" }).innerHTML = "<p>inner needle</p>";
+  </script>
+</body>
+</html>

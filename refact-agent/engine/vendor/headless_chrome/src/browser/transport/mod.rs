@@ -53,7 +53,19 @@ enum ListenerId {
     Browser,
 }
 
-type Listeners = Arc<Mutex<HashMap<ListenerId, Sender<Event>>>>;
+#[derive(Debug)]
+pub(crate) struct TargetEvent {
+    pub(crate) session_id: Option<String>,
+    pub(crate) event: Event,
+}
+
+#[derive(Debug)]
+enum Listener {
+    Legacy(Sender<Event>),
+    Routed(Sender<TargetEvent>),
+}
+
+type Listeners = Arc<Mutex<HashMap<ListenerId, Listener>>>;
 
 #[derive(Debug)]
 pub struct Transport {
@@ -81,11 +93,16 @@ pub struct CommandTimeout {
     pub effect_unknown: bool,
 }
 
-thread_local! { static COMMAND_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) }; }
+thread_local! {
+    static COMMAND_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static OUTER_COMMAND_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LOCAL_COMMAND_DEADLINE: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Request-scoped deadline for synchronous CDP work on this thread. Nested guards only shorten it.
 pub struct CommandDeadlineGuard {
     previous: Option<Instant>,
+    previous_local: bool,
     _not_send: PhantomData<Rc<()>>,
 }
 impl CommandDeadlineGuard {
@@ -97,16 +114,64 @@ impl CommandDeadlineGuard {
     pub fn new(deadline: Instant) -> Self {
         let previous = COMMAND_DEADLINE
             .with(|d| d.replace(Some(d.get().map_or(deadline, |p| p.min(deadline)))));
+        if previous.is_none() {
+            OUTER_COMMAND_DEADLINE.with(|outer| outer.set(Some(deadline)));
+        }
+        let previous_local = LOCAL_COMMAND_DEADLINE.with(Cell::get);
         Self {
             previous,
+            previous_local,
             _not_send: PhantomData,
         }
+    }
+
+    pub fn local(deadline: Instant) -> Self {
+        let guard = Self::new(deadline);
+        if guard.previous.is_none() {
+            LOCAL_COMMAND_DEADLINE.with(|local| local.set(true));
+        }
+        guard
+    }
+
+    pub fn deadline_is_local() -> bool {
+        LOCAL_COMMAND_DEADLINE.with(Cell::get)
+            || matches!(
+                (Self::current_deadline(), OUTER_COMMAND_DEADLINE.with(Cell::get)),
+                (Some(effective), Some(outer)) if effective < outer
+            )
     }
 }
 impl Drop for CommandDeadlineGuard {
     fn drop(&mut self) {
         COMMAND_DEADLINE.with(|d| d.set(self.previous));
+        LOCAL_COMMAND_DEADLINE.with(|local| local.set(self.previous_local));
+        if self.previous.is_none() {
+            OUTER_COMMAND_DEADLINE.with(|outer| outer.set(None));
+        }
     }
+}
+
+thread_local! { static TRANSPORT_FAILURES: Cell<u64> = const { Cell::new(0) }; }
+
+/// Outer command timeouts and closed connections witnessed on this thread.
+pub fn transport_failures_on_this_thread() -> u64 {
+    TRANSPORT_FAILURES.with(Cell::get)
+}
+
+fn scoped_command_deadline(default_deadline: Instant) -> (Instant, bool) {
+    match CommandDeadlineGuard::current_deadline() {
+        Some(guard) if guard < default_deadline => {
+            (guard, CommandDeadlineGuard::deadline_is_local())
+        }
+        _ => (default_deadline, false),
+    }
+}
+
+fn attribute_transport_failure(error: anyhow::Error, local: bool) -> anyhow::Error {
+    if error.is::<ConnectionClosed>() || (error.is::<CommandTimeout>() && !local) {
+        TRANSPORT_FAILURES.with(|count| count.set(count.get().saturating_add(1)));
+    }
+    error
 }
 
 struct PendingResponse {
@@ -191,6 +256,7 @@ pub struct PendingTargetCall<C: Method> {
     outer: TargetReply<<Target::SendMessageToTarget as Method>::ReturnObject>,
     inner: TargetReply<C::ReturnObject>,
     deadline: Instant,
+    local: bool,
 }
 
 #[must_use]
@@ -203,7 +269,7 @@ impl<C: Method> PendingTargetCall<C> {
     /// A rejection settles immediately. Success requires both replies, in either order.
     pub fn poll(mut self) -> TargetCallPoll<C> {
         if let Err(error) = self.outer.poll().and_then(|()| self.inner.poll()) {
-            return TargetCallPoll::Settled(Err(error));
+            return TargetCallPoll::Settled(Err(attribute_transport_failure(error, self.local)));
         }
         if matches!(self.outer, TargetReply::Confirmed(_))
             && matches!(self.inner, TargetReply::Confirmed(_))
@@ -214,10 +280,13 @@ impl<C: Method> PendingTargetCall<C> {
     }
 
     pub fn wait(self) -> Result<C::ReturnObject> {
-        let deadline = CommandDeadlineGuard::current_deadline()
-            .map_or(self.deadline, |current| self.deadline.min(current));
-        self.outer.wait(deadline, C::NAME)?;
-        self.inner.wait(deadline, C::NAME)
+        let (deadline, tighter_local) = scoped_command_deadline(self.deadline);
+        let local = tighter_local || (deadline == self.deadline && self.local);
+        let inner = self.inner;
+        self.outer
+            .wait(deadline, C::NAME)
+            .and_then(|_| inner.wait(deadline, C::NAME))
+            .map_err(|error| attribute_transport_failure(error, local))
     }
 }
 
@@ -415,15 +484,13 @@ impl Transport {
     where
         C: Method + serde::Serialize,
     {
-        self.call_method_with_deadline(method, destination, self.command_deadline())
+        let (deadline, local) = self.command_deadline();
+        self.call_method_until(method, destination, deadline, local)
     }
 
-    fn command_deadline(&self) -> Instant {
+    fn command_deadline(&self) -> (Instant, bool) {
         let default_deadline = Instant::now() + *self.command_timeout.lock().unwrap();
-        COMMAND_DEADLINE.with(|d| {
-            d.get()
-                .map_or(default_deadline, |r| r.min(default_deadline))
-        })
+        scoped_command_deadline(default_deadline)
     }
 
     pub fn set_default_command_timeout(&self, timeout: Duration) -> Result<()> {
@@ -507,17 +574,38 @@ impl Transport {
     where
         C: Method + serde::Serialize,
     {
+        let (cutoff, local) = self.command_deadline();
+        self.call_method_until(
+            method,
+            destination,
+            deadline.min(cutoff),
+            local && cutoff <= deadline,
+        )
+    }
+
+    fn call_method_until<C>(
+        &self,
+        method: C,
+        destination: MethodDestination,
+        deadline: Instant,
+        local: bool,
+    ) -> Result<C::ReturnObject>
+    where
+        C: Method + serde::Serialize,
+    {
         let _profile = ProfileCommand::new(C::NAME);
         let call_id = self.unique_call_id();
         let message_text = serde_json::to_string(&method.to_method_call(call_id))?;
-        let response = self.call_serialized(
-            call_id,
-            message_text,
-            destination,
-            deadline,
-            C::NAME,
-            C::NAME,
-        )?;
+        let response = self
+            .call_serialized(
+                call_id,
+                message_text,
+                destination,
+                deadline,
+                C::NAME,
+                C::NAME,
+            )
+            .map_err(|error| attribute_transport_failure(error, local))?;
         parse_response::<C::ReturnObject>(response)
     }
 
@@ -530,7 +618,7 @@ impl Transport {
         session: Option<&str>,
     ) -> Result<serde_json::Value> {
         let _profile = ProfileCommand::new(method);
-        let deadline = self.command_deadline();
+        let (deadline, local) = self.command_deadline();
         let call_id = self.unique_call_id();
         let mut frame = serde_json::json!({"id": call_id, "method": method});
         if !params.is_null() {
@@ -539,14 +627,16 @@ impl Transport {
         if let Some(session) = session {
             frame["sessionId"] = serde_json::Value::String(session.to_owned());
         }
-        let response = self.call_serialized(
-            call_id,
-            serde_json::to_string(&frame)?,
-            MethodDestination::Browser,
-            deadline,
-            "raw CDP",
-            method,
-        )?;
+        let response = self
+            .call_serialized(
+                call_id,
+                serde_json::to_string(&frame)?,
+                MethodDestination::Browser,
+                deadline,
+                "raw CDP",
+                method,
+            )
+            .map_err(|error| attribute_transport_failure(error, local))?;
         if let Some(error) = response.error {
             return Err(error.into());
         }
@@ -581,7 +671,7 @@ impl Transport {
             self.note_command_dispatch(dispatch_method);
             match destination {
                 MethodDestination::Target(session_id) => {
-                    self.call_method_with_deadline(
+                    self.call_method_until(
                         Target::SendMessageToTarget {
                             target_id: None,
                             session_id: Some(session_id.0),
@@ -589,6 +679,8 @@ impl Transport {
                         },
                         MethodDestination::Browser,
                         deadline,
+                        CommandDeadlineGuard::deadline_is_local()
+                            && CommandDeadlineGuard::current_deadline() == Some(deadline),
                     )?;
                 }
                 MethodDestination::Browser => self
@@ -644,7 +736,22 @@ impl Transport {
     where
         C: Method + serde::Serialize,
     {
-        let deadline = self.command_deadline();
+        let (deadline, local) = self.command_deadline();
+        self.dispatch_on_target(session_id, method, deadline, local, wake)
+            .map_err(|error| attribute_transport_failure(error, local))
+    }
+
+    fn dispatch_on_target<C>(
+        &self,
+        session_id: &SessionId,
+        method: C,
+        deadline: Instant,
+        local: bool,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<PendingTargetCall<C>>
+    where
+        C: Method + serde::Serialize,
+    {
         let _profile = ProfileCommand::new(C::NAME);
         if !self.open.load(Ordering::SeqCst) {
             return Err(ConnectionClosed {}.into());
@@ -692,6 +799,7 @@ impl Transport {
             outer: TargetReply::Pending(outer),
             inner: TargetReply::Pending(inner),
             deadline,
+            local,
         })
     }
 
@@ -718,7 +826,7 @@ impl Transport {
         let (events_tx, events_rx) = mpsc::channel();
 
         let mut listeners = self.listeners.lock().unwrap();
-        listeners.insert(ListenerId::Browser, events_tx);
+        listeners.insert(ListenerId::Browser, Listener::Legacy(events_tx));
 
         events_rx
     }
@@ -727,9 +835,51 @@ impl Transport {
         let (events_tx, events_rx) = mpsc::channel();
 
         let mut listeners = self.listeners.lock().unwrap();
-        listeners.insert(ListenerId::SessionId(session_id), events_tx);
+        listeners.insert(
+            ListenerId::SessionId(session_id),
+            Listener::Legacy(events_tx),
+        );
 
         events_rx
+    }
+
+    pub(crate) fn listen_to_routed_target_events(
+        &self,
+        session_id: SessionId,
+    ) -> Receiver<TargetEvent> {
+        let (tx, rx) = mpsc::channel();
+        self.listeners
+            .lock()
+            .unwrap()
+            .insert(ListenerId::SessionId(session_id), Listener::Routed(tx));
+        rx
+    }
+
+    pub(crate) fn call_method_on_child<C>(
+        &self,
+        parent: SessionId,
+        child: &str,
+        method: C,
+    ) -> Result<C::ReturnObject>
+    where
+        C: Method + serde::Serialize,
+    {
+        let _profile = ProfileCommand::new(C::NAME);
+        let (deadline, local) = self.command_deadline();
+        let call_id = self.unique_call_id();
+        let mut frame = serde_json::to_value(method.to_method_call(call_id))?;
+        frame["sessionId"] = serde_json::Value::String(child.to_owned());
+        let response = self
+            .call_serialized(
+                call_id,
+                serde_json::to_string(&frame)?,
+                MethodDestination::Target(parent),
+                deadline,
+                C::NAME,
+                C::NAME,
+            )
+            .map_err(|error| attribute_transport_failure(error, local))?;
+        parse_response::<C::ReturnObject>(response)
     }
 
     pub fn shutdown(&self) {
@@ -798,6 +948,9 @@ impl Transport {
                             }
                         }
 
+                        Message::SessionEvent {
+                            ..
+                        } => {}
                         Message::Event(browser_event) => match browser_event {
                             Event::ReceivedMessageFromTarget(target_message_event) => {
                                 let session_id = target_message_event.params.session_id.into();
@@ -806,13 +959,37 @@ impl Transport {
                                 let msg_res = parse_raw_message(&raw_message);
                                 match msg_res {
                                     Ok(target_message) => match target_message {
-                                        Message::Event(target_event) => {
-                                            if let Some(tx) = listeners
+                                        Message::Event(event) => {
+                                            match listeners
                                                 .lock()
                                                 .unwrap()
                                                 .get(&ListenerId::SessionId(session_id))
                                             {
-                                                let _ = tx.send(target_event);
+                                                Some(Listener::Legacy(tx)) => {
+                                                    let _ = tx.send(event);
+                                                }
+                                                Some(Listener::Routed(tx)) => {
+                                                    let _ = tx.send(TargetEvent {
+                                                        session_id: None,
+                                                        event,
+                                                    });
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                        Message::SessionEvent {
+                                            session_id: child,
+                                            event,
+                                        } => {
+                                            if let Some(Listener::Routed(tx)) = listeners
+                                                .lock()
+                                                .unwrap()
+                                                .get(&ListenerId::SessionId(session_id))
+                                            {
+                                                let _ = tx.send(TargetEvent {
+                                                    session_id: Some(child),
+                                                    event,
+                                                });
                                             }
                                         }
 
@@ -838,7 +1015,9 @@ impl Transport {
 
                             _ => {
                                 let mut listeners = listeners.lock().unwrap();
-                                if let Some(tx) = listeners.get(&ListenerId::Browser) {
+                                if let Some(Listener::Legacy(tx)) =
+                                    listeners.get(&ListenerId::Browser)
+                                {
                                     if tx.send(browser_event).is_err() {
                                         warn!(
                                             "Browser event listener disconnected; retiring listener, not shared CDP transport"
@@ -1173,6 +1352,94 @@ mod deadline_tests {
     }
 
     #[test]
+    fn transport_failures_are_witnessed_on_the_calling_thread_only() {
+        let (release, wait) = mpsc::channel();
+        let (transport, server) = fixture(move |mut ws| {
+            let first = read_call(&mut ws);
+            wait.recv().unwrap();
+            reply(&mut ws, &first["id"]);
+            let second = read_call(&mut ws);
+            send_json(
+                &mut ws,
+                json!({"id": second["id"], "error": {
+                    "code": -32000,
+                    "message": "Unable to make method calls because underlying connection is closed"
+                }}),
+            );
+            let _ = ws.read();
+        });
+        transport
+            .set_default_command_timeout(Duration::from_millis(80))
+            .unwrap();
+        let before = transport_failures_on_this_thread();
+        assert_timeout(
+            transport
+                .call_method_on_browser(GetVersion(None))
+                .unwrap_err(),
+        );
+        assert_eq!(transport_failures_on_this_thread(), before + 1);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert_eq!(transport_failures_on_this_thread(), 0))
+                .join()
+                .unwrap();
+        });
+        release.send(()).unwrap();
+        transport
+            .set_default_command_timeout(Duration::from_secs(2))
+            .unwrap();
+        let quoted = transport
+            .call_method_on_browser(GetVersion(None))
+            .unwrap_err();
+        assert!(quoted.is::<crate::types::RemoteError>(), "{quoted:#}");
+        assert_eq!(
+            transport_failures_on_this_thread(),
+            before + 1,
+            "an answer that only quotes a transport failure is not one"
+        );
+        transport.shutdown();
+        let closed = transport
+            .call_method_on_browser(GetVersion(None))
+            .unwrap_err();
+        assert!(closed.is::<ConnectionClosed>(), "{closed:#}");
+        assert_eq!(transport_failures_on_this_thread(), before + 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn local_timeout_does_not_witness_transport_loss() {
+        let start = transport_failures_on_this_thread();
+        let timeout = || {
+            anyhow::Error::new(CommandTimeout {
+                method: "Page.navigate",
+                effect_unknown: true,
+            })
+        };
+        let now = Instant::now();
+        let _request = CommandDeadlineGuard::new(now + Duration::from_secs(2));
+        {
+            let _local = CommandDeadlineGuard::new(now + Duration::from_secs(1));
+            let (_, local) = scoped_command_deadline(now + Duration::from_secs(4));
+            let _ = attribute_transport_failure(timeout(), local);
+            assert_eq!(transport_failures_on_this_thread(), start);
+            let _ = attribute_transport_failure(ConnectionClosed {}.into(), true);
+            assert_eq!(transport_failures_on_this_thread(), start + 1);
+            let cutoff = now + Duration::from_millis(500);
+            let (effective, local) = scoped_command_deadline(cutoff);
+            assert_eq!(effective, cutoff);
+            assert!(!local);
+            let _ = attribute_transport_failure(timeout(), local);
+            assert_eq!(transport_failures_on_this_thread(), start + 2);
+        }
+        {
+            let _later = CommandDeadlineGuard::new(now + Duration::from_secs(3));
+            let (_, local) = scoped_command_deadline(now + Duration::from_secs(4));
+            let _ = attribute_transport_failure(timeout(), local);
+            assert_eq!(transport_failures_on_this_thread(), start + 3);
+        }
+    }
+
+    #[test]
     fn missing_response_cleanup_and_late_reply_keep_socket_healthy() {
         let (release, wait) = mpsc::channel();
         let (transport, server) = fixture(move |mut ws| {
@@ -1258,6 +1525,7 @@ mod deadline_tests {
             outer: TargetReply::Pending(PendingResponse::new(registry, 1)),
             inner: TargetReply::Pending(PendingResponse::new(registry, 2)),
             deadline: Instant::now(),
+            local: false,
         }
     }
 

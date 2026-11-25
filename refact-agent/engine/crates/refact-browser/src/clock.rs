@@ -266,152 +266,133 @@ pub fn current_wall_ms() -> i64 {
 }
 
 #[derive(Default)]
-struct TabClockScripts {
-    bootstrap: Page::ScriptIdentifier,
+struct TabClock {
+    state: ClockState,
+    bootstrap: Option<Page::ScriptIdentifier>,
     replay: Option<Page::ScriptIdentifier>,
+    replay_log: Vec<String>,
 }
 
 #[derive(Default)]
 pub struct ClockManager {
-    state: ClockState,
-    installed: bool,
-    replay_log: Vec<String>,
-    tab_scripts: HashMap<String, TabClockScripts>,
+    tabs: HashMap<String, TabClock>,
 }
 
 impl ClockManager {
-    pub fn state(&self) -> ClockState {
-        self.state
-    }
-
     pub fn is_installed(&self) -> bool {
-        self.state.installed
+        !self.tabs.is_empty()
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.state.paused
-    }
-
-    pub fn run(&mut self, tabs: &[Arc<Tab>], op: ClockOp, at_ms: i64) -> Result<(), String> {
-        self.state.validate(&op)?;
-        if tabs.is_empty() {
-            return Err(format!(
+    pub fn run(
+        &mut self,
+        tab: Option<&Tab>,
+        op: ClockOp,
+        at_ms: i64,
+    ) -> Result<ClockState, String> {
+        let state = tab
+            .and_then(|tab| self.tabs.get(tab.get_target_id()))
+            .map(|clock| clock.state)
+            .unwrap_or_default();
+        state.validate(&op)?;
+        let tab = tab.ok_or_else(|| {
+            format!(
                 "{} requires an open tab in the browser session",
                 op.action_name()
-            ));
+            )
+        })?;
+        if let Some(clock) = self.tabs.get_mut(tab.get_target_id()) {
+            Self::run_operation(clock, tab, op, at_ms)?;
+            return Ok(clock.state);
         }
-        self.ensure_bootstrap(tabs)?;
-        self.replay_log.push(clock_log_script(&op, at_ms));
-        self.refresh_replay_script(tabs)?;
-        let call = clock_call_script(&op);
-        for tab in tabs {
-            evaluate_main_world(tab, &call)?;
+        let bootstrap = add_init_script(tab, CLOCK_SOURCE)?;
+        let mut clock = TabClock {
+            bootstrap: Some(bootstrap.clone()),
+            ..Default::default()
+        };
+        let result = evaluate_main_world(tab, CLOCK_SOURCE)
+            .and_then(|()| Self::run_operation(&mut clock, tab, op, at_ms));
+        if let Err(error) = result {
+            if let Err(cleanup) = remove_init_script(tab, &bootstrap) {
+                return Err(format!(
+                    "{error}; clock bootstrap cleanup failed: {cleanup}"
+                ));
+            }
+            return Err(error);
         }
-        self.state.apply(&op);
+        let state = clock.state;
+        self.tabs.insert(tab.get_target_id().clone(), clock);
+        Ok(state)
+    }
+
+    fn run_operation(
+        clock: &mut TabClock,
+        tab: &Tab,
+        op: ClockOp,
+        at_ms: i64,
+    ) -> Result<(), String> {
+        let log = clock_log_script(&op, at_ms);
+        let source = clock
+            .replay_log
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(log.as_str()))
+            .collect::<Vec<_>>()
+            .join(";\n");
+        let replay = add_init_script(tab, &source)?;
+        if let Err(error) = evaluate_main_world(tab, &clock_call_script(&op)) {
+            if let Err(cleanup) = remove_init_script(tab, &replay) {
+                return Err(format!("{error}; clock replay cleanup failed: {cleanup}"));
+            }
+            return Err(error);
+        }
+        clock.state.apply(&op);
+        clock.replay_log.push(log);
+        if let Some(stale) = clock.replay.replace(replay) {
+            remove_init_script(tab, &stale)?;
+        }
         Ok(())
     }
 
-    pub fn apply_to_tab(&mut self, tab: &Tab) -> Result<(), String> {
-        if !self.installed {
-            return Ok(());
-        }
-        let target_id = tab.get_target_id().to_string();
-        if self.tab_scripts.contains_key(&target_id) {
-            return Ok(());
-        }
-        let bootstrap = add_init_script(tab, CLOCK_SOURCE)?;
-        evaluate_main_world(tab, CLOCK_SOURCE)?;
-        let replay = match self.replay_source() {
-            Some(source) => {
-                let identifier = add_init_script(tab, &source)?;
-                evaluate_main_world(tab, &source)?;
-                Some(identifier)
-            }
-            None => None,
-        };
-        self.tab_scripts.insert(
-            target_id,
-            TabClockScripts {
-                bootstrap,
-                replay,
-            },
-        );
-        Ok(())
+    pub fn remove_tab(&mut self, target: &str) {
+        self.tabs.remove(target);
+    }
+
+    pub fn retain_tabs(&mut self, live: &std::collections::BTreeSet<String>) {
+        self.tabs.retain(|target, _| live.contains(target));
     }
 
     pub fn reset(&mut self, tabs: &[Arc<Tab>]) -> Result<bool, String> {
-        if !self.installed {
-            self.tab_scripts.clear();
-            self.state = ClockState::default();
-            return Ok(false);
-        }
-        let uninstall = clock_uninstall_script();
         let mut first_error = None;
+        let mut cleared = false;
         for tab in tabs {
-            if let Some(scripts) = self.tab_scripts.get(tab.get_target_id()) {
-                for identifier in std::iter::once(&scripts.bootstrap).chain(scripts.replay.iter()) {
-                    if let Err(error) = remove_init_script(tab, identifier) {
-                        first_error.get_or_insert(error);
+            let Some(clock) = self.tabs.get_mut(tab.get_target_id()) else {
+                continue;
+            };
+            let result = (|| {
+                for slot in [&mut clock.bootstrap, &mut clock.replay] {
+                    if let Some(id) = slot.as_ref() {
+                        remove_init_script(tab, id)?;
+                        *slot = None;
                     }
                 }
-            }
-            if let Err(error) = evaluate_main_world(tab, &uninstall) {
-                first_error.get_or_insert(error);
+                evaluate_main_world(tab, &clock_uninstall_script())
+            })();
+            match result {
+                Ok(()) => {
+                    self.tabs.remove(tab.get_target_id());
+                    cleared = true;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        self.installed = false;
-        self.replay_log.clear();
-        self.tab_scripts.clear();
-        self.state = ClockState::default();
         match first_error {
             Some(error) => Err(error),
-            None => Ok(true),
+            None => Ok(cleared),
         }
-    }
-
-    fn ensure_bootstrap(&mut self, tabs: &[Arc<Tab>]) -> Result<(), String> {
-        if self.installed {
-            return Ok(());
-        }
-        for tab in tabs {
-            let bootstrap = add_init_script(tab, CLOCK_SOURCE)?;
-            evaluate_main_world(tab, CLOCK_SOURCE)?;
-            self.tab_scripts.insert(
-                tab.get_target_id().to_string(),
-                TabClockScripts {
-                    bootstrap,
-                    replay: None,
-                },
-            );
-        }
-        self.installed = true;
-        Ok(())
-    }
-
-    fn refresh_replay_script(&mut self, tabs: &[Arc<Tab>]) -> Result<(), String> {
-        let Some(source) = self.replay_source() else {
-            return Ok(());
-        };
-        for tab in tabs {
-            let identifier = add_init_script(tab, &source)?;
-            let stale = self
-                .tab_scripts
-                .entry(tab.get_target_id().to_string())
-                .or_default()
-                .replay
-                .replace(identifier);
-            if let Some(stale) = stale {
-                remove_init_script(tab, &stale)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn replay_source(&self) -> Option<String> {
-        (!self.replay_log.is_empty()).then(|| self.replay_log.join(";\n"))
     }
 }
-
 pub fn clock_init_script(source: &str) -> Page::AddScriptToEvaluateOnNewDocument {
     Page::AddScriptToEvaluateOnNewDocument {
         source: source.to_string(),
@@ -657,7 +638,7 @@ mod tests {
         let mut manager = ClockManager::default();
         let error = manager
             .run(
-                &[],
+                None,
                 ClockOp::FastForward {
                     ticks_ms: 1000,
                 },
@@ -673,7 +654,7 @@ mod tests {
         let mut manager = ClockManager::default();
         let error = manager
             .run(
-                &[],
+                None,
                 ClockOp::Install {
                     time_ms: 0,
                 },

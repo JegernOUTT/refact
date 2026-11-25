@@ -413,8 +413,9 @@ export class RefactInjected {
     action: HitTargetAction,
     point: HitTargetPoint | undefined,
     blockAllEvents = false,
+    receipt?: () => void,
   ): Readonly<{ status: 'installed'; id: number }> | HitTargetResult {
-    return this.hitTargetController.install(element, action, point, blockAllEvents);
+    return this.hitTargetController.install(element, action, point, blockAllEvents, receipt);
   }
 
   takeHitTargetInterceptor(id: number, timeoutMs = 100): Promise<HitTargetResult> {

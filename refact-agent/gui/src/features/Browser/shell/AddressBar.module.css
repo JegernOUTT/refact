@@ -1,0 +1,84 @@
+.address {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-1);
+  min-width: 0;
+}
+
+.field {
+  position: relative;
+  display: grid;
+  flex: 1 1 0;
+  min-width: 0;
+  height: var(--rf-control-h);
+  padding-inline: var(--rf-space-2);
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-1);
+}
+
+.field:focus-within {
+  outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
+  outline-offset: var(--rf-focus-ring-offset);
+}
+
+.field[data-preview] .input {
+  opacity: 0;
+}
+
+.preview {
+  position: absolute;
+  display: flex;
+  inset-inline: var(--rf-space-2);
+  align-self: center;
+  min-width: 0;
+  pointer-events: none;
+  color: var(--rf-color-muted);
+}
+
+.preview strong {
+  color: var(--rf-color-fg);
+  font-weight: var(--rf-weight-semibold);
+}
+
+.previewHost {
+  min-width: 0;
+  overflow: hidden;
+  direction: rtl;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.previewSuffix {
+  flex: 1 100 auto;
+  min-width: 0;
+}
+
+.error {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-end: 0;
+  z-index: var(--rf-z-popover);
+  padding: var(--rf-space-1) var(--rf-space-2);
+  color: var(--rf-color-danger);
+  background: var(--rf-surface-overlay);
+  border-radius: var(--rf-radius-chip);
+  box-shadow: var(--rf-elev-overlay);
+}
+
+.suggestion,
+.suggestionMeta {
+  display: grid;
+  min-width: 0;
+}
+
+.suggestionMeta {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+  line-height: var(--rf-line-1);
+}
+
+.trailing {
+  display: flex;
+  min-width: 0;
+}

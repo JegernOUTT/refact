@@ -211,6 +211,7 @@ pub(crate) mod test_support {
                     topic: *topic,
                     scope: Scope::project(project),
                     cursor: None,
+                    credits: None,
                 })
                 .collect();
             self.replace(gcx, replace)
@@ -228,6 +229,7 @@ pub(crate) mod test_support {
                     topic,
                     scope: Scope::project(project_id(gcx)),
                     cursor: Some(cursor),
+                    credits: None,
                 }],
             )
         }

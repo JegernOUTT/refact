@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, HeaderValue, Response, StatusCode};
 use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
 use headless_chrome::browser::transport::{
-    CommandTimeout, ConnectionClosed, PendingTargetCall, TargetCallPoll,
+    CommandDeadlineGuard, CommandTimeout, ConnectionClosed, PendingTargetCall, TargetCallPoll,
 };
 use headless_chrome::protocol::cdp::{types::Method, Input, Page};
 use hyper::Body;
@@ -30,9 +31,12 @@ use crate::integrations::browser_runtime::project_browser::{
 };
 use crate::integrations::browser_runtime::BrowserRuntime;
 use refact_browser::changes::{self, BrowserChange};
+use refact_browser::shell::events::{AgentAccess, CloseReason, Initiator};
+use refact_browser::shell::journal::HumanActivityKind;
+use refact_browser::shell::tab_state::{self, Transition};
 use refact_browser::tab_gate::{
-    gate_use_label, GateUse, InputAcknowledgment, InputHealth, InputReason, InputReply, InputState,
-    TabGate, TabGateGuard,
+    gate_use_label, CaptureState, GateUse, InputAcknowledgment, InputHealth, InputReason,
+    InputReply, InputState, TabGate, TabGateGuard,
 };
 use refact_browser::visibility::{LeaseKind, VisibilityLease, ADMISSION_BUDGET};
 use refact_browser::{
@@ -44,13 +48,26 @@ use refact_runtime_api::event_bus::browser_payloads::{
     BrowserStatusPayload, BrowserTabStatus, BrowserViewportSize,
 };
 
+pub(crate) mod adoption;
 pub(crate) mod frames;
+#[cfg(test)]
+mod input_activity_tests;
+#[cfg(test)]
+mod route_guard_tests;
+pub(crate) mod shell;
+mod status_cache;
+#[cfg(test)]
+mod tool_viewport_tests;
+#[cfg(test)]
+mod viewer_tests;
+mod viewers;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_TEXT_CHARS: usize = 8192;
 const MAX_URL_CHARS: usize = 8192;
 const MAX_COORD: f64 = 20_000.0;
 const MAX_WHEEL_DELTA: f64 = 10_000.0;
+const MAX_PANE_ASPECT: u32 = 6;
 const MIN_PANE_SIDE: u32 = 120;
 const MAX_PANE_SIDE: u32 = 4096;
 const MIN_FRAME_SIDE: u32 = 160;
@@ -63,15 +80,21 @@ const RESIZE_BUSY: &str = "the browser did not confirm the pane size in time; tr
 const START_DEADLINE: Duration = Duration::from_secs(120);
 const STATUS_ATTEMPTS: usize = 3;
 
-pub fn router() -> Router<AppState> {
+pub fn router(app: AppState) -> Router<AppState> {
     Router::new()
         .route("/browser/project/start", post(handle_start))
         .route("/browser/project/tab", post(handle_tab))
         .route("/browser/project/navigate", post(handle_navigate))
         .route("/browser/project/input", post(handle_input))
         .route("/browser/project/resize", post(handle_resize))
+        .route(
+            "/browser/project/viewer/release",
+            post(handle_viewer_release),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .route_layer(middleware::map_response(no_store))
+        .merge(shell::router())
+        .route_layer(middleware::from_fn_with_state(app, shell::guard::layer))
 }
 
 /// Removing the error extension keeps the logging middleware from rebuilding the response,
@@ -94,6 +117,89 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response<Body> 
 
 fn fail(status: StatusCode, message: impl Into<String>) -> ScratchError {
     ScratchError::new(status, message.into())
+}
+
+pub(super) struct DockError {
+    error: ScratchError,
+    code: Option<&'static str>,
+    holder: Option<&'static str>,
+}
+
+impl From<ScratchError> for DockError {
+    fn from(error: ScratchError) -> Self {
+        Self {
+            code: match error.status_code {
+                StatusCode::UNPROCESSABLE_ENTITY => Some("invalid_request"),
+                StatusCode::GONE => Some("tab_gone"),
+                StatusCode::NOT_FOUND => Some("not_found"),
+                StatusCode::BAD_GATEWAY => Some("browser_error"),
+                _ => None,
+            },
+            error,
+            holder: None,
+        }
+    }
+}
+
+impl DockError {
+    fn coded(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            error: fail(status, detail),
+            code: Some(code),
+            holder: None,
+        }
+    }
+}
+
+impl IntoResponse for DockError {
+    fn into_response(self) -> axum::response::Response {
+        match self.code {
+            Some(code) if self.holder.is_some() => json_response(
+                self.error.status_code,
+                serde_json::json!({ "detail": self.error.message, "code": code, "holder": self.holder }),
+            ).into_response(),
+            Some(code) => shell::error(self.error.status_code, code, self.error.message),
+            None => self.error.into_response(),
+        }
+    }
+}
+
+fn coded_conflict(code: &'static str, detail: impl Into<String>) -> DockError {
+    DockError::coded(StatusCode::CONFLICT, code, detail)
+}
+
+pub(super) fn input_stale_response(failure: &InputDispatchFailure) -> Option<DockError> {
+    failure.stale_frame.then(stale_frame)
+}
+
+pub(super) fn stale_frame() -> DockError {
+    coded_conflict("stale_frame", "stale browser frame; the input was not sent")
+}
+
+/// Coordinates without a painted token also wait, after a capture Chrome answered late, until a
+/// verified frame shows the view again.
+pub(super) fn coordinate_capture_state(guard: &TabGateGuard, tokened: bool) -> CaptureState {
+    if tokened {
+        guard.capture_state()
+    } else {
+        guard.tokenless_capture_state()
+    }
+}
+
+/// Coordinates cannot be trusted while a sharp capture may still be resizing the view.
+pub(super) fn capture_refusal(state: CaptureState) -> Option<DockError> {
+    match state {
+        CaptureState::Clear => None,
+        CaptureState::Pending => Some(coded_conflict(
+            "capture_pending",
+            "the browser view is being captured; the input was not sent",
+        )),
+        CaptureState::Unresolved => Some(coded_conflict(
+            "capture_unresolved",
+            "the browser view could not be verified; close and reopen the tab if this persists; \
+             the input was not sent",
+        )),
+    }
 }
 
 fn parse_body<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ScratchError> {
@@ -123,7 +229,7 @@ struct EmptyBody {}
 /// A daemon-managed worker serves exactly the project root it was started for; editor
 /// workspace updates must not move `/p/<project>/…` to another project. Direct workers use
 /// the root a fresh chat would bind.
-async fn scope(app: &AppState) -> Result<ProjectBrowserScope, ScratchError> {
+pub(super) async fn scope(app: &AppState) -> Result<ProjectBrowserScope, ScratchError> {
     let resolved = match pinned_project_scope(app) {
         Some(pinned) => pinned,
         None => current_project_scope(app).await,
@@ -146,7 +252,7 @@ fn busy() -> ScratchError {
     )
 }
 
-async fn lock_runtime(
+pub(super) async fn lock_runtime(
     runtime: &RuntimeArc,
 ) -> Result<tokio::sync::MutexGuard<'_, BrowserRuntime>, ScratchError> {
     let guard = tokio::time::timeout(UI_LOCK_WAIT, runtime.lock())
@@ -197,14 +303,91 @@ fn validate_pane(width: u32, height: u32, dpr: Option<f64>) -> Result<PaneMetric
             "pane size must be between {MIN_PANE_SIDE} and {MAX_PANE_SIDE} CSS pixels per side"
         ));
     }
-    if dpr.is_some_and(|dpr| !dpr.is_finite() || !(1.0..=2.0).contains(&dpr)) {
-        return Err("device_scale_factor must be finite and between 1 and 2".into());
+    if width.max(height) > MAX_PANE_ASPECT * width.min(height) {
+        return Err(format!(
+            "pane aspect ratio must be at most {MAX_PANE_ASPECT}:1"
+        ));
+    }
+    if dpr.is_some_and(|dpr| !dpr.is_finite() || !(0.25..=10.0).contains(&dpr)) {
+        return Err("device_scale_factor must be finite and between 0.25 and 10".into());
+    }
+    if f64::from(width.max(height)) * dpr.unwrap_or(1.0) > 8192.0 {
+        return Err("pane raster must not exceed 8192 pixels per side".into());
     }
     Ok(PaneMetrics {
         width,
         height,
         device_scale_factor: dpr,
+        zoom: 1.0,
     })
+}
+
+fn zoomed_pane(unzoomed: PaneMetrics, zoom: Option<f64>) -> Result<(PaneMetrics, f64), String> {
+    let Some(requested) = zoom else {
+        return Ok((unzoomed, 1.0));
+    };
+    if !requested.is_finite() || !(0.25..=5.0).contains(&requested) {
+        return Err("zoom must be finite and between 0.25 and 5".into());
+    }
+    let width = f64::from(unzoomed.width);
+    let height = f64::from(unzoomed.height);
+    let dpr = unzoomed.device_scale_factor.unwrap_or(1.0);
+    let lower = 0.25_f64
+        .max(width.max(height) / f64::from(MAX_PANE_SIDE))
+        .max(0.25 / dpr);
+    let upper = 5.0_f64
+        .min(width.min(height) / f64::from(MIN_PANE_SIDE))
+        .min(10.0 / dpr);
+    let fit = |zoom: f64| {
+        let width = (width / zoom).round() as u32;
+        let height = (height / zoom).round() as u32;
+        validate_pane(width, height, Some(dpr * zoom)).map(|size| PaneMetrics {
+            zoom,
+            ..size
+        })
+    };
+    if let Ok(size) = fit(requested) {
+        return Ok((size, requested));
+    }
+    let zoom = requested.clamp(lower, upper);
+    if zoom == 1.0 {
+        return Ok((unzoomed, zoom));
+    }
+    if let Ok(size) = fit(zoom) {
+        return Ok((size, zoom));
+    }
+    // Rounding can cross the aspect or raster limit at a boundary; keep the nearest
+    // valid step along the path from the unzoomed size.
+    for step in 1..=64 {
+        let candidate = zoom + (1.0 - zoom) * f64::from(step) / 64.0;
+        if let Ok(size) = fit(candidate) {
+            return Ok((size, candidate));
+        }
+    }
+    Ok((unzoomed, 1.0))
+}
+
+fn publish_zoom(fence: &TabFence, zoom: f64) {
+    use refact_browser::shell::events::{ShellEvent, TabPatch};
+    if let Some(events) = fence.ownership.shell_events() {
+        if events
+            .tab(fence.tab.get_target_id())
+            .is_some_and(|tab| tab.zoom == zoom)
+        {
+            return;
+        }
+        events.publish_in_epoch(
+            fence.epoch,
+            ShellEvent::TabUpdated {
+                tab_id: fence.tab.get_target_id().clone(),
+                patch: TabPatch {
+                    zoom: Some(zoom),
+                    ..TabPatch::default()
+                },
+            },
+        );
+        changes::notify(BrowserChange::Tabs);
+    }
 }
 
 fn apply_pane_viewport(
@@ -241,7 +424,8 @@ fn set_pane_metrics(tab: &headless_chrome::Tab, size: PaneMetrics) -> Result<(),
     .map_err(RendererFailure::from_cdp)
 }
 
-async fn sync_admitted_pane(
+/// Sync a pending pane after visibility admission. A busy tab is left to its next frame.
+pub(super) async fn sync_admitted_pane(
     app: &AppState,
     scope: &ProjectBrowserScope,
     runtime: &RuntimeArc,
@@ -257,15 +441,17 @@ async fn sync_admitted_pane(
         return Ok(());
     };
     fence.validate_scope(app, scope, BEFORE).await?;
-    let size = {
+    let (size, _owner_write) = {
         let mut rt = fence.lock(runtime, BEFORE_SUFFIX).await?;
         if !Arc::ptr_eq(gate, &rt.tab_gate(tab_id)) {
             return Err(fence.replaced(BEFORE_SUFFIX));
         }
+        let key = viewers::TabKey::new(fence.ownership.runtime_id(), tab_id);
+        let owner_write = viewers::sync_for_write(&key, &mut rt, &fence.tab);
         let Some(size) = pane_to_apply(&rt, &guard, tab_id) else {
             return Ok(());
         };
-        size
+        (size, owner_write)
     };
     let write = guard.begin_pane_write();
     let applied = blocking_within(RENDERER_DEADLINE, || set_pane_metrics(&fence.tab, size));
@@ -289,6 +475,7 @@ async fn sync_admitted_pane(
     }
     rt.pane.keep_tab_size(tab_id, size);
     write.acknowledge(size);
+    publish_zoom(fence, size.zoom);
     Ok(())
 }
 
@@ -313,11 +500,17 @@ pub fn validate_navigate_url(raw: &str) -> Result<String, String> {
     if trimmed == "about:blank" {
         return Ok(trimmed.to_string());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|error| format!("invalid url: {error}"))?;
-    match parsed.scheme() {
-        "http" | "https" if parsed.host_str().is_some() => Ok(parsed.to_string()),
-        _ => Err("only http, https and about:blank urls can be opened from the Browser tab".into()),
+    let (prefix, raw) = trimmed
+        .strip_prefix("view-source:")
+        .map_or(("", trimmed), |url| ("view-source:", url));
+    let parsed = url::Url::parse(raw).map_err(|error| format!("invalid url: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("only http, https, about:blank and view-source:http(s) urls can be opened from the Browser tab".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("url must not contain credentials".into());
+    }
+    Ok(format!("{prefix}{parsed}"))
 }
 
 pub fn modifier_mask(modifiers: &[String]) -> Result<u32, String> {
@@ -342,7 +535,7 @@ pub fn modifier_mask(modifiers: &[String]) -> Result<u32, String> {
     Ok(mask)
 }
 
-fn finite_coord(name: &str, value: Option<f64>) -> Result<f64, String> {
+pub(super) fn finite_coord(name: &str, value: Option<f64>) -> Result<f64, String> {
     let value = value.ok_or_else(|| format!("{name} is required"))?;
     if !value.is_finite() || !(0.0..=MAX_COORD).contains(&value) {
         return Err(format!("{name} must be a CSS pixel in 0..={MAX_COORD}"));
@@ -400,7 +593,10 @@ fn tab_title(tab: &headless_chrome::Tab) -> String {
     tab.get_target_title()
 }
 
-fn tab_by_id(runtime: &BrowserRuntime, tab_id: &str) -> Option<Arc<headless_chrome::Tab>> {
+pub(super) fn tab_by_id(
+    runtime: &BrowserRuntime,
+    tab_id: &str,
+) -> Option<Arc<headless_chrome::Tab>> {
     runtime.find_tab(tab_id)
 }
 
@@ -436,6 +632,11 @@ pub fn tab_status(
         last_chat: meta.and_then(|meta| meta.last_chat.clone()),
         last_used_ms: meta.and_then(|meta| meta.last_used_ms),
         input: input.map(input_health_payload),
+        tool_viewport_override: None,
+        zoom: None,
+        agent_access: None,
+        initiator: None,
+        opener_tab_id: None,
     }
 }
 
@@ -498,7 +699,7 @@ fn busy_status(
     }
 }
 
-async fn live_runtime(
+pub(super) async fn live_runtime(
     app: &AppState,
     scope: &ProjectBrowserScope,
 ) -> Result<(String, RuntimeArc), ScratchError> {
@@ -519,10 +720,12 @@ type TabEntry = (
     crate::integrations::browser_models::TabInfo,
     Option<refact_browser::TabMeta>,
     Arc<TabGate>,
+    bool,
 );
 
 /// Runtime state for a status response, taken under the runtime lock without CDP reads.
 struct StatusCapture {
+    captured_at: Instant,
     runtime_id: String,
     tabs: Vec<TabEntry>,
     active: Option<Arc<headless_chrome::Tab>>,
@@ -544,7 +747,8 @@ fn capture_status(rt: &mut BrowserRuntime, runtime_id: &str) -> StatusCapture {
             let info = rt.tab_info(&tab, String::new());
             let meta = rt.tab_meta.get(&info.id).cloned();
             let gate = rt.tab_gate(&info.id);
-            (tab, info, meta, gate)
+            let tool_override = tool_override_active(rt, Some(&info.id));
+            (tab, info, meta, gate, tool_override)
         })
         .collect();
     let active = rt.get_active_tab();
@@ -554,6 +758,7 @@ fn capture_status(rt: &mut BrowserRuntime, runtime_id: &str) -> StatusCapture {
     let tool_viewport_override =
         tool_override_active(rt, active.as_ref().map(|tab| tab.get_target_id().as_str()));
     StatusCapture {
+        captured_at: Instant::now(),
         runtime_id: runtime_id.to_string(),
         tabs,
         active,
@@ -566,12 +771,14 @@ fn capture_status(rt: &mut BrowserRuntime, runtime_id: &str) -> StatusCapture {
 }
 
 /// Completes a capture with CDP reads made after the runtime lock is released, and reports
-/// whether its runtime was still the current generation afterwards.
+/// whether its runtime was still the current generation afterwards. The viewport comes from the
+/// latest frame of the active tab when one was measured for its document.
 fn render_status(
     scope: &ProjectBrowserScope,
     capture: StatusCapture,
 ) -> (BrowserStatusPayload, bool, Option<Instant>) {
     let StatusCapture {
+        captured_at,
         runtime_id,
         tabs,
         active,
@@ -582,57 +789,104 @@ fn render_status(
         tool_viewport_override,
     } = capture;
     let (tabs, url, title, viewport, input_deadline) = blocking_within(RENDERER_DEADLINE, || {
+        let shell = ownership.shell_events();
+        let title_of = |tab: &headless_chrome::Tab| {
+            shell
+                .as_ref()
+                .and_then(|events| events.tab(tab.get_target_id()))
+                .filter(|state| !state.title.is_empty() && state.url == tab.get_url())
+                .map(|state| state.title)
+                .unwrap_or_else(|| tab_title(tab))
+        };
         let (url, title, viewport) = match &active {
-            Some(tab) => (
-                tab.get_url(),
-                tab_title(tab),
-                tab.call_method(Page::GetLayoutMetrics(None))
-                    .ok()
-                    .map(|metrics| BrowserViewportSize {
-                        width: metrics.css_visual_viewport.client_width,
-                        height: metrics.css_visual_viewport.client_height,
-                    }),
-            ),
+            Some(tab) => {
+                let url = tab.get_url();
+                let viewport = status_cache::viewport(tab, &url).or_else(|| {
+                    tab.call_method(Page::GetLayoutMetrics(None))
+                        .ok()
+                        .map(|metrics| BrowserViewportSize {
+                            width: metrics.css_visual_viewport.client_width,
+                            height: metrics.css_visual_viewport.client_height,
+                        })
+                });
+                (url, title_of(tab), viewport)
+            }
             None => (String::new(), String::new(), None),
         };
         let now = Instant::now();
         let mut input_deadline = None;
         let tabs = tabs
             .into_iter()
-            .map(|(tab, mut info, meta, gate)| {
-                info.title = tab_title(&tab);
+            .map(|(tab, mut info, meta, gate, tool_override)| {
+                info.url = tab.get_url();
+                info.title = title_of(&tab);
                 let connected =
                     ownership.is_connection_epoch(connection_epoch) && tab.is_transport_open();
                 let (input, deadline) = gate.input_status(now, connection_epoch, connected);
                 input_deadline = input_deadline.into_iter().chain(deadline).min();
-                tab_status(&info, meta.as_ref(), Some(input))
+                let shell = shell.as_ref().and_then(|events| events.tab(&info.id));
+                let mut row = tab_status(&info, meta.as_ref(), Some(input));
+                row.tool_viewport_override = Some(tool_override);
+                row.agent_access = wire_name(
+                    &meta
+                        .as_ref()
+                        .map(|meta| meta.agent_access)
+                        .unwrap_or(AgentAccess::Shared),
+                );
+                row.initiator = wire_name(
+                    &meta
+                        .as_ref()
+                        .map(|meta| meta.initiator)
+                        .filter(|initiator| *initiator != Initiator::Unknown)
+                        .or_else(|| shell.as_ref().map(|tab| tab.initiator))
+                        .unwrap_or(Initiator::Unknown),
+                );
+                row.opener_tab_id = Some(
+                    info.opener
+                        .as_ref()
+                        .map(|opener| opener.tab_id.clone())
+                        .or_else(|| shell.as_ref().and_then(|tab| tab.opener_tab_id.clone())),
+                );
+                row.zoom = Some(if tool_override {
+                    1.0
+                } else {
+                    shell.map_or(1.0, |tab| tab.zoom)
+                });
+                row
             })
             .collect::<Vec<_>>();
         (tabs, url, title, viewport, input_deadline)
     });
-    (
-        BrowserStatusPayload {
-            project_id: scope.project_id().to_string(),
-            running: true,
-            runtime_id: Some(runtime_id),
-            connected: ownership.is_connected(),
-            busy: false,
-            headless: Some(headless),
-            active_tab: active.as_ref().map(|tab| tab.get_target_id().to_string()),
-            url: Some(url),
-            title: Some(title),
-            tabs,
-            viewport,
-            pane: pane.map(|pane| BrowserPaneSize {
-                width: pane.width,
-                height: pane.height,
-                device_scale_factor: pane.device_scale_factor,
-            }),
-            tool_viewport_override: Some(tool_viewport_override),
-        },
-        ownership.is_connection_epoch(connection_epoch),
-        input_deadline,
-    )
+    let status = BrowserStatusPayload {
+        project_id: scope.project_id().to_string(),
+        running: true,
+        runtime_id: Some(runtime_id),
+        connected: ownership.is_connected(),
+        busy: false,
+        headless: Some(headless),
+        active_tab: active.as_ref().map(|tab| tab.get_target_id().to_string()),
+        url: Some(url),
+        title: Some(title),
+        tabs,
+        viewport,
+        pane: pane.map(|pane| BrowserPaneSize {
+            width: pane.width,
+            height: pane.height,
+            device_scale_factor: pane.device_scale_factor,
+        }),
+        tool_viewport_override: Some(tool_viewport_override),
+    };
+    let current = ownership.is_connection_epoch(connection_epoch);
+    if current {
+        status_cache::store(scope, &ownership, connection_epoch, captured_at, &status);
+    }
+    (status, current, input_deadline)
+}
+
+fn wire_name(value: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
 }
 
 enum StatusSnapshot {
@@ -645,23 +899,53 @@ enum StatusSnapshot {
     Busy(BrowserStatusPayload, RuntimeArc),
 }
 
+/// The status of a runtime held by another operation: its last complete snapshot, marked busy,
+/// while that snapshot still describes this project's current runtime generation and connection.
+fn busy_runtime_status(scope: &ProjectBrowserScope, runtime_id: &str) -> BrowserStatusPayload {
+    let record = crate::integrations::browser_runtime::runtime_owner_record(runtime_id);
+    let current = record.as_ref().filter(|owner| {
+        owner.is_current_generation()
+            && owner.attached_chat_id().as_deref() == Some(scope.owner_id().as_str())
+    });
+    status_cache::busy_status(scope, current, Some(runtime_id))
+}
+
 /// The project browser's status: complete, superseded by a runtime replacement while it was
-/// taken, or busy because the runtime stayed locked by another operation.
+/// taken, or busy because the runtime stayed locked by another operation. Tabs Chrome opened
+/// that are not adopted yet are handed to the shell adoption job, which adopts them without the
+/// runtime lock; a runtime without that job adopts them here.
 async fn status_snapshot(app: &AppState, scope: &ProjectBrowserScope) -> StatusSnapshot {
     let Some((runtime_id, runtime)) = find_project_runtime(app, scope).await else {
         return StatusSnapshot::Current(not_running_status(scope), None, None);
     };
-    let record = crate::integrations::browser_runtime::runtime_owner_record(&runtime_id);
     let Ok(mut rt) = tokio::time::timeout(UI_LOCK_WAIT, runtime.lock()).await else {
-        let connected = record.is_some_and(|record| record.is_connected());
-        return StatusSnapshot::Busy(busy_status(scope, Some(&runtime_id), connected), runtime);
+        return StatusSnapshot::Busy(busy_runtime_status(scope, &runtime_id), runtime);
     };
-    blocking(|| {
-        refact_browser::adopt_new_tabs(&mut rt, None);
-    });
+    let adoption_shutdown = &app.runtime.shutdown_flag;
+    let pending = if rt.ownership.shell_adoption_wake().is_some() {
+        (!adoption_shutdown.load(Ordering::Acquire)).then(|| adoption::unadopted_tabs(&rt))
+    } else {
+        blocking(|| {
+            refact_browser::adopt_new_tabs(&mut rt, None);
+        });
+        None
+    };
     let capture = capture_status(&mut rt, &runtime_id);
     let fence = (capture.ownership.clone(), capture.connection_epoch);
     drop(rt);
+    if let Some(targets) = pending.filter(|_| {
+        capture
+            .ownership
+            .is_connection_epoch(capture.connection_epoch)
+    }) {
+        adoption::schedule(
+            scope,
+            &runtime,
+            &capture,
+            targets,
+            adoption_shutdown.clone(),
+        );
+    }
     match render_status(scope, capture) {
         (status, true, deadline) => StatusSnapshot::Current(status, deadline, Some(fence)),
         (status, false, _) => StatusSnapshot::Replaced(status),
@@ -795,6 +1079,11 @@ async fn handle_start(
         let pending = rt.get_active_tab().and_then(|tab| {
             let gate = rt.tab_gate(tab.get_target_id());
             let guard = gate.acquire(GateUse::Resize, Instant::now()).ok()?;
+            viewers::sync(
+                &viewers::TabKey::new(&ensured.runtime_id, tab.get_target_id()),
+                &mut rt,
+                &tab,
+            );
             pane_to_apply(&rt, &guard, tab.get_target_id())?;
             Some((TabFence::new(&rt, tab), gate))
         });
@@ -818,163 +1107,320 @@ async fn handle_start(
 // Tabs and navigation
 // ---------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OpenInitiator {
+    User,
+    Agent,
+}
+
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TabBody {
-    op: String,
-    #[serde(default)]
-    tab_id: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    chat_id: Option<String>,
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum TabBody {
+    New {
+        url: Option<String>,
+        chat_id: Option<String>,
+        opener_tab_id: Option<String>,
+        #[serde(default)]
+        background: bool,
+        initiator: Option<OpenInitiator>,
+    },
+    Close {
+        tab_id: String,
+        #[serde(default)]
+        run_unload_handlers: bool,
+    },
+    Duplicate {
+        tab_id: String,
+    },
+    ReopenClosed {},
+    SetAccess {
+        tab_id: String,
+        agent_access: AgentAccess,
+    },
 }
 
 fn checked_url(raw: Option<&str>) -> Result<Option<String>, ScratchError> {
-    raw.map(|url| {
-        validate_navigate_url(url).map_err(|error| fail(StatusCode::UNPROCESSABLE_ENTITY, error))
-    })
-    .transpose()
-}
-
-fn validate_tab_body(post: &TabBody) -> Result<(), ScratchError> {
-    match post.op.as_str() {
-        "new" if post.tab_id.is_some() => Err(unprocessable("op new does not take tab_id".into())),
-        "new" => match post.chat_id.as_deref() {
-            Some(chat_id) => crate::chat::trajectories::validate_trajectory_id(chat_id)
-                .map_err(|_| unprocessable("invalid chat_id".into())),
-            None => Ok(()),
-        },
-        "close" if post.url.is_some() || post.chat_id.is_some() => {
-            Err(unprocessable("op close takes only tab_id".into()))
-        }
-        "close" if post.tab_id.is_none() => Err(unprocessable("tab_id is required".into())),
-        "close" => Ok(()),
-        _ => Err(unprocessable(
-            "unknown tab op; expected new or close".into(),
-        )),
-    }
+    raw.map(|url| validate_navigate_url(url).map_err(unprocessable))
+        .transpose()
 }
 
 async fn handle_tab(
     State(app): State<AppState>,
     body: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
+) -> Result<Response<Body>, DockError> {
     let post: TabBody = parse_body(&body)?;
-    validate_tab_body(&post)?;
-    let url = checked_url(post.url.as_deref())?;
+    let new_url = match &post {
+        TabBody::New {
+            url,
+            chat_id,
+            ..
+        } => {
+            if let Some(chat_id) = chat_id {
+                crate::chat::trajectories::validate_trajectory_id(chat_id)
+                    .map_err(|_| unprocessable("invalid chat_id".into()))?;
+            }
+            checked_url(url.as_deref())?
+        }
+        _ => None,
+    };
     let scope = scope(&app).await?;
     let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
-    let value = match post.tab_id.as_deref() {
-        None => {
-            let (fence, gate) = {
+    let value = match post {
+        TabBody::Close {
+            tab_id,
+            run_unload_handlers,
+        } => {
+            let (gate, fence) = {
                 let mut rt = lock_runtime(&runtime).await?;
-                rt.touch();
-                let tab = blocking(|| rt.open_tab()).map_err(cdp)?;
-                let gate = rt.tab_gate(tab.get_target_id());
-                (TabFence::new(&rt, tab), gate)
+                let tab = tab_by_id(&rt, &tab_id).ok_or_else(stale_tab)?;
+                (rt.tab_gate(&tab_id), TabFence::new(&rt, tab))
             };
-            let tab_id = fence.tab.get_target_id();
-            let not_sent =
-                |error| opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent);
-            let _visibility = fence
-                .admit(&app, &scope, NAVIGATE_SKIPPED)
-                .await
-                .map_err(not_sent)?;
-            {
-                let _guard = take_gate(&gate, GateUse::Tool, NAVIGATE_SKIPPED).map_err(not_sent)?;
-                let mut rt = fence
-                    .lock(&runtime, "; the navigation was not started")
-                    .await
-                    .map_err(not_sent)?;
-                if let Err(error) = blocking(|| {
-                    crate::integrations::browser_runtime::setup_recording_for_tab(
-                        &mut rt,
-                        fence.tab.clone(),
-                    )
-                }) {
-                    let cleanup = if fence.validate(&rt, "").is_ok()
-                        && blocking(|| fence.tab.close(false)).is_ok_and(|closed| closed)
-                    {
-                        rt.select_tab_after_close(tab_id);
-                        " The new tab was closed."
-                    } else {
-                        " The new tab's availability could not be confirmed."
-                    };
-                    return Err(not_sent(cdp(format!("{error}{cleanup}"))));
-                }
-                if let Some(chat_id) = post.chat_id.as_deref() {
-                    refact_browser::record_chat_tab_use(
-                        &mut rt.tab_meta,
-                        chat_id,
-                        &[tab_id.clone()],
-                        Some(tab_id),
-                        None,
-                        crate::integrations::browser_runtime::project_browser::now_ms(),
-                    );
-                }
-            }
-            sync_admitted_pane(&app, &scope, &runtime, &fence, &gate)
-                .await
-                .map_err(not_sent)?;
-            let (capture, navigation) = {
-                let _guard = url
-                    .as_ref()
-                    .map(|_| take_gate(&gate, GateUse::Navigate, NAVIGATE_SKIPPED))
-                    .transpose()
-                    .map_err(not_sent)?;
-                let mut rt = fence
-                    .lock(&runtime, "; the navigation was not started")
-                    .await
-                    .map_err(not_sent)?;
-                let mut navigation = OpenNavigation::NotSent;
-                if let Some(url) = &url {
-                    blocking(|| fence.tab.navigate_to(url)).map_err(|error| {
-                        let effect_possible = error
-                            .downcast_ref::<CommandTimeout>()
-                            .is_none_or(|timeout| timeout.effect_unknown);
-                        opened_tab_followup_error(
-                            tab_id,
-                            cdp(error),
-                            if effect_possible {
-                                OpenNavigation::Unknown
-                            } else {
-                                OpenNavigation::NotSent
-                            },
-                        )
-                    })?;
-                    navigation = OpenNavigation::Acknowledged;
-                }
-                (capture_status(&mut rt, &runtime_id), navigation)
+            let _visibility = if run_unload_handlers {
+                Some(fence.admit(&app, &scope, "the tab was not closed").await?)
+            } else {
+                None
             };
-            new_tab_status(&scope, capture, tab_id, navigation)?
-        }
-        Some(tab_id) => {
             let capture = {
-                let mut rt = lock_runtime(&runtime).await?;
+                let _guard = if run_unload_handlers {
+                    Some(take_gate(
+                        &gate,
+                        GateUse::Navigate,
+                        "the tab was not closed",
+                    )?)
+                } else {
+                    None
+                };
+                let mut rt = fence.lock(&runtime, "; the tab was not closed").await?;
                 rt.touch();
-                let tab = tab_by_id(&rt, tab_id).ok_or_else(stale_tab)?;
-                if rt.live_tabs().len() <= 1 {
+                let pending = tab_state::pending_user_close_ids(&fence.ownership);
+                let available = rt.live_tabs().into_iter().filter(|tab| {
+                    tab.get_target_id() != &tab_id && !pending.contains(tab.get_target_id())
+                });
+                if available.count() == 0 {
                     return Err(fail(
                         StatusCode::CONFLICT,
                         "the last tab cannot be closed; navigate it instead",
-                    ));
+                    )
+                    .into());
                 }
-                if !blocking(|| tab.close(false)).map_err(cdp)? {
-                    return Err(fail(
-                        StatusCode::BAD_GATEWAY,
-                        "the browser refused to close the tab; it is still open",
-                    ));
+                tab_state::mark_close(&fence.ownership, &tab_id, CloseReason::User);
+                match blocking_within(RENDERER_DEADLINE, || fence.tab.close(run_unload_handlers)) {
+                    Ok(true) => {
+                        if !run_unload_handlers {
+                            rt.select_tab_after_close(&tab_id);
+                            tab_state::target_destroyed(&fence.ownership, fence.epoch, &tab_id);
+                        }
+                    }
+                    result => {
+                        tab_state::clear_close(&fence.ownership, &tab_id);
+                        let error = match result {
+                            Err(error) => cdp(format!(
+                                "The tab may have closed; check status before retrying. {error}"
+                            )),
+                            _ => fail(
+                                StatusCode::BAD_GATEWAY,
+                                "the browser refused to close the tab; it is still open",
+                            ),
+                        };
+                        return Err(error.into());
+                    }
                 }
-                rt.select_tab_after_close(tab_id);
                 capture_status(&mut rt, &runtime_id)
             };
             status_after_mutation(&app, &scope, capture).await?
+        }
+        TabBody::SetAccess {
+            tab_id,
+            agent_access,
+        } => {
+            let capture = {
+                let mut rt = lock_runtime(&runtime).await?;
+                tab_by_id(&rt, &tab_id).ok_or_else(stale_tab)?;
+                rt.touch();
+                let ownership = rt.ownership.clone();
+                let meta = rt.tab_meta.entry(tab_id.clone()).or_default();
+                meta.agent_access = agent_access;
+                tab_state::sync_meta(&ownership, &tab_id, meta);
+                changes::notify(BrowserChange::Tabs);
+                capture_status(&mut rt, &runtime_id)
+            };
+            status_after_mutation(&app, &scope, capture).await?
+        }
+        open => {
+            let (fence, gate, url, initiator) = {
+                let mut rt = lock_runtime(&runtime).await?;
+                rt.touch();
+                let mut reopened = None;
+                let (url, chat_id, opener, background, initiator, access) = match open {
+                    TabBody::New {
+                        chat_id,
+                        opener_tab_id,
+                        background,
+                        initiator,
+                        ..
+                    } => {
+                        if let Some(id) = &opener_tab_id {
+                            tab_by_id(&rt, id).ok_or_else(stale_tab)?;
+                        }
+                        let initiator = match initiator.unwrap_or(OpenInitiator::Agent) {
+                            OpenInitiator::User => Initiator::User,
+                            OpenInitiator::Agent => Initiator::Agent,
+                        };
+                        (
+                            new_url,
+                            chat_id,
+                            opener_tab_id,
+                            background,
+                            initiator,
+                            AgentAccess::Shared,
+                        )
+                    }
+                    TabBody::Duplicate {
+                        tab_id,
+                    } => {
+                        let source = tab_by_id(&rt, &tab_id).ok_or_else(stale_tab)?;
+                        let meta = rt.tab_meta.get(&tab_id);
+                        let access = meta
+                            .map(|meta| meta.agent_access)
+                            .or_else(|| {
+                                rt.ownership
+                                    .shell_events()?
+                                    .tab(&tab_id)
+                                    .map(|tab| tab.agent_access)
+                            })
+                            .unwrap_or(AgentAccess::Shared);
+                        (
+                            checked_url(Some(&source.get_url()))?,
+                            meta.and_then(|meta| meta.opened_by_chat.clone()),
+                            Some(tab_id),
+                            false,
+                            Initiator::User,
+                            access,
+                        )
+                    }
+                    TabBody::ReopenClosed {} => {
+                        let (entry, url) =
+                            recent_reopen_candidate(&rt.ownership).ok_or_else(|| {
+                                DockError::coded(
+                                    StatusCode::NOT_FOUND,
+                                    "nothing_to_reopen",
+                                    "there is no closed tab to reopen",
+                                )
+                            })?;
+                        let access = entry.agent_access;
+                        reopened = Some(entry);
+                        (Some(url), None, None, false, Initiator::User, access)
+                    }
+                    _ => unreachable!(),
+                };
+                let tab = blocking(|| {
+                    crate::integrations::browser_runtime::project_browser::open_project_tab_with(
+                        &mut rt,
+                        chat_id.as_deref(),
+                        initiator,
+                        opener.as_deref(),
+                        background,
+                        access,
+                    )
+                })
+                .map_err(cdp)?;
+                if let Some(entry) = reopened {
+                    tab_state::remove_recent_closed(&rt.ownership, &entry);
+                }
+                let gate = rt.tab_gate(tab.get_target_id());
+                (TabFence::new(&rt, tab), gate, url, initiator)
+            };
+            finish_open_tab(
+                &app,
+                &scope,
+                &runtime_id,
+                &runtime,
+                fence,
+                gate,
+                url,
+                initiator,
+            )
+            .await?
         }
     };
     Ok(json_response(StatusCode::OK, value))
 }
 
+fn recent_reopen_candidate(
+    ownership: &refact_browser::RuntimeOwnership,
+) -> Option<(tab_state::ClosedTab, String)> {
+    for entry in tab_state::recent_closed(ownership) {
+        if let Ok(url) = validate_navigate_url(&entry.url) {
+            return Some((entry, url));
+        }
+        tab_state::remove_recent_closed(ownership, &entry);
+    }
+    None
+}
+
+async fn finish_open_tab(
+    app: &AppState,
+    scope: &ProjectBrowserScope,
+    runtime_id: &str,
+    runtime: &RuntimeArc,
+    fence: TabFence,
+    gate: Arc<TabGate>,
+    url: Option<String>,
+    initiator: Initiator,
+) -> Result<serde_json::Value, DockError> {
+    let tab_id = fence.tab.get_target_id();
+    let not_sent = |error| opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent);
+    let _visibility = fence
+        .admit(app, scope, NAVIGATE_SKIPPED)
+        .await
+        .map_err(not_sent)?;
+    sync_admitted_pane(app, scope, runtime, &fence, &gate)
+        .await
+        .map_err(not_sent)?;
+    let (capture, navigation) = {
+        let _guard = if url.is_some() {
+            Some(
+                take_gate(&gate, GateUse::Navigate, NAVIGATE_SKIPPED).map_err(|mut error| {
+                    error.error = not_sent(error.error);
+                    error
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut rt = fence
+            .lock(runtime, "; the navigation was not started")
+            .await
+            .map_err(not_sent)?;
+        let mut navigation = OpenNavigation::NotSent;
+        if let Some(url) = &url {
+            blocking(|| fence.tab.navigate_to(url)).map_err(|error| {
+                let effect_possible = error
+                    .downcast_ref::<CommandTimeout>()
+                    .is_none_or(|timeout| timeout.effect_unknown);
+                opened_tab_followup_error(
+                    tab_id,
+                    cdp(error),
+                    if effect_possible {
+                        OpenNavigation::Unknown
+                    } else {
+                        OpenNavigation::NotSent
+                    },
+                )
+            })?;
+            navigation = OpenNavigation::Acknowledged;
+            if initiator == Initiator::User {
+                fence
+                    .ownership
+                    .shell_journal()
+                    .record_human(tab_id, HumanActivityKind::Navigate);
+            }
+        }
+        (capture_status(&mut rt, runtime_id), navigation)
+    };
+    Ok(new_tab_status(scope, capture, tab_id, navigation)?)
+}
 #[derive(Clone, Copy)]
 enum OpenNavigation {
     NotSent,
@@ -1033,6 +1479,34 @@ struct NavigateBody {
     op: Option<String>,
     #[serde(default)]
     tab_id: Option<String>,
+    transition: Option<UrlTransition>,
+    ignore_cache: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UrlTransition {
+    Typed,
+    Link,
+    Bookmark,
+    Suggestion,
+}
+
+impl NavigateBody {
+    fn transition(&self) -> Option<Transition> {
+        match self.op.as_deref() {
+            Some("back") => Some(Transition::Back),
+            Some("forward") => Some(Transition::Forward),
+            Some("reload") => Some(Transition::Reload),
+            None => Some(match self.transition.unwrap_or(UrlTransition::Link) {
+                UrlTransition::Typed => Transition::Typed,
+                UrlTransition::Link => Transition::Link,
+                UrlTransition::Bookmark => Transition::Bookmark,
+                UrlTransition::Suggestion => Transition::Suggestion,
+            }),
+            _ => None,
+        }
+    }
 }
 
 enum NavigationFailure {
@@ -1118,21 +1592,36 @@ async fn navigation_response(
 async fn handle_navigate(
     State(app): State<AppState>,
     body: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
+) -> Result<Response<Body>, DockError> {
     let post: NavigateBody = parse_body(&body)?;
     if post.url.is_some() == post.op.is_some() {
-        return Err(fail(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "provide exactly one of url or op (back, forward, reload)",
-        ));
+        return Err(unprocessable(
+            "provide exactly one of url or op (back, forward, reload, stop)".into(),
+        )
+        .into());
     }
-    if let Some(op) = post.op.as_deref() {
-        if !matches!(op, "back" | "forward" | "reload") {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unknown navigate op; expected back, forward or reload",
-            ));
-        }
+    if post
+        .op
+        .as_deref()
+        .is_some_and(|op| !matches!(op, "back" | "forward" | "reload" | "stop"))
+    {
+        return Err(unprocessable(
+            "unknown navigate op; expected back, forward, reload or stop".into(),
+        )
+        .into());
+    }
+    if post.transition.is_some() && post.url.is_none() {
+        return Err(unprocessable("transition requires a url".into()).into());
+    }
+    if post.ignore_cache.is_some() && post.op.as_deref() != Some("reload") {
+        return Err(unprocessable("ignore_cache is only accepted for reload".into()).into());
+    }
+    if app.runtime.shutdown_flag.load(Ordering::Relaxed) {
+        return Err(DockError::coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_shutting_down",
+            NAVIGATE_SKIPPED,
+        ));
     }
     let url = checked_url(post.url.as_deref())?;
     let scope = scope(&app).await?;
@@ -1146,6 +1635,9 @@ async fn handle_navigate(
         (tab, gate, fence)
     };
     let _visibility = fence.admit(&app, &scope, NAVIGATE_SKIPPED).await?;
+    if gate.holder() == Some(GateUse::Tool) {
+        return Err(gate_busy(GateUse::Tool, NAVIGATE_SKIPPED));
+    }
     let guard = take_gate(&gate, GateUse::Navigate, NAVIGATE_SKIPPED)?;
     let fallback = {
         let mut rt = fence
@@ -1153,27 +1645,53 @@ async fn handle_navigate(
             .await?;
         capture_status(&mut rt, &runtime_id)
     };
+    let tab_id = tab.get_target_id();
+    let transition = post.transition();
+    if let (None, Some(transition)) = (&url, transition) {
+        tab_state::mark_transition(&fence.ownership, tab_id, transition);
+    }
     let dispatched = blocking(|| match (&url, post.op.as_deref()) {
-        (Some(url), _) => tab
-            .navigate_to(url)
-            .map(|_| ())
-            .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true)),
+        (Some(url), _) => tab_state::navigate_with_transition(
+            &fence.ownership,
+            tab_id,
+            url,
+            transition.unwrap_or(Transition::Link),
+            |command| tab.call_method(command),
+        )
+        .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true))
+        .and_then(|result| match result.error_text {
+            Some(error) => Err(NavigationFailure::cdp(
+                format!("Navigate failed: {error}"),
+                None,
+                true,
+            )),
+            None => Ok(()),
+        }),
         (None, Some("back")) => history_step(&tab, -1),
         (None, Some("forward")) => history_step(&tab, 1),
+        (None, Some("stop")) => tab
+            .stop_loading()
+            .map(|_| ())
+            .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true)),
         _ => tab
-            .reload(false, None)
+            .reload(post.ignore_cache.unwrap_or(false), None)
             .map(|_| ())
             .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true)),
     });
+    if dispatched.is_ok() {
+        fence
+            .ownership
+            .shell_journal()
+            .record_human(tab_id, HumanActivityKind::Navigate);
+    } else if transition.is_some() && fence.ownership.is_connection_epoch(fence.epoch) {
+        tab_state::clear_transition(&fence.ownership, tab_id);
+    }
     drop(guard);
     match dispatched {
         Ok(()) => Ok(navigation_response(&app, &scope, &runtime, fallback).await),
         Err(NavigationFailure::NoHistoryEntry) => {
             drop(fence.lock(&runtime, "").await?);
-            Err(fail(
-                StatusCode::CONFLICT,
-                "there is no page in that direction",
-            ))
+            Err(fail(StatusCode::CONFLICT, "there is no page in that direction").into())
         }
         Err(NavigationFailure::Cdp {
             error,
@@ -1189,7 +1707,9 @@ async fn handle_navigate(
             } else {
                 &NAVIGATE_UNSENT_FAILURE
             };
-            Err(failure_status(&runtime, &fence, error, details, effect).await)
+            Err(failure_status(&runtime, &fence, error, details, effect)
+                .await
+                .into())
         }
     }
 }
@@ -1205,6 +1725,7 @@ struct InputBody {
     tab_id: String,
     kind: String,
     spatial_revision: Option<String>,
+    viewer_id: Option<String>,
     #[serde(default)]
     x: Option<f64>,
     #[serde(default)]
@@ -1221,6 +1742,127 @@ struct InputBody {
     dx: Option<f64>,
     #[serde(default)]
     dy: Option<f64>,
+    events: Option<Vec<PointerEvent>>,
+    code: Option<String>,
+    location: Option<u32>,
+    auto_repeat: Option<bool>,
+    commands: Option<Vec<EditingCommand>>,
+    #[serde(default)]
+    report_default_prevented: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PointerEvent {
+    phase: PointerPhase,
+    x: f64,
+    y: f64,
+    button: PointerButton,
+    buttons: u32,
+    click_count: u32,
+    t: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PointerPhase {
+    Move,
+    Down,
+    Up,
+}
+
+fn input_activity(kind: &str, events: Option<&[PointerEvent]>) -> Option<HumanActivityKind> {
+    let hover_only = refact_browser::shell::journal::is_hover_only(
+        events
+            .into_iter()
+            .flatten()
+            .map(|event| matches!(event.phase, PointerPhase::Move) && event.buttons == 0),
+    );
+    (!hover_only).then_some(match kind {
+        "click" | "pointer" => HumanActivityKind::Pointer,
+        "wheel" => HumanActivityKind::Wheel,
+        "key" => HumanActivityKind::Key,
+        _ => HumanActivityKind::Text,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PointerButton {
+    None,
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum EditingCommand {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Undo,
+    Redo,
+}
+
+impl EditingCommand {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Cut => "cut",
+            Self::Paste => "paste",
+            Self::SelectAll => "selectAll",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+fn pointer_plan(events: &[PointerEvent], mask: u32) -> Result<Vec<MouseEventPayload>, String> {
+    if !(1..=16).contains(&events.len()) {
+        return Err("pointer must contain 1..=16 events".into());
+    }
+    events
+        .iter()
+        .map(|event| {
+            let button = match event.button {
+                PointerButton::None => MouseButton::None,
+                PointerButton::Left => MouseButton::Left,
+                PointerButton::Middle => MouseButton::Middle,
+                PointerButton::Right => MouseButton::Right,
+            };
+            let bit = button.bit();
+            let phase = match event.phase {
+                PointerPhase::Move if bit == 0 || event.buttons & bit != 0 => MouseEventType::Moved,
+                PointerPhase::Down if bit != 0 && event.buttons & bit != 0 => {
+                    MouseEventType::Pressed
+                }
+                PointerPhase::Up if bit != 0 && event.buttons & bit == 0 => {
+                    MouseEventType::Released
+                }
+                _ => return Err("pointer phase, button and buttons do not agree".into()),
+            };
+            if event.buttons > 7
+                || event.click_count > i32::MAX as u32
+                || !event.t.is_finite()
+                || event.t < 0.0
+            {
+                return Err("invalid pointer buttons, click_count or timestamp".into());
+            }
+            Ok(MouseEventPayload {
+                button: Some(button),
+                buttons: Some(event.buttons),
+                click_count: Some(event.click_count),
+                ..mouse_payload(
+                    phase,
+                    finite_coord("x", Some(event.x))?,
+                    finite_coord("y", Some(event.y))?,
+                    mask,
+                )
+            })
+        })
+        .collect()
 }
 
 fn parse_button(button: Option<&str>) -> Result<MouseButton, String> {
@@ -1255,15 +1897,44 @@ fn key_chord(key: &str, mask: u32) -> Result<String, String> {
     Ok(tokens.join("+"))
 }
 
-enum Gesture {
+pub(super) enum Gesture {
     Click { x: f64, y: f64, button: MouseButton },
     Wheel { x: f64, y: f64, dx: f64, dy: f64 },
     Key(String),
+    Pointer(Vec<MouseEventPayload>),
     Text(String),
 }
 
 fn validate_input(post: &InputBody, mask: u32) -> Result<Gesture, String> {
+    let key_v2 = post.code.is_some()
+        || post.location.is_some()
+        || post.auto_repeat.is_some()
+        || post.commands.is_some()
+        || post.report_default_prevented;
+    if key_v2 && (post.kind != "key" || post.text.is_some()) {
+        return Err("key metadata requires kind:key with a key, not text".into());
+    }
+    if post.events.is_some() && post.kind != "pointer" {
+        return Err("events are only accepted for kind:pointer".into());
+    }
+    if post
+        .code
+        .as_ref()
+        .is_some_and(|code| code.chars().count() > 32)
+        || post.location.is_some_and(|location| location > 3)
+    {
+        return Err("code must be at most 32 characters and location must be 0..=3".into());
+    }
+    if let Some(commands) = &post.commands {
+        let mut seen = std::collections::HashSet::new();
+        if commands.iter().any(|command| !seen.insert(command.name())) {
+            return Err("editing commands must be distinct".into());
+        }
+    }
     match post.kind.as_str() {
+        "pointer" => {
+            pointer_plan(post.events.as_deref().unwrap_or_default(), mask).map(Gesture::Pointer)
+        }
         "click" => Ok(Gesture::Click {
             x: finite_coord("x", post.x)?,
             y: finite_coord("y", post.y)?,
@@ -1289,12 +1960,12 @@ fn validate_input(post: &InputBody, mask: u32) -> Result<Gesture, String> {
             }
             Ok(Gesture::Text(text))
         }
-        _ => Err("kind must be click, wheel, key or text".into()),
+        _ => Err("kind must be click, pointer, wheel, key or text".into()),
     }
 }
 
 #[derive(Debug)]
-struct InputDispatchFailure {
+pub(super) struct InputDispatchFailure {
     error: RendererFailure,
     effect_possible: bool,
     stale_frame: bool,
@@ -1322,15 +1993,292 @@ impl InputDispatchFailure {
     }
 }
 
-enum PlannedInput {
+pub(super) enum PlannedInput {
     Mouse(MouseEventPayload),
     Key(KeyboardDispatch),
 }
 
 type InputReceipt = (&'static str, InputReply);
 
-trait InputSink {
+pub(super) trait InputSink {
     fn send(&mut self, event: PlannedInput) -> Result<InputReceipt, InputDispatchFailure>;
+}
+
+const POINTER_IDLE: Duration = Duration::from_secs(10);
+const POINTER_TICK: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+struct PointerState {
+    drag: Option<Drag>,
+    batches: std::collections::HashMap<Option<String>, std::sync::Weak<PointerBatchCounter>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PointerBatchCounter(std::sync::atomic::AtomicUsize);
+
+struct PointerBatch(Arc<PointerBatchCounter>);
+
+impl Drop for PointerBatch {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Drag {
+    viewer: Option<String>,
+    held: u32,
+    last: MouseEventPayload,
+    expires: Instant,
+}
+
+struct PointerTab {
+    owner: std::sync::Weak<refact_browser::RuntimeOwnership>,
+    tab: std::sync::Weak<headless_chrome::Tab>,
+    gate: std::sync::Weak<TabGate>,
+    world: refact_browser::WorldManager,
+    epoch: u64,
+    state: std::sync::Mutex<PointerState>,
+}
+
+static POINTER_TABS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<viewers::TabKey, Arc<PointerTab>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl PointerTab {
+    fn state(&self) -> std::sync::MutexGuard<'_, PointerState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn current(&self) -> bool {
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| owner.is_connection_epoch(self.epoch))
+            && self
+                .tab
+                .upgrade()
+                .is_some_and(|tab| tab.is_transport_open())
+    }
+
+    fn reserve(&self, viewer: &Option<String>) -> Option<PointerBatch> {
+        let mut state = self.state();
+        state
+            .batches
+            .retain(|_, counter| counter.strong_count() != 0);
+        let counter = state
+            .batches
+            .get(viewer)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        counter
+            .0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < 2).then_some(count + 1)
+            })
+            .ok()?;
+        state
+            .batches
+            .insert(viewer.clone(), Arc::downgrade(&counter));
+        Some(PointerBatch(counter))
+    }
+
+    fn held_for(&self, viewer: &Option<String>, now: Instant) -> u32 {
+        self.state()
+            .drag
+            .as_ref()
+            .filter(|drag| drag.viewer == *viewer && drag.expires > now)
+            .map_or(0, |drag| drag.held)
+    }
+
+    fn release(&self, guard: &TabGateGuard, predicate: impl FnOnce(&Drag) -> bool) {
+        if !self.current() {
+            return;
+        }
+        let drag = {
+            let mut state = self.state();
+            if !state.drag.as_ref().is_some_and(predicate) {
+                return;
+            }
+            state.drag.take()
+        };
+        if let (Some(mut drag), Some(tab)) = (drag, self.tab.upgrade()) {
+            let _deadline = CommandDeadlineGuard::new(Instant::now() + RELEASE_DEADLINE);
+            let dispatch = TabInput(&tab);
+            track_cleanup(
+                guard,
+                dispatch.send_method(Input::CancelDragging(None), "Input.cancelDragging"),
+            );
+            drag.last.x = -1.0;
+            drag.last.y = -1.0;
+            for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                if drag.held & button.bit() != 0 {
+                    let _ = self
+                        .world
+                        .eval_in_utility(&tab, "globalThis.__refactPointerRelease?.arm()");
+                    drag.held &= !button.bit();
+                    track_cleanup(
+                        guard,
+                        dispatch.send_ordered_mouse(drag.last.release(button, drag.held)),
+                    );
+                    let _ = self
+                        .world
+                        .eval_in_utility(&tab, "globalThis.__refactPointerRelease?.disarm()");
+                }
+            }
+        }
+    }
+
+    fn record(
+        self: &Arc<Self>,
+        viewer: &Option<String>,
+        event: MouseEventPayload,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut state = self.state();
+        let held = state.drag.as_ref().map_or(0, |drag| drag.held);
+        let bit = event.button.unwrap_or(MouseButton::None).bit();
+        let held = match event.event_type {
+            MouseEventType::Pressed => held | bit,
+            MouseEventType::Released => held & !bit,
+            _ => held,
+        };
+        state.drag = (held != 0).then(|| Drag {
+            viewer: viewer.clone(),
+            held,
+            last: event,
+            expires: Instant::now() + POINTER_IDLE,
+        });
+        if state.drag.is_some()
+            && state
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.is_finished())
+        {
+            let weak = Arc::downgrade(self);
+            state.worker = Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(POINTER_TICK).await;
+                    let Some(pointer) = weak.upgrade() else { break };
+                    if shutdown.load(Ordering::Relaxed) || !pointer.current() {
+                        break;
+                    }
+                    let Some(gate) = pointer.gate.upgrade() else {
+                        break;
+                    };
+                    let mut state = pointer.state();
+                    let Some(drag) = &state.drag else {
+                        state.worker = None;
+                        break;
+                    };
+                    if drag.expires > Instant::now() {
+                        continue;
+                    }
+                    drop(state);
+                    if let Ok(guard) = gate.acquire(GateUse::Input, Instant::now()) {
+                        blocking_within(RELEASE_DEADLINE, || {
+                            pointer.release(&guard, |drag| drag.expires <= Instant::now())
+                        });
+                    };
+                }
+            }));
+        }
+    }
+}
+
+fn track_cleanup(guard: &TabGateGuard, result: Result<InputReceipt, InputDispatchFailure>) {
+    match result {
+        Ok((event, reply)) => guard.track_input_cleanup(event, Instant::now(), reply),
+        Err(_) => guard.mark_input_unconfirmed(),
+    }
+}
+
+fn pointer_tab(
+    key: &viewers::TabKey,
+    fence: &TabFence,
+    gate: &Arc<TabGate>,
+    world: refact_browser::WorldManager,
+) -> Arc<PointerTab> {
+    let mut entries = POINTER_TABS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    entries.retain(|_, pointer| pointer.current() && pointer.gate.strong_count() > 0);
+    entries
+        .entry(key.clone())
+        .or_insert_with(|| {
+            let pointer = Arc::new(PointerTab {
+                owner: Arc::downgrade(&fence.ownership),
+                tab: Arc::downgrade(&fence.tab),
+                gate: Arc::downgrade(gate),
+                world,
+                epoch: fence.epoch,
+                state: Default::default(),
+            });
+            let weak = Arc::downgrade(&pointer);
+            gate.set_before_tool(Arc::new(move |guard| {
+                if let Some(pointer) = weak.upgrade() {
+                    pointer.release(guard, |_| true);
+                }
+            }));
+            pointer
+        })
+        .clone()
+}
+
+fn pointer_viewer_disconnected(
+    key: &viewers::TabKey,
+    tab: &Arc<headless_chrome::Tab>,
+    viewer: &str,
+) {
+    let pointer = POINTER_TABS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .cloned();
+    let Some(pointer) = pointer.filter(|pointer| pointer.tab.ptr_eq(&Arc::downgrade(tab))) else {
+        return;
+    };
+    if let Some(drag) = pointer
+        .state()
+        .drag
+        .as_mut()
+        .filter(|drag| drag.viewer.as_deref() == Some(viewer))
+    {
+        drag.expires = Instant::now();
+    };
+}
+
+struct PointerInput<'a> {
+    tab: TabInput<'a>,
+    pointer: &'a Arc<PointerTab>,
+    viewer: &'a Option<String>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InputSink for PointerInput<'_> {
+    fn send(&mut self, event: PlannedInput) -> Result<InputReceipt, InputDispatchFailure> {
+        let mouse = match &event {
+            PlannedInput::Mouse(mouse) => Some(mouse.clone()),
+            _ => None,
+        };
+        let result = match &event {
+            PlannedInput::Mouse(mouse)
+                if mouse.event_type != MouseEventType::Moved || mouse.buttons != Some(0) =>
+            {
+                self.tab.send_ordered_mouse(mouse.clone())
+            }
+            _ => self.tab.send(event),
+        };
+        if let Some(mouse) = mouse.filter(|mouse| {
+            result.as_ref().map_or_else(
+                |error| error.effect_possible && mouse.event_type == MouseEventType::Pressed,
+                |_| true,
+            )
+        }) {
+            self.pointer
+                .record(self.viewer, mouse, self.shutdown.clone());
+        }
+        result
+    }
 }
 
 struct PressTracker<'a, D> {
@@ -1406,7 +2354,7 @@ impl<D: InputSink> PressTracker<'_, D> {
     }
 }
 
-struct TabInput<'a>(&'a headless_chrome::Tab);
+pub(super) struct TabInput<'a>(pub(super) &'a headless_chrome::Tab);
 
 fn notify_input_settled() {
     changes::notify(BrowserChange::Input);
@@ -1441,18 +2389,48 @@ fn map_input_reply<C: Method>(
 }
 
 impl TabInput<'_> {
-    fn send_method<C>(
+    fn send_ordered_mouse(
         &self,
-        method: C,
+        payload: MouseEventPayload,
+    ) -> Result<InputReceipt, InputDispatchFailure> {
+        let event = mouse_event_label(payload.event_type);
+        // Chrome can coalesce outstanding mouse moves across its native drag transition.
+        self.send_ordered_method(mouse_command(payload), event)
+    }
+
+    fn send_ordered_method<C>(
+        &self,
+        command: C,
         event: &'static str,
     ) -> Result<InputReceipt, InputDispatchFailure>
     where
-        C: Method + serde::Serialize + 'static,
-        C::ReturnObject: Send + 'static,
+        C: Method + serde::Serialize,
+    {
+        let call = self.send_target_method(command, event)?;
+        call.wait().map_err(|error| {
+            InputDispatchFailure::from_cdp(
+                &error,
+                error.downcast_ref(),
+                "Failed to confirm browser input event",
+                event,
+            )
+        })?;
+        Ok((
+            event,
+            Box::new(|| Poll::Ready(InputAcknowledgment::Confirmed)),
+        ))
+    }
+
+    fn send_target_method<C>(
+        &self,
+        method: C,
+        event: &'static str,
+    ) -> Result<PendingTargetCall<C>, InputDispatchFailure>
+    where
+        C: Method + serde::Serialize,
     {
         self.0
             .send_method_with_waker(method, Arc::new(notify_input_settled))
-            .map(|call| (event, input_reply(call)))
             .map_err(|error| {
                 let mut failure = InputDispatchFailure::from_cdp(
                     &error,
@@ -1466,6 +2444,19 @@ impl TabInput<'_> {
                 failure
             })
     }
+
+    fn send_method<C>(
+        &self,
+        method: C,
+        event: &'static str,
+    ) -> Result<InputReceipt, InputDispatchFailure>
+    where
+        C: Method + serde::Serialize + 'static,
+        C::ReturnObject: Send + 'static,
+    {
+        self.send_target_method(method, event)
+            .map(|call| (event, input_reply(call)))
+    }
 }
 
 fn mouse_event_label(event: MouseEventType) -> &'static str {
@@ -1478,35 +2469,7 @@ fn mouse_event_label(event: MouseEventType) -> &'static str {
 }
 
 fn mouse_command(payload: MouseEventPayload) -> Input::DispatchMouseEvent {
-    use Input::{DispatchMouseEventTypeOption as Type, MouseButton as Button};
-    Input::DispatchMouseEvent {
-        Type: match payload.event_type {
-            MouseEventType::Moved => Type::MouseMoved,
-            MouseEventType::Pressed => Type::MousePressed,
-            MouseEventType::Released => Type::MouseReleased,
-            MouseEventType::Wheel => Type::MouseWheel,
-        },
-        x: payload.x,
-        y: payload.y,
-        modifiers: Some(payload.modifiers),
-        timestamp: None,
-        button: payload.button.map(|button| match button {
-            MouseButton::Left => Button::Left,
-            MouseButton::Middle => Button::Middle,
-            MouseButton::Right => Button::Right,
-            _ => unreachable!("Project Browser only accepts primary mouse buttons"),
-        }),
-        buttons: payload.buttons,
-        click_count: payload.click_count,
-        force: payload.force,
-        tangential_pressure: None,
-        tilt_x: None,
-        tilt_y: None,
-        twist: None,
-        delta_x: payload.delta_x,
-        delta_y: payload.delta_y,
-        pointer_Type: None,
-    }
+    payload.into_cdp()
 }
 
 impl InputSink for TabInput<'_> {
@@ -1525,26 +2488,33 @@ impl InputSink for TabInput<'_> {
                     }
                     KeyEventType::KeyUp => (Type::KeyUp, "Input.dispatchKeyEvent/keyUp"),
                 };
-                self.send_method(
-                    Input::DispatchKeyEvent {
-                        Type: event_type,
-                        modifiers: Some(payload.modifiers),
-                        timestamp: None,
-                        text: payload.text,
-                        unmodified_text: payload.unmodified_text,
-                        key_identifier: None,
-                        code: Some(payload.code),
-                        key: Some(payload.key),
-                        windows_virtual_key_code: Some(payload.windows_virtual_key_code),
-                        native_virtual_key_code: None,
-                        auto_repeat: payload.auto_repeat,
-                        is_keypad: payload.is_keypad,
-                        is_system_key: None,
-                        location: Some(payload.location),
-                        commands: payload.commands,
-                    },
-                    kind,
-                )
+                let clipboard = payload.commands.as_ref().is_some_and(|commands| {
+                    commands
+                        .iter()
+                        .any(|cmd| matches!(cmd.as_str(), "copy" | "cut" | "paste"))
+                });
+                let command = Input::DispatchKeyEvent {
+                    Type: event_type,
+                    modifiers: Some(payload.modifiers),
+                    timestamp: None,
+                    text: payload.text,
+                    unmodified_text: payload.unmodified_text,
+                    key_identifier: None,
+                    code: Some(payload.code),
+                    key: Some(payload.key),
+                    windows_virtual_key_code: Some(payload.windows_virtual_key_code),
+                    native_virtual_key_code: None,
+                    auto_repeat: payload.auto_repeat,
+                    is_keypad: payload.is_keypad,
+                    is_system_key: None,
+                    location: Some(payload.location),
+                    commands: payload.commands,
+                };
+                if clipboard {
+                    self.send_ordered_method(command, kind)
+                } else {
+                    self.send_method(command, kind)
+                }
             }
             PlannedInput::Key(KeyboardDispatch::InsertText(text)) => self.send_method(
                 Input::InsertText {
@@ -1571,33 +2541,27 @@ fn mouse_payload(event_type: MouseEventType, x: f64, y: f64, mask: u32) -> Mouse
     }
 }
 
-fn button_bit(button: MouseButton) -> u32 {
-    match button {
-        MouseButton::None => 0,
-        MouseButton::Left => 1,
-        MouseButton::Right => 2,
-        MouseButton::Middle => 4,
-    }
-}
-
 #[derive(Default)]
-struct RecordingKeyboard(Vec<PlannedInput>);
+struct RecordingKeyboard(Vec<KeyEventPayload>);
 
 impl KeyboardDispatcher for RecordingKeyboard {
     fn dispatch(&mut self, event: KeyboardDispatch) -> Result<(), String> {
-        self.0.push(PlannedInput::Key(event));
+        let KeyboardDispatch::Key(event) = event else {
+            return Err("key chord unexpectedly produced text insertion".into());
+        };
+        self.0.push(event);
         Ok(())
     }
 }
 
-struct InputPlan {
+pub(super) struct InputPlan {
     kind: &'static str,
     events: Vec<PlannedInput>,
     cleanup_capacity: usize,
 }
 
 impl InputPlan {
-    fn new(gesture: Gesture, mask: u32) -> Result<Self, String> {
+    pub(super) fn new(gesture: Gesture, mask: u32) -> Result<Self, String> {
         let (kind, events, cleanup_capacity) = match gesture {
             Gesture::Click {
                 x,
@@ -1612,7 +2576,7 @@ impl InputPlan {
                 };
                 let events = [
                     mouse_payload(MouseEventType::Moved, x, y, mask),
-                    pressed(MouseEventType::Pressed, button_bit(button)),
+                    pressed(MouseEventType::Pressed, button.bit()),
                     pressed(MouseEventType::Released, 0),
                 ];
                 (
@@ -1635,13 +2599,15 @@ impl InputPlan {
                 })],
                 0,
             ),
+            Gesture::Pointer(events) => (
+                "pointer",
+                events.into_iter().map(PlannedInput::Mouse).collect(),
+                4,
+            ),
             Gesture::Key(chord) => {
                 let mut recording = RecordingKeyboard::default();
                 Keyboard::new(&mut recording).press(&chord, None)?;
-                let presses = recording.0.iter().filter(|event| {
-                    matches!(event, PlannedInput::Key(KeyboardDispatch::Key(key)) if key.event_type != KeyEventType::KeyUp)
-                }).count();
-                ("key", recording.0, presses)
+                return Ok(Self::from_key_events(recording.0));
             }
             Gesture::Text(text) => (
                 "text",
@@ -1656,16 +2622,75 @@ impl InputPlan {
         })
     }
 
-    fn capacity(&self) -> usize {
+    fn apply_key_metadata(&mut self, post: &InputBody) -> Option<String> {
+        let mut key_events = self
+            .events
+            .iter_mut()
+            .filter_map(|event| match event {
+                PlannedInput::Key(KeyboardDispatch::Key(key)) => Some(key),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let index = key_events
+            .iter()
+            .rposition(|key| key.event_type != KeyEventType::KeyUp)?;
+        let press = &mut key_events[index];
+        let original = press.code.clone();
+        let commands = post
+            .commands
+            .as_ref()
+            .map(|items| items.iter().map(|command| command.name().into()).collect());
+        press.apply_ui_metadata(
+            post.code.as_deref(),
+            post.location,
+            post.auto_repeat,
+            commands,
+        );
+        let code = press.code.clone();
+        if let Some(release) = key_events[index + 1..]
+            .iter_mut()
+            .find(|event| event.code == original)
+        {
+            release.apply_ui_metadata(post.code.as_deref(), post.location, None, None);
+        }
+        Some(code)
+    }
+
+    fn drop_unmatched_releases(&mut self, mut held: u32) -> usize {
+        let len = self.events.len();
+        self.events.retain_mut(|event| {
+            let PlannedInput::Mouse(event) = event else {
+                return true;
+            };
+            let bit = event.button.unwrap_or(MouseButton::None).bit();
+            match event.event_type {
+                MouseEventType::Pressed => held |= bit,
+                MouseEventType::Released if held & bit == 0 => return false,
+                MouseEventType::Released => held &= !bit,
+                MouseEventType::Moved => {
+                    let buttons = event.buttons.unwrap_or(0) & held;
+                    event.buttons = Some(buttons);
+                    if buttons & bit == 0 {
+                        event.button = Some(MouseButton::None);
+                    }
+                }
+                MouseEventType::Wheel => {}
+            }
+            true
+        });
+        len - self.events.len()
+    }
+
+    pub(super) fn capacity(&self) -> usize {
         self.events.len() + self.cleanup_capacity
     }
 
-    fn spatial(&self) -> bool {
-        matches!(self.kind, "click" | "wheel")
+    pub(super) fn spatial(&self) -> bool {
+        matches!(self.kind, "click" | "wheel" | "pointer")
     }
 }
 
-fn send_input_plan<D: InputSink>(
+pub(super) fn send_input_plan<D: InputSink>(
     guard: &TabGateGuard,
     sink: &mut D,
     plan: InputPlan,
@@ -1702,7 +2727,7 @@ fn send_input_plan<D: InputSink>(
                 "Project Browser input dispatch failed"
             );
         }
-        if !input.pending.is_empty() {
+        if kind != "pointer" && !input.pending.is_empty() {
             blocking_within(RELEASE_DEADLINE, || input.release_pending());
         }
         if failure.effect_possible {
@@ -1794,7 +2819,7 @@ const NAVIGATE_UNSENT_FAILURE: FailureDetails = FailureDetails {
     failed_prefix: "the navigation was not started: ",
 };
 
-struct TabFence {
+pub(super) struct TabFence {
     ownership: Arc<refact_browser::RuntimeOwnership>,
     owner_epoch: u64,
     epoch: u64,
@@ -1802,7 +2827,7 @@ struct TabFence {
 }
 
 impl TabFence {
-    fn new(rt: &BrowserRuntime, tab: Arc<headless_chrome::Tab>) -> Self {
+    pub(super) fn new(rt: &BrowserRuntime, tab: Arc<headless_chrome::Tab>) -> Self {
         Self {
             ownership: rt.ownership.clone(),
             owner_epoch: rt.ownership.owner_epoch(),
@@ -1811,7 +2836,7 @@ impl TabFence {
         }
     }
 
-    fn validate(&self, rt: &BrowserRuntime, effect: &str) -> Result<(), ScratchError> {
+    pub(super) fn validate(&self, rt: &BrowserRuntime, effect: &str) -> Result<(), ScratchError> {
         if !Arc::ptr_eq(&rt.ownership, &self.ownership) || !self.current() {
             return Err(self.replaced(effect));
         }
@@ -1825,12 +2850,14 @@ impl TabFence {
         }
     }
 
-    fn current(&self) -> bool {
+    pub(super) fn current(&self) -> bool {
         self.ownership.is_connection_epoch(self.epoch)
             && self.ownership.owner_epoch() == self.owner_epoch
     }
 
-    async fn admit(
+    /// Admission may restore a minimized window. Call without either runtime or tab lock, then
+    /// validate this same fence under the runtime lock after taking the dispatch gate.
+    pub(super) async fn admit(
         &self,
         app: &AppState,
         expected_scope: &ProjectBrowserScope,
@@ -1886,7 +2913,7 @@ impl TabFence {
         )
     }
 
-    async fn lock<'a>(
+    pub(super) async fn lock<'a>(
         &self,
         runtime: &'a RuntimeArc,
         effect: &str,
@@ -1943,30 +2970,45 @@ const RESIZE_SKIPPED: &str = "the pane size was not applied; try again";
 const INPUT_SKIPPED: &str = "the input was not sent";
 const NAVIGATE_SKIPPED: &str = "the navigation was not started; try again";
 
-fn gate_busy(holder: GateUse, skipped: &str) -> ScratchError {
-    fail(
-        StatusCode::CONFLICT,
-        format!(
-            "this tab is busy with {}; {skipped}",
-            gate_use_label(holder)
-        ),
-    )
+fn gate_busy(holder: GateUse, skipped: &str) -> DockError {
+    let detail = format!(
+        "this tab is busy with {}; {skipped}",
+        gate_use_label(holder)
+    );
+    let mut error = coded_conflict("tab_busy", detail);
+    error.holder = Some(if holder == GateUse::Tool {
+        "agent"
+    } else {
+        "user"
+    });
+    error
 }
 
 /// Takes the tab's gate within the renderer budget; the runtime lock must not be held.
-fn take_gate(
+pub(super) fn take_gate(
     gate: &Arc<TabGate>,
     user: GateUse,
     skipped: &str,
-) -> Result<TabGateGuard, ScratchError> {
-    blocking_within(RENDERER_DEADLINE, || {
-        gate.acquire(user, Instant::now() + RENDERER_DEADLINE)
-    })
-    .map_err(|holder| gate_busy(holder, skipped))
+) -> Result<TabGateGuard, DockError> {
+    take_gate_within(gate, user, skipped, RENDERER_DEADLINE)
+}
+
+pub(super) fn take_gate_within(
+    gate: &Arc<TabGate>,
+    user: GateUse,
+    skipped: &str,
+    budget: Duration,
+) -> Result<TabGateGuard, DockError> {
+    blocking_within(budget, || gate.acquire(user, Instant::now() + budget))
+        .map_err(|holder| gate_busy(holder, skipped))
 }
 
 /// The pane size the tab should be given now, if any; a tool viewport wins over the pane.
-fn pane_to_apply(rt: &BrowserRuntime, guard: &TabGateGuard, tab_id: &str) -> Option<PaneMetrics> {
+pub(super) fn pane_to_apply(
+    rt: &BrowserRuntime,
+    guard: &TabGateGuard,
+    tab_id: &str,
+) -> Option<PaneMetrics> {
     if tool_override_active(rt, Some(tab_id)) {
         guard.update_view(|view| view.applied_pane = None);
         return None;
@@ -2006,26 +3048,48 @@ fn stalled_input_response(
 async fn handle_input(
     State(app): State<AppState>,
     body: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
+) -> Result<Response<Body>, DockError> {
     let post: InputBody = parse_body(&body)?;
+    if let Some(id) = &post.viewer_id {
+        viewers::validate(id)?;
+    }
     let mask = modifier_mask(&post.modifiers).map_err(unprocessable)?;
     let gesture = validate_input(&post, mask).map_err(unprocessable)?;
-    let plan = InputPlan::new(gesture, mask).map_err(unprocessable)?;
+    let mut plan = InputPlan::new(gesture, mask).map_err(unprocessable)?;
+    let code = plan.apply_key_metadata(&post);
+    let activity = input_activity(plan.kind, post.events.as_deref());
     let shutdown = &app.runtime.shutdown_flag;
     if shutdown.load(Ordering::Relaxed) {
         return Ok(shutdown_input_response());
     }
     let scope = scope(&app).await?;
     let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
-    let (tab, gate, fence) = {
+    let (tab, gate, fence, pointer_world) = {
         let mut rt = lock_runtime(&runtime).await?;
         let tab = tab_by_id(&rt, &post.tab_id);
         check_fence(&post.runtime_id, &runtime_id, tab.is_some()).map_err(fence_error)?;
         let tab = tab.ok_or_else(|| fence_error(FenceError::TabChanged))?;
         let gate = rt.tab_gate(&post.tab_id);
         let fence = TabFence::new(&rt, tab.clone());
-        (tab, gate, fence)
+        let pointer_world = (plan.kind == "pointer").then(|| rt.world_manager.clone());
+        (tab, gate, fence, pointer_world)
     };
+    let key = viewers::TabKey::new(&runtime_id, &post.tab_id);
+    let pointer = pointer_world.map(|world| pointer_tab(&key, &fence, &gate, world));
+    if pointer.is_some() {
+        gate.input_health(Instant::now(), fence.epoch, tab.is_transport_open());
+    }
+    let _batch =
+        if let Some(pointer) = &pointer {
+            let Some(batch) = pointer.reserve(&post.viewer_id) else {
+                let input = gate.input_health(Instant::now(), fence.epoch, tab.is_transport_open());
+                return Ok(stalled_input_response(&runtime_id, &post.tab_id, input,
+                "This viewer already has two pointer batches in flight. This input was not sent."));
+            };
+            Some(batch)
+        } else {
+            None
+        };
     let visibility = fence.admit(&app, &scope, INPUT_SKIPPED).await;
     if shutdown.load(Ordering::Relaxed) {
         return Ok(shutdown_input_response());
@@ -2036,32 +3100,57 @@ async fn handle_input(
         return Ok(shutdown_input_response());
     }
     let guard = guard?;
-    fence
-        .lock(&runtime, "; the input was not sent")
-        .await?
-        .touch();
+    gate.settle_capture(Instant::now());
+    let world = {
+        let mut rt = fence.lock(&runtime, "; the input was not sent").await?;
+        rt.touch();
+        post.report_default_prevented
+            .then(|| rt.world_manager.clone())
+    };
+    let coordinates = plan.spatial();
+    if post.spatial_revision.is_some() && !coordinates {
+        return Err(
+            unprocessable("spatial_revision is only accepted for coordinate input".into()).into(),
+        );
+    }
+    let tokened = post.spatial_revision.is_some();
+    if let Some(refusal) = coordinates
+        .then(|| capture_refusal(coordinate_capture_state(&guard, tokened)))
+        .flatten()
+    {
+        return Err(refusal);
+    }
     if let Some(expected) = post.spatial_revision.as_deref() {
-        if !plan.spatial() {
-            return Err(unprocessable(
-                "spatial_revision is only accepted for click or wheel".into(),
-            ));
-        }
         if !guard.accepts_spatial(expected) {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "stale browser frame; the input was not sent",
-            ));
+            return Err(stale_frame());
         }
     }
     if shutdown.load(Ordering::Relaxed) {
         return Ok(shutdown_input_response());
     }
+    let clipboard_transaction = if post.commands.as_ref().is_some_and(|commands| {
+        commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                EditingCommand::Copy | EditingCommand::Cut | EditingCommand::Paste
+            )
+        })
+    }) {
+        let lock = refact_browser::shell::clipboard::transaction_lock(&fence.ownership);
+        Some(tokio::time::timeout(RENDERER_DEADLINE, lock.lock_owned()).await.map_err(|_| {
+            DockError::coded(StatusCode::SERVICE_UNAVAILABLE, "runtime_busy",
+                "another clipboard operation is in progress; the input was not sent; it is safe to retry")
+        })?)
+    } else {
+        None
+    };
     if let Err(input) = guard.admit_input(
         plan.capacity(),
         Instant::now(),
         fence.epoch,
         tab.is_transport_open(),
     ) {
+        drop(clipboard_transaction);
         drop(guard);
         drop(fence.lock(&runtime, "; the input was not sent").await?);
         let detail = match input.reason {
@@ -2075,7 +3164,8 @@ async fn handle_input(
                 return Err(renderer_failure_status(
                     RendererFailure::from_cdp(ConnectionClosed {}),
                     &INPUT_UNSENT_FAILURE,
-                ))
+                )
+                .into());
             }
         };
         return Ok(stalled_input_response(
@@ -2088,19 +3178,78 @@ async fn handle_input(
     if shutdown.load(Ordering::Relaxed) {
         return Ok(shutdown_input_response());
     }
-    let result = send_input_plan(&guard, &mut TabInput(&tab), plan, || {
+    let mut probe = world.zip(code).and_then(|(world, code)| {
+        blocking_within(refact_browser::shell::keys::REPORT_TIMEOUT, || {
+            refact_browser::shell::keys::Probe::arm(
+                &fence.ownership,
+                fence.epoch,
+                &world,
+                &tab,
+                &code,
+            )
+        })
+    });
+    let spatial_current = || {
         post.spatial_revision
             .as_deref()
             .is_none_or(|expected| guard.accepts_spatial(expected))
-    });
+            && !(coordinates && coordinate_capture_state(&guard, tokened) != CaptureState::Clear)
+    };
+    let mut dropped_pointer_events = 0;
+    let mut sent = true;
+    let result = if let Some(pointer) = &pointer {
+        if spatial_current() {
+            let now = Instant::now();
+            dropped_pointer_events =
+                plan.drop_unmatched_releases(pointer.held_for(&post.viewer_id, now));
+            sent = !plan.events.is_empty();
+            if sent {
+                blocking_within(RELEASE_DEADLINE, || {
+                    pointer.release(&guard, |drag| {
+                        drag.viewer != post.viewer_id || drag.expires <= now
+                    })
+                });
+            }
+        }
+        let mut sink = PointerInput {
+            tab: TabInput(&tab),
+            pointer,
+            viewer: &post.viewer_id,
+            shutdown: shutdown.clone(),
+        };
+        let result = send_input_plan(&guard, &mut sink, plan, spatial_current);
+        if result.as_ref().is_err_and(|error| error.effect_possible) {
+            blocking_within(RELEASE_DEADLINE, || pointer.release(&guard, |_| true));
+        }
+        result
+    } else {
+        send_input_plan(&guard, &mut TabInput(&tab), plan, spatial_current)
+    };
+    drop(clipboard_transaction);
     let input = gate.input_health(Instant::now(), fence.epoch, tab.is_transport_open());
+    if result.is_ok() && sent {
+        if let Some(id) = post.viewer_id.as_deref() {
+            viewers::input(&key, &tab, id);
+        }
+        if let Some(activity) = activity {
+            fence
+                .ownership
+                .shell_journal()
+                .record_human(&post.tab_id, activity);
+        }
+    }
+    let prevented = if result.is_ok() {
+        match probe.as_mut() {
+            Some(probe) => probe.report().await,
+            None => None,
+        }
+    } else {
+        None
+    };
     drop(guard);
     if let Err(error) = result {
-        if error.stale_frame {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "stale browser frame; the input was not sent",
-            ));
+        if let Some(stale) = input_stale_response(&error) {
+            return Err(stale);
         }
         return Err(failure_status(
             &runtime,
@@ -2117,16 +3266,29 @@ async fn handle_input(
                 "; the input was not sent"
             },
         )
-        .await);
+        .await
+        .into());
     }
-    let _final = fence.lock(&runtime, "; the input was sent").await?;
-    Ok(json_response(
-        StatusCode::ACCEPTED,
-        serde_json::json!({
-            "ok": true, "runtime_id": runtime_id, "tab_id": post.tab_id,
-            "input_delivery": "sent", "input": input,
-        }),
-    ))
+    let effect = if sent {
+        "; the input was sent"
+    } else {
+        "; the input was not sent"
+    };
+    let mut rt = fence.lock(&runtime, effect).await?;
+    if sent && post.viewer_id.is_some() {
+        viewers::sync(&key, &mut rt, &tab);
+    }
+    let mut value = serde_json::json!({
+        "ok": true, "runtime_id": runtime_id, "tab_id": post.tab_id,
+        "input_delivery": "sent", "input": input,
+    });
+    if dropped_pointer_events != 0 {
+        value["dropped_pointer_events"] = dropped_pointer_events.into();
+    }
+    if post.report_default_prevented {
+        value["default_prevented"] = serde_json::json!(prevented);
+    }
+    Ok(json_response(StatusCode::ACCEPTED, value))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2142,23 +3304,35 @@ struct ResizeBody {
     runtime_id: Option<String>,
     #[serde(default)]
     tab_id: Option<String>,
+    viewer_id: Option<String>,
+    zoom: Option<f64>,
+    #[serde(default)]
+    claim: bool,
 }
 
 async fn handle_resize(
     State(app): State<AppState>,
     body: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
+) -> Result<Response<Body>, DockError> {
     let post: ResizeBody = parse_body(&body)?;
-    let size =
+    if let Some(id) = &post.viewer_id {
+        viewers::validate(id)?;
+        if post.tab_id.is_none() {
+            return Err(unprocessable("tab_id is required with viewer_id".into()).into());
+        }
+    }
+    let unzoomed =
         validate_pane(post.width, post.height, post.device_scale_factor).map_err(unprocessable)?;
+    let (size, zoom) = zoomed_pane(unzoomed, post.zoom).map_err(unprocessable)?;
     let scope = scope(&app).await?;
     let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
+    let claim = post.viewer_id.as_deref().filter(|_| post.claim);
     let (tab, gate, fence) = {
         let mut rt = lock_runtime(&runtime).await?;
         if let Some(expected) = post.runtime_id.as_deref() {
             check_fence(expected, &runtime_id, true).map_err(fence_error)?;
             if !rt.ownership.is_current_generation() {
-                return Err(fence_error(FenceError::RuntimeChanged));
+                return Err(fence_error(FenceError::RuntimeChanged).into());
             }
         }
         let tab = match post.tab_id.as_deref() {
@@ -2166,37 +3340,97 @@ async fn handle_resize(
             None => rt.get_active_tab(),
         };
         let Some(tab) = tab else {
-            rt.pane.remember(None, size);
+            rt.pane.remember(None, unzoomed);
             return Ok(resize_response(
                 &runtime_id,
                 size,
                 false,
                 Some("no_active_tab"),
+                None,
+                1.0,
             ));
         };
+        if let Some(id) = post.viewer_id.as_deref().filter(|_| claim.is_none()) {
+            let key = viewers::TabKey::new(&runtime_id, tab.get_target_id());
+            let ownership = viewers::resize(&key, &tab, id, size, false);
+            if !ownership.owner {
+                return Ok(resize_response(
+                    &runtime_id,
+                    size,
+                    false,
+                    Some(viewers::OWNED_BY_ANOTHER),
+                    Some(ownership.epoch),
+                    echoed_zoom(&rt, tab.get_target_id()),
+                ));
+            }
+        }
         let gate = rt.tab_gate(tab.get_target_id());
         let fence = TabFence::new(&rt, tab.clone());
         (tab, gate, fence)
     };
     let tab_id = tab.get_target_id().to_string();
-    let remember_cached = |rt: &mut BrowserRuntime, guard: &TabGateGuard| {
-        if tool_override_active(rt, Some(&tab_id)) {
+    let key = viewers::TabKey::new(&runtime_id, &tab_id);
+    let non_owner_response = |rt: &BrowserRuntime, epoch| {
+        resize_response(
+            &runtime_id,
+            size,
+            false,
+            Some(viewers::OWNED_BY_ANOTHER),
+            Some(epoch),
+            echoed_zoom(rt, &tab_id),
+        )
+    };
+    // Ownership changes are ordered with pane writes: a claim takes effect only under the hold of
+    // the tab gate that settles or applies its size, so a claim refused for a busy tab changes
+    // neither the owner nor the pane.
+    let settle = |rt: &mut BrowserRuntime, guard: &TabGateGuard, dispatch_hold: bool| {
+        let override_active = tool_override_active(rt, Some(&tab_id));
+        let cached = guard.view().applied_pane == Some(size);
+        let epoch = match (post.viewer_id.as_deref(), claim) {
+            (_, Some(id)) => {
+                if !override_active && !cached && !dispatch_hold {
+                    return None;
+                }
+                Some(viewers::resize(&key, &tab, id, size, true).epoch)
+            }
+            (Some(id), None) => {
+                let ownership = viewers::owns(&key, &tab, id);
+                if !ownership.owner {
+                    return Some(non_owner_response(rt, ownership.epoch));
+                }
+                Some(ownership.epoch)
+            }
+            (None, None) => {
+                viewers::discard_pending(&key, &tab);
+                None
+            }
+        };
+        if post.viewer_id.is_some() {
+            viewers::sync(&key, rt, &tab);
+        }
+        if override_active {
             guard.update_view(|view| view.applied_pane = None);
+            rt.pane.remember(None, unzoomed);
             rt.pane.remember(Some(&tab_id), size);
             gate.request_frame_mapping();
-            Some(resize_response(
+            publish_zoom(&fence, 1.0);
+            return Some(resize_response(
                 &runtime_id,
                 size,
                 false,
                 Some("tool_viewport_override_active"),
-            ))
-        } else if guard.view().applied_pane == Some(size) {
+                epoch,
+                1.0,
+            ));
+        }
+        if cached {
+            rt.pane.remember(None, unzoomed);
             rt.pane.remember(Some(&tab_id), size);
             gate.request_frame_mapping();
-            Some(resize_response(&runtime_id, size, true, None))
-        } else {
-            None
+            publish_zoom(&fence, zoom);
+            return Some(resize_response(&runtime_id, size, true, None, epoch, zoom));
         }
+        None
     };
     fence.validate_scope(&app, &scope, RESIZE_SKIPPED).await?;
     {
@@ -2204,7 +3438,7 @@ async fn handle_resize(
         let mut rt = fence
             .lock(&runtime, "; the pane size was not applied")
             .await?;
-        if let Some(response) = remember_cached(&mut rt, &guard) {
+        if let Some(response) = settle(&mut rt, &guard, false) {
             return Ok(response);
         }
     }
@@ -2214,13 +3448,23 @@ async fn handle_resize(
         let mut rt = fence
             .lock(&runtime, "; the pane size was not applied")
             .await?;
-        if let Some(response) = remember_cached(&mut rt, &guard) {
+        if let Some(response) = settle(&mut rt, &guard, true) {
             return Ok(response);
         }
     }
-    if let Err(failure) = blocking_within(RENDERER_DEADLINE, || {
+    let owner_write = match viewers::fence_pane_write(&key, &tab, post.viewer_id.as_deref()) {
+        Ok(write) => write,
+        Err(ownership) => {
+            let rt = fence
+                .lock(&runtime, "; the pane size was not applied")
+                .await?;
+            return Ok(non_owner_response(&rt, ownership.epoch));
+        }
+    };
+    let applied = blocking_within(RENDERER_DEADLINE, || {
         apply_pane_viewport(&tab, &guard, size)
-    }) {
+    });
+    if let Err(failure) = applied {
         guard.update_view(|view| view.applied_pane = None);
         return Err(failure_status(
             &runtime,
@@ -2229,15 +3473,40 @@ async fn handle_resize(
             &RESIZE_FAILURE,
             "; the pane size may have been applied",
         )
-        .await);
+        .await
+        .into());
     }
     // Mark the cache unknown until the runtime confirms it can commit the new size.
     guard.update_view(|view| view.applied_pane = None);
     let mut rt = fence.lock(&runtime, "; the pane size was applied").await?;
-    rt.pane.remember(Some(&tab_id), size);
     guard.update_view(|view| view.applied_pane = Some(size));
+    rt.pane.remember(None, unzoomed);
+    rt.pane.remember(Some(&tab_id), size);
     gate.request_frame_mapping();
-    Ok(resize_response(&runtime_id, size, true, None))
+    let epoch = post.viewer_id.is_some().then(|| owner_write.epoch());
+    drop(owner_write);
+    publish_zoom(&fence, zoom);
+    let activity = if post.zoom.is_some() {
+        HumanActivityKind::Zoom
+    } else {
+        HumanActivityKind::Resize
+    };
+    fence
+        .ownership
+        .shell_journal()
+        .record_human(&tab_id, activity);
+    Ok(resize_response(&runtime_id, size, true, None, epoch, zoom))
+}
+
+fn echoed_zoom(runtime: &BrowserRuntime, tab_id: &str) -> f64 {
+    if tool_override_active(runtime, Some(tab_id)) {
+        return 1.0;
+    }
+    runtime
+        .ownership
+        .shell_events()
+        .and_then(|events| events.tab(tab_id))
+        .map_or(1.0, |tab| tab.zoom)
 }
 
 fn resize_response(
@@ -2245,16 +3514,44 @@ fn resize_response(
     size: PaneMetrics,
     applied: bool,
     reason: Option<&str>,
+    owner_epoch: Option<u64>,
+    zoom: f64,
 ) -> Response<Body> {
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({
-            "runtime_id": runtime_id,
-            "applied": applied,
-            "reason": reason,
-            "viewport": size,
-        }),
-    )
+    let mut body = serde_json::json!({
+        "runtime_id": runtime_id,
+        "applied": applied,
+        "reason": reason,
+        "viewport": size,
+        "zoom": zoom,
+    });
+    if let Some(epoch) = owner_epoch {
+        body["owner_epoch"] = epoch.into();
+    }
+    json_response(StatusCode::OK, body)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewerReleaseBody {
+    runtime_id: String,
+    tab_id: String,
+    viewer_id: String,
+}
+
+/// A viewer that leaves a tab gives up its pane: it expires after the reconnect grace, so a
+/// remount that resizes again keeps its standing. Unknown runtimes, tabs and viewers are
+/// accepted too, so a release is idempotent.
+async fn handle_viewer_release(body: hyper::body::Bytes) -> Result<Response<Body>, DockError> {
+    let post: ViewerReleaseBody = parse_body(&body)?;
+    viewers::validate(&post.viewer_id)?;
+    viewers::release(
+        &viewers::TabKey::new(&post.runtime_id, &post.tab_id),
+        &post.viewer_id,
+    );
+    Ok(Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .body(Body::empty())
+        .expect("fixed empty response"))
 }
 
 #[cfg(test)]
@@ -2271,26 +3568,6 @@ mod tests {
     use axum::http::Request;
     use hyper::body::to_bytes;
     use tower::ServiceExt;
-
-    #[test]
-    fn navigate_urls_are_limited_to_http_https_and_blank() {
-        assert_eq!(validate_navigate_url("about:blank").unwrap(), "about:blank");
-        assert!(validate_navigate_url(" https://example.com/a ").is_ok());
-        assert!(validate_navigate_url("http://localhost:3000").is_ok());
-        for bad in [
-            "",
-            "javascript:alert(1)",
-            "file:///etc/passwd",
-            "chrome://settings",
-            "data:text/html,hi",
-            "view-source:https://example.com",
-            "https://",
-            "not a url",
-        ] {
-            assert!(validate_navigate_url(bad).is_err(), "{bad}");
-        }
-        assert!(validate_navigate_url(&format!("https://e.com/{}", "a".repeat(9000))).is_err());
-    }
 
     #[test]
     fn modifiers_are_mapped_and_bounded() {
@@ -2337,7 +3614,7 @@ mod tests {
     #[test]
     fn pane_and_coordinates_are_bounded() {
         assert!(validate_pane(800, 600, None).is_ok());
-        for invalid in [f64::NAN, f64::INFINITY, 0.99, 2.01] {
+        for invalid in [f64::NAN, f64::INFINITY, 0.24, 10.01] {
             assert!(validate_pane(800, 600, Some(invalid)).is_err());
         }
         assert_eq!(
@@ -2772,6 +4049,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(failure.stale_frame && !failure.effect_possible);
+        let response = input_stale_response(&failure).unwrap().into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"detail":"stale browser frame; the input was not sent", "code":"stale_frame"})
+        );
         assert!(input.attempted.is_empty());
         assert_eq!(gate.input_health(Instant::now(), 7, true).pending_events, 0);
     }
@@ -3057,6 +4342,7 @@ mod tests {
             opened_by_chat: Some("chat-a".into()),
             last_chat: Some("chat-b".into()),
             last_used_ms: Some(1_700_000_000_000),
+            ..refact_browser::TabMeta::default()
         };
         assert_eq!(
             serde_json::to_value(tab_status(&tab, Some(&meta), None)).unwrap(),
@@ -3113,7 +4399,7 @@ mod tests {
         )
     }
 
-    fn request(path: &str, body: Body) -> Request<Body> {
+    pub(super) fn request(path: &str, body: Body) -> Request<Body> {
         Request::builder()
             .method("POST")
             .uri(format!("/v1/browser/project/{path}"))
@@ -3122,7 +4408,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn post(
+    pub(super) async fn post(
         router: &axum::Router,
         path: &str,
         body: serde_json::Value,
@@ -3147,6 +4433,7 @@ mod tests {
             "/v1/browser/project/status",
             "/v1/browser/project/frame",
             "/v1/browser/project/frames/subscribe",
+            "/v1/browser/project/frames/ack",
         ] {
             let response = router
                 .clone()
@@ -3224,9 +4511,11 @@ mod tests {
             let (_app, router, _project) = harness(daemon_managed).await;
             for peer in [None, Some("192.0.2.5:8080"), Some("127.0.0.1:8080")] {
                 let mut req = request("resize", Body::from(r#"{"width":800,"height":600}"#));
+                req.headers_mut()
+                    .insert(header::HOST, HeaderValue::from_static("127.0.0.1:8001"));
                 req.headers_mut().insert(
                     header::ORIGIN,
-                    HeaderValue::from_static("http://devbox.lan:8001"),
+                    HeaderValue::from_static("http://127.0.0.1:8001"),
                 );
                 if let Some(peer) = peer {
                     req.extensions_mut().insert(axum::extract::ConnectInfo(
@@ -3446,7 +4735,7 @@ mod tests {
 
     const LIVE_PAGE: &str = "data:text/html,<html><body style='margin:0'><div id=c style='font:80px sans-serif'>0</div><input id=i style='position:absolute;left:0;top:200px;width:300px;height:40px'><script>let n=0;function tick(){n++;document.getElementById('c').textContent=String(n);requestAnimationFrame(tick)}requestAnimationFrame(tick);document.addEventListener('mousedown',e=>{if(e.target.id!=='i')document.body.style.background='red'})</script></body></html>";
 
-    fn eval_string(tab: &headless_chrome::Tab, expression: &str) -> String {
+    pub(super) fn eval_string(tab: &headless_chrome::Tab, expression: &str) -> String {
         tab.evaluate(expression, false)
             .unwrap()
             .value
@@ -3454,7 +4743,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    async fn observe_page(tab: &headless_chrome::Tab, expression: &str, expected: &str) {
+    pub(super) async fn observe_page(tab: &headless_chrome::Tab, expression: &str, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(18);
         loop {
             let result =
@@ -3481,23 +4770,36 @@ mod tests {
         }
     }
 
-    /// A local HTTP endpoint whose single request is held until released, so a batch can be
-    /// paused mid-step while other requests use the runtime.
+    /// A local HTTP endpoint that holds its first `GET /hold` until released, so a batch can be
+    /// paused mid-step while other requests use the runtime. Chrome also opens speculative
+    /// connections that close or idle without a request, so every connection is read and only
+    /// the hold request arrives and gets the answer.
     async fn held_request_server() -> (
         String,
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hold_url = format!("http://{}/hold", listener.local_addr().unwrap());
         let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer).await.unwrap();
+            let mut heads = tokio::task::JoinSet::new();
+            let mut stream = loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        heads.spawn(request_head(accepted.unwrap().0));
+                    }
+                    Some(read) = heads.join_next() => {
+                        let (stream, head) = read.unwrap();
+                        if head.starts_with("GET /hold ") {
+                            break stream;
+                        }
+                    }
+                }
+            };
             arrived_tx.send(()).unwrap();
             release_rx.await.unwrap();
             stream
@@ -3854,21 +5156,26 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
-    struct LiveProject {
+    pub(super) struct LiveProject {
         _cache: tempfile::TempDir,
         _project: tempfile::TempDir,
-        app: crate::app_state::AppState,
-        router: axum::Router,
+        pub(super) app: crate::app_state::AppState,
+        pub(super) router: axum::Router,
         scope: ProjectBrowserScope,
-        ensured: crate::integrations::browser_runtime::project_browser::EnsuredProjectRuntime,
+        pub(super) ensured:
+            crate::integrations::browser_runtime::project_browser::EnsuredProjectRuntime,
     }
 
     impl LiveProject {
-        async fn start() -> Self {
+        pub(super) async fn start() -> Self {
             Self::start_with_status(true).await
         }
 
-        async fn start_with_status(start_bus: bool) -> Self {
+        pub(super) async fn start_with_status(start_bus: bool) -> Self {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter("refact_browser=warn")
+                .with_test_writer()
+                .try_init();
             let cache = tempfile::tempdir().unwrap();
             let project = tempfile::tempdir().unwrap();
             let mut gcx = crate::global_context::tests::make_test_gcx().await;
@@ -3898,7 +5205,7 @@ mod tests {
             }
         }
 
-        async fn stop(self) {
+        pub(super) async fn stop(self) {
             let Self {
                 app,
                 scope,
@@ -3919,7 +5226,7 @@ mod tests {
         }
     }
 
-    async fn ready_status(app: &AppState) -> serde_json::Value {
+    pub(super) async fn ready_status(app: &AppState) -> serde_json::Value {
         match bus_status(app).await.0 {
             BusStatus::Ready(payload) => status_json(&payload),
             BusStatus::Busy(payload, _) => panic!("browser busy: {payload:?}"),
@@ -3927,7 +5234,7 @@ mod tests {
         }
     }
 
-    fn bus_key(app: &AppState, topic: Topic, resource: Option<&str>) -> TopicKey {
+    pub(super) fn bus_key(app: &AppState, topic: Topic, resource: Option<&str>) -> TopicKey {
         let mut key = crate::event_bus::project_key(&app.gcx, topic);
         if let refact_runtime_api::event_bus::Scope::Project {
             resource_id, ..
@@ -3938,7 +5245,10 @@ mod tests {
         key
     }
 
-    async fn subscribe_browser(app: &AppState, key: TopicKey) -> Result<Connection, ErrorCode> {
+    pub(super) async fn subscribe_browser(
+        app: &AppState,
+        key: TopicKey,
+    ) -> Result<Connection, ErrorCode> {
         let hub = &app.gcx.event_bus;
         let principal = Principal::new("engine-operator".into());
         let mut connection = hub.open(principal.clone(), crate::event_bus::identity(&app.gcx))?;
@@ -3960,7 +5270,7 @@ mod tests {
         Ok(connection)
     }
 
-    async fn status_until(
+    pub(super) async fn status_until(
         connection: &mut Connection,
         matches: impl Fn(&serde_json::Value) -> bool,
     ) -> serde_json::Value {
@@ -4039,13 +5349,28 @@ mod tests {
         live.stop().await;
     }
 
-    async fn frame_stream(app: &AppState, tab: &str) -> Result<Connection, ErrorCode> {
+    pub(super) async fn frame_stream(app: &AppState, tab: &str) -> Result<Connection, ErrorCode> {
         subscribe_browser(app, bus_key(app, Topic::BrowserFrame, Some(tab))).await
     }
 
-    async fn stream_record(body: &mut Connection) -> (serde_json::Value, hyper::body::Bytes) {
+    pub(super) async fn stream_record(
+        body: &mut Connection,
+    ) -> (serde_json::Value, hyper::body::Bytes) {
+        let (frame, jpeg, _) = stream_record_seq(body).await;
+        (frame, jpeg)
+    }
+
+    /// The next whole frame record with the bus sequence it is acknowledged by.
+    pub(super) async fn stream_record_seq(
+        body: &mut Connection,
+    ) -> (
+        serde_json::Value,
+        hyper::body::Bytes,
+        refact_runtime_api::event_bus::Seq,
+    ) {
         tokio::time::timeout(Duration::from_secs(12), async {
             let mut parts = Vec::new();
+            let mut began = false;
             loop {
                 match body.next().await.expect("event bus connection closed") {
                     WireRecord::Data(record) => match record.data_type {
@@ -4053,22 +5378,30 @@ mod tests {
                             let jpeg = base64::prelude::BASE64_STANDARD
                                 .decode(record.payload["data"].as_str().unwrap())
                                 .unwrap();
-                            return (record.payload, jpeg.into());
+                            return (record.payload, jpeg.into(), record.seq);
                         }
-                        DataType::SnapshotBegin => parts.clear(),
+                        DataType::SnapshotBegin => {
+                            parts.clear();
+                            began = true;
+                        }
+                        DataType::SnapshotChunk if !began => {}
                         DataType::SnapshotChunk => parts.extend(
                             base64::prelude::BASE64_STANDARD
                                 .decode(record.payload["data"].as_str().unwrap())
                                 .unwrap(),
                         ),
+                        DataType::SnapshotEnd if !began => {}
                         DataType::SnapshotEnd => {
                             let frame: serde_json::Value = serde_json::from_slice(&parts).unwrap();
                             let jpeg = base64::prelude::BASE64_STANDARD
                                 .decode(frame["data"].as_str().unwrap())
                                 .unwrap();
-                            return (frame, jpeg.into());
+                            return (frame, jpeg.into(), record.seq);
                         }
-                        DataType::Unavailable | DataType::Gap => parts.clear(),
+                        DataType::Unavailable | DataType::Gap => {
+                            parts.clear();
+                            began = false;
+                        }
                         ref other => panic!("unexpected frame record: {other:?}"),
                     },
                     WireRecord::Control(ControlEnvelope {
@@ -4083,13 +5416,75 @@ mod tests {
         .expect("no browser frame before deadline")
     }
 
-    async fn frame_of(app: &AppState, tab: &str) -> serde_json::Value {
+    /// Acknowledges the frame records of one credited subscription, like the GUI does.
+    #[derive(Clone)]
+    pub(super) struct FrameAcker {
+        connection_id: String,
+        principal: Principal,
+        key: TopicKey,
+    }
+
+    impl FrameAcker {
+        pub(super) fn ack(&self, app: &AppState, seq: &serde_json::Value) -> Result<(), ErrorCode> {
+            app.gcx.event_bus.ack(
+                &self.principal,
+                &refact_runtime_api::event_bus::AckRequest {
+                    connection_id: self.connection_id.clone(),
+                    topic: self.key.topic,
+                    scope: self.key.scope.clone(),
+                    seq: serde_json::from_value(seq.clone()).unwrap(),
+                },
+            )
+        }
+    }
+
+    /// A frame subscription with receiver-driven credits.
+    pub(super) async fn credited_frame_stream(
+        app: &AppState,
+        tab: &str,
+        credits: u32,
+    ) -> Result<(Connection, FrameAcker), ErrorCode> {
+        let key = bus_key(app, Topic::BrowserFrame, Some(tab));
+        let hub = &app.gcx.event_bus;
+        let principal = Principal::new("engine-operator".into());
+        let mut connection = hub.open(principal.clone(), crate::event_bus::identity(&app.gcx))?;
+        let Some(WireRecord::Control(ControlEnvelope {
+            record: ControlRecord::Hello(hello),
+            ..
+        })) = connection.next().await
+        else {
+            panic!("expected hello");
+        };
+        let admission = crate::event_bus::browser_topics::admit(app, &key).await;
+        let mut interest = serde_json::to_value(&key).unwrap();
+        interest["credits"] = credits.into();
+        let control = serde_json::from_value(serde_json::json!({
+            "connection_id": hello.connection_id, "request_id": 1, "replace": [interest],
+        }))
+        .unwrap();
+        hub.commit_with_fresh_snapshots(
+            &principal,
+            control,
+            |_| admission.map(|()| Partition::Project),
+            |_| true,
+        )?;
+        Ok((
+            connection,
+            FrameAcker {
+                connection_id: hello.connection_id,
+                principal,
+                key,
+            },
+        ))
+    }
+
+    pub(super) async fn frame_of(app: &AppState, tab: &str) -> serde_json::Value {
         stream_record(&mut frame_stream(app, tab).await.unwrap())
             .await
             .0
     }
 
-    async fn wait_unavailable(stream: &mut Connection) {
+    pub(super) async fn wait_unavailable(stream: &mut Connection) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match stream.next().await.expect("event bus connection closed") {
@@ -4106,7 +5501,7 @@ mod tests {
         .expect("no browser unavailable before deadline");
     }
 
-    async fn wait_for_frame_error(stream: &mut Connection, expected: ErrorCode) {
+    pub(super) async fn wait_for_frame_error(stream: &mut Connection, expected: ErrorCode) {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 match stream.next().await.expect("event bus connection closed") {
@@ -4347,6 +5742,7 @@ mod tests {
                 .route("/next", axum::routing::get(|| async {
                     axum::response::Html("<!doctype html><title>Next local page</title><h1>Next</h1>")
                 }))
+                .route("/counter", axum::routing::get(|| async { axum::response::Html(DPR_COUNTER_PAGE) }))
                 .into_make_service(),
         ));
         let resize = |id: &str, dpr| {
@@ -4405,6 +5801,10 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("no frame for {title} at DPR {dpr}, width {width}"))
         }
+        let gate = gate_of(&live.ensured.runtime, tab_id).await;
+        fn painted_revision(frame: &serde_json::Value) -> &str {
+            frame["spatial_revision"].as_str().unwrap()
+        }
         let (old, soft) = matching(&mut body, (1.0, 641, "First local page")).await;
         let old_token = old["spatial_revision"].as_str().unwrap();
         let (status, resized) = resize(runtime_id, 2.0).await;
@@ -4459,9 +5859,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{typed}");
         observe_page(&tab, "document.getElementById('field').value", "some text").await;
-        matching(&mut body, (2.0, 1282, "First local page")).await;
+        let (current, _) = matching(&mut body, (2.0, 1282, "First local page")).await;
+        let current_token = current["spatial_revision"].as_str().unwrap();
         let started = Instant::now();
-        let (status, ack) = click_painted(260.0, 414.0).await;
+        let (status, ack) =
+            click(current_token, 260.0 * 641.0 / 1282.0, 414.0 * 479.0 / 958.0).await;
         let gesture_ack = started.elapsed();
         assert_eq!(
             status,
@@ -4472,14 +5874,218 @@ mod tests {
         let (next, _) = matching(&mut body, (2.0, 1282, "Next local page")).await;
         assert_eq!(next["url"], format!("{base}/next"));
         assert_ne!(next["spatial_revision"], latest);
+        assert_ne!(next["spatial_revision"], current["spatial_revision"]);
         eprintln!(
             "local link input ACK in {gesture_ack:?}; sharp destination paint in {:?}",
             started.elapsed()
+        );
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id": runtime_id, "tab_id": tab_id, "width": 649, "height": 499,
+                "device_scale_factor": 1.8,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        let (status, stale) = click(painted_revision(&next), 300.0, 300.0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        let (status, nav) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"url": format!("{base}/counter"), "tab_id": tab_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{nav}");
+        let pane = (649.0, 499.0, 1.8);
+        let (_, soft) = next_decoded_frame(&mut body, Duration::from_secs(10), |frame, image| {
+            interactive_at(frame, pane)
+                && image.width() == 649
+                && rgb_near(css_rgb(frame, image, DPR_MARKER_AT), DPR_MARKER[0])
+        })
+        .await
+        .expect("an interactive DPR 1.8 frame of the counter page");
+        let clicking = Instant::now();
+        let mut clicks = 0;
+        let mut steady = None;
+        let mut sharp = None;
+        let mut tokens = Vec::new();
+        while clicks < 6 || clicking.elapsed() < Duration::from_secs(7) {
+            let (frame, image) =
+                next_decoded_frame(&mut body, Duration::from_secs(6), |frame, image| {
+                    interactive_at(frame, pane)
+                        && image.width() > 649
+                        && rgb_near(css_rgb(frame, image, DPR_MARKER_AT), DPR_MARKER[clicks % 3])
+                })
+                .await
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no sharp interactive frame after {clicks} clicks; spatial changes: {:?}",
+                        gate.spatial_changes()
+                    )
+                });
+            steady.get_or_insert_with(|| {
+                gate.spatial_changes().last().map(|(revision, _)| *revision)
+            });
+            let token = painted_revision(&frame).to_string();
+            assert_eq!(
+                blocking(|| eval_string(&tab, "document.title")),
+                format!("clicks {clicks}")
+            );
+            let (status, ack) = click(&token, 400.0, 350.0).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "click {clicks} with a sharp frame's token: {ack}; spatial changes: {:?}",
+                gate.spatial_changes()
+            );
+            tokens.push(token);
+            clicks += 1;
+            observe_page(&tab, "String(window.clicks)", &clicks.to_string()).await;
+            sharp.get_or_insert(image);
+            next_decoded_frame(&mut body, Duration::from_secs(3), |frame, image| {
+                interactive_at(frame, pane)
+                    && rgb_near(css_rgb(frame, image, DPR_MARKER_AT), DPR_MARKER[clicks % 3])
+            })
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "click {clicks} never reached a delivered interactive frame; spatial changes: {:?}",
+                    gate.spatial_changes()
+                )
+            });
+        }
+        assert!(
+            tokens.windows(2).all(|pair| pair[0] != pair[1]),
+            "each sharp capture paints a new token: {tokens:?}"
+        );
+        let (settled, _) = next_decoded_frame(&mut body, Duration::from_secs(6), |frame, image| {
+            interactive_at(frame, pane)
+                && image.width() > 649
+                && rgb_near(css_rgb(frame, image, DPR_MARKER_AT), DPR_MARKER[clicks % 3])
+        })
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "no sharp frame of the last click: {:?}",
+                gate.spatial_changes()
+            )
+        });
+        let token = painted_revision(&settled).to_string();
+        let settled_change = gate.spatial_changes().last().copied();
+        let idle = Instant::now();
+        while idle.elapsed() < Duration::from_secs(7) {
+            if let Some((frame, image)) =
+                next_decoded_frame(&mut body, Duration::from_millis(500), |_, _| true).await
+            {
+                assert!(
+                    rgb_near(
+                        css_rgb(&frame, &image, DPR_MARKER_AT),
+                        DPR_MARKER[clicks % 3]
+                    ),
+                    "an idle frame must not show older content: {frame}"
+                );
+                if frame["spatial_input"] == true {
+                    assert_eq!(
+                        painted_revision(&frame),
+                        token,
+                        "an idle static page keeps its token: {frame}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            gate.spatial_changes().last().copied(),
+            settled_change,
+            "nothing on an idle static page retires its token"
+        );
+        assert_eq!(
+            blocking(|| eval_string(&tab, "document.title")),
+            format!("clicks {clicks}")
+        );
+        let (status, ack) = click(&token, 400.0, 350.0).await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a click {:?} after the last repaint with the painted token: {ack}; spatial changes: {:?}",
+            idle.elapsed(),
+            gate.spatial_changes()
+        );
+        clicks += 1;
+        observe_page(&tab, "String(window.clicks)", &clicks.to_string()).await;
+        assert_eq!(blocking(|| eval_string(&tab, "window.last")), "400,350");
+        let changes = gate.spatial_changes();
+        let unexpected = changes
+            .iter()
+            .filter(|(revision, reason)| {
+                Some(*revision) > steady.flatten()
+                    && !matches!(
+                        reason,
+                        refact_browser::tab_gate::SpatialChange::CaptureStarted
+                            | refact_browser::tab_gate::SpatialChange::CaptureFinished
+                    )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unexpected.is_empty(),
+            "only sharp captures retire tokens on a static DPR 1.8 page: {unexpected:?} in {changes:?}"
+        );
+        eprintln!(
+            "DPR 1.8 static page: {clicks} clicks over {:?}; spatial changes {changes:?}",
+            clicking.elapsed()
+        );
+        let alternations = |image: &image::RgbImage, y: u32| {
+            (16..40)
+                .map(|x| image.get_pixel(x, y).0[1])
+                .collect::<Vec<_>>()
+                .windows(2)
+                .filter(|pair| pair[0].abs_diff(pair[1]) > 96)
+                .count()
+        };
+        let sharp = sharp.unwrap();
+        assert_eq!(sharp.dimensions(), (1168, 898));
+        let (sharp_detail, soft_detail) = (alternations(&sharp, 36), alternations(&soft, 20));
+        eprintln!(
+            "DPR 1.8 device-pixel stripe alternations: sharp {sharp_detail}, soft {soft_detail}"
+        );
+        assert!(
+            sharp_detail >= 18 && soft_detail <= 12,
+            "the DPR 1.8 sharp frame resolves single device-pixel stripes the soft frame cannot"
+        );
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id": runtime_id, "tab_id": tab_id, "width": 653, "height": 499,
+                "device_scale_factor": 1.8,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        let (status, stale) = click(&token, 400.0, 350.0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(
+            blocking(|| eval_string(&tab, "String(window.clicks)")),
+            clicks.to_string()
         );
         drop(body);
         server.abort();
         live.stop().await;
     }
+
+    const DPR_COUNTER_PAGE: &str = concat!(
+        "<!doctype html><title>clicks 0</title><style>body{margin:0;background:#fff}",
+        "#stripes{height:60px;background:repeating-linear-gradient(90deg,",
+        "#000 0 calc(1px / 1.8),#fff calc(1px / 1.8) calc(2px / 1.8))}",
+        "#marker{position:absolute;left:20px;top:80px;width:200px;height:200px;",
+        "background:rgb(220,30,30)}</style><div id=stripes></div><div id=marker></div><script>",
+        "const colors=['rgb(220,30,30)','rgb(30,160,30)','rgb(30,60,220)'];window.clicks=0;",
+        "window.last='';addEventListener('click',e=>{clicks++;last=e.clientX+','+e.clientY;",
+        "marker.style.background=colors[clicks%3];document.title='clicks '+clicks})</script>"
+    );
+    const DPR_MARKER: [[u8; 3]; 3] = [[220, 30, 30], [30, 160, 30], [30, 60, 220]];
+    const DPR_MARKER_AT: (f64, f64) = (120.0, 180.0);
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
@@ -4755,6 +6361,11 @@ mod tests {
         assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
         let live = LiveProject::start_with_status(false).await;
         let runtime = live.ensured.runtime.clone();
+        // The adoption pump adopts such tabs on its own; pause it so only the mutations act.
+        runtime
+            .lock()
+            .await
+            .store_shell_adoption(tokio::spawn(async {}));
         let stray = {
             let rt = runtime.lock().await;
             tokio::task::block_in_place(|| rt.browser.new_tab().unwrap())
@@ -4784,8 +6395,34 @@ mod tests {
             "a mutation must not adopt tabs it did not open"
         );
 
-        let listed = ready_status(&live.app).await;
-        assert!(adopted(&*runtime.lock().await), "status adopts new tabs");
+        {
+            let mut rt = runtime.lock().await;
+            let wake = rt.ownership.shell_adoption_wake().cloned().unwrap();
+            let pump = adoption::start(
+                Arc::downgrade(&runtime),
+                Arc::downgrade(&rt.ownership),
+                rt.attached_chat_id().unwrap(),
+                live.app.gcx.shutdown_flag.clone(),
+                wake,
+            );
+            rt.store_shell_adoption(pump);
+        }
+        let mut listed = ready_status(&live.app).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !adopted(&*runtime.lock().await) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("status hands new tabs to the adoption pump, which adopts them");
+        if !listed["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tab| tab["tab_id"] == stray_id.as_str())
+        {
+            listed = ready_status(&live.app).await;
+        }
         assert!(listed["tabs"]
             .as_array()
             .unwrap()
@@ -4975,7 +6612,7 @@ mod tests {
         live.stop().await;
     }
 
-    async fn gate_of(runtime: &RuntimeArc, tab_id: &str) -> Arc<TabGate> {
+    pub(super) async fn gate_of(runtime: &RuntimeArc, tab_id: &str) -> Arc<TabGate> {
         runtime.lock().await.tab_gate(tab_id)
     }
 
@@ -5010,7 +6647,10 @@ mod tests {
         .is_ok()
     }
 
-    async fn open_served_tab(runtime: &RuntimeArc, url: String) -> Arc<headless_chrome::Tab> {
+    pub(super) async fn open_served_tab(
+        runtime: &RuntimeArc,
+        url: String,
+    ) -> Arc<headless_chrome::Tab> {
         let mut rt = runtime.lock().await;
         tokio::task::block_in_place(|| {
             let tab = crate::integrations::browser_runtime::project_browser::open_project_tab(
@@ -5050,7 +6690,7 @@ mod tests {
         tokio::task::block_in_place(|| eval_string(tab, "String(window.innerWidth)"))
     }
 
-    async fn tool_batch(
+    pub(super) async fn tool_batch(
         runtime: &RuntimeArc,
         tab_id: &str,
         steps: serde_json::Value,
@@ -5150,7 +6790,18 @@ mod tests {
         let gate = gate_of(&runtime, late.get_target_id()).await;
         let current_width = inner_width(&late);
         assert_ne!(current_width, "501");
-        let hold = gate.acquire(GateUse::Frame, Instant::now()).unwrap();
+        // The adoption pump may briefly hold the new tab's gate while it adopts the target.
+        let hold = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match gate.acquire(GateUse::Frame, Instant::now()) {
+                    Ok(hold) => break hold,
+                    Err(GateUse::Tool) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Err(other) => panic!("the new tab's gate is held by {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("background adoption releases the new tab's gate");
         drop(old_guard);
         wait_for_dispatches(&gate, 1).await;
         assert_eq!(inner_width(&late), current_width);
@@ -6479,7 +8130,8 @@ mod tests {
             Some(PaneMetrics {
                 width: 700,
                 height: 500,
-                device_scale_factor: None
+                device_scale_factor: None,
+                zoom: 1.0,
             }),
             "pruning must keep live tabs' sizes"
         );
@@ -6511,5 +8163,2602 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[test]
+    fn navigate_urls_allow_only_http_https_blank_and_http_source() {
+        assert_eq!(validate_navigate_url("about:blank").unwrap(), "about:blank");
+        assert!(validate_navigate_url(" https://example.com/a ").is_ok());
+        assert!(validate_navigate_url("http://localhost:3000").is_ok());
+        assert_eq!(
+            validate_navigate_url("view-source:https://example.com").unwrap(),
+            "view-source:https://example.com/"
+        );
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "chrome://settings",
+            "data:text/html,hi",
+            "view-source:file:///etc/passwd",
+            "view-source:about:blank",
+            "view-source:view-source:https://example.com",
+            "https://name:password@example.com",
+            "https://",
+            "not a url",
+        ] {
+            assert!(validate_navigate_url(bad).is_err(), "{bad}");
+        }
+        assert!(validate_navigate_url(&format!("https://e.com/{}", "a".repeat(9000))).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn project_browser_accepts_matching_lan_origin_only_on_a_lan_bind() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        for daemon_managed in [false, true] {
+            for (bind, expected) in [
+                ("0.0.0.0", StatusCode::NOT_FOUND),
+                ("127.0.0.1", StatusCode::FORBIDDEN),
+            ] {
+                let mut gcx = crate::global_context::tests::make_test_gcx().await;
+                let project = tempfile::tempdir().unwrap();
+                let cmdline = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
+                cmdline.http_host = Some(bind.into());
+                if daemon_managed {
+                    cmdline.daemon_endpoint = "http://127.0.0.1:8488".into();
+                    cmdline.project_id = PROJECT_ID.into();
+                    cmdline.workspace_folder = project.path().to_str().unwrap().into();
+                }
+                *gcx.documents_state.workspace_folders.lock().unwrap() =
+                    vec![project.path().into()];
+                let app = AppState::from_gcx(gcx).await;
+                let router = crate::http::routers::make_refact_http_server(app);
+                for peer in [None, Some("127.0.0.1:9999"), Some("192.0.2.1:9999")] {
+                    let mut req = request("resize", Body::from(r#"{"width":800,"height":600}"#));
+                    if let Some(peer) = peer {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+                    }
+                    req.headers_mut()
+                        .insert(header::HOST, HeaderValue::from_static("devbox.lan:8001"));
+                    req.headers_mut().insert(
+                        header::ORIGIN,
+                        HeaderValue::from_static("http://devbox.lan:8001"),
+                    );
+                    let response = router.clone().oneshot(req).await.unwrap();
+                    assert_eq!(
+                        response.status(),
+                        expected,
+                        "daemon={daemon_managed}, bind={bind}, peer={peer:?}"
+                    );
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&to_bytes(response.into_body()).await.unwrap())
+                            .unwrap();
+                    if expected == StatusCode::FORBIDDEN {
+                        assert_eq!(body["code"], "untrusted_caller");
+                    } else {
+                        assert!(
+                            body["detail"]
+                                .as_str()
+                                .is_some_and(|detail| detail.contains("not running")),
+                            "{body}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_v2_route_validation_does_not_need_chrome() {
+        let (_app, router, _project) = harness(false).await;
+        for (path, request) in [
+            (
+                "tab",
+                serde_json::json!({"op":"new","opener_tab_id":"t","background":true,"initiator":"user"}),
+            ),
+            ("tab", serde_json::json!({"op":"duplicate","tab_id":"t"})),
+            ("tab", serde_json::json!({"op":"reopen_closed"})),
+            (
+                "tab",
+                serde_json::json!({"op":"set_access","tab_id":"t","agent_access":"user_only"}),
+            ),
+            (
+                "navigate",
+                serde_json::json!({"op":"reload","ignore_cache":true}),
+            ),
+            ("navigate", serde_json::json!({"op":"stop"})),
+            (
+                "navigate",
+                serde_json::json!({"url":"view-source:https://example.test/","transition":"typed"}),
+            ),
+            (
+                "input",
+                serde_json::json!({"kind":"key","runtime_id":"r","tab_id":"t","key":"a","code":"KeyA","location":0,"auto_repeat":true,"commands":["selectAll"],"report_default_prevented":true}),
+            ),
+            (
+                "input",
+                serde_json::json!({"kind":"pointer","runtime_id":"r","tab_id":"t","events":[{"phase":"move","x":1,"y":2,"button":"none","buttons":0,"click_count":0,"t":0}]}),
+            ),
+            (
+                "resize",
+                serde_json::json!({"width":640,"height":480,"zoom":2}),
+            ),
+        ] {
+            let (status, body) = post(&router, path, request.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path} {request}: {body}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_resize_requires_a_tab_before_runtime_lookup() {
+        let (_app, router, _project) = harness(false).await;
+        let (status, body) = post(
+            &router,
+            "resize",
+            serde_json::json!({"width":640,"height":480,"viewer_id":"viewer"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], "invalid_request");
+        assert_eq!(body["detail"], "tab_id is required with viewer_id");
+    }
+
+    #[test]
+    fn shell_v2_input_validation_and_dispatch_plans() {
+        let mut data = serde_json::json!({
+            "runtime_id":"r", "tab_id":"t", "kind":"pointer", "modifiers":["Shift"],
+            "events":[{"phase":"down","x":20,"y":40,"button":"left","buttons":1,"click_count":2,"t":0}]
+        });
+        let parse = |data| serde_json::from_value::<InputBody>(data).unwrap();
+        let plan = InputPlan::new(validate_input(&parse(data.clone()), 8).unwrap(), 8).unwrap();
+        assert!(plan.spatial());
+        assert!(matches!(&plan.events[0], PlannedInput::Mouse(event)
+            if event.event_type == MouseEventType::Pressed && event.click_count == Some(2)
+            && event.buttons == Some(1) && event.modifiers == 8));
+        data["events"][0]["buttons"] = 0.into();
+        assert!(validate_input(&parse(data.clone()), 8).is_err());
+        data["events"] = serde_json::json!([]);
+        assert!(validate_input(&parse(data), 8).is_err());
+
+        let mut data = serde_json::json!({
+            "runtime_id":"r", "tab_id":"t", "kind":"key", "key":"a", "code":"KeyQ",
+            "location":2, "auto_repeat":true, "commands":["selectAll"], "modifiers":["Ctrl"]
+        });
+        let post = parse(data.clone());
+        let mut plan = InputPlan::new(validate_input(&post, 2).unwrap(), 2).unwrap();
+        assert_eq!(plan.apply_key_metadata(&post).as_deref(), Some("KeyQ"));
+        assert!(
+            matches!(&plan.events[1], PlannedInput::Key(KeyboardDispatch::Key(event))
+            if event.code == "KeyQ" && event.location == 2 && event.auto_repeat == Some(true)
+            && event.commands.as_ref().unwrap() == &["selectAll"])
+        );
+        assert!(
+            matches!(&plan.events[2], PlannedInput::Key(KeyboardDispatch::Key(event))
+            if event.code == "KeyQ" && event.location == 2 && event.commands.is_none())
+        );
+        data["location"] = 4.into();
+        assert!(validate_input(&parse(data.clone()), 2).is_err());
+        data["commands"] = serde_json::json!(["insertHTML"]);
+        assert!(serde_json::from_value::<InputBody>(data).is_err());
+    }
+
+    #[test]
+    fn shell_v2_zoom_is_clamped_to_safe_css_and_raster_dimensions() {
+        let pane = validate_pane(640, 480, Some(1.5)).unwrap();
+        let (scaled, zoom) = zoomed_pane(pane, Some(2.0)).unwrap();
+        assert_eq!(
+            (
+                scaled.width,
+                scaled.height,
+                scaled.device_scale_factor,
+                zoom
+            ),
+            (320, 240, Some(3.0), 2.0)
+        );
+        let (limited, zoom) = zoomed_pane(pane, Some(5.0)).unwrap();
+        assert_eq!(
+            (
+                limited.width,
+                limited.height,
+                limited.device_scale_factor,
+                zoom
+            ),
+            (160, 120, Some(6.0), 4.0)
+        );
+        assert!(validate_pane(120, 120, Some(0.25)).is_ok());
+        assert!(validate_pane(819, 819, Some(10.0)).is_ok());
+        assert!(validate_pane(820, 819, Some(10.0)).is_err());
+        assert!(validate_pane(721, 120, Some(1.0)).is_err());
+        assert!(zoomed_pane(pane, Some(5.01)).is_err());
+        for (width, height, requested, css_width) in [(239, 239, 2.0, 120), (3277, 600, 0.8, 4096)]
+        {
+            let pane = validate_pane(width, height, Some(1.0)).unwrap();
+            let (scaled, applied) = zoomed_pane(pane, Some(requested)).unwrap();
+            assert_eq!((scaled.width, applied), (css_width, requested));
+        }
+    }
+
+    #[test]
+    fn shell_v2_tab_ops_reject_fields_for_a_different_operation() {
+        for bad in [
+            serde_json::json!({"op":"new","initiator":"page"}),
+            serde_json::json!({"op":"duplicate","tab_id":"a","url":"about:blank"}),
+            serde_json::json!({"op":"close","run_unload_handlers":true}),
+            serde_json::json!({"op":"reopen_closed","tab_id":"a"}),
+            serde_json::json!({"op":"set_access","tab_id":"a","agent_access":"agent"}),
+        ] {
+            assert!(
+                serde_json::from_value::<TabBody>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    async fn shell_fixture(
+        live: &LiveProject,
+        page: &'static str,
+    ) -> (Arc<headless_chrome::Tab>, tokio::task::JoinHandle<()>) {
+        let (url, server) = serve_fixture(page).await;
+        let tab = live.ensured.runtime.lock().await.get_active_tab().unwrap();
+        let (status, body) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"url":url,"transition":"typed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        observe_page(&tab, "document.readyState", "complete").await;
+        (tab, server)
+    }
+
+    async fn shell_input(
+        live: &LiveProject,
+        tab: &headless_chrome::Tab,
+        mut input: serde_json::Value,
+    ) -> serde_json::Value {
+        input["runtime_id"] = live.ensured.runtime_id.clone().into();
+        input["tab_id"] = tab.get_target_id().clone().into();
+        let (status, body) = post(&live.router, "input", input).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        body
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_zoom_keeps_physical_raster_and_fences_pointer_mapping() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/shell-zoom.html"),
+        )
+        .await;
+        let runtime = &live.ensured.runtime_id;
+        let tab_id = tab.get_target_id();
+        let (status, body) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id":runtime,"tab_id":tab_id,"viewer_id":"zoom","claim":true,
+                "width":640,"height":480,"device_scale_factor":1.0,"zoom":2
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["zoom"], 2.0);
+        assert!(body["owner_epoch"].is_u64());
+        observe_page(
+            &tab,
+            "document.querySelector('#metrics').value",
+            "320,240,2,1",
+        )
+        .await;
+        let mut stream = frame_stream(&live.app, tab_id).await.unwrap();
+        let (frame, image) =
+            next_decoded_frame(&mut stream, Duration::from_secs(10), |frame, image| {
+                frame["viewport"]["width"] == 320.0
+                    && image.width() == 640
+                    && frame["spatial_input"] == true
+            })
+            .await
+            .expect("zoomed sharp raster of the old physical width");
+        let dark = image.get_pixel(20, 12)[0];
+        let light = image.get_pixel(21, 12)[0];
+        assert!(
+            dark.abs_diff(light) > 90,
+            "stripes were blurred: {dark}, {light}"
+        );
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"pointer","viewer_id":"zoom",
+            "spatial_revision":frame["spatial_revision"],"events":[
+                {"phase":"down","x":100,"y":80,"button":"left","buttons":1,"click_count":1,"t":0},
+                {"phase":"up","x":100,"y":80,"button":"left","buttons":0,"click_count":1,"t":1}
+            ]}),
+        )
+        .await;
+        observe_page(&tab, "document.title", "100,80").await;
+        let status = ready_status(&live.app).await;
+        let row = status["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["tab_id"] == tab_id.as_str())
+            .unwrap();
+        assert_eq!(row["zoom"], 2.0, "{status}");
+        drop(stream);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn bus_status_reports_document_titles_and_a_null_opener() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) =
+            shell_fixture(&live, "<!doctype html><title>Status document title</title>").await;
+        let (status, opened) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"new","url":tab.get_url(),"initiator":"user"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let id = opened["new_tab_id"].as_str().unwrap().to_string();
+        let hub = live
+            .ensured
+            .runtime
+            .lock()
+            .await
+            .ownership
+            .shell_events()
+            .unwrap()
+            .clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hub.tab(&id).map(|state| state.title).as_deref() != Some("Status document title")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the shell state learns the document title");
+        let (BusStatus::Ready(status), _) = bus_status(&live.app).await else {
+            panic!("browser status is not ready");
+        };
+        let row = status.tabs.iter().find(|row| row.tab_id == id).unwrap();
+        assert_eq!(row.title, "Status document title");
+        assert_eq!(row.opener_tab_id, Some(None));
+        let json = serde_json::to_value(&status).unwrap();
+        let entry = json["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["tab_id"] == id.as_str())
+            .unwrap();
+        assert_eq!(entry.get("opener_tab_id"), Some(&serde_json::Value::Null));
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_tab_duplicate_reopen_access_and_agent_navigation_refusal() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) =
+            shell_fixture(&live, "<!doctype html><title>Tab operations</title>").await;
+        let (status, empty) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"reopen_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(empty["code"], "nothing_to_reopen");
+        let tab_id = tab.get_target_id();
+        let (status, created) = post(&live.router, "tab", serde_json::json!({
+            "op":"new","opener_tab_id":tab_id,"chat_id":"chat-a","initiator":"user","background":true,"url":tab.get_url()
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let user = created["new_tab_id"].as_str().unwrap();
+        let entry = created["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tab| tab["tab_id"] == user)
+            .unwrap();
+        assert_eq!(entry["opened_by_chat"], "chat-a");
+        assert_eq!(entry["last_chat"], serde_json::Value::Null);
+        assert_eq!(entry["last_used_ms"], serde_json::Value::Null);
+        assert_eq!(entry["opener_tab_id"], tab_id.as_str());
+        assert_eq!(entry["initiator"], "user");
+        {
+            use crate::integrations::browser_models::TabTarget;
+            use crate::integrations::browser_runtime::project_browser::chat_default_target;
+            let mut rt = live.ensured.runtime.lock().await;
+            let old = rt.get_active_tab().unwrap().get_target_id().clone();
+            rt.set_active_tab_target_id(user);
+            let choice = blocking(|| chat_default_target(&mut rt, "chat-a")).unwrap();
+            assert!(matches!(choice, TabTarget::Id { id } if id != user));
+            rt.set_active_tab_target_id(old);
+        }
+        let (status, access) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({
+                "op":"set_access","tab_id":user,"agent_access":"user_only"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{access}");
+        assert!(access["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tab| tab["tab_id"] == user && tab["agent_access"] == "user_only"));
+        let (status, duplicate) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"duplicate","tab_id":user}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{duplicate}");
+        let duplicate_id = duplicate["new_tab_id"].as_str().unwrap();
+        assert_ne!(duplicate_id, user);
+        assert!(duplicate["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tab| tab["tab_id"] == duplicate_id && tab["agent_access"] == "user_only"));
+        let copy = live
+            .ensured
+            .runtime
+            .lock()
+            .await
+            .find_tab(duplicate_id)
+            .unwrap();
+        observe_page(&copy, "document.title", "Tab operations").await;
+        let (status, closed) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"close","tab_id":duplicate_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        let ownership = live.ensured.runtime.lock().await.ownership.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tab_state::recent_closed(&ownership).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let hub = ownership.shell_events().unwrap();
+        let mut invalid = refact_browser::shell::events::TabState::new("reopen-invalid");
+        invalid.url = "data:text/html,private".into();
+        let epoch = ownership.connection_epoch();
+        hub.publish_in_epoch(
+            epoch,
+            refact_browser::shell::events::ShellEvent::TabCreated {
+                tab: invalid,
+                opener_tab_id: None,
+                disposition: refact_browser::shell::events::Disposition::Background,
+                initiator: refact_browser::shell::events::CreationInitiator::User,
+            },
+        );
+        tab_state::mark_close(&ownership, "reopen-invalid", CloseReason::User);
+        tab_state::target_destroyed(&ownership, epoch, "reopen-invalid");
+        assert_eq!(tab_state::recent_closed(&ownership).len(), 2);
+        let (status, reopened) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"reopen_closed"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reopened}");
+        let reopened_id = reopened["new_tab_id"].as_str().unwrap();
+        assert_ne!(reopened_id, duplicate_id);
+        assert!(tab_state::recent_closed(&ownership).is_empty());
+        assert!(reopened["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tab| tab["tab_id"] == reopened_id && tab["agent_access"] == "user_only"));
+        let copy = live
+            .ensured
+            .runtime
+            .lock()
+            .await
+            .find_tab(reopened_id)
+            .unwrap();
+        observe_page(&copy, "document.title", "Tab operations").await;
+        let gate = gate_of(&live.ensured.runtime, tab_id).await;
+        let hold = gate.acquire(GateUse::Tool, Instant::now()).unwrap();
+        let (status, busy) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"op":"stop","tab_id":tab_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+        assert_eq!(busy["code"], "tab_busy");
+        assert_eq!(busy["holder"], "agent");
+        drop(hold);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_keys_report_page_prevention_and_run_edit_commands() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/contenteditable.html"),
+        )
+        .await;
+        blocking(|| tab.evaluate("(() => { document.querySelector('#editor').focus(); addEventListener('keydown', e => { if (e.code === 'KeyF' && e.ctrlKey) e.preventDefault(); }); })()", false)).unwrap();
+        for (key, code, expected) in [("f", "KeyF", true), ("g", "KeyG", false)] {
+            let reply = shell_input(&live, &tab, serde_json::json!({
+                "kind":"key","key":key,"code":code,"modifiers":["Ctrl"],"report_default_prevented":true
+            })).await;
+            assert_eq!(reply["default_prevented"], expected, "{reply}");
+        }
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"text","text":"selection"}),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "document.querySelector('#editor').textContent",
+            "selection",
+        )
+        .await;
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["selectAll"]}),
+        )
+        .await;
+        observe_page(&tab, "getSelection().toString()", "selection").await;
+        blocking(|| {
+            tab.evaluate(
+                "addEventListener('copy', () => document.title = 'copied')",
+                false,
+            )
+        })
+        .unwrap();
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["copy"]}),
+        )
+        .await;
+        assert_eq!(eval_string(&tab, "document.title"), "copied");
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["cut"]}),
+        )
+        .await;
+        observe_page(&tab, "document.querySelector('#editor').textContent", "").await;
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["paste"]}),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "document.querySelector('#editor').textContent",
+            "selection",
+        )
+        .await;
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["undo"]}),
+        )
+        .await;
+        observe_page(&tab, "document.querySelector('#editor').textContent", "").await;
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"key","key":"F2","commands":["redo"]}),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "document.querySelector('#editor').textContent",
+            "selection",
+        )
+        .await;
+        blocking(|| tab.evaluate("addEventListener('keydown', e => { if (e.code === 'KeyF') { const until = performance.now() + 300; while (performance.now() < until) {} } }, true)", false)).unwrap();
+        let start = Instant::now();
+        let report = shell_input(&live, &tab, serde_json::json!({"kind":"key","key":"f","code":"KeyF","report_default_prevented":true})).await;
+        assert_eq!(
+            report.get("default_prevented"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(start.elapsed() >= refact_browser::shell::keys::REPORT_TIMEOUT);
+        server.abort();
+        live.stop().await;
+    }
+
+    fn shell_pointer_event(
+        phase: &str,
+        x: u32,
+        y: u32,
+        buttons: u32,
+        clicks: u32,
+    ) -> serde_json::Value {
+        serde_json::json!({"phase":phase,"x":x,"y":y,"button":if phase == "move" && buttons == 0 { "none" } else { "left" },"buttons":buttons,"click_count":clicks,"t":0})
+    }
+
+    #[test]
+    fn ee_r3_pointer_batch_limit_is_two_per_viewer() {
+        let tab = PointerTab {
+            owner: std::sync::Weak::new(),
+            tab: std::sync::Weak::new(),
+            gate: std::sync::Weak::new(),
+            world: Default::default(),
+            epoch: 0,
+            state: Default::default(),
+        };
+        let a = Some(String::from("viewer-a"));
+        let b = Some(String::from("viewer-b"));
+        let first = tab.reserve(&a).unwrap();
+        let _second = tab.reserve(&a).unwrap();
+        assert!(tab.reserve(&a).is_none());
+        let _other = tab.reserve(&b).unwrap();
+        drop(first);
+        assert!(tab.reserve(&a).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_pointer_hover_stylesheet_menu_drag_selection_and_triple_click() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, concat!(
+            "<!doctype html><style>body{margin:0;font:24px sans-serif}#sub{display:none}#menu:hover #sub{display:block}</style>",
+            "<div id='menu' style='position:absolute;left:10px;top:10px;width:200px;height:40px'>Menu",
+            "<div id='sub' style='position:absolute;top:40px;width:200px;height:40px'>Sub</div></div>",
+            "<p id='sel' style='margin:150px 0 0 10px'>Select these words please</p>",
+        ))
+        .await;
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id":live.ensured.runtime_id,"tab_id":tab.get_target_id(),
+                "width":800,"height":600,"device_scale_factor":1
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        observe_page(&tab, "String(innerWidth)", "800").await;
+        let pointer = |events: serde_json::Value| {
+            shell_input(
+                &live,
+                &tab,
+                serde_json::json!({"kind":"pointer","viewer_id":"selection","events":events}),
+            )
+        };
+        let event = shell_pointer_event;
+        pointer(serde_json::json!([event("move", 60, 30, 0, 0)])).await;
+        observe_page(
+            &tab,
+            "getComputedStyle(document.querySelector('#sub')).display",
+            "block",
+        )
+        .await;
+        pointer(serde_json::json!([event("move", 60, 65, 0, 0)])).await;
+        observe_page(
+            &tab,
+            "String(document.querySelector('#sub').matches(':hover'))",
+            "true",
+        )
+        .await;
+        pointer(serde_json::json!([event("move", 12, 165, 0, 0)])).await;
+        pointer(serde_json::json!([
+            event("down", 12, 165, 1, 1),
+            event("move", 40, 165, 1, 0)
+        ]))
+        .await;
+        for x in (70..=400).step_by(30) {
+            pointer(serde_json::json!([event("move", x, 165, 1, 0)])).await;
+        }
+        pointer(serde_json::json!([event("up", 400, 165, 0, 1)])).await;
+        observe_page(
+            &tab,
+            "String(getSelection()).trim()",
+            "Select these words please",
+        )
+        .await;
+        blocking(|| tab.evaluate("getSelection().removeAllRanges()", false)).unwrap();
+        pointer(serde_json::json!([
+            event("move", 100, 165, 0, 0),
+            event("down", 100, 165, 1, 1),
+            event("up", 100, 165, 0, 1),
+            event("down", 100, 165, 1, 2),
+            event("up", 100, 165, 0, 2),
+            event("down", 100, 165, 1, 3),
+            event("up", 100, 165, 0, 3)
+        ]))
+        .await;
+        observe_page(
+            &tab,
+            "String(getSelection()).trim()",
+            "Select these words please",
+        )
+        .await;
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn ee_r3_busy_hover_batches_do_not_consume_request_slots() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, "<!doctype html><button style='width:180px;height:100px' onclick='document.title=\"clicked\"'>Click</button>").await;
+        start_busy_loop(&tab, 400);
+        let mut saw_pending = false;
+        for x in 20..30 {
+            let reply = shell_input(&live, &tab, serde_json::json!({"kind":"pointer","viewer_id":"viewer","events":[shell_pointer_event("move", x, 20, 0, 0)]})).await;
+            saw_pending |= reply["input"]["pending_events"].as_u64().unwrap() >= 2;
+        }
+        assert!(saw_pending, "test must exercise unacknowledged hover input");
+        shell_input(&live, &tab, serde_json::json!({"kind":"pointer","viewer_id":"viewer","events":[shell_pointer_event("down", 20, 20, 1, 1),shell_pointer_event("up", 20, 20, 0, 1)]})).await;
+        observe_page(&tab, "document.title", "clicked").await;
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn ee_r3_pointer_takeover_releases_without_click_and_masks_unheld_moves() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, concat!(
+            "<!doctype html><button id='danger' style='width:160px;height:80px'>Test</button>",
+            "<script>window.events=[]; for(const type of ['mousedown','mouseup','click','mousemove'])",
+            "addEventListener(type,e=>events.push([type,e.target.id,e.buttons]));</script>",
+        )).await;
+        let pointer = |viewer, phase, x, buttons| {
+            shell_input(
+                &live,
+                &tab,
+                serde_json::json!({
+                    "kind":"pointer","viewer_id":viewer,"events":[shell_pointer_event(phase,x,20,buttons,1)]
+                }),
+            )
+        };
+        pointer("a", "down", 20, 1).await;
+        pointer("b", "move", 50, 1).await;
+        observe_page(
+            &tab,
+            "String(events.some(event=>event[0]==='mousemove' && event[1]==='danger'))",
+            "true",
+        )
+        .await;
+        assert_eq!(
+            eval_string(
+                &tab,
+                "JSON.stringify(events.filter(event=>event[0]!=='mousemove').map(event=>event[0]))"
+            ),
+            "[\"mousedown\",\"mouseup\"]"
+        );
+        assert_eq!(
+            eval_string(
+                &tab,
+                "String(events.findLast(event=>event[0]==='mousemove')[2])"
+            ),
+            "0"
+        );
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn ee_r3_new_tab_inherits_unzoomed_runtime_pane() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, "<!doctype html><title>Zoom scope</title>").await;
+        let (status, zoomed) = post(&live.router, "resize", serde_json::json!({
+            "tab_id":tab.get_target_id(), "width":640,"height":480,"device_scale_factor":1,"zoom":2
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{zoomed}");
+        assert_eq!(zoomed["zoom"], 2.0);
+        observe_page(&tab, "String(innerWidth)", "320").await;
+        let (status, opened) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"new","url":tab.get_url(),"initiator":"user"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        let id = opened["new_tab_id"].as_str().unwrap();
+        let (new_tab, hub) = {
+            let rt = live.ensured.runtime.lock().await;
+            (
+                rt.find_tab(id).unwrap(),
+                rt.ownership.shell_events().unwrap().clone(),
+            )
+        };
+        observe_page(&new_tab, "document.title", "Zoom scope").await;
+        assert_eq!(inner_width(&new_tab), "640");
+        assert_eq!(
+            opened["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tab| tab["tab_id"] == id)
+                .unwrap()["zoom"],
+            1.0
+        );
+        assert_eq!(hub.tab(id).unwrap().zoom, 1.0);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn ee_r3_zoom_echo_and_tab_state_follow_tool_override() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        use refact_browser::context_state::ViewportState;
+        use refact_browser::tab_gate::EffectiveEmulation;
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, "<!doctype html><title>Override</title>").await;
+        let id = tab.get_target_id();
+        let size = |viewer, claim| serde_json::json!({"tab_id":id,"viewer_id":viewer,"claim":claim,"width":640,"height":480,"device_scale_factor":1.0,"zoom":2});
+        let (status, body) = post(&live.router, "resize", size("owner", true)).await;
+        assert_eq!((status, body["zoom"].as_f64()), (StatusCode::OK, Some(2.0)));
+        let (gate, hub) = {
+            let mut rt = live.ensured.runtime.lock().await;
+            let gate = rt.tab_gate(id);
+            let hub = rt.ownership.shell_events().unwrap().clone();
+            assert_eq!(hub.tab(id).unwrap().zoom, 2.0);
+            rt.context_state.viewport = Some(ViewportState {
+                width: 400,
+                height: 300,
+                device_scale_factor: 1.0,
+                ..Default::default()
+            });
+            (gate, hub)
+        };
+        gate.set_effective_emulation(EffectiveEmulation::ToolContext {
+            dpr: 1.0,
+        });
+        assert_eq!(hub.tab(id).unwrap().zoom, 1.0);
+        for (viewer, claim, reason) in [
+            ("other", false, viewers::OWNED_BY_ANOTHER),
+            ("owner", false, "tool_viewport_override_active"),
+            ("other", true, "tool_viewport_override_active"),
+        ] {
+            let (status, body) = post(&live.router, "resize", size(viewer, claim)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["reason"], reason);
+            assert_eq!(body["zoom"], 1.0);
+        }
+        live.ensured.runtime.lock().await.context_state.viewport = None;
+        let mut frames = frame_stream(&live.app, id).await.unwrap();
+        stream_record(&mut frames).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.tab(id).unwrap().zoom != 2.0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the viewed tab's pane and zoom come back once the tool viewport is gone");
+        drop(frames);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[test]
+    fn shell_v2_pointer_plan_checks_held_buttons_in_batch_order() {
+        let up = shell_pointer_event("up", 20, 20, 0, 1);
+        let down = shell_pointer_event("down", 20, 20, 1, 1);
+        let request: InputBody = serde_json::from_value(serde_json::json!({
+            "runtime_id":"r", "tab_id":"t", "kind":"pointer", "events":[up, down, up, up]
+        }))
+        .unwrap();
+        let mut plan = InputPlan::new(validate_input(&request, 0).unwrap(), 0).unwrap();
+        assert_eq!(plan.drop_unmatched_releases(MouseButton::Right.bit()), 2);
+        assert!(
+            matches!(plan.events.as_slice(), [PlannedInput::Mouse(down), PlannedInput::Mouse(up)]
+            if down.event_type == MouseEventType::Pressed && up.event_type == MouseEventType::Released)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_pointer_unmatched_up_does_not_release_another_viewers_press() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(&live, "<!doctype html><script>window.ups = 0; addEventListener('mouseup', () => ups++)</script>").await;
+        let pointer = |viewer, phase, buttons| {
+            shell_input(
+                &live,
+                &tab,
+                serde_json::json!({
+                    "kind":"pointer", "viewer_id":viewer, "events":[shell_pointer_event(phase, 20, 20, buttons, 1)]
+                }),
+            )
+        };
+        pointer("owner", "down", 1).await;
+        let dropped = pointer("other", "up", 0).await;
+        assert_eq!(dropped["input_delivery"], "sent");
+        assert_eq!(dropped["dropped_pointer_events"], 1);
+        assert_eq!(eval_string(&tab, "String(ups)"), "0");
+        assert_eq!(pointer("owner", "up", 0).await["input_delivery"], "sent");
+        observe_page(&tab, "String(ups)", "1").await;
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_pointer_hover_draw_drop_double_click_and_release() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, hover) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/hover-menu.html"),
+        )
+        .await;
+        let viewer = "pointer-test";
+        let pointer = |events| {
+            shell_input(
+                &live,
+                &tab,
+                serde_json::json!({"kind":"pointer","viewer_id":viewer,"events":events}),
+            )
+        };
+        let event = shell_pointer_event;
+        pointer(vec![event("move", 20, 16, 0, 0)]).await;
+        observe_page(
+            &tab,
+            "getComputedStyle(document.querySelector('#menu')).display",
+            "block",
+        )
+        .await;
+        blocking(|| tab.evaluate("document.querySelector('#trigger').ondblclick = e => document.title = String(e.detail)", false)).unwrap();
+        pointer(vec![
+            event("down", 20, 16, 1, 1),
+            event("up", 20, 16, 0, 1),
+            event("down", 20, 16, 1, 2),
+            event("up", 20, 16, 0, 2),
+        ])
+        .await;
+        observe_page(&tab, "document.title", "2").await;
+        hover.abort();
+
+        let (_, canvas) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/canvas-draw.html"),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "String(Boolean(document.querySelector('#canvas')))",
+            "true",
+        )
+        .await;
+        pointer(vec![
+            event("down", 20, 20, 1, 1),
+            event("move", 50, 20, 1, 0),
+        ])
+        .await;
+        observe_page(&tab, "(() => { const ctx = document.querySelector('#canvas').getContext('2d'); const ink = (x, y) => ctx.getImageData(x,y,1,1).data[3] > 0; return String((ink(30,11) || ink(30,12)) && !ink(30,20)); })()", "true").await;
+        pointer(vec![event("move", 90, 40, 1, 0), event("up", 90, 40, 0, 1)]).await;
+        observe_page(
+            &tab,
+            "document.querySelector('#canvas').dataset.drawn",
+            "yes",
+        )
+        .await;
+
+        blocking(|| tab.evaluate("addEventListener('mouseup', () => document.title += 'u'); document.title = 'release:'", false)).unwrap();
+        let gate = gate_of(&live.ensured.runtime, tab.get_target_id()).await;
+        pointer(vec![event("down", 20, 20, 1, 1)]).await;
+        let tool = gate.acquire(GateUse::Tool, Instant::now()).unwrap();
+        observe_page(&tab, "document.title", "release:u").await;
+        drop(tool);
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id":live.ensured.runtime_id,"tab_id":tab.get_target_id(),
+                "viewer_id":viewer,"width":800,"height":600
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        let frames = frame_stream(&live.app, tab.get_target_id()).await.unwrap();
+        pointer(vec![event("down", 20, 20, 1, 1)]).await;
+        drop(frames);
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            observe_page(&tab, "document.title", "release:uu"),
+        )
+        .await
+        .expect("last viewer drop releases well before idle timeout");
+        let idle_started = Instant::now();
+        pointer(vec![event("down", 20, 20, 1, 1)]).await;
+        observe_page(&tab, "document.title", "release:uuu").await;
+        assert!(idle_started.elapsed() >= POINTER_IDLE);
+        canvas.abort();
+
+        let (_, drag) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/drag-drop.html"),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "String(Boolean(document.querySelector('#target')))",
+            "true",
+        )
+        .await;
+        blocking(|| tab.evaluate(concat!(
+            "document.querySelector('#source').addEventListener('dragstart', e => e.currentTarget.dataset.started = 'yes');",
+            "document.querySelector('#target').addEventListener('dragover', e => e.currentTarget.dataset.over = 'yes');",
+        ), false)).unwrap();
+        let started = Instant::now();
+        pointer(vec![
+            event("move", 20, 15, 0, 0),
+            event("down", 20, 15, 1, 1),
+            event("move", 35, 15, 1, 0),
+            event("move", 45, 29, 1, 0),
+            event("move", 55, 34, 1, 0),
+            event("up", 55, 34, 0, 1),
+        ])
+        .await;
+        eprintln!("six-event native drag batch: {:?}", started.elapsed());
+        observe_page(
+            &tab,
+            "document.querySelector('#source').dataset.started",
+            "yes",
+        )
+        .await;
+        observe_page(
+            &tab,
+            "document.querySelector('#target').dataset.over",
+            "yes",
+        )
+        .await;
+        observe_page(
+            &tab,
+            "document.querySelector('#target').dataset.dropped",
+            "dragged",
+        )
+        .await;
+        drag.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_close_with_unload_keeps_the_tab_until_the_viewer_decides() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server) = shell_fixture(
+            &live,
+            include_str!("../../../../tests/browser_fixtures/shell-beforeunload.html"),
+        )
+        .await;
+        let tab_id = tab.get_target_id();
+        let runtime_id = &live.ensured.runtime_id;
+        let (status, body) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"new","initiator":"user"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let second = body["new_tab_id"].as_str().unwrap();
+        let mut stream = frame_stream(&live.app, tab_id).await.unwrap();
+        next_decoded_frame(&mut stream, Duration::from_secs(10), |_, _| true)
+            .await
+            .unwrap();
+        shell_input(
+            &live,
+            &tab,
+            serde_json::json!({"kind":"click","x":50,"y":25}),
+        )
+        .await;
+        observe_page(
+            &tab,
+            "String(navigator.userActivation.hasBeenActive)",
+            "true",
+        )
+        .await;
+        let ownership = live.ensured.runtime.lock().await.ownership.clone();
+        let (status, body) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"close","tab_id":tab_id,"run_unload_handlers":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let dialog = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(dialog) = refact_browser::shell::dialogs::pending(&ownership, tab_id) {
+                    break dialog;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Page.close raised beforeunload in the attached viewer");
+        assert_eq!(
+            dialog.kind,
+            refact_browser::shell::events::DialogKind::Beforeunload
+        );
+        let (status, body) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op":"close","tab_id":second}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post(
+            &live.router,
+            "dialog/respond",
+            serde_json::json!({
+                "runtime_id":runtime_id,"tab_id":tab_id,"dialog_id":dialog.dialog_id,"accept":false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(live.ensured.runtime.lock().await.find_tab(tab_id).is_some());
+        assert!(tab_state::recent_closed(&ownership).is_empty());
+        drop(stream);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn shell_v2_stop_cancels_a_pending_resource_and_hard_reload_bypasses_cache() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        use std::sync::atomic::AtomicUsize;
+        let live = LiveProject::start().await;
+        let tab = live.ensured.runtime.lock().await.get_active_tab().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let resource_hits = Arc::new(AtomicUsize::new(0));
+        let (pending_tx, mut pending_rx) = tokio::sync::mpsc::channel(1);
+        let server = tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(
+            Router::new().route("/", axum::routing::get(|| async {
+                axum::response::Html("<!doctype html><title>Cache test</title><script src='/resource'></script>")
+            })).route("/resource", axum::routing::get({
+                let resource_hits = resource_hits.clone();
+                move || {
+                    let resource_hits = resource_hits.clone();
+                    async move {
+                        let hits = resource_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                        ([("Cache-Control", "public, max-age=3600")], format!("document.title = 'asset-{hits}';"))
+                    }
+                }
+            })).route("/slow", axum::routing::get(|| async {
+                axum::response::Html("<!doctype html><title>Waiting for slow script</title><script src='/pending'></script>")
+            })).route("/pending", axum::routing::get(move || {
+                let pending_tx = pending_tx.clone();
+                async move {
+                    let _ = pending_tx.send(()).await;
+                    std::future::pending::<&'static str>().await
+                }
+            })).into_make_service(),
+        ));
+        let (status, value) = post(&live.router, "navigate", serde_json::json!({"url":url})).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        observe_page(&tab, "document.title", "asset-1").await;
+        let (status, value) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"op":"reload", "ignore_cache":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        observe_page(&tab, "document.title", "asset-2").await;
+        let (status, value) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"url":format!("{url}slow")}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), pending_rx.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(eval_string(&tab, "document.readyState"), "loading");
+        let (status, value) =
+            post(&live.router, "navigate", serde_json::json!({"op":"stop"})).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        observe_page(&tab, "document.readyState", "complete").await;
+        server.abort();
+        live.stop().await;
+    }
+
+    async fn request_head(mut stream: tokio::net::TcpStream) -> (tokio::net::TcpStream, String) {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => head.extend_from_slice(&buffer[..read]),
+            }
+        }
+        (stream, String::from_utf8_lossy(&head).into_owned())
+    }
+
+    #[tokio::test]
+    async fn held_request_server_waits_for_the_hold_request_not_a_speculative_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        let (hold_url, mut arrived, release, server) = held_request_server().await;
+        let address = hold_url
+            .strip_prefix("http://")
+            .and_then(|url| url.strip_suffix("/hold"))
+            .unwrap()
+            .to_owned();
+        for _ in 0..2 {
+            drop(TcpStream::connect(&address).await.unwrap());
+        }
+        let idle = TcpStream::connect(&address).await.unwrap();
+        let mut favicon = TcpStream::connect(&address).await.unwrap();
+        favicon
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            arrived.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+            "connections Chrome opens speculatively are not the held request"
+        );
+        let mut request = TcpStream::connect(&address).await.unwrap();
+        request
+            .write_all(b"GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), &mut arrived)
+            .await
+            .expect("the hold request arrives while a speculative connection stays idle")
+            .unwrap();
+        release.send(()).unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            request.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        );
+        server.await.unwrap();
+        drop((idle, favicon));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn render_demand_wakes_only_the_watched_or_operated_window_with_real_chrome() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let scheduler = tokio::spawn(
+            crate::integrations::browser_runtime::browser_visibility_background_task(
+                live.app.clone(),
+            ),
+        );
+        const PAGE: &str = r#"<!doctype html><body style="margin:0;background:rgb(0,0,0)"><button id="hit" onclick="clicks++">Count</button><script>
+            window.paint = 0;
+            window.timer = 0;
+            window.clicks = 0;
+            requestAnimationFrame(function loop() {
+                paint++;
+                document.body.style.background = window.marker ?? `rgb(${paint * 13 % 128}, ${paint * 29 % 128}, 0)`;
+                requestAnimationFrame(loop);
+            });
+            setInterval(() => timer++, 25);
+        </script>"#;
+        let (first, first_server, _) = busy_page(&live, PAGE).await;
+        let (second, second_server, _) = busy_page(&live, PAGE).await;
+        let subscribe = |tab: Arc<headless_chrome::Tab>| {
+            let app = live.app.clone();
+            async move { frame_stream(&app, tab.get_target_id()).await.unwrap() }
+        };
+        let probe = |tab: &headless_chrome::Tab| -> (String, u64, u64, u64) {
+            let sample = blocking(|| {
+                eval_string(
+                    tab,
+                    "JSON.stringify([document.visibilityState,paint,timer,clicks])",
+                )
+            });
+            serde_json::from_str(&sample).unwrap()
+        };
+        let hidden = |tab: Arc<headless_chrome::Tab>, budget| {
+            let app = live.app.clone();
+            async move {
+                tokio::time::timeout(budget, async {
+                    loop {
+                        ready_status(&app).await;
+                        if probe(&tab).0 == "hidden" {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                })
+                .await
+                .expect("unwatched page is minimized despite status polling");
+            }
+        };
+        async fn fresh_frame(
+            body: &mut Connection,
+            matches: impl Fn(&[u8]) -> bool,
+        ) -> hyper::body::Bytes {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let (record, bytes) = stream_record(body).await;
+                    assert_eq!(record["mime"], "image/jpeg");
+                    assert!(bytes.starts_with(&[0xff, 0xd8]));
+                    if matches(&bytes) {
+                        return bytes;
+                    }
+                }
+            })
+            .await
+            .expect("stream produces the expected JPEG")
+        }
+
+        fn marker_pixel(jpeg: &[u8], [r, g, b]: [u8; 3]) -> bool {
+            let image = image::load_from_memory(jpeg).unwrap().to_rgb8();
+            let pixel = image.get_pixel(image.width() / 2, image.height() / 2);
+            [r, g, b]
+                .into_iter()
+                .zip(pixel.0)
+                .all(|(expected, actual)| expected.abs_diff(actual) <= 12)
+        }
+
+        let dock_grace_budget = Duration::from_secs(12);
+        let mut first_frames = subscribe(first.clone()).await;
+        fresh_frame(&mut first_frames, |_| true).await;
+        hidden(second.clone(), dock_grace_budget).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let settled = probe(&second);
+        // Select B in the runtime inventory without bringing its Chrome window to the front.
+        live.ensured
+            .runtime
+            .lock()
+            .await
+            .set_active_tab_target_id(second.get_target_id().clone());
+        for _ in 0..5 {
+            let report = ready_status(&live.app).await;
+            assert_eq!(report["active_tab"], second.get_target_id().as_str());
+            assert_eq!(
+                probe(&second).0,
+                "hidden",
+                "status must not restore the selected B"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let passive = tool_batch(
+            &live.ensured.runtime,
+            second.get_target_id(),
+            serde_json::json!([
+                {"action":"switch_tab","tab":{"type":"id","id":second.get_target_id()}},
+                {"action":"list_tabs"},
+                {"action":"tab_log"},
+                {"action":"network_requests"}
+            ]),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(passive.ok, "{:?}", passive.steps);
+        let still = probe(&second);
+        assert_eq!(still.0, "hidden");
+        assert_eq!(still.1, settled.1, "rAF does not advance while minimized");
+        assert!(still.2 > settled.2, "timers still advance while minimized");
+        assert_eq!(probe(&first).0, "visible");
+
+        let mut second_frames = subscribe(second.clone()).await;
+        let second_image = fresh_frame(&mut second_frames, |_| true).await;
+        fresh_frame(&mut second_frames, |bytes| bytes != second_image.as_ref()).await;
+        assert_eq!(probe(&second).0, "visible");
+        drop(second_frames);
+        hidden(second.clone(), dock_grace_budget).await;
+
+        // Stop Chrome's cast of a static page without releasing the producer's ownership; an
+        // invalidated spatial revision can get a live frame only if its watchdog restarts the cast.
+        blocking(|| eval_string(&first, "window.marker = 'rgb(240,0,0)'"));
+        fresh_frame(&mut first_frames, |bytes| marker_pixel(bytes, [240, 0, 0])).await;
+        let first_gate = gate_of(&live.ensured.runtime, first.get_target_id()).await;
+        blocking(|| first.stop_screencast()).unwrap();
+        first_gate.invalidate_spatial();
+        let restarted = first_gate
+            .spatial_changes()
+            .last()
+            .map(|(revision, _)| *revision)
+            .unwrap();
+        let mut older = Vec::new();
+        let restart = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (record, _) = stream_record(&mut first_frames).await;
+                let Ok(revision) = record["spatial_revision"].as_str().unwrap().parse::<u64>()
+                else {
+                    continue;
+                };
+                if revision >= restarted {
+                    break;
+                }
+                older.push(revision);
+            }
+        })
+        .await;
+        assert!(
+            restart.is_ok(),
+            "a restarted static cast delivered no frame at or after revision {restarted}; \
+             older frames {older:?}; spatial changes {:?}",
+            first_gate.spatial_changes()
+        );
+        blocking(|| eval_string(&first, "window.marker = 'rgb(0,0,240)'"));
+        fresh_frame(&mut first_frames, |bytes| marker_pixel(bytes, [0, 0, 240])).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            probe(&first).0,
+            "visible",
+            "viewer survives the cast restart"
+        );
+        assert_eq!(probe(&second).0, "hidden");
+
+        let action = tool_batch(
+            &live.ensured.runtime,
+            second.get_target_id(),
+            serde_json::json!([
+                {"action":"wait_for_function", "expression": r#"() => {
+                    window.firstAgentPaint ??= new Promise(resolve => requestAnimationFrame(() => {
+                        window.atRenderBarrier = true;
+                        resolve();
+                    }));
+                    return window.firstAgentPaint.then(() => window.releaseBarrier === true);
+                }"#, "timeout_ms": 25_000},
+                {"action":"click", "locator":{"by":"css","value":"#hit"}}
+            ]),
+        )
+        .await;
+        observe_page(&second, "String(window.atRenderBarrier)", "true").await;
+        assert_eq!(probe(&second).0, "visible");
+        // Keep B behind the barrier past the dock viewer/operation graces. Only then arm a
+        // color that cannot occur in a queued JPEG from A.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            !action.is_finished(),
+            "B must still be at the fixture barrier"
+        );
+        assert_eq!(
+            probe(&second).0,
+            "visible",
+            "live agent lease did not expire"
+        );
+        assert_eq!(probe(&second).3, 0);
+        blocking(|| eval_string(&first, "window.marker = 'rgb(0,240,0)'"));
+        fresh_frame(&mut first_frames, |bytes| marker_pixel(bytes, [0, 240, 0])).await;
+        assert!(
+            !action.is_finished(),
+            "A delivered a live JPEG before B was released"
+        );
+        blocking(|| eval_string(&second, "String(window.releaseBarrier = true)"));
+        let report = tokio::time::timeout(Duration::from_secs(10), action)
+            .await
+            .expect("action returns after the fixture releases B")
+            .unwrap();
+        assert!(report.ok, "{:?}", report.steps);
+        assert_eq!(probe(&second).3, 1);
+        assert_eq!(probe(&first).0, "visible");
+        assert_eq!(
+            probe(&second).0,
+            "visible",
+            "operation grace begins at release"
+        );
+        hidden(second.clone(), dock_grace_budget).await;
+        assert_eq!(
+            probe(&first).0,
+            "visible",
+            "A is still watched after B's operation grace"
+        );
+        drop(first_frames);
+        hidden(first.clone(), dock_grace_budget).await;
+        first_server.abort();
+        second_server.abort();
+        live.app.gcx.shutdown_flag.store(true, Ordering::Relaxed);
+        scheduler.await.unwrap();
+        live.stop().await;
+    }
+
+    pub(super) async fn wait_for_page_string(
+        tab: &headless_chrome::Tab,
+        expression: &str,
+        expected: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let value = blocking(|| tab.evaluate(expression, false).ok()?.value);
+                if value.as_ref().and_then(serde_json::Value::as_str) == Some(expected) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the page observed the expected semantic effect");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn frame_stream_delivers_on_a_busy_page_with_real_chrome() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server, busy) = busy_page(
+            &live,
+            r#"<!doctype html><title>Busy compositor</title>
+                <style>
+                    body { background: #254; }
+                    button { position:absolute; top:0; left:0; width:80px; height:80px; }
+                    div { width: 80px; height: 80px; background: white; will-change: transform;
+                          margin-top:100px; animation: slide .4s linear infinite alternate; }
+                    @keyframes slide { to { transform: translateX(200px); } }
+                </style><div></div>
+                <button onclick="document.body.dataset.clicks=+(document.body.dataset.clicks||0)+1">Target</button>
+                <script>
+                    const worker = new Worker(URL.createObjectURL(new Blob([
+                        'onmessage = (e) => fetch(e.data)'
+                    ], {type: 'text/javascript'})));
+                    window.startBusyAnimation = (duration) => {
+                        let count = 0;
+                        requestAnimationFrame(function tick() {
+                            const until = performance.now() + duration;
+                            if (!count) worker.postMessage(location.origin + '/busy');
+                            while (performance.now() < until) {}
+                            if (++count < 8) requestAnimationFrame(tick);
+                        });
+                    };
+                </script>"#,
+        )
+        .await;
+        let task_ms = std::env::var("REFACT_BROWSER_BUSY_TASK_MS")
+            .map_or(1500, |value| value.parse::<u64>().unwrap());
+        let task_scheduled = Instant::now();
+        blocking(|| {
+            tab.evaluate(&format!("startBusyAnimation({task_ms}); 0"), false)
+                .unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(3), busy.notified())
+            .await
+            .expect("worker signalled from inside the renderer task");
+        let dispatch = tab.record_command_dispatches();
+        let subscribe = || async { frame_stream(&live.app, tab.get_target_id()).await.unwrap() };
+        let click = |revision: serde_json::Value| {
+            post(
+                &live.router,
+                "input",
+                serde_json::json!({
+                    "runtime_id": live.ensured.runtime_id, "tab_id": tab.get_target_id(),
+                    "kind": "click", "x": 24, "y": 24,
+                    "spatial_revision": revision,
+                }),
+            )
+        };
+        let mut body = subscribe().await;
+        for index in 0..2 {
+            let (frame, jpeg) = stream_record(&mut body).await;
+            assert_eq!(
+                frame["tab_id"],
+                tab.get_target_id().as_str(),
+                "after {:?}: {frame}",
+                task_scheduled.elapsed()
+            );
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+            if index == 0 {
+                assert!(task_scheduled.elapsed() < Duration::from_millis(task_ms));
+                assert_eq!(frame["spatial_input"], false);
+                assert_eq!(frame["spatial_revision"], "");
+                let before = dispatch
+                    .snapshot()
+                    .before_publication
+                    .expect("first frame sealed the dispatch receipt");
+                assert_eq!(
+                    before.start_screencast, 1,
+                    "the transport recorder must observe the cast start: {before:?}"
+                );
+                assert_eq!(
+                    (before.runtime, before.frame_tree, before.layout_metrics),
+                    (0, 0, 0),
+                    "renderer probes preceded the first published frame: {before:?}"
+                );
+                let (status, rejection) = click(frame["spatial_revision"].clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rejection}");
+                assert_eq!(
+                    rejection["detail"],
+                    "stale browser frame; the input was not sent"
+                );
+                assert_eq!(rejection["code"], "stale_frame");
+                assert_eq!(
+                    dispatch.snapshot().total.input,
+                    0,
+                    "a rejected click must not reach CDP"
+                );
+            }
+        }
+        drop(body);
+        let mut reconnected = subscribe().await;
+        let (frame, jpeg) = stream_record(&mut reconnected).await;
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        let gate = gate_of(&live.ensured.runtime, tab.get_target_id()).await;
+        let authorized = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut frame = frame;
+            loop {
+                if frame["spatial_input"] == true
+                    && frame["spatial_revision"]
+                        .as_str()
+                        .and_then(|rev| rev.parse().ok())
+                        .is_some_and(|revision| gate.spatial_revision() == Some(revision))
+                {
+                    break frame;
+                }
+                (frame, _) = stream_record(&mut reconnected).await;
+            }
+        })
+        .await
+        .expect("reconnect must eventually deliver a current authorizing frame");
+        let (status, accepted) = click(authorized["spatial_revision"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert!(dispatch.snapshot().total.input > 0);
+        observe_page(&tab, "document.body.dataset.clicks", "1").await;
+        drop(reconnected);
+        server.abort();
+        live.stop().await;
+    }
+
+    fn interactive_at(frame: &serde_json::Value, (width, height, dpr): (f64, f64, f64)) -> bool {
+        frame["spatial_input"] == true
+            && frame["viewport"]["width"] == width
+            && frame["viewport"]["height"] == height
+            && frame["viewport"]["device_scale_factor"] == dpr
+    }
+
+    fn css_rgb(frame: &serde_json::Value, image: &image::RgbImage, (x, y): (f64, f64)) -> [u8; 3] {
+        let scale_x = f64::from(image.width()) / frame["viewport"]["width"].as_f64().unwrap();
+        let scale_y = f64::from(image.height()) / frame["viewport"]["height"].as_f64().unwrap();
+        image
+            .get_pixel((x * scale_x) as u32, (y * scale_y) as u32)
+            .0
+    }
+
+    fn rgb_near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+        actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 48)
+    }
+
+    async fn next_decoded_frame(
+        body: &mut Connection,
+        within: Duration,
+        mut accept: impl FnMut(&serde_json::Value, &image::RgbImage) -> bool,
+    ) -> Option<(serde_json::Value, image::RgbImage)> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let (frame, jpeg) = tokio::time::timeout_at(deadline, stream_record(body))
+                .await
+                .ok()?;
+            let image = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+            assert_eq!(
+                (u64::from(image.width()), u64::from(image.height())),
+                (
+                    frame["width"].as_u64().unwrap(),
+                    frame["height"].as_u64().unwrap()
+                ),
+                "{frame}"
+            );
+            if accept(&frame, &image) {
+                return Some((frame, image));
+            }
+        }
+    }
+
+    pub(super) async fn serve_fixture(page: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(
+                    Router::new()
+                        .route(
+                            "/",
+                            axum::routing::get(move || async move { axum::response::Html(page) }),
+                        )
+                        .into_make_service(),
+                )
+                .await
+                .unwrap();
+        });
+        (url, server)
+    }
+
+    async fn fractional_pane_stream(
+        live: &LiveProject,
+        (width, height, dpr): (u32, u32, f64),
+        page: &'static str,
+    ) -> (
+        Arc<headless_chrome::Tab>,
+        Connection,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let tab = {
+            let mut rt = live.ensured.runtime.lock().await;
+            blocking(|| {
+                crate::integrations::browser_runtime::project_browser::open_project_tab(
+                    &mut rt, None,
+                )
+            })
+            .unwrap()
+        };
+        let (url, server) = serve_fixture(page).await;
+        let ids = serde_json::json!({
+            "runtime_id": live.ensured.runtime_id, "tab_id": tab.get_target_id(),
+        });
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id": ids["runtime_id"], "tab_id": ids["tab_id"], "width": width,
+                "height": height, "device_scale_factor": dpr,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        assert_eq!(resized["applied"], true, "{resized}");
+        let (status, nav) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({"url": url, "tab_id": ids["tab_id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{nav}");
+        let stream = frame_stream(&live.app, tab.get_target_id()).await.unwrap();
+        (tab, stream, server)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn fractional_dpr_moving_page_stays_clickable_through_read_only_eval() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, mut body, server) = fractional_pane_stream(
+            &live,
+            (649, 499, 1.8),
+            concat!(
+                "<!doctype html><title>moving</title><style>body{margin:0;height:8000px;",
+                "background:repeating-linear-gradient(#fff 0 40px,#bbb 40px 80px)}",
+                "#spin{position:fixed;left:300px;top:40px;width:80px;height:80px;background:#e33}",
+                "</style><div id=spin></div><script>window.clicks=0;",
+                "addEventListener('click',()=>clicks++);let a=0;function tick(){a+=3;",
+                "spin.style.transform='rotate('+a+'deg)';requestAnimationFrame(tick)}",
+                "requestAnimationFrame(tick);setInterval(()=>scrollBy(0,4),100)</script>"
+            ),
+        )
+        .await;
+        let tab_id = tab.get_target_id().to_string();
+        let gate = gate_of(&live.ensured.runtime, &tab_id).await;
+        let pane = (649.0, 499.0, 1.8);
+        let started = Instant::now();
+        let mut clicks = 0;
+        while clicks < 8 || started.elapsed() < Duration::from_secs(7) {
+            let (frame, _) = next_decoded_frame(&mut body, Duration::from_secs(5), |frame, _| {
+                interactive_at(frame, pane)
+            })
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "no interactive frame of the moving page after {clicks} clicks: {:?}",
+                    gate.spatial_changes()
+                )
+            });
+            let token = frame["spatial_revision"].as_str().unwrap().to_string();
+            let read =
+                blocking(|| eval_string(&tab, "document.title + ':' + Math.round(scrollY / 4)"));
+            assert!(read.starts_with("moving:"), "{read}");
+            if clicks % 3 == 2 {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            let (status, ack) = post(
+                &live.router,
+                "input",
+                serde_json::json!({
+                    "runtime_id": live.ensured.runtime_id, "tab_id": tab_id, "kind": "click",
+                    "spatial_revision": token, "x": 520.0, "y": 420.0,
+                }),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "click {clicks} on a moving DPR 1.8 page: {ack}; spatial changes: {:?}",
+                gate.spatial_changes()
+            );
+            clicks += 1;
+            observe_page(&tab, "String(window.clicks)", &clicks.to_string()).await;
+        }
+        let scrolled: f64 = blocking(|| eval_string(&tab, "String(scrollY)"))
+            .parse()
+            .unwrap();
+        assert!(scrolled > 100.0, "the page kept scrolling: {scrolled}");
+        drop(body);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn tall_fractional_pane_frames_keep_their_geometry() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        const CELLS: [[u8; 3]; 8] = [
+            [220, 30, 30],
+            [30, 160, 30],
+            [30, 60, 220],
+            [220, 200, 30],
+            [200, 30, 200],
+            [30, 190, 200],
+            [235, 235, 235],
+            [230, 120, 20],
+        ];
+        let live = LiveProject::start().await;
+        let (tab, mut body, server) = fractional_pane_stream(
+            &live,
+            (320, 1900, 1.8),
+            concat!(
+                "<!doctype html><title>bands</title><style>body{margin:0}",
+                "div{position:absolute;width:160px;height:475px}</style><script>",
+                "window.hits=[];addEventListener('click',e=>hits.push(e.clientX+','+e.clientY))",
+                "</script><div style='left:0;top:0;background:rgb(220,30,30)'></div>",
+                "<div style='left:160px;top:0;background:rgb(30,160,30)'></div>",
+                "<div style='left:0;top:475px;background:rgb(30,60,220)'></div>",
+                "<div style='left:160px;top:475px;background:rgb(220,200,30)'></div>",
+                "<div style='left:0;top:950px;background:rgb(200,30,200)'></div>",
+                "<div style='left:160px;top:950px;background:rgb(30,190,200)'></div>",
+                "<div style='left:0;top:1425px;background:rgb(235,235,235)'></div>",
+                "<div style='left:160px;top:1425px;background:rgb(230,120,20)'></div>"
+            ),
+        )
+        .await;
+        let tab_id = tab.get_target_id().to_string();
+        let gate = gate_of(&live.ensured.runtime, &tab_id).await;
+        let pane = (320.0, 1900.0, 1.8);
+        let cells = |frame: &serde_json::Value, image: &image::RgbImage| {
+            (0..CELLS.len())
+                .map(|cell| {
+                    let center = (
+                        80.0 + 160.0 * (cell % 2) as f64,
+                        237.5 + 475.0 * (cell / 2) as f64,
+                    );
+                    css_rgb(frame, image, center)
+                })
+                .collect::<Vec<_>>()
+        };
+        let sane = |frame: &serde_json::Value, image: &image::RgbImage| {
+            let aspect = f64::from(image.width()) / f64::from(image.height());
+            (aspect - 320.0 / 1900.0).abs() < 0.004
+                && cells(frame, image)
+                    .into_iter()
+                    .zip(CELLS)
+                    .all(|(actual, expected)| rgb_near(actual, expected))
+        };
+        let (soft, image) = next_decoded_frame(&mut body, Duration::from_secs(10), |frame, _| {
+            interactive_at(frame, pane) && frame["title"] == "bands"
+        })
+        .await
+        .expect("an interactive frame of the tall DPR 1.8 pane");
+        assert!(sane(&soft, &image), "{soft}: {:?}", cells(&soft, &image));
+        let (sharp, image) =
+            next_decoded_frame(&mut body, Duration::from_secs(6), |frame, image| {
+                interactive_at(frame, pane) && image.height() > 1900
+            })
+            .await
+            .unwrap_or_else(|| panic!("no sharp tall frame: {:?}", gate.spatial_changes()));
+        assert!(sane(&sharp, &image), "{sharp}: {:?}", cells(&sharp, &image));
+        let (status, ack) = post(
+            &live.router,
+            "input",
+            serde_json::json!({
+                "runtime_id": live.ensured.runtime_id, "tab_id": tab_id, "kind": "click",
+                "spatial_revision": sharp["spatial_revision"], "x": 250.0, "y": 1700.0,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+        observe_page(&tab, "hits.join(';')", "250,1700").await;
+        let settled = Instant::now();
+        while settled.elapsed() < Duration::from_secs(3) {
+            let Some((frame, image)) =
+                next_decoded_frame(&mut body, Duration::from_millis(500), |_, _| true).await
+            else {
+                continue;
+            };
+            assert_eq!(
+                (
+                    frame["viewport"]["width"].as_f64(),
+                    frame["viewport"]["height"].as_f64()
+                ),
+                (Some(320.0), Some(1900.0)),
+                "every frame, display-only or not, shows the pane geometry: {frame}"
+            );
+            assert!(sane(&frame, &image), "{frame}: {:?}", cells(&frame, &image));
+        }
+        drop(body);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn a_wide_custom_scrollbar_keeps_a_fractional_pane_clickable() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, mut body, server) = fractional_pane_stream(
+            &live,
+            (649, 499, 1.8),
+            concat!(
+                "<!doctype html><title>scrollbar</title><style>",
+                "html::-webkit-scrollbar{width:129px;background:rgb(30,60,220)}",
+                "body{margin:0;height:3000px;background:rgb(230,230,230)}</style><script>",
+                "window.hits=[];addEventListener('click',e=>hits.push(e.clientX+','+e.clientY))",
+                "</script>"
+            ),
+        )
+        .await;
+        let tab_id = tab.get_target_id().to_string();
+        let gate = gate_of(&live.ensured.runtime, &tab_id).await;
+        let (frame, image) =
+            next_decoded_frame(&mut body, Duration::from_secs(10), |frame, image| {
+                interactive_at(frame, (649.0, 499.0, 1.8))
+                    && image.width() > 649
+                    && frame["title"] == "scrollbar"
+            })
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "a pane with a 129px scrollbar never became clickable: {:?}",
+                    gate.spatial_changes()
+                )
+            });
+        assert_eq!(
+            blocking(|| eval_string(
+                &tab,
+                "String(innerWidth - document.documentElement.clientWidth)"
+            )),
+            "129"
+        );
+        assert!(rgb_near(
+            css_rgb(&frame, &image, (600.0, 250.0)),
+            [30, 60, 220]
+        ));
+        let (status, ack) = post(
+            &live.router,
+            "input",
+            serde_json::json!({
+                "runtime_id": live.ensured.runtime_id, "tab_id": tab_id, "kind": "click",
+                "spatial_revision": frame["spatial_revision"], "x": 200.0, "y": 150.0,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+        observe_page(&tab, "hits.join(';')", "200,150").await;
+        drop(body);
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn coordinate_input_waits_for_a_capture_and_stays_refused_while_unresolved() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let page = concat!(
+            "<!doctype html><title>legacy</title><input id=field><script>window.hits=[];",
+            "addEventListener('click',e=>hits.push(e.clientX+','+e.clientY))</script>"
+        );
+        let (url, server) = serve_fixture(page).await;
+        let tab = open_served_tab(&live.ensured.runtime, url.clone()).await;
+        let tab_id = tab.get_target_id().to_string();
+        let gate = gate_of(&live.ensured.runtime, &tab_id).await;
+        let input = |tab_id: String, body: serde_json::Value| {
+            let mut request = serde_json::json!({
+                "runtime_id": live.ensured.runtime_id, "tab_id": tab_id,
+            });
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            post(&live.router, "input", request)
+        };
+        let click = |x: f64| {
+            input(
+                tab_id.clone(),
+                serde_json::json!({"kind": "click", "x": x, "y": 40.0}),
+            )
+        };
+        let tokened = |x: f64| {
+            input(
+                tab_id.clone(),
+                serde_json::json!({"kind": "click", "x": x, "y": 40.0, "spatial_revision": "1"}),
+            )
+        };
+        let hits = || blocking(|| eval_string(&tab, "hits.join(';')"));
+        let (status, ack) = click(10.0).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+        observe_page(&tab, "hits.join(';')", "10,40").await;
+
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let capture = gate.acquire(GateUse::Frame, Instant::now()).unwrap();
+        assert!(capture.begin_capture(gate.spatial_revision().unwrap()));
+        capture.leave_capture_pending(Box::new({
+            let answered = answered.clone();
+            move || {
+                if answered.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }));
+        drop(capture);
+        for (status, refused) in [click(20.0).await, tokened(21.0).await] {
+            assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+            assert_eq!(refused["code"], "capture_pending", "{refused}");
+        }
+        let (status, typed) = input(
+            tab_id.clone(),
+            serde_json::json!({"kind": "text", "text": "k"}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "keys are not coordinates: {typed}"
+        );
+        assert_eq!(
+            gate.settle_capture(Instant::now() + Duration::from_secs(11)),
+            CaptureState::Unresolved
+        );
+        for _ in 0..3 {
+            for (status, refused) in [click(22.0).await, tokened(23.0).await] {
+                assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+                assert_eq!(refused["code"], "capture_unresolved", "{refused}");
+                assert!(
+                    refused["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("close and reopen the tab"),
+                    "{refused}"
+                );
+            }
+        }
+        for _ in 0..2 {
+            let mut stream = frame_stream(&live.app, &tab_id).await.unwrap();
+            wait_unavailable(&mut stream).await;
+        }
+        assert_eq!(gate.capture_state(), CaptureState::Unresolved);
+        assert_eq!(hits(), "10,40", "nothing refused was dispatched");
+
+        answered.store(true, Ordering::Release);
+        let mut body = frame_stream(&live.app, &tab_id).await.unwrap();
+        let (record, _) = stream_record(&mut body).await;
+        assert_eq!(
+            record["tab_id"],
+            tab_id.as_str(),
+            "a late answer lets the stream recover"
+        );
+        assert_eq!(gate.capture_state(), CaptureState::Clear);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (status, answer) = click(30.0).await;
+                if status == StatusCode::ACCEPTED {
+                    break;
+                }
+                assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+                assert_eq!(
+                    answer["code"], "capture_pending",
+                    "a late answer may have restored another view; coordinates without a token \
+                     wait until a frame shows the restored view: {answer}"
+                );
+                assert_eq!(hits(), "10,40", "nothing refused was dispatched");
+                let _ = tokio::time::timeout(Duration::from_millis(300), stream_record(&mut body))
+                    .await;
+            }
+        })
+        .await
+        .expect("a tab without a pane gets its own viewport back without a resize");
+        let changes = gate.spatial_changes();
+        let answered_at = changes
+            .iter()
+            .rposition(|(_, reason)| {
+                *reason == refact_browser::tab_gate::SpatialChange::CaptureFinished
+            })
+            .expect("the late answer is recorded");
+        assert!(
+            changes[answered_at..].iter().any(|(_, reason)| {
+                *reason == refact_browser::tab_gate::SpatialChange::WriteFinished
+            }),
+            "the viewport was written again after the late answer: {changes:?}"
+        );
+        observe_page(&tab, "hits.join(';')", "10,40;30,40").await;
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id": live.ensured.runtime_id, "tab_id": tab_id,
+                "width": 640, "height": 480, "device_scale_factor": 1,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (frame, _) = stream_record(&mut body).await;
+                if frame["spatial_input"] == true {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the applied pane is verified by a fresh frame");
+        drop(body);
+        let (status, ack) = click(35.0).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+        observe_page(&tab, "hits.join(';')", "10,40;30,40;35,40").await;
+
+        let capture = gate.acquire(GateUse::Frame, Instant::now()).unwrap();
+        assert!(capture.begin_capture(gate.spatial_revision().unwrap()));
+        capture.leave_capture_pending(Box::new(|| Poll::Pending));
+        drop(capture);
+        assert_eq!(
+            gate.settle_capture(Instant::now() + Duration::from_secs(11)),
+            CaptureState::Unresolved
+        );
+        let (status, closed) = post(
+            &live.router,
+            "tab",
+            serde_json::json!({"op": "close", "tab_id": tab_id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        let reopened = open_served_tab(&live.ensured.runtime, url).await;
+        let reopened_id = reopened.get_target_id().to_string();
+        let fresh = gate_of(&live.ensured.runtime, &reopened_id).await;
+        assert_eq!(fresh.capture_state(), CaptureState::Clear);
+        let (status, ack) = input(
+            reopened_id,
+            serde_json::json!({"kind": "click", "x": 40.0, "y": 40.0}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a reopened tab takes input: {ack}"
+        );
+        observe_page(&reopened, "hits.join(';')", "40,40").await;
+        drop((tab, reopened));
+        server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn mutation_reply_does_not_wait_for_unrelated_work_and_pump_adopts_without_status() {
+        use refact_browser::shell::events::{Read, ShellEvent};
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime = live.ensured.runtime.clone();
+        let (browser, events) = {
+            let rt = runtime.lock().await;
+            (
+                rt.browser.clone(),
+                rt.ownership.shell_events().unwrap().clone(),
+            )
+        };
+        let (mut cursor, _) = events.begin(None);
+        let (hold_url, arrived_rx, release_tx, server) = held_request_server().await;
+        let opening = tokio::spawn(post_owned(
+            live.router.clone(),
+            "tab",
+            serde_json::json!({"op":"new", "url":hold_url}),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), arrived_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut peer = Box::pin(runtime.clone().lock_owned());
+        assert!(futures::poll!(peer.as_mut()).is_pending());
+        let stray = tokio::task::block_in_place(|| browser.new_tab().unwrap());
+        let stray_id = stray.get_target_id();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = events.changed().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                match events.next(&mut cursor) {
+                    Read::Event(event) if matches!(&*event.event, ShellEvent::TabCreated { tab, .. } if &tab.tab_id == stray_id) => break,
+                    Read::Event(_) => {},
+                    Read::Waiting => notified.await,
+                    _ => panic!("current generation changed while setting up the test"),
+                }
+            }
+        }).await.expect("the pump sees unrelated tabs without a runtime lock or /status");
+        release_tx.send(()).unwrap();
+        let held = tokio::time::timeout(Duration::from_secs(10), peer)
+            .await
+            .unwrap();
+        assert!(!held.adopted_tab_target_ids.contains(stray_id));
+        let (status, response) = tokio::time::timeout(Duration::from_secs(3), opening)
+            .await
+            .expect("mutation response must not wait for the unrelated runtime holder")
+            .unwrap();
+        assert!(runtime.try_lock().is_err());
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert!(response["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tab| tab["tab_id"] != stray_id.as_str()));
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if runtime
+                    .lock()
+                    .await
+                    .adopted_tab_target_ids
+                    .contains(stray_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pump woke adoption without any /status call");
+        server.await.unwrap();
+
+        let (navigate_url, arrived, release, navigate_server) = held_request_server().await;
+        let navigation = tokio::spawn(post_owned(
+            live.router.clone(),
+            "navigate",
+            serde_json::json!({"url": navigate_url}),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        let held = runtime.lock().await;
+        let second_stray = tokio::task::block_in_place(|| browser.new_tab().unwrap());
+        let second_id = second_stray.get_target_id();
+        assert!(!held.adopted_tab_target_ids.contains(second_id));
+        release.send(()).unwrap();
+        let (status, receipt) = tokio::time::timeout(Duration::from_secs(3), navigation)
+            .await
+            .expect("navigation receipt must not wait for unrelated adoption")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["url"], navigate_url);
+        assert!(receipt["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tab| tab["tab_id"] != second_id.as_str()));
+        drop(held);
+        navigate_server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if runtime
+                    .lock()
+                    .await
+                    .adopted_tab_target_ids
+                    .contains(second_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the post-navigation popup adopts without /status");
+        drop((second_stray, stray, events, browser, runtime));
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn admitted_unadopted_target_inherits_init_scripts_but_not_another_tabs_clock() {
+        use crate::integrations::browser_controller::dispatch_late_target_fanout_for_test;
+        use crate::integrations::browser_models::{BrowserStep, ClockTicks};
+
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime = live.ensured.runtime.clone();
+        let original = runtime.lock().await.get_active_tab().unwrap();
+        let setup = tool_batch(
+            &runtime,
+            original.get_target_id(),
+            serde_json::json!([
+                {"action":"add_init_script", "content":"globalThis.initSequence = ['old']"},
+                {"action":"clock_install", "time":"2020-02-02T00:00:00Z"},
+                {"action":"clock_pause_at", "time":"2020-02-02T00:10:00Z"}
+            ]),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(setup.ok, "{:?}", setup.steps);
+        let before = blocking(|| eval_string(&original, "String(Date.now())"));
+        let expected = (before.parse::<i64>().unwrap() + 1000).to_string();
+        let mut rt = runtime.lock().await;
+        let late = blocking(|| rt.open_tab()).unwrap();
+        let script = dispatch_late_target_fanout_for_test(
+            &mut rt,
+            &late,
+            &BrowserStep::AddInitScript {
+                content: "globalThis.initSequence = [...(globalThis.initSequence || []), 'new']"
+                    .into(),
+            },
+        );
+        let init_sequence = blocking(|| {
+            late.navigate_to("data:text/html,<title>late</title>")
+                .unwrap()
+                .wait_until_navigated()
+                .unwrap();
+            eval_string(&late, "JSON.stringify(globalThis.initSequence)")
+        });
+        let clock = dispatch_late_target_fanout_for_test(
+            &mut rt,
+            &late,
+            &BrowserStep::ClockRunFor {
+                ticks: ClockTicks::Millis(1000),
+            },
+        );
+        drop(rt);
+        let original_time = blocking(|| eval_string(&original, "String(Date.now())"));
+        let late_clock = blocking(|| eval_string(&late, "typeof globalThis.__refactClock"));
+        let late_time = blocking(|| eval_string(&late, "String(Date.now())"));
+        drop((late, original, runtime));
+        live.stop().await;
+        assert!(script.ok && clock.ok, "script={script:?} clock={clock:?}");
+        assert_eq!(init_sequence, r#"["old","new"]"#);
+        assert_eq!(original_time, expected);
+        assert_eq!(late_clock, "undefined");
+        assert!(late_time.parse::<i64>().unwrap() > expected.parse::<i64>().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn a_credited_frame_subscription_over_the_worker_http_bus_waits_for_http_acks_with_real_chrome(
+    ) {
+        use hyper::body::HttpBody as _;
+        use refact_runtime_api::event_bus::Seq;
+
+        struct Sse {
+            body: axum::body::BoxBody,
+            buffer: Vec<u8>,
+        }
+
+        impl Sse {
+            async fn record(&mut self) -> WireRecord {
+                loop {
+                    if let Some(end) = self.buffer.windows(2).position(|w| w == b"\n\n") {
+                        let event: Vec<u8> = self.buffer.drain(..end + 2).collect();
+                        let text = String::from_utf8(event).unwrap();
+                        if let Some(data) = text.lines().find_map(|line| line.strip_prefix("data:"))
+                        {
+                            return serde_json::from_str(data.trim_start()).unwrap();
+                        }
+                        continue;
+                    }
+                    let chunk = self.body.data().await.expect("open event bus").unwrap();
+                    self.buffer.extend_from_slice(&chunk);
+                }
+            }
+
+            /// The next whole frame record and the sequence it is acknowledged by.
+            async fn frame(&mut self) -> (serde_json::Value, Seq) {
+                let mut parts = Vec::new();
+                let mut began = false;
+                loop {
+                    match self.record().await {
+                        WireRecord::Data(record) if record.topic == Topic::BrowserFrame => {
+                            match record.data_type {
+                                DataType::Snapshot => return (record.payload, record.seq),
+                                DataType::SnapshotBegin => {
+                                    parts.clear();
+                                    began = true;
+                                }
+                                DataType::SnapshotChunk if began => parts.extend(
+                                    base64::prelude::BASE64_STANDARD
+                                        .decode(record.payload["data"].as_str().unwrap())
+                                        .unwrap(),
+                                ),
+                                DataType::SnapshotEnd if began => {
+                                    return (serde_json::from_slice(&parts).unwrap(), record.seq)
+                                }
+                                _ => {
+                                    parts.clear();
+                                    began = false;
+                                }
+                            }
+                        }
+                        WireRecord::Control(ControlEnvelope {
+                            record: ControlRecord::TopicError(error),
+                            ..
+                        }) => panic!("unexpected topic error: {error:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let cache = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx().await;
+        {
+            let gcx = Arc::get_mut(&mut gcx).unwrap();
+            gcx.cache_dir = cache.path().to_path_buf();
+            gcx.cmdline.http_host = Some("127.0.0.1".into());
+        }
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let router = crate::http::routers::make_refact_http_server(app.clone());
+        let scope = ProjectBrowserScope::from_source_root(project.path()).unwrap();
+        let ensured = ensure_project_runtime(
+            &app,
+            &scope,
+            crate::integrations::browser_runtime::BrowserLaunchOptions::headless(true),
+            Instant::now() + START_DEADLINE,
+        )
+        .await
+        .unwrap();
+        crate::event_bus::browser_topics::start(&app);
+        let live = LiveProject {
+            _cache: cache,
+            _project: project,
+            app,
+            router,
+            scope,
+            ensured,
+        };
+        let (url, server) = serve_fixture(concat!(
+            "<!doctype html><title>animated</title><style>body{margin:0;height:100vh}</style>",
+            "<script>let n=0;function tick(){document.body.style.background=",
+            "'hsl('+(n++%360)+',70%,50%)';requestAnimationFrame(tick)}",
+            "requestAnimationFrame(tick)</script>"
+        ))
+        .await;
+        let tab = open_served_tab(&live.ensured.runtime, url).await;
+        let key = bus_key(&live.app, Topic::BrowserFrame, Some(tab.get_target_id()));
+        let bus = |method: &str, path: &str, body: Option<serde_json::Value>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8001");
+            let body = match body {
+                Some(body) => {
+                    builder = builder
+                        .header(header::ORIGIN, "http://127.0.0.1:8001")
+                        .header("sec-fetch-site", "same-origin")
+                        .header(header::CONTENT_TYPE, "application/json");
+                    Body::from(body.to_string())
+                }
+                None => Body::empty(),
+            };
+            let mut request = builder.body(body).unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 41000)),
+            ));
+            request
+        };
+        let response = live
+            .router
+            .clone()
+            .oneshot(bus("GET", "/v1/event-bus", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut sse = Sse {
+            body: response.into_body(),
+            buffer: Vec::new(),
+        };
+        let WireRecord::Control(ControlEnvelope {
+            record: ControlRecord::Hello(hello),
+            ..
+        }) = sse.record().await
+        else {
+            panic!("hello first");
+        };
+        let mut interest = serde_json::to_value(&key).unwrap();
+        interest["credits"] = 1.into();
+        let control = serde_json::json!({
+            "connection_id": hello.connection_id, "request_id": 1, "replace": [interest],
+        });
+        let response = live
+            .router
+            .clone()
+            .oneshot(bus("POST", "/v1/event-bus/control", Some(control)))
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let ack = |seq: Seq| {
+            bus(
+                "POST",
+                "/v1/event-bus/ack",
+                Some(serde_json::json!({
+                    "connection_id": hello.connection_id, "topic": "browser.frame",
+                    "scope": key.scope, "seq": seq.to_string(),
+                })),
+            )
+        };
+        let (_, mut seq) = tokio::time::timeout(Duration::from_secs(12), sse.frame())
+            .await
+            .expect("the first frame");
+        for round in 0..3 {
+            let delivered = Instant::now();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1_200), sse.frame())
+                    .await
+                    .is_err(),
+                "round {round}: the animated page repaints, but an unacked frame holds the credit"
+            );
+            let response = live.router.clone().oneshot(ack(seq)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "round {round}");
+            let response = live.router.clone().oneshot(ack(seq)).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "round {round}: a frame is acked once"
+            );
+            let (_, next) = tokio::time::timeout(Duration::from_secs(1), sse.frame())
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the ack releases the next frame"));
+            assert!(
+                delivered.elapsed() < Duration::from_millis(2_900),
+                "round {round}: the frame followed the ack, not the 3 s regrant"
+            );
+            assert_ne!(next, seq);
+            seq = next;
+        }
+        drop(sse);
+        server.abort();
+        live.stop().await;
     }
 }

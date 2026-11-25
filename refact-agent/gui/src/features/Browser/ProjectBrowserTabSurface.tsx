@@ -1,38 +1,36 @@
-import { ArrowLeft, ArrowRight, Globe, RotateCw } from "lucide-react";
+import { Globe } from "lucide-react";
 import { useId, useLayoutEffect, useState } from "react";
-import { Button, FieldText, Icon, IconButton } from "../../components/ui";
+import { Button, Icon } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import {
-  browserApi,
   isProjectBrowserTabGone,
-  projectBrowserErrorMessage,
   type ProjectBrowserInputHealth,
-  type ProjectBrowserNavigateRequest,
 } from "../../services/refact/browser";
+import { browserShellErrorMessage } from "../../services/refact/browserShellApi";
 import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
 import { makeBrowserTabSurfaceKey } from "../Workspace/surfaceKey";
 import { closeTab, selectBrowserViewOwners } from "../Workspace/workspaceSlice";
-import { browserAddress } from "./browserAddress";
 import { BrowserTabFrame } from "./BrowserTabFrame";
 import { projectBrowserInputNoticesAnnounced } from "./browserSlice";
 import {
   selectBrowserShowInProgress,
   selectBrowserTabAwaitingStatus,
 } from "./browserViews";
+import { BrowserShell } from "./shell/BrowserShell";
+import { useShellCommandBus } from "./shell/shellCommands";
+import type { ShellNavigationRunner } from "./shell/types";
+import { selectShellPending } from "./shell/browserShellSlice";
+import { useBrowserShellEvents } from "./shell/useBrowserShellEvents";
+import { useLiveStreamSlot } from "./liveStreamBudget";
 import { useBrowserTabFrame } from "./useBrowserTabFrame";
 import { useProjectBrowserProjection } from "./useProjectBrowserStatus";
 import { useProjectBrowserTabActions } from "./useProjectBrowserTabActions";
 import styles from "./ProjectBrowserTabSurface.module.css";
 
-const NAVIGATION_OPS = [
-  ["back", "Back", ArrowLeft],
-  ["forward", "Forward", ArrowRight],
-  ["reload", "Reload", RotateCw],
-] as const;
-
 export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const dispatch = useAppDispatch();
   const active = usePaneSurfaceActive();
+  useBrowserShellEvents();
   const { status, error } = useProjectBrowserProjection();
   const awaitingStatus = useAppSelector((state) =>
     selectBrowserTabAwaitingStatus(state, tabId),
@@ -44,13 +42,22 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
     ownerChatId ? selectBrowserShowInProgress(state, ownerChatId) : false,
   );
   const actions = useProjectBrowserTabActions();
-  const [navigate] = browserApi.useProjectBrowserNavigateMutation();
-  const [address, setAddress] = useState<string>();
+  const commands = useShellCommandBus();
   const [busy, setBusy] = useState(false);
-  const view = useBrowserTabFrame(tabId, status, active, awaitingStatus, busy);
+  const stream = useLiveStreamSlot(active, commands, tabId);
+  const view = useBrowserTabFrame(
+    tabId,
+    status,
+    active && stream.live,
+    awaitingStatus,
+    busy,
+  );
   const inputStatusId = useId();
   const spatialNoticeId = useId();
   const { inputNotices, runtimeId } = view;
+  const dialogPending = useAppSelector(
+    (state) => selectShellPending(state, runtimeId, tabId).dialog !== null,
+  );
   const { recovery, recoveryAnnounced, warningEpisode, warningAnnounced } =
     inputNotices ?? {};
   const warning = warningEpisode?.last_error?.detail;
@@ -95,18 +102,20 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const disabled = busy || status?.busy === true || !view.statusFresh;
   const currentUrl = view.frame?.url ?? tab?.url ?? "";
 
-  const run = async (request: ProjectBrowserNavigateRequest) => {
-    if (disabled || !live) return;
+  const run: ShellNavigationRunner = async (perform) => {
+    if (disabled || !live) return false;
     setBusy(true);
     setCommandError(undefined);
     try {
-      if (!(await view.invalidate())) return;
-      await navigate(request).unwrap();
+      if (!(await view.invalidate())) return false;
+      await perform();
       view.navigationSucceeded();
-      setAddress(undefined);
+      commands.signal("navigated");
+      return true;
     } catch (cause) {
       if (isProjectBrowserTabGone(cause)) view.markClosed();
-      else setCommandError(projectBrowserErrorMessage(cause));
+      else setCommandError(browserShellErrorMessage(cause));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -122,6 +131,96 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
     .filter(Boolean)
     .join(" ");
 
+  const feedback = (
+    <div className={styles.feedback}>
+      {shownError && !view.closed && (
+        <div className={styles.error} role="alert">
+          {shownError}
+          {active && view.viewportRetry && (
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                variant="soft"
+                disabled={view.viewportRetry.disabled}
+                onClick={view.viewportRetry.retry}
+              >
+                Retry browser viewport
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+      {stream.paused && !view.closed && (
+        <Button
+          variant="soft"
+          size="sm"
+          className={styles.resume}
+          onClick={stream.resume}
+        >
+          Paused - click to resume
+        </Button>
+      )}
+      {view.frame &&
+        !view.closed &&
+        !shownError &&
+        active &&
+        !stream.paused &&
+        !dialogPending &&
+        view.notice && (
+          <div role="status" className={styles.notice}>
+            {view.notice}
+          </div>
+        )}
+      {showSpatialNotice && (
+        <div id={spatialNoticeId} className={styles.spatialNotice}>
+          {view.displayNotice}
+        </div>
+      )}
+      {active && view.toolViewportNotice && (
+        <div role="status" className={styles.viewportNotice}>
+          {view.toolViewportNotice}
+        </div>
+      )}
+      {active && view.inputHint && !view.closed && (
+        <div role="status" className={styles.notice}>
+          {view.inputHint}
+        </div>
+      )}
+      <div id={inputStatusId} role="status" aria-live="polite">
+        {!view.closed &&
+          active &&
+          (view.inputStallReason && !dialogPending ? (
+            <div className={styles.inputNotice}>
+              <strong>
+                {view.inputStallReason === "backlog"
+                  ? "Waiting for the page to catch up"
+                  : "Page not responding to input"}
+              </strong>
+              <div>
+                New input is paused. Earlier input may still take effect.
+              </div>
+            </div>
+          ) : showRecovery ? (
+            <span className={styles.srOnly}>Page input resumed.</span>
+          ) : null)}
+      </div>
+      <div role="status" aria-live="polite">
+        {announceInput && warningIsLive && warning && (
+          <div
+            className={styles.inputNotice}
+            key={warningEpisode.connection_epoch}
+          >
+            {warning}
+          </div>
+        )}
+      </div>
+      {announceInput && !warningIsLive && warning && (
+        <div className={styles.inputNotice}>{warning}</div>
+      )}
+    </div>
+  );
+
   return (
     <section
       className={styles.surface}
@@ -129,178 +228,78 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
       data-browser-tab-id={tabId}
       data-spatial-input={view.frameInputEnabled && view.spatialInputEnabled}
     >
-      {live && (
-        <form
-          className={styles.navigation}
-          aria-label="Browser navigation"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const url = browserAddress(address ?? currentUrl);
-            if (url) void run({ url, tab_id: tabId });
-            else
-              setCommandError(
-                "Enter a web address such as example.com or http://localhost:8000, without credentials.",
-              );
-          }}
-        >
-          {NAVIGATION_OPS.map(([op, label, Icon]) => (
-            <IconButton
-              key={op}
-              type="button"
-              size="sm"
-              variant="ghost"
-              aria-label={label}
-              title={label}
-              icon={Icon}
-              disabled={disabled}
-              onClick={() => void run({ op, tab_id: tabId })}
-            />
-          ))}
-          <FieldText
-            className={styles.address}
-            aria-label="Address"
-            placeholder="Enter a URL"
-            value={address ?? currentUrl}
-            disabled={disabled}
-            onChange={(value) => {
-              setAddress(value);
-              setCommandError(undefined);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") {
-                setAddress(undefined);
-                setCommandError(undefined);
-              }
-            }}
-          />
-          <Button type="submit" size="sm" variant="soft" disabled={disabled}>
-            Go
-          </Button>
-        </form>
-      )}
-      <div className={styles.content} ref={view.content}>
-        <div className={styles.feedback}>
-          {shownError && !view.closed && (
-            <div className={styles.error} role="alert">
-              {shownError}
-              {active && view.viewportRetry && (
-                <div>
+      <BrowserShell
+        tabId={tabId}
+        runtimeId={runtimeId ?? null}
+        url={currentUrl}
+        live={live}
+        disabled={disabled}
+        run={run}
+        onError={setCommandError}
+        commands={commands}
+        notices={feedback}
+        toolViewportOverride={Boolean(view.toolViewportNotice)}
+        editableActions={view.editableActions}
+      >
+        <div className={styles.content}>
+          <div className={styles.paneSlot} ref={view.slot} aria-hidden="true" />
+          {view.closed ? (
+            <div className={styles.message}>
+              <Icon icon={Globe} size="lg" tone="muted" />
+              <h2>This browser tab is closed</h2>
+              <p className={styles.muted}>
+                Reopen a browser tab from the Browser rail.
+              </p>
+              {actions.error && <p role="alert">{actions.error}</p>}
+              <div className={styles.actions}>
+                {ownerChatId && (
                   <Button
-                    type="button"
-                    size="sm"
-                    variant="soft"
-                    disabled={view.viewportRetry.disabled}
-                    onClick={view.viewportRetry.retry}
+                    variant="primary"
+                    loading={actions.pending}
+                    disabled={actions.pending || showing}
+                    onClick={() => void actions.showBrowserForChat(ownerChatId)}
                   >
-                    Retry browser viewport
+                    Open browser for this chat
                   </Button>
-                </div>
-              )}
-            </div>
-          )}
-          {view.frame &&
-            !view.closed &&
-            !shownError &&
-            !view.frameInputEnabled &&
-            active && (
-              <div role="status" className={styles.notice}>
-                {view.reconnecting
-                  ? "Reconnecting to browser…"
-                  : "Waiting for a fresh browser frame…"}
+                )}
+                <Button
+                  variant="soft"
+                  onClick={() =>
+                    dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)))
+                  }
+                >
+                  Close view
+                </Button>
               </div>
-            )}
-          {showSpatialNotice && (
-            <div id={spatialNoticeId} className={styles.spatialNotice}>
-              Browser geometry is not yet verified. Clicking and scrolling are
-              unavailable for this frame.
             </div>
-          )}
-          <div id={inputStatusId} role="status" aria-live="polite">
-            {!view.closed &&
-              active &&
-              (view.inputStallReason ? (
-                <div className={styles.inputNotice}>
-                  <strong>
-                    {view.inputStallReason === "backlog"
-                      ? "Waiting for the page to catch up"
-                      : "Page not responding to input"}
-                  </strong>
-                  <div>
-                    New input is paused. Earlier input may still take effect.
-                  </div>
-                </div>
-              ) : showRecovery ? (
-                <span className={styles.srOnly}>Page input resumed.</span>
-              ) : null)}
-          </div>
-          <div role="status" aria-live="polite">
-            {announceInput && warningIsLive && warning && (
-              <div
-                className={styles.inputNotice}
-                key={warningEpisode.connection_epoch}
-              >
-                {warning}
-              </div>
-            )}
-          </div>
-          {announceInput && !warningIsLive && warning && (
-            <div className={styles.inputNotice}>{warning}</div>
+          ) : view.frame ? (
+            <BrowserTabFrame
+              frame={view.frame}
+              disabled={!view.frameInputEnabled}
+              holdable={view.frameInputHoldable}
+              readSpatialHoldable={view.readSpatialHoldable}
+              inputPaused={Boolean(view.inputStallReason)}
+              inputStatusId={inputDescription || undefined}
+              readSpatialEpoch={view.readSpatialEpoch}
+              onRecoverSpatialInput={view.recoverSpatialInput}
+              onInput={view.sendInput}
+              onClaim={view.claimPane}
+              onContextMenu={(request) =>
+                commands.dispatch("contextMenu", {
+                  ...request,
+                  viewer_id: view.viewerId,
+                })
+              }
+              clipboard={view.clipboard}
+            />
+          ) : (
+            <div className={styles.message}>
+              <Icon icon={Globe} size="lg" tone="muted" />
+              <p role="status">{view.emptyNotice}</p>
+            </div>
           )}
         </div>
-        {view.closed ? (
-          <div className={styles.message}>
-            <Icon icon={Globe} size="lg" tone="muted" />
-            <h2>This browser tab is closed</h2>
-            <p className={styles.muted}>
-              Reopen a browser tab from the Browser rail.
-            </p>
-            {actions.error && <p role="alert">{actions.error}</p>}
-            <div className={styles.actions}>
-              {ownerChatId && (
-                <Button
-                  variant="primary"
-                  loading={actions.pending}
-                  disabled={actions.pending || showing}
-                  onClick={() => void actions.showBrowserForChat(ownerChatId)}
-                >
-                  Open browser for this chat
-                </Button>
-              )}
-              <Button
-                variant="soft"
-                onClick={() =>
-                  dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)))
-                }
-              >
-                Close view
-              </Button>
-            </div>
-          </div>
-        ) : view.frame ? (
-          <BrowserTabFrame
-            frame={view.frame}
-            disabled={!view.frameInputEnabled}
-            inputPaused={Boolean(view.inputStallReason)}
-            inputStatusId={inputDescription || undefined}
-            readSpatialEpoch={view.readSpatialEpoch}
-            onRecoverSpatialInput={view.recoverSpatialInput}
-            onInput={view.sendInput}
-          />
-        ) : (
-          <div className={styles.message}>
-            <Icon icon={Globe} size="lg" tone="muted" />
-            {!status ? (
-              <p role="status">Checking project browser…</p>
-            ) : (
-              <p role="status">
-                {busy || !status.connected
-                  ? "Connecting to browser…"
-                  : "Waiting for a browser frame…"}
-              </p>
-            )}
-          </div>
-        )}
-      </div>
+      </BrowserShell>
     </section>
   );
 }

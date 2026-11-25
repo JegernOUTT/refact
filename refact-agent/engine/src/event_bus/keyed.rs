@@ -349,6 +349,7 @@ mod tests {
                         topic: key.topic,
                         scope: key.scope.clone(),
                         cursor: None,
+                        credits: None,
                     })
                     .collect(),
             ),
@@ -591,11 +592,13 @@ mod tests {
                             epoch: initial_gated.epoch.clone(),
                             seq: initial_gated.seq,
                         }),
+                        credits: None,
                     },
                     Interest {
                         topic: other.topic,
                         scope: other.scope.clone(),
                         cursor: None,
+                        credits: None,
                     },
                 ]),
                 reset: None,

@@ -31,6 +31,16 @@ export interface ComboboxProps
   onValueChange: (value: string) => void;
   onSelect?: (item: ComboboxItemOption) => void;
   emptyLabel?: React.ReactNode;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  filterItems?: boolean;
+  selectValueOnClick?: boolean;
+  inputRef?: React.Ref<HTMLInputElement>;
+  unstyledControl?: boolean;
+  onInputKeyDown?: (
+    event: React.KeyboardEvent<HTMLInputElement>,
+    activeItem: ComboboxItemOption | undefined,
+  ) => void;
   maxWidth?: string;
   maxHeight?: string;
   side?: OverlaySide;
@@ -42,6 +52,14 @@ export function Combobox({
   className,
   emptyLabel = "No matches",
   items,
+  filterItems = true,
+  inputRef,
+  open: controlledOpen,
+  onOpenChange,
+  onInputKeyDown,
+  onKeyDown,
+  selectValueOnClick,
+  unstyledControl = false,
   maxHeight,
   maxWidth,
   onSelect,
@@ -54,6 +72,8 @@ export function Combobox({
   const isInsideModalOverlay = useIsInsideModalOverlay();
   const store = useComboboxStore({
     defaultOpen: false,
+    open: controlledOpen,
+    setOpen: onOpenChange,
     placement: `${side}-${align}`,
     value,
     setValue: onValueChange,
@@ -62,29 +82,49 @@ export function Combobox({
   const matches = React.useMemo(() => {
     const normalizedValue = value.trim().toLocaleLowerCase();
 
-    if (!normalizedValue) {
+    if (!filterItems || !normalizedValue) {
       return items;
     }
 
     return items.filter((item) =>
       item.value.toLocaleLowerCase().includes(normalizedValue),
     );
-  }, [items, value]);
+  }, [filterItems, items, value]);
 
   React.useEffect(() => {
-    store.setOpen(matches.length > 0 && value.length > 0);
-  }, [matches.length, store, value.length]);
+    if (controlledOpen === undefined)
+      store.setOpen(matches.length > 0 && value.length > 0);
+  }, [controlledOpen, matches.length, store, value.length]);
 
   return (
     <div className={styles.root}>
-      <div className={styles.control} data-open={open ? "true" : undefined}>
+      <div
+        className={classNames(
+          styles.control,
+          unstyledControl && styles.unstyled,
+        )}
+        data-open={open ? "true" : undefined}
+      >
         <AriakitCombobox
           {...props}
           store={store}
+          ref={inputRef}
+          showOnMouseDown={controlledOpen === undefined}
+          onKeyDown={(event) => {
+            onKeyDown?.(event);
+            if (event.defaultPrevented || !onInputKeyDown) return;
+            const activeValue = store.item(store.getState().activeId)?.value;
+            onInputKeyDown(
+              event,
+              open
+                ? matches.find((item) => item.value === activeValue)
+                : undefined,
+            );
+          }}
           className={classNames(styles.input, className)}
           placeholder={placeholder}
         />
-        <Icon icon={ChevronDown} size="sm" tone="muted" />
+        {!unstyledControl && <Icon icon={ChevronDown} size="sm" tone="muted" />}
       </div>
       <Portal>
         <ComboboxPopover
@@ -106,6 +146,7 @@ export function Combobox({
                 disabled={item.disabled}
                 focusOnHover
                 value={item.value}
+                setValueOnClick={selectValueOnClick}
                 onClick={() => {
                   onSelect?.(item);
                   store.hide();

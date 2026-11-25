@@ -313,6 +313,7 @@ async fn open_observation(
             topic: Topic::ChatActivity,
             scope: identity.scope.clone(),
             cursor,
+            credits: None,
         }]),
         reset: None,
     };

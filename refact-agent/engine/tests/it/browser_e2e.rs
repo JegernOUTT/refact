@@ -154,13 +154,26 @@ struct BrowserCase {
 
 impl BrowserCase {
     async fn start(page: &str) -> Option<Self> {
+        let chat = std::env::var("REFACT_E2E_SESSION").as_deref() == Ok("chat");
+        Self::start_session(page, chat).await
+    }
+
+    async fn start_chat(page: &str) -> Option<Self> {
+        Self::start_session(page, true).await
+    }
+
+    async fn start_session(page: &str, chat: bool) -> Option<Self> {
         if !e2e_enabled() {
             print_skip();
             return None;
         }
         let server = FixtureServer::start().await.unwrap();
         let profile = tempdir().unwrap();
-        let mut runtime = launch_browser(&profile);
+        let mut runtime = if chat {
+            crate::browser_common::launch_chat_session(profile.path(), "e2e-chat-session")
+        } else {
+            launch_browser(&profile)
+        };
         let tab = runtime.browser.new_tab().unwrap();
         runtime.set_active_tab_target_id(tab.get_target_id().to_string());
         let report = execute_fixture_steps(
@@ -726,7 +739,7 @@ async fn an_idle_session_outlives_its_own_idle_eviction_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
 async fn same_process_reconnect_preserves_document_without_replaying_actions() {
-    let Some(mut case) = BrowserCase::start("delayed-button.html").await else {
+    let Some(mut case) = BrowserCase::start_chat("delayed-button.html").await else {
         return;
     };
     case.setup_world();
@@ -1719,7 +1732,14 @@ async fn network_and_cpu_throttling_apply_and_reset_clears_them() {
         case.runtime.context_state.network_conditions,
         Some(refact_lsp::refact_browser::NetworkConditions::preset("slow-3g").unwrap())
     );
-    assert_eq!(case.runtime.context_state.cpu_throttling_rate, Some(4.0));
+    assert_eq!(
+        report.steps[1].data.as_ref().unwrap()["cpu_throttling_rate"],
+        json!(4.0)
+    );
+    assert_eq!(
+        case.runtime.cpu_throttled_tabs,
+        [case.tab.get_target_id().clone()].into()
+    );
 
     let reset = execute_steps_with_runtime(
         &mut case.runtime,
@@ -1728,7 +1748,7 @@ async fn network_and_cpu_throttling_apply_and_reset_clears_them() {
     );
     assert!(reset.ok, "reset failed: {reset:?}");
     assert!(case.runtime.context_state.network_conditions.is_none());
-    assert!(case.runtime.context_state.cpu_throttling_rate.is_none());
+    assert!(case.runtime.cpu_throttled_tabs.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6910,3 +6930,18 @@ async fn a_page_streaming_twelve_megabytes_of_sse_keeps_the_browser_alive() {
         "a megabyte console.log must be capped before it reaches the report"
     );
 }
+
+#[path = "browser_e2e_nav.rs"]
+mod nav;
+
+#[path = "browser_e2e_g1.rs"]
+mod g1;
+
+#[path = "browser_e2e_g2.rs"]
+mod g2;
+
+#[path = "browser_e2e_tl.rs"]
+mod tl;
+
+#[path = "browser_e2e_coord.rs"]
+mod coord;

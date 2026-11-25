@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 const bundle = fs.readFileSync(path.join(__dirname, '../../src/generated/injected_bundle.js'), 'utf8');
 
-function fixture(action = 'mouse') {
+function fixture(action = 'mouse', { blockAllEvents = false, receipt } = {}) {
   let now = 0, next = 0, hit;
   const timers = new Map(), listeners = new Map();
   const forbidden = () => { throw new Error('page timer must not be used'); };
@@ -27,7 +27,7 @@ function fixture(action = 'mouse') {
   const context = vm.createContext({ module: { exports: {} } });
   vm.runInContext(bundle, context);
   const injected = context.module.exports.bootstrapRefactInjected()({ document, setTimeout: forbidden, clearTimeout: forbidden }, builtins);
-  const installed = injected.installHitTargetInterceptor(target, action);
+  const installed = injected.installHitTargetInterceptor(target, action, undefined, blockAllEvents, receipt);
   assert.equal(installed.status, 'installed');
   return {
     injected, target,
@@ -145,4 +145,29 @@ test('double-click later interception after first click is unknown', async () =>
   const result = f.take(); f.advance(40);
   assert.equal(f.emit('mousedown', true, true).blocked, true); f.advance(100);
   assert.equal((await result).status, 'effect_unknown'); f.clean();
+});
+
+
+test('receipt fires exactly once, only after a trusted terminal event on the intended target', async () => {
+  let receipts = 0;
+  const f = fixture('mouse', { receipt: () => receipts++ });
+  f.emit('mousedown'); f.emit('mouseup'); f.emit('click', false);
+  assert.equal(receipts, 0);
+  f.emit('click'); f.emit('click'); f.emit('mousedown'); f.emit('mouseup'); f.emit('click');
+  assert.equal(receipts, 1);
+  assert.equal((await f.take(0)).status, 'done'); f.clean();
+});
+
+test('interception and blockAllEvents cannot emit a delivery receipt', async () => {
+  let receipts = 0;
+  const receipt = () => receipts++;
+  const blocked = fixture('mouse', { receipt, blockAllEvents: true });
+  assert.equal(blocked.emit('click').blocked, true);
+  await blocked.take(0); blocked.clean();
+  const intercepted = fixture('mouse', { receipt });
+  intercepted.emit('mousedown');
+  assert.equal(intercepted.emit('click', true, false, true).blocked, true);
+  intercepted.emit('click');
+  assert.equal((await intercepted.take(0)).status, 'effect_unknown'); intercepted.clean();
+  assert.equal(receipts, 0);
 });

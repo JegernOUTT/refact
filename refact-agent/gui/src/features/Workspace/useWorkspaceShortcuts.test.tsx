@@ -9,12 +9,17 @@ import { updateConfig } from "../Config/configSlice";
 import { setTerminalWorkbenchOpen } from "./TerminalPanel/terminalSlice";
 import {
   openTab,
+  selectVisibleSurfaceKeys,
   setDockOpen,
   setDockSection,
   setPanelsForced,
 } from "./workspaceSlice";
 import { makeSurfaceKey } from "./surfaceKey";
-import { useWorkspaceShortcuts } from "./useWorkspaceShortcuts";
+import {
+  dispatchWorkspaceShortcut,
+  useWorkspaceShortcuts,
+  type WorkspaceShortcutKey,
+} from "./useWorkspaceShortcuts";
 
 function renderShortcuts() {
   const store = setUpStore();
@@ -84,20 +89,123 @@ describe("useWorkspaceShortcuts", () => {
     });
   });
 
-  it("reserves workspace shortcuts in the browser page sink but not ordinary textareas", () => {
+  it("leaves workspace shortcuts pressed in the browser page to the page", () => {
     const { store } = renderShortcuts();
-    const sink = document.createElement("textarea");
-    document.body.appendChild(sink);
+    const sink = document.body.appendChild(document.createElement("textarea"));
+    sink.dataset.browserPageInput = "";
+    const before = {
+      dock: store.getState().workspace.dock,
+      activeTabId: store.getState().workspace.activeTabId,
+    };
     try {
-      fireEvent.keyDown(sink, { key: "b", ctrlKey: true });
-      expect(store.getState().workspace.dock?.open).toBe(true);
-      sink.dataset.browserPageInput = "";
-      fireEvent.keyDown(sink, { key: "b", ctrlKey: true });
-      expect(store.getState().workspace.dock?.open).toBe(false);
-      expect(fireEvent.keyDown(sink, { key: "v", ctrlKey: true })).toBe(true);
+      for (const key of ["b", "j", "1", "2", "3", "4", "5"]) {
+        expect(fireEvent.keyDown(sink, { key, ctrlKey: true })).toBe(true);
+        expect(fireEvent.keyDown(sink, { key, metaKey: true })).toBe(true);
+      }
+      expect(
+        fireEvent.keyDown(sink, { key: "9", code: "Digit9", altKey: true }),
+      ).toBe(true);
+      expect(store.getState().workspace.dock).toEqual(before.dock);
+      expect(store.getState().workspace.activeTabId).toBe(before.activeTabId);
+      expect(selectVisibleSurfaceKeys(store.getState())).not.toContain(
+        "git:main",
+      );
+      expect(
+        store.getState().terminal.workbenchOpenByChat["chat-a"],
+      ).toBeUndefined();
     } finally {
       sink.remove();
     }
+  });
+
+  it("matches shortcuts of non-Latin layouts by their physical key, also when replayed", () => {
+    const { store } = renderShortcuts();
+    fireEvent.keyDown(window, { key: "и", code: "KeyB", ctrlKey: true });
+    expect(store.getState().workspace.dock?.open).toBe(false);
+    expect(
+      dispatchWorkspaceShortcut({
+        key: "и",
+        code: "KeyB",
+        altKey: false,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+      }),
+    ).toBe(true);
+    expect(store.getState().workspace.dock?.open).toBe(true);
+    fireEvent.keyDown(window, { key: "ч", code: "Digit2", ctrlKey: true });
+    expect(store.getState().workspace.dock?.section).toBe("git");
+  });
+
+  it("never toggles on a replayed auto-repeat", () => {
+    const { store } = renderShortcuts();
+    expect(
+      dispatchWorkspaceShortcut({
+        key: "b",
+        code: "KeyB",
+        altKey: false,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+        repeat: true,
+      }),
+    ).toBe(false);
+    expect(store.getState().workspace.dock?.open).toBe(true);
+  });
+
+  it("runs a workspace shortcut the browser page did not prevent", () => {
+    const { store } = renderShortcuts();
+    const key = (name: string, modifiers: Partial<WorkspaceShortcutKey>) => ({
+      key: name,
+      code: "",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      ...modifiers,
+    });
+    expect(dispatchWorkspaceShortcut(key("b", { ctrlKey: true }))).toBe(true);
+    expect(store.getState().workspace.dock?.open).toBe(false);
+    expect(dispatchWorkspaceShortcut(key("2", { metaKey: true }))).toBe(true);
+    expect(store.getState().workspace.dock).toMatchObject({
+      open: true,
+      section: "git",
+    });
+    expect(dispatchWorkspaceShortcut(key("j", { ctrlKey: true }))).toBe(true);
+    expect(store.getState().terminal.workbenchOpenByChat["chat-a"]).toBe(true);
+    expect(selectVisibleSurfaceKeys(store.getState())).not.toContain(
+      "git:main",
+    );
+    expect(
+      dispatchWorkspaceShortcut(key("9", { code: "Digit9", altKey: true })),
+    ).toBe(true);
+    expect(selectVisibleSurfaceKeys(store.getState())).toContain("git:main");
+
+    expect(dispatchWorkspaceShortcut(key("k", { ctrlKey: true }))).toBe(false);
+    expect(
+      dispatchWorkspaceShortcut(key("b", { ctrlKey: true, shiftKey: true })),
+    ).toBe(false);
+    expect(store.getState().workspace.dock).toMatchObject({
+      open: true,
+      section: "git",
+    });
+  });
+
+  it("reports a declined shortcut as unhandled where workspace shortcuts are off", () => {
+    const { store, rerender } = renderShortcuts();
+    store.dispatch(updateConfig({ host: "vscode" }));
+    rerender();
+    expect(
+      dispatchWorkspaceShortcut({
+        key: "b",
+        code: "KeyB",
+        altKey: false,
+        ctrlKey: true,
+        metaKey: false,
+        shiftKey: false,
+      }),
+    ).toBe(false);
+    expect(store.getState().workspace.dock?.open).toBe(true);
   });
 
   it("toggles the dock with the modifier B shortcut", () => {

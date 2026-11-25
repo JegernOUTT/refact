@@ -118,6 +118,14 @@
   top: calc(var(--rf-control-h) + var(--rf-space-1));
 }
 
+.browserPane > .paneControls {
+  position: static;
+  align-self: flex-end;
+  flex: 0 0 auto;
+  margin: var(--rf-space-1) var(--rf-space-2);
+  opacity: var(--rf-motion-opacity-visible);
+}
+
 .fileActions {
   min-width: 0;
 }

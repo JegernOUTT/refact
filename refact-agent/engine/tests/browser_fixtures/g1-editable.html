@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>G1 editable</title>
+  <style>
+    [contenteditable] { min-height: 2rem; border: 1px solid; padding: 0.25rem; margin: 0.5rem 0; }
+  </style>
+</head>
+<body>
+  <div id="editor" contenteditable="true" role="textbox" aria-label="Editor"></div>
+  <div id="shouting" contenteditable="true" role="textbox" aria-label="Shouting"></div>
+  <div id="sticky" contenteditable="true" role="textbox" aria-label="Sticky">sticky</div>
+  <script>
+    const shouting = document.querySelector('#shouting');
+    shouting.addEventListener('input', () => {
+      const upper = shouting.textContent.toUpperCase();
+      if (shouting.textContent !== upper) shouting.textContent = upper;
+    });
+    const sticky = document.querySelector('#sticky');
+    sticky.addEventListener('input', () => {
+      if (!sticky.textContent) sticky.textContent = 'sticky';
+    });
+  </script>
+</body>
+</html>

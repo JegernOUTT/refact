@@ -125,6 +125,7 @@ pub struct HarTimings {
 
 #[derive(Clone, Debug)]
 struct HarRecording {
+    generation: u64,
     managed: bool,
     path: PathBuf,
     mode: HarMode,
@@ -161,6 +162,7 @@ pub struct HarRecordingSummary {
 #[derive(Debug, Default)]
 struct HarRecorderState {
     recording: Option<HarRecording>,
+    started: u64,
 }
 
 #[derive(Debug, Default)]
@@ -170,10 +172,25 @@ struct HarShared {
     changed: Condvar,
 }
 
+pub trait HarRecordSource {
+    fn har_entry(&self) -> &NetworkEntry;
+    fn matches_har_url(&self, matcher: &UrlMatcher) -> bool;
+}
+
+impl HarRecordSource for NetworkEntry {
+    fn har_entry(&self) -> &NetworkEntry {
+        self
+    }
+
+    fn matches_har_url(&self, matcher: &UrlMatcher) -> bool {
+        matcher.is_match(&self.url)
+    }
+}
+
 pub type HarBodyFetcher = Box<dyn FnOnce() -> Option<HarResponseBody> + Send>;
 
 struct BodyWorker {
-    sender: SyncSender<(NetworkEntry, HarBodyFetcher)>,
+    sender: SyncSender<(NetworkEntry, HarBodyFetcher, u64)>,
     handle: std::thread::JoinHandle<()>,
 }
 
@@ -227,7 +244,10 @@ impl HarRecorder {
         if state.recording.is_some() {
             return Err("HAR recording is already active".to_string());
         }
+        state.started += 1;
+        let generation = state.started;
         state.recording = Some(HarRecording {
+            generation,
             managed,
             path: path.clone(),
             mode,
@@ -247,13 +267,14 @@ impl HarRecorder {
         if worker.is_some() {
             return;
         }
-        let (sender, receiver) = sync_channel::<(NetworkEntry, HarBodyFetcher)>(HAR_BODY_QUEUE_CAP);
+        let (sender, receiver) =
+            sync_channel::<(NetworkEntry, HarBodyFetcher, u64)>(HAR_BODY_QUEUE_CAP);
         let shared = self.shared.clone();
         *shared.finished.lock().unwrap() = false;
         let handle = std::thread::spawn(move || {
-            for (entry, fetch) in receiver {
+            for (entry, fetch, generation) in receiver {
                 let body = fetch();
-                record_into(&shared, &entry, body);
+                record_into(&shared, &entry, body, generation);
             }
             *shared.finished.lock().unwrap() = true;
             shared.changed.notify_all();
@@ -268,30 +289,49 @@ impl HarRecorder {
         self.shared.state.lock().unwrap().recording.is_some()
     }
 
-    pub fn record(&self, entry: &NetworkEntry, body: Option<HarResponseBody>) {
-        record_into(&self.shared, entry, body);
+    pub fn record(&self, source: &impl HarRecordSource, body: Option<HarResponseBody>) {
+        if let Some(generation) = self.matching_generation(source) {
+            record_into(&self.shared, source.har_entry(), body, generation);
+        }
     }
 
-    pub fn capture_body(&self, entry: &NetworkEntry, fetch: HarBodyFetcher) {
-        if !self.is_active() {
+    fn matching_generation(&self, source: &impl HarRecordSource) -> Option<u64> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .recording
+            .as_ref()
+            .filter(|recording| {
+                recording
+                    .matcher
+                    .as_ref()
+                    .is_none_or(|matcher| source.matches_har_url(matcher))
+            })
+            .map(|recording| recording.generation)
+    }
+
+    pub fn capture_body(&self, source: &impl HarRecordSource, fetch: HarBodyFetcher) {
+        let Some(generation) = self.matching_generation(source) else {
             return;
-        }
+        };
+        let entry = source.har_entry();
         let queued = self
             .worker
             .lock()
             .unwrap()
             .as_ref()
-            .map(|worker| worker.sender.try_send((entry.clone(), fetch)));
+            .map(|worker| worker.sender.try_send((entry.clone(), fetch, generation)));
         match queued {
             Some(Ok(())) => {}
-            Some(Err(TrySendError::Full((entry, _)))) => {
-                record_into(&self.shared, &entry, None);
+            Some(Err(TrySendError::Full((entry, _, generation)))) => {
+                record_into(&self.shared, &entry, None, generation);
                 self.count_skipped_body();
             }
-            Some(Err(TrySendError::Disconnected((entry, _)))) => {
-                record_into(&self.shared, &entry, None)
+            Some(Err(TrySendError::Disconnected((entry, _, generation)))) => {
+                record_into(&self.shared, &entry, None, generation)
             }
-            None => record_into(&self.shared, entry, None),
+            None => record_into(&self.shared, entry, None, generation),
         }
     }
 
@@ -393,18 +433,20 @@ impl HarRecorder {
     }
 }
 
-fn record_into(shared: &HarShared, entry: &NetworkEntry, body: Option<HarResponseBody>) {
+fn record_into(
+    shared: &HarShared,
+    entry: &NetworkEntry,
+    body: Option<HarResponseBody>,
+    generation: u64,
+) {
     let mut state = shared.state.lock().unwrap();
-    let Some(recording) = state.recording.as_mut() else {
+    let Some(recording) = state
+        .recording
+        .as_mut()
+        .filter(|recording| recording.generation == generation)
+    else {
         return;
     };
-    if recording
-        .matcher
-        .as_ref()
-        .is_some_and(|matcher| !matcher.is_match(&entry.url))
-    {
-        return;
-    }
     recording.entries.push(entry_from_monitor(
         entry,
         body,
@@ -572,6 +614,8 @@ fn entry_from_monitor(
     mode: HarMode,
     content_policy: HarContentPolicy,
 ) -> HarEntry {
+    let url = mask_text(&entry.url);
+    let query_string = query_pairs(&entry.url);
     let request_headers = mask_headers(entry.request_headers.clone());
     let response_headers = mask_headers(entry.response_headers.clone());
     let request_start = entry
@@ -630,10 +674,10 @@ fn entry_from_monitor(
         time: (response_end - entry.timestamp).max(0.0),
         request: HarRequest {
             method: entry.method.clone(),
-            url: mask_text(&entry.url),
+            url,
             http_version: "HTTP/1.1".to_string(),
             headers: header_pairs(request_headers),
-            query_string: query_pairs(&entry.url),
+            query_string,
             cookies: Vec::new(),
             post_data: None,
             headers_size: if mode == HarMode::Full { 0 } else { -1 },
@@ -795,6 +839,66 @@ mod tests {
     }
 
     #[test]
+    fn query_filter_selects_raw_url_without_exporting_its_secret() {
+        use crate::{NetworkMonitorHandle, RequestStarted};
+
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = NetworkMonitorHandle::default();
+        let recorder = HarRecorder::default();
+        let wanted = "https://example.test/page?token=fixture-secret";
+        let path = recorder
+            .start(
+                dir.path(),
+                Some("query.har"),
+                HarMode::Full,
+                HarContentPolicy::Omit,
+                Some(&UrlPattern::Text(wanted.into())),
+                None,
+            )
+            .unwrap();
+        for (id, url) in [
+            ("matched", wanted),
+            ("other", "https://example.test/page?token=not-a-match"),
+        ] {
+            monitor.request_started(RequestStarted {
+                request_id: format!("tab\0{id}"),
+                loader_id: "loader".into(),
+                frame_id: Some("frame".into()),
+                method: "GET".into(),
+                url: url.into(),
+                resource_type: "Fetch".into(),
+                headers: BTreeMap::new(),
+                timestamp: 10.0,
+                redirect_response: None,
+            });
+            let entry = monitor
+                .loading_finished(&format!("tab\0{id}"), 20.0, Some(0))
+                .unwrap();
+            assert!(
+                entry
+                    .entry
+                    .url
+                    .starts_with("https://example.test/page?[REDACTED]")
+                    && !entry.entry.url.contains("fixture-secret")
+                    && !entry.entry.url.contains("not-a-match")
+            );
+            recorder.capture_body(&entry, Box::new(|| None));
+        }
+        assert_eq!(recorder.stop().unwrap().entry_count, 1);
+        let text = std::fs::read_to_string(path).unwrap();
+        let har: HarFile = serde_json::from_str(&text).unwrap();
+        let request = &har.log.entries[0].request;
+        assert!(request
+            .url
+            .starts_with("https://example.test/page?[REDACTED]"));
+        assert!(request
+            .query_string
+            .iter()
+            .all(|query| query.value.is_empty() || query.value == "[REDACTED]"));
+        assert!(!text.contains("fixture-secret") && !text.contains("not-a-match"));
+    }
+
+    #[test]
     fn automatic_har_requires_shared_store_and_obeys_retention() {
         let dir = tempfile::tempdir().unwrap();
         let store = ArtifactStore::new(dir.path()).unwrap();
@@ -922,6 +1026,79 @@ mod tests {
         let (lock, changed) = &*wedged;
         *lock.lock().unwrap() = true;
         changed.notify_all();
+    }
+
+    #[test]
+    fn a_body_job_from_a_stopped_recording_never_lands_in_the_next_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = started_recorder(dir.path());
+        let held = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = held.clone();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let mut stale = network_entry();
+        stale.url = "https://old.example.test/stale".to_string();
+        recorder.capture_body(
+            &stale,
+            Box::new(move || {
+                reached_tx.send(()).unwrap();
+                let (lock, changed) = &*release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = changed.wait(released).unwrap();
+                }
+                None
+            }),
+        );
+        recorder.capture_body(
+            &stale,
+            Box::new(move || {
+                queued_tx.send(()).unwrap();
+                None
+            }),
+        );
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker must be inside the first job");
+        recorder.join_worker(Duration::from_millis(100));
+        recorder.stop().unwrap();
+
+        recorder
+            .start(
+                dir.path(),
+                Some("next.har"),
+                HarMode::Full,
+                HarContentPolicy::Embed,
+                Some(&UrlPattern::Text("https://new.example.test/**".into())),
+                None,
+            )
+            .unwrap();
+        let (lock, changed) = &*held;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        queued_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the abandoned worker must reach its second job");
+        let landed = recorder
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .recording
+            .as_ref()
+            .map_or(usize::MAX, |recording| recording.entries.len());
+        assert_eq!(
+            landed, 0,
+            "a job queued under the stopped recording must not enter the next one"
+        );
+
+        let mut wanted = network_entry();
+        wanted.url = "https://new.example.test/page".to_string();
+        recorder.record(&wanted, None);
+        let path = recorder.stop().unwrap().path;
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("new.example.test"), "{text}");
+        assert!(!text.contains("old.example.test"), "{text}");
     }
 
     #[test]

@@ -184,6 +184,7 @@ pub struct BindingCall {
 #[derive(Default)]
 struct TabWorldState {
     installed: bool,
+    listener_installed: bool,
     main_world_created: bool,
     frames: FrameTree,
     frame_contexts: HashMap<Page::FrameId, Runtime::ExecutionContextId>,
@@ -194,9 +195,11 @@ struct TabWorldState {
     project_navigation_observer: Option<ProjectNavigationObserver>,
     project_title_contexts: HashMap<Page::FrameId, ProjectTitleContext>,
     initialized_contexts: HashSet<Runtime::ExecutionContextId>,
+    pointer_loader_events: std::collections::VecDeque<(String, String, String)>,
 }
 
-type ProjectNavigationObserver = Arc<dyn Fn(SystemTime) + Send + Sync>;
+/// Called with the commit time and whether the navigation stayed within the document.
+type ProjectNavigationObserver = Arc<dyn Fn(SystemTime, bool) + Send + Sync>;
 
 struct UtilityContextIdentity {
     unique_id: String,
@@ -215,6 +218,8 @@ pub(crate) struct ProjectPage {
     loader: Option<Arc<str>>,
     same_document: u64,
     pub(crate) url: Arc<str>,
+    /// The URL before the latest commit: frames that may predate that commit carry it.
+    pub(crate) previous_url: Arc<str>,
     pub(crate) cutoff: Option<SystemTime>,
 }
 
@@ -248,7 +253,7 @@ impl ProjectPage {
         self.root = Some(Arc::from(id));
         self.loader = Some(Arc::from(loader));
         self.same_document = 0;
-        self.url = bounded_url(url, fragment);
+        self.previous_url = std::mem::replace(&mut self.url, bounded_url(url, fragment));
         self.cutoff = Some(received);
         true
     }
@@ -258,7 +263,7 @@ impl ProjectPage {
             return false;
         }
         self.same_document += 1;
-        self.url = bounded_url(url, None);
+        self.previous_url = std::mem::replace(&mut self.url, bounded_url(url, None));
         self.cutoff = Some(received);
         true
     }
@@ -272,6 +277,16 @@ impl ProjectPage {
             ..Self::default()
         };
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rooted(url: &str) -> Self {
+        Self {
+            root: Some(Arc::from("root")),
+            loader: Some(Arc::from("loader")),
+            url: Arc::from(url),
+            ..Self::default()
+        }
     }
 }
 
@@ -297,6 +312,7 @@ struct WorldState {
     tabs: HashMap<String, TabWorldState>,
     binding_callbacks: HashMap<String, Vec<BindingCallback>>,
     overlays: HashMap<String, OverlayEntry>,
+    pointer_receipts: HashMap<String, PointerReceipt>,
 }
 
 #[derive(Default)]
@@ -309,11 +325,191 @@ struct OverlayEntry {
 #[derive(Clone, Default)]
 pub struct WorldManager {
     state: Arc<Mutex<WorldState>>,
+    listener_install: Arc<Mutex<()>>,
+    pointer_loader_changed: Arc<std::sync::Condvar>,
     handles: HandleRegistry,
     pub(crate) refs: RefRegistry,
 }
 
+struct PointerReceipt {
+    tab: String,
+    context: i64,
+    delivered: std::sync::mpsc::SyncSender<()>,
+}
+
+impl PointerReceipt {
+    fn matches(&self, tab: &str, context: i64) -> bool {
+        self.tab == tab && self.context == context
+    }
+}
+
+pub(crate) enum HandleCallError {
+    Handle(HandleError),
+    LocalTimeout,
+}
+
+pub(crate) struct ArmedPointerReceipt {
+    world: WorldManager,
+    token: String,
+    delivered: std::sync::mpsc::Receiver<()>,
+}
+
+impl ArmedPointerReceipt {
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub(crate) fn delivered(&self, wait: std::time::Duration) -> bool {
+        self.delivered.recv_timeout(wait).is_ok()
+    }
+}
+
+impl Drop for ArmedPointerReceipt {
+    fn drop(&mut self) {
+        self.world
+            .state
+            .lock()
+            .unwrap()
+            .pointer_receipts
+            .remove(&self.token);
+    }
+}
+
+fn pointer_loader_status(
+    events: &std::collections::VecDeque<(String, String, String)>,
+    frame: &str,
+    initial: &str,
+    milestone: &str,
+) -> Option<bool> {
+    let floor = events.iter().position(|(f, loader, event)| {
+        f == frame && loader == initial && matches!(event.as_str(), "start" | "commit")
+    });
+    let loader = if let Some(floor) = floor {
+        events
+            .iter()
+            .skip(floor)
+            .rev()
+            .find(|(f, _, event)| f == frame && matches!(event.as_str(), "start" | "commit"))
+            .map_or(initial, |(_, loader, _)| loader.as_str())
+    } else {
+        initial
+    };
+    if events
+        .iter()
+        .any(|(f, l, event)| f == frame && l == loader && event == milestone)
+    {
+        Some(true)
+    } else if events
+        .iter()
+        .any(|(_, l, event)| l == loader && event == "aborted")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl WorldManager {
+    pub(crate) fn arm_pointer_receipt(&self, tab: &str, context: i64) -> ArmedPointerReceipt {
+        let token = uuid::Uuid::new_v4().to_string();
+        let (send, delivered) = std::sync::mpsc::sync_channel(1);
+        self.state.lock().unwrap().pointer_receipts.insert(
+            token.clone(),
+            PointerReceipt {
+                tab: tab.to_string(),
+                context,
+                delivered: send,
+            },
+        );
+        ArmedPointerReceipt {
+            world: self.clone(),
+            token,
+            delivered,
+        }
+    }
+
+    pub(crate) fn deliver_pointer_receipt(&self, token: &str, tab: &str, context: i64) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .pointer_receipts
+            .get(token)
+            .is_some_and(|receipt| receipt.matches(tab, context))
+        {
+            if let Some(receipt) = state.pointer_receipts.remove(token) {
+                let _ = receipt.delivered.try_send(());
+            }
+        }
+    }
+    pub fn wait_for_pointer_loader(
+        &self,
+        target_id: &str,
+        frame: &str,
+        loader: &str,
+        network: &crate::NetworkMonitorHandle,
+        load: Option<refact_integrations::browser_models::BrowserLoadState>,
+        timeout: std::time::Duration,
+    ) -> Result<bool, String> {
+        use refact_integrations::browser_models::BrowserLoadState;
+        let name = match load {
+            None => "commit",
+            Some(BrowserLoadState::Domcontentloaded) => "DOMContentLoaded",
+            Some(BrowserLoadState::Load) => "load",
+            Some(BrowserLoadState::Networkidle) => "networkIdle",
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(events) = state
+                .tabs
+                .get(target_id)
+                .map(|tab| &tab.pointer_loader_events)
+            {
+                if let Some(status) = pointer_loader_status(events, frame, loader, name) {
+                    return Ok(status);
+                }
+                if !events.iter().any(|(f, l, _)| f == frame && l == loader) {
+                    drop(state);
+                    let reached = network.pointer_loader_milestone(target_id, frame, loader, load);
+                    if reached {
+                        return Ok(true);
+                    }
+                    state = self.state.lock().unwrap();
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "Timed out after {}ms waiting for {name} of navigation loader {loader}",
+                    timeout.as_millis()
+                ));
+            }
+            (state, _) = self
+                .pointer_loader_changed
+                .wait_timeout(state, remaining.min(std::time::Duration::from_millis(50)))
+                .unwrap();
+        }
+    }
+
+    fn record_pointer_loader_event(&self, target_id: &str, frame: &str, loader: &str, name: &str) {
+        if loader.is_empty()
+            || !matches!(
+                name,
+                "DOMContentLoaded" | "load" | "networkIdle" | "start" | "commit" | "aborted"
+            )
+        {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(tab) = state.tabs.get_mut(target_id) {
+            let events = &mut tab.pointer_loader_events;
+            if events.len() == 128 {
+                events.pop_front();
+            }
+            events.push_back((frame.to_string(), loader.to_string(), name.to_string()));
+            self.pointer_loader_changed.notify_all();
+        }
+    }
+
     pub fn register_binding_callback(&self, name: impl Into<String>, callback: BindingCallback) {
         self.state
             .lock()
@@ -965,7 +1161,25 @@ impl WorldManager {
         function_declaration: &str,
         arguments: Vec<Value>,
     ) -> Result<Value, HandleError> {
-        self.handles.validate(tab.get_target_id(), handle)?;
+        self.call_function_on_typed(tab, handle, function_declaration, arguments)
+            .map_err(|error| match error {
+                HandleCallError::Handle(error) => error,
+                HandleCallError::LocalTimeout => {
+                    HandleError::Protocol("Local browser element read timed out".into())
+                }
+            })
+    }
+
+    pub(crate) fn call_function_on_typed(
+        &self,
+        tab: &Tab,
+        handle: &ElementHandle,
+        function_declaration: &str,
+        arguments: Vec<Value>,
+    ) -> Result<Value, HandleCallError> {
+        self.handles
+            .validate(tab.get_target_id(), handle)
+            .map_err(HandleCallError::Handle)?;
         let arguments = arguments
             .into_iter()
             .map(|value| Runtime::CallArgument {
@@ -974,6 +1188,8 @@ impl WorldManager {
                 object_id: None,
             })
             .collect();
+        use headless_chrome::browser::transport::{CommandTimeout, transport_failures_on_this_thread};
+        let witnessed_before = transport_failures_on_this_thread();
         let result = tab
             .call_method(Runtime::CallFunctionOn {
                 function_declaration: function_declaration.to_string(),
@@ -991,10 +1207,19 @@ impl WorldManager {
                 serialization_options: None,
             })
             .map_err(|error| {
-                HandleError::Protocol(format!("Failed to call browser element handle: {error}"))
+                if error.is::<CommandTimeout>()
+                    && transport_failures_on_this_thread() == witnessed_before
+                {
+                    return HandleCallError::LocalTimeout;
+                }
+                HandleCallError::Handle(HandleError::Protocol(format!(
+                    "Failed to call browser element handle: {error}"
+                )))
             })?;
         if let Some(exception) = result.exception_details {
-            return Err(HandleError::Protocol(exception_message(&exception)));
+            return Err(HandleCallError::Handle(HandleError::Protocol(
+                exception_message(&exception),
+            )));
         }
         Ok(result.result.value.unwrap_or(Value::Null))
     }
@@ -1138,12 +1363,34 @@ impl WorldManager {
             return Ok(());
         }
 
-        let listener_manager = self.clone();
-        let listener_target_id = target_id.clone();
-        tab.add_event_listener(Arc::new(move |event: &Event| {
-            listener_manager.handle_event(&listener_target_id, event);
-        }))
-        .map_err(|error| format!("Failed to add browser utility-world event listener: {error}"))?;
+        {
+            let _install = self.listener_install.lock().unwrap();
+            if !self
+                .state
+                .lock()
+                .unwrap()
+                .tabs
+                .entry(target_id.clone())
+                .or_default()
+                .listener_installed
+            {
+                let listener_manager = self.clone();
+                let listener_target_id = target_id.clone();
+                tab.add_event_listener(Arc::new(move |event: &Event| {
+                    listener_manager.handle_event(&listener_target_id, event);
+                }))
+                .map_err(|error| {
+                    format!("Failed to add browser utility-world event listener: {error}")
+                })?;
+                self.state
+                    .lock()
+                    .unwrap()
+                    .tabs
+                    .entry(target_id.clone())
+                    .or_default()
+                    .listener_installed = true;
+            }
+        }
 
         tab.call_method(oopif_auto_attach()).map_err(|error| {
             format!("Failed to enable recursive browser target auto-attach: {error}")
@@ -1227,11 +1474,7 @@ impl WorldManager {
 
     /// The callback runs with the page state locked so spatial invalidation precedes
     /// readers observing the new page. It must not reenter this manager.
-    pub fn observe_project_page(
-        &self,
-        target_id: &str,
-        observer: Arc<dyn Fn(SystemTime) + Send + Sync>,
-    ) {
+    pub fn observe_project_page(&self, target_id: &str, observer: ProjectNavigationObserver) {
         self.state
             .lock()
             .unwrap()
@@ -1283,25 +1526,24 @@ impl WorldManager {
                     // Frame ids can be reused on reload. Require a fresh isolated context event.
                     tab.project_title_contexts.clear();
                 }
-                committed
+                committed.then_some(false)
             }
-            Event::PageNavigatedWithinDocument(event) => tab.project_page.within_document(
-                &event.params.frame_id,
-                &event.params.url,
-                received,
-            ),
+            Event::PageNavigatedWithinDocument(event) => tab
+                .project_page
+                .within_document(&event.params.frame_id, &event.params.url, received)
+                .then_some(true),
             Event::PageFrameDetached(event) => {
                 let detached = tab.project_page.detached(&event.params.frame_id, received);
                 if detached {
                     tab.project_title_contexts.clear();
                 }
-                detached
+                detached.then_some(false)
             }
-            _ => false,
+            _ => None,
         };
-        if transition {
+        if let Some(same_document) = transition {
             if let Some(observer) = &tab.project_navigation_observer {
-                observer(received);
+                observer(received, same_document);
             }
         }
     }
@@ -1333,6 +1575,17 @@ impl WorldManager {
                 self.project_navigation(target_id, event, SystemTime::now());
                 self.frame_detached(target_id, &detachment.params.frame_id);
             }
+            Event::NetworkRequestWillBeSent(event)
+                if event.params.Type == Some(headless_chrome::protocol::cdp::Network::ResourceType::Document)
+                    && event.params.request_id == event.params.loader_id =>
+            {
+                if let Some(frame_id) = &event.params.frame_id {
+                    self.record_pointer_loader_event(target_id, frame_id, &event.params.loader_id, "start");
+                }
+            }
+            Event::PageFrameStartedNavigating(event) if !matches!(event.params.navigation_Type, Page::FrameStartedNavigatingEventNavigation_TypeOption::SameDocument | Page::FrameStartedNavigatingEventNavigation_TypeOption::HistorySameDocument) => {
+                self.record_pointer_loader_event(target_id, &event.params.frame_id, &event.params.loader_id, "start");
+            }
             Event::PageFrameNavigated(navigation) => {
                 self.project_navigation(target_id, event, SystemTime::now());
                 self.frame_navigated(
@@ -1340,10 +1593,33 @@ impl WorldManager {
                     &navigation.params.frame.id,
                     navigation.params.frame.parent_id.is_none(),
                 );
+                self.record_pointer_loader_event(
+                    target_id,
+                    &navigation.params.frame.id,
+                    &navigation.params.frame.loader_id,
+                    "commit",
+                );
             }
             Event::PageNavigatedWithinDocument(_) => {
                 self.project_navigation(target_id, event, SystemTime::now());
             }
+            Event::NetworkLoadingFailed(event)
+                if event.params.Type
+                    == headless_chrome::protocol::cdp::Network::ResourceType::Document =>
+            {
+                self.record_pointer_loader_event(
+                    target_id,
+                    "",
+                    &event.params.request_id,
+                    "aborted",
+                );
+            }
+            Event::PageLifecycleEvent(event) => self.record_pointer_loader_event(
+                target_id,
+                &event.params.frame_id,
+                &event.params.loader_id,
+                &event.params.name,
+            ),
             Event::RuntimeBindingCalled(event) if event.params.name == BINDING_NAME => self
                 .dispatch_binding(
                     target_id,
@@ -1390,6 +1666,12 @@ impl WorldManager {
         if name == OVERLAY_BINDING {
             if let Some(report) = payload.get("payload") {
                 self.apply_overlay_report(target_id, report);
+            }
+            return;
+        }
+        if name == "pointer-receipt" {
+            if let Some(token) = payload.get("token").and_then(Value::as_str) {
+                self.deliver_pointer_receipt(token, target_id, i64::from(execution_context_id));
             }
             return;
         }
@@ -1889,10 +2171,91 @@ fn clear_main_world_binding_script() -> Page::AddScriptToEvaluateOnNewDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tab_gate::{SpatialChange, TabGate};
 
     const TAB: &str = "tab";
     const FRAME: &str = "frame";
     const URL: &str = "https://example.test/";
+
+    #[test]
+    fn evicted_pointer_events_are_unknown_not_aborted() {
+        let events = std::collections::VecDeque::from([(
+            "other-frame".into(),
+            "other-loader".into(),
+            "load".into(),
+        )]);
+        assert_eq!(
+            pointer_loader_status(&events, "frame", "evicted", "load"),
+            None
+        );
+        assert_eq!(
+            pointer_loader_status(&events, "frame", "evicted", "commit"),
+            None
+        );
+    }
+
+    #[test]
+    fn evicted_pointer_wait_checks_the_committed_loader_before_using_load_state() {
+        use refact_integrations::browser_models::BrowserLoadState;
+        use std::time::Duration;
+
+        let world = WorldManager::default();
+        world
+            .state
+            .lock()
+            .unwrap()
+            .tabs
+            .entry(TAB.into())
+            .or_default();
+        world.record_pointer_loader_event(TAB, FRAME, "clicked", "start");
+        for i in 0..128 {
+            world.record_pointer_loader_event(TAB, "other-frame", &format!("child-{i}"), "load");
+        }
+        let network = crate::NetworkMonitorHandle::default();
+        let wait = |load| {
+            world.wait_for_pointer_loader(TAB, FRAME, "clicked", &network, load, Duration::ZERO)
+        };
+        network.frame_committed(TAB, FRAME, "old");
+        network.lifecycle(TAB, FRAME, "old", "load");
+        assert!(wait(Some(BrowserLoadState::Load)).is_err());
+        assert!(wait(None).is_err());
+        network.lifecycle(TAB, FRAME, "clicked", "init");
+        assert!(wait(None).is_err());
+        network.frame_committed(TAB, FRAME, "clicked");
+        assert_eq!(wait(None), Ok(true));
+        assert!(wait(Some(BrowserLoadState::Load)).is_err());
+        network.lifecycle(TAB, FRAME, "clicked", "load");
+        assert_eq!(wait(Some(BrowserLoadState::Load)), Ok(true));
+    }
+
+    #[test]
+    fn pointer_loader_follows_newer_same_frame_and_distinguishes_abort() {
+        let mut events = std::collections::VecDeque::new();
+        let push =
+            |events: &mut std::collections::VecDeque<_>, frame: &str, loader: &str, event: &str| {
+                events.push_back((frame.into(), loader.into(), event.into()))
+            };
+        push(&mut events, "frame", "old", "load");
+        push(&mut events, "frame", "clicked", "start");
+        push(&mut events, "", "clicked", "aborted");
+        assert_eq!(
+            pointer_loader_status(&events, "frame", "clicked", "load"),
+            Some(false)
+        );
+        push(&mut events, "frame", "replacement", "start");
+        push(&mut events, "other", "foreign", "commit");
+        push(&mut events, "other", "foreign", "load");
+        assert_eq!(
+            pointer_loader_status(&events, "frame", "clicked", "load"),
+            None
+        );
+        push(&mut events, "frame", "replacement", "commit");
+        push(&mut events, "frame", "replacement", "load");
+        assert_eq!(
+            pointer_loader_status(&events, "frame", "clicked", "load"),
+            Some(true)
+        );
+    }
 
     fn project_frame(id: &str, loader: &str) -> Value {
         serde_json::json!({
@@ -2254,11 +2617,61 @@ mod tests {
     }
 
     #[test]
+    fn a_same_document_commit_fences_its_revision_and_remembers_the_previous_url() {
+        let manager = WorldManager::default();
+        let gate = Arc::new(TabGate::default());
+        manager.observe_project_page(TAB, gate.navigation_observer());
+        commit_project_frame(&manager, FRAME, "loader-one");
+        let committed = manager.project_page(TAB);
+        let committed_revision = gate.display_revision();
+        assert_eq!(
+            gate.spatial_since(committed_revision),
+            committed.cutoff,
+            "a cross-document commit admits frames stamped from the observed commit on"
+        );
+        assert!(!gate.awaits_post_commit_capture());
+        let observed = SystemTime::now();
+        dispatch_event(
+            &manager,
+            "Page.navigatedWithinDocument",
+            serde_json::json!({
+                "frameId": FRAME, "url": "https://example.test/?spa", "navigationType": "historyApi",
+            }),
+        );
+        let page = manager.project_page(TAB);
+        assert_eq!(page.url.as_ref(), "https://example.test/?spa");
+        assert_eq!(page.previous_url, committed.url);
+        let revision = gate.display_revision();
+        assert_ne!(revision, committed_revision);
+        assert_eq!(
+            gate.spatial_changes().last(),
+            Some(&(revision, SpatialChange::SameDocumentTransition))
+        );
+        assert!(gate.spatial_since(revision).unwrap() >= observed);
+        assert!(gate.awaits_post_commit_capture());
+        dispatch_event(
+            &manager,
+            "Page.navigatedWithinDocument",
+            serde_json::json!({
+                "frameId": "child", "url": "https://example.test/child#x", "navigationType": "fragment",
+            }),
+        );
+        assert_eq!(
+            gate.display_revision(),
+            revision,
+            "a child frame's fragment changes nothing"
+        );
+    }
+
+    #[test]
     fn root_detach_invalidates_project_page_until_a_new_commit() {
         let manager = WorldManager::default();
         let cutoffs = Arc::new(Mutex::new(Vec::new()));
         let observed = cutoffs.clone();
-        manager.observe_project_page(TAB, Arc::new(move |at| observed.lock().unwrap().push(at)));
+        manager.observe_project_page(
+            TAB,
+            Arc::new(move |at, _| observed.lock().unwrap().push(at)),
+        );
         commit_project_frame(&manager, FRAME, "loader-one");
         project_context_created(
             &manager,

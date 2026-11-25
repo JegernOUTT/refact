@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Clipboard fixture</title>
+  <style>
+    html, body { margin: 0; padding: 0; font: 16px sans-serif; }
+    .box { position: absolute; left: 20px; width: 300px; height: 36px; box-sizing: border-box; border: 1px solid #888; }
+    #target { top: 10px; }
+    #area { top: 56px; height: 60px; }
+    #ce { top: 122px; line-height: 34px; }
+    #source { top: 168px; line-height: 34px; }
+    #pw { top: 214px; }
+    #email { top: 260px; }
+    #num { top: 306px; }
+    #frame { position: absolute; left: 340px; top: 10px; width: 300px; height: 120px; border: 0; }
+  </style>
+</head>
+<body>
+  <input id="target" class="box" type="text" value="">
+  <textarea id="area" class="box"></textarea>
+  <div id="ce" class="box" contenteditable="true"></div>
+  <p id="source" class="box">Copy this selection text</p>
+  <input id="pw" class="box" type="password" value="hunter2">
+  <input id="email" class="box" type="email" value="user@example.test">
+  <input id="num" class="box" type="number" value="12345">
+  <iframe id="frame" src="shell-clipboard-frame.html"></iframe>
+  <script>
+    window.pasteEvents = [];
+    window.copyEvents = [];
+    window.copyMode = "default";
+    window.swallowPaste = false;
+    window.addEventListener("paste", (event) => {
+      if (window.swallowPaste) event.stopImmediatePropagation();
+    }, true);
+    document.addEventListener("paste", (event) => {
+      window.pasteEvents.push({
+        trusted: event.isTrusted,
+        target: event.target.id,
+        text: event.clipboardData.getData("text/plain"),
+        html: event.clipboardData.getData("text/html"),
+      });
+    });
+    for (const type of ["copy", "cut"]) {
+      document.addEventListener(type, (event) => {
+        window.copyEvents.push({ type, trusted: event.isTrusted, target: event.target.id });
+        if (window.copyMode === "page") {
+          event.clipboardData.setData("text/plain", "PAGE-" + type.toUpperCase() + "-TEXT");
+          event.clipboardData.setData("text/html", "<b>PAGE-" + type.toUpperCase() + "-HTML</b>");
+          event.preventDefault();
+        }
+      });
+    }
+    window.selectSource = () => {
+      const range = document.createRange();
+      range.selectNodeContents(document.getElementById("source"));
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+  </script>
+</body>
+</html>

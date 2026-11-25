@@ -42,7 +42,7 @@ pub(crate) struct RouteSnapshot {
 #[derive(Debug, Default)]
 struct RouteState {
     routes: Vec<RegisteredRoute>,
-    interceptions: Vec<RouteInterception>,
+    interceptions: Vec<(String, RouteInterception)>,
     har_replay: Option<HarReplay>,
 }
 
@@ -149,8 +149,23 @@ impl RouteRegistry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn drain_interceptions(&self) -> Vec<RouteInterception> {
         std::mem::take(&mut self.state.lock().unwrap().interceptions)
+            .into_iter()
+            .map(|(_, interception)| interception)
+            .collect()
+    }
+
+    pub fn drain_interceptions_for(&self, tab_id: &str) -> Vec<RouteInterception> {
+        let mut state = self.state.lock().unwrap();
+        let (mine, rest) = std::mem::take(&mut state.interceptions)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(tab, _)| tab == tab_id);
+        state.interceptions = rest;
+        mine.into_iter()
+            .map(|(_, interception)| interception)
+            .collect()
     }
 
     pub fn set_har_replay(&self, replay: HarReplay) {
@@ -161,15 +176,13 @@ impl RouteRegistry {
         self.state.lock().unwrap().har_replay = None;
     }
 
-    pub fn enable_for_tab(
-        self: &std::sync::Arc<Self>,
-        tab: &Tab,
-        handle_auth_requests: bool,
-    ) -> Result<(), String> {
+    fn install_interceptor(self: &std::sync::Arc<Self>, tab: &Tab) -> Result<(), String> {
         let registry = self.clone();
+        let tab_id = tab.get_target_id().to_string();
         let interceptor: std::sync::Arc<dyn RequestInterceptor + Send + Sync> =
             std::sync::Arc::new(move |_, _, event: Fetch::events::RequestPausedEvent| {
                 registry.decide(
+                    &tab_id,
                     event.params.request_id,
                     event.params.request.url,
                     event.params.request.method,
@@ -179,25 +192,12 @@ impl RouteRegistry {
                 )
             });
         tab.enable_request_interception(interceptor)
-            .map_err(|error| format!("Failed to install route interceptor: {error}"))?;
-        let patterns = [Fetch::RequestPattern {
-            url_pattern: None,
-            resource_Type: None,
-            request_stage: Some(Fetch::RequestStage::Request),
-        }];
-        tab.enable_fetch(Some(&patterns), Some(handle_auth_requests))
-            .map(|_| ())
-            .map_err(|error| format!("Failed to enable request routing: {error}"))
-    }
-
-    pub fn disable_for_tab(&self, tab: &Tab) -> Result<(), String> {
-        tab.disable_fetch()
-            .map(|_| ())
-            .map_err(|error| format!("Failed to disable request routing: {error}"))
+            .map_err(|error| format!("Failed to install route interceptor: {error}"))
     }
 
     fn decide(
         &self,
+        tab_id: &str,
         request_id: String,
         url: String,
         method: String,
@@ -217,7 +217,7 @@ impl RouteRegistry {
             post_data.as_deref(),
         );
         let mut state = self.state.lock().unwrap();
-        state.interceptions.push(RouteInterception {
+        let interception = RouteInterception {
             url: mask_text(&url),
             method,
             pattern: mask_pattern(&pattern),
@@ -228,7 +228,8 @@ impl RouteRegistry {
             status: outcome.status,
             reason: outcome.reason,
             redirect_hop,
-        });
+        };
+        state.interceptions.push((tab_id.to_owned(), interception));
         if state.interceptions.len() > INTERCEPTION_REPORT_CAP {
             let excess = state.interceptions.len() - INTERCEPTION_REPORT_CAP;
             state.interceptions.drain(..excess);
@@ -590,6 +591,11 @@ pub fn resolve_contained_path(
     } else {
         artifacts_dir.join(candidate)
     };
+    if refact_privacy::builtin::is_private_path(&resolved) {
+        return Err(format!(
+            "{label} path is private to the browser shell and not available to agent tools: {path}"
+        ));
+    }
     let canonical = resolved
         .canonicalize()
         .map_err(|_| format!("{label} path does not exist: {path}"))?;
@@ -1089,6 +1095,7 @@ mod tests {
 
     fn decide_get(registry: &RouteRegistry, request_id: &str, url: &str) -> RequestPausedDecision {
         registry.decide(
+            "tab-1",
             request_id.to_string(),
             url.to_string(),
             "GET".to_string(),
@@ -1169,6 +1176,7 @@ mod tests {
 
         for (request_id, redirect_hop) in [("one", false), ("two", true)] {
             let decision = registry.decide(
+                "tab-1",
                 request_id.to_string(),
                 "https://example.com/api/data".to_string(),
                 "POST".to_string(),
@@ -1189,6 +1197,49 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("hunter2"));
+    }
+
+    #[test]
+    fn interceptions_are_drained_per_requesting_tab() {
+        let registry = RouteRegistry::default();
+        registry
+            .add(
+                UrlPattern::Text("https://example.com/**".to_string()),
+                fulfill(200, "mocked"),
+                None,
+            )
+            .unwrap();
+        let decide_on = |tab: &str, url: &str| {
+            registry.decide(
+                tab,
+                format!("{tab}-request"),
+                url.to_string(),
+                "GET".to_string(),
+                BTreeMap::new(),
+                None,
+                false,
+            )
+        };
+        decide_on("tab-a", "https://example.com/a");
+        decide_on("tab-b", "https://example.com/b-private");
+        decide_on("tab-a", "https://example.com/a-again");
+
+        let urls = |reports: Vec<RouteInterception>| {
+            reports
+                .into_iter()
+                .map(|report| report.url)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(registry.drain_interceptions_for("tab-a")),
+            ["https://example.com/a", "https://example.com/a-again"]
+        );
+        assert!(registry.drain_interceptions_for("tab-a").is_empty());
+        assert_eq!(
+            urls(registry.drain_interceptions_for("tab-b")),
+            ["https://example.com/b-private"]
+        );
+        assert!(registry.drain_interceptions().is_empty());
     }
 
     #[test]
@@ -1487,6 +1538,83 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_shells_private_files_are_never_served_even_inside_a_containment_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("cache/project_browser_profiles/p1");
+        let runtime = profile.join("artifacts/rt-1");
+        let staged = runtime.join("uploads/up_1/0");
+        let retained = profile.join("refact-shell/downloads/rt-1");
+        let screenshots = runtime.join("screenshots");
+        for directory in [&staged, &retained, &screenshots] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(staged.join("report.pdf"), "UPLOAD-SECRET").unwrap();
+        std::fs::write(retained.join("dl_1"), "DOWNLOAD-SECRET").unwrap();
+        std::fs::write(screenshots.join("home.png"), "SCREENSHOT").unwrap();
+        let roots = [profile.join("artifacts"), profile.clone()];
+
+        let served = fulfill_from_path(&screenshots.join("home.png"), &runtime, &roots).unwrap();
+        let RouteHandler::Fulfill {
+            body, ..
+        } = served
+        else {
+            panic!("expected a fulfill handler");
+        };
+        assert_eq!(body.as_deref(), Some("SCREENSHOT"));
+
+        for private in [staged.join("report.pdf"), retained.join("dl_1")] {
+            let error = fulfill_from_path(&private, &runtime, &roots).unwrap_err();
+            assert!(
+                error.contains("not available to agent tools"),
+                "unexpected: {error}"
+            );
+            assert!(!error.contains("SECRET"), "{error}");
+        }
+        for relative in [
+            "uploads/up_1/0/report.pdf",
+            "../../refact-shell/downloads/rt-1/dl_1",
+        ] {
+            let error =
+                resolve_contained_path(relative, "HAR replay", &runtime, &roots).unwrap_err();
+            assert!(
+                error.contains("not available to agent tools"),
+                "{relative}: {error}"
+            );
+        }
+        let missing = staged.join("never-created.bin");
+        let error =
+            resolve_contained_path(&missing.to_string_lossy(), "HAR replay", &runtime, &roots)
+                .unwrap_err();
+        assert!(
+            error.contains("not available to agent tools"),
+            "a private path must not reveal whether it exists: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_artifacts_cannot_launder_a_private_file_into_a_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("cache/project_browser_profiles/p1");
+        let runtime = profile.join("artifacts/rt-1");
+        let retained = profile.join("refact-shell/downloads/rt-1");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&retained).unwrap();
+        std::fs::write(retained.join("dl_1"), "DOWNLOAD-SECRET").unwrap();
+        std::fs::write(runtime.join("plain.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(retained.join("dl_1"), runtime.join("innocent.json")).unwrap();
+        let roots = [profile.clone()];
+
+        let error =
+            resolve_contained_path("innocent.json", "Route fulfill", &runtime, &roots).unwrap_err();
+        assert!(
+            error.contains("not available to agent tools"),
+            "unexpected: {error}"
+        );
+        assert!(resolve_contained_path("plain.json", "Route fulfill", &runtime, &roots).is_ok());
+    }
+
+    #[test]
     fn relative_traversal_out_of_an_allowed_root_is_still_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let artifacts = dir.path().join("artifacts");
@@ -1600,5 +1728,83 @@ mod tests {
             )
             .is_err());
         assert!(registry.is_empty());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FetchPolicy {
+    #[default]
+    Disabled,
+    Wildcard {
+        handle_auth: bool,
+    },
+}
+
+impl FetchPolicy {
+    pub(crate) fn compose(routes: bool, agent_credentials: bool, shell_auth: bool) -> Self {
+        if routes || agent_credentials || shell_auth {
+            Self::Wildcard {
+                handle_auth: agent_credentials || shell_auth,
+            }
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn parameters(self) -> Option<(Fetch::RequestPattern, bool)> {
+        match self {
+            Self::Disabled => None,
+            Self::Wildcard {
+                handle_auth,
+            } => Some((
+                Fetch::RequestPattern {
+                    url_pattern: None,
+                    resource_Type: None,
+                    request_stage: Some(Fetch::RequestStage::Request),
+                },
+                handle_auth,
+            )),
+        }
+    }
+
+    pub(crate) fn apply(
+        self,
+        tab: &Tab,
+        registry: &std::sync::Arc<RouteRegistry>,
+    ) -> Result<(), String> {
+        match self.parameters() {
+            None => tab.disable_fetch().map(|_| ()),
+            Some((pattern, handle_auth)) => {
+                registry.install_interceptor(tab)?;
+                tab.enable_fetch(Some(&[pattern]), Some(handle_auth))
+                    .map(|_| ())
+            }
+        }
+        .map_err(|error| format!("Failed to apply Fetch policy: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod fetch_policy_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_fetch_client_shares_one_wildcard_policy_that_sees_every_challenge() {
+        for routing in [false, true] {
+            for credentials in [false, true] {
+                for shell_auth in [false, true] {
+                    let expected = (routing || credentials || shell_auth)
+                        .then(|| json!([{"requestStage":"Request"}, credentials || shell_auth]));
+                    let actual = FetchPolicy::compose(routing, credentials, shell_auth)
+                        .parameters()
+                        .map(|params| serde_json::to_value(params).unwrap());
+                    assert_eq!(
+                        actual, expected,
+                        "routing={routing}, credentials={credentials}, shell_auth={shell_auth}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,8 @@ export const MAX_CONTROL_BYTES = 32 * 1024;
 export const MAX_RECORD_BYTES = 256 * 1024;
 export const HEARTBEAT_DEADLINE_MS = 45_000;
 export const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+export const MAX_CREDITS = 4;
+export const MAX_ACK_BYTES = 4 * 1024;
 
 const scopes = {
   "engine.identity": "project",
@@ -135,7 +137,9 @@ export type ScopeSelectors = {
 };
 export type TopicKey = { topic: Topic; scope: Scope };
 export type Cursor = { epoch: string; seq: string };
-export type Interest = TopicKey & { cursor?: Cursor };
+export type Interest = TopicKey & { cursor?: Cursor; credits?: number };
+export type FrameAck = TopicKey & { connection_id: string; seq: string };
+export const supportsCredits = (topic: Topic) => topic === "browser.frame";
 export type ControlRequest = {
   connection_id: string;
   request_id: number;
@@ -512,12 +516,16 @@ export function encodeControl(value: ControlRequest): string {
   const replaceIds = new Set<string>();
   const resetIds = new Set<string>();
   for (const interest of replace ?? []) {
-    const cursor = interest.cursor;
+    const { cursor, credits } = interest;
     const invalidCursor =
       cursor === undefined ? false : !text(cursor.epoch) || !seq(cursor.seq);
+    const invalidCredits =
+      credits !== undefined &&
+      (!supportsCredits(interest.topic) || !integer(credits, 1, MAX_CREDITS));
     if (
       !scopeMatchesTopic(interest.topic, interest.scope) ||
       invalidCursor ||
+      invalidCredits ||
       replaceIds.has(topicKeyId(interest))
     )
       throw new BusProtocolError("Invalid event bus interest", true);
@@ -534,5 +542,24 @@ export function encodeControl(value: ControlRequest): string {
   const body = JSON.stringify(value);
   if (new TextEncoder().encode(body).byteLength > MAX_CONTROL_BYTES)
     throw new BusProtocolError("Event bus control exceeds limit", true);
+  return body;
+}
+
+export function encodeFrameAck(value: FrameAck): string {
+  if (
+    !text(value.connection_id) ||
+    !supportsCredits(value.topic) ||
+    !scopeMatchesTopic(value.topic, value.scope) ||
+    !seq(value.seq)
+  )
+    throw new BusProtocolError("Invalid event bus frame ack");
+  const body = JSON.stringify({
+    connection_id: value.connection_id,
+    topic: value.topic,
+    scope: value.scope,
+    seq: value.seq,
+  });
+  if (new TextEncoder().encode(body).byteLength > MAX_ACK_BYTES)
+    throw new BusProtocolError("Event bus frame ack exceeds limit");
   return body;
 }

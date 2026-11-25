@@ -174,7 +174,7 @@ impl Default for BrowserCaptureSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct BrowserSettings {
     pub launch: BrowserLaunchSettings,
@@ -182,6 +182,20 @@ pub struct BrowserSettings {
     pub viewport: BrowserViewportGroup,
     pub timing: BrowserTimingSettings,
     pub capture: BrowserCaptureSettings,
+    pub history_enabled: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self {
+            launch: Default::default(),
+            lifecycle: Default::default(),
+            viewport: Default::default(),
+            timing: Default::default(),
+            capture: Default::default(),
+            history_enabled: true,
+        }
+    }
 }
 
 impl BrowserSettings {
@@ -311,6 +325,7 @@ pub fn current() -> Arc<BrowserSettings> {
 
 fn publish(settings: BrowserSettings) {
     if let Ok(mut guard) = cell().write() {
+        crate::integrations::browser_shell::history::set_enabled(settings.history_enabled);
         *guard = Arc::new(settings);
     }
 }
@@ -538,7 +553,12 @@ fn patch_settings(
     };
     let fields = patch.as_object_mut().ok_or_else(invalid)?;
     let revision = fields.remove("protected_launch_revision");
-    if fields.values().any(|section| !section.is_object())
+    if fields
+        .get("history_enabled")
+        .is_some_and(|enabled| !enabled.is_boolean())
+        || fields
+            .iter()
+            .any(|(key, section)| key != "history_enabled" && !section.is_object())
         || fields
             .get("viewport")
             .and_then(Value::as_object)
@@ -792,6 +812,38 @@ mod tests {
     }
 
     #[test]
+    fn history_switch_round_trips_through_a_patch_and_the_projection() {
+        let settings = BrowserSettings::default();
+        let revision = Uuid::new_v4();
+        let off = patch_settings(&settings, revision, json!({"history_enabled": false})).unwrap();
+        assert!(!off.history_enabled);
+        assert_eq!(
+            BrowserSettings {
+                history_enabled: true,
+                ..off.clone()
+            },
+            settings,
+            "the switch changes nothing else"
+        );
+        let projected = serde_json::to_value(project_redacted(off.clone(), revision)).unwrap();
+        assert_eq!(projected["history_enabled"], false);
+        let on = patch_settings(&off, revision, json!({"history_enabled": true})).unwrap();
+        assert!(on.history_enabled);
+        for invalid in [
+            json!({"history_enabled": "no"}),
+            json!({"history_enabled": null}),
+            json!({"lifecycle": 900}),
+        ] {
+            assert_eq!(
+                patch_settings(&settings, revision, invalid)
+                    .unwrap_err()
+                    .status_code,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+
+    #[test]
     fn defaults_mirror_the_launch_option_defaults() {
         let settings = BrowserSettings::default();
         let options = settings.to_launch_options();
@@ -825,5 +877,22 @@ mod tests {
         assert!(settings.validate().is_err());
 
         assert!(BrowserSettings::default().validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod history_setting_tests {
+    use super::*;
+
+    #[test]
+    fn history_is_enabled_for_existing_settings_and_can_be_disabled() {
+        assert!(
+            serde_yaml::from_str::<BrowserSettings>("{}")
+                .unwrap()
+                .history_enabled
+        );
+        let off = serde_json::from_str::<BrowserSettings>(r#"{"history_enabled":false}"#).unwrap();
+        assert!(!off.history_enabled);
+        assert_eq!(serde_json::to_value(off).unwrap()["history_enabled"], false);
     }
 }

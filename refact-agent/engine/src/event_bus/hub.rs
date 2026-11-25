@@ -33,13 +33,35 @@ pub(crate) enum Partition {
     Principal(String),
 }
 
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct Principal(String);
+#[derive(Clone)]
+pub(crate) struct Principal {
+    id: String,
+    browser_topics_allowed: bool,
+}
 
 impl Principal {
     pub(crate) fn new(id: String) -> Self {
-        Self(id)
+        Self {
+            id,
+            browser_topics_allowed: true,
+        }
     }
+
+    pub(crate) fn restrict_browser_topics(mut self) -> Self {
+        self.browser_topics_allowed = false;
+        self
+    }
+
+    fn same_actor(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+fn is_browser_topic(topic: Topic) -> bool {
+    matches!(
+        topic,
+        Topic::BrowserFrame | Topic::BrowserStatus | Topic::BrowserSelection
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -209,6 +231,58 @@ struct Subscription {
     gap_for: Option<Cursor>,
     waiting_snapshot: bool,
     unavailable_for: Option<Cursor>,
+    credits: Option<Credits>,
+}
+
+const ACK_TIMEOUT: Duration = Duration::from_millis(ACK_TIMEOUT_MS);
+
+struct Credits {
+    limit: usize,
+    sent: VecDeque<(Seq, Instant)>,
+    last_progress: Instant,
+}
+
+impl Credits {
+    fn new(limit: u32, now: Instant) -> Self {
+        Self {
+            limit: limit as usize,
+            sent: VecDeque::with_capacity(limit as usize),
+            last_progress: now,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.sent.len() >= self.limit
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let oldest = self.sent.front().filter(|_| self.exhausted())?.1;
+        Some(self.last_progress.max(oldest) + ACK_TIMEOUT)
+    }
+
+    fn regrant(&mut self, now: Instant) {
+        if self.deadline().is_some_and(|deadline| deadline <= now) {
+            self.last_progress = now;
+            if let Some((seq, _)) = self.sent.pop_front() {
+                tracing::debug!(%seq, "regranting an event bus frame credit after ack timeout");
+            }
+        }
+    }
+
+    fn ack(&mut self, seq: Seq, now: Instant) -> bool {
+        let Some(index) = self.sent.iter().position(|(sent, _)| *sent == seq) else {
+            return false;
+        };
+        self.sent.remove(index);
+        self.last_progress = now;
+        true
+    }
+
+    fn cancel(&mut self, seq: Seq) {
+        if let Some(index) = self.sent.iter().rposition(|(sent, _)| *sent == seq) {
+            self.sent.remove(index);
+        }
+    }
 }
 
 struct ChunkPosition {
@@ -560,6 +634,38 @@ impl Hub {
         result
     }
 
+    pub(crate) fn ack(&self, principal: &Principal, ack: &AckRequest) -> Result<(), ErrorCode> {
+        let browser = is_browser_topic(ack.topic);
+        if browser && !principal.browser_topics_allowed {
+            return Err(ErrorCode::Unauthorized);
+        }
+        let now = Instant::now();
+        let key = ack.key();
+        let acked = self
+            .state
+            .lock()
+            .clients
+            .get_mut(&ack.connection_id)
+            .filter(|client| {
+                client.principal.same_actor(principal)
+                    && client.closing.is_none()
+                    && (!browser || client.principal.browser_topics_allowed)
+            })
+            .is_some_and(|client| {
+                client
+                    .subscriptions
+                    .iter_mut()
+                    .filter(|sub| sub.lane.1 == key)
+                    .filter_map(|sub| sub.credits.as_mut())
+                    .any(|credits| credits.ack(ack.seq, now))
+            });
+        if !acked {
+            return Err(ErrorCode::NotFound);
+        }
+        wake(&self.changes);
+        Ok(())
+    }
+
     pub(crate) fn current_keys(&self, connection_id: &str) -> BTreeSet<TopicKey> {
         self.state
             .lock()
@@ -631,7 +737,7 @@ impl Hub {
         } = &mut *state;
         for client in clients
             .values_mut()
-            .filter(|c| &c.principal == principal && c.closing.is_none())
+            .filter(|c| c.principal.same_actor(principal) && c.closing.is_none())
         {
             client.shut(ErrorCode::Revoked, watched, &mut released);
         }
@@ -1239,7 +1345,7 @@ impl State {
         } = self;
         let client = clients
             .get_mut(&request.connection_id)
-            .filter(|c| &c.principal == principal && c.closing.is_none())
+            .filter(|c| c.principal.same_actor(principal) && c.closing.is_none())
             .ok_or(ErrorCode::NotFound)?;
         let limit = client.limits.topics;
         if request
@@ -1252,6 +1358,20 @@ impl State {
                 .is_some_and(|keys| keys.len() > limit)
         {
             return Err(ErrorCode::InvalidControl);
+        }
+        if !principal.browser_topics_allowed || !client.principal.browser_topics_allowed {
+            let denied = request
+                .replace
+                .iter()
+                .flatten()
+                .map(Interest::key)
+                .chain(request.reset.iter().flatten().cloned())
+                .find(|key| is_browser_topic(key.topic));
+            if let Some(key) = denied {
+                let code = ErrorCode::Unauthorized;
+                client.reject(&key, code, request.request_id, watched, released);
+                return Err(code);
+            }
         }
         if let Some(prior) = &client.request {
             if prior == &request {
@@ -1275,11 +1395,24 @@ impl State {
             {
                 return Err(ErrorCode::InvalidControl);
             }
+            if !interest.credits_valid() {
+                client.reject(
+                    &key,
+                    ErrorCode::InvalidControl,
+                    request.request_id,
+                    watched,
+                    released,
+                );
+                return Err(ErrorCode::InvalidControl);
+            }
             let partition = authorize(&key).inspect_err(|code| {
                 client.reject(&key, *code, request.request_id, watched, released)
             })?;
             if candidate
-                .insert(Lane(partition, key), interest.cursor.clone())
+                .insert(
+                    Lane(partition, key),
+                    (interest.cursor.clone(), interest.credits),
+                )
                 .is_some()
             {
                 return Err(ErrorCode::InvalidControl);
@@ -1305,16 +1438,18 @@ impl State {
             return Err(ErrorCode::SlowConsumer);
         }
         let mut demanded = Vec::new();
+        let now = Instant::now();
         if request.replace.is_some() {
             let mut kept = VecDeque::with_capacity(candidate.len());
-            for sub in client.subscriptions.drain(..) {
-                if candidate.remove(&sub.lane).is_some() {
+            for mut sub in client.subscriptions.drain(..) {
+                if let Some((_, credits)) = candidate.remove(&sub.lane) {
+                    sub.set_credits(credits, now);
                     kept.push_back(sub);
                 } else if unwatch_lane(watched, &sub) {
                     released.push(sub.lane);
                 }
             }
-            for (lane, cursor) in candidate {
+            for (lane, (cursor, credits)) in candidate {
                 let waiting_snapshot = fresh(&lane.1);
                 let sub = Subscription {
                     waiting_snapshot,
@@ -1326,6 +1461,7 @@ impl State {
                     },
                     chunk: None,
                     gap_for: None,
+                    credits: credits.map(|limit| Credits::new(limit, now)),
                     lane,
                 };
                 watch_lane(watched, &sub);
@@ -1346,7 +1482,7 @@ impl State {
             }
             sub.waiting_snapshot = waiting_snapshot;
             sub.cursor = None;
-            sub.chunk = None;
+            sub.drop_chunk();
             sub.gap_for = None;
             sub.unavailable_for = None;
             demanded.push(sub.lane.clone());
@@ -1647,17 +1783,27 @@ impl State {
                 .subscriptions
                 .pop_front()
                 .expect("subscription ring length");
+            if let Some(credits) = &mut sub.credits {
+                credits.regrant(now);
+            }
             let frame = sub.next(
                 self.topics.get(&sub.lane),
                 &self.absent_epoch,
                 client.revision,
+                now,
             );
             client.subscriptions.push_back(sub);
             if let Some(frame) = frame {
                 return Pop::Frame(frame);
             }
         }
-        Pop::Empty
+        Pop::Empty(
+            client
+                .subscriptions
+                .iter()
+                .filter_map(|sub| sub.credits.as_ref()?.deadline())
+                .min(),
+        )
     }
 }
 
@@ -1727,11 +1873,35 @@ impl Outgoing {
 }
 
 impl Subscription {
+    fn set_credits(&mut self, limit: Option<u32>, now: Instant) {
+        match (limit, &mut self.credits) {
+            (Some(limit), Some(credits)) => credits.limit = limit as usize,
+            (limit, credits) => *credits = limit.map(|limit| Credits::new(limit, now)),
+        }
+    }
+
+    fn out_of_credit(&self) -> bool {
+        self.credits.as_ref().is_some_and(Credits::exhausted)
+    }
+
+    fn take_credit(&mut self, seq: Seq, now: Instant) {
+        if let Some(credits) = &mut self.credits {
+            credits.sent.push_back((seq, now));
+        }
+    }
+
+    fn drop_chunk(&mut self) {
+        if let (Some(chunk), Some(credits)) = (self.chunk.take(), &mut self.credits) {
+            credits.cancel(chunk.cursor.seq);
+        }
+    }
+
     fn next(
         &mut self,
         state: Option<&TopicState>,
         absent_epoch: &str,
         revision: u64,
+        now: Instant,
     ) -> Option<Outgoing> {
         if self.waiting_snapshot {
             return None;
@@ -1774,6 +1944,10 @@ impl Subscription {
                     let index = state.replay.len() - (current.seq.0 - cursor.seq.0) as usize;
                     let record = state.replay.get(index)?;
                     if record.seq == next {
+                        if self.out_of_credit() {
+                            return None;
+                        }
+                        self.take_credit(next, now);
                         let cursor = Cursor {
                             epoch: current.epoch.clone(),
                             seq: next,
@@ -1814,7 +1988,7 @@ impl Subscription {
         let Some((state, snapshot)) =
             state.and_then(|s| s.snapshot.as_ref().map(|snapshot| (s, snapshot)))
         else {
-            self.chunk = None;
+            self.drop_chunk();
             if self.unavailable_for.as_ref() == Some(current) {
                 return None;
             }
@@ -1838,7 +2012,7 @@ impl Subscription {
             }
             self.unavailable_for = Some(current.clone());
             self.cursor = None;
-            self.chunk = None;
+            self.drop_chunk();
             return Some(out(
                 current.clone(),
                 DataType::Unavailable,
@@ -1848,8 +2022,12 @@ impl Subscription {
             ));
         }
         if snapshot.fits_record() {
+            self.drop_chunk();
+            if self.out_of_credit() {
+                return None;
+            }
+            self.take_credit(anchor.seq, now);
             self.unavailable_for = None;
-            self.chunk = None;
             self.cursor = Some(anchor.clone());
             return Some(out(
                 anchor,
@@ -1884,6 +2062,11 @@ impl Subscription {
                 ))
             }
             _ => {
+                self.drop_chunk();
+                if self.out_of_credit() {
+                    return None;
+                }
+                self.take_credit(anchor.seq, now);
                 self.chunk = Some(ChunkPosition {
                     cursor: anchor.clone(),
                     next: 0,
@@ -1906,7 +2089,7 @@ enum Pop {
     Ready(WireRecord),
     Frame(Outgoing),
     Heartbeat,
-    Empty,
+    Empty(Option<Instant>),
     End,
 }
 
@@ -1963,9 +2146,10 @@ impl Connection {
                     self.heartbeat.tick().await;
                     return Some(Item::Record(self.next_heartbeat()));
                 }
-                Pop::Empty => tokio::select! {
+                Pop::Empty(regrant) => tokio::select! {
                     _ = self.heartbeat.tick() => return Some(Item::Record(self.next_heartbeat())),
                     result = self.changes.changed() => if result.is_err() { return None; },
+                    _ = tokio::time::sleep_until(regrant.unwrap_or(now)), if regrant.is_some() => {},
                 },
             }
         }
@@ -2031,6 +2215,7 @@ mod tests {
                         topic: k.topic,
                         scope: k.scope,
                         cursor,
+                        credits: None,
                     })
                     .collect(),
             ),
@@ -3184,5 +3369,258 @@ mod tests {
             hub.replace(Partition::Project, topic, &deep),
             Err(PublishError::Encode)
         ));
+    }
+
+    fn frame_key(tab: &str) -> TopicKey {
+        TopicKey {
+            topic: Topic::BrowserFrame,
+            scope: Scope::Project {
+                project_id: "project".into(),
+                chat_id: None,
+                resource_id: Some(tab.into()),
+                variant: None,
+            },
+        }
+    }
+
+    fn credited(id: &str, n: u64, keys: Vec<(TopicKey, Option<u32>)>) -> ControlRequest {
+        ControlRequest {
+            connection_id: id.into(),
+            request_id: n,
+            replace: Some(
+                keys.into_iter()
+                    .map(|(k, credits)| Interest {
+                        topic: k.topic,
+                        scope: k.scope,
+                        cursor: None,
+                        credits,
+                    })
+                    .collect(),
+            ),
+            reset: None,
+        }
+    }
+
+    fn frame_ack(id: &str, key: &TopicKey, seq: Seq) -> AckRequest {
+        AckRequest {
+            connection_id: id.into(),
+            topic: key.topic,
+            scope: key.scope.clone(),
+            seq,
+        }
+    }
+
+    async fn idle(conn: &mut Connection, wait: Duration) -> bool {
+        tokio::time::timeout(wait, conn.next()).await.is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credited_frame_lane_waits_for_an_ack_then_delivers_only_the_newest_frame() {
+        let hub = Arc::new(Hub::new());
+        let frame = frame_key("tab");
+        let status = key("project", Topic::BrowserStatus);
+        let p = principal("viewer");
+        hub.replace(Partition::Project, frame.clone(), &json!({"n": 0}))
+            .unwrap();
+        hub.replace(Partition::Project, status.clone(), &json!("idle"))
+            .unwrap();
+        let (mut conn, id) = open(&hub, &p).await;
+        hub.commit(
+            &p,
+            credited(
+                &id,
+                1,
+                vec![(frame.clone(), Some(1)), (status.clone(), None)],
+            ),
+            |_| Ok(Partition::Project),
+        )
+        .unwrap();
+        ack(&mut conn, 1).await;
+        let (a, b) = (next(&mut conn).await, next(&mut conn).await);
+        let first = if a.topic == Topic::BrowserFrame { a } else { b };
+        assert_eq!(first.payload, json!({"n": 0}));
+        for n in 1..=5 {
+            hub.replace(Partition::Project, frame.clone(), &json!({"n": n}))
+                .unwrap();
+        }
+        assert!(
+            idle(&mut conn, Duration::from_millis(500)).await,
+            "an unacked credit holds every further frame"
+        );
+        hub.replace(Partition::Project, status.clone(), &json!("busy"))
+            .unwrap();
+        let other = next(&mut conn).await;
+        assert_eq!(
+            (other.topic, other.payload),
+            (Topic::BrowserStatus, json!("busy"))
+        );
+        hub.commit(
+            &p,
+            credited(&id, 2, vec![(frame.clone(), Some(1)), (status, None)]),
+            |_| Ok(Partition::Project),
+        )
+        .unwrap();
+        ack(&mut conn, 2).await;
+        assert!(idle(&mut conn, Duration::from_millis(500)).await);
+        hub.ack(&p, &frame_ack(&id, &frame, first.seq)).unwrap();
+        let newest = next(&mut conn).await;
+        assert_eq!(
+            (newest.seq, newest.payload),
+            (Seq(first.seq.0 + 5), json!({"n": 5}))
+        );
+        assert!(idle(&mut conn, Duration::from_millis(500)).await);
+        assert_eq!(
+            hub.ack(&p, &frame_ack(&id, &frame, first.seq)),
+            Err(ErrorCode::NotFound),
+            "an ack releases exactly one record once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_timeout_regrants_only_one_credit() {
+        let hub = Arc::new(Hub::new());
+        let frame = frame_key("tab");
+        let p = principal("viewer");
+        let (mut conn, id) = open(&hub, &p).await;
+        hub.replace(Partition::Project, frame.clone(), &json!(1))
+            .unwrap();
+        hub.commit(&p, credited(&id, 1, vec![(frame.clone(), Some(2))]), |_| {
+            Ok(Partition::Project)
+        })
+        .unwrap();
+        ack(&mut conn, 1).await;
+        let first = next(&mut conn).await;
+        hub.replace(Partition::Project, frame.clone(), &json!(2))
+            .unwrap();
+        let second = next(&mut conn).await;
+        hub.replace(Partition::Project, frame.clone(), &json!(3))
+            .unwrap();
+        let blocked_at = Instant::now();
+        assert!(idle(&mut conn, ACK_TIMEOUT - Duration::from_millis(1)).await);
+        let third = next(&mut conn).await;
+        assert_eq!(third.payload, json!(3));
+        assert_eq!(blocked_at.elapsed(), ACK_TIMEOUT);
+        hub.replace(Partition::Project, frame.clone(), &json!(4))
+            .unwrap();
+        assert!(
+            idle(&mut conn, ACK_TIMEOUT - Duration::from_millis(1)).await,
+            "one timeout regrants one credit, not the whole window"
+        );
+        assert_eq!(
+            hub.ack(&p, &frame_ack(&id, &frame, first.seq)),
+            Err(ErrorCode::NotFound)
+        );
+        hub.ack(&p, &frame_ack(&id, &frame, second.seq)).unwrap();
+        assert_eq!(next(&mut conn).await.payload, json!(4));
+        hub.ack(&p, &frame_ack(&id, &frame, third.seq)).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chunked_frame_takes_one_credit_and_a_superseded_one_returns_it() {
+        let hub = Arc::new(Hub::new());
+        let frame = frame_key("tab");
+        let p = principal("viewer");
+        let large = |n: u64| json!({"n": n, "data": "x".repeat(CHUNK_BYTES * 2)});
+        hub.replace(Partition::Project, frame.clone(), &large(1))
+            .unwrap();
+        let (mut conn, id) = open(&hub, &p).await;
+        hub.commit(&p, credited(&id, 1, vec![(frame.clone(), Some(1))]), |_| {
+            Ok(Partition::Project)
+        })
+        .unwrap();
+        ack(&mut conn, 1).await;
+        let begin = next(&mut conn).await;
+        assert_eq!(begin.data_type, DataType::SnapshotBegin);
+        assert_eq!(next(&mut conn).await.data_type, DataType::SnapshotChunk);
+        hub.replace(Partition::Project, frame.clone(), &large(2))
+            .unwrap();
+        let superseded_at = Instant::now();
+        let restarted = next(&mut conn).await;
+        assert_eq!(
+            superseded_at.elapsed(),
+            Duration::ZERO,
+            "the restarted record needs no ack timeout"
+        );
+        assert_eq!(
+            (restarted.data_type, restarted.seq),
+            (DataType::SnapshotBegin, Seq(begin.seq.0 + 1)),
+            "a superseded partial record does not keep its credit"
+        );
+        assert_eq!(
+            hub.ack(&p, &frame_ack(&id, &frame, begin.seq)),
+            Err(ErrorCode::NotFound)
+        );
+        let mut kinds = Vec::new();
+        loop {
+            let line = next(&mut conn).await;
+            assert_eq!(line.seq, restarted.seq);
+            kinds.push(line.data_type);
+            if line.data_type == DataType::SnapshotEnd {
+                break;
+            }
+        }
+        assert!(kinds[..kinds.len() - 1]
+            .iter()
+            .all(|kind| *kind == DataType::SnapshotChunk));
+        hub.replace(Partition::Project, frame.clone(), &json!({"n": 3}))
+            .unwrap();
+        assert!(idle(&mut conn, Duration::from_millis(500)).await);
+        hub.ack(&p, &frame_ack(&id, &frame, restarted.seq)).unwrap();
+        assert_eq!(next(&mut conn).await.payload, json!({"n": 3}));
+    }
+
+    #[tokio::test]
+    async fn unknown_acks_and_invalid_credits_use_the_wire_contract() {
+        let hub = Arc::new(Hub::new());
+        let frame = frame_key("tab");
+        let status = key("project", Topic::BrowserStatus);
+        let p = principal("viewer");
+        let (mut conn, id) = open(&hub, &p).await;
+        for (n, (key, credits)) in [
+            (frame.clone(), Some(0)),
+            (frame.clone(), Some(MAX_CREDITS + 1)),
+            (status.clone(), Some(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                hub.commit(
+                    &p,
+                    credited(&id, n as u64 + 1, vec![(key.clone(), credits)]),
+                    |_| { Ok(Partition::Project) }
+                ),
+                Err(ErrorCode::InvalidControl)
+            );
+            let ControlRecord::TopicError(error) = control(&mut conn).await else {
+                panic!("refused interest reports a topic error");
+            };
+            assert_eq!(
+                (error.topic, error.code, error.request_id),
+                (key.topic, ErrorCode::InvalidControl, Some(n as u64 + 1))
+            );
+        }
+        assert!(hub.interests().is_empty());
+        hub.replace(Partition::Project, frame.clone(), &json!(1))
+            .unwrap();
+        hub.commit(
+            &p,
+            credited(&id, 9, vec![(frame.clone(), Some(MAX_CREDITS))]),
+            |_| Ok(Partition::Project),
+        )
+        .unwrap();
+        ack(&mut conn, 1).await;
+        let delivered = next(&mut conn).await;
+        let stranger = principal("stranger");
+        for (who, request) in [
+            (&p, frame_ack("missing", &frame, delivered.seq)),
+            (&stranger, frame_ack(&id, &frame, delivered.seq)),
+            (&p, frame_ack(&id, &frame, Seq(delivered.seq.0 + 1))),
+            (&p, frame_ack(&id, &status, delivered.seq)),
+            (&p, frame_ack(&id, &frame_key("other"), delivered.seq)),
+        ] {
+            assert_eq!(hub.ack(who, &request), Err(ErrorCode::NotFound));
+        }
+        hub.ack(&p, &frame_ack(&id, &frame, delivered.seq)).unwrap();
     }
 }

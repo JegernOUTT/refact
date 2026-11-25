@@ -65,6 +65,9 @@ const MAX_EXTRACT_TABLE_ROWS: usize = 100;
 #[allow(dead_code)]
 const DEFAULT_ALL_TEXTS: usize = 50;
 const MAX_ALL_TEXTS: usize = 500;
+const DEFAULT_EXTRACT_LINKS: usize = 50;
+const GET_HTML_MAX_CHARS: usize = 5_000;
+const GET_HTML_TRUNCATION_MARKER: &str = "... (truncated)";
 #[allow(dead_code)]
 const DEFAULT_ARIA_SNAPSHOT_CHARS: usize = 20_000;
 #[allow(dead_code)]
@@ -249,10 +252,12 @@ struct BrowserActionDriver<'a> {
     locator_handler_firings: &'a mut Vec<LocatorHandlerFiring>,
     image_policy: &'a ImagePolicy,
     precheck_deadline: Instant,
+    action_deadline: Instant,
     resolved: Option<ResolvedElement>,
     locator_echo: Option<String>,
     pointer_attempt: usize,
     focus_hold: Option<refact_browser::tab_gate::TabDispatchHold>,
+    pointer_observation: Option<Value>,
 }
 
 struct DragActionabilityDriver<'a> {
@@ -409,10 +414,12 @@ impl<'a> BrowserActionDriver<'a> {
                 + timeout.min(Duration::from_millis(
                     settings.timing.default_wait_timeout_ms,
                 )),
+            action_deadline: Instant::now() + timeout,
             resolved: None,
             locator_echo: None,
             pointer_attempt: 0,
             focus_hold: None,
+            pointer_observation: None,
         }
     }
 
@@ -557,6 +564,16 @@ impl ActionabilityDriver for BrowserActionDriver<'_> {
                 });
             }
         }
+        let dispatch_hold = refact_browser::tab_gate::hold_tab_for_dispatch(
+            self.tab.get_target_id(),
+        )
+        .map_err(|description| ActionabilityDiagnostic::PrecheckFailed {
+            description,
+        })?;
+        let mut observation = PointerActionWatch::arm(self.tab, &resolved.handle.frame_id)
+            .map_err(|description| ActionabilityDiagnostic::PrecheckFailed {
+                description,
+            })?;
         let token = hit_target
             .install_interceptor(
                 self.tab,
@@ -576,12 +593,24 @@ impl ActionabilityDriver for BrowserActionDriver<'_> {
             ActionKind::Tap => mouse.tap(point.x, point.y),
             _ => unreachable!(),
         };
-        let hit_result = hit_target.take_result(self.tab, self.world, token);
-        action_result.map_err(|error| ActionabilityDiagnostic::EffectUnknown {
-            description: error.to_string(),
-        })?;
-        verify_pointer_delivery(hit_result)?;
-        Ok(resolved.info.tag.clone())
+        let hit_result =
+            hit_target.take_result_before(self.tab, self.world, token, self.action_deadline);
+        drop(mouse);
+        drop(dispatch_hold);
+        verify_pointer_delivery(refact_browser::complete_pointer_dispatch(
+            action_result,
+            hit_result,
+        ))?;
+        let output = resolved.info.tag.clone();
+        let observed = observation.finish();
+        if observed["navigation"]["kind"] == "pending" {
+            let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+                Instant::now() + Duration::from_millis(50),
+            );
+            self.release_resolved();
+        }
+        self.pointer_observation = Some(observed);
+        Ok(output)
     }
 
     fn wait_for_navigation(&mut self) -> Result<(), ActionabilityDiagnostic> {
@@ -596,18 +625,400 @@ impl ActionabilityDriver for BrowserActionDriver<'_> {
         let Some(handlers) = self.handlers else {
             return Ok(());
         };
-        perform_locator_handlers_checkpoint(
+        perform_locator_handlers_checkpoint_excluding(
             self.tab,
             self.world,
             handlers,
             self.locator_handler_firings,
             self.image_policy,
             self.precheck_deadline,
+            Some(self.locator),
         )
         .map_err(|description| ActionabilityDiagnostic::PrecheckFailed {
             description,
         })
     }
+}
+
+enum PointerActionEvent {
+    Start(String),
+    Commit { loader: String, url: String },
+    SameDocument(String),
+    Aborted(String),
+    Popup,
+}
+
+struct PointerActionWatch<'a> {
+    tab: &'a Tab,
+    frame_id: String,
+    listener:
+        std::sync::Weak<dyn headless_chrome::browser::tab::EventListener<Event> + Send + Sync>,
+    events: Receiver<PointerActionEvent>,
+}
+
+impl<'a> PointerActionWatch<'a> {
+    fn arm(tab: &'a Tab, frame_id: &str) -> Result<Self, String> {
+        let watched_frame_id = frame_id.to_string();
+        let frame_id = watched_frame_id.clone();
+        let (send, events) = mpsc::channel();
+        let listener = tab
+            .add_event_listener(Arc::new(move |event: &Event| {
+                use Page::FrameStartedNavigatingEventNavigation_TypeOption as Kind;
+                let observed = match event {
+                    Event::PageFrameStartedNavigating(event)
+                        if event.params.frame_id == frame_id
+                            && !matches!(
+                                event.params.navigation_Type,
+                                Kind::SameDocument | Kind::HistorySameDocument
+                            ) =>
+                    {
+                        PointerActionEvent::Start(event.params.loader_id.clone())
+                    }
+                    Event::NetworkRequestWillBeSent(event)
+                        if event.params.frame_id.as_ref() == Some(&frame_id)
+                            && event.params.Type
+                                == Some(
+                                    headless_chrome::protocol::cdp::Network::ResourceType::Document,
+                                )
+                            && event.params.request_id == event.params.loader_id =>
+                    {
+                        PointerActionEvent::Start(event.params.loader_id.clone())
+                    }
+                    Event::PageFrameNavigated(event) if event.params.frame.id == frame_id => {
+                        PointerActionEvent::Commit {
+                            loader: event.params.frame.loader_id.clone(),
+                            url: page_frame_url(&event.params.frame),
+                        }
+                    }
+                    Event::PageNavigatedWithinDocument(event)
+                        if event.params.frame_id == frame_id =>
+                    {
+                        PointerActionEvent::SameDocument(event.params.url.clone())
+                    }
+                    Event::NetworkLoadingFailed(event) => {
+                        PointerActionEvent::Aborted(event.params.request_id.clone())
+                    }
+                    Event::PageWindowOpen(_) => PointerActionEvent::Popup,
+                    _ => return,
+                };
+                let _ = send.send(observed);
+            }))
+            .map_err(|error| format!("Failed to arm pointer observation: {error}"))?;
+        Ok(Self {
+            tab,
+            frame_id: watched_frame_id,
+            listener,
+            events,
+        })
+    }
+
+    fn finish(&mut self) -> Value {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut folded = PointerActionObservation::default();
+        loop {
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(_) if folded.pending_loader.is_none() => break,
+                Err(_) => match self
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(event) => event,
+                    Err(_) => break,
+                },
+            };
+            folded.observe(event, self.tab.get_target_id(), &self.frame_id);
+        }
+        folded.finish(self.tab.get_target_id(), &self.frame_id)
+    }
+}
+
+#[derive(Default)]
+struct PointerActionObservation {
+    pending_loader: Option<String>,
+    navigation: Value,
+    popup_requested: bool,
+}
+
+impl PointerActionObservation {
+    fn observe(&mut self, event: PointerActionEvent, tab: &str, frame: &str) {
+        match event {
+            PointerActionEvent::Start(loader) if !loader.is_empty() => {
+                self.pending_loader = Some(loader)
+            }
+            PointerActionEvent::Commit {
+                loader,
+                url,
+            } if self.pending_loader.as_ref() == Some(&loader) => {
+                self.pending_loader = None;
+                self.navigation = serde_json::json!({"kind": "cross_document", "tab_id": tab, "frame_id": frame, "loader_id": loader, "url": url});
+            }
+            PointerActionEvent::Aborted(loader)
+                if self.pending_loader.as_ref() == Some(&loader) =>
+            {
+                self.pending_loader = None;
+            }
+            PointerActionEvent::SameDocument(url) if self.navigation.is_null() => {
+                self.navigation = serde_json::json!({"kind": "same_document", "url": url});
+            }
+            PointerActionEvent::Popup => self.popup_requested = true,
+            _ => {}
+        }
+    }
+
+    fn finish(self, tab: &str, frame: &str) -> Value {
+        let navigation = if let Some(loader) = self.pending_loader {
+            serde_json::json!({"kind": "pending", "tab_id": tab, "frame_id": frame, "loader_id": loader})
+        } else {
+            self.navigation
+        };
+        serde_json::json!({"delivered": true, "navigation": navigation, "popup_requested": self.popup_requested, "popup_grace_waited": false})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_observation_folds_matching_commit_and_abort() {
+    let fold = |tail| {
+        let mut observation = PointerActionObservation::default();
+        observation.observe(PointerActionEvent::Start("new".into()), "tab", "frame");
+        if let Some(event) = tail {
+            observation.observe(event, "tab", "frame");
+        }
+        observation.finish("tab", "frame")["navigation"].clone()
+    };
+    let commit = |loader: &str| PointerActionEvent::Commit {
+        loader: loader.into(),
+        url: "https://destination.test".into(),
+    };
+    let pending = serde_json::json!({"kind":"pending", "tab_id":"tab", "frame_id":"frame", "loader_id":"new"});
+    assert_eq!(fold(None), pending);
+    assert_eq!(fold(Some(commit("unrelated"))), pending);
+    assert_eq!(fold(Some(commit("new")))["kind"], "cross_document");
+    assert!(fold(Some(PointerActionEvent::Aborted("new".into()))).is_null());
+}
+
+impl Drop for PointerActionWatch<'_> {
+    fn drop(&mut self) {
+        let _ = self.tab.remove_event_listener(&self.listener);
+    }
+}
+
+#[derive(Default)]
+struct BatchPointerNavigation(std::collections::HashMap<String, Value>);
+
+impl BatchPointerNavigation {
+    fn record(&mut self, tab: Option<&Tab>, step: &BrowserStep, result: &StepResult) {
+        if !result.ok {
+            return;
+        }
+        if let Some(navigation) = result.data.as_ref().and_then(|data| data.get("navigation")) {
+            if let Some(id) = navigation.get("tab_id").and_then(Value::as_str) {
+                self.0.insert(id.to_owned(), navigation.clone());
+                return;
+            }
+        }
+        if matches!(
+            step,
+            BrowserStep::Navigate { .. }
+                | BrowserStep::SetContent { .. }
+                | BrowserStep::Reload
+                | BrowserStep::GoBack
+                | BrowserStep::GoForward
+        ) {
+            if let Some(tab) = tab {
+                self.0.remove(tab.get_target_id());
+            }
+        }
+    }
+
+    fn navigation(&self, tab: &Tab) -> Option<(&str, &str, bool)> {
+        let navigation = self.0.get(tab.get_target_id())?;
+        Some((
+            navigation.get("frame_id")?.as_str()?,
+            navigation.get("loader_id")?.as_str()?,
+            navigation.get("kind")?.as_str()? == "pending",
+        ))
+    }
+
+    fn still_pending(
+        &self,
+        tab: &Tab,
+        world: &WorldManager,
+        network: &NetworkMonitorHandle,
+    ) -> bool {
+        self.navigation(tab)
+            .is_some_and(|(frame, loader, pending)| {
+                pending
+                    && world
+                        .wait_for_pointer_loader(
+                            tab.get_target_id(),
+                            frame,
+                            loader,
+                            network,
+                            None,
+                            Duration::ZERO,
+                        )
+                        .is_err()
+            })
+    }
+
+    fn before_step(
+        &mut self,
+        tab: &Tab,
+        world: &WorldManager,
+        network: &NetworkMonitorHandle,
+        step: &BrowserStep,
+        index: usize,
+    ) -> Option<StepResult> {
+        let (frame, loader, pending) = self.navigation(tab)?;
+        let tab_id = tab.get_target_id();
+        if let BrowserStep::WaitForLoadState {
+            state,
+            timeout_ms,
+        } = step
+        {
+            let budget = pointer_wait_budget(clamp_timeout_ms(*timeout_ms));
+            let deadline = Instant::now() + budget;
+            let result = match world.wait_for_pointer_loader(
+                tab_id,
+                frame,
+                loader,
+                network,
+                Some(*state),
+                budget,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => network.wait_for_frame_load_state(
+                    tab_id,
+                    Some(frame),
+                    monitor_load_state(*state),
+                    deadline.saturating_duration_since(Instant::now()),
+                ),
+                Err(error) => Err(error),
+            };
+            if result.is_ok() || !self.still_pending(tab, world, network) {
+                self.0.remove(tab_id);
+            }
+            return Some(match result {
+                Ok(()) => StepResult::success(
+                    index,
+                    format!("Reached load state {state:?} for committed navigation"),
+                ),
+                Err(error) => StepResult::failure(
+                    index,
+                    "Wait for load state after pointer navigation",
+                    error,
+                ),
+            });
+        }
+        if !step_needs_live_document(step)
+            || !step_needs_visibility(step)
+            || matches!(
+                step,
+                BrowserStep::Reload | BrowserStep::GoBack | BrowserStep::GoForward
+            )
+        {
+            return None;
+        }
+        if pending {
+            if let Err(error) = world.wait_for_pointer_loader(
+                tab_id,
+                frame,
+                loader,
+                network,
+                None,
+                pointer_wait_budget(pointer_step_timeout(step)),
+            ) {
+                return Some(StepResult::failure(
+                    index,
+                    "Wait for pointer-triggered navigation commit",
+                    error,
+                ));
+            }
+        }
+        self.0.remove(tab_id);
+        None
+    }
+}
+
+fn pointer_wait_budget(timeout_ms: u64) -> Duration {
+    let timeout = Duration::from_millis(timeout_ms);
+    headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline()
+        .map_or(timeout, |deadline| {
+            timeout.min(deadline.saturating_duration_since(Instant::now()))
+        })
+}
+
+fn pointer_step_timeout(step: &BrowserStep) -> u64 {
+    match step {
+        BrowserStep::Eval {
+            timeout_ms, ..
+        } => timeout_ms
+            .unwrap_or(EVAL_DEFAULT_TIMEOUT_MS)
+            .min(EVAL_MAX_TIMEOUT_MS),
+        BrowserStep::Click {
+            timeout_ms, ..
+        }
+        | BrowserStep::Hover {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForFunction {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForSelector {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForNavigation {
+            timeout_ms,
+        }
+        | BrowserStep::WaitForUrl {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForText {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForNetworkIdle {
+            timeout_ms,
+        }
+        | BrowserStep::WaitForElementHidden {
+            timeout_ms, ..
+        }
+        | BrowserStep::WaitForElementStable {
+            timeout_ms, ..
+        }
+        | BrowserStep::Expect {
+            timeout_ms, ..
+        } => clamp_timeout_ms(*timeout_ms),
+        _ => clamp_timeout_ms(None),
+    }
+}
+
+fn adopt_tabs_after_pointer_step(
+    rt: &mut BrowserRuntime,
+    result: &mut StepResult,
+    baseline: &std::collections::BTreeSet<String>,
+    index: usize,
+) -> Vec<TabInfo> {
+    if result.ok
+        && result
+            .data
+            .as_ref()
+            .and_then(|data| data.get("popup_requested"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        if let Some(data) = result.data.as_mut().and_then(Value::as_object_mut) {
+            data.insert("popup_grace_waited".into(), Value::Bool(true));
+        }
+        return refact_browser::wait_for_new_tabs(
+            rt,
+            baseline,
+            Some(index),
+            Duration::from_millis(500),
+        );
+    }
+    refact_browser::adopt_new_tabs(rt, Some(index))
 }
 
 fn verify_pointer_delivery(
@@ -879,7 +1290,7 @@ fn strict_locator_previews<'h>(
                     Vec::new(),
                 )
                 .ok()
-                .and_then(|value| value.as_str().map(str::to_string))
+                .and_then(|value| value.as_str().map(page_error_text))
         })
         .collect()
 }
@@ -991,6 +1402,7 @@ fn execute_steps_with_world(
     let mut mouse_state = MouseState::default();
 
     for (idx, step) in steps.iter().enumerate() {
+        let witnessed_before = transport_failures_witnessed_here();
         let mut result = execute_single_step(
             tab,
             world,
@@ -1001,6 +1413,11 @@ fn execute_steps_with_world(
             Some(&handlers),
             &mut locator_handlers,
             &mut mouse_state,
+        );
+        attribute_transport_markers(
+            &mut result,
+            transport_failures_witnessed_here() != witnessed_before,
+            tab.is_transport_open(),
         );
         if step_failure_is_fatal(step, &mut result) {
             all_ok = false;
@@ -1039,6 +1456,7 @@ fn execute_steps_with_world(
         intercepted_requests: vec![],
         context: None,
         screenshot: None,
+        human_activity: Vec::new(),
     }
 }
 
@@ -1058,6 +1476,7 @@ fn is_context_management_step(step: &BrowserStep) -> bool {
     matches!(
         step,
         BrowserStep::SetViewport { .. }
+            | BrowserStep::ClearViewport
             | BrowserStep::EmulateMedia { .. }
             | BrowserStep::SetLocale { .. }
             | BrowserStep::SetTimezone { .. }
@@ -1065,7 +1484,6 @@ fn is_context_management_step(step: &BrowserStep) -> bool {
             | BrowserStep::SetGeolocation { .. }
             | BrowserStep::SetOffline { .. }
             | BrowserStep::SetNetworkConditions { .. }
-            | BrowserStep::SetCpuThrottling { .. }
             | BrowserStep::EmulateDevice { .. }
             | BrowserStep::ListDevices { .. }
             | BrowserStep::SetExtraHttpHeaders { .. }
@@ -1090,18 +1508,19 @@ fn download_step_result(idx: usize, download: Result<DownloadInfo, String>) -> S
             "Wait for download",
             format!(
                 "Download failed ({}): {}",
-                download
-                    .failure_reason
-                    .clone()
-                    .unwrap_or_else(|| "canceled".to_string()),
-                download.suggested_filename
+                page_error_text(download.failure_reason.as_deref().unwrap_or("canceled")),
+                page_error_text(&download.suggested_filename)
             ),
         )
         .with_data(serde_json::to_value(download).unwrap_or_default()),
-        Ok(download) => {
-            StepResult::success(idx, format!("Downloaded {}", download.suggested_filename))
-                .with_data(serde_json::to_value(download).unwrap_or_default())
-        }
+        Ok(download) => StepResult::success(
+            idx,
+            format!(
+                "Downloaded {}",
+                page_error_text(&download.suggested_filename)
+            ),
+        )
+        .with_data(serde_json::to_value(download).unwrap_or_default()),
         Err(error) => StepResult::failure(idx, "Wait for download", error),
     }
 }
@@ -1110,7 +1529,10 @@ fn cancel_download_step_result(idx: usize, download: Result<DownloadInfo, String
     match download {
         Ok(download) => StepResult::success(
             idx,
-            format!("Canceled download {}", download.suggested_filename),
+            format!(
+                "Canceled download {}",
+                page_error_text(&download.suggested_filename)
+            ),
         )
         .with_data(serde_json::to_value(download).unwrap_or_default()),
         Err(error) => StepResult::failure(idx, "Cancel download", error),
@@ -1226,12 +1648,13 @@ fn interrupted_browser_report(
     } || steps
         .iter()
         .any(|step| step.outcome.as_deref() == Some("effect_unknown"));
+    let state_lost = transport_recovery(&steps).is_some_and(|recovery| recovery.state_lost);
     mark_unexecuted_steps_skipped(&mut steps, total);
     ExecutionReport {
         session_generation: Some(generation.to_owned()),
         recovery: Some(BrowserRecovery {
             incomplete: true,
-            state_lost: false,
+            state_lost,
             effect_unknown,
             retry_safe: false,
         }),
@@ -1340,7 +1763,21 @@ fn prepare_project_tab(
         );
     }
     runtime.set_active_tab_target_id(id.clone());
-    Ok((tab, runtime.tab_gate(&id), descriptor.name.clone()))
+    let label = if device_override {
+        descriptor.name.clone()
+    } else if runtime.context_state.viewport.is_some() || runtime.context_state.user_agent.is_some()
+    {
+        "context-emulated".into()
+    } else if runtime
+        .launch_emulation
+        .as_ref()
+        .is_some_and(refact_browser::context_state::LaunchEmulation::has_overrides)
+    {
+        "launch-emulated".into()
+    } else {
+        "native".into()
+    };
+    Ok((tab, runtime.tab_gate(&id), label))
 }
 
 #[derive(Clone, Copy)]
@@ -1592,31 +2029,73 @@ fn apply_context_to_tabs(
     candidate: &refact_browser::ContextState,
     tabs: &[Arc<Tab>],
 ) -> Result<(), String> {
-    if candidate.viewport.is_some() {
-        runtime.tab_devices.clear();
-        for tab in tabs {
-            runtime
-                .tab_gate(tab.get_target_id())
-                .set_effective_emulation(EffectiveEmulation::Unknown);
-        }
+    use refact_browser::context_state::{
+        apply_media, clear_locale, clear_timezone, current_user_agent, restore_viewport,
+    };
+    let previous = runtime.context_state.clone();
+    let viewport_changed = previous.viewport != candidate.viewport;
+    let locale_changed = previous.locale != candidate.locale;
+    let user_agent_changed = previous.user_agent != candidate.user_agent;
+    let launch = runtime.launch_emulation.clone().unwrap_or_default();
+    let gates = if viewport_changed {
+        tabs.iter()
+            .filter(|tab| !runtime.tab_devices.contains_key(tab.get_target_id()))
+            .map(|tab| tab.get_target_id().clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|id| runtime.tab_gate(&id))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for gate in &gates {
+        gate.set_effective_emulation(EffectiveEmulation::Unknown);
     }
     runtime.context_state.apply_candidate(
         candidate.clone(),
         &mut runtime.context_state_dirty,
         |candidate| {
             for tab in tabs {
-                candidate.apply_to_tab(tab)?;
+                let mut effective = candidate.clone();
+                let has_device = runtime.tab_devices.contains_key(tab.get_target_id());
+                if has_device || !viewport_changed {
+                    effective.viewport = None;
+                } else if effective.viewport.is_none() {
+                    restore_viewport(tab, launch.viewport.as_ref())?;
+                }
+                if candidate.media != previous.media && candidate.media == Default::default() {
+                    apply_media(tab, &candidate.media)?;
+                }
+                if candidate.locale.is_none() && previous.locale.is_some() {
+                    clear_locale(tab)?;
+                }
+                if candidate.timezone.is_none() && previous.timezone.is_some() {
+                    clear_timezone(tab)?;
+                }
+                let update_user_agent = if has_device {
+                    if locale_changed {
+                        effective.user_agent = Some((current_user_agent(tab)?, None));
+                    }
+                    locale_changed
+                } else {
+                    if user_agent_changed || locale_changed {
+                        effective.user_agent =
+                            Some(candidate.user_agent.clone().unwrap_or_else(|| {
+                                (launch.user_agent.clone().unwrap_or_default(), None)
+                            }));
+                    }
+                    user_agent_changed || locale_changed
+                };
+                effective.apply_to_tab_with_user_agent(tab, update_user_agent)?;
             }
             Ok(())
         },
     )?;
     if let Some(viewport) = &candidate.viewport {
-        for tab in tabs {
-            runtime
-                .tab_gate(tab.get_target_id())
-                .set_effective_emulation(EffectiveEmulation::ToolContext {
-                    dpr: viewport.device_scale_factor,
-                });
+        for gate in gates {
+            gate.set_effective_emulation(EffectiveEmulation::ToolContext {
+                dpr: viewport.device_scale_factor,
+            });
         }
     }
     Ok(())
@@ -1704,6 +2183,14 @@ fn execute_context_management_step(
                 format!("Set viewport to {width}x{height}"),
             ))
         }
+        BrowserStep::ClearViewport => {
+            candidate.viewport = None;
+            apply_context_to_tabs(runtime, &candidate, write_tabs)?;
+            Ok(StepResult::success(
+                idx,
+                "Cleared context viewport override",
+            ))
+        }
         BrowserStep::EmulateMedia {
             color_scheme,
             reduced_motion,
@@ -1719,32 +2206,58 @@ fn execute_context_management_step(
                 media: media.clone(),
             };
             apply_context_to_tabs(runtime, &candidate, write_tabs)?;
-            Ok(StepResult::success(idx, "Applied media emulation"))
+            Ok(StepResult::success(
+                idx,
+                if candidate.media == Default::default() {
+                    "Cleared media emulation"
+                } else {
+                    "Applied media emulation"
+                },
+            ))
         }
         BrowserStep::SetLocale {
             locale,
         } => {
-            candidate.locale = Some(locale.clone());
+            candidate.locale = (!locale.is_empty()).then(|| locale.clone());
             apply_context_to_tabs(runtime, &candidate, write_tabs)?;
-            Ok(StepResult::success(idx, format!("Set locale to {locale}")))
+            Ok(StepResult::success(
+                idx,
+                if locale.is_empty() {
+                    "Restored launch locale".into()
+                } else {
+                    format!("Set locale to {locale}")
+                },
+            ))
         }
         BrowserStep::SetTimezone {
             timezone,
         } => {
-            candidate.timezone = Some(timezone.clone());
+            candidate.timezone = (!timezone.is_empty()).then(|| timezone.clone());
             apply_context_to_tabs(runtime, &candidate, write_tabs)?;
             Ok(StepResult::success(
                 idx,
-                format!("Set timezone to {timezone}"),
+                if timezone.is_empty() {
+                    "Restored launch timezone".into()
+                } else {
+                    format!("Set timezone to {timezone}")
+                },
             ))
         }
         BrowserStep::SetUserAgent {
             user_agent,
             accept_language,
         } => {
-            candidate.user_agent = Some((user_agent.clone(), accept_language.clone()));
+            candidate.user_agent =
+                (!user_agent.is_empty()).then(|| (user_agent.clone(), accept_language.clone()));
             apply_context_to_tabs(runtime, &candidate, write_tabs)?;
-            Ok(StepResult::success(idx, "Set user agent"))
+            Ok(StepResult::success(
+                idx,
+                if user_agent.is_empty() {
+                    "Restored launch user agent"
+                } else {
+                    "Set user agent"
+                },
+            ))
         }
         BrowserStep::SetGeolocation {
             latitude,
@@ -1799,26 +2312,6 @@ fn execute_context_management_step(
                 })),
                 "offline": candidate.offline,
             })))
-        }
-        BrowserStep::SetCpuThrottling {
-            rate,
-        } => {
-            if *rate < 1.0 {
-                return Err(format!(
-                    "rate must be at least 1 (1 disables CPU throttling), got {rate}"
-                ));
-            }
-            candidate.cpu_throttling_rate = (*rate > 1.0).then_some(*rate);
-            apply_context_to_tabs(runtime, &candidate, write_tabs)?;
-            Ok(StepResult::success(
-                idx,
-                if *rate > 1.0 {
-                    format!("Throttling CPU {rate}x slower")
-                } else {
-                    "CPU throttling off".to_string()
-                },
-            )
-            .with_data(serde_json::json!({"cpu_throttling_rate": rate})))
         }
         BrowserStep::EmulateDevice {
             name,
@@ -2046,8 +2539,27 @@ fn execute_context_management_step(
         _ => unreachable!(),
     })();
     match result {
-        Ok(result) => {
+        Ok(mut result) => {
             runtime.context_state = candidate;
+            if matches!(
+                step,
+                BrowserStep::SetViewport { .. }
+                    | BrowserStep::ClearViewport
+                    | BrowserStep::EmulateDevice { .. }
+                    | BrowserStep::SetUserAgent { .. }
+            ) {
+                if let Some(tab) = runtime
+                    .get_active_tab()
+                    .filter(|tab| runtime.tab_devices.contains_key(tab.get_target_id()))
+                {
+                    const WARNING: &str = "Target tab kept its explicit device emulation; the context change was not applied to this tab";
+                    result.summary.push_str(&format!(". Warning: {WARNING}"));
+                    result = merge_step_data(
+                        result,
+                        serde_json::json!({"device_override_preserved": true, "target_tab_id": tab.get_target_id(), "warning": WARNING}),
+                    );
+                }
+            }
             result
         }
         Err(error) => {
@@ -2405,12 +2917,14 @@ fn execute_reset_step(runtime: &mut BrowserRuntime, idx: usize, tabs: &[Arc<Tab>
                 .tab_gate(tab.get_target_id())
                 .set_effective_emulation(EffectiveEmulation::Unknown);
         }
-        runtime.context_state.clear_overrides(tabs)?;
+        let launch = runtime.launch_emulation.clone().unwrap_or_default();
+        runtime.context_state.clear_overrides(tabs, &launch)?;
         Ok(counts)
     })();
     match result {
         Ok(counts) => {
             runtime.tab_devices.clear();
+            runtime.cpu_throttled_tabs.clear();
             StepResult::success(idx, counts.summary()).with_data(counts.data())
         }
         Err(error) => {
@@ -2423,6 +2937,557 @@ fn execute_reset_step(runtime: &mut BrowserRuntime, idx: usize, tabs: &[Arc<Tab>
             )
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ChatOwned {
+    Route(UrlPattern),
+    HarReplay,
+    WebSocketRoute(UrlPattern),
+    InitScript(String),
+    LocatorHandler(String),
+}
+
+type ChatLedger = Vec<(String, ChatOwned)>;
+
+static CHAT_LEDGERS: std::sync::LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                std::sync::Weak<refact_browser::RuntimeOwnership>,
+                ChatLedger,
+            ),
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+fn with_chat_ledger<T>(
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    update: impl FnOnce(&mut ChatLedger) -> T,
+) -> T {
+    let mut ledgers = CHAT_LEDGERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    ledgers.retain(|_, (runtime, _)| {
+        runtime
+            .upgrade()
+            .is_some_and(|runtime| runtime.is_current_generation())
+    });
+    let entry = ledgers
+        .entry(owner.runtime_id().to_string())
+        .or_insert_with(|| (Arc::downgrade(owner), Vec::new()));
+    if !std::ptr::eq(entry.0.as_ptr(), Arc::as_ptr(owner)) {
+        *entry = (Arc::downgrade(owner), Vec::new());
+    }
+    update(&mut entry.1)
+}
+
+const CHAT_SESSION_LOST: &str =
+    "this chat's tabs and page state from before the browser session changed are gone";
+const CHAT_SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const CHAT_SESSIONS_PER_OWNER: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatSessionGate {
+    Clear,
+    Fenced,
+    Lost,
+}
+
+struct ChatSession {
+    seen: (String, u64),
+    fenced: bool,
+    last_seen: Instant,
+}
+
+type ChatSessions = std::collections::HashMap<(String, String), ChatSession>;
+
+static CHAT_SESSIONS: std::sync::LazyLock<Mutex<ChatSessions>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn chat_sessions() -> std::sync::MutexGuard<'static, ChatSessions> {
+    CHAT_SESSIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn chat_session_gate(
+    sessions: &mut ChatSessions,
+    key: (String, String),
+    current: (String, u64),
+    acknowledged: bool,
+    now: Instant,
+) -> ChatSessionGate {
+    sessions
+        .retain(|_, session| now.saturating_duration_since(session.last_seen) < CHAT_SESSION_TTL);
+    if let Some(session) = sessions.get_mut(&key) {
+        session.last_seen = now;
+        if session.seen != current {
+            if !acknowledged {
+                return ChatSessionGate::Lost;
+            }
+            session.seen = current;
+            session.fenced = true;
+        }
+        return if session.fenced {
+            ChatSessionGate::Fenced
+        } else {
+            ChatSessionGate::Clear
+        };
+    }
+    if sessions.keys().filter(|(owner, _)| *owner == key.0).count() >= CHAT_SESSIONS_PER_OWNER {
+        let oldest = sessions
+            .iter()
+            .filter(|((owner, _), _)| *owner == key.0)
+            .min_by_key(|(_, session)| session.last_seen)
+            .map(|(oldest, _)| oldest.clone());
+        if let Some(oldest) = oldest {
+            sessions.remove(&oldest);
+        }
+    }
+    sessions.insert(
+        key,
+        ChatSession {
+            seen: current,
+            fenced: false,
+            last_seen: now,
+        },
+    );
+    ChatSessionGate::Clear
+}
+
+fn restore_chat_session(sessions: &mut ChatSessions, key: &(String, String), now: Instant) {
+    if let Some(session) = sessions.get_mut(key) {
+        session.fenced = false;
+        session.last_seen = now;
+    }
+}
+
+fn record_chat_ownership(
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    chat: &str,
+    step: &BrowserStep,
+    result: &StepResult,
+) {
+    with_chat_ledger(owner, |ledger| {
+        update_chat_ledger(ledger, chat, step, result)
+    });
+}
+
+fn update_chat_ledger(
+    ledger: &mut ChatLedger,
+    chat: &str,
+    step: &BrowserStep,
+    result: &StepResult,
+) {
+    if !result.ok {
+        return;
+    }
+    let owned = |item| (chat.to_owned(), item);
+    match step {
+        BrowserStep::Route {
+            pattern, ..
+        } => ledger.push(owned(ChatOwned::Route(pattern.clone()))),
+        BrowserStep::RouteFromHar {
+            ..
+        } => {
+            ledger.retain(|(_, item)| *item != ChatOwned::HarReplay);
+            ledger.push(owned(ChatOwned::HarReplay));
+        }
+        BrowserStep::Unroute {
+            pattern,
+        } => ledger.retain(|(_, item)| match (pattern, item) {
+            (None, ChatOwned::Route(_) | ChatOwned::HarReplay) => false,
+            (Some(pattern), ChatOwned::Route(route)) => route != pattern,
+            _ => true,
+        }),
+        BrowserStep::RouteWebSocket {
+            pattern, ..
+        } => ledger.push(owned(ChatOwned::WebSocketRoute(pattern.clone()))),
+        BrowserStep::UnrouteWebSocket {
+            pattern,
+        } => ledger.retain(|(_, item)| match (pattern, item) {
+            (None, ChatOwned::WebSocketRoute(_)) => false,
+            (Some(pattern), ChatOwned::WebSocketRoute(route)) => route != pattern,
+            _ => true,
+        }),
+        BrowserStep::AddInitScript {
+            ..
+        } => {
+            if let Some(id) = result.data.as_ref().and_then(|data| data["id"].as_str()) {
+                ledger.push(owned(ChatOwned::InitScript(id.to_owned())));
+            }
+        }
+        BrowserStep::RemoveInitScript {
+            id,
+        } => ledger.retain(|(_, item)| *item != ChatOwned::InitScript(id.clone())),
+        BrowserStep::AddLocatorHandler {
+            name, ..
+        } => {
+            ledger.retain(|(_, item)| *item != ChatOwned::LocatorHandler(name.clone()));
+            ledger.push(owned(ChatOwned::LocatorHandler(name.clone())));
+        }
+        BrowserStep::RemoveLocatorHandler {
+            name,
+        } => ledger.retain(|(_, item)| *item != ChatOwned::LocatorHandler(name.clone())),
+        _ => {}
+    }
+}
+
+const SHARED_SETTING_WARNING: &str = "This changed a setting shared by every tab of the project browser, including tabs other chats use; reset does not undo it, so restore it explicitly when done";
+const SHARED_REGISTRATION_WARNING: &str = "This applies to every tab of the project browser, including tabs other chats use, until this chat removes it or resets";
+const SHARED_RECORDING_WARNING: &str = "The HAR recorder is shared by the whole project browser: it records the traffic of tabs other chats use (never tabs the user took over), and any chat can stop it";
+const SHARED_SOCKET_WARNING: &str = "This reaches every matching routed WebSocket of the project browser, including sockets of tabs other chats use";
+
+fn shared_runtime_warning(step: &BrowserStep) -> Option<&'static str> {
+    match step {
+        BrowserStep::SetViewport {
+            ..
+        }
+        | BrowserStep::ClearViewport
+        | BrowserStep::EmulateMedia {
+            ..
+        }
+        | BrowserStep::SetLocale {
+            ..
+        }
+        | BrowserStep::SetTimezone {
+            ..
+        }
+        | BrowserStep::SetUserAgent {
+            ..
+        }
+        | BrowserStep::SetGeolocation {
+            ..
+        }
+        | BrowserStep::SetOffline {
+            ..
+        }
+        | BrowserStep::SetNetworkConditions {
+            ..
+        }
+        | BrowserStep::EmulateDevice {
+            ..
+        }
+        | BrowserStep::SetExtraHttpHeaders {
+            ..
+        }
+        | BrowserStep::SetCookies {
+            ..
+        }
+        | BrowserStep::ClearCookies {
+            ..
+        }
+        | BrowserStep::SetStorage {
+            ..
+        }
+        | BrowserStep::ClearStorage {
+            ..
+        }
+        | BrowserStep::SetStorageState {
+            ..
+        }
+        | BrowserStep::GrantPermissions {
+            ..
+        }
+        | BrowserStep::ClearPermissions
+        | BrowserStep::SetHttpCredentials {
+            ..
+        } => Some(SHARED_SETTING_WARNING),
+        BrowserStep::Route {
+            ..
+        }
+        | BrowserStep::RouteFromHar {
+            ..
+        }
+        | BrowserStep::RouteWebSocket {
+            ..
+        }
+        | BrowserStep::AddInitScript {
+            ..
+        }
+        | BrowserStep::AddLocatorHandler {
+            ..
+        } => Some(SHARED_REGISTRATION_WARNING),
+        BrowserStep::StartHarRecording {
+            ..
+        }
+        | BrowserStep::StopHarRecording => Some(SHARED_RECORDING_WARNING),
+        BrowserStep::SendWebSocketMessage {
+            ..
+        }
+        | BrowserStep::CloseWebSocket {
+            ..
+        } => Some(SHARED_SOCKET_WARNING),
+        _ => None,
+    }
+}
+
+fn warn_shared_runtime_step(mut result: StepResult, warning: &str) -> StepResult {
+    if !result.ok {
+        return result;
+    }
+    result.summary.push_str(&format!(". Warning: {warning}"));
+    if result.data.as_ref().is_some_and(|data| !data.is_object()) {
+        return result;
+    }
+    merge_step_data(
+        result,
+        serde_json::json!({"shared_runtime_warning": warning}),
+    )
+}
+
+fn chat_owns_tab(meta: &refact_browser::TabMeta, chat: &str) -> bool {
+    match meta.last_chat.as_deref() {
+        Some(last) => last == chat,
+        None => meta.opened_by_chat.as_deref() == Some(chat),
+    }
+}
+
+fn active_context_overrides(context: &refact_browser::ContextState) -> Vec<&'static str> {
+    [
+        (context.viewport.is_some(), "viewport"),
+        (context.media != Default::default(), "media emulation"),
+        (context.locale.is_some(), "locale"),
+        (context.timezone.is_some(), "timezone"),
+        (context.user_agent.is_some(), "user agent"),
+        (context.geolocation.is_some(), "geolocation"),
+        (context.offline, "offline mode"),
+        (context.network_conditions.is_some(), "network throttling"),
+        (!context.extra_http_headers.is_empty(), "extra HTTP headers"),
+        (!context.permissions.is_empty(), "permissions"),
+        (context.http_credentials.is_some(), "HTTP credentials"),
+        (context.block_service_workers, "service worker block"),
+    ]
+    .into_iter()
+    .filter_map(|(active, name)| active.then_some(name))
+    .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ChatResetCounts {
+    routes: usize,
+    har_replays: usize,
+    websocket_routes: usize,
+    init_scripts: usize,
+    locator_handlers: usize,
+    authenticators: usize,
+    clock: bool,
+    cpu_throttling: usize,
+    devices: usize,
+}
+
+fn restore_tab_to_context(runtime: &mut BrowserRuntime, tab: &Tab) -> Result<(), String> {
+    let launch = runtime.launch_emulation.clone().unwrap_or_default();
+    let gate = runtime.tab_gate(tab.get_target_id());
+    gate.set_effective_emulation(EffectiveEmulation::Unknown);
+    let mut effective = runtime.context_state.clone();
+    if effective.viewport.is_none() {
+        refact_browser::context_state::restore_viewport(tab, launch.viewport.as_ref())?;
+    }
+    effective.user_agent = Some(
+        effective
+            .user_agent
+            .clone()
+            .unwrap_or_else(|| (launch.user_agent.clone().unwrap_or_default(), None)),
+    );
+    effective.apply_to_tab_with_user_agent(tab, true)?;
+    if let Some(viewport) = &runtime.context_state.viewport {
+        gate.set_effective_emulation(EffectiveEmulation::ToolContext {
+            dpr: viewport.device_scale_factor,
+        });
+    }
+    Ok(())
+}
+
+fn chat_resets_tab(meta: Option<&refact_browser::TabMeta>, chat: &str, batch_tab: bool) -> bool {
+    if meta.is_some_and(|meta| {
+        meta.agent_access == refact_browser::shell::events::AgentAccess::UserOnly
+    }) {
+        return false;
+    }
+    meta.is_some_and(|meta| chat_owns_tab(meta, chat))
+        || batch_tab
+            && meta.is_none_or(|meta| meta.last_chat.as_deref().is_none_or(|last| last == chat))
+}
+
+fn other_chat_has_state(
+    chat: &str,
+    others: &ChatLedger,
+    tab_ids: &[String],
+    tab_meta: &std::collections::HashMap<String, refact_browser::TabMeta>,
+) -> bool {
+    !others.is_empty()
+        || tab_ids
+            .iter()
+            .filter_map(|id| tab_meta.get(id))
+            .any(|meta| {
+                [meta.last_chat.as_deref(), meta.opened_by_chat.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|owner| owner != chat)
+            })
+}
+
+fn execute_chat_reset_step(
+    runtime: &mut BrowserRuntime,
+    idx: usize,
+    chat: &str,
+    batch_tab: Option<&str>,
+    tabs: &[Arc<Tab>],
+) -> StepResult {
+    let ownership = runtime.ownership.clone();
+    let (mine, others): (ChatLedger, ChatLedger) = with_chat_ledger(&ownership, |ledger| {
+        ledger.iter().cloned().partition(|(owner, _)| owner == chat)
+    });
+    let tab_ids = tabs
+        .iter()
+        .map(|tab| tab.get_target_id().clone())
+        .collect::<Vec<_>>();
+    if !other_chat_has_state(chat, &others, &tab_ids, &runtime.tab_meta) {
+        let reset = execute_reset_step(runtime, idx, tabs);
+        if reset.ok {
+            with_chat_ledger(&ownership, Vec::clear);
+        }
+        return reset;
+    }
+    let own_tabs = tabs
+        .iter()
+        .filter(|tab| {
+            let id = tab.get_target_id();
+            chat_resets_tab(
+                runtime.tab_meta.get(id),
+                chat,
+                batch_tab == Some(id.as_str()),
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut counts = ChatResetCounts::default();
+    let mut cleared = Vec::new();
+    let mut kept_shared = 0;
+    let result: Result<(), String> = (|| {
+        for (_, item) in &mine {
+            if others.iter().any(|(_, other)| other == item) {
+                kept_shared += 1;
+                continue;
+            }
+            match item {
+                ChatOwned::Route(pattern) => {
+                    counts.routes += runtime.remove_routes_on(Some(pattern), tabs)?;
+                }
+                ChatOwned::HarReplay => {
+                    let har = runtime
+                        .route_registry
+                        .list()
+                        .into_iter()
+                        .find(|route| route.har.is_some())
+                        .map(|route| route.pattern);
+                    if let Some(pattern) = har {
+                        counts.har_replays += runtime.remove_routes_on(Some(&pattern), tabs)?;
+                    }
+                }
+                ChatOwned::WebSocketRoute(pattern) => {
+                    counts.websocket_routes +=
+                        runtime.websocket_registry.remove_routes(Some(pattern));
+                }
+                ChatOwned::InitScript(id) => {
+                    if runtime.init_scripts.ids().contains(id) {
+                        runtime.init_scripts.remove(tabs, id)?;
+                        counts.init_scripts += 1;
+                    }
+                }
+                ChatOwned::LocatorHandler(name) => {
+                    if runtime
+                        .locator_handlers
+                        .lock()
+                        .map_err(|error| format!("Failed to lock locator handlers: {error}"))?
+                        .unregister(name)
+                    {
+                        counts.locator_handlers += 1;
+                    }
+                }
+            }
+            cleared.push(item.clone());
+        }
+        counts.authenticators = runtime.webauthn_manager.cleanup(&own_tabs);
+        counts.clock = runtime.clock.reset(&own_tabs)?;
+        for tab in &own_tabs {
+            let id = tab.get_target_id().clone();
+            if runtime.cpu_throttled_tabs.contains(&id) {
+                refact_browser::context_state::apply_cpu_throttling(tab, None)?;
+                runtime.cpu_throttled_tabs.remove(&id);
+                counts.cpu_throttling += 1;
+            }
+            if runtime.tab_devices.contains_key(&id) {
+                restore_tab_to_context(runtime, tab)?;
+                runtime.tab_devices.remove(&id);
+                counts.devices += 1;
+            }
+        }
+        Ok(())
+    })();
+    with_chat_ledger(&ownership, |ledger| {
+        ledger.retain(|(owner, item)| owner != chat || !cleared.contains(item))
+    });
+    if let Err(error) = result {
+        runtime.context_state_dirty = true;
+        return StepResult::failure(
+            idx,
+            "Reset",
+            format!("{error}; reset partially applied; live configuration is dirty"),
+        );
+    }
+    let kept_context = active_context_overrides(&runtime.context_state);
+    let registered = runtime.route_registry.list().len()
+        + runtime.websocket_registry.route_count()
+        + runtime.init_scripts.len();
+    let mut summary = format!(
+        "Reset for this chat: {}, {}, {}, {}, {}, {}, clock {}, CPU throttling off on {}, device emulation cleared on {} (tabs: {})",
+        counted(counts.routes, "route"),
+        counted(counts.har_replays, "har replay"),
+        counted(counts.websocket_routes, "ws route"),
+        counted(counts.locator_handlers, "locator handler"),
+        counted(counts.authenticators, "authenticator"),
+        counted(counts.init_scripts, "init script"),
+        if counts.clock { "cleared" } else { "off" },
+        counted(counts.cpu_throttling, "tab"),
+        counted(counts.devices, "tab"),
+        own_tabs.len(),
+    );
+    let mut warnings = Vec::new();
+    if !kept_context.is_empty() {
+        warnings.push(format!(
+            "runtime-wide settings shared with other chats were left unchanged: {}; undo the ones this chat set with explicit steps",
+            kept_context.join(", ")
+        ));
+    }
+    if registered > 0 || kept_shared > 0 {
+        warnings.push(format!(
+            "{registered} route(s), ws route(s) or init script(s) not registered by this chat alone stayed in place"
+        ));
+    }
+    if !warnings.is_empty() {
+        summary.push_str(&format!(". Warning: {}", warnings.join("; ")));
+    }
+    StepResult::success(idx, summary).with_data(serde_json::json!({
+        "reset": {
+            "scope": "chat",
+            "tabs": own_tabs.iter().map(|tab| tab.get_target_id().clone()).collect::<Vec<_>>(),
+            "routes": counts.routes,
+            "har_replays": counts.har_replays,
+            "websocket_routes": counts.websocket_routes,
+            "locator_handlers": counts.locator_handlers,
+            "authenticators": counts.authenticators,
+            "init_scripts": counts.init_scripts,
+            "clock_cleared": counts.clock,
+            "cpu_throttling_cleared": counts.cpu_throttling,
+            "devices_cleared": counts.devices,
+            "kept_runtime_wide": kept_context,
+            "kept_registrations": registered,
+        }
+    }))
 }
 
 fn save_cdp_result(
@@ -2482,6 +3547,33 @@ fn cdp_send_result(
         ),
     )
     .with_data(data)
+}
+
+fn hide_user_only_targets(
+    result: &mut Value,
+    tab_meta: &std::collections::HashMap<String, refact_browser::TabMeta>,
+) {
+    let hide = |info: &mut Value| {
+        let user_only = info
+            .get("targetId")
+            .and_then(Value::as_str)
+            .and_then(|id| tab_meta.get(id))
+            .is_some_and(|meta| {
+                meta.agent_access == refact_browser::shell::events::AgentAccess::UserOnly
+            });
+        if user_only {
+            info["url"] = Value::String(String::new());
+            info["title"] = Value::String(String::new());
+        }
+    };
+    if let Some(infos) = result.get_mut("targetInfos").and_then(Value::as_array_mut) {
+        for info in infos {
+            hide(info);
+        }
+    }
+    if let Some(info) = result.get_mut("targetInfo") {
+        hide(info);
+    }
 }
 
 fn is_raw_emulation_write(method: &str) -> bool {
@@ -2567,7 +3659,10 @@ fn execute_cdp_send_step(
     };
     runtime.touch();
     match session.send(method, params, target_id.as_deref()) {
-        Ok(result) => cdp_send_result(method, target, warnings, result, idx, &store),
+        Ok(mut result) => {
+            hide_user_only_targets(&mut result, &runtime.tab_meta);
+            cdp_send_result(method, target, warnings, result, idx, &store)
+        }
         Err(error) => StepResult::failure(idx, format!("cdp_send {method} failed"), error),
     }
 }
@@ -2986,28 +4081,64 @@ fn clock_op_from_step(step: &BrowserStep) -> Result<ClockOp, String> {
     }
 }
 
+fn execute_cpu_step(
+    runtime: &mut BrowserRuntime,
+    idx: usize,
+    target: Option<&Tab>,
+    rate: f64,
+) -> StepResult {
+    if !rate.is_finite() || rate < 1.0 {
+        return StepResult::failure(
+            idx,
+            "CPU throttling",
+            format!("rate must be finite and at least 1 (1 disables CPU throttling), got {rate}"),
+        );
+    }
+    let result = target
+        .ok_or_else(|| "CPU throttling requires an open tab".to_string())
+        .and_then(|tab| {
+            refact_browser::context_state::apply_cpu_throttling(tab, (rate > 1.0).then_some(rate))?;
+            if rate > 1.0 {
+                runtime
+                    .cpu_throttled_tabs
+                    .insert(tab.get_target_id().clone());
+            } else {
+                runtime.cpu_throttled_tabs.remove(tab.get_target_id());
+            }
+            Ok(())
+        });
+    match result {
+        Ok(()) => {
+            const WARNING: &str = "Chrome shares CPU throttling across tabs in the same renderer (for example, same-site popups)";
+            let applied = if rate > 1.0 {
+                format!("Throttling CPU {rate}x slower")
+            } else {
+                "CPU throttling off".into()
+            };
+            StepResult::success(idx, format!("{applied}. {WARNING}"))
+                .with_data(serde_json::json!({"cpu_throttling_rate": rate, "warning": WARNING}))
+        }
+        Err(error) => StepResult::failure(idx, "CPU throttling", error),
+    }
+}
+
 fn execute_clock_step(
     runtime: &mut BrowserRuntime,
     step: &BrowserStep,
     idx: usize,
-    tabs: &[Arc<Tab>],
+    target: Option<&Tab>,
 ) -> StepResult {
-    let result: Result<ClockOp, String> = (|| {
-        let op = clock_op_from_step(step)?;
-        if runtime.ownership.render_on_demand() {
-            runtime.clock.state().validate(&op)?;
-            for tab in tabs {
-                runtime.clock.apply_to_tab(tab)?;
-            }
-        }
-        runtime.clock.run(tabs, op, current_wall_ms())?;
-        Ok(op)
-    })();
+    let result = clock_op_from_step(step).and_then(|op| {
+        runtime
+            .clock
+            .run(target, op, current_wall_ms())
+            .map(|state| (op, state))
+    });
     match result {
-        Ok(op) => StepResult::success(idx, op.summary()).with_data(serde_json::json!({
+        Ok((op, state)) => StepResult::success(idx, op.summary()).with_data(serde_json::json!({
             "clock": {
-                "installed": runtime.clock.is_installed(),
-                "paused": runtime.clock.is_paused(),
+                "installed": state.installed,
+                "paused": state.paused,
             }
         })),
         Err(error) => StepResult::failure(idx, "Browser clock", error),
@@ -3358,6 +4489,29 @@ pub(crate) async fn execute_request_with_project_chat(
     gcx: Arc<GlobalContext>,
     project_chat: Option<&str>,
 ) -> Result<ExecutionReport, String> {
+    let actor = project_chat.map(|chat_id| refact_browser::shell::activity::AgentActor {
+        chat_id: chat_id.to_owned(),
+        root_chat_id: None,
+    });
+    execute_request_for_chat(
+        runtime_arc,
+        request,
+        image_policy,
+        gcx,
+        actor.as_ref(),
+        actor.is_some(),
+    )
+    .await
+}
+
+pub(crate) async fn execute_request_for_chat(
+    runtime_arc: Arc<AMutex<BrowserRuntime>>,
+    request: BrowserActionRequest,
+    image_policy: &ImagePolicy,
+    gcx: Arc<GlobalContext>,
+    actor: Option<&refact_browser::shell::activity::AgentActor>,
+    project: bool,
+) -> Result<ExecutionReport, String> {
     let deadline = Instant::now() + BROWSER_REQUEST_DEADLINE;
     tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -3372,7 +4526,8 @@ pub(crate) async fn execute_request_with_project_chat(
             request,
             image_policy,
             deadline,
-            project_chat,
+            actor,
+            project,
         )
         .await;
     }
@@ -3388,7 +4543,8 @@ pub(crate) async fn execute_request_with_project_chat(
             request,
             image_policy,
             deadline,
-            project_chat,
+            actor,
+            project,
         )
         .await;
     };
@@ -3410,7 +4566,7 @@ pub(crate) async fn execute_request_with_project_chat(
         alive
     };
     if transport_alive {
-        return execute_request_with_runtime_before_deadline(runtime_arc, request, image_policy, deadline, project_chat)
+        return execute_request_with_runtime_before_deadline(runtime_arc, request, image_policy, deadline, actor, project)
             .await.map_err(|error| {
                 if refact_browser::is_transport_dead_error(&error) {
                     format!("Browser transport was lost during dispatch; batch incomplete, effect unknown, retry_safe=false. No action was retried. Submit a new request and inspect/acknowledge the current session_generation before explicit bootstrap. Original error: {error}")
@@ -3437,7 +4593,8 @@ pub(crate) async fn execute_request_with_project_chat(
             request,
             image_policy,
             deadline,
-            project_chat,
+            actor,
+            project,
         )
         .await?;
         report.warnings.push("CDP connection reattached to the same verified document; no interrupted action was retried".to_string());
@@ -3501,19 +4658,32 @@ fn step_failure_is_fatal(step: &BrowserStep, result: &mut StepResult) -> bool {
 }
 
 fn transport_recovery(results: &[StepResult]) -> Option<BrowserRecovery> {
-    results
-        .iter()
-        .any(|step| {
-            step.outcome.as_deref() == Some("effect_unknown")
-                || (step.outcome.as_deref() != Some("not_dispatched")
-                    && step_hit_dead_transport(step))
-        })
-        .then_some(BrowserRecovery {
-            incomplete: true,
-            state_lost: true,
-            effect_unknown: true,
-            retry_safe: false,
-        })
+    let state_lost = results.iter().any(|step| {
+        step.outcome.as_deref() != Some("not_dispatched") && step_hit_dead_transport(step)
+    });
+    (state_lost
+        || results
+            .iter()
+            .any(|step| step.outcome.as_deref() == Some("effect_unknown")))
+    .then_some(BrowserRecovery {
+        incomplete: true,
+        state_lost,
+        effect_unknown: true,
+        retry_safe: false,
+    })
+}
+
+fn instruct_unknown_effect(result: &mut StepResult, tab: Option<&Tab>) {
+    let Some(tab) = tab else {
+        return;
+    };
+    let guidance = format!("Do not retry this action. Inspect tab {} explicitly in a new request; browser session state was not lost.", tab.get_target_id());
+    if let Some(error) = &mut result.error {
+        error.push_str(". ");
+        error.push_str(&guidance);
+    } else {
+        result.error = Some(guidance);
+    }
 }
 
 fn step_hit_dead_transport(step: &StepResult) -> bool {
@@ -3644,6 +4814,7 @@ fn rewrites_tab_state(step: &BrowserStep) -> bool {
         BrowserStep::SetViewport {
             ..
         }
+        | BrowserStep::ClearViewport
         | BrowserStep::EmulateMedia {
             ..
         }
@@ -3663,9 +4834,6 @@ fn rewrites_tab_state(step: &BrowserStep) -> bool {
             ..
         }
         | BrowserStep::SetNetworkConditions {
-            ..
-        }
-        | BrowserStep::SetCpuThrottling {
             ..
         }
         | BrowserStep::EmulateDevice {
@@ -3780,6 +4948,49 @@ async fn lock_tab_writes<'a>(
     Err("The browser's tabs kept changing; nothing was dispatched".into())
 }
 
+#[cfg(test)]
+pub(crate) fn dispatch_late_target_fanout_for_test(
+    rt: &mut BrowserRuntime,
+    late: &Arc<Tab>,
+    step: &BrowserStep,
+) -> StepResult {
+    let owner = rt.ownership.clone();
+    let epoch = (owner.connection_epoch(), owner.owner_epoch());
+    assert!(owner.render_on_demand());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let admission_deadline =
+        deadline.min(Instant::now() + refact_browser::visibility::ADMISSION_BUDGET);
+    let tabs = rt.open_tabs();
+    let leases = browser_block_in_place(admission_deadline, || {
+        tabs.iter()
+            .map(|tab| {
+                admit_target(
+                    &owner,
+                    epoch,
+                    Some(tab),
+                    LeaseKind::BackgroundOperation,
+                    admission_deadline,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    });
+    assert!(tabs.iter().any(|tab| Arc::ptr_eq(tab, late)));
+    assert_eq!(leases.len(), tabs.len());
+    assert!(!rt.adopted_tab_target_ids.contains(late.get_target_id()));
+    browser_block_in_place(deadline, || {
+        if is_clock_step(step) {
+            let active = rt.get_active_tab();
+            execute_clock_step(rt, step, 0, active.as_deref())
+        } else {
+            execute_init_script_step(rt, step, 0, &tabs)
+        }
+    })
+}
+
 async fn lock_browser_before<'a>(
     runtime: &'a Arc<AMutex<BrowserRuntime>>,
     deadline: Instant,
@@ -3840,11 +5051,55 @@ impl Drop for RequestTabLock<'_> {
     }
 }
 
+tokio::task_local! {
+    static WITNESSED_TRANSPORT_FAILURES: std::cell::Cell<u64>;
+}
+
 fn browser_block_in_place<T>(deadline: Instant, execute: impl FnOnce() -> T) -> T {
     tokio::task::block_in_place(|| {
         let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(deadline);
-        execute()
+        let before = transport_failures_witnessed_here();
+        let result = execute();
+        let failures = transport_failures_witnessed_here().saturating_sub(before);
+        let _ = WITNESSED_TRANSPORT_FAILURES
+            .try_with(|witnessed| witnessed.set(witnessed.get().saturating_add(failures)));
+        result
     })
+}
+
+/// Failures witnessed on this thread on either CDP connection a step can use: the tab's, and the
+/// download monitor's own session, whose loss leaves the tab's connection open.
+fn transport_failures_witnessed_here() -> u64 {
+    headless_chrome::browser::transport::transport_failures_on_this_thread()
+        .saturating_add(refact_browser::files::download_session_losses_on_this_thread())
+}
+
+/// Transport failures this request's blocking sections have seen; `None` outside a request.
+fn request_transport_failures() -> Option<u64> {
+    WITNESSED_TRANSPORT_FAILURES
+        .try_with(std::cell::Cell::get)
+        .ok()
+}
+
+/// Page text (exception messages, property values, element previews) can quote a dead-transport
+/// marker. Only a failure the transport itself returned during the step, or a transport that is
+/// no longer open, may classify the step as a transport loss.
+fn attribute_transport_markers(
+    result: &mut StepResult,
+    transport_failed: bool,
+    transport_open: bool,
+) {
+    if transport_failed || !transport_open {
+        return;
+    }
+    if let Some(error) = result.error.as_mut() {
+        if refact_browser::is_transport_dead_error(error) {
+            *error = page_error_text(error);
+        }
+    }
+    if refact_browser::is_transport_dead_error(&result.summary) {
+        result.summary = page_error_text(&result.summary);
+    }
 }
 
 pub async fn execute_request_with_runtime(
@@ -3852,12 +5107,23 @@ pub async fn execute_request_with_runtime(
     request: BrowserActionRequest,
     image_policy: &ImagePolicy,
 ) -> Result<ExecutionReport, String> {
+    execute_request_for_actor(runtime_arc, request, image_policy, None, false).await
+}
+
+pub async fn execute_request_for_actor(
+    runtime_arc: Arc<AMutex<BrowserRuntime>>,
+    request: BrowserActionRequest,
+    image_policy: &ImagePolicy,
+    actor: Option<&refact_browser::shell::activity::AgentActor>,
+    project: bool,
+) -> Result<ExecutionReport, String> {
     execute_request_with_runtime_before_deadline(
         runtime_arc,
         request,
         image_policy,
         Instant::now() + BROWSER_REQUEST_DEADLINE,
-        None,
+        actor,
+        project,
     )
     .await
 }
@@ -3867,8 +5133,447 @@ async fn execute_request_with_runtime_before_deadline(
     request: BrowserActionRequest,
     image_policy: &ImagePolicy,
     deadline: Instant,
-    project_chat: Option<&str>,
+    actor: Option<&refact_browser::shell::activity::AgentActor>,
+    project: bool,
 ) -> Result<ExecutionReport, String> {
+    WITNESSED_TRANSPORT_FAILURES
+        .scope(
+            std::cell::Cell::new(0),
+            execute_request_steps_before_deadline(
+                runtime_arc,
+                request,
+                image_policy,
+                deadline,
+                actor,
+                project,
+            ),
+        )
+        .await
+}
+
+const DIALOG_PENDING_WAIT: Duration = Duration::from_secs(2);
+
+fn activity_locator_text(locator: &BrowserLocator) -> String {
+    use refact_browser::shell::activity::summary_head as head;
+    let quoted = |kind: &str, value: &str| format!("{} \"{}\"", head(kind), head(value));
+    match &locator.strategy {
+        LocatorStrategy::Role {
+            role,
+            name,
+            ..
+        } => match name {
+            Some(name) => quoted(role, name),
+            None => head(role).to_string(),
+        },
+        LocatorStrategy::Text {
+            value, ..
+        } => quoted("text", value),
+        LocatorStrategy::Label {
+            value, ..
+        } => quoted("label", value),
+        LocatorStrategy::Placeholder {
+            value, ..
+        } => quoted("placeholder", value),
+        LocatorStrategy::AltText {
+            value, ..
+        } => quoted("alt text", value),
+        LocatorStrategy::Title {
+            value, ..
+        } => quoted("title", value),
+        LocatorStrategy::TestId {
+            value, ..
+        } => quoted("test id", value),
+        LocatorStrategy::Ref {
+            value,
+        } => format!("ref {}", head(value)),
+        LocatorStrategy::Css {
+            value,
+        }
+        | LocatorStrategy::Xpath {
+            value,
+        } => head(value).to_string(),
+        LocatorStrategy::Id {
+            value,
+        } => format!("#{}", head(value)),
+        LocatorStrategy::Name {
+            value,
+        } => format!("[name={}]", head(value)),
+        LocatorStrategy::Autocomplete {
+            value,
+        } => format!("[autocomplete={}]", head(value)),
+    }
+}
+
+fn step_activity(step: &BrowserStep) -> (String, String) {
+    let action = step_action_name(step);
+    let verb = action.replace('_', " ");
+    let summary = match step_activity_target(step) {
+        Some(target) if !target.is_empty() => format!("{verb} {target}"),
+        _ => verb,
+    };
+    (action, summary)
+}
+
+fn step_action_name(step: &BrowserStep) -> String {
+    struct TagOnly(Vec<u8>);
+    impl std::io::Write for TagOnly {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.iter().filter(|byte| **byte == b'"').count() >= 4 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut head = TagOnly(Vec::new());
+    let _ = serde_json::to_writer(&mut head, step);
+    String::from_utf8_lossy(&head.0)
+        .split('"')
+        .nth(3)
+        .unwrap_or("step")
+        .to_string()
+}
+
+fn step_locator(step: &BrowserStep) -> Option<&BrowserLocator> {
+    match step {
+        BrowserStep::Click {
+            locator, ..
+        }
+        | BrowserStep::ClickIfExists {
+            locator, ..
+        }
+        | BrowserStep::Hover {
+            locator, ..
+        }
+        | BrowserStep::Focus {
+            locator, ..
+        }
+        | BrowserStep::Blur {
+            locator, ..
+        }
+        | BrowserStep::ScrollTo {
+            locator, ..
+        }
+        | BrowserStep::PressSequentially {
+            locator, ..
+        }
+        | BrowserStep::Fill {
+            locator, ..
+        }
+        | BrowserStep::Clear {
+            locator, ..
+        }
+        | BrowserStep::SelectOption {
+            locator, ..
+        }
+        | BrowserStep::Check {
+            locator, ..
+        }
+        | BrowserStep::Uncheck {
+            locator, ..
+        }
+        | BrowserStep::SetInputFiles {
+            locator, ..
+        }
+        | BrowserStep::WaitForSelector {
+            locator, ..
+        }
+        | BrowserStep::WaitForElementHidden {
+            locator, ..
+        }
+        | BrowserStep::WaitForElementStable {
+            locator, ..
+        }
+        | BrowserStep::GetText {
+            locator, ..
+        }
+        | BrowserStep::GetHtml {
+            locator, ..
+        }
+        | BrowserStep::GetAttribute {
+            locator, ..
+        }
+        | BrowserStep::BoundingBox {
+            locator, ..
+        }
+        | BrowserStep::Count {
+            locator, ..
+        }
+        | BrowserStep::InputValue {
+            locator, ..
+        }
+        | BrowserStep::AllTexts {
+            locator, ..
+        }
+        | BrowserStep::ElementState {
+            locator, ..
+        }
+        | BrowserStep::ExtractTable {
+            locator, ..
+        }
+        | BrowserStep::ScreenshotElement {
+            locator, ..
+        }
+        | BrowserStep::CaptureElementStates {
+            locator, ..
+        }
+        | BrowserStep::Styles {
+            locator, ..
+        }
+        | BrowserStep::DispatchEvent {
+            locator, ..
+        }
+        | BrowserStep::AddLocatorHandler {
+            locator, ..
+        }
+        | BrowserStep::HighlightElement {
+            locator, ..
+        }
+        | BrowserStep::Highlight {
+            locator, ..
+        }
+        | BrowserStep::Annotate {
+            locator, ..
+        } => Some(locator),
+        BrowserStep::CaptureFrames {
+            locator, ..
+        }
+        | BrowserStep::Expect {
+            locator, ..
+        }
+        | BrowserStep::Tap {
+            locator, ..
+        }
+        | BrowserStep::InsertText {
+            locator, ..
+        }
+        | BrowserStep::WaitForFunction {
+            locator, ..
+        }
+        | BrowserStep::ExtractLinks {
+            locator, ..
+        } => locator.as_ref(),
+        _ => None,
+    }
+}
+
+fn step_activity_target(step: &BrowserStep) -> Option<String> {
+    use refact_browser::shell::activity::summary_head;
+    if let Some(locator) = step_locator(step) {
+        return Some(activity_locator_text(locator));
+    }
+    match step {
+        BrowserStep::Navigate {
+            url, ..
+        }
+        | BrowserStep::OpenTab {
+            url: Some(url), ..
+        }
+        | BrowserStep::AddScriptTag {
+            url: Some(url), ..
+        }
+        | BrowserStep::AddStyleTag {
+            url: Some(url), ..
+        } => Some(summary_head(url).to_string()),
+        BrowserStep::SwitchTab {
+            tab: TabTarget::Id {
+                id,
+            },
+        }
+        | BrowserStep::CloseTab {
+            tab: Some(TabTarget::Id {
+                id,
+            }),
+        } => Some(format!("tab {}", summary_head(id))),
+        BrowserStep::PressKey {
+            key, ..
+        } if key.chars().nth(1).is_some() => Some(summary_head(key).to_string()),
+        _ => None,
+    }
+}
+
+fn step_leaves_current_tab_alone(step: &BrowserStep) -> bool {
+    matches!(
+        step,
+        BrowserStep::OpenTab { .. }
+            | BrowserStep::SwitchTab { .. }
+            | BrowserStep::ListTabs
+            | BrowserStep::CloseTab {
+                tab: Some(_)
+            }
+            | BrowserStep::Help { .. }
+            | BrowserStep::ReadArtifact { .. }
+    )
+}
+
+async fn wait_for_held_dialog(
+    ownership: &refact_browser::RuntimeOwnership,
+    tab_id: &str,
+    deadline: Instant,
+    timed_out: &mut std::collections::HashSet<String>,
+) -> Option<refact_browser::shell::events::Dialog> {
+    let mut dialog = refact_browser::shell::dialogs::pending(ownership, tab_id)?;
+    if timed_out.contains(&dialog.dialog_id) {
+        return Some(dialog);
+    }
+    let until = deadline.min(Instant::now() + DIALOG_PENDING_WAIT);
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        dialog = refact_browser::shell::dialogs::pending(ownership, tab_id)?;
+    }
+    timed_out.insert(dialog.dialog_id.clone());
+    Some(dialog)
+}
+
+fn dialog_pending_failure(
+    idx: usize,
+    tab_id: &str,
+    dialog: &refact_browser::shell::events::Dialog,
+) -> StepResult {
+    let kind = serde_json::to_value(dialog.kind)
+        .ok()
+        .and_then(|kind| kind.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let message = refact_browser::shell::activity::redact_summary(&dialog.message);
+    let mut failed = StepResult::failure(
+        idx,
+        "Dialog pending",
+        format!(
+            "dialog_pending: a {kind} dialog on tab {tab_id} is waiting for the user: \"{message}\". Nothing was dispatched. Answer it with handle_dialog (accept: true or false), or wait for the user to answer it, then retry."
+        ),
+    )
+    .with_data(serde_json::json!({
+        "dialog_pending": {"tab_id": tab_id, "kind": kind, "message": message}
+    }));
+    failed.outcome = Some("dialog_pending".to_string());
+    failed
+}
+
+fn resolve_open_dialog(
+    runtime: &BrowserRuntime,
+    tab: Option<&Tab>,
+    accept: bool,
+    prompt_text: Option<&String>,
+    idx: usize,
+) -> Option<StepResult> {
+    let tab_id = tab?.get_target_id();
+    let dialog = refact_browser::shell::dialogs::pending(&runtime.ownership, tab_id)?;
+    let kind = serde_json::to_value(dialog.kind)
+        .ok()
+        .and_then(|kind| kind.as_str().map(str::to_string))
+        .unwrap_or_default();
+    match refact_browser::shell::dialogs::respond(
+        &runtime.ownership,
+        tab_id,
+        &dialog.dialog_id,
+        accept,
+        prompt_text.cloned(),
+        false,
+        refact_browser::shell::events::DialogClosedBy::Agent,
+    ) {
+        Ok(()) => Some(
+            StepResult::success(
+                idx,
+                format!(
+                    "{} the open {kind} dialog",
+                    if accept { "Accepted" } else { "Dismissed" }
+                ),
+            )
+            .with_data(serde_json::json!({
+                "dialog": {
+                    "kind": kind,
+                    "message": refact_browser::shell::activity::redact_summary(&dialog.message),
+                    "action": if accept { "accepted" } else { "dismissed" },
+                }
+            })),
+        ),
+        Err(refact_browser::shell::PromptError::Stale) => None,
+        Err(refact_browser::shell::PromptError::Failed(error)) => {
+            Some(StepResult::failure(idx, "HandleDialog", error))
+        }
+    }
+}
+
+fn hide_user_only_tab(
+    tab: &mut TabInfo,
+    tab_meta: &std::collections::HashMap<String, refact_browser::TabMeta>,
+) -> bool {
+    let user_only = tab_meta.get(&tab.id).is_some_and(|meta| {
+        meta.agent_access == refact_browser::shell::events::AgentAccess::UserOnly
+    });
+    if user_only {
+        tab.url.clear();
+        tab.title.clear();
+    }
+    user_only
+}
+
+fn listed_tab(
+    mut tab: TabInfo,
+    tab_meta: &std::collections::HashMap<String, refact_browser::TabMeta>,
+) -> Value {
+    let user_only = hide_user_only_tab(&mut tab, tab_meta);
+    let mut value = serde_json::to_value(tab).unwrap_or_default();
+    if user_only {
+        value["agent_access"] =
+            serde_json::json!(refact_browser::shell::events::AgentAccess::UserOnly);
+    }
+    value
+}
+
+fn zoom_note(tab_id: &str, zoom: f64) -> Option<String> {
+    ((zoom - 1.0).abs() > 1e-6).then(|| {
+        format!(
+            "Tab {tab_id} is zoomed to {:.0}% in the user's browser view; screenshots, page widths and coordinates reflect that zoom.",
+            zoom * 100.0
+        )
+    })
+}
+
+fn user_zoom_note(ownership: &refact_browser::RuntimeOwnership, tab_id: &str) -> Option<String> {
+    zoom_note(tab_id, ownership.shell_events()?.tab(tab_id)?.zoom)
+}
+
+fn human_activity_note(
+    summary: refact_browser::shell::activity::HumanActivitySummary,
+) -> HumanActivityNote {
+    HumanActivityNote {
+        tab_id: summary.tab_id,
+        kind: serde_json::to_value(summary.kind)
+            .ok()
+            .and_then(|kind| kind.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        count: summary.count,
+        first_ms: summary.first_ms,
+        last_ms: summary.last_ms,
+    }
+}
+
+fn human_activity_notes(
+    activity: &refact_browser::shell::activity::BatchActivity,
+) -> Vec<HumanActivityNote> {
+    activity
+        .human_activity()
+        .into_iter()
+        .map(human_activity_note)
+        .collect()
+}
+
+async fn execute_request_steps_before_deadline(
+    runtime_arc: Arc<AMutex<BrowserRuntime>>,
+    request: BrowserActionRequest,
+    image_policy: &ImagePolicy,
+    deadline: Instant,
+    actor: Option<&refact_browser::shell::activity::AgentActor>,
+    project: bool,
+) -> Result<ExecutionReport, String> {
+    let project_chat = actor
+        .filter(|_| project)
+        .map(|actor| actor.chat_id.as_str());
     let (ownership, connection_epoch) = {
         let runtime = lock_browser_before(&runtime_arc, deadline).await?;
         (
@@ -3880,12 +5585,21 @@ async fn execute_request_with_runtime_before_deadline(
         )
     };
     let settings = browser_settings::current();
-    let pinned_target = matches!(request.target, TabTarget::Id { .. });
+    let project_default = project_chat.is_some() && matches!(request.target, TabTarget::Active);
+    let pinned_target = matches!(request.target, TabTarget::Id { .. }) || project_default;
     let is_project = ownership
         .attached_chat_id()
         .as_deref()
         .is_some_and(crate::integrations::browser_runtime::project_browser::is_project_owner_id);
-    let (initial_url, mut current_tab) = {
+    let shared_chat = actor
+        .filter(|_| is_project)
+        .map(|actor| actor.chat_id.as_str());
+    let chat_session = shared_chat.and_then(|chat| {
+        ownership
+            .attached_chat_id()
+            .map(|owner| (owner, chat.to_owned()))
+    });
+    let (initial_url, mut current_tab, mut recovery_fence) = {
         let mut rt =
             lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
                 .await?;
@@ -3896,14 +5610,35 @@ async fn execute_request_with_runtime_before_deadline(
         if let Some(generation) = &request.acknowledge_session_generation {
             rt.acknowledge_session_generation(generation)?;
         }
-        if !rt.session_acknowledged && request.steps.iter().any(step_requires_session_ack) {
+        let chat_gate = chat_session.clone().map(|key| {
+            chat_session_gate(
+                &mut chat_sessions(),
+                key,
+                (rt.runtime_id.clone(), rt.losses),
+                request.acknowledge_session_generation.is_some(),
+                Instant::now(),
+            )
+        });
+        let unacknowledged = match chat_gate {
+            Some(gate) => gate == ChatSessionGate::Lost,
+            None => !rt.session_acknowledged,
+        };
+        if unacknowledged && request.steps.iter().any(step_requires_session_ack) {
             return Ok(session_lost_report(&rt, request.steps.len(), false));
         }
+        let fence = match chat_gate {
+            Some(ChatSessionGate::Fenced | ChatSessionGate::Lost) => Some(
+                rt.recovery_fence
+                    .clone()
+                    .unwrap_or_else(|| CHAT_SESSION_LOST.to_string()),
+            ),
+            _ => rt.recovery_fence.clone(),
+        };
         if let TabTarget::Id {
             id,
         } = &request.target
         {
-            if rt.recovery_fence.is_some() {
+            if fence.is_some() {
                 return Err(
                     "Browser state was lost; old target ids cannot be used for bootstrap"
                         .to_string(),
@@ -3912,11 +5647,47 @@ async fn execute_request_with_runtime_before_deadline(
             let tab = rt
                 .find_tab(id)
                 .ok_or_else(|| format!("No tab found with id={}", id))?;
+            if let Some(meta) = rt.tab_meta.get(tab.get_target_id()) {
+                meta.check_agent_access(id)?;
+            }
             rt.set_active_tab_target_id(tab.get_target_id().to_string());
         }
-        let tab = rt.get_active_tab();
-        (tab.as_ref().map(|tab| tab.get_url()), tab)
+        let tab = if project_default {
+            if fence.is_some() {
+                None
+            } else {
+                let chat = project_chat.expect("project default has a calling chat");
+                let TabTarget::Id {
+                    id,
+                } = browser_block_in_place(deadline, || {
+                    crate::integrations::browser_runtime::project_browser::chat_default_target(
+                        &mut rt, chat,
+                    )
+                })?
+                else {
+                    return Err("Project default did not resolve to a chat-owned tab".into());
+                };
+                Some(
+                    rt.find_tab(&id)
+                        .ok_or_else(|| format!("Chat-owned tab {id} closed before the request"))?,
+                )
+            }
+        } else {
+            rt.get_tool_active_tab()
+        };
+        (tab.as_ref().map(|tab| tab.get_url()), tab, fence)
     };
+    let mut activity = actor.and_then(|actor| {
+        refact_browser::shell::activity::BatchActivity::begin(
+            &ownership,
+            connection_epoch.0,
+            actor.clone(),
+        )
+    });
+    if let (Some(activity), Some(tab)) = (activity.as_mut(), current_tab.as_ref()) {
+        activity.enter(tab.get_target_id());
+    }
+    let mut timed_out_dialogs = std::collections::HashSet::new();
     if let Some(block) = request.block_service_workers {
         let (mut rt, tabs, _, _visibility) = lock_tab_writes(
             &runtime_arc,
@@ -3999,11 +5770,6 @@ async fn execute_request_with_runtime_before_deadline(
         rt.drain_raw_events();
         (rt.known_tab_ids(), rt.console_buffer.len())
     };
-    let mut recovery_fence =
-        lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
-            .await?
-            .recovery_fence
-            .clone();
     let mut results: Vec<StepResult> = Vec::new();
     macro_rules! runtime_before {
         () => { runtime_before!(@acquire None, InterruptedStep::BeforeDispatch) };
@@ -4032,7 +5798,9 @@ async fn execute_request_with_runtime_before_deadline(
     let mut nested_sections = TabManagementSections::default();
     let managed = ownership.render_on_demand();
     let mut report_work_target = None;
+    let mut pointer_navigation = BatchPointerNavigation::default();
     for (idx, step) in request.steps.iter().enumerate() {
+        let witnessed_before = request_transport_failures();
         if Instant::now() >= deadline {
             all_ok = false;
             results.push(StepResult::failure(
@@ -4050,7 +5818,54 @@ async fn execute_request_with_runtime_before_deadline(
             ));
             break;
         }
-        let step_tab_ids = runtime_before!().known_tab_ids();
+        let (step_tab_ids, taken_over) = {
+            let rt = runtime_before!();
+            let taken_over = current_tab
+                .as_ref()
+                .filter(|_| !step_leaves_current_tab_alone(step))
+                .and_then(|tab| {
+                    let id = tab.get_target_id();
+                    rt.tab_meta.get(id)?.check_agent_access(id).err()
+                });
+            (rt.known_tab_ids(), taken_over)
+        };
+        if let Some(error) = taken_over {
+            all_ok = false;
+            let mut refused = StepResult::failure(idx, "Tab taken over", error);
+            refused.outcome = Some("not_dispatched".to_string());
+            results.push(refused);
+            if !request.continue_on_error {
+                break;
+            }
+            continue;
+        }
+        if let Some(tab) = current_tab
+            .as_ref()
+            .filter(|_| recovery_fence.is_none() && step_needs_visibility(step))
+        {
+            if let Some(dialog) = wait_for_held_dialog(
+                &ownership,
+                tab.get_target_id(),
+                deadline,
+                &mut timed_out_dialogs,
+            )
+            .await
+            {
+                all_ok = false;
+                results.push(dialog_pending_failure(idx, tab.get_target_id(), &dialog));
+                if !request.continue_on_error {
+                    break;
+                }
+                continue;
+            }
+        }
+        if let Some(activity) = activity.as_mut() {
+            if let Some(tab) = &current_tab {
+                activity.enter(tab.get_target_id());
+            }
+            let (action, summary) = step_activity(step);
+            activity.step(idx, &action, &summary);
+        }
         let fanout = matches!(
             step,
             BrowserStep::AddInitScript { .. }
@@ -4059,15 +5874,14 @@ async fn execute_request_with_runtime_before_deadline(
                 | BrowserStep::SendWebSocketMessage { .. }
                 | BrowserStep::CloseWebSocket { .. }
                 | BrowserStep::Reset
-        ) || is_clock_step(step)
-            || (is_context_management_step(step)
-                && rewrites_tab_state(step)
-                && !matches!(
-                    step,
-                    BrowserStep::SetStorage { .. }
-                        | BrowserStep::ClearStorage { .. }
-                        | BrowserStep::SetStorageState { .. }
-                ));
+        ) || (is_context_management_step(step)
+            && rewrites_tab_state(step)
+            && !matches!(
+                step,
+                BrowserStep::SetStorage { .. }
+                    | BrowserStep::ClearStorage { .. }
+                    | BrowserStep::SetStorageState { .. }
+            ));
         let needs_visibility = managed && step_needs_visibility(step) && !fanout;
         let kind = if matches!(step, BrowserStep::ScreencastStart { .. }) {
             LeaseKind::Viewer
@@ -4116,11 +5930,25 @@ async fn execute_request_with_runtime_before_deadline(
             }
         }
         let operated_tab = needs_visibility.then(|| current_tab.clone()).flatten();
-        if recovery_fence.is_none() && (!managed || needs_visibility) {
+        let pointer_wait = if recovery_fence.is_none() {
+            current_tab.as_deref().and_then(|tab| {
+                browser_block_in_place(deadline, || {
+                    pointer_navigation.before_step(tab, &world, &network_monitor, step, idx)
+                })
+            })
+        } else {
+            None
+        };
+        if pointer_wait.is_none() && recovery_fence.is_none() && step_needs_visibility(step) {
             if let Some(tab) = &current_tab {
-                let _ = browser_block_in_place(deadline, || {
-                    tab.evaluate(NETWORK_INFLIGHT_TRACKER_JS, false)
-                });
+                if !pointer_navigation.still_pending(tab, &world, &network_monitor) {
+                    let _ = browser_block_in_place(deadline, || {
+                        let _cap = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+                            Instant::now() + Duration::from_millis(250),
+                        );
+                        tab.evaluate(NETWORK_INFLIGHT_TRACKER_JS, false)
+                    });
+                }
             }
         }
         let file_chooser_was_armed = file_chooser_manager.is_armed();
@@ -4148,6 +5976,8 @@ async fn execute_request_with_runtime_before_deadline(
             StepResult::failure(idx, "Tap configuration incompatible", error)
         } else if let Some(error) = fenced {
             StepResult::failure(idx, "Browser page was lost", error)
+        } else if let Some(waited) = pointer_wait {
+            waited
         } else if let BrowserStep::WaitForPopup {
             timeout_ms,
         } = step
@@ -4194,6 +6024,9 @@ async fn execute_request_with_runtime_before_deadline(
                 tokio::time::Instant::from_std(deadline),
                 wait_for_console_message(
                     &runtime_arc,
+                    current_tab
+                        .as_deref()
+                        .map(|tab| tab.get_target_id().as_str()),
                     idx,
                     contains.as_deref(),
                     *level,
@@ -4224,15 +6057,22 @@ async fn execute_request_with_runtime_before_deadline(
             id,
             offset,
             limit,
+            encoding,
         } = step
         {
             let mut rt = runtime_before!();
             rt.touch();
-            read_artifact_step(&rt, idx, id, *offset, *limit)
+            read_artifact_step(&rt, idx, id, *offset, *limit, encoding.is_some())
         } else if matches!(step, BrowserStep::TabLog) {
             let mut rt = runtime_before!();
             rt.drain_raw_events();
-            tab_log_from_buffer(idx, &rt.console_buffer)
+            tab_log_from_buffer(
+                idx,
+                current_tab
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|tab| rt.tab_console(tab.get_target_id())),
+            )
         } else if let BrowserStep::Pdf {
             options,
         } = step
@@ -4332,9 +6172,13 @@ async fn execute_request_with_runtime_before_deadline(
                 })
                 .transpose();
             let cursor = armed_network_waits.get(&idx).copied().unwrap_or_default();
+            let wait_tab = current_tab
+                .as_ref()
+                .map(|tab| tab.get_target_id().to_string());
             match browser_block_in_place(deadline, || {
                 matcher.and_then(|matcher| {
-                    websocket_registry.wait_for_frame(
+                    websocket_registry.wait_for_frame_on(
+                        wait_tab.as_deref().ok_or("No active tab")?,
                         matcher.as_ref(),
                         cursor,
                         Duration::from_millis(clamp_timeout_ms(*timeout_ms)),
@@ -4353,23 +6197,19 @@ async fn execute_request_with_runtime_before_deadline(
                     .flatten();
                 execute_screencast_step(&mut rt, step, idx, image_policy, viewer)
             })
+        } else if let BrowserStep::SetCpuThrottling {
+            rate,
+        } = step
+        {
+            let mut rt = runtime_before!(@exact);
+            browser_block_in_place(deadline, || {
+                execute_cpu_step(&mut rt, idx, current_tab.as_deref(), *rate)
+            })
         } else if is_clock_step(step) {
-            match lock_tab_writes(
-                &runtime_arc,
-                &ownership,
-                connection_epoch,
-                current_tab.as_ref(),
-                deadline,
-                false,
-                managed,
-            )
-            .await
-            {
-                Ok((mut rt, tabs, _, _visibility)) => browser_block_in_place(deadline, || {
-                    execute_clock_step(&mut rt, step, idx, &tabs)
-                }),
-                Err(error) => visibility_failure(idx, error),
-            }
+            let mut rt = runtime_before!(@exact);
+            browser_block_in_place(deadline, || {
+                execute_clock_step(&mut rt, step, idx, current_tab.as_deref())
+            })
         } else if let BrowserStep::HttpRequest {
             options,
         } = step
@@ -4543,6 +6383,9 @@ async fn execute_request_with_runtime_before_deadline(
                         );
                     }
                     let tab_id = tab.get_target_id().clone();
+                    if let Some(activity) = activity.as_mut() {
+                        activity.enter(&tab_id);
+                    }
                     let mut disposition = OpenTabNavigation::NotRequested;
                     let navigation = if let Some(url) = url {
                         disposition = OpenTabNavigation::NotDispatched;
@@ -4578,7 +6421,7 @@ async fn execute_request_with_runtime_before_deadline(
                                                 })
                                                 .map_err(|error| {
                                                     disposition = error.disposition;
-                                                    error.message
+                                                    NavigationTriggerError::Failed(error.message)
                                                 })
                                         },
                                     )
@@ -4682,9 +6525,24 @@ async fn execute_request_with_runtime_before_deadline(
                         .flatten();
                     let had_tab_devices = is_project && !rt.tab_devices.is_empty();
                     let result = match step {
-                        BrowserStep::Reset => browser_block_in_place(deadline, || {
-                            execute_reset_step(&mut rt, idx, &write_tabs)
-                        }),
+                        BrowserStep::Reset => {
+                            browser_block_in_place(deadline, || match shared_chat {
+                                Some(chat) => execute_chat_reset_step(
+                                    &mut rt,
+                                    idx,
+                                    chat,
+                                    current_tab.as_ref().map(|tab| tab.get_target_id().as_str()),
+                                    &write_tabs,
+                                ),
+                                None => {
+                                    let reset = execute_reset_step(&mut rt, idx, &write_tabs);
+                                    if reset.ok {
+                                        with_chat_ledger(&ownership, Vec::clear);
+                                    }
+                                    reset
+                                }
+                            })
+                        }
                         BrowserStep::CdpSend {
                             method,
                             params,
@@ -4774,7 +6632,7 @@ async fn execute_request_with_runtime_before_deadline(
                 if managed {
                     rt.set_request_tab(None);
                 }
-                current_tab = rt.get_active_tab();
+                current_tab = rt.get_tool_active_tab();
                 if current_tab.is_none()
                     && recovery_fence.is_some()
                     && matches!(request.target, TabTarget::Active)
@@ -4870,7 +6728,11 @@ async fn execute_request_with_runtime_before_deadline(
                     None => StepResult::failure(
                         idx,
                         "No active tab",
-                        "No tab available. Use OpenTab first.",
+                        if project_default && recovery_fence.is_some() {
+                            "Project browser state was lost. Use open_tab first to create a fresh tab owned by this chat; the project active tab will not be used."
+                        } else {
+                            "No tab available. Use OpenTab first."
+                        },
                     ),
                 },
             }
@@ -4890,9 +6752,10 @@ async fn execute_request_with_runtime_before_deadline(
                     Some(tab) => browser_block_in_place(deadline, || {
                         let completed = file_chooser_manager.complete(
                             tab,
+                            actor.map(|actor| actor.chat_id.as_str()),
                             Duration::from_millis(settings.timing.default_wait_timeout_ms),
                         );
-                        let _ = tab.set_file_chooser_dialog_interception(false, None);
+                        let _ = refact_browser::shell::chooser::release_interception(tab);
                         match completed {
                             Ok(upload) => {
                                 let mut completed = StepResult::success(
@@ -4916,37 +6779,67 @@ async fn execute_request_with_runtime_before_deadline(
                 file_chooser_manager.disarm();
                 if let Some(tab) = &current_tab {
                     let _ = browser_block_in_place(deadline, || {
-                        tab.set_file_chooser_dialog_interception(false, None)
+                        refact_browser::shell::chooser::release_interception(tab)
                     });
                 }
             }
         }
         if result.ok && matches!(step, BrowserStep::SetInputFiles { .. }) {
             if let Some(data) = result.data.clone() {
-                if let Ok(upload) = serde_json::from_value(data) {
-                    file_chooser_manager.record(upload);
+                if let (Some(tab), Ok(upload)) = (&current_tab, serde_json::from_value(data)) {
+                    file_chooser_manager.record_for(
+                        tab.get_target_id(),
+                        actor.map(|actor| actor.chat_id.as_str()),
+                        upload,
+                    );
                 }
             }
         }
         result.step_index = idx;
+        if let Some(chat) = shared_chat {
+            record_chat_ownership(&ownership, chat, step, &result);
+            if let Some(warning) = shared_runtime_warning(step) {
+                result = warn_shared_runtime_step(result, warning);
+            }
+        }
         if !dispatch_epoch_current(&ownership, connection_epoch)
             && result.outcome.as_deref() != Some("not_dispatched")
         {
             mark_replaced_during_dispatch(&mut result);
         }
+        attribute_transport_markers(
+            &mut result,
+            match (witnessed_before, request_transport_failures()) {
+                (Some(before), Some(after)) => after != before,
+                _ => true,
+            },
+            current_tab
+                .as_ref()
+                .is_some_and(|tab| tab.is_transport_open()),
+        );
         if terminalize_transport_result(&mut result) {
             all_ok = false;
+            let transport_lost = step_hit_dead_transport(&result);
+            if !transport_lost {
+                instruct_unknown_effect(&mut result, current_tab.as_deref());
+            }
             results.push(result);
-            runtime_before!().fence_after_relaunch(
-                "Browser dispatch outcome is unknown; previous document state cannot be trusted",
-            );
+            if transport_lost {
+                runtime_before!().fence_after_relaunch(
+                    "Browser dispatch outcome is unknown; previous document state cannot be trusted",
+                );
+            }
             break;
         }
         if result.ok && recovery_fence.is_some() && restores_document_after_relaunch(step) {
             recovery_fence = None;
+            if let Some(key) = &chat_session {
+                restore_chat_session(&mut chat_sessions(), key, Instant::now());
+            }
             runtime_before!(@after result).lift_recovery_fence();
         }
 
+        pointer_navigation.record(current_tab.as_deref(), step, &result);
         let resolves_popup_wait = pending_popup_wait.is_some()
             && !matches!(step, BrowserStep::WaitForPopup { .. })
             && !is_tab_management_step(step);
@@ -4962,17 +6855,16 @@ async fn execute_request_with_runtime_before_deadline(
                         let opener = current_tab
                             .as_ref()
                             .map(|tab| tab.get_target_id().to_string());
-                        let popup_id = rt
-                            .live_tabs()
-                            .iter()
-                            .map(|tab| tab.get_target_id().to_string())
-                            .filter(|id| !wait.baseline.contains(id))
-                            .find(|id| {
-                                !pinned_target
-                                    || opener.is_some()
-                                        && rt.tab_openers.get(id).map(|o| &o.tab_id)
-                                            == opener.as_ref()
-                            });
+                        let popup_id = awaited_popup_id(
+                            rt.live_tabs()
+                                .iter()
+                                .map(|tab| tab.get_target_id().to_string()),
+                            &wait.baseline,
+                            &rt.tab_meta,
+                            &rt.tab_openers,
+                            opener.as_deref(),
+                            pinned_target,
+                        );
                         popup_id.and_then(|tab_id| {
                             rt.tab_opened_by_step.entry(tab_id.clone()).or_insert(idx);
                             rt.set_active_tab_target_id(tab_id.clone());
@@ -5009,30 +6901,17 @@ async fn execute_request_with_runtime_before_deadline(
             } else if pending_popup_wait.is_none() {
                 let adopted = {
                     let mut rt = runtime_before!(@after result);
-                    if result.ok
-                        && matches!(
-                            step,
-                            BrowserStep::Click { .. } | BrowserStep::ClickIfExists { .. }
-                        )
-                    {
-                        browser_block_in_place(deadline, || {
-                            refact_browser::wait_for_new_tabs(
-                                &mut rt,
-                                &step_tab_ids,
-                                Some(idx),
-                                Duration::from_millis(500),
-                            )
-                        })
-                    } else {
-                        browser_block_in_place(deadline, || {
-                            refact_browser::adopt_new_tabs(&mut rt, Some(idx))
-                        })
-                    }
+                    browser_block_in_place(deadline, || {
+                        adopt_tabs_after_pointer_step(&mut rt, &mut result, &step_tab_ids, idx)
+                    })
                 };
                 new_tabs.extend(adopted);
             }
         }
 
+        if let (Some(activity), Some(tab)) = (activity.as_mut(), current_tab.as_ref()) {
+            activity.enter(tab.get_target_id());
+        }
         {
             let mut rt = runtime_before!(@after result);
             rt.touch();
@@ -5069,12 +6948,20 @@ async fn execute_request_with_runtime_before_deadline(
         all_ok = false;
     }
     mark_unexecuted_steps_skipped(&mut results, request.steps.len());
+    if let (Some(activity), Some(tab)) = (activity.as_mut(), current_tab.as_ref()) {
+        activity.enter(tab.get_target_id());
+    }
 
     if transport_recovery(&results).is_none() {
         let mut rt = runtime_before!();
-        browser_block_in_place(deadline, || refact_browser::adopt_new_tabs(&mut rt, None));
+        let inventory_deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+        browser_block_in_place(inventory_deadline, || {
+            refact_browser::adopt_new_tabs(&mut rt, None)
+        });
         new_tabs.extend(
-            browser_block_in_place(deadline, || rt.list_tab_infos())
+            rt.live_tabs()
+                .iter()
+                .map(|tab| rt.tab_info(tab, tab.get_target_title()))
                 .into_iter()
                 .filter(|tab| !initial_tab_ids.contains(&tab.id)),
         );
@@ -5082,6 +6969,12 @@ async fn execute_request_with_runtime_before_deadline(
     new_tabs.retain(|tab| !initial_tab_ids.contains(&tab.id));
     let mut seen_new_tabs = std::collections::HashSet::new();
     new_tabs.retain(|tab| seen_new_tabs.insert(tab.id.clone()));
+    {
+        let rt = runtime_before!();
+        for tab in &mut new_tabs {
+            hide_user_only_tab(tab, &rt.tab_meta);
+        }
+    }
 
     let active_tab = if transport_recovery(&results).is_some() || recovery_fence.is_some() {
         None
@@ -5092,22 +6985,44 @@ async fn execute_request_with_runtime_before_deadline(
             None => runtime_before!().get_active_tab(),
         }
     };
+    let active_tab = match active_tab {
+        Some(tab) => {
+            let rt = runtime_before!();
+            rt.tab_meta
+                .get(tab.get_target_id())
+                .is_none_or(|meta| meta.check_agent_access(tab.get_target_id()).is_ok())
+                .then_some(tab)
+        }
+        None => None,
+    };
     let tab_id = active_tab
         .as_ref()
         .map(|tab| tab.get_target_id().to_string());
     let page_context_mode = request.page_context_mode();
     let snapshot_store = runtime_before!().get_store();
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(note) = tab_id
+        .as_deref()
+        .and_then(|id| user_zoom_note(&ownership, id))
+    {
+        warnings.push(note);
+    }
+    if shared_chat.is_some() && request.block_service_workers.is_some() {
+        warnings.push(format!("block_service_workers: {SHARED_SETTING_WARNING}"));
+    }
     if runtime_before!().context_state_dirty {
         warnings.push("Managed browser configuration is dirty after a partial apply; the retained snapshot describes the last known-good configuration, not verified live equivalence. Explicitly reapply intended setup or reset before relying on it.".to_string());
     }
+    let pending_report = active_tab
+        .as_deref()
+        .is_some_and(|tab| pointer_navigation.still_pending(tab, &world, &network_monitor));
     let renderer_report = !managed
         || matches!((active_tab.as_ref(), report_work_target.as_ref()), (Some(active), Some(work)) if Arc::ptr_eq(active, work))
         || request
             .page_context
             .is_some_and(|mode| mode.includes_snapshot())
         || report_screenshot_requested(request.attach_screenshot, page_context_mode, false);
-    let report_visibility = if managed && renderer_report {
+    let report_visibility = if managed && renderer_report && !pending_report {
         match admit_target(
             &ownership,
             connection_epoch,
@@ -5129,7 +7044,7 @@ async fn execute_request_with_runtime_before_deadline(
     } else {
         Ok(None)
     };
-    let report_admitted = renderer_report && report_visibility.is_ok();
+    let report_admitted = renderer_report && !pending_report && report_visibility.is_ok();
     if let Err(error) = &report_visibility {
         warnings.push(format!("page context was not captured: {error}"));
     }
@@ -5142,7 +7057,9 @@ async fn execute_request_with_runtime_before_deadline(
             None,
         )
     } else if let Some(tab) = active_tab.as_ref() {
-        let stabilized = browser_block_in_place(deadline, || {
+        let report_deadline =
+            deadline.min(Instant::now() + Duration::from_millis(REPORT_STABILIZATION_TIMEOUT_MS));
+        let stabilized = browser_block_in_place(report_deadline, || {
             wait_for_report_stability(
                 tab,
                 &world,
@@ -5191,7 +7108,10 @@ async fn execute_request_with_runtime_before_deadline(
         };
         (
             Some(url),
-            browser_block_in_place(deadline, || tab.get_title().ok()),
+            browser_block_in_place(
+                deadline.min(Instant::now() + Duration::from_millis(500)),
+                || tab.get_title().ok(),
+            ),
             stabilized,
             screenshot,
             snapshot,
@@ -5212,8 +7132,10 @@ async fn execute_request_with_runtime_before_deadline(
     ) = {
         let mut rt = runtime_before!();
         rt.drain_raw_events();
-        let mut console = rt
-            .flush_report_console()
+        let mut console = tab_id
+            .as_deref()
+            .map(|id| rt.flush_tab_report_console(id))
+            .unwrap_or_default()
             .into_iter()
             .map(mask_console_entry)
             .collect::<Vec<_>>();
@@ -5223,17 +7145,33 @@ async fn execute_request_with_runtime_before_deadline(
             .map(|entry| entry.text.clone())
             .collect();
         console.retain(|entry| entry.level != "page_error");
-        let network = rt.flush_report_network();
+        let network = tab_id
+            .as_deref()
+            .map(|id| rt.flush_tab_report_network(id))
+            .unwrap_or_default();
         let mut websockets = nested_sections.websockets;
-        websockets.extend(rt.websocket_registry.drain_report());
+        if let Some(id) = tab_id.as_deref() {
+            websockets.extend(rt.websocket_registry.drain_report_for(id));
+        }
         let mut dialogs = nested_sections.dialogs;
-        dialogs.extend(rt.dialog_manager.take_reports());
+        if let Some(id) = tab_id.as_deref() {
+            dialogs.extend(rt.dialog_manager.take_reports_for(id));
+        }
         let mut uploads = nested_sections.uploads;
-        uploads.extend(rt.file_chooser_manager.take_uploads());
+        let batch_chat = actor.map(|actor| actor.chat_id.as_str());
+        uploads.extend(
+            rt.file_chooser_manager
+                .end_batch(tab_id.as_deref(), batch_chat),
+        );
         let mut downloads = nested_sections.downloads;
-        downloads.extend(rt.download_monitor.take_report());
+        downloads.extend(
+            rt.download_monitor
+                .take_report_for(tab_id.as_deref(), batch_chat),
+        );
         let active_routes = rt.route_registry.list();
-        routed_requests.extend(rt.route_registry.drain_interceptions());
+        if let Some(id) = tab_id.as_deref() {
+            routed_requests.extend(rt.route_registry.drain_interceptions_for(id));
+        }
         (
             console,
             page_errors,
@@ -5253,10 +7191,15 @@ async fn execute_request_with_runtime_before_deadline(
         snapshot,
     };
     let (session_generation, context) = {
-        let runtime = runtime_before!(@exact);
+        let runtime = if transport_recovery(&results).is_some_and(|recovery| recovery.state_lost) {
+            runtime_before!()
+        } else {
+            runtime_before!(@exact)
+        };
         let context = if !all_ok
             || recovery_fence.is_some()
             || runtime.context_state_dirty
+            || pending_report
             || (managed && !report_admitted)
         {
             None
@@ -5292,6 +7235,10 @@ async fn execute_request_with_runtime_before_deadline(
         intercepted_requests,
         context,
         screenshot,
+        human_activity: activity
+            .as_ref()
+            .map(human_activity_notes)
+            .unwrap_or_default(),
     };
     apply_network_report_mode(&mut report, request.network);
     if !dispatch_epoch_current(&ownership, connection_epoch) {
@@ -5329,6 +7276,9 @@ async fn execute_request_with_runtime_before_deadline(
             ),
             Err(error) => {
                 report.warnings.push(error);
+                if let Some(activity) = activity.as_mut() {
+                    activity.end(report.ok);
+                }
                 return Ok(report);
             }
         };
@@ -5339,6 +7289,9 @@ async fn execute_request_with_runtime_before_deadline(
                 .warnings
                 .push(format!("Reconnect checkpoint unavailable: {error}"));
         }
+    }
+    if let Some(activity) = activity.as_mut() {
+        activity.end(report.ok);
     }
     Ok(report)
 }
@@ -5413,6 +7366,30 @@ async fn validate_upload_path(gcx: Arc<GlobalContext>, path: &str) -> Result<(),
     Ok(())
 }
 
+fn awaited_popup_id(
+    tab_ids: impl IntoIterator<Item = String>,
+    baseline: &std::collections::BTreeSet<String>,
+    tab_meta: &std::collections::HashMap<String, refact_browser::TabMeta>,
+    tab_openers: &std::collections::HashMap<String, TabOpener>,
+    opener: Option<&str>,
+    pinned: bool,
+) -> Option<String> {
+    tab_ids
+        .into_iter()
+        .filter(|id| !baseline.contains(id))
+        .filter(|id| {
+            tab_meta
+                .get(id)
+                .is_none_or(|meta| meta.initiator != refact_browser::shell::events::Initiator::User)
+        })
+        .find(|id| {
+            !pinned
+                || opener.is_some_and(|opener| {
+                    tab_openers.get(id).is_some_and(|tab| tab.tab_id == opener)
+                })
+        })
+}
+
 fn resolve_pending_popup(
     runtime: &mut BrowserRuntime,
     wait: &PendingPopupWait,
@@ -5420,11 +7397,14 @@ fn resolve_pending_popup(
 ) -> Option<TabInfo> {
     loop {
         refact_browser::adopt_new_tabs(runtime, Some(step_index));
-        let popup_id = runtime
-            .list_tab_infos()
-            .into_iter()
-            .find(|tab| !wait.baseline.contains(&tab.id))
-            .map(|tab| tab.id);
+        let popup_id = awaited_popup_id(
+            runtime.list_tab_infos().into_iter().map(|tab| tab.id),
+            &wait.baseline,
+            &runtime.tab_meta,
+            &runtime.tab_openers,
+            None,
+            false,
+        );
         if let Some(tab_id) = popup_id {
             runtime
                 .tab_opened_by_step
@@ -5450,7 +7430,9 @@ pub fn execute_steps_with_runtime(
 ) -> ExecutionReport {
     refact_browser::adopt_new_tabs(runtime, None);
     let start_tab = runtime.get_active_tab();
-    execute_steps_from_tab(runtime, steps, image_policy, start_tab, true, None)
+    let report = execute_steps_from_tab(runtime, steps, image_policy, start_tab, true, None);
+    runtime.file_chooser_manager.disarm();
+    report
 }
 
 /// Runs steps starting on `start_tab`. Without `fallback_after_close`, closing the current
@@ -5476,6 +7458,7 @@ fn execute_steps_from_tab(
     let mut locator_handlers = Vec::new();
     let mut all_ok = true;
     let mut pending_popup_wait: Option<PendingPopupWait> = None;
+    let mut pointer_navigation = BatchPointerNavigation::default();
     let mut pre_step_url: Option<String> = current_tab.as_ref().map(|t| t.get_url());
     let armed_download_waits = steps
         .iter()
@@ -5489,15 +7472,32 @@ fn execute_steps_from_tab(
         .collect::<std::collections::HashMap<_, _>>();
 
     for (idx, step) in steps.iter().enumerate() {
+        let witnessed_before = transport_failures_witnessed_here();
         let step_tab_ids = runtime.known_tab_ids();
-        let mut result = if matches!(step, BrowserStep::Tap { .. })
-            && tap_context_error(&runtime.context_state, runtime.context_state_dirty).is_some()
-        {
-            StepResult::failure(
+        let touch_error = if matches!(step, BrowserStep::Tap { .. }) {
+            let mut context = runtime.context_state.clone();
+            if let Some(device) = current_tab
+                .as_ref()
+                .and_then(|tab| runtime.tab_devices.get(tab.get_target_id()))
+            {
+                context.viewport = Some(device.clone());
+            }
+            tap_context_error(&context, runtime.context_state_dirty)
+        } else {
+            None
+        };
+        let mut result = if let Some(error) = touch_error {
+            StepResult::failure(idx, "Tap configuration incompatible", error)
+        } else if let Some(waited) = current_tab.as_deref().and_then(|tab| {
+            pointer_navigation.before_step(
+                tab,
+                &runtime.world_manager,
+                &runtime.network_monitor,
+                step,
                 idx,
-                "Tap configuration incompatible",
-                tap_context_error(&runtime.context_state, runtime.context_state_dirty).unwrap(),
             )
+        }) {
+            waited
         } else {
             match step {
                 BrowserStep::OpenTab {
@@ -5512,45 +7512,28 @@ fn execute_steps_from_tab(
                         open_tab_for_device(runtime, device).map(|opened| (name, opened))
                     }) {
                     Ok((name, (descriptor, new_tab))) => {
-                        let mut write_tabs = guarded_tabs
-                            .map(<[Arc<Tab>]>::to_vec)
-                            .unwrap_or_else(|| runtime.open_tabs());
-                        if !write_tabs.iter().any(|tab| Arc::ptr_eq(tab, &new_tab)) {
-                            write_tabs.push(new_tab.clone());
+                        let target_id = new_tab.get_target_id().clone();
+                        if runtime.launch_emulation.is_none() {
+                            runtime.launch_emulation =
+                                Some(refact_browser::desktop_launch_emulation());
                         }
-                        let device_label = descriptor.name.clone();
-                        let target_id = new_tab.get_target_id().to_string();
-                        let mut candidate = runtime.context_state.clone();
-                        candidate.viewport = Some(descriptor.viewport.clone());
-                        candidate.user_agent = Some((descriptor.user_agent.clone(), None));
-                        if let Err(error) = apply_context_to_tabs(runtime, &candidate, &write_tabs)
-                        {
-                            runtime.context_state_dirty = true;
-                            let _ = new_tab.close(false);
-                            all_ok = false;
-                            results.push(StepResult::failure(
-                                idx,
-                                "OpenTab configuration partially applied",
-                                error,
-                            ));
-                            break;
-                        }
-                        runtime.context_state = candidate;
-                        if let Err(error) =
-                            crate::integrations::browser_runtime::setup_recording_for_tab(
-                                runtime,
-                                new_tab.clone(),
-                            )
-                        {
-                            let _ = new_tab.close(false);
-                            all_ok = false;
-                            results.push(StepResult::failure(idx, "OpenTab", error));
-                            break;
-                        }
-                        if let Some(name) = name {
-                            runtime.tab_meta.entry(target_id.clone()).or_default().name =
-                                Some(name);
-                        }
+                        let (_, _, device_label) = match prepare_project_tab(
+                            runtime,
+                            new_tab.clone(),
+                            descriptor,
+                            device.is_some(),
+                            name.as_deref(),
+                            None,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(error) => {
+                                let _ = new_tab.close(false);
+                                runtime.select_tab_after_close(&target_id);
+                                all_ok = false;
+                                results.push(StepResult::failure(idx, "OpenTab", error));
+                                break;
+                            }
+                        };
                         let navigation = url.as_ref().map(|url| {
                             run_and_wait_for_navigation(
                                 &new_tab,
@@ -5582,7 +7565,13 @@ fn execute_steps_from_tab(
                     tab: target,
                 } => {
                     let tab = match target {
-                        Some(target) => match resolve_tab(runtime, target) {
+                        Some(target) => match resolve_tab(runtime, target).and_then(|tab| {
+                            let id = tab.get_target_id();
+                            match runtime.tab_meta.get(id) {
+                                Some(meta) => meta.check_agent_access(id).map(|_| tab),
+                                None => Ok(tab),
+                            }
+                        }) {
                             Ok(tab) => tab,
                             Err(error) => {
                                 all_ok = false;
@@ -5653,7 +7642,14 @@ fn execute_steps_from_tab(
                             id,
                         } => runtime.find_tab(id),
                     };
+                    let taken_over = found.as_ref().and_then(|tab| {
+                        let id = tab.get_target_id();
+                        runtime.tab_meta.get(id)?.check_agent_access(id).err()
+                    });
                     match found {
+                        Some(_) if taken_over.is_some() => {
+                            StepResult::failure(idx, "SwitchTab", taken_over.unwrap_or_default())
+                        }
                         Some(found_tab) => {
                             runtime.set_active_tab_target_id(found_tab.get_target_id().to_string());
                             current_tab = Some(found_tab.clone());
@@ -5673,7 +7669,7 @@ fn execute_steps_from_tab(
                     let tab_list = runtime
                         .list_tab_infos()
                         .into_iter()
-                        .map(|tab| serde_json::to_value(tab).unwrap_or_default())
+                        .map(|tab| listed_tab(tab, &runtime.tab_meta))
                         .collect::<Vec<_>>();
                     StepResult::success(idx, format!("Listed {} tabs", tab_list.len()))
                         .with_data(serde_json::json!({"tabs": tab_list}))
@@ -5737,6 +7733,12 @@ fn execute_steps_from_tab(
                 step if is_instrumentation_step(step) => {
                     execute_instrumentation_step(runtime, step, idx)
                 }
+                BrowserStep::SetCpuThrottling {
+                    rate,
+                } => execute_cpu_step(runtime, idx, current_tab.as_deref(), *rate),
+                step if is_clock_step(step) => {
+                    execute_clock_step(runtime, step, idx, current_tab.as_deref())
+                }
                 step if is_context_management_step(step) => {
                     let tabs = runtime.open_tabs();
                     execute_context_management_step(runtime, step, idx, &tabs)
@@ -5761,24 +7763,59 @@ fn execute_steps_from_tab(
                 }
                 BrowserStep::WaitForNetworkIdle {
                     timeout_ms,
-                } => wait_for_network_idle_step(
-                    &runtime.network_monitor,
-                    idx,
-                    clamp_timeout_ms(*timeout_ms),
-                ),
+                } => match &current_tab {
+                    Some(tab) => wait_for_network_idle_step(
+                        &runtime.network_monitor,
+                        tab.get_target_id(),
+                        idx,
+                        clamp_timeout_ms(*timeout_ms),
+                    ),
+                    None => StepResult::failure(idx, "Wait for network idle", "No active tab"),
+                },
+                BrowserStep::WaitForLoadState {
+                    state,
+                    timeout_ms,
+                } => match &current_tab {
+                    Some(tab) => wait_for_load_state(
+                        &runtime.network_monitor,
+                        tab.get_target_id(),
+                        idx,
+                        *state,
+                        clamp_timeout_ms(*timeout_ms),
+                    ),
+                    None => StepResult::failure(idx, "Wait for load state", "No active tab"),
+                },
                 BrowserStep::HandleDialog {
                     accept,
                     prompt_text,
-                } => match runtime.dialog_manager.arm(*accept, prompt_text.clone()) {
-                    Ok(()) => StepResult::success(
-                        idx,
-                        if *accept {
-                            "Armed acceptance for the next dialog"
-                        } else {
-                            "Armed dismissal for the next dialog"
+                } => match resolve_open_dialog(
+                    runtime,
+                    current_tab.as_deref(),
+                    *accept,
+                    prompt_text.as_ref(),
+                    idx,
+                ) {
+                    Some(resolved) => resolved,
+                    None => match current_tab.as_deref().map_or_else(
+                        || runtime.dialog_manager.arm(*accept, prompt_text.clone()),
+                        |tab| {
+                            runtime.dialog_manager.arm_for(
+                                tab.get_target_id(),
+                                *accept,
+                                prompt_text.clone(),
+                            )
                         },
-                    ),
-                    Err(error) => StepResult::failure(idx, "HandleDialog", error),
+                    ) {
+                        Ok(()) => StepResult::success(
+                            idx,
+                            if *accept {
+                                "Armed acceptance for the next dialog"
+                            } else {
+                                "Armed dismissal for the next dialog"
+                            },
+                        ),
+                        Err(error) => StepResult::failure(idx, "HandleDialog", error),
+                    },
                 },
                 BrowserStep::ExpectFileChooser {
                     paths,
@@ -5792,10 +7829,13 @@ fn execute_steps_from_tab(
                         ));
                         break;
                     };
-                    match runtime.file_chooser_manager.arm(paths).and_then(|_| {
-                        tab.set_file_chooser_dialog_interception(true, None)
-                            .map_err(|error| error.to_string())
-                    }) {
+                    match runtime
+                        .file_chooser_manager
+                        .arm(tab.get_target_id(), paths)
+                        .and_then(|_| {
+                            tab.set_file_chooser_dialog_interception(true, None)
+                                .map_err(|error| error.to_string())
+                        }) {
                         Ok(()) => StepResult::success(idx, "Armed the next file chooser"),
                         Err(error) => {
                             runtime.file_chooser_manager.disarm();
@@ -5843,10 +7883,17 @@ fn execute_steps_from_tab(
                     id,
                     offset,
                     limit,
-                } => read_artifact_step(runtime, idx, id, *offset, *limit),
+                    encoding,
+                } => read_artifact_step(runtime, idx, id, *offset, *limit, encoding.is_some()),
                 BrowserStep::TabLog => {
                     runtime.drain_raw_events();
-                    tab_log_from_buffer(idx, &runtime.console_buffer)
+                    tab_log_from_buffer(
+                        idx,
+                        current_tab
+                            .as_deref()
+                            .into_iter()
+                            .flat_map(|tab| runtime.tab_console(tab.get_target_id())),
+                    )
                 }
                 BrowserStep::AddInitScript {
                     ..
@@ -5881,9 +7928,10 @@ fn execute_steps_from_tab(
                             if result.ok {
                                 let completed = runtime.file_chooser_manager.complete(
                                     tab,
+                                    None,
                                     Duration::from_millis(settings.timing.default_wait_timeout_ms),
                                 );
-                                let _ = tab.set_file_chooser_dialog_interception(false, None);
+                                let _ = refact_browser::shell::chooser::release_interception(tab);
                                 result = match completed {
                                     Ok(upload) => {
                                         let mut completed = StepResult::success(
@@ -5906,13 +7954,17 @@ fn execute_steps_from_tab(
                                 };
                             } else {
                                 runtime.file_chooser_manager.disarm();
-                                let _ = tab.set_file_chooser_dialog_interception(false, None);
+                                let _ = refact_browser::shell::chooser::release_interception(tab);
                             }
                         }
                         if result.ok && matches!(other, BrowserStep::SetInputFiles { .. }) {
                             if let Some(data) = result.data.clone() {
                                 if let Ok(upload) = serde_json::from_value(data) {
-                                    runtime.file_chooser_manager.record(upload);
+                                    runtime.file_chooser_manager.record_for(
+                                        tab.get_target_id(),
+                                        None,
+                                        upload,
+                                    );
                                 }
                             }
                         }
@@ -5935,6 +7987,7 @@ fn execute_steps_from_tab(
             }
         };
 
+        pointer_navigation.record(current_tab.as_deref(), step, &result);
         let resolves_popup_wait = pending_popup_wait.is_some()
             && !matches!(step, BrowserStep::WaitForPopup { .. })
             && !is_tab_management_step(step);
@@ -5957,28 +8010,31 @@ fn execute_steps_from_tab(
             }
         }
 
+        attribute_transport_markers(
+            &mut result,
+            transport_failures_witnessed_here() != witnessed_before,
+            current_tab
+                .as_ref()
+                .is_some_and(|tab| tab.is_transport_open()),
+        );
         if step_failure_is_fatal(step, &mut result) {
             all_ok = false;
+            if result.outcome.as_deref() == Some("effect_unknown")
+                && !step_hit_dead_transport(&result)
+            {
+                instruct_unknown_effect(&mut result, current_tab.as_deref());
+            }
             results.push(result);
             break;
         }
         pre_step_url = current_tab.as_ref().map(|t| t.get_url());
         if !resolves_popup_wait && pending_popup_wait.is_none() {
-            if result.ok
-                && matches!(
-                    step,
-                    BrowserStep::Click { .. } | BrowserStep::ClickIfExists { .. }
-                )
-            {
-                new_tabs.extend(refact_browser::wait_for_new_tabs(
-                    runtime,
-                    &step_tab_ids,
-                    Some(idx),
-                    Duration::from_millis(500),
-                ));
-            } else {
-                new_tabs.extend(refact_browser::adopt_new_tabs(runtime, Some(idx)));
-            }
+            new_tabs.extend(adopt_tabs_after_pointer_step(
+                runtime,
+                &mut result,
+                &step_tab_ids,
+                idx,
+            ));
         }
         results.push(result);
         if !all_ok {
@@ -5995,7 +8051,17 @@ fn execute_steps_from_tab(
     mark_unexecuted_steps_skipped(&mut results, steps.len());
 
     let (url, title) = match &current_tab {
-        Some(tab) if !runtime.ownership.render_on_demand() => {
+        Some(tab)
+            if !runtime.ownership.render_on_demand()
+                && !pointer_navigation.still_pending(
+                    tab,
+                    &runtime.world_manager,
+                    &runtime.network_monitor,
+                ) =>
+        {
+            let _cap = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+                Instant::now() + Duration::from_millis(500),
+            );
             (Some(tab.get_url()), tab.get_title().ok())
         }
         Some(tab) => (Some(tab.get_url()), None),
@@ -6004,15 +8070,32 @@ fn execute_steps_from_tab(
     let tab_id = current_tab
         .as_ref()
         .map(|tab| tab.get_target_id().to_string());
-    let dialogs = runtime.dialog_manager.take_reports();
-    let uploads = runtime.file_chooser_manager.take_uploads();
-    let downloads = runtime.download_monitor.take_report();
+    let dialogs = tab_id
+        .as_deref()
+        .map(|id| runtime.dialog_manager.take_reports_for(id))
+        .unwrap_or_default();
+    let uploads = runtime
+        .file_chooser_manager
+        .take_uploads_for(tab_id.as_deref(), None);
+    let downloads = runtime
+        .download_monitor
+        .take_report_for(tab_id.as_deref(), None);
+    let (websockets, intercepted_requests) = tab_id
+        .as_deref()
+        .map(|id| {
+            (
+                runtime.websocket_registry.drain_report_for(id),
+                runtime.route_registry.drain_interceptions_for(id),
+            )
+        })
+        .unwrap_or_default();
     refact_browser::adopt_new_tabs(runtime, None);
     new_tabs.extend(
         runtime
-            .list_tab_infos()
-            .into_iter()
-            .filter(|tab| !initial_tab_ids.contains(&tab.id)),
+            .live_tabs()
+            .iter()
+            .filter(|tab| !initial_tab_ids.contains(tab.get_target_id()))
+            .map(|tab| runtime.tab_info(tab, tab.get_target_title())),
     );
     new_tabs.retain(|tab| !initial_tab_ids.contains(&tab.id));
     let mut seen_new_tabs = std::collections::HashSet::new();
@@ -6032,7 +8115,7 @@ fn execute_steps_from_tab(
         page_errors: vec![],
         network: vec![],
         network_summary: vec![],
-        websockets: runtime.websocket_registry.drain_report(),
+        websockets,
         locator_handlers,
         dialogs,
         uploads,
@@ -6040,13 +8123,14 @@ fn execute_steps_from_tab(
         new_tabs,
         tab_id,
         active_routes: runtime.route_registry.list(),
-        intercepted_requests: runtime.route_registry.drain_interceptions(),
+        intercepted_requests,
         context: if runtime.ownership.render_on_demand() {
             None
         } else {
             Some(context_summary(runtime))
         },
         screenshot: None,
+        human_activity: Vec::new(),
     }
 }
 
@@ -6093,6 +8177,7 @@ fn read_artifact_step(
     id: &str,
     offset: Option<u64>,
     limit: Option<u64>,
+    binary: bool,
 ) -> StepResult {
     let offset = match usize::try_from(offset.unwrap_or(0)) {
         Ok(value) => value,
@@ -6100,18 +8185,29 @@ fn read_artifact_step(
             return StepResult::failure(idx, "Read browser artifact", "Invalid artifact offset");
         }
     };
-    let limit = limit.unwrap_or(8192).clamp(1, 32768) as usize;
-    match runtime
-        .get_store()
-        .and_then(|store| store.read_report(id, offset, limit))
-    {
+    let limit = limit
+        .unwrap_or(8192)
+        .clamp(1, refact_browser::artifact_store::MAX_REPORT_CHUNK as u64) as usize;
+    match runtime.get_store().and_then(|store| {
+        if binary {
+            store.read_bytes(id, offset, limit)
+        } else {
+            store.read_report(id, offset, limit).map(|chunk| {
+                refact_browser::artifact_store::ArtifactBytes {
+                    content: chunk.content.into_bytes(),
+                    total_bytes: chunk.total_bytes,
+                    next_offset: chunk.next_offset,
+                }
+            })
+        }
+    }) {
         Ok(chunk) => {
             let mut result =
                 StepResult::success(idx, "Read browser artifact").with_data(serde_json::json!({
                     "id": id,
                     "content_base64": base64::Engine::encode(
                         &base64::engine::general_purpose::STANDARD,
-                        chunk.content.as_bytes(),
+                        &chunk.content,
                     ),
                     "encoding": "base64",
                     "total_bytes": chunk.total_bytes,
@@ -6132,6 +8228,7 @@ fn step_requires_session_ack(step: &BrowserStep) -> bool {
             | BrowserStep::ReadArtifact { .. }
             | BrowserStep::ListDevices { .. }
             | BrowserStep::SetViewport { .. }
+            | BrowserStep::ClearViewport
             | BrowserStep::EmulateMedia { .. }
             | BrowserStep::SetLocale { .. }
             | BrowserStep::SetTimezone { .. }
@@ -6139,7 +8236,6 @@ fn step_requires_session_ack(step: &BrowserStep) -> bool {
             | BrowserStep::SetGeolocation { .. }
             | BrowserStep::SetOffline { .. }
             | BrowserStep::SetNetworkConditions { .. }
-            | BrowserStep::SetCpuThrottling { .. }
             | BrowserStep::EmulateDevice { .. }
             | BrowserStep::SetExtraHttpHeaders { .. }
     )
@@ -6168,17 +8264,29 @@ fn execute_runtime_network_step(
         } => step_set_content(tab, world, network_monitor, idx, html, *wait_until),
         BrowserStep::WaitForNetworkIdle {
             timeout_ms,
-        } => wait_for_network_idle_step(network_monitor, idx, clamp_timeout_ms(*timeout_ms)),
+        } => wait_for_network_idle_step(
+            network_monitor,
+            tab.get_target_id(),
+            idx,
+            clamp_timeout_ms(*timeout_ms),
+        ),
         BrowserStep::WaitForLoadState {
             state,
             timeout_ms,
-        } => wait_for_load_state(network_monitor, idx, *state, clamp_timeout_ms(*timeout_ms)),
+        } => wait_for_load_state(
+            network_monitor,
+            tab.get_target_id(),
+            idx,
+            *state,
+            clamp_timeout_ms(*timeout_ms),
+        ),
         BrowserStep::WaitForRequest {
             pattern,
             method,
             timeout_ms,
         } => wait_for_network_entry(
             network_monitor,
+            tab.get_target_id(),
             idx,
             pattern,
             &NetworkWaitFilters {
@@ -6196,6 +8304,7 @@ fn execute_runtime_network_step(
             timeout_ms,
         } => wait_for_network_entry(
             network_monitor,
+            tab.get_target_id(),
             idx,
             pattern,
             &NetworkWaitFilters {
@@ -6222,6 +8331,7 @@ fn execute_runtime_network_step(
 
 fn wait_for_load_state(
     monitor: &NetworkMonitorHandle,
+    target: &str,
     idx: usize,
     state: BrowserLoadState,
     timeout_ms: u64,
@@ -6233,6 +8343,7 @@ fn wait_for_load_state(
     };
     wait_for_load_state_labelled(
         monitor,
+        target,
         idx,
         state,
         timeout_ms,
@@ -6242,11 +8353,13 @@ fn wait_for_load_state(
 
 fn wait_for_network_idle_step(
     monitor: &NetworkMonitorHandle,
+    target: &str,
     idx: usize,
     timeout_ms: u64,
 ) -> StepResult {
     wait_for_load_state_labelled(
         monitor,
+        target,
         idx,
         BrowserLoadState::Networkidle,
         timeout_ms,
@@ -6256,6 +8369,7 @@ fn wait_for_network_idle_step(
 
 fn wait_for_load_state_labelled(
     monitor: &NetworkMonitorHandle,
+    target: &str,
     idx: usize,
     state: BrowserLoadState,
     timeout_ms: u64,
@@ -6266,19 +8380,27 @@ fn wait_for_load_state_labelled(
         BrowserLoadState::Load => "load",
         BrowserLoadState::Networkidle => "networkidle",
     };
-    let monitor_state = match state {
-        BrowserLoadState::Domcontentloaded => NetworkLoadState::Domcontentloaded,
-        BrowserLoadState::Load => NetworkLoadState::Load,
-        BrowserLoadState::Networkidle => NetworkLoadState::Networkidle,
-    };
-    match monitor.wait_for_load_state(monitor_state, Duration::from_millis(timeout_ms)) {
+    match monitor.wait_for_load_state(
+        target,
+        monitor_load_state(state),
+        Duration::from_millis(timeout_ms),
+    ) {
         Ok(()) => StepResult::success(idx, format!("Reached load state {state_name}")),
         Err(error) => StepResult::failure(idx, summary, error),
     }
 }
 
+fn monitor_load_state(state: BrowserLoadState) -> NetworkLoadState {
+    match state {
+        BrowserLoadState::Domcontentloaded => NetworkLoadState::Domcontentloaded,
+        BrowserLoadState::Load => NetworkLoadState::Load,
+        BrowserLoadState::Networkidle => NetworkLoadState::Networkidle,
+    }
+}
+
 fn wait_for_network_entry(
     monitor: &NetworkMonitorHandle,
+    target: &str,
     idx: usize,
     pattern: &UrlPattern,
     filters: &NetworkWaitFilters,
@@ -6297,11 +8419,14 @@ fn wait_for_network_entry(
         Ok(matcher) => matcher,
         Err(error) => return StepResult::failure(idx, "Invalid URL pattern", error),
     };
-    let result = if response {
-        monitor.wait_for_response(&matcher, filters, cursor, Duration::from_millis(timeout_ms))
-    } else {
-        monitor.wait_for_request(&matcher, filters, cursor, Duration::from_millis(timeout_ms))
-    };
+    let result = monitor.wait_for_tab_entry(
+        target,
+        &matcher,
+        filters,
+        cursor,
+        Duration::from_millis(timeout_ms),
+        response,
+    );
     match result {
         Ok(entry) => {
             let kind = if response { "response" } else { "request" };
@@ -6417,6 +8542,26 @@ fn perform_locator_handlers_checkpoint(
     image_policy: &ImagePolicy,
     deadline: Instant,
 ) -> Result<(), String> {
+    perform_locator_handlers_checkpoint_excluding(
+        tab,
+        world,
+        handlers,
+        firings,
+        image_policy,
+        deadline,
+        None,
+    )
+}
+
+fn perform_locator_handlers_checkpoint_excluding(
+    tab: &Tab,
+    world: &WorldManager,
+    handlers: &Arc<Mutex<LocatorHandlerRegistry>>,
+    firings: &mut Vec<LocatorHandlerFiring>,
+    image_policy: &ImagePolicy,
+    deadline: Instant,
+    explicit_target: Option<&BrowserLocator>,
+) -> Result<(), String> {
     let handler_names = {
         let registry = handlers
             .lock()
@@ -6451,6 +8596,11 @@ fn perform_locator_handlers_checkpoint(
             } => continue,
             LocatorHandlerProbe::Visible => {}
         }
+        if explicit_target
+            .is_some_and(|locator| handler_targets_explicit_element(tab, world, &handler, locator))
+        {
+            continue;
+        }
         let lease = {
             handlers
                 .lock()
@@ -6482,6 +8632,46 @@ fn perform_locator_handlers_checkpoint(
         result?;
     }
     Ok(())
+}
+
+fn handler_targets_explicit_element(
+    tab: &Tab,
+    world: &WorldManager,
+    handler: &LocatorHandler,
+    locator: &BrowserLocator,
+) -> bool {
+    let relevant = matches!(
+        handler.operation,
+        LocatorHandlerOperation::DismissOverlays
+            | LocatorHandlerOperation::Action(LocatorHandlerAction::Click)
+    );
+    if !relevant {
+        return false;
+    }
+    let Ok(target) = resolve_scoped_element(tab, world, locator) else {
+        return false;
+    };
+    match &handler.operation {
+        LocatorHandlerOperation::Action(LocatorHandlerAction::Click) => {
+            let Ok(dismiss) = resolve_scoped_element(tab, world, &handler.locator) else {
+                return false;
+            };
+            target.handle.frame_id == dismiss.handle.frame_id
+                && target.handle.backend_node_id.is_some()
+                && target.handle.backend_node_id == dismiss.handle.backend_node_id
+        }
+        LocatorHandlerOperation::DismissOverlays => world
+            .call_function_on(
+                tab,
+                &target.handle,
+                &browser_locators::js_is_overlay_dismiss_target(),
+                Vec::new(),
+            )
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn probe_locator_handler(
@@ -6746,7 +8936,7 @@ fn execute_single_step(
         BrowserStep::Navigate {
             url,
             timeout_ms,
-        } => step_navigate(tab, idx, url, clamp_timeout_ms(*timeout_ms)),
+        } => step_navigate(tab, idx, url, *timeout_ms),
         BrowserStep::Reload => step_nav_js(tab, idx, "location.reload()", "Reloaded page"),
         BrowserStep::GoBack => step_nav_js(tab, idx, "history.back()", "Navigated back"),
         BrowserStep::GoForward => step_nav_js(tab, idx, "history.forward()", "Navigated forward"),
@@ -6834,6 +9024,7 @@ fn execute_single_step(
         | BrowserStep::SetViewport {
             ..
         }
+        | BrowserStep::ClearViewport
         | BrowserStep::SetWindowBounds {
             ..
         }
@@ -7550,7 +9741,7 @@ fn execute_single_step(
         } => StepResult::failure(
             idx,
             "Browser clock",
-            "Clock steps are session-scoped and run only from a browser request batch",
+            "Clock steps require a tab in a browser runtime",
         ),
     }
 }
@@ -7591,14 +9782,14 @@ fn step_expect(
     if let Err(error) = matcher.validate() {
         return StepResult::failure(idx, format!("Expect {label}"), error);
     }
-    evaluate_expectation(
-        idx,
-        matcher,
-        Duration::from_millis(clamp_timeout_ms(Some(timeout_ms))),
-        soft,
-        negate,
-        || sample_expectation(tab, world, locator, matcher),
-    )
+    let timeout = Duration::from_millis(clamp_timeout_ms(Some(timeout_ms)));
+    let deadline = Instant::now() + timeout;
+    let busy_before = busy_page_calls_witnessed_here();
+    let mut step = evaluate_expectation(idx, matcher, timeout, soft, negate, || {
+        sample_expectation(tab, world, locator, matcher, deadline)
+    });
+    mark_busy_page_unknown(&mut step, busy_before);
+    step
 }
 
 fn evaluate_expectation(
@@ -7669,8 +9860,8 @@ fn evaluate_expectation(
         let message = format!(
             "Expected {}{} but received {}{}",
             if negate { "not " } else { "" },
-            json_for_message(&expected),
-            json_for_message(&received),
+            page_json_for_message(&expected),
+            page_json_for_message(&received),
             terminal_error
                 .as_deref()
                 .map(|error| format!(" ({error})"))
@@ -7706,7 +9897,7 @@ fn page_poll_js(expression: &str) -> String {
 
 fn element_poll_js(expression: &str) -> String {
     format!(
-        "function() {{ const {POLL_VALUE_BINDING} = ({expression}); return typeof {POLL_VALUE_BINDING} === 'function' ? {POLL_VALUE_BINDING}(this) : {POLL_VALUE_BINDING}; }}"
+        "function(__refact_receiver) {{ const {POLL_VALUE_BINDING} = ({expression}); return typeof {POLL_VALUE_BINDING} === 'function' ? {POLL_VALUE_BINDING}(__refact_receiver) : {POLL_VALUE_BINDING}; }}"
     )
 }
 
@@ -7719,9 +9910,10 @@ fn js_exception_message(exception: &Runtime::ExceptionDetails) -> String {
         .to_string()
 }
 
-fn evaluate_page_poll(tab: &Tab, expression: &str) -> Result<Value, String> {
-    let evaluated = tab
-        .call_method(Runtime::Evaluate {
+fn evaluate_page_poll(tab: &Tab, expression: &str, deadline: Instant) -> Result<Value, String> {
+    let js_timeout = js_timeout_before(deadline);
+    let evaluated = match page_call_before(tab, deadline, Some(js_timeout), || {
+        tab.call_method(Runtime::Evaluate {
             expression: page_poll_js(expression),
             object_group: None,
             include_command_line_api: None,
@@ -7732,16 +9924,24 @@ fn evaluate_page_poll(tab: &Tab, expression: &str) -> Result<Value, String> {
             user_gesture: None,
             await_promise: Some(true),
             throw_on_side_effect: None,
-            timeout: None,
+            timeout: Some(js_timeout.as_millis() as f64),
             disable_breaks: None,
             repl_mode: None,
             allow_unsafe_eval_blocked_by_csp: None,
             unique_context_id: None,
             serialization_options: None,
         })
-        .map_err(|error| format!("JS evaluation failed: {error}"))?;
+    }) {
+        Ok(evaluated) => evaluated,
+        Err(PageCallError::NotSent) => return Err(PAGE_CALL_NOT_SENT.to_string()),
+        Err(PageCallError::Unfinished {
+            page_responsive,
+        }) => return Err(unfinished_page_call_text(page_responsive)),
+        Err(PageCallError::Terminated) => return Err(TERMINATED_PAGE_CALL_TEXT.to_string()),
+        Err(PageCallError::Failed(error)) => return Err(format!("JS evaluation failed: {error}")),
+    };
     if let Some(exception) = evaluated.exception_details {
-        return Err(js_exception_message(&exception));
+        return Err(page_error_text(&js_exception_message(&exception)));
     }
     Ok(evaluated.result.value.unwrap_or(Value::Null))
 }
@@ -7751,9 +9951,10 @@ fn sample_poll_expression(
     world: &WorldManager,
     expression: &str,
     locator: Option<&BrowserLocator>,
+    deadline: Instant,
 ) -> Result<Value, String> {
     let Some(locator) = locator else {
-        return evaluate_page_poll(tab, expression);
+        return evaluate_page_poll(tab, expression, deadline);
     };
     let handles = match resolve_locator_handles(tab, world, locator) {
         Ok(handles) => handles,
@@ -7764,14 +9965,443 @@ fn sample_poll_expression(
         return Ok(Value::Null);
     };
     let handle = world.wrap_scoped(tab, handle);
-    let value = world.call_function_on(tab, &handle, &element_poll_js(expression), Vec::new());
-    match value {
-        Ok(value) => Ok(value),
-        Err(refact_browser::HandleError::Invalidated {
-            ..
-        }) => Ok(Value::Null),
-        Err(error) => Err(error.to_string()),
+    Ok(call_element_in_main_world(
+        tab,
+        &handle,
+        &element_poll_js(expression),
+        Vec::new(),
+        true,
+        deadline,
+    )?
+    .unwrap_or(Value::Null))
+}
+
+enum PageCallError {
+    NotSent,
+    Unfinished { page_responsive: bool },
+    Terminated,
+    Failed(String),
+}
+
+const PAGE_CALL_NOT_SENT: &str = "the step deadline passed before the page was asked";
+
+const TERMINATED_PAGE_CALL_TEXT: &str =
+    "the page script was still running at the step deadline and was terminated";
+
+/// Runs one call into page JavaScript that must not outlive `deadline`. Nothing is terminated
+/// from here: an overrunning script of ours is stopped by the `js_timeout` Chrome enforces on
+/// the call itself, and a page still busy at the deadline may be running a script that is not
+/// ours, so the call is reported unfinished and left alone.
+fn page_call_before<T, E>(
+    tab: &Tab,
+    deadline: Instant,
+    js_timeout: Option<Duration>,
+    call: impl FnOnce() -> Result<T, E>,
+) -> Result<T, PageCallError>
+where
+    E: AsRef<dyn std::error::Error + Send + Sync + 'static> + std::fmt::Display,
+{
+    let ours_first = local_deadline_fires_first(deadline);
+    let started = Instant::now();
+    let result = {
+        let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::local(deadline);
+        call()
+    };
+    result.map_err(
+        |error| match local_command_timeout(error.as_ref(), ours_first) {
+            Some(timeout) if !timeout.effect_unknown => PageCallError::NotSent,
+            Some(_) => {
+                let page_responsive = page_is_responsive(tab);
+                if !page_responsive {
+                    note_busy_page_call();
+                }
+                PageCallError::Unfinished {
+                    page_responsive,
+                }
+            }
+            None => match js_timeout {
+                Some(limit) if ended_by_js_timeout(error.as_ref(), started.elapsed(), limit) => {
+                    PageCallError::Terminated
+                }
+                _ => PageCallError::Failed(error.to_string()),
+            },
+        },
+    )
+}
+
+const PAGE_BUSY_PROBE: Duration = Duration::from_millis(300);
+const PAGE_RESPONSIVE_SLACK: Duration = Duration::from_millis(50);
+
+thread_local! {
+    static BUSY_PAGE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn busy_page_calls_witnessed_here() -> u64 {
+    BUSY_PAGE_CALLS.with(std::cell::Cell::get)
+}
+
+fn note_busy_page_call() {
+    BUSY_PAGE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+}
+
+fn forget_busy_page_calls_since(mark: u64) {
+    BUSY_PAGE_CALLS.with(|calls| calls.set(mark));
+}
+
+/// A step that failed while a page call ended on a busy page may still run that call later.
+fn mark_busy_page_unknown(step: &mut StepResult, busy_calls_before: u64) {
+    if !step.ok && busy_page_calls_witnessed_here() != busy_calls_before {
+        step.outcome = Some("effect_unknown".to_string());
     }
+}
+
+/// The browser process answers `Target.getTargetInfo` while a page's main thread is blocked, so
+/// a page is busy when `Runtime.evaluate` trails that reference by more than the slack. A fixed
+/// latency limit alone would read a loaded machine as a busy page.
+fn probe_shows_busy_page(page_answered_in: Option<Duration>, reference: Duration) -> bool {
+    page_answered_in.is_none_or(|latency| latency > reference + PAGE_RESPONSIVE_SLACK)
+}
+
+fn page_is_responsive(tab: &Tab) -> bool {
+    let reference = {
+        let _probe = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+            Instant::now() + PAGE_BUSY_PROBE,
+        );
+        let started = Instant::now();
+        let _ = tab.get_target_info();
+        started.elapsed()
+    };
+    let page_answered_in = {
+        let _probe = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+            Instant::now() + PAGE_BUSY_PROBE,
+        );
+        let started = Instant::now();
+        tab.evaluate("0", false).is_ok().then(|| started.elapsed())
+    };
+    !probe_shows_busy_page(page_answered_in, reference)
+}
+
+const JS_TIMEOUT_MARGIN: Duration = Duration::from_millis(300);
+
+/// The script timeout for a call that must be answered by `deadline`. It stays short of the
+/// deadline so Chrome stops an overrunning script of ours before our own deadline fires.
+fn js_timeout_before(deadline: Instant) -> Duration {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    remaining
+        .saturating_sub(JS_TIMEOUT_MARGIN)
+        .max(remaining / 2)
+        .max(Duration::from_millis(1))
+}
+
+/// Chrome reports the script timeout it enforced as a bare -32603 when the call awaits a
+/// promise and as -32000 "Execution was terminated" otherwise, so either only counts once the
+/// timeout has elapsed.
+fn ended_by_js_timeout(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    elapsed: Duration,
+    limit: Duration,
+) -> bool {
+    elapsed >= limit
+        && error
+            .downcast_ref::<headless_chrome::types::RemoteError>()
+            .is_some_and(|remote| {
+                remote.code == -32603
+                    || (remote.code == -32000
+                        && remote.message.contains("Execution was terminated"))
+            })
+}
+
+fn unfinished_page_call_text(page_responsive: bool) -> String {
+    if page_responsive {
+        "the page did not answer before the step deadline; a promise it returned may still be pending"
+            .to_string()
+    } else {
+        "the page was busy running its own script and did not answer before the step deadline; the call may still run when the page is free"
+            .to_string()
+    }
+}
+
+const STAGE_FUNCTION: &str = "function(slot) { (function() { return this; })()[slot] = this; }";
+const UNSTAGE_FUNCTION: &str = "function(slot) { delete (function() { return this; })()[slot]; }";
+
+struct StagedCall<'a> {
+    object_id: String,
+    function_declaration: &'a str,
+    arguments: &'a [Value],
+    await_promise: bool,
+    return_by_value: bool,
+    generate_preview: bool,
+    silent: bool,
+}
+
+/// Chrome names the execution context in the middle of a remote object id
+/// (`<debugger>.<context>.<id>`; older builds used `{"injectedScriptId":..,"id":..}`).
+fn remote_object_context(object_id: &str) -> Option<Runtime::ExecutionContextId> {
+    if let Ok(Value::Object(legacy)) = serde_json::from_str::<Value>(object_id) {
+        return legacy.get("injectedScriptId")?.as_u64()?.try_into().ok();
+    }
+    match object_id.split('.').collect::<Vec<_>>().as_slice() {
+        [_, context, _] => context.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The receiver is parked in a global under a random name and taken out again by the wrapper
+/// before the function runs. Nothing the page can replace takes part. The global object comes
+/// from the sloppy-mode `this` of a plain call, not from `globalThis` or `window`, which are
+/// writable properties of it. The slot is written by plain assignment, not through
+/// `Object.defineProperty` or `Reflect.defineProperty`. The receiver is a parameter, not applied
+/// through `Function.prototype.apply`, and every argument is a JSON literal, not parsed with
+/// `JSON.parse`. The function text is an argument of the wrapper, not part of its body, so it
+/// cannot see the wrapper's bindings.
+fn staged_call_expression(
+    slot: &str,
+    function_declaration: &str,
+    argument_literals: &str,
+) -> String {
+    let slot = Value::String(slot.to_owned());
+    format!(
+        "(function(__refact_fn, __refact_slot) {{ const __refact_global = this; const __refact_target = __refact_global[__refact_slot]; delete __refact_global[__refact_slot]; if (__refact_target === undefined) throw new Error('the staged call target is gone'); return __refact_fn(__refact_target{argument_literals}); }})(({function_declaration}), {slot})"
+    )
+}
+
+/// Arguments are written into the call as JSON literals. A string, number, boolean or null is
+/// the same value there. An object or array is not (`{"__proto__": ..}` sets the prototype
+/// instead of an own key), so those are refused rather than delivered altered.
+fn staged_argument_literals(arguments: &[Value]) -> Result<String, String> {
+    arguments
+        .iter()
+        .try_fold(String::new(), |mut literals, argument| match argument {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                literals.push_str(", ");
+                literals.push_str(&argument.to_string());
+                Ok(literals)
+            }
+            Value::Array(_) | Value::Object(_) => Err(format!(
+                "staged call arguments must be strings, numbers, booleans or null, not {argument}"
+            )),
+        })
+}
+
+fn staged_evaluate(
+    slot: &str,
+    context_id: Runtime::ExecutionContextId,
+    call: &StagedCall<'_>,
+    argument_literals: &str,
+    js_timeout: Duration,
+) -> Runtime::Evaluate {
+    Runtime::Evaluate {
+        expression: staged_call_expression(slot, call.function_declaration, argument_literals),
+        object_group: None,
+        include_command_line_api: Some(false),
+        silent: Some(call.silent),
+        context_id: Some(context_id),
+        return_by_value: Some(call.return_by_value),
+        generate_preview: Some(call.generate_preview),
+        user_gesture: Some(false),
+        await_promise: Some(call.await_promise),
+        throw_on_side_effect: None,
+        timeout: Some(js_timeout.as_millis() as f64),
+        disable_breaks: None,
+        repl_mode: None,
+        allow_unsafe_eval_blocked_by_csp: None,
+        unique_context_id: None,
+        serialization_options: None,
+    }
+}
+
+/// Staging only parks the receiver in the page. The predicate was never sent, so a page that was
+/// busy for that long leaves the step's effect known and a retry safe.
+fn staging_failed(error: PageCallError, busy_before: u64) -> PageCallError {
+    forget_busy_page_calls_since(busy_before);
+    match error {
+        PageCallError::Unfinished {
+            ..
+        } => PageCallError::NotSent,
+        other => other,
+    }
+}
+
+/// `Runtime.callFunctionOn` takes no script timeout, and `Runtime.terminateExecution` cannot
+/// tell our script from the page's. The receiver is staged in its own context and the call runs
+/// inside `Runtime.evaluate`, whose `timeout` Chrome applies to that script alone.
+fn call_staged_before(
+    tab: &Tab,
+    call: StagedCall<'_>,
+    deadline: Instant,
+) -> Result<Runtime::EvaluateReturnObject, PageCallError> {
+    let context_id = remote_object_context(&call.object_id).ok_or_else(|| {
+        PageCallError::Failed(format!(
+            "cannot tell which execution context holds object {}",
+            call.object_id
+        ))
+    })?;
+    let argument_literals =
+        staged_argument_literals(call.arguments).map_err(PageCallError::Failed)?;
+    let slot = format!("__refact_staged_{}", uuid::Uuid::new_v4().simple());
+    let on_receiver = |function: &str| Runtime::CallFunctionOn {
+        function_declaration: function.to_string(),
+        object_id: Some(call.object_id.clone()),
+        arguments: Some(vec![Runtime::CallArgument {
+            value: Some(Value::String(slot.clone())),
+            unserializable_value: None,
+            object_id: None,
+        }]),
+        silent: Some(true),
+        return_by_value: Some(true),
+        generate_preview: None,
+        user_gesture: Some(false),
+        await_promise: Some(false),
+        execution_context_id: None,
+        object_group: None,
+        throw_on_side_effect: None,
+        unique_context_id: None,
+        serialization_options: None,
+    };
+    let unstage = || {
+        let _cleanup = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+            Instant::now() + PAGE_BUSY_PROBE,
+        );
+        let _ = tab.call_method(on_receiver(UNSTAGE_FUNCTION));
+    };
+    let busy_before = busy_page_calls_witnessed_here();
+    match page_call_before(tab, deadline, None, || {
+        tab.call_method(on_receiver(STAGE_FUNCTION))
+    }) {
+        Ok(staged) => {
+            if let Some(exception) = staged.exception_details {
+                unstage();
+                return Err(PageCallError::Failed(format!(
+                    "could not stage the call: {}",
+                    page_error_text(&js_exception_message(&exception))
+                )));
+            }
+        }
+        Err(error) => {
+            unstage();
+            return Err(staging_failed(error, busy_before));
+        }
+    }
+    let js_timeout = js_timeout_before(deadline);
+    let called = page_call_before(tab, deadline, Some(js_timeout), || {
+        tab.call_method(staged_evaluate(
+            &slot,
+            context_id,
+            &call,
+            &argument_literals,
+            js_timeout,
+        ))
+    });
+    if !matches!(&called, Ok(result) if result.exception_details.is_none()) {
+        unstage();
+    }
+    called
+}
+
+/// Page text is data: a word joiner after the first character of every dead-transport marker
+/// keeps the text readable while no marker matches any more.
+fn page_error_text(text: &str) -> String {
+    let lowered = text.to_ascii_lowercase();
+    let mut starts = refact_browser::TRANSPORT_DEAD_MARKERS
+        .iter()
+        .flat_map(|marker| lowered.match_indices(marker).map(|(start, _)| start))
+        .collect::<Vec<_>>();
+    if starts.is_empty() {
+        return text.to_string();
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    let mut defanged = String::with_capacity(text.len() + starts.len() * '\u{2060}'.len_utf8());
+    let mut copied = 0;
+    for start in starts {
+        defanged.push_str(&text[copied..=start]);
+        defanged.push('\u{2060}');
+        copied = start + 1;
+    }
+    defanged.push_str(&text[copied..]);
+    defanged
+}
+
+fn call_element_in_main_world(
+    tab: &Tab,
+    handle: &ElementHandle,
+    function_declaration: &str,
+    arguments: Vec<Value>,
+    await_promise: bool,
+    deadline: Instant,
+) -> Result<Option<Value>, String> {
+    let backend_node_id = match handle
+        .backend_node_id
+        .and_then(|id| DOM::BackendNodeId::try_from(id).ok())
+    {
+        Some(id) => id,
+        None => match tab.call_method(DOM::DescribeNode {
+            node_id: None,
+            backend_node_id: None,
+            object_id: Some(handle.object_id.clone()),
+            depth: Some(0),
+            pierce: None,
+        }) {
+            Ok(described) => described.node.backend_node_id,
+            Err(error) if error.is::<headless_chrome::types::RemoteError>() => return Ok(None),
+            Err(error) => return Err(format!("Failed to describe the element: {error}")),
+        },
+    };
+    let object_id = match tab.call_method(DOM::ResolveNode {
+        node_id: None,
+        backend_node_id: Some(backend_node_id),
+        object_group: None,
+        execution_context_id: None,
+    }) {
+        Ok(resolved) => match resolved.object.object_id {
+            Some(object_id) => object_id,
+            None => return Ok(None),
+        },
+        Err(error) if error.is::<headless_chrome::types::RemoteError>() => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "Failed to resolve the element in the page's main world: {error}"
+            ))
+        }
+    };
+    let called = call_staged_before(
+        tab,
+        StagedCall {
+            object_id: object_id.clone(),
+            function_declaration,
+            arguments: &arguments,
+            await_promise,
+            return_by_value: true,
+            generate_preview: false,
+            silent: false,
+        },
+        deadline,
+    );
+    {
+        let _release = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+            Instant::now() + PAGE_BUSY_PROBE,
+        );
+        let _ = tab.call_method(Runtime::ReleaseObject {
+            object_id,
+        });
+    }
+    let called = match called {
+        Ok(called) => called,
+        Err(PageCallError::NotSent) => return Err(PAGE_CALL_NOT_SENT.to_string()),
+        Err(PageCallError::Unfinished {
+            page_responsive,
+        }) => return Err(unfinished_page_call_text(page_responsive)),
+        Err(PageCallError::Terminated) => return Err(TERMINATED_PAGE_CALL_TEXT.to_string()),
+        Err(PageCallError::Failed(error)) => {
+            return Err(format!(
+                "Failed to call the element in the page's main world: {error}"
+            ))
+        }
+    };
+    if let Some(exception) = called.exception_details {
+        return Err(page_error_text(&js_exception_message(&exception)));
+    }
+    Ok(Some(called.result.value.unwrap_or(Value::Null)))
 }
 
 fn is_truthy(value: &Value) -> bool {
@@ -7874,9 +10504,11 @@ fn step_wait_for_function(
 ) -> StepResult {
     let engine = ActionabilityEngine::new(SystemClock::default(), ActionabilityTimeouts::default());
     let schedule = poll_backoff_schedule(polling_ms);
+    let busy_before = busy_page_calls_witnessed_here();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let outcome =
         engine.poll_expect_with_backoff(Duration::from_millis(timeout_ms), &schedule, || {
-            sample_poll_expression(tab, world, expression, locator)
+            sample_poll_expression(tab, world, expression, locator, deadline)
                 .map(|value| (is_truthy(&value), value))
         });
     let target = locator
@@ -7918,7 +10550,10 @@ fn step_wait_for_function(
     let mut step = StepResult::failure(
         idx,
         format!("Wait for function{target}"),
-        format!("{error}; last value was {}", json_for_message(&received)),
+        format!(
+            "{error}; last value was {}",
+            page_json_for_message(&received)
+        ),
     );
     step.retries = expect_retries(attempts);
     step.data = Some(serde_json::json!({
@@ -7926,6 +10561,7 @@ fn step_wait_for_function(
         "attempts": attempts,
         "elapsed_ms": elapsed_ms(elapsed),
     }));
+    mark_busy_page_unknown(&mut step, busy_before);
     step
 }
 
@@ -7939,11 +10575,13 @@ fn step_expect_poll(
     soft: bool,
 ) -> StepResult {
     let engine = ActionabilityEngine::new(SystemClock::default(), ActionabilityTimeouts::default());
+    let busy_before = busy_page_calls_witnessed_here();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let outcome = engine.poll_expect_with_backoff(
         Duration::from_millis(timeout_ms),
         FUNCTION_POLL_BACKOFF_MS,
         || {
-            let received = evaluate_page_poll(tab, expression)?;
+            let received = evaluate_page_poll(tab, expression, deadline)?;
             let matched = poll_matcher_matches(matcher, &received, expected)?;
             Ok((matched, received))
         },
@@ -8003,8 +10641,8 @@ fn step_expect_poll(
             format!(
                 "Expected {} {} but received {}{}",
                 matcher.name(),
-                json_for_message(expected),
-                json_for_message(&received),
+                page_json_for_message(expected),
+                page_json_for_message(&received),
                 error
                     .as_deref()
                     .map(|error| format!(" ({error})"))
@@ -8014,6 +10652,7 @@ fn step_expect_poll(
     };
     step.retries = expect_retries(attempts);
     step.assertion = Some(assertion);
+    mark_busy_page_unknown(&mut step, busy_before);
     step
 }
 
@@ -8103,6 +10742,7 @@ fn sample_expectation(
     world: &WorldManager,
     locator: Option<&BrowserLocator>,
     matcher: &BrowserExpectation,
+    deadline: Instant,
 ) -> Result<(bool, Value), String> {
     match matcher {
         BrowserExpectation::ToHaveUrl {
@@ -8172,12 +10812,7 @@ fn sample_expectation(
             let values = world
                 .expectation_values(tab, handle)
                 .map_err(|error| error.to_string())?;
-            let value = values
-                .get("value")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            received.push(value);
+            received.extend(expectation_selected_values(&values));
         }
         let matches = received.len() == expected.len()
             && received.iter().zip(expected).all(|(received, expected)| {
@@ -8212,7 +10847,21 @@ fn sample_expectation(
     let Some(handle) = handles.first() else {
         return Ok((false, Value::String("detached".to_string())));
     };
-    sample_single_element(tab, world, handle, matcher)
+    sample_single_element(tab, world, handle, matcher, deadline)
+}
+
+fn expectation_selected_values(values: &Value) -> Vec<String> {
+    match values.get("values").and_then(Value::as_array) {
+        Some(selected) => selected
+            .iter()
+            .map(|value| value.as_str().unwrap_or_default().to_string())
+            .collect(),
+        None => vec![values
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()],
+    }
 }
 
 fn expectation_text_list(
@@ -8258,6 +10907,7 @@ fn sample_single_element(
     world: &WorldManager,
     handle: &ElementHandle,
     matcher: &BrowserExpectation,
+    deadline: Instant,
 ) -> Result<(bool, Value), String> {
     if let BrowserExpectation::ToMatchAriaSnapshot {
         expected,
@@ -8300,14 +10950,19 @@ fn sample_single_element(
             BrowserExpectation::ToHaveJsProperty {
                 ..
             } => (
-                "function(name) { return this[name]; }",
+                "function(__refact_receiver, name) { return __refact_receiver[name]; }",
                 vec![Value::String(name.clone())],
             ),
             _ => unreachable!(),
         };
-        let received = world
-            .call_function_on(tab, handle, function, arguments)
-            .map_err(|error| error.to_string())?;
+        let received = if matches!(matcher, BrowserExpectation::ToHaveJsProperty { .. }) {
+            call_element_in_main_world(tab, handle, function, arguments, false, deadline)?
+                .unwrap_or(Value::Null)
+        } else {
+            world
+                .call_function_on(tab, handle, function, arguments)
+                .map_err(|error| error.to_string())?
+        };
         let matches = match matcher {
             BrowserExpectation::ToHaveAttribute {
                 expected: None, ..
@@ -8482,6 +11137,10 @@ fn viewport_ratio_matches(received: f64, ratio: f64) -> bool {
 
 fn json_for_message(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+fn page_json_for_message(value: &Value) -> String {
+    page_error_text(&json_for_message(value))
 }
 
 fn uses_actionability_engine(step: &BrowserStep) -> bool {
@@ -8771,17 +11430,33 @@ fn step_set_input_files(
     match refact_browser::files::set_input_files(tab, world, &resolved.handle, paths, "direct") {
         Ok(upload) => StepResult::success(
             idx,
-            format!("Set {} file(s) on <input>", upload.paths.len()),
+            if upload.paths.is_empty() {
+                "Cleared the file selection on <input>".to_string()
+            } else {
+                format!("Set {} file(s) on <input>", upload.paths.len())
+            },
         )
         .with_data(serde_json::to_value(upload).unwrap_or_default()),
         Err(error) => StepResult::failure(idx, "Set input files failed", error),
     }
 }
 
-fn step_navigate(tab: &Tab, idx: usize, url: &str, timeout_ms: u64) -> StepResult {
-    match run_and_wait_for_navigation(tab, timeout_ms, || trigger_page_navigation(tab, url)) {
+fn step_navigate(tab: &Tab, idx: usize, url: &str, timeout_ms: Option<u64>) -> StepResult {
+    let navigated = match timeout_ms {
+        Some(requested) => {
+            let timeout_ms = clamp_timeout_ms(Some(requested));
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            wait_for_triggered_navigation(tab, timeout_ms, Some(deadline), || {
+                trigger_page_navigation_before(tab, url, deadline, timeout_ms)
+            })
+        }
+        None => run_and_wait_for_navigation(tab, clamp_timeout_ms(None), || {
+            trigger_page_navigation(tab, url)
+        }),
+    };
+    match navigated {
         Ok(warning) => navigation_step_success(idx, format!("Navigated to {}", url), warning),
-        Err(e) => StepResult::failure(idx, format!("Navigate to {}", url), e.to_string()),
+        Err(e) => StepResult::failure(idx, format!("Navigate to {}", url), e),
     }
 }
 
@@ -8869,10 +11544,36 @@ enum NavigationEvent {
     },
 }
 
-fn trigger_page_navigation(tab: &Tab, url: &str) -> Result<NavigationWaitTarget, String> {
+#[derive(Debug)]
+enum NavigationTriggerError {
+    Failed(String),
+    Concluded(String),
+}
+
+impl From<String> for NavigationTriggerError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+fn trigger_page_navigation(
+    tab: &Tab,
+    url: &str,
+) -> Result<NavigationWaitTarget, NavigationTriggerError> {
     refact_browser::tab_gate::with_tab_dispatch(tab.get_target_id(), || {
         send_page_navigation(tab, url).map_err(|error| error.message)
     })
+    .map_err(NavigationTriggerError::Failed)
+}
+
+fn page_navigate(url: &str) -> Page::Navigate {
+    Page::Navigate {
+        url: url.to_string(),
+        referrer: None,
+        transition_Type: None,
+        frame_id: None,
+        referrer_policy: None,
+    }
 }
 
 fn send_page_navigation(tab: &Tab, url: &str) -> Result<NavigationWaitTarget, PageNavigationError> {
@@ -8881,27 +11582,363 @@ fn send_page_navigation(tab: &Tab, url: &str) -> Result<NavigationWaitTarget, Pa
         message: format!("CDP Page.navigate failed: {error}"),
     };
     let pending = tab
-        .send_method(Page::Navigate {
-            url: url.to_string(),
-            referrer: None,
-            transition_Type: None,
-            frame_id: None,
-            referrer_policy: None,
-        })
+        .send_method(page_navigate(url))
         .map_err(|error| transport_error(error.as_ref(), false))?;
     let response = pending
         .wait()
         .map_err(|error| transport_error(error.as_ref(), true))?;
+    navigation_target(response).map_err(|error| PageNavigationError {
+        disposition: OpenTabNavigation::Rejected,
+        message: match error {
+            NavigationTriggerError::Failed(message)
+            | NavigationTriggerError::Concluded(message) => message,
+        },
+    })
+}
+
+fn navigation_target(
+    response: Page::NavigateReturnObject,
+) -> Result<NavigationWaitTarget, NavigationTriggerError> {
     if let Some(error) = response.error_text {
-        return Err(PageNavigationError {
-            disposition: OpenTabNavigation::Rejected,
-            message: format!("CDP Page.navigate failed: {error}"),
-        });
+        return Err(NavigationTriggerError::Failed(format!(
+            "CDP Page.navigate failed: {error}"
+        )));
     }
     Ok(NavigationWaitTarget::Loader {
         frame_id: response.frame_id,
         loader_id: response.loader_id,
     })
+}
+
+const NAVIGATION_CLEANUP_BUDGET: Duration = Duration::from_millis(1_000);
+
+/// The committed history entry. The browser answers this while a navigation is still pending,
+/// when the renderer's own Page commands wait for that navigation.
+#[derive(Clone, Debug, PartialEq)]
+struct NavigationState {
+    entry_id: u32,
+    url: String,
+}
+
+fn navigation_state(tab: &Tab) -> Result<NavigationState, ProbeFailure> {
+    let history = cleanup_probe(|| tab.call_method(Page::GetNavigationHistory(None)))?;
+    let entry = history
+        .entries
+        .get(history.current_index as usize)
+        .ok_or_else(|| ProbeFailure::Other("the tab has no current history entry".to_string()))?;
+    Ok(NavigationState {
+        entry_id: entry.id,
+        url: entry.url.clone(),
+    })
+}
+
+fn ready_state_probe(tab: &Tab) -> Result<String, ProbeFailure> {
+    let remote = cleanup_probe(|| tab.evaluate("document.readyState", false))?;
+    Ok(remote
+        .value
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string()))
+}
+
+/// A cleanup read that failed. `TransportLost` keeps the transport's own words so the step still
+/// reads as a lost connection; anything else is local and must not.
+#[derive(Clone, Debug, PartialEq)]
+enum ProbeFailure {
+    TransportLost(String),
+    Other(String),
+}
+
+impl ProbeFailure {
+    fn into_text(self) -> String {
+        match self {
+            Self::TransportLost(text) | Self::Other(text) => text,
+        }
+    }
+}
+
+/// The witness counter, not the error text, says whether the transport itself failed.
+fn cleanup_probe<T, E>(call: impl FnOnce() -> Result<T, E>) -> Result<T, ProbeFailure>
+where
+    E: AsRef<dyn std::error::Error + Send + Sync + 'static> + std::fmt::Display,
+{
+    let witnessed = transport_failures_witnessed_here();
+    call().map_err(|error| {
+        if transport_failures_witnessed_here() != witnessed {
+            ProbeFailure::TransportLost(error.to_string())
+        } else {
+            ProbeFailure::Other(page_error_text(&cleanup_error_text(error.as_ref())))
+        }
+    })
+}
+
+/// BrowserRuntime cuts every CDP command off after this long, whatever deadline its caller set.
+const TRANSPORT_COMMAND_CUTOFF: Duration = Duration::from_secs(30);
+
+/// Our local budget is the deadline that fires only when it comes strictly before both the
+/// deadline already in force on this thread and the transport's own per-command cutoff.
+fn deadline_fires_first(ours: Instant, outer: Option<Instant>, transport: Instant) -> bool {
+    ours < transport && outer.is_none_or(|outer| ours < outer)
+}
+
+fn local_deadline_fires_first(ours: Instant) -> bool {
+    deadline_fires_first(
+        ours,
+        headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline(),
+        Instant::now() + TRANSPORT_COMMAND_CUTOFF,
+    )
+}
+
+/// The transport wraps a local timeout in a context, so look through the whole source chain.
+fn command_timeout<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a headless_chrome::browser::transport::CommandTimeout> {
+    let mut current: Option<&'a (dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if let Some(timeout) =
+            error.downcast_ref::<headless_chrome::browser::transport::CommandTimeout>()
+        {
+            return Some(timeout);
+        }
+        current = error.source();
+    }
+    None
+}
+
+/// The timeout that ended a call, but only when our own budget was the deadline that fired.
+fn local_command_timeout<'a>(
+    error: &'a (dyn std::error::Error + Send + Sync + 'static),
+    ours_first: bool,
+) -> Option<&'a headless_chrome::browser::transport::CommandTimeout> {
+    command_timeout(error).filter(|_| ours_first)
+}
+
+fn cleanup_error_text(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    match command_timeout(error) {
+        Some(_) => format!(
+            "no answer within {}ms",
+            NAVIGATION_CLEANUP_BUDGET.as_millis()
+        ),
+        None => error.to_string(),
+    }
+}
+
+/// An explicit `timeout_ms` bounds the whole navigation. Page.navigate answers only once the
+/// document commits, so the dispatch and any cleanup share one tab hold.
+fn trigger_page_navigation_before(
+    tab: &Tab,
+    url: &str,
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<NavigationWaitTarget, NavigationTriggerError> {
+    let _hold =
+        refact_browser::tab_gate::hold_tab_for_dispatch_before(tab.get_target_id(), deadline)
+            .map_err(|error| {
+                if Instant::now() >= deadline {
+                    NavigationTriggerError::Concluded(format!(
+                        "Timed out after {timeout_ms}ms: the navigation was not sent; {error}"
+                    ))
+                } else {
+                    NavigationTriggerError::Failed(error)
+                }
+            })?;
+    let main_frame_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let listener = {
+        let main_frame_committed = main_frame_committed.clone();
+        tab.add_event_listener(Arc::new(move |event: &Event| {
+            if let Event::PageFrameNavigated(event) = event {
+                if event.params.frame.parent_id.is_none() {
+                    main_frame_committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }))
+        .map_err(|error| format!("Failed to listen for CDP navigation events: {error}"))?
+    };
+    let triggered = navigate_before(tab, url, deadline, timeout_ms, &main_frame_committed);
+    let _ = tab.remove_event_listener(&listener);
+    triggered
+}
+
+fn navigate_before(
+    tab: &Tab,
+    url: &str,
+    deadline: Instant,
+    timeout_ms: u64,
+    main_frame_committed: &std::sync::atomic::AtomicBool,
+) -> Result<NavigationWaitTarget, NavigationTriggerError> {
+    let outer = headless_chrome::browser::transport::CommandDeadlineGuard::current_deadline();
+    let ours_first =
+        || deadline_fires_first(deadline, outer, Instant::now() + TRANSPORT_COMMAND_CUTOFF);
+    let not_sent = || {
+        NavigationTriggerError::Concluded(format!(
+            "Timed out after {timeout_ms}ms: the navigation was not sent, so the tab was not touched"
+        ))
+    };
+    let (before, navigated, navigate_ours_first) = {
+        let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::local(deadline);
+        let history_ours_first = ours_first();
+        let before = match tab.call_method(Page::GetNavigationHistory(None)) {
+            Ok(history) => match history.entries.get(history.current_index as usize) {
+                Some(entry) => NavigationState {
+                    entry_id: entry.id,
+                    url: entry.url.clone(),
+                },
+                None => {
+                    return Err(NavigationTriggerError::Failed(
+                        "the tab has no current history entry".to_string(),
+                    ))
+                }
+            },
+            Err(error) => {
+                return Err(history_preflight_failure(
+                    error.as_ref(),
+                    history_ours_first,
+                    tab.is_transport_open(),
+                    timeout_ms,
+                ))
+            }
+        };
+        let navigate_ours_first = ours_first();
+        (
+            before,
+            tab.call_method(page_navigate(url)),
+            navigate_ours_first,
+        )
+    };
+    let error = match navigated {
+        Ok(response) => return navigation_target(response),
+        Err(error) => error,
+    };
+    match local_command_timeout(error.as_ref(), navigate_ours_first) {
+        Some(timeout) if !timeout.effect_unknown => Err(not_sent()),
+        Some(_) => {
+            let _cleanup = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+                Instant::now() + NAVIGATION_CLEANUP_BUDGET,
+            );
+            Err(NavigationTriggerError::Concluded(
+                conclude_unanswered_navigation(
+                    timeout_ms,
+                    &before,
+                    &mut || navigation_state(tab).map_err(ProbeFailure::into_text),
+                    &|| main_frame_committed.load(std::sync::atomic::Ordering::SeqCst),
+                    &mut || {
+                        cleanup_probe(|| tab.call_method(Page::StopLoading(None)))
+                            .map(|_| ())
+                            .map_err(ProbeFailure::into_text)
+                    },
+                ),
+            ))
+        }
+        None => Err(NavigationTriggerError::Failed(format!(
+            "CDP Page.navigate failed: {error}"
+        ))),
+    }
+}
+
+/// Reading history comes before Page.navigate, so a timeout there means nothing was navigated;
+/// only a closed connection or someone else's deadline stays a transport failure.
+fn history_preflight_failure(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    ours_first: bool,
+    transport_open: bool,
+    timeout_ms: u64,
+) -> NavigationTriggerError {
+    match local_command_timeout(error, ours_first) {
+        Some(timeout) if transport_open => {
+            NavigationTriggerError::Concluded(if timeout.effect_unknown {
+                format!(
+                    "Timed out after {timeout_ms}ms: the navigation was not sent; the tab did not answer in time"
+                )
+            } else {
+                format!(
+                    "Timed out after {timeout_ms}ms: the navigation was not sent, so the tab was not touched"
+                )
+            })
+        }
+        _ => NavigationTriggerError::Failed(format!(
+            "Failed to read the tab's history before navigating: {error}"
+        )),
+    }
+}
+
+/// Stops a sent navigation only while the tab still shows the document it had before, then
+/// re-reads the tab so the report names the page that is really current.
+fn conclude_unanswered_navigation(
+    timeout_ms: u64,
+    before: &NavigationState,
+    observe: &mut dyn FnMut() -> Result<NavigationState, String>,
+    main_frame_committed: &dyn Fn() -> bool,
+    stop: &mut dyn FnMut() -> Result<(), String>,
+) -> String {
+    let timed_out = format!("Timed out after {timeout_ms}ms");
+    match observe() {
+        Err(error) => format!(
+            "{timed_out}: the navigation was sent but its progress could not be read ({error}); it was not stopped and may still replace the page"
+        ),
+        Ok(now) if main_frame_committed() || now.entry_id != before.entry_id => format!(
+            "{timed_out}: the navigation committed but the load event was not observed; the tab now shows {}",
+            page_error_text(&now.url)
+        ),
+        Ok(_) => match stop() {
+            Err(error) => format!(
+                "{timed_out}: the navigation was not committed and stopping it failed ({error}); it may still replace the page"
+            ),
+            Ok(()) => match observe() {
+                Ok(after) if !main_frame_committed() && after.entry_id == before.entry_id => format!(
+                    "{timed_out}: the navigation was not committed (no response had arrived), so it was stopped; the tab still shows {}",
+                    page_error_text(&after.url)
+                ),
+                Ok(after) => format!(
+                    "{timed_out}: the navigation committed to {} while it was being stopped, so that page may be only partly loaded",
+                    page_error_text(&after.url)
+                ),
+                Err(error) => format!(
+                    "{timed_out}: the navigation was not committed and was stopped, but the current page could not be read afterwards ({error})"
+                ),
+            },
+        },
+    }
+}
+
+fn committed_without_load_error(tab: &Tab, timeout_ms: u64) -> String {
+    let _probe = headless_chrome::browser::transport::CommandDeadlineGuard::local(
+        Instant::now() + NAVIGATION_CLEANUP_BUDGET,
+    );
+    let url = navigation_state(tab).map(|state| state.url);
+    let ready_state = ready_state_probe(tab);
+    committed_without_load_report(timeout_ms, url, ready_state, &tab.get_url())
+}
+
+/// A read that lost the connection keeps the transport's own report so the step still fences;
+/// a merely slow read leaves an ordinary timeout.
+fn committed_without_load_report(
+    timeout_ms: u64,
+    url: Result<String, ProbeFailure>,
+    ready_state: Result<String, ProbeFailure>,
+    fallback_url: &str,
+) -> String {
+    let lost = [&url, &ready_state]
+        .into_iter()
+        .find_map(|probe| match probe {
+            Err(ProbeFailure::TransportLost(error)) => Some(error.clone()),
+            _ => None,
+        });
+    let message = committed_without_load_message(
+        timeout_ms,
+        url.as_deref().unwrap_or(fallback_url),
+        ready_state.as_deref().unwrap_or("unknown"),
+    );
+    match lost {
+        Some(error) => format!("{message}; reading the tab afterwards failed: {error}"),
+        None => message,
+    }
+}
+
+fn committed_without_load_message(timeout_ms: u64, url: &str, ready_state: &str) -> String {
+    format!(
+        "Timed out after {timeout_ms}ms: the navigation committed but the load event was not observed; the tab now shows {} (document.readyState={})",
+        page_error_text(url),
+        page_error_text(ready_state)
+    )
 }
 
 fn js_navigation_target(tab: &Tab, js: &str) -> Result<NavigationWaitTarget, String> {
@@ -8948,13 +11985,6 @@ fn page_frame_url(frame: &Page::Frame) -> String {
     )
 }
 
-fn document_ready_state(tab: &Tab) -> String {
-    eval_js_value(tab, "document.readyState")
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NavigationTimeoutWarning {
     ready_state: String,
@@ -8992,7 +12022,18 @@ fn classify_navigation_timeout(
 fn run_and_wait_for_navigation(
     tab: &Tab,
     timeout_ms: u64,
-    trigger: impl FnOnce() -> Result<NavigationWaitTarget, String>,
+    trigger: impl FnOnce() -> Result<NavigationWaitTarget, NavigationTriggerError>,
+) -> Result<Option<NavigationTimeoutWarning>, String> {
+    wait_for_triggered_navigation(tab, timeout_ms, None, trigger)
+}
+
+/// With a `deadline` the trigger and the load wait share it; otherwise `timeout_ms` starts after
+/// the trigger returns.
+fn wait_for_triggered_navigation(
+    tab: &Tab,
+    timeout_ms: u64,
+    deadline: Option<Instant>,
+    trigger: impl FnOnce() -> Result<NavigationWaitTarget, NavigationTriggerError>,
 ) -> Result<Option<NavigationTimeoutWarning>, String> {
     let (sender, receiver) = mpsc::channel();
     let listener = tab
@@ -9024,9 +12065,18 @@ fn run_and_wait_for_navigation(
             _ => {}
         }))
         .map_err(|error| format!("Failed to listen for CDP navigation events: {error}"))?;
-    let result = trigger().and_then(|target| {
-        wait_for_navigation_event(&receiver, &target, Duration::from_millis(timeout_ms))
-    });
+    let timeout = Duration::from_millis(timeout_ms);
+    let result = match trigger() {
+        Ok(target) => wait_for_navigation_event(
+            &receiver,
+            &target,
+            deadline.unwrap_or_else(|| Instant::now() + timeout),
+            timeout,
+        ),
+        Err(NavigationTriggerError::Failed(error) | NavigationTriggerError::Concluded(error)) => {
+            Err(error)
+        }
+    };
     let removal = tab
         .remove_event_listener(&listener)
         .map_err(|error| format!("Failed to remove CDP navigation listener: {error}"));
@@ -9035,12 +12085,26 @@ fn run_and_wait_for_navigation(
     match outcome {
         NavigationWaitOutcome::Completed => Ok(None),
         NavigationWaitOutcome::TimedOut {
+            committed: true, ..
+        } if deadline.is_some() => Err(committed_without_load_error(tab, timeout_ms)),
+        NavigationWaitOutcome::TimedOut {
+            message, ..
+        } if deadline.is_some() => Err(message),
+        NavigationWaitOutcome::TimedOut {
             committed,
             expected_url,
             message,
         } => {
             let committed = committed || expected_url.is_some_and(|url| url == tab.get_url());
-            let ready_state = document_ready_state(tab);
+            let ready_state = match ready_state_probe(tab) {
+                Ok(ready_state) => ready_state,
+                Err(ProbeFailure::TransportLost(error)) => {
+                    return Err(format!(
+                        "{message}; reading document.readyState failed: {error}"
+                    ))
+                }
+                Err(ProbeFailure::Other(_)) => "unknown".to_string(),
+            };
             match classify_navigation_timeout(&ready_state, committed, timeout_ms) {
                 Some(warning) => Ok(Some(warning)),
                 None if !matches!(ready_state.as_str(), "loading" | "interactive" | "complete") => {
@@ -9057,6 +12121,7 @@ fn run_and_wait_for_navigation(
 fn wait_for_navigation_event(
     receiver: &Receiver<NavigationEvent>,
     target: &NavigationWaitTarget,
+    deadline: Instant,
     timeout: Duration,
 ) -> Result<NavigationWaitOutcome, String> {
     let (frame_id, mut pending_loader_id, previous_loader_id, expected_url, allow_same_document) =
@@ -9083,7 +12148,6 @@ fn wait_for_navigation_event(
                 *allow_same_document,
             ),
         };
-    let deadline = Instant::now() + timeout;
     let mut loaded = std::collections::HashSet::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -9351,6 +12415,7 @@ fn run_actionable_action(
                 result.actionability = Some(success.diagnostics(action_kind));
             }
             result.locator_echo = driver.locator_echo.take();
+            result.data = driver.pointer_observation.take();
             (result, driver.focus_hold.take())
         }
         Err(error) => {
@@ -9948,7 +13013,11 @@ fn wait_for_report_stability(
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if network_monitor
-        .wait_for_load_state(NetworkLoadState::Networkidle, remaining)
+        .wait_for_load_state(
+            tab.get_target_id(),
+            NetworkLoadState::Networkidle,
+            remaining,
+        )
         .is_err()
     {
         return false;
@@ -10023,12 +13092,16 @@ fn console_entry_matches(
 
 async fn wait_for_console_message(
     runtime_arc: &Arc<AMutex<BrowserRuntime>>,
+    target: Option<&str>,
     idx: usize,
     contains: Option<&str>,
     level: Option<BrowserConsoleLevel>,
     armed_cursor: usize,
     timeout_ms: u64,
 ) -> StepResult {
+    let Some(target) = target else {
+        return StepResult::failure(idx, "Wait for console message", "No active tab");
+    };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut cursor = armed_cursor;
     loop {
@@ -10036,9 +13109,14 @@ async fn wait_for_console_message(
             let mut rt = runtime_arc.lock().await;
             rt.drain_raw_events();
             cursor = cursor.min(rt.console_buffer.len());
-            let found = rt.console_buffer[cursor..]
-                .iter()
-                .position(|entry| console_entry_matches(entry, contains, level));
+            let found =
+                rt.console_buffer[cursor..]
+                    .iter()
+                    .enumerate()
+                    .position(|(offset, entry)| {
+                        rt.console_matches_target(cursor + offset, target)
+                            && console_entry_matches(entry, contains, level)
+                    });
             match found {
                 Some(offset) => {
                     let entry = rt.console_buffer[cursor + offset].clone();
@@ -10524,14 +13602,33 @@ fn step_get_html(
             match call_handle_json(tab, world, &info.handle, browser_locators::js_get_html()) {
                 Ok(result) => {
                     let html = result.get("html").and_then(|v| v.as_str()).unwrap_or("");
-                    StepResult::success(idx, format!("Got HTML from <{}>", info.tag))
-                        .with_data(serde_json::json!({"html": html}))
+                    let mut data = serde_json::json!({"html": html, "truncated": false});
+                    let mut summary = format!("Got HTML from <{}>", info.tag);
+                    if get_html_was_truncated(html) {
+                        data["truncated"] = Value::Bool(true);
+                        data["max_chars"] = Value::from(GET_HTML_MAX_CHARS);
+                        summary.push_str(&format!(" (truncated to {GET_HTML_MAX_CHARS} chars)"));
+                        if let Ok(total) = world.call_function_on(
+                            tab,
+                            &info.handle,
+                            "function() { return this.outerHTML.length; }",
+                            Vec::new(),
+                        ) {
+                            data["total_chars"] = total;
+                        }
+                    }
+                    StepResult::success(idx, summary).with_data(data)
                 }
                 Err(e) => StepResult::failure(idx, "Get HTML failed", e),
             }
         }
         Err(e) => StepResult::failure(idx, "Get HTML: resolution failed", e),
     }
+}
+
+fn get_html_was_truncated(html: &str) -> bool {
+    html.ends_with(GET_HTML_TRUNCATION_MARKER)
+        && html.encode_utf16().count() == GET_HTML_MAX_CHARS + GET_HTML_TRUNCATION_MARKER.len()
 }
 
 fn step_get_attribute(
@@ -10668,9 +13765,10 @@ fn step_all_texts(
         Err(error) => return StepResult::failure(idx, "All texts: resolution failed", error),
     };
     let total = handles.len();
+    let limit = all_texts_limit(limit);
     let mut texts = Vec::new();
     let mut failure = None;
-    for handle in handles.iter().take(all_texts_limit(limit)) {
+    for handle in handles.iter().take(limit) {
         match call_handle_json(tab, world, handle, browser_locators::js_element_text(mode)) {
             Ok(result) => texts.push(result.get("text").cloned().unwrap_or(Value::Null)),
             Err(error) => {
@@ -10682,8 +13780,46 @@ fn step_all_texts(
     release_locator_handles(tab, world, &handles);
     match failure {
         Some(error) => StepResult::failure(idx, "All texts failed", error),
-        None => StepResult::success(idx, format!("Read {} of {total} text(s)", texts.len()))
-            .with_data(serde_json::json!({"texts": texts, "total": total})),
+        None => {
+            let returned = texts.len();
+            let mut data = readout_window(total, returned, limit, MAX_ALL_TEXTS);
+            data["texts"] = Value::Array(texts);
+            StepResult::success(
+                idx,
+                readout_summary(
+                    format!("Read {returned} of {total} text(s)"),
+                    total,
+                    returned,
+                    limit,
+                    MAX_ALL_TEXTS,
+                ),
+            )
+            .with_data(data)
+        }
+    }
+}
+
+fn readout_window(total: usize, returned: usize, limit: usize, max_limit: usize) -> Value {
+    serde_json::json!({
+        "total": total,
+        "returned": returned,
+        "truncated": returned < total,
+        "limit": limit,
+        "max_limit": max_limit,
+    })
+}
+
+fn readout_summary(
+    summary: String,
+    total: usize,
+    returned: usize,
+    limit: usize,
+    max_limit: usize,
+) -> String {
+    if returned < total {
+        format!("{summary}; truncated at limit {limit} (maximum {max_limit})")
+    } else {
+        summary
     }
 }
 
@@ -10714,7 +13850,8 @@ fn step_extract_links(
     limit: Option<usize>,
 ) -> StepResult {
     let settings = browser_settings::current();
-    let effective_limit = limit.unwrap_or(50).min(settings.capture.max_extract_links);
+    let max_limit = settings.capture.max_extract_links;
+    let effective_limit = limit.unwrap_or(DEFAULT_EXTRACT_LINKS).min(max_limit);
     let js = browser_locators::js_extract_links(effective_limit);
     let result = match locator {
         Some(locator) => serde_json::to_value(locator)
@@ -10729,7 +13866,33 @@ fn step_extract_links(
         None => eval_js_ok(tab, &js),
     };
     match result {
-        Ok(result) => StepResult::success(idx, "Extracted links".to_string()).with_data(result),
+        Ok(mut result) => {
+            let total = result
+                .get("total")
+                .and_then(Value::as_u64)
+                .map_or(0, |total| usize::try_from(total).unwrap_or(usize::MAX));
+            let returned = result
+                .get("links")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if let (Some(fields), Value::Object(window)) = (
+                result.as_object_mut(),
+                readout_window(total, returned, effective_limit, max_limit),
+            ) {
+                fields.extend(window);
+            }
+            StepResult::success(
+                idx,
+                readout_summary(
+                    format!("Extracted {returned} of {total} link(s)"),
+                    total,
+                    returned,
+                    effective_limit,
+                    max_limit,
+                ),
+            )
+            .with_data(result)
+        }
         Err(e) => StepResult::failure(idx, "Extract links failed", e),
     }
 }
@@ -11818,13 +14981,48 @@ fn drive_element_states(
 
 const PDF_INLINE_LIMIT_BYTES: usize = 256 * 1024;
 
+fn save_pdf_artifact(
+    store: &refact_browser::artifact_store::ArtifactStore,
+    bytes: &[u8],
+) -> Result<refact_browser::artifact_store::StoredArtifact, String> {
+    store.write(bytes, "application/pdf").map_err(|error| {
+        if error.starts_with("artifact exceeds store quota") || error.starts_with("artifact quota unavailable") {
+            format!("{error}; print smaller page_ranges or use a smaller scale. Old artifacts are evicted automatically for total store usage; eviction cannot raise the per-artifact limit")
+        } else {
+            error
+        }
+    })
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn pdf_quota_error_reports_usage_and_suggests_page_ranges() {
+    let root = tempfile::tempdir().unwrap();
+    let store = refact_browser::artifact_store::ArtifactStore::new(root.path()).unwrap();
+    let existing = store.write(b"12345", "text/plain").unwrap();
+    let error = save_pdf_artifact(&store, &vec![0; 8 * 1024 * 1024 + 1]).unwrap_err();
+    assert!(
+        error.contains("8388609 bytes, per-artifact limit 8388608 bytes"),
+        "{error}"
+    );
+    assert!(error.contains("using 5 of 33554432 bytes"), "{error}");
+    assert!(
+        error.contains("page_ranges") && error.contains("smaller scale"),
+        "{error}"
+    );
+    assert_eq!(
+        store.read_report(&existing.id, 0, 5).unwrap().content,
+        "12345"
+    );
+}
+
 fn step_pdf(
     tab: &Tab,
     idx: usize,
     options: &BrowserPdfOptions,
     store: &refact_browser::artifact_store::ArtifactStore,
 ) -> StepResult {
-    let result = (|| -> Result<(PathBuf, Vec<u8>), String> {
+    let result = (|| {
         let payload = pdf_payload(options)?;
         let response = tab
             .call_method(payload)
@@ -11836,19 +15034,20 @@ fn step_pdf(
                 .decode(response.data)
                 .map_err(|error| format!("PDF decode failed: {error}"))?
         };
-        let path = store.write(&bytes, "application/pdf")?.path;
-        Ok((path, bytes))
+        let artifact = save_pdf_artifact(store, &bytes)?;
+        Ok::<_, String>((artifact, bytes))
     })();
     match result {
-        Ok((path, bytes)) => {
+        Ok((artifact, bytes)) => {
             let inline = (bytes.len() <= PDF_INLINE_LIMIT_BYTES)
                 .then(|| base64::prelude::BASE64_STANDARD.encode(&bytes));
-            StepResult::success(idx, format!("PDF saved to {}", path.display())).with_data(
+            StepResult::success(idx, format!("PDF saved to {}", artifact.path.display())).with_data(
                 serde_json::json!({
                     "artifact": {
                         "kind": "pdf",
                         "mime": "application/pdf",
-                        "path": path,
+                        "id": artifact.id,
+                        "path": artifact.path,
                         "bytes": bytes.len(),
                         "data": inline,
                     }
@@ -11898,34 +15097,154 @@ fn eval_invocation_target(
         .flatten()
 }
 
-fn invoke_eval_function(tab: &Tab, object_id: String) -> Result<Runtime::RemoteObject, String> {
-    let invoked = tab
-        .call_method(Runtime::CallFunctionOn {
-            function_declaration: "function() { return this(); }".to_string(),
-            object_id: Some(object_id),
-            arguments: None,
-            silent: None,
-            return_by_value: Some(false),
-            generate_preview: Some(true),
-            user_gesture: Some(false),
-            await_promise: Some(true),
-            execution_context_id: None,
-            object_group: None,
-            throw_on_side_effect: None,
-            unique_context_id: None,
-            serialization_options: None,
-        })
-        .map_err(|error| error.to_string())?;
+fn invoke_eval_function(
+    tab: &Tab,
+    object_id: String,
+    budget: &EvalBudget,
+) -> Result<Runtime::RemoteObject, EvalFailure> {
+    let invoked = call_staged_before(
+        tab,
+        StagedCall {
+            object_id,
+            function_declaration: "function(__refact_receiver) { return __refact_receiver(); }",
+            arguments: &[],
+            await_promise: true,
+            return_by_value: false,
+            generate_preview: true,
+            silent: false,
+        },
+        budget.deadline,
+    );
+    let invoked = match invoked {
+        Ok(invoked) => invoked,
+        Err(PageCallError::NotSent) => {
+            return Err(EvalFailure::new(
+                budget.timed_out(),
+                "The eval budget ran out before the returned function could be called",
+            ))
+        }
+        Err(PageCallError::Unfinished {
+            page_responsive,
+        }) => return Err(budget.unfinished(page_responsive)),
+        Err(PageCallError::Terminated) => return Err(budget.terminated()),
+        Err(PageCallError::Failed(error)) => return Err(EvalFailure::new("Eval failed", error)),
+    };
     if let Some(exception) = invoked.exception_details {
-        return Err(js_exception_message(&exception));
+        return Err(EvalFailure::new(
+            "Eval threw an exception",
+            page_error_text(&js_exception_message(&exception)),
+        ));
     }
     Ok(invoked.result)
 }
 
-const EVAL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// A single browser command is cut at 30 s, so eval stops a second earlier on its own deadline.
+const EVAL_MAX_TIMEOUT_MS: u64 = 28_000;
+
+struct EvalBudget {
+    timeout_ms: u64,
+    deadline: Instant,
+}
+
+struct EvalFailure {
+    summary: String,
+    message: String,
+    effect_unknown: bool,
+}
+
+impl EvalFailure {
+    fn new(summary: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            message: message.into(),
+            effect_unknown: false,
+        }
+    }
+
+    fn into_step(self, idx: usize) -> StepResult {
+        let mut step = StepResult::failure(idx, self.summary, self.message);
+        if self.effect_unknown {
+            step.outcome = Some("effect_unknown".to_string());
+        }
+        step
+    }
+}
+
+impl EvalBudget {
+    fn new(requested_ms: Option<u64>) -> Self {
+        let timeout_ms = requested_ms
+            .unwrap_or(EVAL_DEFAULT_TIMEOUT_MS)
+            .min(EVAL_MAX_TIMEOUT_MS);
+        Self {
+            timeout_ms,
+            deadline: Instant::now()
+                + Duration::from_millis(timeout_ms.saturating_add(EVAL_SETTLE_GRACE_MS)),
+        }
+    }
+
+    fn timed_out(&self) -> String {
+        format!("Eval timed out after {}ms", self.timeout_ms)
+    }
+
+    fn terminated(&self) -> EvalFailure {
+        EvalFailure::new(
+            self.timed_out(),
+            format!(
+                "The script ran longer than {}ms and was terminated",
+                self.timeout_ms
+            ),
+        )
+    }
+
+    /// A page that still answers has the promise pending; one that does not is busy, and the
+    /// eval may still run once it is free.
+    fn unfinished(&self, page_responsive: bool) -> EvalFailure {
+        let timeout_ms = self.timeout_ms;
+        if page_responsive {
+            EvalFailure::new(
+                self.timed_out(),
+                format!(
+                    "The promise it returned did not settle within {timeout_ms}ms and was left pending in the page; it may still settle later and its effects may still happen"
+                ),
+            )
+        } else {
+            EvalFailure {
+                summary: self.timed_out(),
+                message: format!(
+                    "The page was busy and did not finish the eval within {timeout_ms}ms; the eval may still run when the page is free"
+                ),
+                effect_unknown: true,
+            }
+        }
+    }
+}
+
+const EVAL_DEFAULT_TIMEOUT_MS: u64 = 28_000;
+const EVAL_SETTLE_GRACE_MS: u64 = 1_000;
+
+/// Runtime.evaluate's own `timeout` terminates a long synchronous script with -32603 once the
+/// budget has elapsed; any other failure keeps its own text.
+fn eval_call_failure(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+    elapsed: Duration,
+    timeout_ms: u64,
+) -> (String, String) {
+    if ended_by_js_timeout(error, elapsed, Duration::from_millis(timeout_ms)) {
+        return (
+            format!("Eval timed out after {timeout_ms}ms"),
+            format!("The script ran longer than {timeout_ms}ms and was terminated"),
+        );
+    }
+    ("Eval failed".to_string(), error.to_string())
+}
 
 fn step_eval(tab: &Tab, idx: usize, expression: &str, timeout_ms: Option<u64>) -> StepResult {
-    let timeout_ms = timeout_ms.unwrap_or(EVAL_DEFAULT_TIMEOUT_MS);
+    let budget = EvalBudget::new(timeout_ms);
+    let timeout_ms = budget.timeout_ms;
+    let started = Instant::now();
+    let ours_first = local_deadline_fires_first(budget.deadline);
+    let evaluate_deadline =
+        headless_chrome::browser::transport::CommandDeadlineGuard::local(budget.deadline);
     let evaluated = match tab.call_method(Runtime::Evaluate {
         expression: expression.to_string(),
         return_by_value: Some(false),
@@ -11946,31 +15265,42 @@ fn step_eval(tab: &Tab, idx: usize, expression: &str, timeout_ms: Option<u64>) -
     }) {
         Ok(evaluated) => evaluated,
         Err(error) => {
-            let message = error.to_string();
-            let summary = if message.contains("timed out") || message.contains("Timeout") {
-                format!("Eval timed out after {timeout_ms}ms")
-            } else {
-                "Eval failed".to_string()
+            drop(evaluate_deadline);
+            let failure = match local_command_timeout(error.as_ref(), ours_first) {
+                Some(timeout) if !timeout.effect_unknown => EvalFailure::new(
+                    budget.timed_out(),
+                    "The eval budget ran out before the page was asked to run it",
+                ),
+                Some(_) => budget.unfinished(page_is_responsive(tab)),
+                None => {
+                    let (summary, message) =
+                        eval_call_failure(error.as_ref(), started.elapsed(), timeout_ms);
+                    EvalFailure::new(summary, message)
+                }
             };
-            return StepResult::failure(idx, summary, message);
+            return failure.into_step(idx);
         }
     };
+    drop(evaluate_deadline);
     if let Some(exception) = evaluated.exception_details {
         return StepResult::failure(
             idx,
             "Eval threw an exception",
-            js_exception_message(&exception),
+            page_error_text(&js_exception_message(&exception)),
         );
     }
     let remote =
         match eval_invocation_target(&evaluated.result.Type, evaluated.result.object_id.as_ref()) {
-            Some(object_id) => match invoke_eval_function(tab, object_id) {
+            Some(object_id) => match invoke_eval_function(tab, object_id, &budget) {
                 Ok(remote) => remote,
-                Err(error) => return StepResult::failure(idx, "Eval threw an exception", error),
+                Err(failure) => return failure.into_step(idx),
             },
             None => evaluated.result,
         };
-    let (value, description) = eval_remote_object_value(tab, remote);
+    let (value, description) = match eval_remote_object_value(tab, remote, &budget) {
+        Ok(serialized) => serialized,
+        Err(failure) => return failure.into_step(idx),
+    };
     let limit = browser_settings::current().capture.max_eval_result_chars;
     let (value, truncation) = bound_eval_value(value, limit);
     let mut data = serde_json::json!({"value": value, "description": description});
@@ -12027,43 +15357,77 @@ fn bound_eval_value(value: Value, limit: usize) -> (Value, Option<EvalTruncation
     }
 }
 
-fn eval_remote_object_value(tab: &Tab, remote: Runtime::RemoteObject) -> (Value, String) {
+fn eval_remote_object_value(
+    tab: &Tab,
+    remote: Runtime::RemoteObject,
+    budget: &EvalBudget,
+) -> Result<(Value, String), EvalFailure> {
     let description = remote
         .description
         .clone()
         .unwrap_or_else(|| format!("{:?}", remote.Type).to_ascii_lowercase());
     if let Some(value) = remote.value {
-        return (value, description);
+        return Ok((value, description));
     }
     let Some(object_id) = remote.object_id else {
-        return (Value::Null, description);
+        return Ok((Value::Null, description));
     };
-    let serialized = tab
-        .call_method(Runtime::CallFunctionOn {
-            function_declaration: EVAL_SERIALIZE_JS.to_string(),
-            object_id: Some(object_id),
-            arguments: None,
-            silent: Some(true),
-            return_by_value: Some(true),
-            generate_preview: None,
-            user_gesture: Some(false),
-            await_promise: Some(false),
-            execution_context_id: None,
-            object_group: None,
-            throw_on_side_effect: None,
-            unique_context_id: None,
-            serialization_options: None,
-        })
-        .ok()
-        .filter(|invoked| invoked.exception_details.is_none())
-        .and_then(|invoked| invoked.result.value);
+    let serialized = call_staged_before(
+        tab,
+        StagedCall {
+            object_id,
+            function_declaration: EVAL_SERIALIZE_JS,
+            arguments: &[],
+            await_promise: false,
+            return_by_value: true,
+            generate_preview: false,
+            silent: true,
+        },
+        budget.deadline,
+    );
+    let timeout_ms = budget.timeout_ms;
     match serialized {
-        Some(value) => (value, description),
-        None => (Value::Null, description),
+        Ok(invoked) => match invoked.exception_details {
+            Some(exception) => Err(EvalFailure::new(
+                "Eval failed",
+                format!(
+                    "The result could not be serialized: {}",
+                    page_error_text(&js_exception_message(&exception))
+                ),
+            )),
+            None => Ok((invoked.result.value.unwrap_or(Value::Null), description)),
+        },
+        Err(PageCallError::NotSent) => Err(EvalFailure::new(
+            budget.timed_out(),
+            "The eval budget ran out before the result could be serialized",
+        )),
+        Err(PageCallError::Unfinished {
+            page_responsive: true,
+        }) => Err(EvalFailure::new(
+            budget.timed_out(),
+            format!("The result could not be serialized within {timeout_ms}ms"),
+        )),
+        Err(PageCallError::Unfinished {
+            page_responsive: false,
+        }) => Err(EvalFailure {
+            summary: budget.timed_out(),
+            message: format!(
+                "The page was busy and did not serialize the result within {timeout_ms}ms; the serialization may still run when the page is free"
+            ),
+            effect_unknown: true,
+        }),
+        Err(PageCallError::Terminated) => Err(EvalFailure::new(
+            budget.timed_out(),
+            format!("Serializing the result ran longer than {timeout_ms}ms and was terminated"),
+        )),
+        Err(PageCallError::Failed(error)) => Err(EvalFailure::new(
+            "Eval failed",
+            format!("Failed to serialize the eval result: {error}"),
+        )),
     }
 }
 
-const EVAL_SERIALIZE_JS: &str = r#"function() {
+const EVAL_SERIALIZE_JS: &str = r#"function(__refact_receiver) {
   var seen = [];
   var replacer = function(key, value) {
     if (typeof value === 'bigint') return value.toString() + 'n';
@@ -12081,7 +15445,7 @@ const EVAL_SERIALIZE_JS: &str = r#"function() {
     }
     return value;
   };
-  return JSON.parse(JSON.stringify(this, replacer));
+  return JSON.parse(JSON.stringify(__refact_receiver, replacer));
 }"#;
 
 fn eval_js_awaited(tab: &Tab, expression: &str) -> Result<serde_json::Value, String> {
@@ -12154,6 +15518,7 @@ fn step_set_content(
     let state = wait_until.unwrap_or(BrowserLoadState::Load);
     let wait = wait_for_load_state(
         network_monitor,
+        tab.get_target_id(),
         idx,
         state,
         settings.timing.default_wait_timeout_ms,
@@ -12433,14 +15798,20 @@ fn step_styles(
 
 const TAB_LOG_MAX_ENTRIES: usize = 50;
 
-fn tab_log_from_buffer(idx: usize, console: &[ConsoleEntry]) -> StepResult {
+fn tab_log_from_buffer<'a>(
+    idx: usize,
+    console: impl Iterator<Item = &'a ConsoleEntry>,
+) -> StepResult {
+    let console: Vec<_> = console
+        .map(|entry| mask_console_entry(entry.clone()))
+        .collect();
     let start = console.len().saturating_sub(TAB_LOG_MAX_ENTRIES);
     let entries = &console[start..];
     let summary = if entries.is_empty() {
-        "Tab log: no console messages captured yet in this session".to_string()
+        "Tab log: no console messages captured yet for this tab".to_string()
     } else {
         format!(
-            "Tab log: {} most recent console message(s) (session captured {})",
+            "Tab log: {} most recent console message(s) (tab captured {})",
             entries.len(),
             console.len()
         )
@@ -12956,6 +16327,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_report_keeps_a_recorded_transport_loss() {
+        let mut lost = StepResult::failure(
+            0,
+            "Eval",
+            "Eval failed: Unable to make method calls because underlying connection is closed",
+        );
+        lost.outcome = Some("effect_unknown".to_owned());
+        let report = interrupted_browser_report(
+            vec![lost.clone()],
+            2,
+            "generation",
+            "The selected tab closed or changed; nothing was dispatched".into(),
+            InterruptedStep::BeforeDispatch,
+        );
+        let recovery = report.recovery.unwrap();
+        assert!(recovery.state_lost && recovery.effect_unknown && !recovery.retry_safe);
+        assert_eq!(report.steps[0].outcome.as_deref(), Some("effect_unknown"));
+
+        let mut unsent = lost;
+        unsent.outcome = Some("not_dispatched".to_owned());
+        let report = interrupted_browser_report(
+            vec![unsent],
+            1,
+            "generation",
+            "lock expired".into(),
+            InterruptedStep::BeforeDispatch,
+        );
+        assert!(!report.recovery.unwrap().state_lost);
+    }
+
+    #[test]
     fn pointer_delivery_unknown_is_nonretryable() {
         let error =
             super::verify_pointer_delivery(Ok(refact_browser::HitTargetResult::EffectUnknown {
@@ -13105,6 +16507,7 @@ mod tests {
             intercepted_requests: vec![],
             context: None,
             screenshot: None,
+            human_activity: Vec::new(),
         }
     }
 
@@ -13226,6 +16629,812 @@ mod tests {
     }
 
     #[test]
+    fn readout_window_reports_truncation_and_the_limits_used() {
+        assert_eq!(
+            readout_window(600, 50, 50, MAX_ALL_TEXTS),
+            serde_json::json!({
+                "total": 600,
+                "returned": 50,
+                "truncated": true,
+                "limit": 50,
+                "max_limit": MAX_ALL_TEXTS,
+            })
+        );
+        assert_eq!(
+            readout_window(3, 3, 50, 500)["truncated"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            readout_summary("Read 50 of 600 text(s)".to_string(), 600, 50, 50, 500),
+            "Read 50 of 600 text(s); truncated at limit 50 (maximum 500)"
+        );
+        assert_eq!(
+            readout_summary("Read 3 of 3 text(s)".to_string(), 3, 3, 50, 500),
+            "Read 3 of 3 text(s)"
+        );
+    }
+
+    #[test]
+    fn get_html_truncation_is_read_from_the_marker_at_the_cut_length() {
+        let marker = GET_HTML_TRUNCATION_MARKER;
+        assert!(get_html_was_truncated(&format!(
+            "{}{marker}",
+            "x".repeat(GET_HTML_MAX_CHARS)
+        )));
+        assert!(get_html_was_truncated(&format!(
+            "{}{marker}",
+            "é".repeat(GET_HTML_MAX_CHARS)
+        )));
+        assert!(!get_html_was_truncated(&format!("<p>{marker}</p>")));
+        assert!(!get_html_was_truncated(&format!("<p>{marker}")));
+        assert!(!get_html_was_truncated(&"x".repeat(GET_HTML_MAX_CHARS)));
+    }
+
+    #[test]
+    fn to_have_values_reads_every_selected_option_of_a_multi_select() {
+        assert_eq!(
+            expectation_selected_values(&serde_json::json!({"value": "a", "values": ["a", "b"]})),
+            vec!["a", "b"]
+        );
+        assert!(
+            expectation_selected_values(&serde_json::json!({"value": "", "values": []})).is_empty()
+        );
+        assert_eq!(
+            expectation_selected_values(&serde_json::json!({"value": "x", "values": null})),
+            vec!["x"]
+        );
+    }
+
+    #[test]
+    fn eval_failures_past_the_timeout_read_as_timeouts_not_raw_cdp_errors() {
+        let terminated = headless_chrome::types::RemoteError {
+            code: -32603,
+            message: "Internal error".to_string(),
+        };
+        let (summary, message) = eval_call_failure(&terminated, Duration::from_millis(650), 600);
+        assert_eq!(summary, "Eval timed out after 600ms");
+        assert!(message.contains("terminated"), "{message}");
+        assert!(!message.contains("-32603"), "{message}");
+
+        let (summary, message) = eval_call_failure(&terminated, Duration::from_millis(5), 600);
+        assert_eq!(summary, "Eval failed");
+        assert!(message.contains("-32603"), "{message}");
+
+        let other = headless_chrome::types::RemoteError {
+            code: -32000,
+            message: "Execution context was destroyed.".to_string(),
+        };
+        let (summary, message) = eval_call_failure(&other, Duration::from_millis(650), 600);
+        assert_eq!(summary, "Eval failed");
+        assert!(
+            message.contains("Execution context was destroyed"),
+            "{message}"
+        );
+
+        let request_deadline = headless_chrome::browser::transport::CommandTimeout {
+            method: "Runtime.evaluate",
+            effect_unknown: true,
+        };
+        let (summary, message) =
+            eval_call_failure(&request_deadline, Duration::from_millis(1_600), 600);
+        assert_eq!(summary, "Eval failed");
+        assert!(
+            refact_browser::is_transport_dead_error(&message),
+            "a deadline that is not the eval's own keeps its terminal marker: {message}"
+        );
+    }
+
+    #[test]
+    fn the_eval_budget_caps_below_the_command_limit_and_names_what_stopped() {
+        assert_eq!(EvalBudget::new(None).timeout_ms, EVAL_MAX_TIMEOUT_MS);
+        assert_eq!(
+            EvalBudget::new(Some(60_000)).timeout_ms,
+            EVAL_MAX_TIMEOUT_MS
+        );
+        let budget = EvalBudget::new(Some(600));
+        assert_eq!(budget.timeout_ms, 600);
+        let remaining = budget.deadline.saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_millis(1_000) && remaining <= Duration::from_millis(1_600),
+            "{remaining:?}"
+        );
+        for (failure, expected) in [
+            (budget.terminated(), "terminated"),
+            (budget.unfinished(true), "left pending"),
+            (budget.unfinished(false), "may still run"),
+        ] {
+            assert_eq!(failure.summary, "Eval timed out after 600ms");
+            assert!(failure.message.contains(expected), "{}", failure.message);
+            assert!(
+                !refact_browser::is_transport_dead_error(&failure.message),
+                "{}",
+                failure.message
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_page_that_never_answered_leaves_the_effect_of_an_eval_unknown() {
+        let budget = EvalBudget::new(Some(600));
+        let pending = budget.unfinished(true);
+        assert!(!pending.effect_unknown);
+        assert!(
+            pending.message.contains("may still settle later"),
+            "{}",
+            pending.message
+        );
+        let busy = budget.unfinished(false);
+        assert!(busy.effect_unknown);
+        assert!(
+            !busy.message.contains("terminated"),
+            "a busy page's script is not ours to terminate: {}",
+            busy.message
+        );
+        let step = busy.into_step(3);
+        assert_eq!(step.step_index, 3);
+        assert!(!step.ok);
+        assert_eq!(step.outcome.as_deref(), Some("effect_unknown"));
+        assert_eq!(budget.terminated().into_step(0).outcome, None);
+        assert_eq!(pending.into_step(0).outcome, None);
+    }
+
+    #[test]
+    fn an_unfinished_page_call_never_claims_to_have_terminated_anything() {
+        assert!(unfinished_page_call_text(true).contains("pending"));
+        let busy = unfinished_page_call_text(false);
+        assert!(
+            busy.contains("busy") && busy.contains("may still run"),
+            "{busy}"
+        );
+        assert!(!busy.contains("terminated"), "{busy}");
+        assert!(!refact_browser::is_transport_dead_error(&busy), "{busy}");
+    }
+
+    #[test]
+    fn a_page_is_busy_when_it_trails_the_browser_process_by_more_than_the_slack() {
+        let reference = Duration::from_millis(2);
+        assert!(probe_shows_busy_page(None, reference));
+        assert!(!probe_shows_busy_page(
+            Some(Duration::from_millis(5)),
+            reference
+        ));
+        assert!(!probe_shows_busy_page(
+            Some(Duration::from_millis(52)),
+            reference
+        ));
+        assert!(probe_shows_busy_page(
+            Some(Duration::from_millis(53)),
+            reference
+        ));
+        assert!(
+            !probe_shows_busy_page(Some(Duration::from_millis(180)), Duration::from_millis(150)),
+            "a loaded machine slows both answers alike"
+        );
+        assert!(
+            probe_shows_busy_page(Some(Duration::from_millis(250)), Duration::from_millis(1)),
+            "a page that frees up inside the probe window was still busy at the deadline"
+        );
+    }
+
+    #[test]
+    fn a_failed_step_is_an_unknown_effect_only_when_a_page_call_ended_on_a_busy_page() {
+        let before = busy_page_calls_witnessed_here();
+        let mut failed = StepResult::failure(0, "Wait for function", "timed out");
+        mark_busy_page_unknown(&mut failed, before);
+        assert_eq!(failed.outcome, None);
+
+        note_busy_page_call();
+        let mut passed = StepResult::success(1, "Predicate satisfied");
+        mark_busy_page_unknown(&mut passed, before);
+        assert_eq!(passed.outcome, None, "a step that succeeded is not unknown");
+        let mut failed = StepResult::failure(2, "Wait for function", "the page was busy");
+        mark_busy_page_unknown(&mut failed, before);
+        assert_eq!(failed.outcome.as_deref(), Some("effect_unknown"));
+        let mut later = StepResult::failure(3, "Wait for function", "timed out");
+        mark_busy_page_unknown(&mut later, busy_page_calls_witnessed_here());
+        assert_eq!(later.outcome, None, "only calls made during the step count");
+    }
+
+    #[test]
+    fn remote_object_ids_name_their_execution_context_in_both_formats() {
+        assert_eq!(remote_object_context("8073063719185903835.2.1"), Some(2));
+        assert_eq!(remote_object_context("-8346116054440059413.17.4"), Some(17));
+        assert_eq!(
+            remote_object_context(r#"{"injectedScriptId":3,"id":7}"#),
+            Some(3)
+        );
+        for unusable in [
+            "",
+            "12",
+            "1.2",
+            "a.b.c",
+            "1.2.3.4",
+            r#"{"id":7}"#,
+            "[1,2,3]",
+        ] {
+            assert_eq!(remote_object_context(unusable), None, "{unusable}");
+        }
+    }
+
+    #[test]
+    fn script_timeouts_stay_short_of_the_deadline_that_would_read_an_overrun_as_unanswered() {
+        let timeout_for = |ms: u64| js_timeout_before(Instant::now() + Duration::from_millis(ms));
+        let long = timeout_for(10_000);
+        assert!(
+            long > Duration::from_millis(9_000) && long <= Duration::from_millis(9_700),
+            "{long:?}"
+        );
+        let short = timeout_for(200);
+        assert!(
+            short >= Duration::from_millis(50) && short <= Duration::from_millis(100),
+            "{short:?}"
+        );
+        assert_eq!(js_timeout_before(Instant::now()), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn only_an_elapsed_internal_error_reads_as_a_script_timeout() {
+        let limit = Duration::from_millis(600);
+        let internal = headless_chrome::types::RemoteError {
+            code: -32603,
+            message: "Internal error".to_string(),
+        };
+        assert!(ended_by_js_timeout(
+            &internal,
+            Duration::from_millis(650),
+            limit
+        ));
+        assert!(!ended_by_js_timeout(
+            &internal,
+            Duration::from_millis(5),
+            limit
+        ));
+        let terminated = headless_chrome::types::RemoteError {
+            code: -32000,
+            message: "Execution was terminated".to_string(),
+        };
+        assert!(ended_by_js_timeout(
+            &terminated,
+            Duration::from_millis(650),
+            limit
+        ));
+        assert!(!ended_by_js_timeout(
+            &terminated,
+            Duration::from_millis(5),
+            limit
+        ));
+        let other = headless_chrome::types::RemoteError {
+            code: -32000,
+            message: "Execution context was destroyed.".to_string(),
+        };
+        assert!(!ended_by_js_timeout(
+            &other,
+            Duration::from_millis(650),
+            limit
+        ));
+    }
+
+    #[test]
+    fn only_the_earliest_deadline_is_reported_as_firing() {
+        let now = Instant::now();
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let transport = now + TRANSPORT_COMMAND_CUTOFF;
+        assert!(deadline_fires_first(at(500), None, transport));
+        assert!(deadline_fires_first(at(500), Some(at(5_000)), transport));
+        assert!(
+            !deadline_fires_first(at(500), Some(at(100)), transport),
+            "an earlier request deadline fires first"
+        );
+        assert!(
+            !deadline_fires_first(at(500), Some(at(500)), transport),
+            "a tie with the request deadline is the request's"
+        );
+        assert!(
+            !deadline_fires_first(at(60_000), Some(at(300_000)), transport),
+            "a 60 s budget loses to the 30 s transport cutoff"
+        );
+        assert!(!deadline_fires_first(at(60_000), None, transport));
+        assert!(
+            !deadline_fires_first(transport, None, transport),
+            "a tie with the transport cutoff is the transport's"
+        );
+    }
+
+    #[derive(Debug)]
+    struct LocalBudgetExpired(headless_chrome::browser::transport::CommandTimeout);
+
+    impl std::fmt::Display for LocalBudgetExpired {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("Local CDP command budget expired")
+        }
+    }
+
+    impl std::error::Error for LocalBudgetExpired {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn only_our_own_budget_turns_a_timeout_into_a_local_one() {
+        let timeout = |effect_unknown| headless_chrome::browser::transport::CommandTimeout {
+            method: "Page.navigate",
+            effect_unknown,
+        };
+        let wrapped = LocalBudgetExpired(timeout(true));
+        assert!(
+            local_command_timeout(&wrapped, true).is_some_and(|found| found.effect_unknown),
+            "a local timeout is found through the transport's context"
+        );
+        let unsent = LocalBudgetExpired(timeout(false));
+        assert!(local_command_timeout(&unsent, true).is_some_and(|found| !found.effect_unknown));
+
+        let now = Instant::now();
+        let ours_first = deadline_fires_first(
+            now + Duration::from_secs(60),
+            Some(now + Duration::from_secs(300)),
+            now + TRANSPORT_COMMAND_CUTOFF,
+        );
+        let cutoff = timeout(true);
+        assert!(local_command_timeout(&cutoff, ours_first).is_none());
+        match history_preflight_failure(&cutoff, ours_first, true, 60_000) {
+            NavigationTriggerError::Failed(message) => {
+                assert!(
+                    refact_browser::is_transport_dead_error(&message),
+                    "the transport cutoff keeps its own report: {message}"
+                );
+                assert!(!message.contains("Timed out after 60000ms"), "{message}");
+            }
+            other => panic!("expected the transport cutoff, got {other:?}"),
+        }
+        let closed = headless_chrome::browser::transport::ConnectionClosed {};
+        assert!(local_command_timeout(&closed, true).is_none());
+    }
+
+    #[test]
+    fn a_connection_lost_while_reading_a_committed_page_keeps_its_report() {
+        let closed = "Unable to make method calls because underlying connection is closed";
+        let marked_url = format!(
+            "https://example.test/?label={}",
+            refact_browser::TRANSPORT_DEAD_MARKERS
+                .join("_")
+                .replace(' ', "")
+        );
+        for (url, ready_state) in [
+            (
+                Err(ProbeFailure::TransportLost(closed.to_string())),
+                Ok("interactive".to_string()),
+            ),
+            (
+                Ok(marked_url.clone()),
+                Err(ProbeFailure::TransportLost(closed.to_string())),
+            ),
+        ] {
+            let message =
+                committed_without_load_report(600, url, ready_state, "https://example.test/");
+            assert!(message.starts_with("Timed out after 600ms"), "{message}");
+            let mut step = StepResult::failure(0, "Navigate", message.clone());
+            assert!(step_hit_dead_transport(&step), "{message}");
+            assert!(terminalize_transport_result(&mut step));
+            assert!(
+                transport_recovery(std::slice::from_ref(&step))
+                    .is_some_and(|recovery| recovery.state_lost),
+                "{message}"
+            );
+        }
+
+        let slow = ProbeFailure::Other("no answer within 1000ms".to_string());
+        for (url, ready_state) in [
+            (Err(slow.clone()), Err(slow.clone())),
+            (Ok(marked_url.clone()), Ok("interactive".to_string())),
+        ] {
+            let message = committed_without_load_report(600, url, ready_state, &marked_url);
+            assert!(
+                message.starts_with(
+                    "Timed out after 600ms: the navigation committed but the load event was not observed"
+                ),
+                "{message}"
+            );
+            let step = StepResult::failure(0, "Navigate", message.clone());
+            assert!(!step_hit_dead_transport(&step), "{message}");
+        }
+    }
+
+    #[test]
+    fn page_derived_text_in_reports_never_reads_as_a_transport_loss() {
+        let markers = refact_browser::TRANSPORT_DEAD_MARKERS.join(" / ");
+        let message = committed_without_load_message(
+            600,
+            &format!("https://example.test/{}", markers.replace(' ', "")),
+            &markers,
+        );
+        assert!(message.starts_with("Timed out after 600ms"), "{message}");
+        assert!(
+            !refact_browser::is_transport_dead_error(&message),
+            "{message}"
+        );
+
+        let value = serde_json::json!({ "text": markers.repeat(10) });
+        assert!(refact_browser::is_transport_dead_error(&json_for_message(
+            &value
+        )));
+        assert!(!refact_browser::is_transport_dead_error(
+            &page_json_for_message(&value)
+        ));
+
+        let canceled = DownloadInfo {
+            guid: "download".to_string(),
+            url: "https://example.test/file".to_string(),
+            frame_id: "frame".to_string(),
+            suggested_filename: format!("{}.bin", markers.replace(' ', "")),
+            local_path: "/tmp/download".to_string(),
+            received_bytes: 0,
+            total_bytes: 0,
+            state: DownloadState::Canceled,
+            failure_reason: Some(markers.clone()),
+        };
+        let step = download_step_result(0, Ok(canceled));
+        assert!(!step.ok);
+        assert!(!step_hit_dead_transport(&step), "{step:?}");
+
+        let lost = download_step_result(0, Err("Download CDP session closed".to_string()));
+        assert!(
+            step_hit_dead_transport(&lost),
+            "a lost download session keeps its transport report"
+        );
+    }
+
+    fn frame_state(entry_id: u32, url: &str) -> NavigationState {
+        NavigationState {
+            entry_id,
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unanswered_navigation_is_stopped_only_while_its_frame_is_uncommitted() {
+        let before = frame_state(1, "https://example.test/old");
+        let quiet = || false;
+
+        let mut stops = 0;
+        let mut reads = vec![
+            Ok(frame_state(1, "https://example.test/old")),
+            Ok(frame_state(1, "https://example.test/old")),
+        ]
+        .into_iter();
+        let message = conclude_unanswered_navigation(
+            600,
+            &before,
+            &mut || reads.next().unwrap(),
+            &quiet,
+            &mut || {
+                stops += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stops, 1);
+        assert!(message.starts_with("Timed out after 600ms"), "{message}");
+        assert!(message.contains("not committed"), "{message}");
+        assert!(
+            message.contains("still shows https://example.test/old"),
+            "{message}"
+        );
+
+        for (reads, committed_event) in [
+            (vec![Ok(frame_state(2, "https://example.test/new"))], false),
+            (vec![Ok(frame_state(1, "https://example.test/new"))], true),
+        ] {
+            let mut stops = 0;
+            let mut reads = reads.into_iter();
+            let message = conclude_unanswered_navigation(
+                600,
+                &before,
+                &mut || reads.next().unwrap(),
+                &|| committed_event,
+                &mut || {
+                    stops += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(stops, 0, "a committed navigation must not be stopped");
+            assert!(
+                message.contains("committed but the load event was not observed"),
+                "{message}"
+            );
+            assert!(message.contains("https://example.test/new"), "{message}");
+        }
+
+        let mut reads = vec![
+            Ok(frame_state(1, "https://example.test/old")),
+            Ok(frame_state(3, "https://example.test/late")),
+        ]
+        .into_iter();
+        let message = conclude_unanswered_navigation(
+            600,
+            &before,
+            &mut || reads.next().unwrap(),
+            &quiet,
+            &mut || Ok(()),
+        );
+        assert!(
+            message.contains("committed to https://example.test/late while it was being stopped"),
+            "a late commit must not be reported as the old page: {message}"
+        );
+        assert!(!message.contains("still shows"), "{message}");
+
+        let mut stops = 0;
+        let mut reads = vec![Err("no answer within 1000ms".to_string())].into_iter();
+        let message = conclude_unanswered_navigation(
+            600,
+            &before,
+            &mut || reads.next().unwrap(),
+            &quiet,
+            &mut || {
+                stops += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stops, 0, "an unverified tab must not be stopped");
+        assert!(message.contains("could not be read"), "{message}");
+        assert!(
+            !refact_browser::is_transport_dead_error(&message),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn navigation_reports_never_quote_page_urls_as_transport_markers() {
+        let quoted = format!(
+            "https://example.test/?label={}",
+            refact_browser::TRANSPORT_DEAD_MARKERS
+                .join("_")
+                .replace(' ', "")
+        );
+        let before = frame_state(1, &quoted);
+        for (reads, committed) in [
+            (
+                vec![Ok(frame_state(1, &quoted)), Ok(frame_state(1, &quoted))],
+                false,
+            ),
+            (vec![Ok(frame_state(2, &quoted))], false),
+            (
+                vec![Ok(frame_state(1, &quoted)), Ok(frame_state(3, &quoted))],
+                false,
+            ),
+            (vec![Ok(frame_state(1, &quoted))], true),
+        ] {
+            let mut reads = reads.into_iter();
+            let message = conclude_unanswered_navigation(
+                600,
+                &before,
+                &mut || reads.next().unwrap(),
+                &|| committed,
+                &mut || Ok(()),
+            );
+            assert!(message.starts_with("Timed out after 600ms"), "{message}");
+            assert!(
+                !refact_browser::is_transport_dead_error(&message),
+                "a page URL must not read as a transport loss: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_thrown_text_never_reads_as_a_dead_transport() {
+        let markers = refact_browser::TRANSPORT_DEAD_MARKERS;
+        let every = markers.join("");
+        let spaced = markers.join(" / ");
+        for thrown in markers
+            .iter()
+            .map(|marker| format!("Error: {} while reading", marker.to_uppercase()))
+            .chain([every.repeat(30), spaced.repeat(40), format!("é{}é", every)])
+        {
+            assert!(refact_browser::is_transport_dead_error(&thrown));
+            let text = page_error_text(&thrown);
+            assert!(
+                !refact_browser::is_transport_dead_error(&text),
+                "a marker survived in {text:?}"
+            );
+            assert_eq!(text.replace('\u{2060}', ""), thrown);
+        }
+        assert_eq!(page_error_text("Error: boom"), "Error: boom");
+    }
+
+    fn quoted_transport_failure() -> StepResult {
+        StepResult::failure(
+            0,
+            "Assertion failed: to_have_js_property",
+            format!(
+                "Expected \"x\" but received {:?}",
+                refact_browser::TRANSPORT_DEAD_MARKERS.join(" ").repeat(30)
+            ),
+        )
+    }
+
+    #[test]
+    fn only_a_witnessed_failure_or_a_closed_transport_classifies_markers_as_a_loss() {
+        let mut page_text = quoted_transport_failure();
+        attribute_transport_markers(&mut page_text, false, true);
+        assert!(!step_hit_dead_transport(&page_text), "{page_text:?}");
+        assert!(!terminalize_transport_result(&mut page_text));
+        assert!(transport_recovery(std::slice::from_ref(&page_text)).is_none());
+        assert!(page_text
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("Expected \"x\" but received")));
+
+        for (witnessed, open) in [(true, true), (false, false), (true, false)] {
+            let mut loss = quoted_transport_failure();
+            attribute_transport_markers(&mut loss, witnessed, open);
+            assert_eq!(loss.error, quoted_transport_failure().error);
+            assert!(terminalize_transport_result(&mut loss));
+            assert_eq!(loss.outcome.as_deref(), Some("effect_unknown"));
+            assert!(
+                transport_recovery(std::slice::from_ref(&loss))
+                    .is_some_and(|recovery| recovery.state_lost),
+                "witnessed={witnessed} open={open}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_history_preflight_timeout_is_local_unless_the_connection_closed() {
+        let unanswered = headless_chrome::browser::transport::CommandTimeout {
+            method: "Page.getNavigationHistory",
+            effect_unknown: true,
+        };
+        let unsent = headless_chrome::browser::transport::CommandTimeout {
+            method: "Page.getNavigationHistory",
+            effect_unknown: false,
+        };
+        let closed = headless_chrome::browser::transport::ConnectionClosed {};
+        for (error, expected) in [
+            (
+                &unanswered as &(dyn std::error::Error + Send + Sync + 'static),
+                "the navigation was not sent; the tab did not answer in time",
+            ),
+            (
+                &unsent,
+                "the navigation was not sent, so the tab was not touched",
+            ),
+        ] {
+            match history_preflight_failure(error, true, true, 600) {
+                NavigationTriggerError::Concluded(message) => {
+                    assert!(message.starts_with("Timed out after 600ms"), "{message}");
+                    assert!(message.contains(expected), "{message}");
+                    assert!(
+                        !refact_browser::is_transport_dead_error(&message),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected a local timeout, got {other:?}"),
+            }
+        }
+        for (error, ours_first, open) in [
+            (
+                &unanswered as &(dyn std::error::Error + Send + Sync + 'static),
+                false,
+                true,
+            ),
+            (&unanswered, true, false),
+            (&closed, true, true),
+        ] {
+            match history_preflight_failure(error, ours_first, open, 600) {
+                NavigationTriggerError::Failed(message) => assert!(
+                    refact_browser::is_transport_dead_error(&message),
+                    "{message}"
+                ),
+                other => panic!("expected a transport failure, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn main_world_calls_carry_no_user_gesture() {
+        let arguments = [Value::String("jsprop".to_string())];
+        let literals = staged_argument_literals(&arguments).unwrap();
+        for await_promise in [false, true] {
+            let staged = StagedCall {
+                object_id: "8073063719185903835.4.1".to_string(),
+                function_declaration: "function(receiver, name) { return receiver[name]; }",
+                arguments: &arguments,
+                await_promise,
+                return_by_value: true,
+                generate_preview: false,
+                silent: false,
+            };
+            let call = staged_evaluate("__slot", 4, &staged, &literals, Duration::from_millis(750));
+            assert_eq!(call.user_gesture, Some(false));
+            assert_eq!(call.await_promise, Some(await_promise));
+            assert_eq!(call.return_by_value, Some(true));
+            assert_eq!(call.context_id, Some(4));
+            assert_eq!(call.timeout, Some(750.0));
+            assert!(call
+                .expression
+                .contains("function(receiver, name) { return receiver[name]; }"));
+            assert!(call
+                .expression
+                .contains(r#"__refact_fn(__refact_target, "jsprop")"#));
+        }
+    }
+
+    #[test]
+    fn staged_arguments_arrive_as_the_values_that_were_sent() {
+        let arguments = [
+            Value::String("plain".to_string()),
+            Value::String("quote\"slash\\".to_string()),
+            Value::String("line\nbreak\r\ttab\u{0}nul".to_string()),
+            Value::String("separators\u{2028}\u{2029}".to_string()),
+            Value::String("</script><!--".to_string()),
+            Value::String("__proto__".to_string()),
+            Value::String("emoji😀ünï".to_string()),
+            Value::Null,
+            Value::Bool(true),
+            serde_json::json!(1.5),
+        ];
+        let literals = staged_argument_literals(&arguments).unwrap();
+        let sent = format!("[{}]", literals.strip_prefix(", ").unwrap());
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&sent).unwrap(),
+            arguments
+        );
+        assert_eq!(staged_argument_literals(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn staged_arguments_a_literal_cannot_carry_faithfully_are_refused() {
+        for argument in [
+            serde_json::json!({"__proto__": {"polluted": true}}),
+            serde_json::json!({"plain": 1}),
+            serde_json::json!(["array"]),
+        ] {
+            let refused = staged_argument_literals(&[Value::String("fine".to_string()), argument]);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("strings, numbers, booleans or null")),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_busy_while_the_receiver_is_staged_leaves_the_step_retry_safe() {
+        let before = busy_page_calls_witnessed_here();
+        note_busy_page_call();
+        let staged = staging_failed(
+            PageCallError::Unfinished {
+                page_responsive: false,
+            },
+            before,
+        );
+        assert!(matches!(staged, PageCallError::NotSent));
+        let mut unsent = StepResult::failure(0, "Wait for function", PAGE_CALL_NOT_SENT);
+        mark_busy_page_unknown(&mut unsent, before);
+        assert_eq!(unsent.outcome, None, "the predicate was never sent");
+
+        note_busy_page_call();
+        let mut sent = StepResult::failure(1, "Wait for function", "the page was busy");
+        mark_busy_page_unknown(&mut sent, before);
+        assert_eq!(
+            sent.outcome.as_deref(),
+            Some("effect_unknown"),
+            "a busy page after the predicate was sent still makes the effect unknown"
+        );
+
+        let mark = busy_page_calls_witnessed_here();
+        assert!(matches!(
+            staging_failed(PageCallError::Failed("boom".to_string()), mark),
+            PageCallError::Failed(error) if error == "boom"
+        ));
+        assert!(matches!(
+            staging_failed(PageCallError::Terminated, mark),
+            PageCallError::Terminated
+        ));
+        assert_eq!(busy_page_calls_witnessed_here(), mark);
+    }
+
+    #[test]
     fn all_texts_limit_defaults_and_clamps_to_the_extraction_cap() {
         let settings = browser_settings::current();
         assert_eq!(all_texts_limit(None), settings.capture.default_all_texts);
@@ -13278,6 +17487,7 @@ mod tests {
                     expected_url: Some("https://example.test/next".to_string()),
                     allow_same_document: true,
                 },
+                Instant::now(),
                 Duration::ZERO,
             )
             .unwrap(),
@@ -13309,6 +17519,7 @@ mod tests {
                 expected_url: Some("https://example.test/next".to_string()),
                 allow_same_document: true,
             },
+            Instant::now(),
             Duration::ZERO,
         )
         .unwrap();
@@ -13344,6 +17555,7 @@ mod tests {
                 expected_url: None,
                 allow_same_document: false,
             },
+            Instant::now(),
             Duration::ZERO,
         )
         .unwrap();
@@ -13958,5 +18170,729 @@ mod tests {
         );
         assert!(!dead.ok);
         assert_eq!(dead.error.as_deref(), Some(DEAD_TRANSPORT));
+    }
+}
+
+#[cfg(test)]
+mod agent_coordination_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn step(value: Value) -> BrowserStep {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn activity(value: Value) -> (String, String) {
+        step_activity(&step(value))
+    }
+
+    #[test]
+    fn step_activity_names_the_target_but_never_typed_text_or_scripts() {
+        assert_eq!(
+            activity(
+                json!({"action":"click","locator":{"by":"role","role":"button","name":"Submit"}})
+            ),
+            ("click".to_string(), "click button \"Submit\"".to_string())
+        );
+        let (action, summary) = activity(
+            json!({"action":"fill","locator":{"by":"label","value":"Password"},"text":"hunter2"}),
+        );
+        assert_eq!(
+            (action.as_str(), summary.as_str()),
+            ("fill", "fill label \"Password\"")
+        );
+        assert_eq!(
+            activity(json!({"action":"eval","expression":"localStorage.token"})),
+            ("eval".to_string(), "eval".to_string())
+        );
+        assert_eq!(
+            activity(json!({"action":"navigate","url":"https://example.com/a"})).1,
+            "navigate https://example.com/a"
+        );
+        assert_eq!(
+            activity(json!({"action":"switch_tab","tab":{"type":"id","id":"T1"}})).1,
+            "switch tab tab T1"
+        );
+        assert_eq!(
+            activity(json!({"action":"press_key","key":"Enter"})).1,
+            "press key Enter"
+        );
+        assert_eq!(
+            activity(json!({"action":"press_key","key":"q"})),
+            ("press_key".to_string(), "press key".to_string())
+        );
+        assert_eq!(
+            activity(json!({"action":"click","locator":{"by":"css","value":"#save"}})).1,
+            "click #save"
+        );
+    }
+
+    #[test]
+    fn step_activity_summaries_stay_short_for_huge_urls_and_locators() {
+        let cap = refact_browser::shell::activity::SUMMARY_CHARS * 3;
+        let huge = "x".repeat(4 << 20);
+        let (action, summary) =
+            activity(json!({"action":"navigate","url":format!("data:text/html,{huge}")}));
+        assert_eq!(action, "navigate");
+        assert!(
+            summary.starts_with("navigate data:text/html,xxxx"),
+            "{summary:.40}"
+        );
+        assert!(summary.chars().count() < cap, "{}", summary.len());
+        let (action, summary) =
+            activity(json!({"action":"click","locator":{"by":"text","value":huge}}));
+        assert_eq!(action, "click");
+        assert!(summary.starts_with("click text \"xxxx"), "{summary:.40}");
+        assert!(summary.chars().count() < cap, "{}", summary.len());
+    }
+
+    #[test]
+    fn step_activity_reads_names_and_targets_from_the_typed_step() {
+        for (value, expected) in [
+            (json!({"action":"reload"}), ("reload", "reload")),
+            (json!({"action":"list_tabs"}), ("list_tabs", "list tabs")),
+            (json!({"action":"tap","x":1.0,"y":2.0}), ("tap", "tap")),
+            (
+                json!({"action":"tap","locator":{"by":"css","value":"#go"}}),
+                ("tap", "tap #go"),
+            ),
+            (
+                json!({"action":"wait_for_function","expression":"window.ready","locator":{"by":"css","value":"#app"}}),
+                ("wait_for_function", "wait for function #app"),
+            ),
+            (
+                json!({"action":"add_script_tag","url":"https://cdn.example/x.js"}),
+                ("add_script_tag", "add script tag https://cdn.example/x.js"),
+            ),
+            (
+                json!({"action":"open_tab","url":"https://example.com/"}),
+                ("open_tab", "open tab https://example.com/"),
+            ),
+            (
+                json!({"action":"close_tab","tab":{"type":"id","id":"T2"}}),
+                ("close_tab", "close tab tab T2"),
+            ),
+            (
+                json!({"action":"drag_and_drop","source":{"by":"css","value":"#a"},"target":{"by":"css","value":"#b"}}),
+                ("drag_and_drop", "drag and drop"),
+            ),
+            (
+                json!({"action":"cdp_send","method":"Page.reload","params":{"token":"hunter2"}}),
+                ("cdp_send", "cdp send"),
+            ),
+            (
+                json!({"action":"send_web_socket_message","pattern":"ws://**","text":"hunter2"}),
+                ("send_web_socket_message", "send web socket message"),
+            ),
+            (
+                json!({"action":"set_http_credentials","username":"u","password":"hunter2"}),
+                ("set_http_credentials", "set http credentials"),
+            ),
+        ] {
+            let (action, summary) = activity(value.clone());
+            assert_eq!((action.as_str(), summary.as_str()), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn steps_that_do_not_act_on_the_current_tab_survive_a_takeover() {
+        for allowed in [
+            json!({"action":"open_tab"}),
+            json!({"action":"list_tabs"}),
+            json!({"action":"switch_tab","tab":{"type":"id","id":"T2"}}),
+            json!({"action":"close_tab","tab":{"type":"id","id":"T2"}}),
+        ] {
+            assert!(
+                step_leaves_current_tab_alone(&step(allowed.clone())),
+                "{allowed}"
+            );
+        }
+        for refused in [
+            json!({"action":"close_tab"}),
+            json!({"action":"handle_dialog","accept":true}),
+            json!({"action":"tab_log"}),
+            json!({"action":"eval","expression":"1"}),
+            json!({"action":"navigate","url":"https://example.com"}),
+        ] {
+            assert!(
+                !step_leaves_current_tab_alone(&step(refused.clone())),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_dialog_failure_names_the_kind_and_redacts_the_message() {
+        let dialog = refact_browser::shell::events::Dialog {
+            dialog_id: "d1".into(),
+            kind: refact_browser::shell::events::DialogKind::Confirm,
+            message: "Delete? token=hunter2".into(),
+            default_prompt: String::new(),
+            frame_origin: "https://example.com".into(),
+            during_agent: false,
+            opened_ms: 1,
+        };
+        let failed = dialog_pending_failure(3, "T1", &dialog);
+        assert!(!failed.ok);
+        assert_eq!(failed.step_index, 3);
+        assert_eq!(failed.outcome.as_deref(), Some("dialog_pending"));
+        let error = failed.error.unwrap();
+        assert!(
+            error.starts_with("dialog_pending: a confirm dialog on tab T1"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+        assert_eq!(
+            failed.data.unwrap()["dialog_pending"],
+            json!({"tab_id":"T1","kind":"confirm","message":"Delete? token=[REDACTED]"})
+        );
+    }
+
+    #[test]
+    fn reports_note_the_users_zoom_and_list_human_activity_without_content() {
+        assert_eq!(zoom_note("T1", 1.0), None);
+        assert_eq!(
+            zoom_note("T1", 1.5).as_deref(),
+            Some("Tab T1 is zoomed to 150% in the user's browser view; screenshots, page widths and coordinates reflect that zoom.")
+        );
+        let note = human_activity_note(refact_browser::shell::activity::HumanActivitySummary {
+            tab_id: "T1".into(),
+            kind: refact_browser::shell::journal::HumanActivityKind::Navigate,
+            count: 2,
+            first_ms: 10,
+            last_ms: 20,
+        });
+        let report = ExecutionReport {
+            ok: true,
+            human_activity: vec![note],
+            ..ExecutionReport::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["human_activity"],
+            json!([{"tab_id":"T1","kind":"navigate","count":2,"first_ms":10,"last_ms":20}])
+        );
+        let quiet = serde_json::to_value(ExecutionReport::default()).unwrap();
+        assert!(quiet.get("human_activity").is_none());
+    }
+
+    #[test]
+    fn chrome_help_names_the_fields_the_coordination_code_emits() {
+        let keys = |value: &Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let added = |with: &Value, without: &Value| {
+            let added = keys(with)
+                .difference(&keys(without))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(added.len(), 1, "{with}");
+            added[0].clone()
+        };
+        let tab = |id: &str| TabInfo {
+            id: id.into(),
+            target_id: id.into(),
+            url: String::new(),
+            title: String::new(),
+            active: false,
+            opener: None,
+            opened_by_step: None,
+            name: None,
+        };
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            "private".to_string(),
+            refact_browser::TabMeta {
+                agent_access: refact_browser::shell::events::AgentAccess::UserOnly,
+                ..Default::default()
+            },
+        );
+        let private = listed_tab(tab("private"), &meta);
+        let access = added(&private, &listed_tab(tab("shared"), &meta));
+        let user_only = private[&access].as_str().unwrap().to_string();
+
+        let note = human_activity_note(refact_browser::shell::activity::HumanActivitySummary {
+            tab_id: "T1".into(),
+            kind: refact_browser::shell::journal::HumanActivityKind::Pointer,
+            count: 1,
+            first_ms: 1,
+            last_ms: 1,
+        });
+        let activity = added(
+            &serde_json::to_value(ExecutionReport {
+                human_activity: vec![note],
+                ..ExecutionReport::default()
+            })
+            .unwrap(),
+            &serde_json::to_value(ExecutionReport::default()).unwrap(),
+        );
+
+        let dialog = refact_browser::shell::events::Dialog {
+            dialog_id: "d1".into(),
+            kind: refact_browser::shell::events::DialogKind::Alert,
+            message: String::new(),
+            default_prompt: String::new(),
+            frame_origin: String::new(),
+            during_agent: false,
+            opened_ms: 1,
+        };
+        let pending = dialog_pending_failure(0, "T1", &dialog).outcome.unwrap();
+        let warned =
+            warn_shared_runtime_step(StepResult::success(0, "Offline"), SHARED_SETTING_WARNING);
+        let warning = added(warned.data.as_ref().unwrap(), &json!({}));
+        let answer = serde_json::to_value(BrowserStep::HandleDialog {
+            accept: true,
+            prompt_text: None,
+        })
+        .unwrap()["action"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let help = crate::tools::tool_chrome::chrome_help_text;
+        for name in [&access, &user_only, &activity] {
+            assert!(
+                help(Some("tabs")).contains(name.as_str()),
+                "tabs help lacks {name}"
+            );
+        }
+        assert!(
+            help(Some("dialogs")).contains(&pending),
+            "dialogs help lacks {pending}"
+        );
+        assert!(
+            help(Some("reset")).contains(&warning),
+            "reset help lacks {warning}"
+        );
+        for name in [&activity, &pending, &answer] {
+            assert!(
+                crate::tools::tool_chrome::CHROME_DESCRIPTION.contains(name.as_str()),
+                "description lacks {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ledger_tracks_what_each_chat_registered() {
+        let ok = StepResult::success(0, "ok").with_data(json!({"id":"init7"}));
+        let failed = StepResult::failure(0, "x", "boom");
+        let route = |pattern: &str| json!({"action":"route","pattern":pattern,"handler":{"type":"abort","reason":"failed"}});
+        let mut ledger = ChatLedger::new();
+        let mut apply = |chat: &str, value: Value, result: &StepResult| {
+            update_chat_ledger(&mut ledger, chat, &step(value), result);
+        };
+        apply("a", route("https://a.test/**"), &ok);
+        apply("b", route("https://b.test/**"), &ok);
+        apply("a", route("https://never.test/**"), &failed);
+        apply("a", json!({"action":"add_init_script","content":"1"}), &ok);
+        apply(
+            "b",
+            json!({"action":"route_web_socket","pattern":"wss://b.test/**"}),
+            &ok,
+        );
+        apply(
+            "a",
+            json!({"action":"add_locator_handler","name":"cookies","locator":{"by":"css","value":"#c"},"handler":{"type":"click"}}),
+            &ok,
+        );
+        apply(
+            "b",
+            json!({"action":"add_locator_handler","name":"cookies","locator":{"by":"css","value":"#c"},"handler":{"type":"click"}}),
+            &ok,
+        );
+        fn owned(ledger: &ChatLedger, chat: &str) -> Vec<ChatOwned> {
+            ledger
+                .iter()
+                .filter(|(owner, _)| owner == chat)
+                .map(|(_, item)| item.clone())
+                .collect()
+        }
+        assert_eq!(
+            owned(&ledger, "a"),
+            [
+                ChatOwned::Route(UrlPattern::Text("https://a.test/**".into())),
+                ChatOwned::InitScript("init7".into()),
+            ]
+        );
+        assert_eq!(
+            owned(&ledger, "b"),
+            [
+                ChatOwned::Route(UrlPattern::Text("https://b.test/**".into())),
+                ChatOwned::WebSocketRoute(UrlPattern::Text("wss://b.test/**".into())),
+                ChatOwned::LocatorHandler("cookies".into()),
+            ]
+        );
+        update_chat_ledger(
+            &mut ledger,
+            "b",
+            &step(json!({"action":"unroute"})),
+            &StepResult::success(0, "ok"),
+        );
+        assert!(ledger
+            .iter()
+            .all(|(_, item)| !matches!(item, ChatOwned::Route(_) | ChatOwned::HarReplay)));
+        update_chat_ledger(
+            &mut ledger,
+            "a",
+            &step(json!({"action":"remove_init_script","id":"init7"})),
+            &StepResult::success(0, "ok"),
+        );
+        assert!(owned(&ledger, "a").is_empty());
+    }
+
+    #[test]
+    fn shared_runtime_steps_are_classified_and_warned_only_on_success() {
+        assert_eq!(
+            shared_runtime_warning(&step(json!({"action":"set_offline","offline":true}))),
+            Some(SHARED_SETTING_WARNING)
+        );
+        assert_eq!(
+            shared_runtime_warning(&step(json!({"action":"add_init_script","content":"1"}))),
+            Some(SHARED_REGISTRATION_WARNING)
+        );
+        assert_eq!(
+            shared_runtime_warning(&step(json!({"action":"set_cpu_throttling","rate":4}))),
+            None
+        );
+        let warned =
+            warn_shared_runtime_step(StepResult::success(1, "Offline"), SHARED_SETTING_WARNING);
+        assert_eq!(
+            warned.summary,
+            format!("Offline. Warning: {SHARED_SETTING_WARNING}")
+        );
+        assert_eq!(
+            warned.data.unwrap()["shared_runtime_warning"],
+            SHARED_SETTING_WARNING
+        );
+        let failed = warn_shared_runtime_step(
+            StepResult::failure(1, "Offline", "boom"),
+            SHARED_SETTING_WARNING,
+        );
+        assert_eq!(failed.summary, "Offline");
+    }
+
+    #[test]
+    fn taken_over_tabs_are_listed_without_url_or_title() {
+        let tab = |id: &str| TabInfo {
+            id: id.into(),
+            target_id: id.into(),
+            url: format!("https://{id}.example/private"),
+            title: format!("{id} title"),
+            active: false,
+            opener: None,
+            opened_by_step: None,
+            name: None,
+        };
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            "mine".to_string(),
+            refact_browser::TabMeta {
+                agent_access: refact_browser::shell::events::AgentAccess::UserOnly,
+                ..Default::default()
+            },
+        );
+        meta.insert("shared".to_string(), refact_browser::TabMeta::default());
+        let (mut private, mut shared, mut unknown) = (tab("mine"), tab("shared"), tab("new"));
+        assert!(hide_user_only_tab(&mut private, &meta));
+        assert_eq!((private.url.as_str(), private.title.as_str()), ("", ""));
+        assert_eq!(private.id, "mine");
+        assert!(!hide_user_only_tab(&mut shared, &meta));
+        assert_eq!(shared.url, "https://shared.example/private");
+        assert!(!hide_user_only_tab(&mut unknown, &meta));
+        assert_eq!(unknown.title, "new title");
+    }
+
+    #[test]
+    fn tab_ownership_follows_the_last_chat_then_the_opener() {
+        let meta = |opened: Option<&str>, last: Option<&str>| refact_browser::TabMeta {
+            opened_by_chat: opened.map(str::to_owned),
+            last_chat: last.map(str::to_owned),
+            ..Default::default()
+        };
+        assert!(chat_owns_tab(&meta(Some("a"), None), "a"));
+        assert!(chat_owns_tab(&meta(Some("b"), Some("a")), "a"));
+        assert!(!chat_owns_tab(&meta(Some("a"), Some("b")), "a"));
+        assert!(!chat_owns_tab(&meta(None, None), "a"));
+        let mut context = refact_browser::ContextState::default();
+        assert!(active_context_overrides(&context).is_empty());
+        context.offline = true;
+        context.locale = Some("de-DE".into());
+        assert_eq!(
+            active_context_overrides(&context),
+            ["locale", "offline mode"]
+        );
+    }
+
+    fn meta_of(
+        opened: Option<&str>,
+        last: Option<&str>,
+        access: refact_browser::shell::events::AgentAccess,
+    ) -> refact_browser::TabMeta {
+        refact_browser::TabMeta {
+            opened_by_chat: opened.map(str::to_owned),
+            last_chat: last.map(str::to_owned),
+            agent_access: access,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_chat_reset_covers_its_own_tabs_and_an_unclaimed_batch_tab_only() {
+        use refact_browser::shell::events::AgentAccess::{Shared, UserOnly};
+        let own = meta_of(Some("a"), Some("a"), Shared);
+        let theirs = meta_of(Some("b"), Some("b"), Shared);
+        let unclaimed = meta_of(Some("b"), None, Shared);
+        let private = meta_of(Some("a"), Some("a"), UserOnly);
+        assert!(chat_resets_tab(Some(&own), "a", false));
+        assert!(!chat_resets_tab(Some(&theirs), "a", false));
+        assert!(
+            !chat_resets_tab(Some(&theirs), "a", true),
+            "targeting another chat's tab does not make its state ours"
+        );
+        assert!(chat_resets_tab(Some(&unclaimed), "a", true));
+        assert!(chat_resets_tab(None, "a", true));
+        assert!(!chat_resets_tab(None, "a", false));
+        assert!(!chat_resets_tab(Some(&private), "a", false));
+        assert!(!chat_resets_tab(Some(&private), "a", true));
+    }
+
+    #[test]
+    fn another_chat_has_state_through_its_registrations_or_its_tabs() {
+        use refact_browser::shell::events::AgentAccess::Shared;
+        let tabs = ["t1".to_string(), "t2".to_string()];
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("t1".to_string(), meta_of(Some("a"), Some("a"), Shared));
+        assert!(!other_chat_has_state("a", &ChatLedger::new(), &tabs, &meta));
+        let ledger = vec![("b".to_string(), ChatOwned::HarReplay)];
+        assert!(other_chat_has_state("a", &ledger, &tabs, &meta));
+        meta.insert("t2".to_string(), meta_of(Some("b"), None, Shared));
+        assert!(other_chat_has_state("a", &ChatLedger::new(), &tabs, &meta));
+        assert!(
+            !other_chat_has_state("a", &ChatLedger::new(), &tabs[..1], &meta),
+            "closed tabs do not count"
+        );
+    }
+
+    #[test]
+    fn target_listings_blank_the_url_and_title_of_taken_over_tabs() {
+        use refact_browser::shell::events::AgentAccess::{Shared, UserOnly};
+        let mut meta = std::collections::HashMap::new();
+        meta.insert("mine".to_string(), meta_of(Some("a"), Some("a"), UserOnly));
+        meta.insert("shared".to_string(), meta_of(Some("a"), Some("a"), Shared));
+        let info = |id: &str| json!({"targetId": id, "type": "page", "url": format!("https://{id}.test/"), "title": id});
+        let mut listing = json!({"targetInfos": [info("mine"), info("shared"), info("other")]});
+        hide_user_only_targets(&mut listing, &meta);
+        assert_eq!(
+            listing["targetInfos"],
+            json!([
+                {"targetId": "mine", "type": "page", "url": "", "title": ""},
+                info("shared"),
+                info("other")
+            ])
+        );
+        let mut single = json!({"targetInfo": info("mine")});
+        hide_user_only_targets(&mut single, &meta);
+        assert_eq!(
+            single,
+            json!({"targetInfo": {"targetId": "mine", "type": "page", "url": "", "title": ""}})
+        );
+    }
+
+    #[test]
+    fn a_popup_wait_never_adopts_a_tab_the_user_opened() {
+        use refact_browser::shell::events::Initiator;
+        let baseline = std::collections::BTreeSet::from(["old".to_string()]);
+        let mut meta = std::collections::HashMap::new();
+        for (id, initiator) in [("user", Initiator::User), ("popup", Initiator::Page)] {
+            meta.insert(
+                id.to_string(),
+                refact_browser::TabMeta {
+                    initiator,
+                    ..Default::default()
+                },
+            );
+        }
+        let openers = ["user", "popup"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_string(),
+                    TabOpener {
+                        tab_id: "agent".to_string(),
+                        frame_id: None,
+                    },
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let ids = || ["old", "user", "popup"].map(str::to_string);
+        assert_eq!(
+            awaited_popup_id(ids(), &baseline, &meta, &openers, Some("agent"), true).as_deref(),
+            Some("popup")
+        );
+        assert_eq!(
+            awaited_popup_id(ids(), &baseline, &meta, &openers, None, false).as_deref(),
+            Some("popup")
+        );
+        assert_eq!(
+            awaited_popup_id(ids(), &baseline, &meta, &openers, Some("other"), true),
+            None
+        );
+        assert_eq!(
+            awaited_popup_id(
+                ["old", "user"].map(str::to_string),
+                &baseline,
+                &meta,
+                &openers,
+                None,
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn recording_and_socket_steps_warn_and_non_object_data_survives() {
+        assert_eq!(
+            shared_runtime_warning(&step(json!({"action":"start_har_recording"}))),
+            Some(SHARED_RECORDING_WARNING)
+        );
+        assert_eq!(
+            shared_runtime_warning(&step(json!({"action":"stop_har_recording"}))),
+            Some(SHARED_RECORDING_WARNING)
+        );
+        assert_eq!(
+            shared_runtime_warning(&step(
+                json!({"action":"send_web_socket_message","pattern":"ws://**","text":"x"})
+            )),
+            Some(SHARED_SOCKET_WARNING)
+        );
+        assert_eq!(
+            shared_runtime_warning(&step(
+                json!({"action":"close_web_socket","pattern":"ws://**"})
+            )),
+            Some(SHARED_SOCKET_WARNING)
+        );
+        let listed = warn_shared_runtime_step(
+            StepResult::success(0, "Listed").with_data(json!(["kept"])),
+            SHARED_SOCKET_WARNING,
+        );
+        assert_eq!(listed.data, Some(json!(["kept"])));
+        assert!(listed.summary.ends_with(SHARED_SOCKET_WARNING));
+    }
+
+    #[test]
+    fn a_loss_gates_only_the_chats_that_had_state_until_each_acknowledges_and_restores() {
+        let mut sessions = ChatSessions::new();
+        let now = Instant::now();
+        let key = |chat: &str| ("project-browser:p".to_string(), chat.to_string());
+        let gate = |sessions: &mut ChatSessions, chat: &str, losses: u64, acknowledged: bool| {
+            chat_session_gate(
+                sessions,
+                key(chat),
+                ("gen-1".to_string(), losses),
+                acknowledged,
+                now,
+            )
+        };
+        assert_eq!(gate(&mut sessions, "a", 0, false), ChatSessionGate::Clear);
+        assert_eq!(gate(&mut sessions, "b", 0, false), ChatSessionGate::Clear);
+        assert_eq!(gate(&mut sessions, "a", 1, false), ChatSessionGate::Lost);
+        assert_eq!(gate(&mut sessions, "a", 1, true), ChatSessionGate::Fenced);
+        assert_eq!(gate(&mut sessions, "a", 1, false), ChatSessionGate::Fenced);
+        restore_chat_session(&mut sessions, &key("a"), now);
+        assert_eq!(gate(&mut sessions, "a", 1, false), ChatSessionGate::Clear);
+        assert_eq!(
+            gate(&mut sessions, "b", 1, false),
+            ChatSessionGate::Lost,
+            "chat A's acknowledgement does not answer for chat B"
+        );
+        assert_eq!(
+            gate(&mut sessions, "c", 1, false),
+            ChatSessionGate::Clear,
+            "a chat that had nothing before the loss is not gated"
+        );
+        assert_eq!(
+            gate(&mut sessions, "a", 2, false),
+            ChatSessionGate::Lost,
+            "a second loss gates again"
+        );
+        assert_eq!(
+            chat_session_gate(
+                &mut sessions,
+                key("c"),
+                ("gen-2".to_string(), 0),
+                false,
+                now
+            ),
+            ChatSessionGate::Lost,
+            "a relaunched runtime is a new session generation"
+        );
+        assert_eq!(
+            chat_session_gate(
+                &mut sessions,
+                ("project-browser:q".to_string(), "a".to_string()),
+                ("gen-9".to_string(), 0),
+                false,
+                now,
+            ),
+            ChatSessionGate::Clear,
+            "records belong to one project browser"
+        );
+    }
+
+    #[test]
+    fn chat_session_records_expire_and_are_capped_per_owner() {
+        let mut sessions = ChatSessions::new();
+        let start = Instant::now();
+        let current = || ("gen-1".to_string(), 0);
+        let key = |owner: &str, chat: usize| (owner.to_string(), format!("chat-{chat}"));
+        for chat in 0..CHAT_SESSIONS_PER_OWNER {
+            let seen = start + Duration::from_secs(chat as u64);
+            chat_session_gate(&mut sessions, key("p", chat), current(), false, seen);
+        }
+        chat_session_gate(&mut sessions, key("q", 0), current(), false, start);
+        let later = start + Duration::from_secs(CHAT_SESSIONS_PER_OWNER as u64);
+        chat_session_gate(
+            &mut sessions,
+            key("p", CHAT_SESSIONS_PER_OWNER),
+            current(),
+            false,
+            later,
+        );
+        assert_eq!(
+            sessions.keys().filter(|(owner, _)| owner == "p").count(),
+            CHAT_SESSIONS_PER_OWNER
+        );
+        assert!(
+            !sessions.contains_key(&key("p", 0)),
+            "the least recently seen chat of a full owner is dropped"
+        );
+        assert!(sessions.contains_key(&key("p", 1)));
+        assert!(
+            sessions.contains_key(&key("q", 0)),
+            "another owner's records are untouched"
+        );
+        let expired = later + CHAT_SESSION_TTL;
+        chat_session_gate(&mut sessions, key("r", 0), current(), false, expired);
+        assert_eq!(
+            sessions.len(),
+            1,
+            "records unseen for the whole TTL are dropped"
+        );
+        assert_eq!(
+            chat_session_gate(
+                &mut sessions,
+                key("p", 1),
+                ("gen-1".to_string(), 1),
+                false,
+                expired
+            ),
+            ChatSessionGate::Clear,
+            "an expired record no longer gates its chat"
+        );
     }
 }

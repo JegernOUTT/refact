@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { addListener } from "@reduxjs/toolkit";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browserEventBus } from "../../__fixtures__/browserEventBus";
 import type { AppStore } from "../../app/store";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
@@ -6,16 +7,32 @@ import { applyChatEvent } from "../Chat/Thread/actions";
 import { collectTabIds, findLeafByTab } from "../ChatPanes/panesTree";
 import { createDefaultChatState, render } from "../../utils/test-utils";
 import {
+  applyShellEvents,
+  followAgentPaused,
+  followAgentSet,
+  selectFollowAgent,
+  shellChannelClosed,
+} from "../Browser/shell/browserShellSlice";
+import {
+  applyShellFixture,
+  shellHistory,
+  shellTab,
+} from "../Browser/shell/testUtils";
+import { BROWSER_SHELL_HEALTHY_AFTER_MS } from "../Browser/shell/useBrowserShellEvents";
+import {
   projectBrowserOpenHint,
   useProjectBrowserAutoOpen,
 } from "./useProjectBrowserAutoOpen";
 import {
   closeTab,
   focusPane,
+  insertBrowserTab,
   openTab,
   selectBrowserViewOwners,
+  selectBrowserWindows,
   selectChatHasBrowserTab,
   selectWorkspaceFocusedChatId,
+  showBrowserTabForChat,
   splitPaneWithSurface,
 } from "./workspaceSlice";
 
@@ -380,5 +397,271 @@ describe("project browser auto-open", () => {
     );
     store.dispatch(toolResult(b, "call-1", "tab-1", "message_updated"));
     expect(selectBrowserViewOwners(store.getState())).toEqual({});
+  });
+});
+
+describe("project browser auto-open next to follow-the-agent", () => {
+  const NOW = 1_700_000_000_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function channelLive(store: AppStore, liveForMs: number) {
+    vi.setSystemTime(NOW);
+    applyShellFixture(
+      store,
+      shellHistory("runtime-a").snapshot([shellTab("tab-1")]),
+    );
+    vi.setSystemTime(NOW + liveForMs);
+  }
+
+  it("leaves a hinted tab to follow-the-agent while the event channel is healthy, keeping the call and name on record", () => {
+    const { b, store } = setup();
+    channelLive(store, BROWSER_SHELL_HEALTHY_AFTER_MS);
+    store.dispatch(toolResult(b, "call-1", "tab-1", "message_added", "Docs"));
+    expect(shown(store, b, "tab-1")).toBe(false);
+    expect(store.getState().browserViews.names).toEqual({ "tab-1": "Docs" });
+    expect(store.getState().browserViews.handledHints).toEqual({
+      [b]: ["call-1"],
+    });
+    expect(store.getState().browserViews.awaitingTabs).toEqual({});
+  });
+
+  it("keeps opening hinted tabs until the channel has been live for a full second", () => {
+    const { b, store } = setup();
+    channelLive(store, BROWSER_SHELL_HEALTHY_AFTER_MS - 1);
+    store.dispatch(toolResult(b, "call-1", "tab-1"));
+    expect(shown(store, b, "tab-1")).toBe(true);
+    vi.setSystemTime(NOW + BROWSER_SHELL_HEALTHY_AFTER_MS);
+    store.dispatch(toolResult(b, "call-2", "tab-2"));
+    expect(shown(store, b, "tab-2")).toBe(false);
+  });
+
+  it("falls back to opening hinted tabs when the event channel drops", () => {
+    const { b, store } = setup();
+    channelLive(store, 2 * BROWSER_SHELL_HEALTHY_AFTER_MS);
+    store.dispatch(toolResult(b, "call-1", "tab-1"));
+    expect(shown(store, b, "tab-1")).toBe(false);
+    store.dispatch(shellChannelClosed({ error: "Connection lost" }));
+    store.dispatch(toolResult(b, "call-2", "tab-2"));
+    expect(shown(store, b, "tab-2")).toBe(true);
+  });
+
+  it("never opens a call it skipped while healthy when that call updates after the channel drops", () => {
+    const { b, store } = setup();
+    channelLive(store, 2 * BROWSER_SHELL_HEALTHY_AFTER_MS);
+    store.dispatch(toolResult(b, "call-1", "tab-1"));
+    store.dispatch(shellChannelClosed({ error: "Connection lost" }));
+    store.dispatch(toolResult(b, "call-1", "tab-1", "message_updated"));
+    expect(shown(store, b, "tab-1")).toBe(false);
+  });
+
+  it("shows the agent's tab once through follow-the-agent and records the hint without opening it again", () => {
+    const { b, store } = setup();
+    const history = shellHistory("runtime-a");
+    applyShellFixture(store, history.snapshot([shellTab("tab-1")]));
+    vi.setSystemTime(NOW + 2 * BROWSER_SHELL_HEALTHY_AFTER_MS);
+    store.dispatch(
+      applyShellEvents([
+        history.next({
+          type: "agent_activity",
+          tab_id: "tab-1",
+          chat_id: b,
+          root_chat_id: null,
+          batch_id: "batch-1",
+          phase: "start",
+        }),
+      ]),
+    );
+    expect(shown(store, b, "tab-1")).toBe(true);
+    store.dispatch(toolResult(b, "call-1", "tab-1"));
+    expect(
+      selectBrowserWindows(store.getState()).map((window) => window.tabIds),
+    ).toEqual([["tab-1"]]);
+    expect(store.getState().browserViews.handledHints).toEqual({
+      [b]: ["call-1"],
+    });
+  });
+
+  it("switches following on for a window a hint opens and leaves a user-created window alone", () => {
+    const { a, b, store } = setup();
+    store.dispatch(showBrowserTabForChat({ chatId: a, tabId: "tab-9" }));
+    store.dispatch(toolResult(b, "call-1", "tab-1"));
+    store.dispatch(toolResult(a, "call-2", "tab-8"));
+    const follow = (chatId: string) => {
+      const window = selectBrowserWindows(store.getState()).find(
+        (candidate) => candidate.chatId === chatId,
+      );
+      return window
+        ? selectFollowAgent(store.getState(), window.leafId)
+        : undefined;
+    };
+    expect(follow(b)?.enabled).toBe(true);
+    expect(follow(a)?.enabled ?? false).toBe(false);
+    const userWindow = selectBrowserWindows(store.getState()).find(
+      (window) => window.chatId === a,
+    );
+    expect(userWindow?.tabIds).toEqual(["tab-9", "tab-8"]);
+    expect(userWindow?.activeTabId).toBe("tab-9");
+  });
+
+  const windowOfChat = (store: AppStore, chatId: string) =>
+    selectBrowserWindows(store.getState()).find(
+      (window) => window.chatId === chatId,
+    );
+
+  function recordPlacements(store: AppStore) {
+    const placements: string[] = [];
+    store.dispatch(
+      addListener({
+        predicate: () => true,
+        effect: (action) => {
+          if (
+            insertBrowserTab.match(action) ||
+            showBrowserTabForChat.match(action)
+          )
+            placements.push(action.payload.tabId);
+        },
+      }),
+    );
+    return placements;
+  }
+
+  const agentStart = (chatId: string, tabId: string) => ({
+    type: "agent_activity" as const,
+    tab_id: tabId,
+    chat_id: chatId,
+    root_chat_id: null,
+    batch_id: "batch-1",
+    phase: "start" as const,
+  });
+
+  function openRuntimeTabs(store: AppStore, ...tabIds: string[]) {
+    const history = shellHistory("runtime-a");
+    applyShellFixture(
+      store,
+      history.snapshot(tabIds.map((tabId) => shellTab(tabId))),
+    );
+    return history;
+  }
+
+  const arrangements = {
+    off: (store: AppStore, chatId: string) => {
+      store.dispatch(showBrowserTabForChat({ chatId, tabId: "tab-1" }));
+    },
+    paused: (store: AppStore, chatId: string) => {
+      store.dispatch(
+        showBrowserTabForChat({ chatId, tabId: "tab-1", automatic: true }),
+      );
+      const leafId = windowOfChat(store, chatId)?.leafId ?? "";
+      store.dispatch(followAgentPaused({ leafId, until_ms: NOW + 5_000 }));
+    },
+  };
+
+  describe.each(["off", "paused"] as const)("a window that is %s", (state) => {
+    it("keeps the agent's tab inactive when the hint comes first and the event second", () => {
+      const { b, store } = setup();
+      arrangements[state](store, b);
+      const history = openRuntimeTabs(store, "tab-1", "tab-2");
+      const placements = recordPlacements(store);
+      store.dispatch(toolResult(b, "call-1", "tab-2"));
+      store.dispatch(applyShellEvents([history.next(agentStart(b, "tab-2"))]));
+      expect(windowOfChat(store, b)?.tabIds).toEqual(["tab-1", "tab-2"]);
+      expect(windowOfChat(store, b)?.activeTabId).toBe("tab-1");
+      expect(placements).toEqual(["tab-2"]);
+    });
+
+    it("keeps the agent's tab inactive when the event comes first and the hint second", () => {
+      const { b, store } = setup();
+      arrangements[state](store, b);
+      const history = openRuntimeTabs(store, "tab-1", "tab-2");
+      const placements = recordPlacements(store);
+      store.dispatch(applyShellEvents([history.next(agentStart(b, "tab-2"))]));
+      store.dispatch(toolResult(b, "call-1", "tab-2"));
+      expect(windowOfChat(store, b)?.tabIds).toEqual(["tab-1", "tab-2"]);
+      expect(windowOfChat(store, b)?.activeTabId).toBe("tab-1");
+      expect(placements).toEqual(["tab-2"]);
+    });
+  });
+
+  it.each([
+    ["the hint first", true],
+    ["the event first", false],
+  ])(
+    "activates the agent's tab exactly once in a window that follows, with %s",
+    (_order, hintFirst) => {
+      const { b, store } = setup();
+      store.dispatch(
+        showBrowserTabForChat({ chatId: b, tabId: "tab-1", automatic: true }),
+      );
+      const leafId = windowOfChat(store, b)?.leafId ?? "";
+      store.dispatch(followAgentSet({ leafId, enabled: true }));
+      const history = openRuntimeTabs(store, "tab-1", "tab-2");
+      const placements = recordPlacements(store);
+      const hint = () => store.dispatch(toolResult(b, "call-1", "tab-2"));
+      const event = () =>
+        store.dispatch(
+          applyShellEvents([history.next(agentStart(b, "tab-2"))]),
+        );
+      if (hintFirst) {
+        hint();
+        event();
+      } else {
+        event();
+        hint();
+      }
+      expect(windowOfChat(store, b)?.activeTabId).toBe("tab-2");
+      expect(placements).toEqual(["tab-2"]);
+    },
+  );
+
+  it("activates a hinted tab again once the pause has passed", () => {
+    const { b, store } = setup();
+    arrangements.paused(store, b);
+    store.dispatch(toolResult(b, "call-1", "tab-2"));
+    expect(windowOfChat(store, b)?.activeTabId).toBe("tab-1");
+    vi.setSystemTime(NOW + 5_001);
+    store.dispatch(toolResult(b, "call-2", "tab-3"));
+    expect(windowOfChat(store, b)?.activeTabId).toBe("tab-3");
+    expect(windowOfChat(store, b)?.tabIds).toEqual(["tab-1", "tab-2", "tab-3"]);
+  });
+
+  it("places a hinted tab in the window the follow policy chose when a chat has several", () => {
+    const { b, store } = setup();
+    store.dispatch(
+      showBrowserTabForChat({ chatId: b, tabId: "tab-1", automatic: true }),
+    );
+    store.dispatch(
+      insertBrowserTab({ chatId: b, tabId: "tab-2", activate: false }),
+    );
+    const first = windowOfChat(store, b);
+    store.dispatch(
+      splitPaneWithSurface({
+        tabId: `chat:${b}`,
+        leafId: first?.leafId ?? "",
+        surfaceKey: "browser:tab-2",
+        dir: "row",
+      }),
+    );
+    const windows = selectBrowserWindows(store.getState()).filter(
+      (window) => window.chatId === b,
+    );
+    expect(windows).toHaveLength(2);
+    const [left, right] = windows;
+    store.dispatch(followAgentSet({ leafId: left.leafId, enabled: true }));
+    store.dispatch(followAgentSet({ leafId: right.leafId, enabled: false }));
+    store.dispatch(focusPane({ tabId: `chat:${b}`, leafId: right.leafId }));
+    store.dispatch(toolResult(b, "call-1", "tab-9"));
+    const landed = selectBrowserWindows(store.getState()).find((window) =>
+      window.tabIds.includes("tab-9"),
+    );
+    expect(landed?.leafId).toBe(right.leafId);
+    expect(landed?.activeTabId).toBe("tab-2");
   });
 });

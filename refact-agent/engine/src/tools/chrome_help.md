@@ -61,7 +61,11 @@ returns its own image even when false, and still adds the report screenshot unde
 `network` controls per-request report volume: `summary` (the default) emits one
 `method url status bytes ms` line per request, `full` keeps request and response headers, `none`
 drops per-request entries. Route interception telemetry and the detail returned by
-wait_for_request and wait_for_response stay visible in every mode.
+wait_for_request and wait_for_response stay visible in every mode. A fetch or beacon still in
+flight when its document is replaced is reported once as `detached` (its completion was not
+observed) instead of failed, and `network_request` shows the entry updated if its completion
+arrives later. A detached request stops counting toward networkidle, but a redirect it receives
+after the navigation committed is a new request that does count.
 
 Batch-level `block_service_workers` bypasses service workers so route interception sees every
 request.
@@ -93,6 +97,17 @@ Non-selecting actions are strict: ambiguous locators fail loudly with the match 
 
 navigate, reload, go_back, go_forward.
 
+`navigate` with `timeout_ms` spends at most that long on the whole navigation, load event included,
+and otherwise fails with `Timed out after Nms`. The error says whether the navigation was sent and
+committed and names the page the tab now shows: a navigation still waiting for its response is
+stopped, a committed page whose load event is late is left loading. Stopping is tab-wide, so a
+response that commits at that very moment can be cut short; the error then names the page that
+committed. Waiting for a busy tab counts against `timeout_ms` too. The browser connection gives up
+on a single command after about 30s, so a response that takes longer than that ends as a lost
+connection even with a larger `timeout_ms`. Without `timeout_ms` it waits for the response as long
+as the browser connection allows, then up to 5000ms for the load event, and a late load event
+succeeds with `load_event: not_observed`.
+
 `set_content` replaces the whole document with raw html, so fixtures need no server or file; it waits
 for `wait_until` (domcontentloaded, load, or networkidle; load by default) and re-bootstraps refs
 like a navigation, so take a fresh accessibility_snapshot afterwards.
@@ -116,6 +131,14 @@ click, click_if_exists, hover, focus, blur, scroll_to, press_key, drag_and_drop,
 `target_position`.
 
 Click, hover, fill, clear, check, and uncheck auto-wait for actionability.
+
+Successful locator `click`, `click_if_exists`, `hover`, and `tap` report `data.delivered: true`.
+`data.navigation` is null when no navigation was observed, or an object with `kind`: `same_document`
+(with `url`), `cross_document` (with `tab_id`, `frame_id`, `loader_id`, and committed `url`), or
+`pending` (with the IDs, before commit). Pending navigation does not make the pointer delivery
+uncertain. A following `wait_for_load_state` on that tab waits for this loader; implicit page work
+waits for its commit. `data.popup_requested` indicates an observed opener signal, and
+`data.popup_grace_waited` indicates that automatic popup adoption entered its grace period.
 
 Coordinate mouse escape hatch: mouse_move, mouse_down, mouse_up, mouse_click_xy, mouse_drag_xy, and
 mouse_wheel use main-frame viewport CSS pixels and bypass locator resolution. Use these only for
@@ -148,7 +171,8 @@ fill, clear, select_option, check, uncheck.
 result is truthy, defaults to 100/250/500/1000ms poll intervals unless `polling_ms` fixes one, and a
 thrown expression fails immediately instead of retrying.
 
-With a `locator`, write `expression` as a function — `el => el.textContent.includes('Ready')` —
+With a `locator`, the function runs in the page's own JavaScript world without a user gesture and
+sees properties set by page scripts; a returned Promise is awaited only until the step timeout. Write `expression` as a function — `el => el.textContent.includes('Ready')` —
 because only a function is handed the element, which the step re-resolves on every retry so a
 re-rendered node is tolerated; a plain expression is evaluated without the element being passed to
 it. Without a `locator` both a plain expression and a zero-argument function work.
@@ -194,7 +218,10 @@ names. Set `fail_on_status=true` to fail the step on a non-2xx status.
 `set_network_conditions` takes latency_ms, download_kbps, upload_kbps, an optional offline flag, and
 an optional `preset` of slow-3g, fast-3g, or slow-4g using Chrome DevTools values; explicit
 parameters override the preset and omitted bandwidth stays unlimited. `set_cpu_throttling` takes
-`rate`, a slowdown multiplier where 1 is off. `reset` clears both.
+`rate`, a slowdown multiplier where 1 is off. Refact sends the change to the request's target (or
+active) tab, and it persists through that tab's navigations. Chrome shares throttling across tabs in
+the same renderer process, such as same-site popups. `reset` clears network and CPU throttling on
+all tabs. After a browser relaunch, acknowledge the new session generation before throttling.
 
 ## routes
 
@@ -247,7 +274,9 @@ frame; it is reported as dropped and never satisfies wait_for_web_socket_frame).
 
 `close_web_socket` simulates a server-side close with an optional `code` and `reason` delivered to
 the page's onclose. Frame reports carry the page-requested subprotocols per socket, and frame
-payloads are redacted.
+payloads are redacted. A report lists only the sockets of the tab it reports on, and
+`wait_for_web_socket_frame` waits for frames of the batch's current tab; routed requests in
+`intercepted_requests` are likewise those of the reported tab.
 
 ## har
 
@@ -257,7 +286,8 @@ entries and appending new ones. `route_from_har` replays it with `not_found` abo
 misses. HAR output is returned as a path and summary, never inlined.
 
 `mode` is full or minimal; `content` is omit, embed, or attach; `url_filter` narrows what is
-recorded or replayed.
+recorded or replayed. When recording, it matches the URL the page requested (query string
+included); the HAR file itself keeps URLs and headers masked.
 
 ## tabs
 
@@ -276,6 +306,17 @@ opens a fresh tab for this chat. Other chats' tabs are only reached with an expl
 short human name (1-64 characters, no control characters) with `name` on `open_tab` or with the
 request-level `tab_name`, which names the tab the call ends on; `list_tabs` shows the names.
 
+The user sees which tab a batch works on and each step, and can take a tab over. A taken-over tab is
+never a default target; targeting it, `switch_tab` or `close_tab` on it, or any further step of a
+running batch on it fails with "The user has taken over tab <id>"; `list_tabs` shows it with
+`agent_access: "user_only"` and no URL or title; `new_tabs` and `cdp_send` target listings never
+carry its URL or title. Reports carry `human_activity` when the user acted on a tab this batch
+touched while it ran: one entry per tab and kind (`navigate`, `pointer`, `key`, `text`, `wheel`,
+`zoom`, ...) with `count`, `first_ms` and `last_ms`, never what was typed or clicked; moving the
+pointer without a button is not recorded. Re-read the page before relying on earlier observations
+when it is present. When the user zoomed the report's tab, `warnings` says so: screenshots, page
+widths and coordinates then reflect that zoom.
+
 ## frames
 
 Locators take an outermost-first `frames` chain. Each owner must resolve to exactly one iframe or
@@ -283,14 +324,21 @@ frame element. Same-process frames are supported; out-of-process frames fail exp
 
 ## dialogs
 
-`handle_dialog` arms the next dialog with `accept` and optional `prompt_text`; unarmed dialogs
-auto-dismiss except beforeunload, which is accepted.
+`handle_dialog` with `accept` and optional `prompt_text` answers the dialog that is open on the
+tab right now, if there is one; otherwise it arms the next dialog. Unarmed dialogs that open
+during a batch auto-dismiss except beforeunload, which is accepted.
+
+In the shared project browser a dialog that opened while no batch was running can be waiting for
+the user. A page step on that tab waits up to 2 s for the user to answer it, then fails with
+`outcome: "dialog_pending"` and the dialog kind plus a redacted message; nothing is dispatched.
+Answer it with `handle_dialog`, or let the user answer it, and retry.
 
 ## uploads
 
-`set_input_files` sets files on a file input directly. `expect_file_chooser` arms the chooser for a
-flow that opens one. `drop_files` delivers files to a drop target as if dragged from outside the
-page.
+`set_input_files` sets files on a file input directly; `paths: []` clears the selection and fires
+input and change like a user clearing it. `expect_file_chooser` arms the chooser for a
+flow that opens one: it claims the next chooser that opens on the same tab within 10 s, in the same
+batch. `drop_files` delivers files to a drop target as if dragged from outside the page.
 
 Every `paths` entry of these three steps is checked before the batch runs, so a rejected path fails
 the call without the page being touched: the path must exist, resolve inside a workspace folder or
@@ -302,7 +350,8 @@ it may not contain symbolic links.
 ## downloads
 
 `wait_for_download` waits for a download and takes an optional `save_as`; `cancel_download` cancels
-one by `id` or the latest. Failed downloads report `failure_reason`.
+one by `id` or the latest in-progress download. A completed `id` fails without changing the
+receipt or saved file. Failed downloads report `failure_reason`.
 
 ## emulation
 
@@ -317,7 +366,11 @@ window bounds.
 
 `emulate_media` takes color_scheme (light, dark, no-preference), reduced_motion (reduce,
 no-preference), forced_colors (active, none), contrast (more, less, custom, no-preference), and
-`media`.
+`media`. Omit every field to clear all media overrides. `clear_viewport` removes the context
+viewport override, restoring the launch viewport and allowing the dock to apply its pane size
+again. Explicit devices on individual tabs keep their own viewport and user agent until `reset`.
+Send an empty `locale`, `timezone`, or `user_agent` string to restore that launch setting without
+resetting the other overrides.
 
 Cookie state uses get_cookies, set_cookies, clear_cookies. Web storage uses get_storage, set_storage,
 clear_storage with `kind` local or session.
@@ -338,7 +391,8 @@ credential values are redacted in reports.
 `emulate_device` applies one named Playwright device (viewport, DPR, mobile, touch, and user agent
 together). `list_devices` returns the 200+ names with an optional `filter`. mobile, tablet, and
 desktop stay as aliases accepted by both emulate_device and open_tab. An unknown name is a hard error
-listing the closest matches.
+listing the closest matches. Popups from a device tab use context or launch emulation, not the
+opener’s device override.
 
 ## clock
 
@@ -353,8 +407,9 @@ under run_for.
 Date.now while leaving timers running, and `clock_set_system_time` shifts time silently without
 firing timers.
 
-`ticks` takes milliseconds or "MM:SS"/"HH:MM:SS"; the clock is session-scoped across tabs and
-navigations until `reset` clears it.
+`ticks` takes milliseconds or "MM:SS"/"HH:MM:SS". Clock actions apply only to the request's target
+(or active) tab and persist through that tab's navigations. Other tabs keep their own clock state.
+`reset` clears clocks on all tabs.
 
 ## screenshots
 
@@ -368,13 +423,19 @@ separate returns one image per locator).
 labeled strip.
 
 `pdf` supports Chromium print options (landscape, print_background, scale, format, width, height,
-margins, page_ranges, prefer_css_page_size, tagged, outline) and returns an artifact path.
+margins, page_ranges, prefer_css_page_size, tagged, outline) and returns an artifact ID and path.
+If the PDF exceeds the per-artifact quota, print smaller `page_ranges` or use a smaller `scale`.
 
 ## artifacts
 
 PDF, coverage, HAR, large snapshots, oversized CDP results, and oversized http_request bodies are
 written to the runtime artifact directory and returned as
 `{artifact:{kind,mime,path,bytes}}` plus a summary rather than inlined.
+
+Use `read_artifact` with an opaque artifact `id`. For PNGs, PDFs, and other non-text bytes,
+pass `encoding:"base64"`. Results return `content_base64`; decode each chunk separately and
+continue at `next_offset` (byte offsets, limit defaults to 8192 and is capped at 32768). Omit
+`encoding` for the UTF-8-validated text read.
 
 Relative `path` values on route fulfill resolve inside that artifact directory and may not escape
 it.
@@ -402,7 +463,13 @@ Set `not=true` to invert any matcher: the step retries until the matcher stops m
 reports the still-matching value.
 
 `to_have_text` and `to_contain_text` also accept an array of expectations across every match, exact
-and same-length for to_have_text, an ordered subset for to_contain_text. `to_have_attribute` without
+and same-length for to_have_text, an ordered subset for to_contain_text. An array always means this
+list form, even with one or two items, and its items may mix strings and regexes; a regex is always
+an object `{source, flags}`. `to_have_values` compares every selected option of a `<select
+multiple>`, or the value of each match in order. `to_have_js_property` reads the property in the
+page's own JavaScript world without a user gesture, so properties set by page scripts are visible; a
+getter that returns a Promise is compared as that object, never awaited, and a page exception
+fails the assertion. `to_have_attribute` without
 `expected` asserts presence only, `to_have_css` takes an optional `pseudo` of before or after,
 `to_be_checked` takes `checked` or `indeterminate` (never both), and `to_be_in_viewport` takes an
 optional `ratio` between 0 and 1.
@@ -418,7 +485,13 @@ Never fake these with eval or expect.
 `bounding_box` returns viewport CSS-pixel x/y/width/height or null when the element is not visible.
 `count` returns the match count without strictness. `input_value` returns the live value property of
 an input, textarea, or select and fails on any other element. `all_texts` returns the text of every
-match with `mode` inner_text or text_content plus an optional `limit`, reporting the true total.
+match with `mode` inner_text or text_content plus an optional `limit` (default 50, maximum 500; the
+maximum is fixed and the browser setting `capture.default_all_texts` changes only the default).
+`extract_links` (optional `locator` scope) starts from the same 50/500, and the browser setting
+`capture.max_extract_links` sets its maximum. `all_texts` and `extract_links` report
+`total`, `returned`, `truncated`, `limit` (the one applied) and `max_limit`; raise `limit` or narrow
+the locator when `truncated` is true. `get_html` inlines at most 5000 characters of outerHTML and
+then reports `truncated`, `max_chars` and `total_chars`.
 `element_state` returns visible, enabled, editable, checked, and stable in one read.
 
 `styles` returns computed `property: value` lines, the first 50 followed by a `... (N more)` marker.
@@ -456,8 +529,15 @@ and fixed-delay wait_seconds.
 `eval` runs `expression` as a script (statements are fine; the completion value is the result). A
 returned Promise is awaited, a returned function is invoked (and its Promise awaited), and objects,
 arrays, Maps, Sets and DOM nodes are serialized into `data.value` instead of collapsing to null. A
-thrown exception fails the step with the JS error message. Runaway scripts are terminated after
-optional `timeout_ms` (default 30000).
+thrown exception fails the step with the JS error message. Runaway scripts of the eval itself are
+terminated after optional `timeout_ms` (default and maximum 28000, because one browser command is
+cut at 30s), and a returned Promise, or the Promise of a returned function, still pending a second
+after that fails the step as a timeout (the Promise may still settle later); either way the page
+stays usable. A page busy with its own script that never answers is not terminated: the step ends
+as `effect_unknown` because the eval may still run once the page is free, so do not retry it blindly.
+`wait_for_function`, `expect_poll` and `expect` end the same way when the page was busy at their
+deadline. An `effect_unknown` step always stops the batch, even with `continue_on_error` or on a
+`soft` assertion.
 
 Handlers and overlay auto-dismiss do NOT guard `mouse_*` coordinate actions.
 
@@ -487,10 +567,26 @@ user handles, blobs, and user names are redacted from reports.
 `reset` is the escape hatch for sticky plumbing: one call drops every network route, HAR replay,
 WebSocket route, locator handler, init script, virtual authenticator, and the fake clock, turns
 offline off, drops network and CPU throttling, and clears media, viewport, device, geolocation, and
-permission overrides, reporting what it cleared with counts.
+permission overrides, reporting what it cleared with counts. The viewport, DPR, and user agent
+return to their launch settings; the dock can again apply its pane viewport.
 
 It leaves cookies, storage, open tabs, and the current page untouched, and it does not touch window
 bounds.
+
+In the shared project browser, while another chat has tabs or registrations there, `reset` only
+clears what the calling chat owns: the routes, HAR replay, WebSocket routes, init scripts and
+locator handlers this chat registered, and the fake clock, CPU throttling, device emulation and
+virtual authenticators of this chat's tabs (never of a tab another chat used last, nor of a tab the
+user took over). Settings every tab shares (viewport, media, locale, timezone, user agent,
+geolocation, offline, network throttling, extra headers, permissions, HTTP credentials, the
+service-worker block) stay as they are and are listed in the step's warning, as are registrations
+other chats made. When no other chat has state there, `reset` clears everything as above.
+
+Steps that change shared settings, register routes, scripts or handlers, record HAR
+(`start_har_recording`, `stop_har_recording`: the recorder sees every tab except tabs the user
+took over, and any chat can stop it) or reach routed sockets (`send_web_socket_message`,
+`close_web_socket`) carry a `shared_runtime_warning` saying they reach other chats' tabs; restore
+shared settings explicitly when done.
 
 ## sessions
 
@@ -512,7 +608,15 @@ receipt, retaining quota/profile when cleanup cannot be verified. Explicitly clo
 `search_snapshot` takes `pattern`, optional `regex`/`case_sensitive`, `subtree` (a live ref),
 `max_results` (1–200, default 50), `include_frames` and `max_frame_depth` (0–8, default 2).
 It captures a live snapshot then searches its actual minted refs; results include role, name,
-ancestor refs and frame identity. No arbitrary DOM-text-to-ref conversion occurs.
+ancestor refs and frame identity. The search covers up to 32768 nodes, well past the 4096-node
+snapshot output cap, and reports `searched_nodes` and `total_nodes`. `total_nodes` counts only
+nodes the capture knew about; frames that were not captured are not counted in it. `complete` is
+false and `incomplete` lists the reasons when nodes or frames were left out: capture limits,
+`max_frame_depth`, the 32-frame limit, out-of-process frames, failed frame captures, or frames
+inside a scoped `subtree`. `truncated` is true when `max_results` cut the list or `complete` is
+false, so narrow with `subtree`. No arbitrary DOM-text-to-ref conversion occurs. Refs found past
+the 4096-node snapshot cap are replaced when a newer snapshot is taken, such as the page snapshot
+at the end of a batch that changed the page; using one then fails as stale, so search again.
 `accessibility_snapshot` accepts the same frame inclusion/depth options. Included child frames
 have separate YAML/nodes and provenance; warnings describe partial/unsupported frame coverage.
 Snapshot output is bounded, but the renderer DOM traversal itself is not a hard-bounded walk.

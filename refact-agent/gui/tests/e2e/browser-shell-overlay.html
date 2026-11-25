@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="data:," />
+    <title>Browser shell overlay fixture</title>
+    <script data-offline-env>
+      globalThis.process ??= {};
+      globalThis.process.env ??= {};
+      globalThis.process.env.NODE_ENV = "development";
+      globalThis.process.env.DEBUG = "";
+    </script>
+    <style>
+      html,
+      body,
+      #root {
+        margin: 0;
+      }
+      .fixture-pane {
+        display: flex;
+        height: 260px;
+        min-height: 0;
+        overflow: hidden;
+      }
+      .fixture-pane-240 {
+        width: 240px;
+      }
+      .fixture-pane-600 {
+        width: 600px;
+      }
+      .fixture-page {
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/tests/e2e/browser-shell-overlay.tsx"></script>
+  </body>
+</html>

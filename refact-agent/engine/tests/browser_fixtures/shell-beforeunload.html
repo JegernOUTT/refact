@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Unsaved draft</title>
+</head>
+<body>
+  <textarea id="draft">unsaved notes</textarea>
+  <script>
+    window.addEventListener('beforeunload', (event) => {
+      event.preventDefault();
+      event.returnValue = '';
+    });
+  </script>
+</body>
+</html>

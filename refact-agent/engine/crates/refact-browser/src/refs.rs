@@ -172,7 +172,7 @@ impl Display for RefError {
             ),
             Self::Stale { reference } => write!(
                 formatter,
-                "ref {reference} is stale because a newer snapshot replaced it; take a fresh AI snapshot"
+                "ref {reference} is stale because a newer snapshot replaced it; run search_snapshot again for a search ref, or take a fresh AI snapshot for a snapshot ref"
             ),
             Self::Detached { reference } => write!(
                 formatter,
@@ -569,6 +569,28 @@ mod tests {
         assert_eq!(
             registry.resolve_current("tab", &second).unwrap(),
             info("Second")
+        );
+    }
+
+    #[test]
+    fn stale_ref_error_points_beyond_the_bounded_snapshot() {
+        let registry = RefRegistry::default();
+        let high: Ref = "e6001".parse().unwrap();
+        let decoy: Ref = "e1".parse().unwrap();
+        registry.replace_snapshot("tab", HashMap::from([(high.clone(), info("Save"))]));
+        assert_eq!(registry.resolve_current("tab", &high), Ok(info("Save")));
+        registry.replace_snapshot("tab", HashMap::from([(decoy.clone(), info("Save"))]));
+        assert_eq!(registry.resolve_current("tab", &decoy), Ok(info("Save")));
+        let error = registry.resolve_current("tab", &high).unwrap_err();
+        assert_eq!(
+            error,
+            RefError::Stale {
+                reference: high
+            }
+        );
+        assert!(
+            error.to_string().contains("search_snapshot again"),
+            "{error}"
         );
     }
 

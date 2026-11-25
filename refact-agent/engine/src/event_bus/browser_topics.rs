@@ -119,6 +119,7 @@ pub(crate) fn start(app: &AppState) {
                 wake(&selection_tx);
                 wake(&frame_tx);
             }
+            BrowserChange::Titles => wake(&status_tx),
             BrowserChange::Overlay => wake(&selection_tx),
             BrowserChange::Screencast => wake(&frame_tx),
             BrowserChange::Input => wake(&input_tx),
@@ -646,6 +647,7 @@ mod tests {
                     topic: key.topic,
                     scope: key.scope.clone(),
                     cursor: None,
+                    credits: None,
                 }]),
                 reset: None,
             },
