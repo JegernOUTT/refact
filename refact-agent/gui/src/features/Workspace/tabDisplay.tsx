@@ -24,12 +24,12 @@ import {
 } from "../Browser/shell/browserShellSlice";
 import { useProjectBrowserProjection } from "../Browser/useProjectBrowserStatus";
 import {
-  selectAllThreads,
+  selectThreadDisplayMetadata,
   selectTabsDisplayData,
   type TabDisplayData,
 } from "../Chat/Thread";
 import { selectOpenTasksFromRoot, type OpenTask } from "../Tasks/tasksSlice";
-import { getChatActivity, type ChatActivity } from "../../utils/chatActivity";
+import type { ChatActivity } from "../../utils/chatActivity";
 import {
   worktreeDiffDescriptorFromSurfaceKey,
   gitDiffDescriptorFromSurfaceKey,
@@ -131,23 +131,21 @@ function taskSessionState(task: OpenTask | undefined): string | undefined {
 }
 
 function threadContext(
-  runtime: ReturnType<typeof selectAllThreads>[string],
+  runtime: ReturnType<typeof selectThreadDisplayMetadata>[string],
 ): Partial<TabDisplayInfo> {
-  const thread = runtime?.thread;
   return {
-    mode: thread?.mode,
-    project: thread?.project_name ?? thread?.integration?.project,
-    root: thread?.worktree?.root,
-    branch: thread?.worktree?.branch ?? undefined,
-    taskId:
-      thread?.task_meta?.task_id ?? thread?.worktree?.task_id ?? undefined,
+    mode: runtime?.mode,
+    project: runtime?.project,
+    root: runtime?.root,
+    branch: runtime?.branch,
+    taskId: runtime?.taskId,
   };
 }
 
 export function displayInfoForSurface(
   surfaceKey: SurfaceKey,
   tabsById: ReadonlyMap<string, TabDisplayData>,
-  threads: ReturnType<typeof selectAllThreads>,
+  threads: ReturnType<typeof selectThreadDisplayMetadata>,
   tasksById: ReadonlyMap<string, OpenTask>,
   browserTabs: ReadonlyMap<string, BrowserTabDisplaySource> = new Map(),
 ): TabDisplayInfo {
@@ -195,12 +193,12 @@ export function displayInfoForSurface(
       : undefined;
     return {
       ...threadContext(runtime),
-      mode: runtime?.thread.mode ?? planner?.mode,
+      mode: runtime?.mode ?? planner?.mode,
       taskId: task?.id,
-      activity: runtime ? getChatActivity(runtime) : undefined,
+      activity: runtime?.activity,
       title: task?.name ?? fallbackSurfaceTitle(surfaceKey),
       kind: "task",
-      session_state: runtime?.session_state ?? taskSessionState(task),
+      session_state: runtime?.runtimeSessionState ?? taskSessionState(task),
       unreadNotificationCount: task?.activeChat
         ? tabsById.get(task.activeChat.chatId)?.unreadNotificationCount ?? 0
         : 0,
@@ -281,24 +279,22 @@ export function displayInfoForSurface(
     return {
       ...tab,
       ...threadContext(threads[chatId]),
-      mode: threads[chatId]?.thread.mode ?? tab.mode,
+      mode: threads[chatId]?.mode ?? tab.mode,
       tooltip: tab.title,
       kind: "chat",
-      activity: threads[chatId]
-        ? getChatActivity(threads[chatId])
-        : tab.activity,
+      activity: threads[chatId]?.activity ?? tab.activity,
     };
   }
 
   const runtime = threads[chatId];
   return {
     ...threadContext(runtime),
-    title: runtime?.thread.title ?? fallbackSurfaceTitle(surfaceKey),
+    title: runtime?.title ?? fallbackSurfaceTitle(surfaceKey),
     kind: "chat",
-    session_state: runtime?.session_state,
-    activity: getChatActivity(runtime),
-    is_buddy_chat: Boolean(runtime?.thread.buddy_meta?.is_buddy_chat),
-    is_task_chat: Boolean(runtime?.thread.is_task_chat),
+    session_state: runtime?.runtimeSessionState,
+    activity: runtime?.activity ?? "idle",
+    is_buddy_chat: Boolean(runtime?.is_buddy_chat),
+    is_task_chat: Boolean(runtime?.is_task_chat),
     unreadNotificationCount: 0,
   };
 }
@@ -372,7 +368,7 @@ function useBrowserFavicons(
 export function useTabDisplay() {
   const views = useAppSelector((state) => state.apps.views);
   const tabs = useAppSelector(selectTabsDisplayData);
-  const threads = useAppSelector(selectAllThreads);
+  const threads = useAppSelector(selectThreadDisplayMetadata);
   const history = useAppSelector(selectHistoryChats);
   const tasks = useAppSelector(selectOpenTasksFromRoot);
   const { status: browserStatus } = useProjectBrowserProjection();
@@ -392,7 +388,7 @@ export function useTabDisplay() {
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   const chatTitle = (chatId: string | null) =>
     chatId
-      ? nonBlank(threads[chatId]?.thread.title) ??
+      ? nonBlank(threads[chatId]?.title) ??
         nonBlank(chatId in history ? history[chatId].title : undefined) ??
         "Untitled chat"
       : undefined;

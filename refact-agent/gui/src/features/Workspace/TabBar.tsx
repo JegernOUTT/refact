@@ -32,7 +32,10 @@ import {
   selectCurrentPage,
   selectPages,
 } from "../Pages/pagesSlice";
-import { selectAllThreads, selectTabsDisplayData } from "../Chat/Thread";
+import {
+  selectThreadDisplayMetadata,
+  selectTabsDisplayData,
+} from "../Chat/Thread";
 import {
   collectLeafIds,
   collectTabIds,
@@ -136,7 +139,7 @@ export function TabBar({ placement = "workspace" }: TabBarProps) {
   const activeTabId = useAppSelector(selectActiveTabId);
   const groups = useAppSelector(selectWorkspaceGroups);
   const tabDisplayData = useAppSelector(selectTabsDisplayData);
-  const threads = useAppSelector(selectAllThreads);
+  const threads = useAppSelector(selectThreadDisplayMetadata);
   const openTasks = useAppSelector(selectOpenTasksFromRoot);
   const currentPage = useAppSelector(selectCurrentPage);
   const pages = useAppSelector(selectPages);

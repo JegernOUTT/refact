@@ -76,6 +76,10 @@
   transition: border-color var(--rf-dur-fast) var(--rf-ease-standard);
 }
 
+:global([data-pane-split-id]) .dockGroup {
+  backdrop-filter: none;
+}
+
 .dockGroup:focus-within {
   border-color: var(--rf-border-strong);
 }

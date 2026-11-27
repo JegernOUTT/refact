@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { RootState } from "../../../app/store";
 import type { ChatThreadRuntime } from "./types";
-import { selectTabsDisplayData } from "./selectors";
+import {
+  selectTabsDisplayData,
+  selectThreadDisplayMetadata,
+} from "./selectors";
 import { chatReducer } from "./reducer";
 import { applyChatEvent, updateOpenThread, saveTitle } from "./actions";
 
@@ -158,5 +161,80 @@ describe("tab metadata projection invalidation", () => {
     expect(after).toBe(before);
     expect(after[0]).toBe(before[0]);
     expect(after[1]).toBe(before[1]);
+  });
+
+  it("keeps pane display metadata stable across deltas but updates on lifecycle and context changes", () => {
+    const state = stateWith(runtime("first"));
+    const started = chatReducer(
+      state.chat,
+      applyChatEvent({
+        chat_id: "first",
+        seq: "1",
+        type: "stream_started",
+        message_id: "answer",
+      }),
+    );
+    const working = selectThreadDisplayMetadata({ ...state, chat: started });
+    expect(working.first?.activity).toBe("working");
+    const streamed = chatReducer(
+      started,
+      applyChatEvent({
+        chat_id: "first",
+        seq: "2",
+        type: "stream_delta",
+        message_id: "answer",
+        ops: [{ op: "append_content", text: "Visible reply" }],
+      }),
+    );
+    expect(streamed.threads.first?.thread.messages.at(-1)?.content).toBe(
+      "Visible reply",
+    );
+    expect(selectThreadDisplayMetadata({ ...state, chat: streamed })).toBe(
+      working,
+    );
+
+    const finished = chatReducer(
+      streamed,
+      applyChatEvent({
+        chat_id: "first",
+        seq: "3",
+        type: "stream_finished",
+        message_id: "answer",
+        finish_reason: "stop",
+      }),
+    );
+    const idle = selectThreadDisplayMetadata({ ...state, chat: finished });
+    expect(idle.first?.activity).toBe("idle");
+    expect(idle.second).toBe(working.second);
+
+    const first = finished.threads.first;
+    if (!first) throw new Error("missing first thread");
+    const moved = chatReducer(
+      finished,
+      updateOpenThread({
+        id: "first",
+        thread: {
+          ...first.thread,
+          worktree: {
+            id: "worktree",
+            kind: "chat",
+            root: "/worktree",
+            source_workspace_root: "/project",
+            repo_root: "/project",
+            branch: "feature",
+            enforce: true,
+          },
+          project_name: "Project",
+          isTitleGenerated: false,
+        },
+      }),
+    );
+    const context = selectThreadDisplayMetadata({ ...state, chat: moved });
+    expect(context.first).toMatchObject({
+      project: "Project",
+      root: "/worktree",
+      branch: "feature",
+    });
+    expect(context.second).toBe(idle.second);
   });
 });

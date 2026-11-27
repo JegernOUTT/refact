@@ -69,6 +69,22 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.clear());
 });
 
+test("chat composers only use backdrop blur outside split layouts", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(`${fixture}&unsplit`);
+  const composer = page.locator("[data-composer-surface]:visible");
+  await expect(composer).toHaveCount(1);
+  await expect(composer).toHaveCSS("backdrop-filter", /^blur\(/);
+
+  await page.goto(fixture);
+  await expect(composer).toHaveCount(2);
+  for (const surface of await composer.all()) {
+    await expect(surface).toHaveCSS("backdrop-filter", "none");
+  }
+});
+
 for (const width of [1280, 2466]) {
   for (const active of [0, 1, 2]) {
     test(`three tabs align with both panes at ${width}px, active ${active}`, async ({

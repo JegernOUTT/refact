@@ -91,6 +91,7 @@ import {
   selectHasMessagesById,
   selectIsStreamingById,
   selectRecoveryById,
+  selectRuntimeById,
   selectIsWaitingById,
   selectThreadImagesById,
   selectThreadModeById,
@@ -187,8 +188,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const chatError = useAppSelector((state) =>
     selectChatErrorById(state, chatId),
   );
-  const lastAppliedSeq = useAppSelector(
-    (state) => state.chat.threads[chatId]?.last_applied_seq,
+  const lastAppliedSeq = useAppSelector((state) =>
+    selectChatErrorById(state, chatId)
+      ? selectRuntimeById(state, chatId)?.last_applied_seq
+      : undefined,
   );
   const [hiddenChatError, setHiddenChatError] = React.useState<{
     chatId: string;

@@ -10,6 +10,11 @@ export type ThreadDisplayMetadata = {
   title?: string;
   mode?: string;
   session_state?: string;
+  runtimeSessionState?: string;
+  project?: string;
+  root?: string;
+  branch?: string;
+  taskId?: string;
   activity: ChatActivity;
   is_buddy_chat: boolean;
   is_task_chat: boolean;
@@ -24,6 +29,12 @@ export function displayMetadata(rt: ChatThreadRuntime): ThreadDisplayMetadata {
   return {
     title: rt.thread.title,
     mode: rt.thread.mode,
+    runtimeSessionState: rt.session_state,
+    project: rt.thread.project_name ?? rt.thread.integration?.project,
+    root: rt.thread.worktree?.root,
+    branch: rt.thread.worktree?.branch ?? undefined,
+    taskId:
+      rt.thread.task_meta?.task_id ?? rt.thread.worktree?.task_id ?? undefined,
     session_state:
       (rt.session_state === "" ? undefined : rt.session_state) ??
       (rt.error
@@ -98,6 +109,11 @@ export function refreshThreadMetadata(state: Draft<Chat>, targetId?: string) {
       previous.title !== next.title ||
       previous.mode !== next.mode ||
       previous.session_state !== next.session_state ||
+      previous.runtimeSessionState !== next.runtimeSessionState ||
+      previous.project !== next.project ||
+      previous.root !== next.root ||
+      previous.branch !== next.branch ||
+      previous.taskId !== next.taskId ||
       previous.activity !== next.activity ||
       previous.is_buddy_chat !== next.is_buddy_chat ||
       previous.is_task_chat !== next.is_task_chat

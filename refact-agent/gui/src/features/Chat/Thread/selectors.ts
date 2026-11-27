@@ -140,7 +140,7 @@ const selectLegacyMetadata = createSelector(
 );
 const selectMetadata = (state: RootState) =>
   state.chat.metadata ?? selectLegacyMetadata(state);
-const selectDisplayMetadata = (state: RootState) =>
+export const selectThreadDisplayMetadata = (state: RootState) =>
   selectMetadata(state).display;
 const selectAgentMaps = (state: RootState) => selectMetadata(state).agents;
 
@@ -166,7 +166,7 @@ export const selectTabsDisplayData = (() => {
   return createSelector(
     [
       selectOpenThreadIds,
-      selectDisplayMetadata,
+      selectThreadDisplayMetadata,
       (state: RootState) => state.history.chats,
       (state: RootState) => state.notifications.pendingByThread,
       (state: RootState) => state.notifications.lastSeenByThread,
