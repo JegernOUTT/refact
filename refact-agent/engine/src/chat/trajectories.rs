@@ -1573,39 +1573,45 @@ pub(crate) async fn list_task_trajectory_dirs(gcx: &Arc<GlobalContext>) -> Vec<P
 }
 
 fn task_trajectory_dirs_sync(roots: &[PathBuf]) -> Vec<PathBuf> {
+    task_trajectory_containers_sync(roots)
+        .iter()
+        .flat_map(|container| task_trajectory_dirs_in_container_sync(container))
+        .collect()
+}
+
+fn task_trajectory_containers_sync(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join("trajectories"))
+        .collect()
+}
+
+fn task_trajectory_dirs_in_container_sync(trajectories: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for tasks_dir in roots {
-        let Ok(entries) = std::fs::read_dir(tasks_dir) else {
-            continue;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+    if !is_real_dir_sync(trajectories) {
+        return dirs;
+    }
+    for role in ["planner", "linked", "agents", "subchats"] {
+        let mut pending = vec![trajectories.join(role)];
+        while let Some(dir) = pending.pop() {
+            if crate::python_tool::workspace::is_python_workspace_path(&dir)
+                || !is_real_dir_sync(&dir)
+            {
                 continue;
             }
-            let trajectories = entry.path().join("trajectories");
-            if !is_real_dir_sync(&trajectories) {
-                continue;
+            if let Ok(children) = std::fs::read_dir(&dir) {
+                pending.extend(children.filter_map(Result::ok).filter_map(|child| {
+                    child
+                        .file_type()
+                        .is_ok_and(|kind| kind.is_dir())
+                        .then(|| child.path())
+                }));
             }
-            for role in ["planner", "linked", "agents", "subchats"] {
-                let mut pending = vec![trajectories.join(role)];
-                while let Some(dir) = pending.pop() {
-                    if crate::python_tool::workspace::is_python_workspace_path(&dir) {
-                        continue;
-                    }
-                    if !is_real_dir_sync(&dir) {
-                        continue;
-                    }
-                    dirs.push(dir.clone());
-                    let Ok(children) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for child in children.filter_map(Result::ok) {
-                        if child.file_type().is_ok_and(|kind| kind.is_dir()) {
-                            pending.push(child.path());
-                        }
-                    }
-                }
-            }
+            dirs.push(dir);
         }
     }
     dirs
@@ -1641,12 +1647,60 @@ async fn validate_trajectory_dirs(dirs: Vec<PathBuf>, chat_id: &str) -> Vec<Path
 async fn task_trajectory_candidate_paths(gcx: Arc<GlobalContext>, chat_id: &str) -> Vec<PathBuf> {
     let roots = get_all_task_roots(gcx).await;
     let file_name = format!("{chat_id}.json");
-    let hits = tokio::task::spawn_blocking(move || {
-        existing_trajectory_dirs_sync(task_trajectory_dirs_sync(&roots), &file_name)
-    })
-    .await
-    .unwrap_or_default();
+    let containers = tokio::task::spawn_blocking(move || task_trajectory_containers_sync(&roots))
+        .await
+        .unwrap_or_default();
+    let hits = probe_task_trajectory_containers(containers, file_name).await;
     validate_trajectory_dirs(hits, chat_id).await
+}
+
+async fn probe_task_trajectory_containers(
+    containers: Vec<PathBuf>,
+    file_name: String,
+) -> Vec<PathBuf> {
+    const MAX_BATCHES: usize = 4;
+    const MIN_PARALLEL_CONTAINERS: usize = 16;
+    static PARALLEL_SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    if containers.is_empty() {
+        return Vec::new();
+    }
+    let permit = (containers.len() >= MIN_PARALLEL_CONTAINERS)
+        .then(|| PARALLEL_SCAN.try_acquire().ok().map(Arc::new))
+        .flatten();
+    let containers = Arc::new(containers);
+    let file_name = Arc::new(file_name);
+    let width = if permit.is_some() { MAX_BATCHES } else { 1 };
+    let batch_len = containers.len().div_ceil(width);
+    let workers = (0..containers.len()).step_by(batch_len).map(|start| {
+        let containers = Arc::clone(&containers);
+        let file_name = Arc::clone(&file_name);
+        let permit = permit.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let end = (start + batch_len).min(containers.len());
+            containers[start..end]
+                .iter()
+                .flat_map(|container| {
+                    existing_trajectory_dirs_sync(
+                        task_trajectory_dirs_in_container_sync(container),
+                        file_name.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let mut hits = Vec::new();
+    for result in futures::future::join_all(workers).await {
+        match result {
+            Ok(batch) => hits.extend(batch),
+            Err(error) => {
+                warn!(%error, "Task trajectory lookup worker did not finish");
+                return Vec::new();
+            }
+        }
+    }
+    hits
 }
 
 pub(crate) async fn list_trajectory_dirs(gcx: &Arc<GlobalContext>) -> Vec<PathBuf> {
@@ -14613,6 +14667,37 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status_code, StatusCode::NOT_FOUND);
         assert!(tokio::fs::try_exists(outside_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn large_task_lookup_finds_new_nested_file_and_preserves_role_precedence() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(workspace.path()).await;
+        let root = normalized_test_path(workspace.path()).join(".refact/tasks");
+        for i in 0..24 {
+            tokio::fs::create_dir_all(root.join(format!("task-{i}/trajectories/agents")))
+                .await
+                .unwrap();
+        }
+        let chat_id = "large-task-lookup";
+        let container = root.join("task-17/trajectories");
+        let nested = container.join("agents/agent-1/subchats/large-task-lookup.json");
+        assert!(task_trajectory_candidate_paths(gcx.clone(), chat_id)
+            .await
+            .is_empty());
+        write_trajectory_file(&nested, chat_id, "Nested", "2024-01-01T00:00:00Z").await;
+        let planner = container.join("planner/large-task-lookup.json");
+        write_trajectory_file(&planner, chat_id, "Planner", "2024-01-01T00:00:00Z").await;
+
+        let paths = task_trajectory_candidate_paths(gcx.clone(), chat_id).await;
+        assert_eq!(paths, vec![planner.clone(), nested]);
+        assert_eq!(
+            load_trajectory_for_chat(gcx, chat_id)
+                .await
+                .unwrap()
+                .source_path,
+            planner
+        );
     }
 
     #[cfg(unix)]

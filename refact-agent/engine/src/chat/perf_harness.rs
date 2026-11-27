@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(all(test, feature = "perf-tests"))]
+mod first_send;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
