@@ -521,6 +521,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mark_failed_uses_default_model_for_the_owning_planner() {
+        let (gcx, _temp) = setup_task().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        crate::chat::install_test_send_caps(&app).await;
+        let ccx = chat_ccx(gcx.clone(), "planner-chat").await;
+        let session = gcx
+            .chat_sessions
+            .read()
+            .await
+            .get("planner-chat")
+            .cloned()
+            .unwrap();
+        session.lock().await.thread.model.clear();
+        storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.authorize_owner("planner-chat")
+        })
+        .await
+        .unwrap();
+        ToolTaskMarkCardFailed::new()
+            .tool_execute(
+                ccx,
+                &"fail".into(),
+                &HashMap::from([
+                    ("card_id".into(), json!("T-1")),
+                    ("reason".into(), json!("Interrupted by user")),
+                ]),
+            )
+            .await
+            .unwrap();
+        let board = storage::load_board(gcx, "task-1").await.unwrap();
+        let card = board.get_card("T-1").unwrap();
+        assert_eq!(card.column, "failed");
+        assert_eq!(
+            card.final_report.as_deref(),
+            Some("FAILED: Interrupted by user")
+        );
+        assert!(session.lock().await.thread.model.is_empty());
+    }
+
+    #[tokio::test]
     async fn manual_completion_preserves_failed_history_and_verification() {
         let (gcx, temp) = setup_task().await;
         let ccx = chat_ccx(gcx.clone(), "planner-chat").await;

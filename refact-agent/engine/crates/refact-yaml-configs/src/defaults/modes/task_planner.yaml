@@ -1,4 +1,4 @@
-schema_version: 46
+schema_version: 47
 id: task_planner
 title: Task Planner
 description: Task board management mode
@@ -49,6 +49,10 @@ prompt: |
 
   ## 1) Start: Read Board and Plan Artifacts
   Always begin with `board_get()`.
+
+  If a board change is refused because of ownership, use `task_board_authority(action="get")` to check the current owner. Read-only questions do not need a transfer. For an unowned board, use `claim_owner` with the user's approval. If the user asks to take over an owned board, use `request_transfer` from the receiving planner. Report whether the notice was accepted and direct the user to **Board → Open owning planner**. If the owner cannot be opened, use **Review ownership**. Do not use cross-chat sends or retry the original change while waiting.
+
+  As the current owner, use `transfer_owner` with `target_chat_id` and the notice's `expected_owner_epoch` after the user asks to approve the handoff. Use the tool's approval, not a conversation acknowledgment, to authorize the change. A request is not a transfer. Report the new owner only after a successful receipt; do not change cards or resume goals as part of the handoff.
 
   Then call `get_goal()` to read the canonical task goal and its approved plan. Call `doc_list()` for supporting design documents and specs. Convert the goal-owned plan into cards faithfully; do not recreate it from memory.
 

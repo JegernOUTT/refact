@@ -150,6 +150,7 @@ pub(crate) enum ForcedAsk {
     ProtectedConfig,
     HumanAutomation,
     BoardReviewPolicy,
+    BoardOwnership,
 }
 
 impl ForcedAsk {
@@ -157,6 +158,7 @@ impl ForcedAsk {
         ForcedAsk::ProtectedConfig,
         ForcedAsk::HumanAutomation,
         ForcedAsk::BoardReviewPolicy,
+        ForcedAsk::BoardOwnership,
     ];
 
     pub(crate) fn rule(self) -> &'static str {
@@ -168,6 +170,7 @@ impl ForcedAsk {
             ForcedAsk::BoardReviewPolicy => {
                 "Changing the board review policy requires your approval"
             }
+            ForcedAsk::BoardOwnership => "Changing board ownership requires your approval",
         }
     }
 
@@ -175,16 +178,14 @@ impl ForcedAsk {
     fn of(
         protected_edit: bool,
         forced_automation: bool,
-        board_review_policy: bool,
+        board_authority: Option<ForcedAsk>,
     ) -> Option<ForcedAsk> {
         if protected_edit {
             Some(ForcedAsk::ProtectedConfig)
         } else if forced_automation {
             Some(ForcedAsk::HumanAutomation)
-        } else if board_review_policy {
-            Some(ForcedAsk::BoardReviewPolicy)
         } else {
-            None
+            board_authority
         }
     }
 }
@@ -3165,16 +3166,17 @@ mod tests {
             assert!(requires_actual_human_approval(forced.rule()), "{forced:?}");
         }
         for (protected, automation, policy) in [
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
+            (true, false, None),
+            (false, true, None),
+            (true, true, None),
+            (false, false, Some(ForcedAsk::BoardReviewPolicy)),
+            (false, false, Some(ForcedAsk::BoardOwnership)),
         ] {
             let forced = ForcedAsk::of(protected, automation, policy).unwrap();
             assert!(ForcedAsk::ALL.contains(&forced), "{forced:?}");
             assert!(requires_actual_human_approval(forced.rule()));
         }
-        assert_eq!(ForcedAsk::of(false, false, false), None);
+        assert_eq!(ForcedAsk::of(false, false, None), None);
         assert!(!requires_actual_human_approval("mode policy: ask"));
         let source = include_str!("tools.rs");
         let forced_rules = source.matches(concat!("forced.rule()", ".into()")).count();
@@ -4696,8 +4698,13 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     },
                 );
                 drop(context);
-                let board_review_policy = resolved_tool_name == "task_board_authority"
-                    && result.result.rule == ForcedAsk::BoardReviewPolicy.rule();
+                let board_authority = (resolved_tool_name == "task_board_authority")
+                    .then(|| {
+                        [ForcedAsk::BoardReviewPolicy, ForcedAsk::BoardOwnership]
+                            .into_iter()
+                            .find(|rule| result.result.rule == rule.rule())
+                    })
+                    .flatten();
                 let adjust = |mut action: &'static str, auto: bool| {
                     if protected_edit && action != "deny" {
                         action = "ask";
@@ -4707,7 +4714,9 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     {
                         action = "allow";
                     }
-                    if (forced_automation_confirmation || board_review_policy) && action != "deny" {
+                    if (forced_automation_confirmation || board_authority.is_some())
+                        && action != "deny"
+                    {
                         action = "ask";
                     }
                     if action != "deny"
@@ -4732,7 +4741,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 let rule_text = if let Some(forced) = ForcedAsk::of(
                     protected_edit,
                     forced_automation_confirmation,
-                    board_review_policy,
+                    board_authority,
                 ) {
                     forced.rule().into()
                 } else {

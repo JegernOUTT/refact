@@ -237,6 +237,7 @@ enum TaskPrincipal {
 struct PlannerProof {
     principal: String,
     source_root: PathBuf,
+    configured_model: String,
     model: crate::caps::BaseModelRecord,
     origin: PlannerOrigin,
 }
@@ -340,17 +341,13 @@ impl PlannerProof {
                     .task_meta
                     .as_ref()
                     .is_some_and(|meta| meta.role == "planner" && meta.task_id == task_id)
-                || session.thread.model.trim().is_empty()
             {
-                return Err("Task principal is not a bound planner with a model".into());
+                return Err("Task principal is not a bound planner".into());
             }
             let source = crate::coordination::scope::session_source_root(&session)
                 .ok_or("Task planner has no authenticated source project")?;
             let worktree = session.thread.worktree.clone();
-            let model = crate::caps::BaseModelRecord {
-                id: session.thread.model.clone(),
-                ..Default::default()
-            };
+            let configured_model = session.thread.model.clone();
             let mut normalized_meta = session.thread.task_meta.clone();
             let mode = session.thread.mode.clone();
             let link_type = session.thread.link_type.clone();
@@ -384,9 +381,11 @@ impl PlannerProof {
                     return Err("Task planner checkout identity changed".into());
                 }
             }
+            let model = Self::effective_model(&gcx, &configured_model).await?;
             return Ok(Self {
                 principal: principal.into(),
                 source_root,
+                configured_model,
                 model,
                 origin: PlannerOrigin::Live {
                     session: live,
@@ -428,29 +427,48 @@ impl PlannerProof {
                 .and_then(|value| value.get("role"))
                 .and_then(serde_json::Value::as_str)
                 != Some("planner")
-            || value
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|model| model.trim().is_empty())
         {
             return Err("Task planner saved binding changed".into());
         }
+        let configured_model = value
+            .get("model")
+            .map_or(Ok(""), |model| {
+                model.as_str().ok_or("Task planner saved model is invalid")
+            })?
+            .to_owned();
+        let model = Self::effective_model(&gcx, &configured_model).await?;
         Ok(Self {
             principal: principal.into(),
             source_root,
-            model: crate::caps::BaseModelRecord {
-                id: value
-                    .get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                ..Default::default()
-            },
+            configured_model,
+            model,
             origin: PlannerOrigin::Persisted {
                 path,
                 digest: crate::file_activity::digest_of(&body),
             },
         })
+    }
+
+    async fn effective_model(
+        gcx: &Arc<GlobalContext>,
+        configured: &str,
+    ) -> Result<crate::caps::BaseModelRecord, PlannerProofError> {
+        if !configured.is_empty() {
+            if configured.trim().is_empty() {
+                return Err("Select a valid model in the planner chat and retry".into());
+            }
+            return Ok(crate::caps::BaseModelRecord {
+                id: configured.into(),
+                ..Default::default()
+            });
+        }
+        let caps = gcx.caps_state.read().await.caps.clone();
+        caps.and_then(|caps| crate::caps::resolve_chat_model(caps, configured).ok())
+            .map(|model| model.base.clone())
+            .ok_or_else(|| {
+                "No default chat model is available. Select a model in the planner chat and retry"
+                    .into()
+            })
     }
 
     async fn validate(
@@ -475,7 +493,7 @@ impl PlannerProof {
                         .task_meta
                         .as_ref()
                         .is_some_and(|meta| meta.role == "planner" && meta.task_id == task_id)
-                    || session.thread.model != self.model.id
+                    || session.thread.model != self.configured_model
                     || &session.thread.worktree != worktree
                     || crate::coordination::scope::session_source_root(&session)
                         .and_then(|path| dunce::canonicalize(path).ok())
@@ -484,10 +502,8 @@ impl PlannerProof {
                 {
                     return Err("Task planner source or task binding changed".into());
                 }
-                Ok(crate::caps::BaseModelRecord {
-                    id: session.thread.model.clone(),
-                    ..Default::default()
-                })
+                drop(session);
+                self.validate_effective_model(gcx).await
             }
             (
                 PlannerOrigin::Persisted {
@@ -512,10 +528,21 @@ impl PlannerProof {
                 if crate::file_activity::digest_of(&body) != *digest {
                     return Err("Saved task planner revision changed; retry".into());
                 }
-                Ok(self.model.clone())
+                self.validate_effective_model(gcx).await
             }
             _ => Err("Task planner live identity changed; retry".into()),
         }
+    }
+
+    async fn validate_effective_model(
+        &self,
+        gcx: &Arc<GlobalContext>,
+    ) -> Result<crate::caps::BaseModelRecord, PlannerProofError> {
+        let model = Self::effective_model(gcx, &self.configured_model).await?;
+        if model.id != self.model.id {
+            return Err("Effective planner model changed; retry".into());
+        }
+        Ok(model)
     }
 }
 
@@ -762,6 +789,14 @@ impl TaskDirectoryBinding {
 
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
+    }
+
+    pub(crate) fn task_dir(&self) -> &Path {
+        &self.task_dir
+    }
+
+    pub(crate) fn source_root(&self) -> &Path {
+        &self.source_root
     }
 
     pub(crate) fn validate_task(&self, task_id: &str) -> Result<(), String> {
@@ -2388,19 +2423,30 @@ pub(crate) async fn update_board_atomic_as_bound_planner<F, T>(
 where
     F: FnOnce(&mut TaskBoard, bool) -> Result<T, String>,
 {
-    let proof = PlannerProof::capture(gcx.clone(), task_id, principal).await?;
-    let binding = TaskDirectoryBinding::capture_as(
-        gcx.clone(),
-        &proof.source_root.clone(),
-        task_id,
-        TaskPrincipal::BoundPlanner(proof),
-    )
-    .await?;
+    let binding = bound_planner_binding(gcx.clone(), task_id, principal).await?;
+    update_board_atomic_with_planner_binding(gcx, &binding, principal, None, updater).await
+}
+
+pub(crate) async fn update_board_atomic_with_planner_binding<F, T>(
+    gcx: Arc<GlobalContext>,
+    binding: &TaskDirectoryBinding,
+    principal: &str,
+    target: Option<&str>,
+    updater: F,
+) -> Result<(TaskBoard, T), String>
+where
+    F: FnOnce(&mut TaskBoard, bool) -> Result<T, String>,
+{
+    if !matches!(&binding.principal, TaskPrincipal::BoundPlanner(proof) if proof.principal == principal)
+    {
+        return Err("Task planner binding does not match the caller".into());
+    }
     binding
-        .scope(update_board_atomic_with_reviewer(
+        .scope(update_board_atomic_inner(
             gcx,
-            task_id,
+            binding.task_id(),
             BoardWriter::BoundPlanner(principal.into()),
+            target,
             |_, _| Ok(()),
             updater,
         ))
@@ -3199,6 +3245,7 @@ pub fn get_task_trajectory_dir(task_dir: &Path, role: &str, agent_id: Option<&st
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum TaskChatCreateError {
     Board(String),
     Trajectory(String),
