@@ -851,12 +851,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         }
                         onOpenFile={queryPathThenOpenFile}
                       />
-                      {(previewStatus === "pending" ||
-                        previewStatus === "failed") && (
+                      {previewStatus === "failed" && (
                         <Text as="span" size="1" color="gray" role="status">
-                          {previewStatus === "pending"
-                            ? "Preparing context preview…"
-                            : "Couldn’t load the context preview."}
+                          Couldn’t load the context preview.
                         </Text>
                       )}
                       <AppContextTray

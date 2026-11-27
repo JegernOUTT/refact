@@ -868,7 +868,7 @@ describe("ChatForm", () => {
     expect(previewSpy).not.toHaveBeenCalled();
   });
 
-  test("finishes the context preview for a whitespace draft with IDE context", async () => {
+  test("updates the context preview for a whitespace draft without a loading notice", async () => {
     const preview = vi.fn();
     let resolvePreview!: () => void;
     let holdPreview = false;
@@ -878,9 +878,22 @@ describe("ChatForm", () => {
     server.use(
       http.post("*/v1/at-command-preview", async () => {
         preview();
-        if (holdPreview) await hold;
+        const isDraftPreview = holdPreview;
+        if (isDraftPreview) await hold;
         return HttpResponse.json({
-          messages: [],
+          messages: [
+            {
+              role: "context_file",
+              content: [
+                {
+                  file_name: isDraftPreview ? "draft-preview.py" : "preview.py",
+                  file_content: "print(2)",
+                  line1: 1,
+                  line2: 1,
+                },
+              ],
+            },
+          ],
           current_context: 1,
           number_context: 10,
         });
@@ -906,10 +919,7 @@ describe("ChatForm", () => {
       },
     });
     const pending = "Preparing context preview…";
-    await waitFor(() => expect(preview).toHaveBeenCalled());
-    await waitFor(() =>
-      expect(screen.queryByText(pending)).not.toBeInTheDocument(),
-    );
+    expect(await screen.findByText("preview.py")).toBeInTheDocument();
     preview.mockClear();
 
     holdPreview = true;
@@ -917,15 +927,12 @@ describe("ChatForm", () => {
     await user.type(input, " ");
     expect(input).toHaveValue(" ");
     try {
-      expect(await screen.findByText(pending)).toBeInTheDocument();
       await waitFor(() => expect(preview).toHaveBeenCalled());
+      expect(screen.queryByText(pending)).not.toBeInTheDocument();
     } finally {
       resolvePreview();
     }
-    await waitFor(() =>
-      expect(screen.queryByText(pending)).not.toBeInTheDocument(),
-    );
-    expect(preview).toHaveBeenCalled();
+    expect(await screen.findByText("draft-preview.py")).toBeInTheDocument();
   });
 
   test("previews a draft without resending the existing transcript", async () => {
