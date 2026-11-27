@@ -46,6 +46,9 @@ import { TextAreaWithChips } from "../TextAreaWithChips";
 import { selectHost } from "../../features/Config/configSlice";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { Form } from "./Form";
+import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
+import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
+import { useSendProgress } from "./useSendProgress";
 import { useOnPressedEnter } from "../../hooks/useOnPressedEnter";
 import { useIsOnline } from "../../hooks/useIsOnline";
 import { useConfig } from "../../hooks/useConfig";
@@ -142,6 +145,11 @@ const busyLabels: Partial<Record<TurnProgressStage, string>> = {
   provider: "Waiting for the model to respond…",
 };
 
+const outcomeLabels: Partial<Record<TurnProgressStage, string>> = {
+  cancelled: "The request was cancelled.",
+  blocked: "The request was blocked.",
+};
+
 export type ChatFormProps = {
   onSubmit: (str: string, sendPolicy?: SendPolicy) => void;
   onClose?: () => void;
@@ -203,11 +211,23 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const isCompanionChat = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
   );
-  const busyLabel = useAppSelector((state) => {
-    if (isCompanionChat || activity !== "working") return undefined;
-    const progress = selectTurnProgressById(state, chatId);
-    return progress ? busyLabels[progress.stage] : undefined;
-  });
+  const progress = useAppSelector((state) =>
+    selectTurnProgressById(state, chatId),
+  );
+  const stage = progress?.stage;
+  const { pending, sendLabel } = useSendProgress(chatId, !isCompanionChat);
+  const busyLabel = !isCompanionChat && stage ? busyLabels[stage] : undefined;
+  const outcomeLabel =
+    !isCompanionChat && stage ? outcomeLabels[stage] : undefined;
+  const outcomeKey =
+    outcomeLabel && progress
+      ? `${chatId}:${progress.turn_id}:${progress.stage}`
+      : undefined;
+  const [supersededOutcome, setSupersededOutcome] = React.useState<string>();
+  const outcome =
+    outcomeKey !== supersededOutcome && !pending && activity !== "working"
+      ? outcomeLabel
+      : undefined;
   const information = useAppSelector(getInformationMessage);
   const pauseReasonsWithPause = useAppSelector((state) =>
     selectThreadConfirmationById(state, chatId),
@@ -442,6 +462,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           checkboxes,
         );
         setLineSelectionInteracted(false);
+        if (outcomeKey) setSupersededOutcome(outcomeKey);
         runWithArmedAppContexts(chatId, appContextPlan.included, () =>
           onSubmit(valueIncludingChecks, sendPolicy),
         );
@@ -463,6 +484,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       checkboxes,
       setLineSelectionInteracted,
       resetAllTextFiles,
+      outcomeKey,
       onSubmit,
       setValue,
       unCheckAll,
@@ -732,31 +754,50 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [disableMicrophone, focusComposerInput, isCompanionChat, isVoiceActive]);
 
+  const notices = (
+    <div className={styles.composerNotices} data-composer-no-expand="true">
+      {embedded && (
+        <ChatPersistenceWarning key={`persistence:${chatId}`} chatId={chatId} />
+      )}
+      {!isCompanionChat && (
+        <PendingSubmissionList key={`delivery:${chatId}`} chatId={chatId} />
+      )}
+    </div>
+  );
   if (pauseReasonsWithPause.pause) {
     return (
-      <ToolConfirmation pauseReasons={pauseReasonsWithPause.pause_reasons} />
+      <div className={styles.composerRoot}>
+        {notices}
+        <ToolConfirmation pauseReasons={pauseReasonsWithPause.pause_reasons} />
+      </div>
     );
   }
 
+  const canShowStatus =
+    !isVoiceActive && !isInterrupted && commands.completions.length === 0;
+  const showOutcomeInPlaceholder =
+    !!outcome && canShowStatus && displayedInputValue.length === 0;
+  const progressLabel =
+    activity === "working"
+      ? `${busyLabel ?? "Agent is working…"} type to queue a message`
+      : sendLabel;
   const placeholder = isVoiceActive
     ? "Listening..."
     : isInterrupted
       ? "This chat will not resume; restart it from the owning planner"
-      : commands.completions.length > 0
+      : !canShowStatus
         ? ""
-        : activity === "working"
-          ? `${busyLabel ?? "Agent is working…"} type to queue a message`
-          : "Type @ or / for commands";
+        : outcome ?? progressLabel ?? "Type @ or / for commands";
   const placeholderOverlay =
-    !isVoiceActive &&
-    !isInterrupted &&
-    displayedInputValue.length === 0 &&
-    commands.completions.length === 0
-      ? activity
+    canShowStatus && displayedInputValue.length === 0 && !outcome
+      ? progressLabel
+        ? "working"
+        : activity
       : null;
 
   return (
     <div ref={setComposerNode} className={styles.composerRoot}>
+      {notices}
       <PythonApprovalBar chatId={chatId} />
       <InterruptionBanner chatId={chatId} />
       <ReviewReadinessBanner chatId={chatId} />
@@ -864,6 +905,15 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                       />
                     </div>
 
+                    <div
+                      role="status"
+                      className={classNames(styles.requestOutcome, {
+                        [styles.srOnly]: !outcome || showOutcomeInPlaceholder,
+                      })}
+                    >
+                      {outcome ??
+                        (activity !== "working" ? sendLabel : undefined)}
+                    </div>
                     <div
                       className={styles.inputField}
                       data-placeholder-overlay={

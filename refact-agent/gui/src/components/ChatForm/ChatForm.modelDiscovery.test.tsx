@@ -13,7 +13,6 @@ import {
   observeChatSettingsHeader,
   submitChatMessage,
 } from "../../features/Chat/Thread/actions";
-import { PendingSubmissionList } from "../../features/Chat/PendingSubmission/PendingSubmissionList";
 import { readCapsSnapshot } from "../../services/refact/caps";
 import {
   startEventBus,
@@ -380,14 +379,11 @@ describe("first Send in a new chat", () => {
     store.dispatch(newChatAction());
     const chatId = store.getState().chat.current_thread_id;
     const view = render(
-      <>
-        <PendingSubmissionList chatId={chatId} />
-        <ChatForm
-          onSubmit={(content) => {
-            void submitChatMessage(store, { chatId, content });
-          }}
-        />
-      </>,
+      <ChatForm
+        onSubmit={(content) => {
+          void submitChatMessage(store, { chatId, content });
+        }}
+      />,
       { store },
     );
     act(() => {

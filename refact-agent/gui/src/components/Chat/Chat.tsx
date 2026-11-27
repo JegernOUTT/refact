@@ -6,9 +6,6 @@ import styles from "./Chat.module.css";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useChatActions } from "../../hooks/useChatActions";
-import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
-import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
-import { TurnProgressStatus } from "../../features/Chat/TurnProgress";
 import { type Config } from "../../features/Config/configSlice";
 import {
   enableSend,
@@ -16,7 +13,6 @@ import {
   selectIsWaitingById,
   selectPreventSendById,
   selectQueuedItemsById,
-  selectTurnProgressById,
   selectIsBuddyChat,
   selectIsCompanionChat,
   useThreadId,
@@ -67,9 +63,6 @@ export const Chat: React.FC<ChatProps> = ({
   );
   const queuedItems = useAppSelector((state) =>
     selectQueuedItemsById(state, chatId),
-  );
-  const turnProgress = useAppSelector((state) =>
-    selectTurnProgressById(state, chatId),
   );
   const isBuddyChat = useAppSelector((state) =>
     selectIsBuddyChat(state, chatId),
@@ -218,16 +211,6 @@ export const Chat: React.FC<ChatProps> = ({
                         isBusy={isStreaming || isWaiting}
                       />
                     </div>
-                  )}
-                  <ChatPersistenceWarning
-                    key={`persistence:${chatId}`}
-                    chatId={chatId}
-                  />
-                  {!isCompanionChat && (
-                    <>
-                      <PendingSubmissionList chatId={chatId} />
-                      <TurnProgressStatus progress={turnProgress} />
-                    </>
                   )}
                   {!isCompanionChat && <TaskProgressWidget />}
                   <ChatForm

@@ -11,6 +11,7 @@
 }
 
 .item {
+  border: var(--rf-hairline) solid var(--rf-color-warning);
   border-radius: var(--rf-radius-ctl);
   background: var(--rf-surface-2);
   overflow-wrap: anywhere;
@@ -30,6 +31,7 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--rf-space-2);
   margin-top: var(--rf-space-1);
 }

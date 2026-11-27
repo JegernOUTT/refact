@@ -3,16 +3,8 @@ import { Button } from "../../../components/ui";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { selectRuntimeById } from "../Thread/selectors";
-import type { PendingSubmission } from "./state";
 import { usePendingSubmissions } from "./usePendingSubmissions";
 import styles from "./PendingSubmissionList.module.css";
-
-const STATUS: Record<PendingSubmission["phase"], string> = {
-  preparing: "Preparing message…",
-  sending: "Sending message…",
-  failed: "Message not sent",
-  unknown: "Delivery not confirmed. Check the chat before sending again.",
-};
 
 export function PendingSubmissionList({ chatId }: { chatId: string }) {
   const { submissions, dismiss } = usePendingSubmissions(chatId);
@@ -33,10 +25,13 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
     !submissions.some((item) => item.requestId === rejection.requestId)
       ? rejection
       : undefined;
-  if (!submissions.length && !engineFailure) return null;
+  const warnings = submissions.filter(
+    ({ phase }) => phase === "failed" || phase === "unknown",
+  );
+  if (warnings.length === 0 && !engineFailure) return null;
 
   return (
-    <ul className={styles.list} aria-label="Pending message submissions">
+    <ul className={styles.list} aria-label="Message delivery warnings">
       {engineFailure && (
         <li key={engineFailure.requestId} className={styles.item}>
           <div className={styles.status} role="status">
@@ -54,47 +49,40 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
           </div>
         </li>
       )}
-      {submissions.map((item) => {
-        const unconfirmed = item.phase === "failed" || item.phase === "unknown";
-        return (
-          <li key={item.id} className={styles.item}>
-            <div className={styles.status} role="status">
-              {STATUS[item.phase]}
-              {item.detail && <div>{item.detail}</div>}
+      {warnings.map((item) => (
+        <li key={item.id} className={styles.item}>
+          <div className={styles.status} role="status">
+            {item.phase === "failed"
+              ? "Message not sent"
+              : "Delivery not confirmed. Check the chat before sending again."}
+            {item.detail && <div>{item.detail}</div>}
+          </div>
+          {item.text && <div className={styles.text}>{item.text}</div>}
+          {item.imageCount > 0 && (
+            <div className={styles.status}>
+              {item.imageCount} image{" "}
+              {item.imageCount === 1 ? "attachment" : "attachments"}
             </div>
-            {item.text && <div className={styles.text}>{item.text}</div>}
-            {item.imageCount > 0 && (
-              <div className={styles.status}>
-                {item.imageCount} image{" "}
-                {item.imageCount === 1 ? "attachment" : "attachments"}
-              </div>
+          )}
+          <div className={styles.actions}>
+            {item.text.trim() && (
+              <Button size="sm" type="button" onClick={() => copy(item.text)}>
+                Copy message text
+              </Button>
             )}
-            {unconfirmed && (
-              <div className={styles.actions}>
-                {item.text.trim() && (
-                  <Button
-                    size="sm"
-                    type="button"
-                    onClick={() => copy(item.text)}
-                  >
-                    Copy message text
-                  </Button>
-                )}
-                <Button
-                  size="sm"
-                  type="button"
-                  onClick={() => {
-                    if (item.requestId) setDismissed(item.requestId);
-                    dismiss(item.id);
-                  }}
-                >
-                  Dismiss
-                </Button>
-              </div>
-            )}
-          </li>
-        );
-      })}
+            <Button
+              size="sm"
+              type="button"
+              onClick={() => {
+                if (item.requestId) setDismissed(item.requestId);
+                dismiss(item.id);
+              }}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </li>
+      ))}
     </ul>
   );
 }

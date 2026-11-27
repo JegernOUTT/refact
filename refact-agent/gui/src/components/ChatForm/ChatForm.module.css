@@ -7,6 +7,16 @@
   flex-shrink: 0;
 }
 
+.composerNotices {
+  display: grid;
+  gap: var(--rf-space-1);
+  padding: var(--rf-space-1) var(--rf-space-3);
+}
+
+.composerNotices:empty {
+  display: none;
+}
+
 .composerStack {
   display: flex;
   width: 100%;
@@ -92,6 +102,23 @@
 
 .chatFormCollapsed .textareaWrapper textarea::placeholder {
   opacity: 0.7;
+}
+
+.requestOutcome {
+  padding: var(--rf-space-1) var(--chat-input-padding) 0;
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-2);
+  line-height: var(--rf-line-2);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .inputField {

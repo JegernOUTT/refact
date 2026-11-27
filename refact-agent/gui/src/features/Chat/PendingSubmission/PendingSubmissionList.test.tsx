@@ -29,7 +29,7 @@ import {
   selectThreadImagesById,
 } from "../Thread/selectors";
 import { PendingSubmissionList } from "./index";
-import { CONFIRMATION_WAIT_MS } from "./state";
+import { CONFIRMATION_WAIT_MS, pendingSubmissionScope } from "./state";
 
 const act = rtlAct as unknown as {
   (callback: () => Promise<void>): Promise<void>;
@@ -216,12 +216,12 @@ afterEach(() => {
 });
 
 describe("ordinary composer Send", () => {
-  test("shows immediately, preserves attachments, and hands off on HTTP acceptance", async () => {
+  test("sends attachments and hands off on HTTP acceptance without a warning", async () => {
     const chat = setup({ image: true });
     chat.send();
-    expect(screen.getByText(TEXT)).toBeVisible();
-    expect(screen.getByText("1 image attachment")).toBeVisible();
-    expect(screen.getByText("Sending message…")).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
+    ).not.toBeInTheDocument();
     expect(chat.commands).toHaveLength(1);
     const id = chat.id();
     expect(id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
@@ -238,7 +238,7 @@ describe("ordinary composer Send", () => {
     });
     await chat.accept();
     expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
     ).not.toBeInTheDocument();
     expect(selectThreadImagesById(chat.store.getState(), chat.chatId)).toEqual(
       [],
@@ -249,7 +249,7 @@ describe("ordinary composer Send", () => {
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     chat.addUserMessage("2", id, "Canonical enriched text");
     expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
     ).not.toBeInTheDocument();
     expect(
       selectMessagesById(chat.store.getState(), chat.chatId),
@@ -274,7 +274,9 @@ describe("ordinary composer Send", () => {
     chat.send();
     expect(chat.commands).toHaveLength(2);
     expect(chat.userCommand()).not.toHaveProperty("settings");
-    expect(screen.getByText("Sending message…")).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
+    ).not.toBeInTheDocument();
     await chat.accept();
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     expect(
@@ -379,12 +381,12 @@ describe("ordinary composer Send", () => {
     });
     const images = selectThreadImagesById(chat.store.getState(), chat.chatId);
     chat.send();
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     expect(chat.userCommand()).toBeDefined();
     expect(chat.fetch).toHaveBeenCalledTimes(1);
 
     snapshot(worker);
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     snapshot("87654321-4321-4321-8321-cba987654321");
     expect(screen.getByText(TEXT)).toBeVisible();
     expect(selectThreadImagesById(chat.store.getState(), chat.chatId)).toBe(
@@ -431,14 +433,19 @@ describe("ordinary composer Send", () => {
       chat.params.resolve(new Response("Invalid settings", { status: 400 }));
     });
     chat.send();
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(chat.userCommand()).toMatchObject({
+      content: [
+        { type: "text", text: TEXT },
+        { type: "image_url", image_url: { url: chat.image } },
+      ],
+    });
     expect(chat.userCommand()).not.toHaveProperty("settings");
     expect(
       selectThreadImagesById(chat.store.getState(), chat.chatId),
     ).toHaveLength(1);
     await chat.accept();
     expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
     ).not.toBeInTheDocument();
     expect(chat.commands).toHaveLength(2);
   });
@@ -455,6 +462,10 @@ describe("ordinary composer Send", () => {
     });
     expect(screen.getByText(/Delivery not confirmed/)).toBeVisible();
     expect(screen.getByText(TEXT)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Copy message text" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeVisible();
     expect(
       chat.commands.filter((command) => command.type === "user_message"),
     ).toHaveLength(1);
@@ -505,7 +516,7 @@ describe("ordinary composer Send", () => {
       chat.send();
     });
     chat.addUserMessage("1", "older-client-id", "Older prompt");
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(chat.userCommand()).toBeDefined();
     chat.event({
       type: "queue_updated",
       chat_id: chat.chatId,
@@ -532,7 +543,7 @@ describe("ordinary composer Send", () => {
       queued_items: [],
     });
     expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
+      screen.queryByRole("list", { name: "Message delivery warnings" }),
     ).not.toBeInTheDocument();
     const merged = {
       message_id: "server-message-1",
@@ -565,23 +576,29 @@ describe("ordinary composer Send", () => {
       await Promise.resolve();
       chat.send();
     });
-    expect(screen.getAllByText(TEXT)).toHaveLength(1);
+    const tracked = () =>
+      pendingSubmissionScope(chat.store, chat.chatId).getSnapshot();
+    expect(tracked()).toMatchObject([{ text: TEXT, phase: "sending" }]);
     act(() => {
       chat.store.dispatch(setApiKey("other-credential"));
     });
+    expect(tracked()).toEqual([]);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     act(() => {
       chat.store.dispatch(setApiKey(null));
     });
+    expect(tracked()).toEqual([]);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     act(() => {
       chat.store.dispatch(updateConfig({ lspPort: 8123 }));
     });
+    expect(tracked()).toEqual([]);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     await chat.accept();
     act(() => {
       chat.store.dispatch(updateConfig({ lspPort: 8001 }));
     });
+    expect(tracked()).toEqual([]);
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     chat.addUserMessage("1", chat.id());
   });

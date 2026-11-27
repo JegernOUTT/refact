@@ -13,6 +13,7 @@ import * as voiceInput from "../../hooks/useVoiceInput";
 import { ChatForm, ChatFormProps } from "./ChatForm";
 import { composerRenderer } from "./composerBusFixture";
 import { QueuePanel } from "../ChatContent/QueuePanel";
+import { beginPendingSubmission } from "../../features/Chat/PendingSubmission/state";
 import { createDefaultChatState } from "../../utils/test-utils";
 import {
   applyChatEvent,
@@ -254,6 +255,177 @@ describe("ChatForm", () => {
   beforeEach(() => {
     server.use(...handlers);
   });
+
+  test("only slow sends use the animated input placeholder", () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { store } = render(<App embedded />, {
+      preloadedState: engineConfigState,
+    });
+    const chatId = store.getState().chat.current_thread_id;
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const start = () =>
+      beginPendingSubmission(store, chatId, {
+        text: "My prompt",
+        imageCount: 0,
+      });
+
+    let quick!: ReturnType<typeof start>;
+    act(() => {
+      quick = start();
+      quick.sending();
+    });
+    expect(screen.queryByText("Sending message…")).not.toBeInTheDocument();
+    act(() => {
+      quick.accepted();
+      quick.release();
+    });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(textarea).toHaveAttribute("placeholder", "Type @ or / for commands");
+    expect(screen.queryByText("Sending message…")).not.toBeInTheDocument();
+    let pending!: ReturnType<typeof start>;
+    act(() => {
+      pending = start();
+    });
+    act(() => {
+      vi.advanceTimersByTime(299);
+    });
+    expect(screen.queryByText("Preparing message…")).not.toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(textarea).toHaveAttribute("placeholder", "Preparing message…");
+    expect(
+      screen.getByText("Preparing message…", {
+        selector: '[aria-hidden="true"]',
+      }),
+    ).toHaveClass("rf-text-shimmer");
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing message…");
+    act(() => pending.sending());
+    expect(
+      screen.getByText("Sending message…", {
+        selector: '[aria-hidden="true"]',
+      }),
+    ).toHaveClass("rf-text-shimmer");
+    expect(screen.getByRole("status")).toHaveTextContent("Sending message…");
+    expect(screen.queryByText("My prompt")).not.toBeInTheDocument();
+    fireEvent.change(textarea, { target: { value: "Next draft" } });
+    act(() => {
+      pending.fail("Connection interrupted", true);
+      pending.release();
+    });
+    expect(textarea).toHaveValue("Next draft");
+    expect(screen.getByText(/Delivery not confirmed/)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Copy message text" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Sending message…")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(
+      screen.queryByText(/Delivery not confirmed/),
+    ).not.toBeInTheDocument();
+  });
+
+  test.each([
+    ["cancelled", "The request was cancelled."],
+    ["blocked", "The request was blocked."],
+  ] as const)(
+    "puts a %s outcome in the input and keeps it visible while drafting",
+    (stage, label) => {
+      const { store } = render(<App embedded />, {
+        preloadedState: engineConfigState,
+      });
+      const chatId = store.getState().chat.current_thread_id;
+      const textarea = screen.getByTestId("chat-form-textarea");
+      const update = (next: "failed" | typeof stage, seq: string) =>
+        act(() => {
+          store.dispatch(
+            applyChatEvent({
+              type: "turn_progress_updated",
+              chat_id: chatId,
+              seq,
+              turn_progress: { version: 1, turn_id: 1, stage: next },
+            }),
+          );
+        });
+      update(stage, "1");
+      expect(textarea).toHaveAttribute("placeholder", label);
+      const status = screen.getByText(label);
+      expect(status).toHaveAttribute("role", "status");
+      expect(status).not.toHaveClass("rf-text-shimmer");
+      const placeholderClass = status.className;
+      fireEvent.change(textarea, { target: { value: "Next draft" } });
+      expect(textarea).toHaveValue("Next draft");
+      expect(status.className).not.toBe(placeholderClass);
+      expect(status).toBeVisible();
+      update("failed", "2");
+      expect(screen.queryByText(label)).not.toBeInTheDocument();
+    },
+  );
+
+  test.each(["cancelled", "blocked"] as const)(
+    "does not announce the previous %s outcome again after the next send is accepted",
+    (stage) => {
+      let submission: ReturnType<typeof beginPendingSubmission> | undefined;
+      const onSubmit = vi.fn((text: string) => {
+        submission = beginPendingSubmission(store, chatId, {
+          text,
+          imageCount: 0,
+        });
+        submission.sending();
+      });
+      const { store } = render(<App embedded onSubmit={onSubmit} />, {
+        preloadedState: engineConfigState,
+      });
+      const chatId = store.getState().chat.current_thread_id;
+      const outcome =
+        stage === "cancelled"
+          ? "The request was cancelled."
+          : "The request was blocked.";
+      const showTurn = (id: number, seq: string) => {
+        act(() => {
+          store.dispatch(
+            applyChatEvent({
+              type: "turn_progress_updated",
+              chat_id: chatId,
+              seq,
+              turn_progress: { version: 1, turn_id: id, stage },
+            }),
+          );
+        });
+      };
+      showTurn(1, "1");
+      expect(screen.getByTestId("chat-form-textarea")).toHaveAttribute(
+        "placeholder",
+        outcome,
+      );
+      fireEvent.change(screen.getByTestId("chat-form-textarea"), {
+        target: { value: "New message" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(outcome)).not.toBeInTheDocument();
+      act(() => {
+        submission?.accepted();
+        submission?.release();
+      });
+      expect(screen.getByTestId("chat-form-textarea")).toHaveAttribute(
+        "placeholder",
+        "Type @ or / for commands",
+      );
+      expect(screen.queryByText(outcome)).not.toBeInTheDocument();
+      showTurn(2, "2");
+      expect(screen.getByRole("status")).toHaveTextContent(outcome);
+      expect(screen.getByTestId("chat-form-textarea")).toHaveAttribute(
+        "placeholder",
+        outcome,
+      );
+    },
+  );
 
   test.each(["tab", "overflow", "outside-overflow", "new-chat"])(
     "mount autofocus respects workspace navigation ownership: %s",
