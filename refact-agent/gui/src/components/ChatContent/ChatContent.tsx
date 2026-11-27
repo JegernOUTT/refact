@@ -88,6 +88,7 @@ import {
 } from "../../services/refact/recoveryPresentation";
 import type { ErrorMessage } from "../../services/refact/types";
 import {
+  selectRuntimeById,
   selectRecoveryById,
   selectQueuedItemsById,
 } from "../../features/Chat/Thread/selectors";
@@ -265,6 +266,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const compressionActive = isCompressing;
   const snapshotReceived = useAppSelector((s) =>
     selectSnapshotReceivedById(s, renderChatId),
+  );
+  const isLocalDraft = useAppSelector(
+    (s) => selectRuntimeById(s, renderChatId)?.locally_created === true,
   );
   const subscriptionFailure = useAppSelector((s) =>
     selectSubscriptionFailureById(s, renderChatId),
@@ -454,10 +458,11 @@ export const ChatContent: React.FC<ChatContentProps> = ({
 
   const showLoading =
     switching ||
-    (!visibleCompression &&
+    (!isLocalDraft &&
+      !visibleCompression &&
       !compressionActive &&
-      ((!snapshotReceived && messages.length === 0) ||
-        (sseStatus === "connecting" && messages.length === 0)));
+      messages.length === 0 &&
+      (!snapshotReceived || sseStatus === "connecting"));
 
   const displayItems = useMemo(() => {
     const prevMessages = prevDisplayMessagesRef.current;
