@@ -39,7 +39,6 @@ async fn scoped_chat(
         compression_cap: session.compression_cap_fence(),
         caps: Some(caps),
         caps_error: None,
-        caps_generation: app.gcx.client_state_refresh.caps_generation(),
         model_id: session.thread.model.clone(),
     };
     session.attach_settings_dispatch(Some(pin.clone()));
@@ -158,9 +157,6 @@ enum AuthorityChange {
     ReplacedSession,
     ExternalReload,
     ClosedSession,
-    ReplacedCaps,
-    CapsGeneration,
-    CompressionIntent,
     CompressionValue,
     CompressionPending,
     PrivacyIdentity,
@@ -197,32 +193,6 @@ impl AuthorityChange {
                 );
             }
             Self::ClosedSession => scope.session.lock().await.close_event_channel(),
-            Self::ReplacedCaps => {
-                let mut caps = app.model.caps.write().await;
-                let pinned = scope.pin.caps.as_ref().unwrap();
-                assert!(Arc::ptr_eq(caps.caps.as_ref().unwrap(), pinned));
-                caps.caps = Some(Arc::new((**pinned).clone()));
-                assert_eq!(
-                    scope.pin.caps_generation,
-                    app.gcx.client_state_refresh.caps_generation()
-                );
-            }
-            Self::CapsGeneration => app.gcx.client_state_refresh.caps_changed(),
-            Self::CompressionIntent => {
-                let mut session = scope.session.lock().await;
-                assert!(session.thread.auto_compression_cap_pending);
-                assert_eq!(session.thread.auto_compression_cap, None);
-                let revision = session.settings_revision();
-                let intent = session.compression_cap_intent();
-                crate::chat::queue::apply_live_setparams_patch(
-                    &mut session,
-                    &json!({"auto_compression_cap": null}),
-                );
-                assert!(session.thread.auto_compression_cap_pending);
-                assert_eq!(session.thread.auto_compression_cap, None);
-                assert_eq!(session.compression_cap_intent(), intent + 1);
-                assert_eq!(session.settings_revision(), revision);
-            }
             Self::CompressionValue => {
                 scope.session.lock().await.thread.auto_compression_cap = Some(8192)
             }
@@ -254,20 +224,15 @@ impl AuthorityChange {
                 )
                 .await;
                 assert_ne!(replacement, original);
-                assert_eq!(
-                    scope.pin.caps_generation,
-                    app.gcx.client_state_refresh.caps_generation()
-                );
             }
         }
     }
 }
 
-async fn assert_http_refuses_at_handoff(change: AuthorityChange, expected_reason: Option<&str>) {
+async fn assert_http_refuses_at_handoff(change: AuthorityChange) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (app, params, scope, mut count) = http_fixture(&listener, "versioned-http", true).await;
-    let mut events = scope.session.lock().await.subscribe();
     let mut prepared = with_provider_scope(
         Some(scope.clone()),
         prepare_llm_stream_request(&app, &params, None, None),
@@ -305,51 +270,17 @@ async fn assert_http_refuses_at_handoff(change: AuthorityChange, expected_reason
     }
     assert_not_dispatched(&scope, &mut count, &listener);
     assert!(alternate.accept().now_or_never().is_none());
-    if let Some(reason) = expected_reason {
-        let refused = tokio::time::timeout(DEADLINE, async {
-            loop {
-                let event: Value = serde_json::from_str(&events.recv().await.unwrap()).unwrap();
-                if event["type"] == "ack" && event["client_request_id"] == REQUEST_ID {
-                    break event;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(refused["accepted"], false);
-        assert_eq!(refused["result"]["phase"], "not_dispatched");
-        assert_eq!(refused["result"]["reason"], reason);
-    }
 }
 
 #[tokio::test]
 async fn http_transport_refuses_a_displaced_incarnation_after_preparation() {
-    assert_http_refuses_at_handoff(AuthorityChange::ReplacedSession, Some("scope_changed")).await;
+    assert_http_refuses_at_handoff(AuthorityChange::ReplacedSession).await;
 }
 
 #[tokio::test]
 async fn http_transport_refuses_external_reload_and_closed_session_at_handoff() {
-    assert_http_refuses_at_handoff(AuthorityChange::ExternalReload, Some("scope_changed")).await;
-    assert_http_refuses_at_handoff(AuthorityChange::ClosedSession, None).await;
-}
-
-#[tokio::test]
-async fn http_transport_refuses_changed_caps_authority_at_handoff() {
-    for change in [
-        AuthorityChange::ReplacedCaps,
-        AuthorityChange::CapsGeneration,
-    ] {
-        assert_http_refuses_at_handoff(change, Some("model_configuration_changed")).await;
-    }
-}
-
-#[tokio::test]
-async fn http_transport_refuses_equal_explicit_cap_reset_after_preparation() {
-    assert_http_refuses_at_handoff(
-        AuthorityChange::CompressionIntent,
-        Some("auto_compression_cap_changed"),
-    )
-    .await;
+    assert_http_refuses_at_handoff(AuthorityChange::ExternalReload).await;
+    assert_http_refuses_at_handoff(AuthorityChange::ClosedSession).await;
 }
 
 #[tokio::test]
@@ -358,7 +289,7 @@ async fn http_transport_refuses_changed_cap_value_or_pending_at_handoff() {
         AuthorityChange::CompressionValue,
         AuthorityChange::CompressionPending,
     ] {
-        assert_http_refuses_at_handoff(change, Some("auto_compression_cap_changed")).await;
+        assert_http_refuses_at_handoff(change).await;
     }
 }
 
@@ -407,7 +338,7 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
 
 #[tokio::test]
 async fn http_transport_refuses_repointed_provider_instance_after_preparation() {
-    assert_http_refuses_at_handoff(AuthorityChange::ProviderEndpoint, None).await;
+    assert_http_refuses_at_handoff(AuthorityChange::ProviderEndpoint).await;
 }
 
 fn apply_benign_settings(session: &mut ChatSession) {
@@ -733,13 +664,6 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
 
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn cloud_transport_rechecks_pin_after_credential_preparation() {
-    exercise_cloud_boundary(Some(AuthorityChange::ReplacedCaps)).await;
-    exercise_cloud_boundary(Some(AuthorityChange::CompressionIntent)).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn cloud_transport_sends_after_privacy_drift_during_credential_preparation() {
     exercise_cloud_boundary(Some(AuthorityChange::PrivacyIdentity)).await;
 }
@@ -790,7 +714,7 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
             ),
         ),
     );
-    let refuses = matches!(change, Some(AuthorityChange::ExternalReload | AuthorityChange::CapsGeneration | AuthorityChange::CompressionIntent));
+    let refuses = matches!(change, Some(AuthorityChange::ExternalReload));
     let peer = async {
         let completed = r#"{"type":"response.completed","response":{"id":"response_1","status":"completed","output":[]}}"#;
         let (tcp, _) = listener.accept().await.unwrap();
@@ -803,10 +727,6 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
                 live.external_reload_pending = Some(ExternalReloadPending::update(
                     TrajectorySourceIdentity::Normal,
                 ));
-            }
-            Some(AuthorityChange::CapsGeneration) => app.gcx.client_state_refresh.caps_changed(),
-            Some(AuthorityChange::CompressionIntent) => {
-                live.record_explicit_compression_cap_intent()
             }
             Some(AuthorityChange::PrivacyEpoch) => {
                 crate::privacy::classification_cache::invalidate(&app.gcx)
@@ -852,8 +772,6 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
 #[tokio::test]
 async fn ws_worker_rechecks_pin_after_handshake_before_prewarm() {
     exercise_ws_prewarm(Some(AuthorityChange::ExternalReload)).await;
-    exercise_ws_prewarm(Some(AuthorityChange::CapsGeneration)).await;
-    exercise_ws_prewarm(Some(AuthorityChange::CompressionIntent)).await;
 }
 
 #[tokio::test]
@@ -1098,8 +1016,9 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
         assert_eq!(result.is_ok(), stopped);
         assert!(scope.admitted.load(Ordering::Acquire));
         let mut session = scope.session.lock().await;
+        let registry = app.model.providers.read().await;
         if stopped {
-            assert!(handoff.verify(&mut session).is_ok(), "only Stop invalidates this count");
+            assert!(handoff.verify(&mut session, &registry).is_ok(), "only Stop invalidates this count");
             params
                 .abort_flag
                 .as_ref()
@@ -1107,10 +1026,11 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
                 .store(true, Ordering::Release);
         } else {
             assert!(
-                handoff.verify(&mut session).is_err(),
+                handoff.verify(&mut session, &registry).is_err(),
                 "a rejection revokes the old count authority"
             );
         }
+        drop(registry);
         drop(session);
         let count = spawn_scoped_count(&app, &params, &scope, wake, &handoff);
         assert!(tokio::time::timeout(DEADLINE, count)
@@ -1158,7 +1078,13 @@ async fn stale_auxiliary_count_does_not_reject_the_dispatched_send() {
     assert!(result.is_ok());
     assert!(handoff.is_current());
     let mut events = scope.session.lock().await.subscribe();
-    app.gcx.client_state_refresh.caps_changed();
+    let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    install_endpoint(
+        &app,
+        &params.model_rec,
+        format!("http://{}/v1/messages", alternate.local_addr().unwrap()),
+    )
+    .await;
     let count = spawn_scoped_count(&app, &params, &scope, wake, &handoff);
     assert!(tokio::time::timeout(DEADLINE, count)
         .await
@@ -1187,4 +1113,5 @@ async fn stale_auxiliary_count_does_not_reject_the_dispatched_send() {
         listener.accept().now_or_never().is_none(),
         "stale count did not reach loopback"
     );
+    assert!(alternate.accept().now_or_never().is_none());
 }

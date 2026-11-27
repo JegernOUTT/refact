@@ -52,9 +52,9 @@ def settings_command(revision, patch, request_id=None, mutation_id=None):
                          "patch": patch}}
 
 
-def send_command(revision, content, request_id=None, **fields):
-    return {"type": "user_message_versioned", "client_request_id": request_id or str(uuid.uuid4()),
-            "settings": {"revision": revision}, "content": content, **fields}
+def send_command(content, request_id=None, **fields):
+    return {"type": "user_message", "client_request_id": request_id or str(uuid.uuid4()),
+            "content": content, **fields}
 
 
 async def post_chat_command(session, origin, chat_id, body):
@@ -85,13 +85,8 @@ async def fixture_command(session, origin, chat_id, payload, *, expected=None):
         await open_chat(session, origin, chat_id)
         if expected is None:
             expected = (200,)
-    elif kind == "user_message_versioned":
-        revision = await open_chat(session, origin, chat_id)
-        payload.pop("type")
-        payload.pop("client_request_id")
-        payload = send_command(revision, request_id=request_id, **payload)
-        if expected is None:
-            expected = (202,)
+    elif kind == "user_message" and expected is None:
+        expected = (202,)
     status, receipt = await post_chat_command(session, origin, chat_id, payload)
     assert status in (expected or (200, 202)), (kind, status, receipt)
     return receipt

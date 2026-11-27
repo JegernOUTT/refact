@@ -15,7 +15,7 @@ use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
 use crate::chat::handlers::handle_v1_chat_command;
-use crate::chat::trajectories::{load_trajectory_for_chat};
+use crate::chat::trajectories::load_trajectory_for_chat;
 use crate::llm::WireFormat;
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -114,15 +114,6 @@ async fn event(rx: &mut broadcast::Receiver<Arc<String>>) -> Value {
     loop {
         let event = raw_event(rx).await;
         if event["type"] != "send_event" {
-            return event;
-        }
-    }
-}
-
-async fn send_event(rx: &mut broadcast::Receiver<Arc<String>>) -> Value {
-    loop {
-        let event = raw_event(rx).await;
-        if event["type"] == "send_event" {
             return event;
         }
     }
@@ -287,9 +278,6 @@ async fn mutate(app: &AppState, chat_id: &str, request: &str, mutation: Value) -
     .await
 }
 
-
-
-
 #[tokio::test]
 async fn versioned_settings_replay_does_not_republish_an_obsolete_patch() {
     let (_workspace, app) = app().await;
@@ -417,73 +405,21 @@ async fn versioned_settings_reject_aba_and_a_prior_session_incarnation() {
 }
 
 #[tokio::test]
-async fn legacy_and_malformed_sends_are_refused_before_opening_a_session() {
+async fn malformed_sends_are_refused_before_opening_a_session() {
     let (_workspace, app) = app().await;
     let chat_id = "send-refused-before-open";
-    let revision = SettingsRevision::initial(SettingsIncarnation::fresh());
-    let patch = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
-    for legacy in [
-        json!({"type":"user_message", "client_request_id":"legacy", "content":"must not run"}),
-        json!({"type":"user_message", "client_request_id":"legacy", "content":"must not run", "priority":true}),
-        json!({"type":"user_message", "client_request_id":"legacy", "content":"x", "settings":{"revision":revision}}),
-    ] {
-        let response = command(&app, chat_id, legacy).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body: Value =
-            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
-                .unwrap();
-        assert_eq!(body["code"], "legacy_send_removed");
-    }
-    for settings in [
-        json!({"revision":revision,"pending_patch":patch}),
-        json!({}),
-        Value::Null,
-    ] {
-        let response = command(
-            &app,
-            chat_id,
-            json!({
-                "type":"user_message_versioned", "client_request_id":"malformed-send",
-                "content":"must not run", "settings":settings,
-            }),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-    for (body, code) in [
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"", "content":"x", "settings":{"revision":revision}}),
-            "invalid_content",
-        ),
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"bad\u{7}id", "content":"x", "settings":{"revision":revision}}),
-            "invalid_content",
-        ),
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"c", "content":123, "settings":{"revision":revision}}),
-            "invalid_content",
-        ),
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"c", "content":"x", "client_message_id":"", "settings":{"revision":revision}}),
-            "invalid_content",
-        ),
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"c", "content":"x",
-            "settings":{"pending_patch":mutation(revision, uuid::Uuid::new_v4(), json!({"worktree":null}))}}),
-            "settings_field_not_allowed",
-        ),
-        (
-            json!({"type":"user_message_versioned", "client_request_id":"c", "content":"x",
-            "settings":{"pending_patch":mutation(revision, uuid::Uuid::new_v4(), json!({"model":7}))}}),
-            "invalid_settings_patch",
-        ),
+    for body in [
+        json!({"type":"user_message", "client_request_id":"", "content":"x"}),
+        json!({"type":"user_message", "client_request_id":"bad\u{7}id", "content":"x"}),
+        json!({"type":"user_message", "client_request_id":"c", "content":123}),
+        json!({"type":"user_message", "client_request_id":"c", "content":"x", "client_message_id":""}),
     ] {
         let response = command(&app, chat_id, body).await;
-        assert!(response.status().is_client_error());
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let payload: Value =
             serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
                 .unwrap();
-        assert_eq!(payload["code"], code);
+        assert_eq!(payload["code"], "invalid_content");
     }
     assert!(!app.chat.sessions.read().await.contains_key(chat_id));
 }
@@ -518,32 +454,16 @@ async fn invalid_mixed_patches_reject_without_applying_the_sampling_edit() {
     }
 }
 
-async fn enabled_send(
-    app: &AppState,
-    chat_id: &str,
-    id: &str,
-    content: Value,
-    settings: Value,
-) -> Response<Body> {
-    enabled_send_with_app_context(app, chat_id, id, content, settings, vec![]).await
-}
-
-async fn enabled_send_with_app_context(
-    app: &AppState,
-    chat_id: &str,
-    id: &str,
-    content: Value,
-    settings: Value,
-    app_context_ids: Vec<String>,
-) -> Response<Body> {
-    let mut body = json!({
-        "type":"user_message_versioned", "client_request_id":id, "content":content,
-        "suppress_auto_enrichment":true, "client_message_id":id, "settings":settings,
-    });
-    if !app_context_ids.is_empty() {
-        body["app_context_ids"] = json!(app_context_ids);
-    }
-    command(app, chat_id, body).await
+async fn send(app: &AppState, chat_id: &str, id: &str, content: Value) -> Response<Body> {
+    command(
+        app,
+        chat_id,
+        json!({
+            "type":"user_message", "client_request_id":id, "content":content,
+            "suppress_auto_enrichment":true, "client_message_id":id,
+        }),
+    )
+    .await
 }
 
 async fn install_fixture_caps(app: &AppState, endpoint: String) -> &'static str {
@@ -595,135 +515,11 @@ async fn install_fixture_caps_with_transport(
 }
 
 #[tokio::test]
-async fn compound_send_orders_live_settings_before_queue_and_ack_in_both_arrival_orders() {
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn invalid_claude_transport_fails_the_reply_after_appending_the_send() {
     let (_workspace, app) = app().await;
-    install_fixture_caps(&app, "http://127.0.0.1:1".into()).await;
-    for standalone_first in [false, true] {
-        let chat_id = if standalone_first {
-            "versioned-standalone-first"
-        } else {
-            "versioned-send-first"
-        };
-        let session = insert(&app, fixture_session(chat_id)).await;
-        let (revision, writer, mut rx) = {
-            let session = session.lock().await;
-            session
-                .queue_processor_running
-                .store(true, Ordering::Release);
-            (
-                session.settings_revision(),
-                session.trajectory_save_mutex.clone(),
-                session.subscribe(),
-            )
-        };
-        let _writer_block = writer.lock().await;
-        let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
-        if standalone_first {
-            assert_eq!(
-                mutate(&app, chat_id, "edit", edit.clone()).await.status(),
-                StatusCode::OK
-            );
-            assert_eq!(event(&mut rx).await["type"], "thread_updated");
-            assert_eq!(event(&mut rx).await["type"], "ack");
-        }
-        let send = timeout(
-            DEADLINE,
-            enabled_send(
-                &app,
-                chat_id,
-                "send",
-                json!("hello"),
-                json!({"pending_patch": edit}),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(send.status(), StatusCode::ACCEPTED);
-        let body: Value =
-            serde_json::from_slice(&hyper::body::to_bytes(send.into_body()).await.unwrap())
-                .unwrap();
-        assert_eq!(body["status"], "queued");
-        assert_eq!(
-            body["settings"]["status"],
-            if standalone_first {
-                "replayed"
-            } else {
-                "applied"
-            }
-        );
-        if !standalone_first {
-            let updated = event(&mut rx).await;
-            assert_eq!(updated["type"], "thread_updated");
-            assert_eq!(updated["settings_revision"], body["settings_revision"]);
-        }
-        assert_eq!(event(&mut rx).await["type"], "queue_updated");
-        let ack = event(&mut rx).await;
-        assert_eq!(ack["client_request_id"], body["client_request_id"]);
-        assert_eq!(ack["result"], body);
-        let duplicate = enabled_send(
-            &app,
-            chat_id,
-            "send",
-            json!("hello"),
-            json!({"pending_patch":edit}),
-        )
-        .await;
-        assert_eq!(response_json(duplicate).await["status"], "duplicate");
-        if !standalone_first {
-            let replay = response_json(mutate(&app, chat_id, "late-edit", edit).await).await;
-            assert_eq!(replay["status"], "replayed");
-            assert_eq!(
-                replay["settings"]["result_revision"],
-                body["settings_revision"]
-            );
-        }
-        let session = session.lock().await;
-        assert_eq!(session.command_queue.len(), 1);
-        assert!(session.has_queued_settings_pin(body["client_request_id"].as_str().unwrap()));
-        assert!(session.messages.is_empty());
-        assert_eq!(session.thread.temperature, Some(0.75));
-        assert!(session.trajectory_dirty);
-    }
-}
-
-#[tokio::test]
-async fn rejected_compound_send_does_not_apply_the_embedded_settings() {
-    let (_workspace, app) = app().await;
-    let chat_id = "versioned-send-admission-reject";
-    let mut initial = fixture_session(chat_id);
-    initial.test_queue_capacity = Some(0);
-    let session = insert(&app, initial).await;
-    let revision = session.lock().await.settings_revision();
-    let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
-    let queue_full = enabled_send(
-        &app,
-        chat_id,
-        "good-content",
-        json!("hello"),
-        json!({"pending_patch":edit}),
-    )
-    .await;
-    assert_eq!(queue_full.status(), StatusCode::TOO_MANY_REQUESTS);
-    let invalid = enabled_send(
-        &app,
-        chat_id,
-        "bad-content",
-        json!(123),
-        json!({"pending_patch":edit}),
-    )
-    .await;
-    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    let session = session.lock().await;
-    assert_eq!(session.settings_revision(), revision);
-    assert_eq!(session.thread.temperature, None);
-    assert!(session.command_queue.is_empty());
-    assert!(session.settings.lock().unwrap().queued.is_empty());
-}
-
-#[tokio::test]
-async fn guarded_managed_cloud_refusal_has_no_send_or_settings_side_effects() {
-    let (_workspace, app) = app().await;
-    for (i, raw) in [
+    *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+    for raw in [
         r#"{"backend":"bedrock","auth_token":"fixture-token"}"#,
         r#"{"backend":"bedrock","aws_region":"us-east-1","aws_profile":"fixture"}"#,
         r#"{"backend":"bedrock","aws_region":"us-east-1","aws_access_key_id":"fixture-id"}"#,
@@ -731,111 +527,100 @@ async fn guarded_managed_cloud_refusal_has_no_send_or_settings_side_effects() {
         r#"{"backend":"vertex","auth_token":"fixture-token"}"#,
         r#"{"backend":"foundry","auth_token":"","api_key":""}"#,
         r#"{"backend":"foundry","auth_token":"  ","api_key":"fixture-key"}"#,
-        r#"{"api_key":"fixture-key"}"#,
-        r#"{"backend":"unknown","auth_token":"fixture-token"}"#,
-        r#"{"backend":"foundry","api_key":42}"#,
-        r#"{"backend":"foundry","backend":"custom","api_key":"fixture-key"}"#,
-        r#"{"backend":"foundry","api_key":"fixture-key""#,
+    ] {
+        let config = serde_json::from_str(raw).unwrap();
+        assert!(!guarded_claude_transport_allowed(&config), "{raw}");
+    }
+
+    for (i, (raw, expected_error)) in [
+        (
+            r#"{"backend":"foundry","auth_token":"","api_key":""}"#,
+            "Managed cloud credentials",
+        ),
+        (
+            r#"{"backend":"unknown","auth_token":"fixture-token"}"#,
+            "Invalid internal Claude transport configuration",
+        ),
+        (
+            r#"{"backend":"foundry","api_key":42}"#,
+            "Invalid internal Claude transport configuration",
+        ),
+        (
+            r#"{"backend":"foundry","backend":"custom","api_key":"fixture-key"}"#,
+            "Invalid internal Claude transport configuration",
+        ),
+        (
+            r#"{"backend":"foundry","api_key":"fixture-key""#,
+            "Invalid internal Claude transport configuration",
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let chat_id = format!("guarded-cloud-refusal-{i}");
-        let model = install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
-        let session = insert(&app, fixture_session(&chat_id)).await;
-        let (revision, mut rx) = {
-            let session = session.lock().await;
-            session
-                .queue_processor_running
-                .store(true, Ordering::Release);
-            (session.settings_revision(), session.subscribe())
-        };
-        let id = "refused-cloud-send";
-        let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75,"model":model}));
-        let response = enabled_send_with_app_context(
-            &app,
-            &chat_id,
-            id,
-            json!("must not be queued"),
-            json!({"pending_patch": edit}),
-            vec![uuid::Uuid::new_v4().to_string()],
-        )
+        let chat_id = format!("cloud-preparation-failure-{i}");
+        let model_id = install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
+        let mut initial = fixture_session(&chat_id);
+        initial.thread.mode = "ask".into();
+        initial.thread.model = model_id.into();
+        initial.thread.include_project_info = false;
+        initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
+        let session = insert(&app, initial).await;
+        let mut rx = session.lock().await.subscribe();
+
+        let id = "cloud-send";
+        let prompt = "save this even if the reply cannot start";
+        let response = send(&app, &chat_id, id, json!(prompt)).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let appended = event_matching(&mut rx, |evt| {
+            evt["type"] == "message_added" && evt["message"]["role"] == "user"
+        })
         .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body: Value =
-            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
-                .unwrap();
-        assert_eq!(
-            body,
-            json!({
-                "code":"settings_conflict",
-                "reason":"managed_cloud_credentials_not_supported",
-                "current_revision":revision,
-                "phase":"admission",
-                "client_request_id":id,
-                "error":"Send does not support this Claude cloud credential configuration yet.",
-            })
-        );
-        let ack = raw_event(&mut rx).await;
-        assert_eq!(ack["type"], "ack");
-        assert_eq!(ack["client_request_id"], id);
-        assert_eq!(ack["accepted"], false);
-        assert_eq!(ack["result"], body);
-        let rejected = raw_event(&mut rx).await;
-        assert_eq!(rejected["event"]["kind"], "submission_rejected");
-        assert_eq!(rejected["event"]["request_id"], id);
-        assert_eq!(rejected["event"]["phase"], "admission");
-        assert!(matches!(
-            rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
+        assert_eq!(appended["message"]["content"], prompt);
+        let error = event_matching(&mut rx, |evt| {
+            evt["type"] == "message_added" && evt["message"]["role"] == "error"
+        })
+        .await;
+        assert!(error["message"]["content"].to_string().contains(expected_error), "{error}");
+        assert!(!error.to_string().contains("fixture-token"));
         let session = session.lock().await;
-        assert_eq!(session.settings_revision(), revision);
-        assert_eq!(session.thread.temperature, None);
-        assert!(!session.has_seen_request(id));
-        assert!(session.command_queue.is_empty());
-        assert!(session.messages.is_empty());
-        assert!(!session.has_queued_settings_pin(id));
-        assert!(!session.trajectory_dirty);
+        assert!(session.has_seen_request(id));
+        assert!(session.messages.iter().any(|message| {
+            message.role == "user" && message.content.content_text_only() == prompt
+        }));
     }
 }
 
 #[tokio::test]
-async fn guarded_managed_cloud_allows_literal_bedrock_and_foundry_credentials() {
-    let (_workspace, app) = app().await;
-    for (i, raw) in [
-        r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"fixture-token"}"#,
-        r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"","aws_profile":"unused","aws_access_key_id":"fixture-id","aws_secret_access_key":"fixture-key"}"#,
-        r#"{"backend":"foundry","auth_token":"fixture-token"}"#,
-        r#"{"backend":"foundry","auth_token":"","api_key":"fixture-key"}"#,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let chat_id = format!("guarded-cloud-literal-{i}");
-        let model_id = install_fixture_caps_with_transport(
-            &app, "http://127.0.0.1:1".into(), Some(raw),
+async fn literal_bedrock_and_foundry_credentials_prepare_without_managed_lookup() {
+    use refact_core::claude_backend::ClaudeTransportConfig;
+
+    for (raw, header_name, expected) in [
+        (r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"fixture-token"}"#, "authorization", "Bearer fixture-token"),
+        (r#"{"backend":"bedrock","aws_region":"us-east-1","auth_token":"","aws_profile":"unused","aws_access_key_id":"fixture-id","aws_secret_access_key":"fixture-key"}"#, "authorization", "AWS4-HMAC-SHA256 Credential=fixture-id/"),
+        (r#"{"backend":"foundry","auth_token":"fixture-token"}"#, "authorization", "Bearer fixture-token"),
+        (r#"{"backend":"foundry","auth_token":"","api_key":"fixture-key"}"#, "api-key", "fixture-key"),
+    ] {
+        let mut config: ClaudeTransportConfig = serde_json::from_str(raw).unwrap();
+        config.base_url = Some("http://127.0.0.1:1".into());
+        assert!(guarded_claude_transport_allowed(&config));
+        let prepared = refact_claude_cloud::prepare_attempt(
+            "http://127.0.0.1:1".into(),
+            reqwest::header::HeaderMap::new(),
+            json!({"model":"settings-fixture", "messages":[], "stream":true}),
+            "settings-fixture",
+            true,
+            &config,
         )
-        .await;
-        let session = insert(&app, fixture_session(&chat_id)).await;
-        let (revision, mut rx) = {
-            let session = session.lock().await;
-            session.queue_processor_running.store(true, Ordering::Release);
-            (session.settings_revision(), session.subscribe())
-        };
-        let id = "allowed-cloud-send";
-        let response = enabled_send(&app, &chat_id, id, json!("queued"), json!({
-            "pending_patch":mutation(revision, uuid::Uuid::new_v4(), json!({"model":model_id})),
-        })).await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        event_matching(&mut rx, |event| event["type"] == "queue_updated").await;
-        let ack = event(&mut rx).await;
-        assert_eq!(ack["type"], "ack");
-        assert_eq!(ack["client_request_id"], id);
-        assert_eq!(ack["accepted"], true);
-        let session = session.lock().await;
-        assert_eq!(session.command_queue.len(), 1);
-        assert_eq!(session.settings.lock().unwrap().queued[id].model_id, model_id);
+        .await
+        .unwrap();
+        let credential = &prepared.headers[header_name];
+        let value = credential.to_str().unwrap();
+        if expected.starts_with("AWS4-HMAC-SHA256") {
+            assert!(value.starts_with(expected));
+        } else {
+            assert_eq!(value, expected);
+        }
+        assert!(credential.is_sensitive());
     }
 }
 
@@ -856,7 +641,7 @@ async fn fake_model(
 
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary() {
+async fn plain_send_reaches_provider_and_keeps_follow_up_queued_until_reply_finishes() {
     let (_workspace, app) = app().await;
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let chat_id = "versioned-send-loopback";
@@ -898,17 +683,18 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
     initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
     let session = insert(&app, initial).await;
     let (blocked, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
-    let (revision, mut rx) = {
-        let session = session.lock().await;
-        (session.settings_revision(), session.subscribe())
-    };
-    let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
-    let response = enabled_send(
+    let mut rx = session.lock().await.subscribe();
+    assert_eq!(
+        versioned_set(&app, chat_id, "sample", json!({"temperature":0.75}))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let response = send(
         &app,
         chat_id,
         "send-loopback",
-        json!("hello versioned fixture"),
-        json!({"pending_patch":edit}),
+        json!("hello plain send fixture"),
     )
     .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -918,28 +704,24 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
     assert_eq!(body["temperature"], 0.75);
     assert!(body["messages"]
         .to_string()
-        .contains("hello versioned fixture"));
-    let revision = {
+        .contains("hello plain send fixture"));
+    {
         let session = session.lock().await;
         assert_eq!(session.commands_taken, 1);
         assert_eq!(session.thread.auto_compression_cap, Some(7_372));
         assert!(!session.thread.auto_compression_cap_pending);
-        assert_eq!(session.compression_cap_intent(), 0);
         let settings = session.settings.lock().unwrap();
         assert!(settings.dispatched);
         assert!(settings.preparing.is_none());
         assert!(!settings.queued.contains_key("send-loopback"));
-        drop(settings);
-        session.settings_revision()
-    };
+    }
     let second = timeout(
         DEADLINE,
-        enabled_send(
+        send(
             &app,
             chat_id,
             "send-after-dispatch",
             json!("queued during the first stream"),
-            json!({"revision":revision}),
         ),
     )
     .await
@@ -975,7 +757,7 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
     crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
     let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id).await.unwrap();
     assert_eq!(saved.thread.temperature, Some(0.75));
-    assert!(saved.messages.iter().any(|message| message.content.content_text_only().contains("hello versioned fixture")));
+    assert!(saved.messages.iter().any(|message| message.content.content_text_only().contains("hello plain send fixture")));
 }
 
 #[tokio::test]
@@ -983,7 +765,7 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
 async fn queued_send_uses_current_settings_when_preparation_starts() {
     let (_workspace, app) = app().await;
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
-    let chat_id = "versioned-send-pinned-queue";
+    let chat_id = "send-preparation-settings";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -1005,22 +787,18 @@ async fn queued_send_uses_current_settings_when_preparation_starts() {
     initial.thread.temperature = Some(0.25);
     initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
     let session = insert(&app, initial).await;
-    let (revision, processor_running) = {
+    let processor_running = {
         let session = session.lock().await;
         session
             .queue_processor_running
             .store(true, Ordering::Release);
-        (
-            session.settings_revision(),
-            session.queue_processor_running.clone(),
-        )
+        session.queue_processor_running.clone()
     };
-    let response = enabled_send(
+    let response = send(
         &app,
         chat_id,
-        "pinned-queued",
+        "queued",
         json!("admitted at 0.25"),
-        json!({"revision":revision}),
     )
     .await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
@@ -1047,7 +825,7 @@ async fn queued_send_uses_current_settings_when_preparation_starts() {
 }
 
 #[tokio::test]
-async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
+async fn queued_send_survives_equal_cap_writes_and_cap_aba() {
     use crate::chat::queue::process_command_queue;
 
     let (_workspace, app) = app().await;
@@ -1073,12 +851,11 @@ async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
                 session.queue_processor_running.clone(),
             )
         };
-        let queued = enabled_send(
+        let queued = send(
             &app,
             &chat_id,
             "cap-send",
             json!("queued with current compression settings"),
-            json!({"revision":revision}),
         )
         .await;
         assert_eq!(queued.status(), StatusCode::ACCEPTED);
@@ -1093,13 +870,6 @@ async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
             .status(),
             StatusCode::BAD_REQUEST
         );
-        {
-            let mut session = session.lock().await;
-            session.emit(ChatEvent::ThreadUpdated {
-                params: json!({"auto_compression_cap": initial_cap}),
-            });
-            assert_eq!(session.compression_cap_intent(), 0);
-        }
         for (index, cap) in values.into_iter().enumerate() {
             let request_id = format!("authorized-cap-{index}");
             assert_eq!(
@@ -1113,8 +883,6 @@ async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
                 .status(),
                 StatusCode::OK
             );
-            let session = session.lock().await;
-            assert_eq!(session.compression_cap_intent(), index as u64 + 1);
         }
         {
             let session = session.lock().await;
@@ -1151,66 +919,6 @@ async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
             "queued with current compression settings"
         );
     }
-}
-
-#[tokio::test]
-async fn queued_equal_cap_patch_records_intent_when_applied_not_admitted() {
-    use crate::chat::queue::process_command_queue;
-    use crate::chat::types::{CommandRequest, EnqueueCommandOutcome};
-
-    let (_workspace, app) = app().await;
-    let chat_id = "versioned-cap-queued-application";
-    install_fixture_caps(&app, "http://127.0.0.1:1".into()).await;
-    let mut initial = fixture_session(chat_id);
-    initial.thread.auto_compression_cap = Some(6_000);
-    let session = insert(&app, initial).await;
-    let (revision, mut rx, running) = {
-        let mut session = session.lock().await;
-        session
-            .queue_processor_running
-            .store(true, Ordering::Release);
-        let request: CommandRequest = serde_json::from_value(json!({
-            "type":"set_params", "client_request_id":"queued-cap", "patch":{"auto_compression_cap":6_000},
-        })).unwrap();
-        assert_eq!(
-            session.enqueue_accepted_command(request),
-            EnqueueCommandOutcome::Accepted
-        );
-        assert_eq!(session.compression_cap_intent(), 0);
-        (
-            session.settings_revision(),
-            session.subscribe(),
-            session.queue_processor_running.clone(),
-        )
-    };
-    assert_eq!(
-        enabled_send(
-            &app,
-            chat_id,
-            "cap-send",
-            json!("queued with current compression settings"),
-            json!({"revision":revision})
-        )
-        .await
-        .status(),
-        StatusCode::ACCEPTED
-    );
-    let _processor = AbortOnDropHandle::new(tokio::spawn(process_command_queue(
-        app,
-        session.clone(),
-        running,
-    )));
-    let appended = event_matching(&mut rx, |evt| {
-        evt["type"] == "message_added" && evt["message"]["role"] == "user"
-    })
-    .await;
-    assert_eq!(
-        appended["message"]["content"],
-        "queued with current compression settings"
-    );
-    let session = session.lock().await;
-    assert_eq!(session.compression_cap_intent(), 1);
-    assert_eq!(session.thread.auto_compression_cap, Some(6_000));
 }
 
 fn oversized_browser_snapshot() -> crate::chat::browser_context::BrowserContextSnapshot {
@@ -1262,7 +970,7 @@ async fn browser_decision(app: &AppState, chat_id: &str, request_id: &str, pendi
 }
 
 #[tokio::test]
-async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keeps_original_correlation(
+async fn browser_pin_reserves_during_both_off_lock_preparations_and_keeps_original_correlation(
 ) {
     use crate::chat::queue::{process_command_queue, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
     use tokio::sync::Notify;
@@ -1273,24 +981,22 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
     let mut initial = fixture_session(chat_id);
     initial.thread.browser_meta = Some(Default::default());
     let session = insert(&app, initial).await;
-    let (revision, mut rx, running) = {
+    let (mut rx, running) = {
         let session = session.lock().await;
         session
             .queue_processor_running
             .store(true, Ordering::Release);
         (
-            session.settings_revision(),
             session.subscribe(),
             session.queue_processor_running.clone(),
         )
     };
     assert_eq!(
-        enabled_send(
+        send(
             &app,
             chat_id,
             "guarded",
             json!("submit me"),
-            json!({"revision":revision})
         )
         .await
         .status(),
@@ -1317,12 +1023,11 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
             "guarded"
         );
     }
-    let queued = enabled_send(
+    let queued = send(
         &app,
         chat_id,
         "queued-during-user-prep",
         json!("queued behind"),
-        json!({"revision":revision}),
     )
     .await;
     assert_eq!(queued.status(), StatusCode::ACCEPTED);
@@ -1356,12 +1061,11 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
             "guarded"
         );
     }
-    let queued = enabled_send(
+    let queued = send(
         &app,
         chat_id,
         "queued-during-decision-prep",
         json!("queued behind"),
-        json!({"revision":revision}),
     )
     .await;
     assert_eq!(queued.status(), StatusCode::ACCEPTED);
@@ -1397,7 +1101,7 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
 }
 
 #[tokio::test]
-async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_decision_cannot_adopt_it(
+async fn priority_send_replaces_exact_browser_descriptor_and_stale_decision_cannot_adopt_it(
 ) {
     use crate::chat::queue::{process_command_queue, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
 
@@ -1407,24 +1111,22 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let mut initial = fixture_session(chat_id);
     initial.thread.browser_meta = Some(Default::default());
     let session = insert(&app, initial).await;
-    let (revision, mut rx, running) = {
+    let (mut rx, running) = {
         let session = session.lock().await;
         session
             .queue_processor_running
             .store(true, Ordering::Release);
         (
-            session.settings_revision(),
             session.subscribe(),
             session.queue_processor_running.clone(),
         )
     };
     assert_eq!(
-        enabled_send(
+        send(
             &app,
             chat_id,
             "old-guarded",
             json!("must not be appended"),
-            json!({"revision":revision})
         )
         .await
         .status(),
@@ -1440,8 +1142,8 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let parked = event_matching(&mut rx, |evt| evt["type"] == "browser_context_oversize").await;
     let old = &parked["pending_message_id"];
     let priority = command(&app, chat_id, json!({
-        "type":"user_message_versioned", "client_request_id":"priority", "priority":true,
-        "content":"replacement", "client_message_id":"replacement", "settings":{"revision":revision},
+        "type":"user_message", "client_request_id":"priority", "priority":true,
+        "content":"replacement", "client_message_id":"replacement",
     })).await;
     assert_eq!(priority.status(), StatusCode::ACCEPTED);
     let mut old_settlements = Vec::new();
@@ -1479,11 +1181,10 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
         "browser context decision is no longer current"
     );
     {
-        let mut session = session.lock().await;
+        let session = session.lock().await;
         let pending = session.pending_browser_message.as_ref().unwrap();
         assert_eq!(pending.pending_message_id, new.as_str().unwrap());
         assert_eq!(pending.content, "replacement");
-        assert!(session.has_live_settings_send());
         let settings = session.settings.lock().unwrap();
         let (parked, pin) = settings.browser.as_ref().unwrap();
         assert_eq!(parked, new.as_str().unwrap());
@@ -1539,17 +1240,10 @@ async fn next_normal_send_uses_applied_temperature_before_write_can_commit() {
     let mut rx = session.lock().await.event_tx.subscribe();
     let settings = versioned_set(&app, chat_id, "sample", json!({"temperature":0.5}));
     let applied = response_json(timeout(DEADLINE, settings).await.unwrap()).await;
-    let send = command(
-        &app,
-        chat_id,
-        json!({
-            "client_request_id":"prompt","type":"user_message_versioned","content":"Hello fixture",
-            "suppress_auto_enrichment":true,
-            "settings":{"revision":applied["settings"]["result_revision"]},
-        }),
-    );
+    assert_eq!(applied["status"], "applied");
+    let prompt = send(&app, chat_id, "prompt", json!("Hello fixture"));
     assert_eq!(
-        timeout(DEADLINE, send).await.unwrap().status(),
+        timeout(DEADLINE, prompt).await.unwrap().status(),
         StatusCode::ACCEPTED
     );
     let provider_request = timeout(DEADLINE, received.recv())
@@ -1607,14 +1301,7 @@ async fn chat_persistence_crash_child() {
     let Some(root) = std::env::var_os(CRASH_ROOT) else { return };
     let root = std::path::PathBuf::from(root);
     let app = crash_test_app(&root, std::env::var(CRASH_PROVIDER).unwrap()).await;
-    let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();
-    let revision = {
-        let live = owner.lock().await;
-        live.settings_revision()
-    };
-    let request = "before-crash";
-    tokio::fs::write(root.join("old-request.json"), serde_json::to_vec(&json!({"id": request, "revision": revision})).unwrap()).await.unwrap();
-    let response = enabled_send(&app, CRASH_CHAT, request, json!("first provider effect"), json!({"revision":revision})).await;
+    let response = send(&app, CRASH_CHAT, "before-crash", json!("first provider effect")).await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     std::future::pending::<()>().await;
 }
@@ -1637,8 +1324,8 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
-    let (send, mut seen) = mpsc::unbounded_channel();
-    let router = Router::new().route("/v1/chat/completions", post(fake_model)).with_state(send);
+    let (sent, mut seen) = mpsc::unbounded_channel();
+    let router = Router::new().route("/v1/chat/completions", post(fake_model)).with_state(sent);
     let _server = AbortOnDropHandle::new(tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(router.into_make_service())));
     let child_filter = concat!(module_path!(), "::chat_persistence_crash_child");
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -1653,31 +1340,24 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     child.kill().await.unwrap();
     drop(storage_lock);
 
-    let submitted: Value = serde_json::from_slice(&tokio::fs::read(root.path().join("old-request.json")).await.unwrap()).unwrap();
     let app = crash_test_app(root.path(), endpoint).await;
     let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();
-    let revision = {
+    {
         let live = owner.lock().await;
         assert!(live.command_queue.is_empty());
-        live.settings_revision()
-    };
-    let id = submitted["id"].as_str().unwrap();
-    let response = enabled_send(&app, CRASH_CHAT, id, json!("first provider effect"), json!({"revision": submitted["revision"]})).await;
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let unknown: Value = serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap();
-    assert_eq!(unknown["reason"], "wrong_incarnation");
-    assert!(owner.lock().await.command_queue.is_empty());
+        assert!(!live.has_seen_request("before-crash"));
+        assert!(live.messages.iter().all(|message| message.role != "user"));
+    }
     assert!(seen.try_recv().is_err());
     let retry = "explicit-retry";
-    let settings = json!({"revision":revision});
-    let result = enabled_send(&app, CRASH_CHAT, retry, json!("explicit retry effect"), settings.clone()).await;
+    let result = send(&app, CRASH_CHAT, retry, json!("explicit retry effect")).await;
     assert_eq!(result.status(), StatusCode::ACCEPTED);
     let body = timeout(DEADLINE, seen.recv()).await.unwrap().unwrap();
     assert!(body["messages"].to_string().contains("explicit retry effect"));
     assert!(!body["messages"].to_string().contains("first provider effect"));
-    let duplicate = enabled_send(&app, CRASH_CHAT, retry, json!("explicit retry effect"), settings.clone()).await;
+    let duplicate = send(&app, CRASH_CHAT, retry, json!("explicit retry effect")).await;
     assert_eq!(response_json(duplicate).await["status"], "duplicate");
-    let changed = enabled_send(&app, CRASH_CHAT, retry, json!("changed retry"), settings).await;
+    let changed = send(&app, CRASH_CHAT, retry, json!("changed retry")).await;
     assert_eq!(changed.status(), StatusCode::CONFLICT);
     crate::chat::trajectories::wait_live_writer_for_test(&app, &owner).await;
     assert!(seen.try_recv().is_err());

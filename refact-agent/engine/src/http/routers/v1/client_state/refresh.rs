@@ -26,45 +26,15 @@ pub(crate) struct MetadataRefresh {
     observed_provider_files: RefreshSection,
 }
 
-pub(crate) struct CurrentCapsGeneration<'a> {
-    _guard: parking_lot::RwLockReadGuard<'a, u64>,
-}
-
 #[derive(Default)]
 struct RefreshSection {
     generation: RwLock<u64>,
     changed: Notify,
-    writer_released: Notify,
-}
-
-pub(crate) struct GenerationWriter<'a> {
-    guard: Option<parking_lot::RwLockWriteGuard<'a, u64>>,
-    released: &'a Notify,
-}
-
-impl std::ops::Deref for GenerationWriter<'_> {
-    type Target = u64;
-    fn deref(&self) -> &Self::Target { self.guard.as_deref().unwrap() }
-}
-
-impl std::ops::DerefMut for GenerationWriter<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target { self.guard.as_deref_mut().unwrap() }
-}
-
-impl Drop for GenerationWriter<'_> {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        self.released.notify_waiters();
-    }
 }
 
 impl RefreshSection {
-    fn write(&self) -> GenerationWriter<'_> {
-        GenerationWriter { guard: Some(self.generation.write()), released: &self.writer_released }
-    }
-
     fn update(&self) {
-        let mut generation = self.write();
+        let mut generation = self.generation.write();
         *generation = generation.wrapping_add(1);
         self.changed.notify_one();
     }
@@ -114,7 +84,7 @@ impl MetadataRefresh {
         gcx.preamble_cache.invalidate_files();
         crate::event_bus::projections::workspace_membership_changed(gcx);
         let mut modes = self.modes.generation.write();
-        let mut caps = self.caps.write();
+        let mut caps = self.caps.generation.write();
         *modes = modes.wrapping_add(1);
         *caps = caps.wrapping_add(1);
         self.caps_revisions.send_replace(());
@@ -146,33 +116,6 @@ impl MetadataRefresh {
 
     pub(crate) fn caps_generation(&self) -> u64 {
         self.caps.current()
-    }
-
-    pub(crate) fn try_current_caps(
-        &self,
-        generation: u64,
-    ) -> Result<Option<CurrentCapsGeneration<'_>>, ()> {
-        let guard = self.caps.generation.try_read().ok_or(())?;
-        Ok((*guard == generation).then_some(CurrentCapsGeneration {
-            _guard: guard,
-        }))
-    }
-
-    pub(crate) async fn wait_for_caps_generation_reader(&self) {
-        loop {
-            let released = self.caps.writer_released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if self.caps.generation.try_read().is_some() {
-                return;
-            }
-            released.await;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_caps_generation_writer(&self) -> GenerationWriter<'_> {
-        self.caps.write()
     }
 
     pub(crate) fn with_current_caps(&self, generation: u64, publish: impl FnOnce()) -> bool {
@@ -296,7 +239,7 @@ async fn refresh_local_caps(
         let mut state = gcx.caps_state.write().await;
         let mut committed = None;
         refresh.provider_files.with_current(file_generation, || {
-            let mut current = refresh.caps.write();
+            let mut current = refresh.caps.generation.write();
             if *current != generation {
                 return;
             }

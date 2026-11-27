@@ -208,13 +208,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     const progress = selectTurnProgressById(state, chatId);
     return progress ? busyLabels[progress.stage] : undefined;
   });
-  const discoveryIncomplete =
-    !isCompanionChat && caps.currentModelDiscoveryPending;
-  const { preselectModel, setCapModel } = caps;
-  const modelSelectionRequired = !isBuddyChat && caps.modelSelectionRequired;
-  useEffect(() => {
-    if (!isBuddyChat && preselectModel) setCapModel(preselectModel);
-  }, [isBuddyChat, preselectModel, setCapModel]);
   const information = useAppSelector(getInformationMessage);
   const pauseReasonsWithPause = useAppSelector((state) =>
     selectThreadConfirmationById(state, chatId),
@@ -298,33 +291,17 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   );
   const microphoneRef = React.useRef<MicrophoneButtonRef>(null);
 
-  const allDisabled = caps.usableModelsForPlan.every((option) => {
-    if (typeof option === "string") return false;
-    return option.disabled;
-  });
-
   const disableSend = useMemo(() => {
-    if (contextRebuildRequired) return true;
-    if (allDisabled) return true;
     if (!hasMessages) return false;
     if (isContextFull) return true;
     return isWaiting || isStreaming || !isOnline;
-  }, [
-    contextRebuildRequired,
-    allDisabled,
-    hasMessages,
-    isWaiting,
-    isStreaming,
-    isOnline,
-    isContextFull,
-  ]);
+  }, [hasMessages, isWaiting, isStreaming, isOnline, isContextFull]);
 
   const disableMicrophone = useMemo(() => {
-    if (allDisabled) return true;
     if (isContextFull) return true;
     if (!isOnline) return true;
     return false;
-  }, [allDisabled, isContextFull, isOnline]);
+  }, [isContextFull, isOnline]);
 
   const {
     processAndInsertImages,
@@ -435,7 +412,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", inputValue = value) => {
-      if (discoveryIncomplete || modelSelectionRequired) return;
       const trimmedValue = stripUnfilledPlaceholders(
         inputValue,
         argumentPlaceholdersRef.current,
@@ -453,9 +429,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           hasImages ||
           hasTextFiles ||
           hasStagedAppContexts) &&
-        isOnline &&
-        (isCompanionChat || !allDisabled) &&
-        !contextRebuildRequired;
+        isOnline;
 
       if (canSubmit) {
         const valueWithFiles = attachedFiles.addFilesToInput(trimmedValue);
@@ -482,11 +456,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [
       value,
       chatId,
-      discoveryIncomplete,
-      modelSelectionRequired,
-      contextRebuildRequired,
-      isCompanionChat,
-      allDisabled,
       isOnline,
       attachedImages,
       textFiles,
@@ -813,17 +782,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       {!isOnline && (
         <Callout type="info">
           Oops, seems that connection was lost... Check your internet connection
-        </Callout>
-      )}
-      {discoveryIncomplete && (
-        <Callout type="warning" role="status" preventClose>
-          Model discovery is incomplete for {caps.currentModel}. Choose an
-          available model to send.
-        </Callout>
-      )}
-      {modelSelectionRequired && !caps.loading && (
-        <Callout type="warning" role="status" preventClose>
-          Choose a model to send.
         </Callout>
       )}
       {contextRebuildRequired && (
@@ -1201,14 +1159,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     pinned: true,
                     content: (
                       <UnifiedSendButton
-                        disabled={
-                          isVoiceActive ||
-                          !isOnline ||
-                          (!isCompanionChat && allDisabled) ||
-                          discoveryIncomplete ||
-                          modelSelectionRequired ||
-                          contextRebuildRequired
-                        }
+                        disabled={isVoiceActive || !isOnline}
                         isStreaming={isStreaming || isWaiting || recoveryActive}
                         hasText={
                           value.trim().length > 0 ||

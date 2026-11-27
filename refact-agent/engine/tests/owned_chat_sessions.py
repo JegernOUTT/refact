@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import web
-from event_bus_test_client import chat_bus, open_chat, post_chat_command, send_command, settings_command
+from event_bus_test_client import chat_bus, open_chat, post_chat_command, settings_command
 from owned_engine import MODEL, StubProvider, owned_engine, verified_copy
 
 
@@ -57,11 +57,7 @@ class Chat:
 
     async def command(self, kind, expected=202, request_id=None, **kwargs):
         request_id = request_id or uuid.uuid4().hex
-        if kind == "user_message_versioned":
-            revision, window = await open_chat(self.session, self.engine.base_url, self.id, send_identity=True)
-            payload = send_command(revision, window, request_id=request_id, **kwargs)
-            request_id = payload["client_request_id"]
-        elif kind == "set_params_versioned":
+        if kind == "set_params_versioned":
             if request_id not in self.mutations:
                 revision = await open_chat(self.session, self.engine.base_url, self.id)
                 self.mutations[request_id] = settings_command(revision, kwargs["patch"], request_id)
@@ -86,7 +82,7 @@ class Chat:
         await self.next("thread_updated", lambda e: e.get("model") == model)
 
     async def turn(self, content="Hello", **kwargs):
-        await self.command("user_message_versioned", content=content, **kwargs)
+        await self.command("user_message", content=content, **kwargs)
         user = (await self.next("message_added", lambda e: e["message"]["role"] == "user"))["message"]
         assert user["message_id"]
         start = await self.next("stream_started")

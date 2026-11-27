@@ -15,13 +15,7 @@ import {
 } from "../../../services/refact/eventBus/store";
 import { applyChatEvent, createChatWithId } from "./actions";
 import { selectRuntimeById } from "./selectors";
-import {
-  confirmSettingsFromSend,
-  rejectSettingsFromSend,
-  reserveSettingsForSend,
-  settingsForSend,
-  stageOrdinarySettings,
-} from "./versionedSettings";
+import { stageOrdinarySettings } from "./versionedSettings";
 
 const act = rtlAct as unknown as (
   callback: () => Promise<void>,
@@ -57,16 +51,6 @@ function setup() {
   return { store, snapshot, runtime };
 }
 
-function reserve(f: ReturnType<typeof setup>) {
-  const settings = settingsForSend(f.runtime(), undefined, {
-    temperature: 0.6,
-  });
-  reserveSettingsForSend(f.store, chatId, settings);
-  if (!settings.pending_patch)
-    throw new Error("Expected pending settings patch");
-  return settings.pending_patch;
-}
-
 function receipt(mutation_id: string) {
   return {
     status: "applied" as const,
@@ -82,7 +66,7 @@ afterEach(() => {
 });
 
 describe("versioned settings", () => {
-  it("clears a conflict after a fresh snapshot and does not replay the edit on Send", async () => {
+  it("clears a conflict after a fresh snapshot without replaying the edit", async () => {
     const f = setup();
     vi.stubGlobal(
       "fetch",
@@ -99,68 +83,26 @@ describe("versioned settings", () => {
     expect(f.runtime()?.settings_intent?.failure?.detail).toMatch(
       /settings changed/i,
     );
-    expect(settingsForSend(f.runtime())).toEqual({ revision: R0 });
     f.snapshot(R1, "1");
     expect(f.runtime()?.settings_intent?.failure).toBeUndefined();
-    expect(settingsForSend(f.runtime())).toEqual({ revision: R1 });
   });
 
-  it("uses a known receipt revision to send a buffered patch before thread echo", () => {
-    const f = setup();
-    const mutation = reserve(f);
-    stageOrdinarySettings(f.store, chatId, { mode: "explore" }, true);
-    confirmSettingsFromSend(f.store, chatId, receipt(mutation.mutation_id));
-    expect(f.runtime()?.settings_revision).toBe(R0);
-    expect(settingsForSend(f.runtime())).toMatchObject({
-      pending_patch: { expected_revision: R1, patch: { mode: "explore" } },
-    });
-  });
-
-  it("keeps consecutive Send receipts ahead of intermediate thread echoes", () => {
-    const f = setup();
-    const first = reserve(f);
-    confirmSettingsFromSend(f.store, chatId, receipt(first.mutation_id));
-    const settings = settingsForSend(f.runtime(), undefined, {
-      mode: "explore",
-    });
-    reserveSettingsForSend(f.store, chatId, settings);
-    if (!settings.pending_patch)
-      throw new Error("Expected pending settings patch");
-    const revision = `${R1.slice(0, -1)}2`;
-    confirmSettingsFromSend(f.store, chatId, {
-      ...receipt(settings.pending_patch.mutation_id),
-      result_revision: revision,
-      current_revision: revision,
-    });
-    f.snapshot(R1, "1");
-    expect(settingsForSend(f.runtime())).toEqual({ revision });
-    expect(f.runtime()?.thread.mode).toBe("explore");
-  });
-
-  it.each([true, false])(
-    "rejects an owned Send mutation (definite=%s) without accepting a stale response",
-    (definite) => {
-      const f = setup();
-      const mutation = reserve(f);
-      rejectSettingsFromSend(f.store, chatId, "other", definite);
-      expect(f.runtime()?.settings_intent?.active?.id).toBe(
-        mutation.mutation_id,
-      );
-      rejectSettingsFromSend(f.store, chatId, mutation.mutation_id, definite);
-      expect(f.runtime()?.settings_intent?.active).toBeUndefined();
-      expect(Boolean(f.runtime()?.settings_intent?.unresolved)).toBe(!definite);
-      f.snapshot(R1, "1");
-      confirmSettingsFromSend(f.store, chatId, receipt(mutation.mutation_id));
-      expect(f.runtime()?.settings_intent).toBeUndefined();
-      expect(settingsForSend(f.runtime())).toEqual({ revision: R1 });
-    },
-  );
-
-  it("confirms a Send mutation via the real chat.settings subscription", async () => {
+  it("confirms a settings mutation via the real chat.settings subscription", async () => {
     vi.useFakeTimers();
     const bus = mockChatBus();
     const f = setup();
-    const mutation = reserve(f);
+    const busFetch = bus.fetchMock.getMockImplementation();
+    if (!busFetch) throw new Error("Missing bus fetch implementation");
+    bus.fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith("/commands")
+        ? new Promise<Response>(() => undefined)
+        : busFetch(input, init),
+    );
+    stageOrdinarySettings(f.store, chatId, { temperature: 0.6 });
+    const operation = f.runtime()?.settings_intent?.active;
+    if (operation?.kind !== "ordinary")
+      throw new Error("Missing settings operation");
+    const mutation = operation.mutation;
     f.store.dispatch(startEventBus());
     const hook = renderHook(() => useSubmissionReceiptSubscriptions(), {
       wrapper: ({ children }) =>

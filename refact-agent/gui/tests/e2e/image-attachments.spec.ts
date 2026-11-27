@@ -94,8 +94,7 @@ for (const method of ["upload", "drop", "paste"])
           (
             window as unknown as { __routeShowcaseCommands: unknown[] }
           ).__routeShowcaseCommands.filter(
-            (command) =>
-              (command as { type?: string }).type === "user_message_versioned",
+            (command) => (command as { type?: string }).type === "user_message",
           ).length,
       ),
     ).toBe(0);
@@ -149,7 +148,7 @@ test("Enter attaches the image without sending or clearing the draft", async ({
       (
         window as unknown as { __routeShowcaseCommands: { type?: string }[] }
       ).__routeShowcaseCommands.filter(
-        (command) => command.type === "user_message_versioned",
+        (command) => command.type === "user_message",
       ),
     ),
   ).toEqual([]);

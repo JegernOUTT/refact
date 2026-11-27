@@ -18,12 +18,11 @@ async def test_invalid_model_error(chat):
     assert not any(m["role"] == "assistant" for m in snapshot["messages"])
 
 
-async def test_ack_correlation_invalid_content(chat):
-    body, request_id = await chat.command("user_message_versioned", expected=400, content=[{"type": "invalid_type", "data": "test"}])
+async def test_http_correlation_invalid_content(chat):
+    body, request_id = await chat.command("user_message", expected=400, content=[{"type": "invalid_type", "data": "test"}])
     assert body["status"] == "invalid_content"
-    ack = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
-    assert ack["accepted"] is False
-    assert ack["result"]["error"] == body["error"]
+    assert body["client_request_id"] == request_id
+    assert body["error"]
 
 
 async def test_ack_correlation_duplicate(chat):

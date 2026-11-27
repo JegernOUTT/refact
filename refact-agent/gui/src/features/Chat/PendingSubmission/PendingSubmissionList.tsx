@@ -40,7 +40,7 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
       {engineFailure && (
         <li key={engineFailure.requestId} className={styles.item}>
           <div className={styles.status} role="status">
-            The engine rejected this submission.
+            The engine rejected this queued message.
             {engineFailure.reason && <div>{engineFailure.reason}</div>}
           </div>
           <div className={styles.actions}>

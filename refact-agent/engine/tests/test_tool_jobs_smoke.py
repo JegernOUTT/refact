@@ -62,7 +62,7 @@ async def run(args):
                 assert permissions.get("status") == "applied", permissions
                 params = await http.command(chat, "set_params_versioned", patch={"model": MODEL, "mode": "agent"})
                 assert params.get("status") == "applied", params
-                await http.command(chat, "user_message_versioned", content="Use cmdline_smoke exactly once and stop.")
+                await http.command(chat, "user_message", content="Use cmdline_smoke exactly once and stop.")
                 await until("native command barrier entered", lambda: asyncio.to_thread((workspace / "started").exists))
                 before = await wait_for_receipt(http, chat)
                 messages = before.get("messages", [])
@@ -79,7 +79,7 @@ async def run(args):
                     assert pending["status"] in {"running", "accepted"}, pending
                     assert pending["job_id"] == job_id and "result" not in pending
                     # The owning chat remains responsive before the barrier is released.
-                    accepted = await http.command(chat, "user_message_versioned", content=SECOND_PROMPT)
+                    accepted = await http.command(chat, "user_message", content=SECOND_PROMPT)
                     assert accepted.get("status") == "queued", accepted
                     second = await until("second owning-chat model turn", lambda: _second_turn(http, chat))
                     assert second and provider.second_seen_pending, "new human turn not served before release"

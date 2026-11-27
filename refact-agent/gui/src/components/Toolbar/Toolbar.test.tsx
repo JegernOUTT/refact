@@ -239,8 +239,15 @@ describe("Toolbar pane-only workspace navigation", () => {
     const commands = vi.fn();
     server.use(
       http.post("*/v1/chats/:id/commands", async ({ request }) => {
-        commands(await request.json());
-        return HttpResponse.json({ status: "queued" });
+        const body = (await request.json()) as { client_request_id: string };
+        commands(body);
+        const incarnation = "12345678123442348223123456789abc";
+        return HttpResponse.json({
+          status: "created",
+          client_request_id: body.client_request_id,
+          incarnation,
+          settings_revision: `${incarnation}.0000000000000000`,
+        });
       }),
     );
     const view = renderToolbar({ type: "dashboard" });
@@ -276,10 +283,14 @@ describe("Toolbar pane-only workspace navigation", () => {
       makeSurfaceKey("chat", reviewId),
     );
     expect(state.pages.at(-1)).toEqual({ name: "chat" });
-    expect(
-      state.chat.threads[reviewId]?.settings_intent?.ordinary,
-    ).toMatchObject({ mode: "review" });
-    expect(commands).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(commands).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          type: "open_chat",
+          seed: { mode: "review" },
+        }),
+      ),
+    );
   });
 
   it("creates a New Task from the split button menu and opens the task workspace", async () => {

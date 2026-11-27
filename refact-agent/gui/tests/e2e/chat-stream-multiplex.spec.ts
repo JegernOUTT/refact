@@ -108,11 +108,10 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
         response.writeHead(202, { "Content-Type": "application/json" });
         response.end(
           JSON.stringify(
-            body.type === "user_message_versioned"
+            body.type === "user_message"
               ? {
                   status: "queued",
                   client_request_id: body.client_request_id,
-                  settings_revision: revision,
                 }
               : { status: "accepted" },
           ),
@@ -151,7 +150,7 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
       .toEqual([
         {
           chatId: "visible-chat-0",
-          type: "user_message_versioned",
+          type: "user_message",
           requestId: "message-request",
         },
         {

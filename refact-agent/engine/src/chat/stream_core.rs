@@ -39,7 +39,7 @@ use super::openai_codex_ws::{
     CodexWebSocketConnection, OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession,
 };
 use super::handlers::instant_settings::{
-    admit_provider_request_with_session_check, capture_provider_scope, verify_provider_request,
+    capture_provider_scope, verify_provider_request,
     verify_provider_retry, with_provider_scope,
 };
 use super::types::{ChatSession, DeltaOp};
@@ -274,17 +274,22 @@ async fn send_llm_http_request(
     abort_token: Option<tokio_util::sync::CancellationToken>,
     progress: Option<&StreamProgress>,
     quota_source: Option<XaiQuotaSource<'_>>,
+    header_deadline: Option<Duration>,
 ) -> Result<LlmHttpAttemptResponse, String> {
     let request = build_llm_http_request(client, http_parts, body, wire_format)
         .map_err(|error| format!("LLM request failed: {error}"))?;
-    admit_model_send(progress, abort_flag.as_ref()).await?;
+    tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned()),
+        admitted = admit_model_send(progress, abort_flag.as_ref()) => admitted?,
+    }
     let quota_origin = quota_source.and_then(|(registry, instance_id)| {
         // Passive sampling must not delay the send behind a config writer.
         let registry = registry.try_read().ok()?;
         xai_quota_request_origin(&registry, instance_id, &request)
     });
     tokio::select! {
-        result = async {
+        result = with_response_header_deadline(header_deadline, async {
             if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::ProviderSend); }
             #[cfg(test)]
             if let Ok(hook) = HTTP_ATTEMPT_HOOK.try_with(Clone::clone) {
@@ -309,7 +314,7 @@ async fn send_llm_http_request(
                 }
             }
             response.map_err(transport_request_error)
-        } => result.map(|response| (response, quota_origin)),
+        }) => result.map(|response| (response, quota_origin)),
         _ = wait_for_abort_signal(abort_token) => Err(ABORT_ERROR_MESSAGE.to_string()),
     }
 }
@@ -381,22 +386,21 @@ async fn send_llm_http_stream_attempts(
     progress: Option<&StreamProgress>,
     quota_source: Option<XaiQuotaSource<'_>>,
 ) -> Result<LlmHttpAttemptResponse, String> {
-    with_response_header_deadline(
-        if http_parts.url == prepared.http_parts.url {
-            prepared.header_deadline
-        } else {
-            llm_http_header_deadline(&params.model_rec, &http_parts.url)
-        },
-        send_llm_http_request(
-            &prepared.client,
-            http_parts,
-            prepared.http_body.clone(),
-            prepared.wire_format,
-            params.abort_flag.clone(),
-            params.abort_token.clone(),
-            progress,
-            quota_source,
-        ),
+    let deadline = if http_parts.url == prepared.http_parts.url {
+        prepared.header_deadline
+    } else {
+        llm_http_header_deadline(&params.model_rec, &http_parts.url)
+    };
+    send_llm_http_request(
+        &prepared.client,
+        http_parts,
+        prepared.http_body.clone(),
+        prepared.wire_format,
+        params.abort_flag.clone(),
+        params.abort_token.clone(),
+        progress,
+        quota_source,
+        deadline,
     )
     .await
 }
@@ -1914,7 +1918,7 @@ async fn ensure_openai_codex_websocket_connected(
     }
 
     verify_provider_request().await?;
-    verify_request_fence()?;
+    verify_request_fence().await?;
     if abort_requested(abort_flag.as_ref()) {
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
@@ -2581,6 +2585,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 app: app.clone(),
                 provider_instance: provider_instance.to_owned(),
                 provider_revision,
+                published_provider: published_provider(),
                 oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(
                     &params.model_rec,
                 ),
@@ -2964,10 +2969,47 @@ pub enum LlmStreamOutcome {
 }
 
 #[derive(Clone)]
+pub(super) struct PublishedProvider {
+    instance: String,
+    revision: Option<u64>,
+}
+
+impl PublishedProvider {
+    pub(super) fn new(model: &str, revisions: &HashMap<String, u64>) -> Self {
+        let instance = model.split('/').next().unwrap_or_default().to_owned();
+        let revision = revisions.get(&instance).copied();
+        Self { instance, revision }
+    }
+
+    pub(super) fn verify(&self, registry: &ProviderRegistry) -> Result<(), String> {
+        if registry.instance_caps_revision(&self.instance) != self.revision {
+            return Err("Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.".into());
+        }
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    static PUBLISHED_PROVIDER: Option<PublishedProvider>;
+}
+
+pub(super) fn published_provider() -> Option<PublishedProvider> {
+    PUBLISHED_PROVIDER.try_with(Clone::clone).ok().flatten()
+}
+
+pub(super) async fn with_published_provider<F: std::future::Future>(
+    provider: Option<PublishedProvider>,
+    future: F,
+) -> F::Output {
+    PUBLISHED_PROVIDER.scope(provider, future).await
+}
+
+#[derive(Clone)]
 struct RequestFence {
     app: AppState,
     provider_instance: String,
     provider_revision: Option<u64>,
+    published_provider: Option<PublishedProvider>,
     oauth_epoch: Option<u64>,
     filename: Option<Arc<FilenameDispatch>>,
 }
@@ -3029,10 +3071,10 @@ impl CountHandoff {
         self.0.lock().unwrap().is_some()
     }
 
-    pub(super) fn verify(&self, session: &mut ChatSession) -> Result<(), LlmStreamError> {
+    pub(super) fn verify(&self, session: &mut ChatSession, registry: &ProviderRegistry) -> Result<(), LlmStreamError> {
         let handoff = self.0.lock().unwrap();
         let fence = handoff.as_ref().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
-        fence.verify()?;
+        fence.verify_locked(registry)?;
         fence.verify_filename(Some(session))?;
         Ok(())
     }
@@ -3046,11 +3088,14 @@ tokio::task_local! {
 }
 
 impl RequestFence {
-    fn verify(&self) -> Result<(), String> {
-        let providers =
-            self.app.model.providers.try_read().map_err(|_| {
-                super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned()
-            })?;
+    async fn verify(&self) -> Result<(), String> {
+        self.verify_locked(&*self.app.model.providers.read().await)
+    }
+
+    fn verify_locked(&self, providers: &ProviderRegistry) -> Result<(), String> {
+        if let Some(provider) = &self.published_provider {
+            provider.verify(providers)?;
+        }
         if providers
             .instance_revisions()
             .get(&self.provider_instance)
@@ -3069,10 +3114,11 @@ impl RequestFence {
     }
 }
 
-fn verify_request_fence() -> Result<(), String> {
-    REQUEST_FENCE
-        .try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify))
-        .unwrap_or(Ok(()))
+async fn verify_request_fence() -> Result<(), String> {
+    if let Some(fence) = REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
+        fence.verify().await?;
+    }
+    Ok(())
 }
 
 impl RequestFence {
@@ -3099,38 +3145,52 @@ async fn admit_model_send(
     let scope = capture_provider_scope();
     let handoff = COUNT_HANDOFF.try_with(Clone::clone).ok().flatten();
     let fence = REQUEST_FENCE.try_with(Clone::clone).ok().flatten();
-    let mut unscoped_history = None;
-    if scope.is_none() {
-        if let Some(history) = fence.as_ref()
-            .and_then(|fence| fence.filename.as_ref())
-            .and_then(|filename| filename.history_session.as_ref())
-        {
-            let session = history.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
-            unscoped_history = Some(session.lock_owned().await);
-        }
-    }
-    admit_provider_request_with_session_check(retry, |session| {
-        if abort_requested(abort_flag) {
-            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
-        }
-        verify_request_fence()?;
-        if let Some(fence) = &fence {
-            fence.verify_filename(session.or(unscoped_history.as_deref_mut()))?;
-        }
-        if let Some(handoff) = &handoff {
-            if scope
-                .as_ref()
-                .is_some_and(|scope| scope.main_request && !scope.admitted.load(Ordering::Acquire))
+    loop {
+        let mut session = if let Some(scope) = &scope {
+            Some(scope.lock_for_boundary(retry, true).await.map_err(String::from)?)
+        } else {
+            None
+        };
+        let mut unscoped_history = None;
+        if scope.is_none() {
+            if let Some(history) = fence.as_ref()
+                .and_then(|fence| fence.filename.as_ref())
+                .and_then(|filename| filename.history_session.as_ref())
             {
-                if let Some(fence) = fence {
-                    *handoff.0.lock().unwrap() = Some(fence);
-                }
+                let history = history.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+                unscoped_history = Some(history.lock_owned().await);
             }
         }
-        Ok(())
-    })
-    .await
-    .map_err(String::from)
+        let registry = match &fence {
+            Some(fence) => match fence.app.model.providers.try_read() {
+                Ok(registry) => Some(registry),
+                Err(_) => {
+                    // Recheck ownership after waiting; never wait on either lock while holding the other.
+                    drop(session);
+                    drop(unscoped_history);
+                    drop(fence.app.model.providers.read().await);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        if abort_requested(abort_flag) {
+            return Err(ABORT_ERROR_MESSAGE.to_owned());
+        }
+        if let (Some(fence), Some(registry)) = (&fence, &registry) {
+            fence.verify_locked(registry)?;
+            fence.verify_filename(session.as_deref_mut().or(unscoped_history.as_deref_mut()))?;
+        }
+        if let (Some(scope), Some(session)) = (&scope, session.as_deref_mut()) {
+            if let (Some(handoff), Some(fence)) = (&handoff, &fence) {
+                if scope.main_request && !scope.admitted.load(Ordering::Acquire) {
+                    *handoff.0.lock().unwrap() = Some(fence.clone());
+                }
+            }
+            scope.commit_admission_locked(session);
+        }
+        return Ok(());
+    }
 }
 
 fn invalidate_count_handoff() {
@@ -3356,6 +3416,7 @@ async fn prepare_owned_llm_stream_request(
     };
     let fence = RequestFence {
         app: app.clone(),
+        published_provider: published_provider().filter(|provider| provider.instance == provider_instance),
         provider_instance,
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
@@ -3410,7 +3471,7 @@ async fn prepare_owned_llm_stream_request(
             .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
     }
     verify_provider_request().await?;
-    fence.verify()?;
+    fence.verify().await?;
     let command_credential = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -3574,7 +3635,7 @@ async fn send_claude_cloud_request_with_progress(
     progress: Option<&StreamProgress>,
 ) -> Result<reqwest::Response, String> {
     let send = async {
-        verify_request_fence()?;
+        verify_request_fence().await?;
         let shared_parts = prepared.http_parts.clone();
         let mut parts = prepare_wire_on_worker(move |cancellation| {
             check_wire_cancellation(cancellation)?;
@@ -3589,22 +3650,10 @@ async fn send_claude_cloud_request_with_progress(
         if abort_requested(params.abort_flag.as_ref()) {
             return Err(ABORT_ERROR_MESSAGE.to_string());
         }
-        if let Some(scope) = capture_provider_scope() {
-            use super::handlers::instant_settings::{
-                guarded_claude_transport_allowed, MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED,
-                SETTINGS_DISPATCH_REFUSED,
-            };
-            if !guarded_claude_transport_allowed(config) {
-                let mut session = scope.session.lock().await;
-                if !scope.admitted.load(Ordering::Acquire) {
-                    scope.pin.reject(
-                        &mut session,
-                        MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED,
-                        "not_dispatched",
-                    );
-                }
-                return Err(SETTINGS_DISPATCH_REFUSED.to_owned());
-            }
+        if capture_provider_scope().is_some()
+            && !super::handlers::instant_settings::guarded_claude_transport_allowed(config)
+        {
+            return Err("Managed cloud credentials are not supported for this reply".into());
         }
         let request = refact_claude_cloud::prepare_attempt(
             parts.url,
@@ -3688,6 +3737,29 @@ struct HttpStreamResponse {
     request_sent_at: Option<Instant>,
 }
 
+fn claude_transport_config(
+    model: &BaseModelRecord,
+    guarded: bool,
+) -> Result<Option<refact_core::claude_backend::ClaudeTransportConfig>, LlmStreamError> {
+    use refact_core::claude_backend::{ClaudeTransportConfig, CLAUDE_TRANSPORT_HEADER};
+
+    let Some(raw) = model.extra_headers.get(CLAUDE_TRANSPORT_HEADER) else {
+        return Ok(None);
+    };
+    let invalid = || LlmStreamError::new("Invalid internal Claude transport configuration", false);
+    let config = serde_json::from_str::<ClaudeTransportConfig>(raw).map_err(|_| invalid())?;
+    if guarded {
+        let tag: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+        if tag.get("backend").is_none() {
+            return Err(invalid());
+        }
+    }
+    if guarded && !super::handlers::instant_settings::guarded_claude_transport_allowed(&config) {
+        return Err(LlmStreamError::new("Managed cloud credentials are not supported for this reply", false));
+    }
+    Ok(Some(config))
+}
+
 async fn send_http_stream_request_with_progress(
     app: &AppState,
     params: &StreamRunParams,
@@ -3701,17 +3773,7 @@ async fn send_http_stream_request_with_progress(
     let partial_output_emitted = false;
     let request_sent_at = perf_diagnostics::is_enabled().then(Instant::now);
     let scoped_send = capture_provider_scope().is_some();
-    let cloud_config = params
-        .model_rec
-        .extra_headers
-        .get(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
-        .map(|value| {
-            serde_json::from_str::<refact_core::claude_backend::ClaudeTransportConfig>(value)
-                .map_err(|_| {
-                    LlmStreamError::new("Invalid internal Claude transport configuration", false)
-                })
-        })
-        .transpose()?;
+    let cloud_config = claude_transport_config(&params.model_rec, scoped_send)?;
     let (mut response, quota_origin) = REQUEST_FENCE
         .scope(prepared.fence.clone(), async {
             if let Some(config) = cloud_config.as_ref() {
@@ -3769,7 +3831,7 @@ async fn send_http_stream_request_with_progress(
         if let Some(rejected_value) = command_credential.as_deref() {
             verify_provider_retry().await?;
             if let Some(fence) = &prepared.fence {
-                fence.verify()?;
+                fence.verify().await?;
             }
             let refreshed = tokio::select! {
                 biased;
@@ -3882,11 +3944,10 @@ async fn send_http_stream_request_with_progress(
             }
         }
     }
-    if prepared
-        .fence
-        .as_ref()
-        .is_none_or(|fence| fence.verify().is_ok())
-    {
+    let provider_current = prepared.fence.as_ref().is_none_or(|fence| {
+        registry.try_read().is_ok_and(|providers| fence.verify_locked(&providers).is_ok())
+    });
+    if provider_current {
         capture_litellm_response_headers(
             app,
             &params.model_rec,
@@ -4131,9 +4192,17 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     }
 
     verify_provider_request().await?;
+    if capture_provider_scope().is_some() {
+        claude_transport_config(&params.model_rec, true)?;
+    }
     let mut params = params;
     let request = std::mem::replace(&mut params.llm_request, LlmRequest::new(String::new(), Vec::new()));
     advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
+    if let Some(provider) = published_provider().filter(|provider| {
+        params.model_rec.id.split('/').next() == Some(provider.instance.as_str())
+    }) {
+        provider.verify(&*app.model.providers.read().await)?;
+    }
     let receipt = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -7646,6 +7715,7 @@ mod tests {
                     &parts,
                     hyper::body::Bytes::from_static(b"{}"),
                     WireFormat::OpenaiChatCompletions,
+                    None,
                     None,
                     None,
                     None,

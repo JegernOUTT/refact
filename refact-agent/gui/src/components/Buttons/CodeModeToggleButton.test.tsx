@@ -126,16 +126,13 @@ describe("CodeModeToggleButton", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() =>
       expect(requests).toEqual([
-        expect.objectContaining({ type: "open_chat" }),
         expect.objectContaining({
-          type: "user_message_versioned",
+          type: "user_message",
           content: "Hello",
-          settings: { revision: version },
         }),
       ]),
     );
-    expect(requests[0]).not.toHaveProperty("seed.code_mode_enabled");
-    expect(requests[1]).not.toHaveProperty("settings.pending_patch");
+    expect(requests[0]).not.toHaveProperty("settings");
   });
 
   it("rolls back an optimistic change when the engine rejects a versioned update", async () => {

@@ -747,7 +747,7 @@ async function tapBrowserBus(page: Page, plan: Plan, signal: AbortSignal) {
   return { feed, close: dispose, isActive: () => !stopped };
 }
 
-type Command = { requestId: string; messageId: string; revision: string };
+type Command = { requestId: string; messageId: string };
 type CanonicalMessage = { id: string; content: string };
 
 async function terminalTurn(
@@ -781,8 +781,8 @@ async function terminalTurn(
           insist(
             !acknowledged &&
               acknowledgment.status === "queued" &&
-              acknowledgment.settings_revision === command.revision,
-            "Luna bus ACK did not match the queued browser submission and its revision",
+              acknowledgment.client_request_id === command.requestId,
+            "Luna bus ACK did not match the queued browser submission",
           );
           acknowledged = true;
         }
@@ -1209,37 +1209,7 @@ function earliestUserSurface(
     : user;
 }
 
-function matchesSend(
-  body: Json,
-  prompt: string,
-  revision: string,
-  expectedMutation?: string,
-) {
-  const settings = record(body.settings);
-  const mutation = record(settings.pending_patch);
-  const patch = record(mutation.patch);
-  const settingsMatch =
-    expectedMutation === undefined
-      ? settings.revision === revision
-      : Object.keys(mutation).length === 3 &&
-        mutation.mutation_id === expectedMutation &&
-        SYNTHETIC_CHAT_ID.test(expectedMutation) &&
-        mutation.expected_revision === revision &&
-        patch.model === MODEL &&
-        patch.mode === MODE &&
-        Object.entries(patch).every(
-          ([key, value]) =>
-            key === "model" ||
-            key === "mode" ||
-            (key === "tool_use" && value === "agent") ||
-            ([
-              "include_project_info",
-              "boost_reasoning",
-              "auto_enrichment_enabled",
-              "auto_compact_enabled",
-            ].includes(key) &&
-              typeof value === "boolean"),
-        );
+function matchesSend(body: Json, prompt: string) {
   return (
     Object.keys(body).every((key) =>
       [
@@ -1247,7 +1217,6 @@ function matchesSend(
         "content",
         "client_request_id",
         "client_message_id",
-        "settings",
         "priority",
         "attachments",
         "context_files",
@@ -1255,11 +1224,12 @@ function matchesSend(
         "suppress_auto_enrichment",
       ].includes(key),
     ) &&
-    body.type === "user_message_versioned" &&
+    body.type === "user_message" &&
     body.content === prompt &&
     typeof body.client_request_id === "string" &&
     SYNTHETIC_CHAT_ID.test(body.client_request_id) &&
-    body.client_message_id === body.client_request_id &&
+    typeof body.client_message_id === "string" &&
+    SYNTHETIC_CHAT_ID.test(body.client_message_id) &&
     body.priority === false &&
     (body.suppress_auto_enrichment === undefined ||
       typeof body.suppress_auto_enrichment === "boolean") &&
@@ -1267,9 +1237,7 @@ function matchesSend(
       (key) =>
         body[key] === undefined ||
         (Array.isArray(body[key]) && body[key].length === 0),
-    ) &&
-    settingsMatch &&
-    Object.keys(settings).length === 1
+    )
   );
 }
 
@@ -1306,75 +1274,6 @@ function matchesBusControl(
   );
 }
 
-function advancesSettingsRevision(previous: string, next: unknown) {
-  return (
-    typeof next === "string" &&
-    /^[a-f0-9]{32}\.[a-f0-9]{16}$/.test(next) &&
-    next.slice(0, 33) === previous.slice(0, 33) &&
-    next > previous
-  );
-}
-
-function firstSendAutoFlipRevision(
-  request: { url: URL; method: string; body: Json },
-  expected: {
-    origin: string;
-    chatId: string;
-    receipt: Promise<string> | undefined;
-    usedIds: ReadonlySet<string>;
-    alreadyAttempted: boolean;
-  },
-) {
-  const { url, method, body } = request;
-  const mutation = record(body.mutation);
-  const patch = record(mutation.patch);
-  const requestId = body.client_request_id;
-  const mutationId = mutation.mutation_id;
-  if (
-    !expected.alreadyAttempted &&
-    expected.receipt &&
-    url.origin === expected.origin &&
-    url.pathname === `/v1/chats/${expected.chatId}/commands` &&
-    !url.search &&
-    method === "POST" &&
-    Object.keys(body).length === 3 &&
-    body.type === "set_params_versioned" &&
-    typeof requestId === "string" &&
-    SYNTHETIC_CHAT_ID.test(requestId) &&
-    typeof mutationId === "string" &&
-    SYNTHETIC_CHAT_ID.test(mutationId) &&
-    requestId !== mutationId &&
-    !expected.usedIds.has(requestId) &&
-    !expected.usedIds.has(mutationId) &&
-    Object.keys(mutation).length === 3 &&
-    typeof mutation.expected_revision === "string" &&
-    Object.keys(patch).length === 1 &&
-    patch.auto_enrichment_enabled === false
-  ) {
-    return expected.receipt.then((sendRevision) =>
-      mutation.expected_revision === sendRevision ? sendRevision : undefined,
-    );
-  }
-  return undefined;
-}
-
-function matchesFirstSendAutoFlipReceipt(
-  status: number,
-  receipt: Json,
-  command: Json,
-  sendRevision: string,
-) {
-  const settings = record(receipt.settings);
-  return (
-    status === 200 &&
-    receipt.status === "applied" &&
-    settings.status === "applied" &&
-    settings.mutation_id === record(command.mutation).mutation_id &&
-    settings.result_revision === settings.current_revision &&
-    advancesSettingsRevision(sendRevision, settings.result_revision)
-  );
-}
-
 async function verifyNewChatModel(
   browser: Browser,
   plan: Plan,
@@ -1387,37 +1286,17 @@ async function verifyNewChatModel(
     const tap = await tapBrowserBus(page, plan, signal);
     const hello = workerHello(tap.feed, plan);
     void hello.catch(() => undefined);
-    const answer = `Luna ${randomUUID().slice(0, 8)}`;
-    const prompt = `Reply exactly: ${answer}\n`;
-    let busOpened = false;
     let violation = false;
-    let armed = false;
-    let chatId: string | undefined;
-    let revision: string | undefined;
-    let openId: string | undefined;
-    let sendId: string | undefined;
-    let mutationId: string | undefined;
-    let sawSendResponse = false;
-    let receipt: Promise<string> | undefined;
-    let flip: Promise<void> | undefined;
     await context.routeWebSocket("**/*", (socket) => socket.close());
     await context.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
       if (url.origin !== plan.origin) return route.abort();
-      if (request.method() === "GET") {
-        if (url.pathname === BUS && !url.search) {
-          if (busOpened) {
-            violation = true;
-            return route.abort();
-          }
-          busOpened = true;
-        }
+      if (request.method() === "GET")
         return (url.pathname === "/" && !url.search) ||
-          allowedBrowserGet(url, chatId ?? "absolutely-no-chat-id")
+          allowedBrowserGet(url, "absolutely-no-chat-id")
           ? route.continue()
           : route.abort();
-      }
       if (
         request.method() === "POST" &&
         url.pathname === BUS_CONTROL &&
@@ -1430,102 +1309,11 @@ async function verifyNewChatModel(
             record(request.postDataJSON()),
             identity.connectionId,
             projectId,
-            revision ? chatId : undefined,
           )
         )
           return route.continue();
-        violation = true;
-      } else if (url.pathname.endsWith("/commands")) {
-        const body = record(request.postDataJSON());
-        const candidate = url.pathname.split("/")[3] ?? "";
-        if (
-          armed &&
-          !violation &&
-          SYNTHETIC_CHAT_ID.test(candidate) &&
-          url.pathname === `/v1/chats/${candidate}/commands` &&
-          request.method() === "POST" &&
-          !url.search
-        ) {
-          if (
-            !chatId &&
-            body.type === "open_chat" &&
-            Object.keys(body).length === 2 &&
-            SYNTHETIC_CHAT_ID.test(text(body.client_request_id))
-          ) {
-            chatId = candidate;
-            openId = text(body.client_request_id);
-            const response = await route.fetch({ maxRedirects: 0 });
-            const opened = record(await response.json());
-            const openedRevision = text(opened.settings_revision);
-            const incarnation = text(opened.incarnation);
-            insist(
-              response.status() === 200 &&
-                opened.status === "created" &&
-                opened.client_request_id === body.client_request_id &&
-                /^[a-f0-9]{32}\.[a-f0-9]{16}$/.test(openedRevision) &&
-                openedRevision.startsWith(`${incarnation}.`),
-              "Unseeded browser Open did not create the expected session",
-            );
-            revision = openedRevision;
-            return route.fulfill({ response });
-          }
-          const candidateMutation = text(
-            record(record(body.settings).pending_patch).mutation_id,
-          );
-          if (
-            candidate === chatId &&
-            revision &&
-            !sendId &&
-            matchesSend(body, prompt, revision, candidateMutation)
-          ) {
-            sendId = text(body.client_request_id);
-            mutationId = candidateMutation;
-            return route.continue();
-          }
-          const flipRevision = chatId
-            ? firstSendAutoFlipRevision(
-                { url, method: request.method(), body },
-                {
-                  origin: plan.origin,
-                  chatId,
-                  receipt: sawSendResponse ? receipt : undefined,
-                  usedIds: new Set(
-                    [chatId, openId, sendId, mutationId].map(text),
-                  ),
-                  alreadyAttempted: flip !== undefined,
-                },
-              )
-            : undefined;
-          if (flipRevision) {
-            flip = flipRevision
-              .then(async (sendRevision) => {
-                insist(
-                  !violation && sendRevision !== undefined,
-                  "Unseeded Luna preflight attempted a disallowed settings write",
-                );
-                const response = await route.fetch({ maxRedirects: 0 });
-                insist(
-                  matchesFirstSendAutoFlipReceipt(
-                    response.status(),
-                    record(await response.json()),
-                    body,
-                    sendRevision,
-                  ),
-                  "First-Send auto-enrichment flip did not advance its settings revision",
-                );
-                await route.fulfill({ response });
-              })
-              .catch(async (error: unknown) => {
-                violation = true;
-                await route.abort();
-                throw error;
-              });
-            void flip.catch(() => undefined);
-            return;
-          }
-        }
-        violation = true;
       }
+      violation = true;
       return route.abort();
     });
     await Promise.all([
@@ -1543,186 +1331,13 @@ async function verifyNewChatModel(
       .getByTitle(MODEL, { exact: true })
       .waitFor({ state: "visible", timeout: PHASE_MS });
     insist(
-      busOpened &&
-        (await hello).projectId === projectId &&
-        !violation &&
-        !chatId,
-      "Luna was not preselected on an unopened new chat with only global subscriptions",
-    );
-    await page.getByRole("button", { name: /^Mode: / }).click();
-    await page.getByRole("button", { name: /Luna Acceptance/ }).click();
-    await page.getByTitle(MODEL, { exact: true }).waitFor({ state: "visible" });
-    await page.getByTestId("chat-form-textarea").fill(prompt.trimEnd());
-    receipt = page
-      .waitForResponse(
-        (response) => {
-          const request = response.request();
-          const matches =
-            sendId !== undefined &&
-            response.url() === `${plan.origin}/v1/chats/${chatId}/commands` &&
-            request.method() === "POST" &&
-            record(request.postDataJSON()).client_request_id === sendId;
-          if (matches) sawSendResponse = true;
-          return matches;
-        },
-        { timeout: PHASE_MS },
-      )
-      .then(async (response) => {
-        insist(
-          response.status() === 202 &&
-            !response.request().redirectedFrom() &&
-            !response.fromServiceWorker(),
-          `First unseeded Luna Send was not admitted: HTTP ${response.status()}`,
-        );
-        const queued = record(await response.json());
-        const settings = record(queued.settings);
-        const sendRevision = queued.settings_revision;
-        insist(
-          queued.status === "queued" &&
-            queued.client_request_id === sendId &&
-            settings.mutation_id === mutationId &&
-            settings.status === "applied" &&
-            settings.result_revision === sendRevision &&
-            settings.current_revision === sendRevision &&
-            revision &&
-            typeof sendRevision === "string" &&
-            advancesSettingsRevision(revision, sendRevision),
-          "First Luna Send receipt did not confirm its staged model mutation",
-        );
-        return sendRevision;
-      });
-    armed = true;
-    await Promise.all([
-      receipt,
-      page.getByRole("button", { name: "Send message", exact: true }).click(),
-    ]);
-    await page
-      .locator(ROW)
-      .getByText(answer, { exact: true })
-      .waitFor({ state: "visible", timeout: PHASE_MS });
-    await page
-      .getByRole("button", { name: "Stop generation", exact: true })
-      .waitFor({ state: "hidden", timeout: PHASE_MS });
-    await flip;
-    insist(
-      !violation,
-      "Unseeded Luna preflight attempted a disallowed request",
+      (await hello).projectId === projectId && !violation,
+      "Luna was not displayed on an unopened new chat with only global subscriptions",
     );
   } finally {
     await context.close();
   }
 }
-
-test(
-  "offline: first-Send auto-flip permits only one exact post after its validated receipt",
-  { tag: "@luna-offline" },
-  async () => {
-    const origin = "http://127.0.0.1:43123";
-    const chatId = randomUUID();
-    const incarnation = randomUUID().replace(/-/g, "");
-    const openRevision = `${incarnation}.0000000000000000`;
-    const sendRevision = `${incarnation}.0000000000000001`;
-    const flipRevision = `${incarnation}.0000000000000002`;
-    const mutation = {
-      expected_revision: sendRevision,
-      mutation_id: randomUUID(),
-      patch: { auto_enrichment_enabled: false },
-    };
-    const body = {
-      type: "set_params_versioned",
-      client_request_id: randomUUID(),
-      mutation,
-    };
-    const request = {
-      url: new URL(`${origin}/v1/chats/${chatId}/commands`),
-      method: "POST",
-      body,
-    };
-    let validate = (_revision: string) => {
-      throw new Error("receipt promise not initialized");
-    };
-    const receipt = new Promise<string>((resolve) => {
-      validate = resolve;
-    });
-    const expected = {
-      origin,
-      chatId,
-      receipt,
-      usedIds: new Set([chatId, randomUUID()]),
-      alreadyAttempted: false,
-    };
-    expect(
-      firstSendAutoFlipRevision(request, { ...expected, receipt: undefined }),
-    ).toBeUndefined();
-    const first = firstSendAutoFlipRevision(request, expected);
-    expect(first).toBeInstanceOf(Promise);
-    expect(
-      firstSendAutoFlipRevision(request, {
-        ...expected,
-        alreadyAttempted: true,
-      }),
-    ).toBeUndefined();
-    const stale = firstSendAutoFlipRevision(
-      {
-        ...request,
-        body: {
-          ...body,
-          mutation: { ...mutation, expected_revision: openRevision },
-        },
-      },
-      expected,
-    );
-    for (const invalid of [
-      { url: new URL(`${origin}/v1/chats/${randomUUID()}/commands`) },
-      { url: new URL(`http://127.0.0.1:43124/v1/chats/${chatId}/commands`) },
-      {
-        body: {
-          ...body,
-          mutation: { ...mutation, patch: { ...mutation.patch, model: MODEL } },
-        },
-      },
-      { body: { ...body, client_request_id: chatId } },
-      { body: { ...body, client_request_id: mutation.mutation_id } },
-    ]) {
-      expect(
-        firstSendAutoFlipRevision({ ...request, ...invalid }, expected),
-      ).toBeUndefined();
-    }
-    validate(sendRevision);
-    await expect(first).resolves.toBe(sendRevision);
-    await expect(stale).resolves.toBeUndefined();
-
-    const settings = {
-      status: "applied",
-      mutation_id: mutation.mutation_id,
-      result_revision: flipRevision,
-      current_revision: flipRevision,
-    };
-    const applied = { status: "applied", settings };
-    expect(
-      matchesFirstSendAutoFlipReceipt(200, applied, body, sendRevision),
-    ).toBe(true);
-    expect(
-      matchesFirstSendAutoFlipReceipt(202, applied, body, sendRevision),
-    ).toBe(false);
-    for (const invalid of [
-      { status: "replayed" },
-      { mutation_id: randomUUID() },
-      { current_revision: sendRevision },
-      { result_revision: sendRevision, current_revision: sendRevision },
-      { result_revision: openRevision, current_revision: openRevision },
-    ]) {
-      expect(
-        matchesFirstSendAutoFlipReceipt(
-          200,
-          { ...applied, settings: { ...settings, ...invalid } },
-          body,
-          sendRevision,
-        ),
-      ).toBe(false);
-    }
-  },
-);
 
 async function prepareChat(
   browser: Browser,
@@ -1886,12 +1501,11 @@ async function prepareChat(
         !submission &&
         !violation &&
         busActive.get(request.frame().page())?.() &&
-        matchesSend(body, `${prompt}\n`, revision)
+        matchesSend(body, `${prompt}\n`)
       ) {
         submission = {
           requestId: text(body.client_request_id),
           messageId: text(body.client_message_id),
-          revision,
         };
         return route.continue();
       }
@@ -1964,9 +1578,9 @@ async function prepareChat(
             insist(
               result.status === "queued" &&
                 result.client_request_id === submission?.requestId &&
-                result.settings_revision === revision &&
+                result.settings_revision === undefined &&
                 result.settings === undefined,
-              "Browser Send receipt did not match the submission and seeded revision",
+              "Browser Send receipt did not match the plain submission receipt",
             );
             evidence.receipt(at);
             return at;
@@ -2212,77 +1826,31 @@ test(
 );
 
 test(
-  "offline: strict Luna Send rejects stale revisions, injected metadata and non-synthetic input",
+  "offline: plain Luna Send rejects settings, injected metadata and non-synthetic input",
   { tag: "@luna-offline" },
   () => {
     const requestId = randomUUID();
     const prompt = "A synthetic prompt";
-    const revision = `${"a".repeat(32)}.1`;
+    const messageId = randomUUID();
     const command = {
-      type: "user_message_versioned",
+      type: "user_message",
       client_request_id: requestId,
-      client_message_id: requestId,
+      client_message_id: messageId,
       priority: false,
       content: prompt,
-      settings: { revision },
     };
-    expect(matchesSend(command, prompt, revision)).toBe(true);
-    const mutationId = randomUUID();
-    const patch = { model: MODEL, mode: MODE };
-    const pending = (fields: Json = {}, pendingPatch: Json = {}) => ({
-      ...command,
-      settings: {
-        pending_patch: {
-          expected_revision: revision,
-          mutation_id: mutationId,
-          patch: { ...patch, ...fields },
-          ...pendingPatch,
-        },
-      },
-    });
-    expect(matchesSend(pending(), prompt, revision, mutationId)).toBe(true);
-    expect(
-      matchesSend(
-        pending({ model: "another/model" }),
-        prompt,
-        revision,
-        mutationId,
-      ),
-    ).toBe(false);
-    expect(
-      matchesSend(pending({ mode: "agent" }), prompt, revision, mutationId),
-    ).toBe(false);
-    expect(
-      matchesSend(
-        pending({ system_prompt: "override" }),
-        prompt,
-        revision,
-        mutationId,
-      ),
-    ).toBe(false);
-    expect(
-      matchesSend(
-        pending({}, { expected_revision: `${revision}0` }),
-        prompt,
-        revision,
-        mutationId,
-      ),
-    ).toBe(false);
-    expect(matchesSend(pending(), prompt, revision, randomUUID())).toBe(false);
-    expect(matchesSend(pending(), prompt, revision)).toBe(false);
+    expect(matchesSend(command, prompt)).toBe(true);
     for (const invalid of [
-      { type: "user_message" },
-      { settings: { revision: `${revision}0` } },
-      { settings: { revision, pending_patch: {} } },
-      { client_message_id: randomUUID() },
+      { type: "set_params_versioned" },
+      { settings: { revision: "offline-revision" } },
+      { settings_revision: "offline-revision" },
+      { client_message_id: "not-a-uuid" },
       { priority: true },
       { content: "Unapproved input" },
       { context_files: [{}] },
       { native_approval_guard: {} },
     ])
-      expect(matchesSend({ ...command, ...invalid }, prompt, revision)).toBe(
-        false,
-      );
+      expect(matchesSend({ ...command, ...invalid }, prompt)).toBe(false);
   },
 );
 
@@ -2705,7 +2273,7 @@ test.describe("real Luna", () => {
         plan.evidenceSpool,
         async (spool) => {
           const projectId = await verifyOwnedWorker(plan);
-          stage = "lone Luna preselection in an unopened New Chat";
+          stage = "lone Luna display in an unopened New Chat";
           await verifyNewChatModel(browser, plan, projectId);
           spool.identity(plan);
           const serial = [];
@@ -2775,7 +2343,7 @@ test.describe("real Luna", () => {
             model_evidence:
               "sole enabled discovered caps model and chat thread model; not upstream response model metadata",
             worker_identity_matched: true,
-            send_command: "user_message_versioned",
+            send_command: "user_message",
             timing:
               "Per-page monotonic trusted click timestamp to the earliest RAF with pending prompt text, a matching queue delivery ID with its full prompt text range within the viewport and overflow clips, or matching canonical user text, then to the first expected reply prefix in correlated assistant prose with the complete leading request marker within the viewport and overflow clips. RAF is a render-opportunity proxy, not physical paint.",
             overlap:

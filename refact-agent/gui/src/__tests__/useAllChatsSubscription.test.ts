@@ -968,13 +968,12 @@ describe("chat.thread adapter", () => {
           type: string;
           client_request_id: string;
         };
-        expect(body.type).toBe("user_message_versioned");
+        expect(body.type).toBe("user_message");
         if (input.endsWith("/a/commands")) await release.promise;
         return Response.json(
           {
             status: "queued",
             client_request_id: body.client_request_id,
-            settings_revision: revision,
           },
           { status: 202 },
         );
@@ -1136,7 +1135,6 @@ describe("chat.thread adapter", () => {
       const snapshot = {
         ...chatSnapshot("a", "7"),
         settings_revision: "a-revision-7",
-        versioned_send_supported: true,
         engine_instance_id: "00000000-0000-4000-8000-0000000000aa",
         messages: [
           { role: "user", content: "Previous message", message_id: "m" },

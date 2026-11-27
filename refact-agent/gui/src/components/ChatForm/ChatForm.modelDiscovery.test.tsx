@@ -30,13 +30,10 @@ import {
 } from "../../utils/mockServer";
 import {
   createDefaultChatState,
-  fireEvent,
-  postMessage,
   render,
   screen,
   waitFor,
 } from "../../utils/test-utils";
-import { setInputValue } from "./actions";
 import { ChatForm } from "./ChatForm";
 import { saveModeParams } from "../../utils/threadStorage";
 
@@ -204,7 +201,7 @@ describe("ChatForm partial model discovery", () => {
   }
 
   test.each([true, false])(
-    "retains selected model, draft and attachments until discovery resolves (multimodal: %s)",
+    "retains selected model, draft and text attachments as discovery updates (multimodal: %s)",
     async (supportsMultimodality) => {
       const { user, textarea, onSubmit, bus, commands, getRuntime } = setup(
         MISSING,
@@ -216,14 +213,7 @@ describe("ChatForm partial model discovery", () => {
       await user.type(textarea, draft);
 
       act(() => bus.update("catalog.caps", capsSectionChange(caps())));
-      const status = await screen.findByText(/Model discovery is incomplete/);
-      expect(status).toHaveTextContent(MISSING);
-      expect(send).toBeDisabled();
-      await user.click(send);
-      await user.click(textarea);
-      await user.keyboard("{Enter}");
-      if (!textarea.form) throw new Error("Expected a composer form");
-      fireEvent.submit(textarea.form);
+      expect(send).toBeEnabled();
       expect(onSubmit).not.toHaveBeenCalled();
       expect(commands).not.toHaveBeenCalled();
       expect(getRuntime().thread.model).toBe(MISSING);
@@ -240,7 +230,6 @@ describe("ChatForm partial model discovery", () => {
         ),
       );
       await waitFor(() => expect(send).toBeEnabled());
-      expect(status).not.toBeInTheDocument();
       expect(getRuntime().thread.model).toBe(MISSING);
       expect(getRuntime().attached_images).toEqual(
         supportsMultimodality ? [image] : [],
@@ -257,37 +246,16 @@ describe("ChatForm partial model discovery", () => {
     },
   );
 
-  test("blocks the missing engine default including text auto-send, without setting another model", async () => {
-    const { onSubmit, textarea, chatId, getRuntime } = setup(
-      "",
-      caps({ defaultModel: MISSING }),
-    );
-    expect(
-      await screen.findByText(/Model discovery is incomplete/),
-    ).toHaveTextContent(MISSING);
-    act(() => {
-      postMessage(
-        setInputValue({ chatId, value: draft, send_immediately: true }),
-      );
-    });
-    expect(textarea).toHaveValue(draft);
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(getRuntime().thread.model).toBe("");
-  });
-
-  test("blocks queue and priority buttons but keeps Stop usable", async () => {
+  test("keeps queue, priority and Stop usable during discovery", async () => {
     const { commands, onSubmit, textarea, user } = setup(MISSING, caps(), {
       streaming: true,
     });
-    await screen.findByText(/Model discovery is incomplete/);
     await user.type(textarea, draft);
     const queue = screen.getByRole("button", { name: "Queue message" });
     const priority = screen.getByRole("button", { name: "Send immediately" });
     const stop = screen.getByRole("button", { name: "Stop generation" });
-    expect(queue).toBeDisabled();
-    expect(priority).toBeDisabled();
-    await user.click(queue);
-    await user.click(priority);
+    expect(queue).toBeEnabled();
+    expect(priority).toBeEnabled();
     expect(onSubmit).not.toHaveBeenCalled();
     expect(stop).toBeEnabled();
     await user.click(stop);
@@ -375,25 +343,11 @@ describe("first Send in a new chat", () => {
             settings_revision: revision,
             incarnation,
           });
-        if (body.type === "user_message_versioned") {
-          const settings = body.settings as {
-            pending_patch: { mutation_id: string };
-          };
+        if (body.type === "user_message")
           return HttpResponse.json(
-            {
-              status: "queued",
-              client_request_id: body.client_request_id,
-              settings_revision: sendRevision,
-              settings: {
-                status: "applied",
-                mutation_id: settings.pending_patch.mutation_id,
-                result_revision: sendRevision,
-                current_revision: sendRevision,
-              },
-            },
+            { status: "queued", client_request_id: body.client_request_id },
             { status: 202 },
           );
-        }
         if (body.type === "set_params_versioned")
           return HttpResponse.json({
             status: "applied",
@@ -423,7 +377,7 @@ describe("first Send in a new chat", () => {
       },
     });
     stores.push(store);
-    store.dispatch(newChatAction({ mode: "agent" }));
+    store.dispatch(newChatAction());
     const chatId = store.getState().chat.current_thread_id;
     const view = render(
       <>
@@ -442,22 +396,15 @@ describe("first Send in a new chat", () => {
     return { ...view, posts, revision, sendRevision, flipRevision, chatId };
   }
 
-  test("shows the lone enabled model and puts it in the first versioned Send", async () => {
-    const { user, posts, revision } = setup("", "", false);
+  test("shows the lone enabled model without putting it in Send", async () => {
+    const { user, posts } = setup("", "", false);
     expect(await screen.findByTitle(READY)).toBeVisible();
     await user.type(screen.getByTestId("chat-form-textarea"), draft);
     await user.click(screen.getByRole("button", { name: "Send message" }));
     await waitFor(() =>
-      expect(posts.map((post) => post.type)).toEqual([
-        "open_chat",
-        "user_message_versioned",
-      ]),
+      expect(posts.map((post) => post.type)).toEqual(["user_message"]),
     );
-    expect(posts[1]).toMatchObject({
-      settings: {
-        pending_patch: { expected_revision: revision, patch: { model: READY } },
-      },
-    });
+    expect(posts[0]).not.toHaveProperty("settings");
   });
 
   test.each([false, true])(
@@ -474,6 +421,9 @@ describe("first Send in a new chat", () => {
         return current;
       };
       expect(await screen.findByTitle(READY)).toBeVisible();
+      const firstPosts = override
+        ? ["open_chat", "set_params_versioned", "user_message"]
+        : ["user_message"];
       if (override) {
         await user.click(
           screen.getByRole("button", { name: /Auto-enrichment ON/ }),
@@ -487,10 +437,11 @@ describe("first Send in a new chat", () => {
       await user.type(screen.getByTestId("chat-form-textarea"), draft);
       await user.click(screen.getByRole("button", { name: "Send message" }));
       await waitFor(() =>
-        expect(runtime().settings_intent?.receipt?.revision).toBe(sendRevision),
+        expect(posts.some((post) => post.type === "user_message")).toBe(true),
       );
-      const firstPosts = ["open_chat", "user_message_versioned"];
-      expect(posts.map((post) => post.type)).toEqual(firstPosts);
+      expect(posts.filter((post) => post.type === "user_message")).toHaveLength(
+        1,
+      );
 
       act(() => {
         store.dispatch(
@@ -515,7 +466,8 @@ describe("first Send in a new chat", () => {
       const message = {
         role: "user" as const,
         message_id: "canonical-first-user-message",
-        client_message_id: posts[1].client_message_id as string,
+        client_message_id: posts.find((post) => post.type === "user_message")
+          ?.client_message_id as string,
         content: `${draft}\n`,
       };
       act(() => {
@@ -534,7 +486,18 @@ describe("first Send in a new chat", () => {
       );
       if (override) {
         expect(runtime().thread.auto_enrichment_enabled).toBe(true);
-        expect(posts.map((post) => post.type)).toEqual(firstPosts);
+        expect(
+          posts
+            .filter((post) => post.type === "set_params_versioned")
+            .every(
+              (post) =>
+                (
+                  post.mutation as {
+                    patch: { auto_enrichment_enabled: boolean };
+                  }
+                ).patch.auto_enrichment_enabled,
+            ),
+        ).toBe(true);
       } else {
         await waitFor(() =>
           expect(runtime().settings_intent?.receipt?.revision).toBe(
@@ -546,7 +509,7 @@ describe("first Send in a new chat", () => {
           ...firstPosts,
           "set_params_versioned",
         ]);
-        const flip = posts[2];
+        const flip = posts[1];
         const mutation = flip.mutation as Record<string, unknown>;
         const uuidV4 =
           /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -564,40 +527,6 @@ describe("first Send in a new chat", () => {
       }
     },
   );
-
-  test("prompts without posting or creating a pending bubble until the user chooses", async () => {
-    const { user, posts, store, chatId } = setup("", "", true);
-    const prompt = await screen.findByText("Choose a model to send.");
-    expect(prompt.closest('[role="status"]')).toBeVisible();
-    const textarea =
-      screen.getByTestId<HTMLTextAreaElement>("chat-form-textarea");
-    await user.type(textarea, draft);
-    const send = screen.getByRole("button", { name: "Send message" });
-    expect(send).toBeDisabled();
-    await user.keyboard("{Enter}");
-    if (!textarea.form) throw new Error("Expected a composer form");
-    fireEvent.submit(textarea.form);
-    await expect(
-      submitChatMessage(store, { chatId, content: draft }),
-    ).rejects.toThrow("Choose a model");
-    expect(posts).toEqual([]);
-    expect(
-      screen.queryByText(draft, { selector: ":not(textarea)" }),
-    ).not.toBeInTheDocument();
-    expect(textarea).toHaveValue(draft);
-    await user.click(screen.getByTitle("Select model"));
-    await user.click(
-      await screen.findByRole("option", { name: new RegExp(READY) }),
-    );
-    expect(prompt).not.toBeInTheDocument();
-    await user.click(send);
-    await waitFor(() =>
-      expect(posts[1]).toMatchObject({
-        type: "user_message_versioned",
-        settings: { pending_patch: { patch: { model: READY } } },
-      }),
-    );
-  });
 
   test.each([
     { name: "valid default", selected: "", saved: "", expected: MISSING },

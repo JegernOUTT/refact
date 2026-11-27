@@ -109,11 +109,10 @@ describe("AgentPulseView parsing", () => {
 describe("AgentPulseContent", () => {
   it("dispatches action commands", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .spyOn(chatCommands, "sendUserMessage")
       .mockResolvedValue({
         status: "queued",
         client_request_id: "fixture",
-        settings_revision: "r0",
       });
     renderPulse(PULSE_OUTPUT);
     const outer = screen.getByTestId("transcript-toggle");
@@ -126,7 +125,6 @@ describe("AgentPulseContent", () => {
         expect.any(String),
         formatAgentActionCommand("pause", "T-29", DEFAULT_PAUSE_REASON),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -141,7 +139,6 @@ describe("AgentPulseContent", () => {
         expect.any(String),
         formatAgentActionCommand("diff", "T-29"),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -164,7 +161,6 @@ describe("AgentPulseContent", () => {
           "Please add the renderer tests",
         ),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -181,7 +177,6 @@ describe("AgentPulseContent", () => {
         expect.any(String),
         formatAgentActionCommand("cancel", "T-29", DEFAULT_CANCEL_REASON),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -271,13 +266,10 @@ describe("AgentPulseView transcript route", () => {
   ])(
     "keeps absent/malformed/failed transport honest: %s",
     (content, failed, waiting, status, pillText) => {
-      const send = vi
-        .spyOn(chatCommands, "sendVersionedUserMessage")
-        .mockResolvedValue({
-          status: "queued",
-          client_request_id: "fixture",
-          settings_revision: "r0",
-        });
+      const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+      });
       renderPulse(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

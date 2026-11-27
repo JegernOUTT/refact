@@ -149,6 +149,27 @@ pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: S
     session.emit(snapshot);
 }
 
+fn reject_unappended_send(session: &mut ChatSession, request_id: &str, error: String) {
+    crate::chat::app_context::release(&session.chat_id, request_id);
+    if session.settings.get_mut().unwrap().sends.receipt(request_id).is_some() {
+        session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
+            request_id: request_id.to_owned(),
+            reason: error.clone(),
+            phase: "before_append".into(),
+            retryable: true,
+        });
+    }
+    reject_guard(session, request_id, error);
+}
+
+fn reject_queued_command(session: &mut ChatSession, request: &CommandRequest, error: String) {
+    if matches!(request.command, ChatCommand::UserMessage { .. }) {
+        reject_unappended_send(session, &request.client_request_id, error);
+    } else {
+        reject_guard(session, &request.client_request_id, error);
+    }
+}
+
 pub(crate) fn prepare_guarded_command(
     session: &mut ChatSession,
     request: &CommandRequest,
@@ -489,11 +510,7 @@ pub(crate) fn apply_live_setparams_patch(
     session: &mut ChatSession,
     patch: &serde_json::Value,
 ) -> (bool, serde_json::Value) {
-    let result = apply_setparams_patch(&mut session.thread, patch);
-    if explicit_auto_compression_cap(patch).is_some() {
-        session.record_explicit_compression_cap_intent();
-    }
-    result
+    apply_setparams_patch(&mut session.thread, patch)
 }
 
 pub fn apply_setparams_patch(
@@ -1637,7 +1654,8 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
                 session.command_queue.remove(index);
                 session.clear_queue_timestamp(&request.client_request_id);
-                reject_guard(&mut session, &request.client_request_id, error);
+                session.settings.get_mut().unwrap().queued.remove(&request.client_request_id);
+                reject_queued_command(&mut session, &request, error);
                 session.emit_queue_update();
                 continue;
             }
@@ -1929,7 +1947,7 @@ async fn process_command_queue_inner(
                 session.queue_notify.notify_waiters();
                 release_settings_preparation(&mut session, &request.client_request_id);
                 guard.active_request_id = None;
-                reject_guard(&mut session, &request.client_request_id, error);
+                reject_queued_command(&mut session, &request, error);
                 drop(session);
                 if let Some(timing) = timing { timing.finish(); }
                 continue;
@@ -1981,7 +1999,7 @@ async fn process_command_queue_inner(
                     || session.runtime.state == SessionState::Error
                 {
                     TurnProgressStage::Failed
-                } else if outcome == command_handlers::QueueCommandOutcome::Continue
+                } else if outcome != command_handlers::QueueCommandOutcome::Finished
                     || matches!(
                         session.runtime.state,
                         SessionState::Paused | SessionState::Interrupted
@@ -1998,7 +2016,7 @@ async fn process_command_queue_inner(
         if !parked {
             if let Some(timing) = timing { timing.finish(); }
         }
-        if outcome == command_handlers::QueueCommandOutcome::Continue {
+        if outcome != command_handlers::QueueCommandOutcome::Finished {
             continue;
         }
 
@@ -2087,23 +2105,17 @@ fn hidden_role_extra(msg: &ChatMessage) -> serde_json::Map<String, serde_json::V
             | refact_chat_api::internal_roles::ERROR_ROLE
     ) {
         msg.extra.clone()
-    } else if msg.role == "assistant" && super::diagnostics::is_ui_only_message(msg) {
-        serde_json::json!({"_ui_only": true})
-            .as_object()
-            .unwrap()
-            .clone()
-    } else if msg.role == "user" {
-        msg.extra
-            .get(refact_chat_api::DELIVERY_EXTRA_KEY)
-            .map(|stamp| {
-                serde_json::Map::from_iter([(
-                    refact_chat_api::DELIVERY_EXTRA_KEY.to_string(),
-                    stamp.clone(),
-                )])
-            })
-            .unwrap_or_default()
     } else {
-        serde_json::Map::new()
+        let mut extra = serde_json::Map::new();
+        if super::diagnostics::is_ui_only_message(msg) {
+            extra.insert("_ui_only".into(), serde_json::Value::Bool(true));
+        }
+        if msg.role == "user" {
+            if let Some(stamp) = msg.extra.get(refact_chat_api::DELIVERY_EXTRA_KEY) {
+                extra.insert(refact_chat_api::DELIVERY_EXTRA_KEY.into(), stamp.clone());
+            }
+        }
+        extra
     }
 }
 
@@ -5711,7 +5723,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn hook_denied_send_appends_no_user_message_and_rejects_its_submission() {
+    async fn hook_denied_send_keeps_visible_text_out_of_model_history() {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -5748,31 +5760,15 @@ mod tests {
         command_handlers::handle_queue_command(app, session_arc.clone(), request).await;
         assert!(marker.is_file(), "hook did not run");
         let session = session_arc.lock().await;
-        assert!(session
-            .messages
-            .iter()
-            .all(|m| m.content.content_text_only() != "denied text"));
-        assert_eq!(
-            session.messages.iter().filter(|m| m.role == "user").count(),
-            1
-        );
-        assert!(session
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .content_text_only()
-            .contains("Message blocked by hook"));
-        let projection = session.submission_projections();
-        assert_eq!(projection.last().unwrap().request_id, "denied");
-        assert_eq!(
-            projection.last().unwrap().state,
-            refact_chat_api::SubmissionState::Rejected
-        );
-        assert_eq!(
-            projection.last().unwrap().reason.as_deref(),
-            Some("hook_denied")
-        );
+        let denied = session.messages.iter().find(|m| m.content.content_text_only() == "denied text").unwrap();
+        assert_eq!(denied.role, "user");
+        assert!(refact_core::chat_types::is_never_model_visible(denied));
+        assert_eq!(session.messages.iter().filter(|m| m.role == "user").count(), 2);
+        assert!(session.messages.last().unwrap().content.content_text_only().contains("Message blocked by hook"));
+        assert!(!session.submission_projections().iter().any(|submission| {
+            submission.request_id == "denied"
+                && submission.state == refact_chat_api::SubmissionState::Rejected
+        }));
         assert!(session.draft_message.is_none());
     }
 

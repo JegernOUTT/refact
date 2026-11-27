@@ -17,7 +17,6 @@ struct Fixture {
     chat_id: String,
     session: Arc<Mutex<ChatSession>>,
     events: broadcast::Receiver<Arc<String>>,
-    revision: refact_chat_api::versioned_settings::SettingsRevision,
 }
 
 impl Fixture {
@@ -29,10 +28,8 @@ impl Fixture {
             .workspace_folders
             .lock()
             .unwrap() = vec![workspace.path().to_path_buf()];
-        instant_settings::install_test_send_caps(&app).await;
         let chat_id = Uuid::new_v4().to_string();
         let live = ChatSession::new(chat_id.clone());
-        let revision = live.settings_revision();
         // Observe admission without running the queued turn or reading a stale trajectory.
         live.queue_processor_running.store(true, Ordering::SeqCst);
         let events = live.event_tx.subscribe();
@@ -48,7 +45,6 @@ impl Fixture {
             chat_id,
             session,
             events,
-            revision,
         }
     }
 
@@ -99,17 +95,17 @@ impl Fixture {
 
     fn user_message(&self, id: &str, ids: &[String]) -> Value {
         json!({
-            "type":"user_message_versioned", "client_request_id":id, "content":"hello",
-            "app_context_ids":ids, "settings":{"revision":self.revision},
+            "type":"user_message", "client_request_id":id, "content":"hello",
+            "app_context_ids":ids,
         })
     }
 
     fn queued(&self) -> Value {
-        json!({"status":"queued", "client_request_id":SEND_ID, "settings_revision":self.revision})
+        json!({"status":"queued", "client_request_id":SEND_ID})
     }
 
     fn duplicate(&self) -> Value {
-        json!({"status":"duplicate", "disposition":"accepted", "client_request_id":SEND_ID, "settings_revision":self.revision})
+        json!({"status":"duplicate", "disposition":"accepted", "client_request_id":SEND_ID})
     }
 
     fn acks(&mut self) -> Vec<(String, bool, Option<Value>)> {
@@ -180,11 +176,6 @@ async fn no_registration_accepts_then_deduplicates_identical_input_only() {
         ]
     );
 }
-
-
-
-
-
 
 #[tokio::test]
 async fn invalid_guard_content_full_and_duplicate_have_no_admission_side_effects() {

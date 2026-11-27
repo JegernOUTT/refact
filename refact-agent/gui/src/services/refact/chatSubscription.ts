@@ -467,7 +467,6 @@ export type EventEnvelope =
       messages: ChatMessage[];
       background_agents: BackgroundAgentSummary[];
       settings_revision?: string;
-      versioned_send_supported?: boolean;
       engine_instance_id?: string;
       snapshot_chunked?: boolean;
       chunk_count?: number;

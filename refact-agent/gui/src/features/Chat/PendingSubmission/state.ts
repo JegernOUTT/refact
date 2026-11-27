@@ -284,8 +284,10 @@ function createScope(
         chatId,
         requestId,
       );
-      if (
-        receipt?.state === "rejected" ||
+      if (receipt?.state === "rejected") {
+        // An admitted submission was rejected by the worker, not by POST.
+        dismiss(id);
+      } else if (
         receipt?.state === "cancelled" ||
         ack?.accepted === false ||
         cancelled
@@ -297,9 +299,7 @@ function createScope(
           receipt?.reason ??
             (ack?.accepted === false
               ? rejectionDetail(ack.result)
-              : receipt?.state === "rejected"
-                ? "The engine rejected this message."
-                : "The queued message was cancelled."),
+              : "The queued message was cancelled."),
         );
       } else if (
         receipt != null ||

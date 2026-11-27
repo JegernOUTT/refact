@@ -12,25 +12,6 @@ pub struct SettingsMutationRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RevisionSendSettings {
-    pub revision: SettingsRevision,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PendingSendSettings {
-    pub pending_patch: SettingsMutationRequest,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SendSettings {
-    Revision(RevisionSendSettings),
-    Pending(PendingSendSettings),
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SendRequest {
     pub client_request_id: String,
     #[serde(default)]
@@ -46,7 +27,6 @@ pub struct SendRequest {
     pub client_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_context_ids: Vec<String>,
-    pub settings: SendSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,18 +46,16 @@ pub struct OpenChatRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum VersionedCommand {
-    UserMessageVersioned(SendRequest),
+pub enum TypedCommand {
+    UserMessage(SendRequest),
     SetParamsVersioned(SetParamsVersionedRequest),
     OpenChat(OpenChatRequest),
 }
 
-pub const LEGACY_SEND_TYPE: &str = "user_message";
-
-pub fn is_versioned_command_type(kind: &str) -> bool {
+pub fn is_typed_command_type(kind: &str) -> bool {
     matches!(
         kind,
-        "user_message_versioned" | "set_params_versioned" | "open_chat"
+        "user_message" | "set_params_versioned" | "open_chat"
     )
 }
 
@@ -285,74 +263,29 @@ mod tests {
     const MUTATION: &str = "12345678-9abc-4def-8abc-123456789abc";
 
     #[test]
-    fn strict_send_decodes_both_settings_forms_and_rejects_unknown_fields() {
-        let revision: VersionedCommand = serde_json::from_value(json!({
-            "type": "user_message_versioned", "client_request_id": "r1", "content": "hi",
-            "settings": {"revision": REV},
-        }))
-        .unwrap();
-        let VersionedCommand::UserMessageVersioned(send) = revision else {
-            panic!("expected send")
-        };
-        assert!(matches!(send.settings, SendSettings::Revision(_)));
-        assert!(!send.priority);
-
-        let pending: VersionedCommand = serde_json::from_value(json!({
-            "type": "user_message_versioned", "client_request_id": "r2", "content": "hi",
-            "priority": true,
-            "settings": {"pending_patch": {"expected_revision": REV, "mutation_id": MUTATION, "patch": {"model": "m"}}},
-        }))
-        .unwrap();
-        let VersionedCommand::UserMessageVersioned(send) = pending else {
-            panic!("expected send")
-        };
-        assert!(send.priority);
-        assert!(matches!(send.settings, SendSettings::Pending(_)));
-
-        for invalid in [
-            json!({"type": "user_message_versioned", "client_request_id": "r", "content": "hi",
-                "settings": {"revision": REV}, "supervision_guard": {}}),
-            json!({"type": "user_message_versioned", "client_request_id": "r", "content": "hi",
-                "settings": {"revision": REV}, "native_approval_guard": {}}),
-            json!({"type": "user_message_versioned", "client_request_id": "r", "content": "hi",
-                "settings": {"revision": REV, "pending_patch": {"expected_revision": REV, "mutation_id": MUTATION, "patch": {}}}}),
-            json!({"type": "user_message_versioned", "client_request_id": "r", "content": "hi"}),
-            json!({"type": "user_message_versioned", "client_request_id": "r", "content": "hi",
-                "settings": {"revision": "1"}}),
-            json!({"type": "user_message", "client_request_id": "r", "content": "hi",
-                "settings": {"revision": REV}}),
-        ] {
-            assert!(
-                serde_json::from_value::<VersionedCommand>(invalid.clone()).is_err(),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
     fn open_chat_and_settings_commands_are_strict() {
-        let open: VersionedCommand = serde_json::from_value(json!({
+        let open: TypedCommand = serde_json::from_value(json!({
             "type": "open_chat", "client_request_id": "o", "seed": {"mode": "agent"},
         }))
         .unwrap();
         assert!(matches!(
             open,
-            VersionedCommand::OpenChat(OpenChatRequest {
+            TypedCommand::OpenChat(OpenChatRequest {
                 seed: Some(_),
                 ..
             })
         ));
-        let set: VersionedCommand = serde_json::from_value(json!({
+        let set: TypedCommand = serde_json::from_value(json!({
             "type": "set_params_versioned", "client_request_id": "s",
             "mutation": {"expected_revision": REV, "mutation_id": MUTATION, "patch": {"temperature": 1}},
         }))
         .unwrap();
-        assert!(matches!(set, VersionedCommand::SetParamsVersioned(_)));
-        assert!(serde_json::from_value::<VersionedCommand>(json!({
+        assert!(matches!(set, TypedCommand::SetParamsVersioned(_)));
+        assert!(serde_json::from_value::<TypedCommand>(json!({
             "type": "open_chat", "client_request_id": "o", "priority": true,
         }))
         .is_err());
-        assert!(serde_json::from_value::<VersionedCommand>(json!({
+        assert!(serde_json::from_value::<TypedCommand>(json!({
             "type": "set_params_versioned", "client_request_id": "s",
             "mutation": {"expected_revision": REV, "mutation_id": MUTATION, "patch": {}, "extra": 1},
         }))

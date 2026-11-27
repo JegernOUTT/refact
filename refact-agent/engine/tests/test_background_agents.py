@@ -78,7 +78,7 @@ async def test_subagent_background_default():
             base_url,
             chat_id,
             {
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": "Call subagent(task='inspect README', expected_result='summary') once and continue.",
             },
         )
@@ -115,7 +115,7 @@ async def test_delegate_background_with_target_files():
             base_url,
             chat_id,
             {
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": (
                     "Call delegate(description='touch frog', prompt='inspect only', "
                     "expected_result='report', target_files=['tests/emergency_frog_situation/frog.py']) once."
@@ -151,7 +151,7 @@ async def test_concurrent_delegates_overlap_warning():
             base_url,
             chat_id,
             {
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": (
                     "Start two delegate calls in parallel with the same "
                     "target_files=['tests/emergency_frog_situation/frog.py'] and report the warning."
@@ -180,7 +180,7 @@ async def test_agent_wait_and_cancel():
             base_url,
             chat_id,
             {
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": (
                     "Start a delegate with target_files=['tests/emergency_frog_situation/frog.py'], "
                     "then call agent_wait(agent_id, timeout_ms=10), then agent_cancel(agent_id)."

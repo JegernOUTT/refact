@@ -13,11 +13,7 @@ export function resolveNewChatModel(
   enabled = enabledChatModels(caps),
 ) {
   for (const candidate of [selected, caps.chat_default_model]) {
-    if (enabled.includes(candidate))
-      return {
-        model: candidate,
-        preselect: selected && selected !== candidate ? candidate : undefined,
-      };
+    if (enabled.includes(candidate)) return { model: candidate };
     const separator = candidate.indexOf("/");
     if (
       separator > 0 &&
@@ -30,7 +26,5 @@ export function resolveNewChatModel(
       return { model: candidate };
     }
   }
-  return enabled.length === 1
-    ? { model: enabled[0], preselect: enabled[0] }
-    : { model: "" };
+  return enabled.length === 1 ? { model: enabled[0] } : { model: "" };
 }

@@ -3,7 +3,7 @@ use crate::buddy::chat_reactions::{maybe_enqueue_chat_reaction, AcceptedUserMess
 use crate::call_validation::ContextFile;
 use crate::chat::browser_context;
 use crate::chat::generation::prepare_session_preamble_and_knowledge;
-use crate::chat::handlers::instant_settings::{verify_session_locked, SETTINGS_BUSY};
+use crate::chat::handlers::instant_settings::{published_caps, verify_session_locked, SendPin};
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, PromptHookCheck, PromptHookView, run_pinned_prompt_hooks};
@@ -14,6 +14,7 @@ use refact_buddy_core::user_action::UserAction;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QueueCommandOutcome {
     Continue,
+    AppendedWithoutDispatch,
     Finished,
 }
 
@@ -58,7 +59,6 @@ pub(super) async fn prepare_user_message_for_test(
 ) -> PreparedUserMessage {
     prepare_user_message(context, content, vec![], vec![], false, None, vec![])
         .await
-        .expect("preparation refused")
         .0
 }
 
@@ -164,7 +164,7 @@ pub(super) async fn handle_queue_command(
         match super::super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session) {
             Ok(guard) => guard,
             Err(error) => {
-                reject_guard(&mut session, &request.client_request_id, error);
+                reject_queued_command(&mut session, &request, error);
                 return QueueCommandOutcome::Continue;
             }
         }
@@ -201,11 +201,16 @@ pub(super) async fn handle_queue_command(
         match super::super::session_runtime::begin_board_operation(&app, &session_arc).await {
             Ok(operation) => operation,
             Err(reason) => {
-                session_arc.lock().await.emit(ChatEvent::Ack {
-                    client_request_id: request.client_request_id,
-                    accepted: false,
-                    result: Some(serde_json::json!({ "error": reason.recovery_message() })),
-                });
+                let mut session = session_arc.lock().await;
+                if matches!(request.command, ChatCommand::UserMessage { .. }) {
+                    reject_unappended_send(&mut session, &request.client_request_id, reason.recovery_message());
+                } else {
+                    session.emit(ChatEvent::Ack {
+                        client_request_id: request.client_request_id,
+                        accepted: false,
+                        result: Some(serde_json::json!({ "error": reason.recovery_message() })),
+                    });
+                }
                 return QueueCommandOutcome::Continue;
             }
         }
@@ -2036,12 +2041,13 @@ async fn handle_browser_context_decision(
     let request_id = &context.request_id;
     let native_guard = context.native_guard.as_ref();
     let root = native_guard_root(&app, native_guard).await;
-    let pending = {
+    let (pending, scope) = {
         let mut session = session_arc.lock().await;
         if !consume_native_guard(&mut session, native_guard, root.as_deref(), &request_id) {
             return QueueCommandOutcome::Continue;
         }
-        browser_decisions::take_matching_browser_message(
+        let scope = SendScope::capture(&session);
+        let pending = browser_decisions::take_matching_browser_message(
             &mut session.pending_browser_message,
             &pending_message_id,
         )
@@ -2050,7 +2056,8 @@ async fn handle_browser_context_decision(
             if let Some(pin) = settings.take_browser(&pending.pending_message_id) {
                 settings.begin_preparation(request_id, pin);
             }
-        })
+        });
+        (pending, scope)
     };
     let pending = match pending {
         Ok(pending) => pending,
@@ -2086,14 +2093,10 @@ async fn handle_browser_context_decision(
         None
     };
 
-    let (input, deferred) = {
+    let caps = published_caps(&app.gcx).await;
+    let timing = {
         let mut session = session_arc.lock().await;
-        let pin = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .preparing_pin(request_id)
-            .cloned();
+        let pin = session.settings.get_mut().unwrap().preparing_pin(request_id).cloned();
         let Some(pin) = pin else {
             reject_guard(
                 &mut session,
@@ -2109,15 +2112,16 @@ async fn handle_browser_context_decision(
             );
             return QueueCommandOutcome::Continue;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, true).await;
+        let (mut session, verified) = verify_preparing_send(context, session, &scope, &pin).await;
         if let Err(reason) = verified {
-            session.settings.get_mut().unwrap().take_preparing(request_id);
-            pin.reject(&mut session, reason, "before_append");
-            reject_guard(&mut session, request_id, "Browser decision was not applied because chat settings changed".into());
+            reject_unappended_send(&mut session, &pin.request_id, reason.into());
+            reject_guard(&mut session, request_id, format!("Browser decision was not applied: {reason}"));
             session.mark_persisted_runtime_changed();
             session.set_runtime_state(SessionState::Idle, None);
             return QueueCommandOutcome::Continue;
         }
+        let mut pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
+        pin.refresh_before_preparation(&session, caps);
         let prompt = user_message_with_client_message_id(
             parse_content_with_attachments(&pending.content, &pending.attachments),
             pending.client_message_id.clone(),
@@ -2161,44 +2165,10 @@ async fn handle_browser_context_decision(
             input.push(files);
         }
         input.push(prompt);
-        (normalized_input(input), deferred)
-    };
-
-    let timing = {
-        let mut session = session_arc.lock().await;
-        let Some(pin) = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .take_preparing(request_id)
-        else {
-            reject_guard(
-                &mut session,
-                request_id,
-                "Send was not admitted by the engine".into(),
-            );
-            return QueueCommandOutcome::Continue;
-        };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, true).await;
-        if let Err(reason) = verified {
-            pin.reject(&mut session, reason, "before_append");
-            reject_guard(
-                &mut session,
-                request_id,
-                "Browser decision was not applied because chat settings changed".into(),
-            );
-            session.set_runtime_state(SessionState::Idle, None);
-            return QueueCommandOutcome::Continue;
-        }
-        if session.runtime.recovery.is_some() {
-            session.archive_recovery();
-            session.update_recovery(None);
-        }
-        session.recovery_budget = None;
         for message in deferred {
             session.add_message(message);
         }
-        for message in input {
+        for message in normalized_input(input) {
             session.append_admitted_input(message);
         }
         if pending.suppress_auto_enrichment && pending.context_files.is_empty() {
@@ -2317,11 +2287,9 @@ pub(super) struct PreparedUserMessage {
 }
 
 struct BrowserPreparation {
-    pin: crate::chat::handlers::instant_settings::SendPin,
-    execution: Arc<AtomicBool>,
+    pin: SendPin,
+    scope: SendScope,
     turn_id: Option<u32>,
-    incarnation: refact_chat_api::versioned_settings::SettingsIncarnation,
-    source: (Option<refact_chat_api::TaskMeta>, bool, Option<String>, Option<String>),
 }
 
 async fn handle_user_message(
@@ -2333,45 +2301,24 @@ async fn handle_user_message(
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
 ) -> QueueCommandOutcome {
-    let is_companion = {
+    let (pin, scope, is_companion, chat_id) = {
         let mut session = context.session_arc.lock().await;
-        let pin = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .take_preparing(&context.request_id);
-        let Some(mut pin) = pin else {
-            crate::chat::app_context::release(&session.chat_id, &context.request_id);
-            reject_guard(
-                &mut session,
-                &context.request_id,
-                "Send was not admitted by the engine".into(),
-            );
+        let pin = session.settings.get_mut().unwrap().preparing_pin(&context.request_id).cloned();
+        let Some(pin) = pin else {
+            reject_unappended_send(&mut session, &context.request_id, "Send is no longer active; retry".into());
             return QueueCommandOutcome::Continue;
         };
-        let is_companion = crate::buddy::companion::is_companion(&session.thread);
-        if is_companion {
-            pin.settings.compression_cap = session.compression_cap_fence();
-        }
-        let (mut session, verified) =
-            verify_session_locked(&context.app, &context.session_arc, session, &pin, is_companion).await;
-        if let Err(reason) = verified {
-            crate::chat::app_context::release(&session.chat_id, &context.request_id);
-            pin.reject(&mut session, reason, "before_append");
-            return QueueCommandOutcome::Continue;
-        }
-        session
-            .settings
-            .get_mut()
-            .unwrap()
-            .begin_preparation(&context.request_id, pin);
-        is_companion
+        let scope = SendScope::capture(&session);
+        (
+            pin,
+            scope,
+            crate::buddy::companion::is_companion(&session.thread),
+            session.chat_id.clone(),
+        )
     };
-    let chat_id = context.session_arc.lock().await.chat_id.clone();
     if is_companion {
         if !attachments.is_empty() || !context_files.is_empty() || !app_context_ids.is_empty() {
-            crate::chat::app_context::release(&chat_id, &context.request_id);
-            reject_guard(
+            reject_unappended_send(
                 &mut *context.session_arc.lock().await,
                 &context.request_id,
                 "Companion questions must be text-only".into(),
@@ -2379,7 +2326,7 @@ async fn handle_user_message(
             return QueueCommandOutcome::Continue;
         }
         let Some(text) = content.as_str() else {
-            reject_guard(
+            reject_unappended_send(
                 &mut *context.session_arc.lock().await,
                 &context.request_id,
                 "Companion questions must be text-only".into(),
@@ -2408,7 +2355,7 @@ async fn handle_user_message(
         )
         .await
         {
-            reject_guard(
+            reject_unappended_send(
                 &mut *context.session_arc.lock().await,
                 &context.request_id,
                 error,
@@ -2422,21 +2369,30 @@ async fn handle_user_message(
                 && serde_json::to_value(&session.thread).ok() == serde_json::to_value(&thread).ok()
         };
         {
-            let mut session = context.session_arc.lock().await;
-            let Some(pin) = session.settings.get_mut().unwrap().take_preparing(&context.request_id) else {
-                reject_guard(&mut session, &context.request_id, "Send was not admitted by the engine".into());
-                return QueueCommandOutcome::Continue;
-            };
-            let (mut session, verified) = verify_session_locked(&context.app, &context.session_arc, session, &pin, true).await;
+            let session = context.session_arc.lock().await;
+            let (mut session, verified) = verify_preparing_send(context, session, &scope, &pin).await;
             if !companion_unchanged(&session) {
-                reject_guard(&mut session, &context.request_id, "Companion changed while preparing the question; retry".into());
+                reject_unappended_send(&mut session, &context.request_id, "Companion changed while preparing the question; retry".into());
                 return QueueCommandOutcome::Continue;
             }
             if let Err(reason) = verified {
-                pin.reject(&mut session, reason, "before_append");
+                reject_unappended_send(&mut session, &context.request_id, reason.into());
                 return QueueCommandOutcome::Continue;
             }
             session.append_admitted_input(message);
+            crate::chat::request_timing::mark(crate::chat::request_timing::Stage::UserAppend);
+        }
+        maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
+        let caps = published_caps(&context.app.gcx).await;
+        {
+            let session = context.session_arc.lock().await;
+            let (mut session, verified) = verify_preparing_send(context, session, &scope, &pin).await;
+            if let Err(reason) = verified {
+                report_appended_send_failure(&mut session, reason);
+                return QueueCommandOutcome::AppendedWithoutDispatch;
+            }
+            let mut pin = session.settings.get_mut().unwrap().take_preparing(&context.request_id).unwrap();
+            pin.refresh_before_preparation(&session, caps);
             session.attach_send_dispatch(pin);
             session.live_diagnostics.accept(std::time::Instant::now());
         }
@@ -2445,33 +2401,101 @@ async fn handle_user_message(
         return QueueCommandOutcome::Finished;
     }
     if let Some(reason) = crate::agents::seal::seal_reason(&context.app, &chat_id).await {
-        crate::chat::app_context::release(&chat_id, &context.request_id);
         let mut session = context.session_arc.lock().await;
-        reject_guard(&mut session, &context.request_id, reason.message());
+        reject_unappended_send(&mut session, &context.request_id, reason.message());
         return QueueCommandOutcome::Continue;
     }
-    let prepared = Box::pin(prepare_user_message(
-        context,
-        content,
-        attachments,
-        context_files,
-        suppress_auto_enrichment,
-        client_message_id,
-        app_context_ids,
-    ))
-    .await;
-    let Some((prepared, browser_preparation)) = prepared else {
-        crate::chat::app_context::release(&chat_id, &context.request_id);
-        return QueueCommandOutcome::Continue;
+    let appended = {
+        let session = context.session_arc.lock().await;
+        let (mut session, verified) = verify_preparing_send(context, session, &scope, &pin).await;
+        if let Err(reason) = verified {
+            reject_unappended_send(&mut session, &context.request_id, reason.into());
+            return QueueCommandOutcome::Continue;
+        }
+        if session.thread.browser_meta.is_none() && !needs_explicit_prompt_expansion(&content) {
+            let app_messages = match crate::chat::app_context::messages_for(&chat_id, &context.request_id, &app_context_ids) {
+                Ok(messages) => messages,
+                Err(reason) => {
+                    reject_unappended_send(&mut session, &context.request_id, reason);
+                    return QueueCommandOutcome::Continue;
+                }
+            };
+            let parsed = parse_content_with_attachments(&content, &attachments);
+            let input = user_context_batch(
+                parsed.clone(),
+                client_message_id.clone(),
+                &context_files,
+                app_messages,
+            );
+            let quarantined = context.app.gcx.hooks_config.enabled;
+            let batch = append_user_context_batch(&mut session, input, quarantined);
+            crate::chat::app_context::commit(&session.chat_id, &context.request_id);
+            Some((batch, parsed))
+        } else {
+            None
+        }
     };
-    if !prepared.app_context_ids.is_empty()
+    if appended.is_some() {
+        maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
+    }
+    if let Err(reason) = Box::pin(run_send_prompt_hooks(context, &scope, &pin, &content)).await {
+        let mut session = context.session_arc.lock().await;
+        let cancelled = pin.hook_cancellation.is_cancelled() || session.user_interrupt_flag.load(Ordering::Acquire);
+        if appended.is_none() {
+            if cancelled {
+                session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                    request_id: context.request_id.clone(), reason: "send_interrupted".into(),
+                });
+            } else {
+                reject_unappended_send(&mut session, &context.request_id, format!("Message blocked by hook: {reason}"));
+            }
+        }
+        if !cancelled && !session.closed {
+            report_appended_send_failure(&mut session, &format!("Message blocked by hook: {reason}"));
+        }
+        return if appended.is_some() { QueueCommandOutcome::AppendedWithoutDispatch } else { QueueCommandOutcome::Continue };
+    }
+    let (prepared, browser_preparation) = if appended.is_some() {
+        (
+            PreparedUserMessage {
+                content,
+                attachments,
+                context_files,
+                suppress_auto_enrichment,
+                client_message_id,
+                app_context_ids,
+                skill_activation_name: None,
+                skill_context_msg: None,
+                browser_chat_id: chat_id.clone(),
+                browser_ctx_result: None,
+            },
+            None,
+        )
+    } else {
+        let session = context.session_arc.lock().await;
+        let (mut session, verified) = verify_preparing_send(context, session, &scope, &pin).await;
+        if let Err(reason) = verified {
+            reject_unappended_send(&mut session, &context.request_id, reason.into());
+            return QueueCommandOutcome::Continue;
+        }
+        drop(session);
+        Box::pin(prepare_user_message(
+            context,
+            content,
+            attachments,
+            context_files,
+            suppress_auto_enrichment,
+            client_message_id,
+            app_context_ids,
+        )).await
+    };
+    if appended.is_none() && !prepared.app_context_ids.is_empty()
         && prepared
             .browser_ctx_result
             .as_ref()
             .is_some_and(|(_, oversized)| *oversized)
     {
-        crate::chat::app_context::release(&chat_id, &context.request_id);
-        reject_guard(
+        reject_unappended_send(
             &mut *context.session_arc.lock().await,
             &context.request_id,
             "App context cannot be sent while browser context is oversized; detach browser context and resend".into(),
@@ -2489,21 +2513,169 @@ async fn handle_user_message(
     }
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
-    if !Box::pin(add_user_messages(context, prepared)).await {
-        return QueueCommandOutcome::Continue;
+    if !Box::pin(finish_user_message(context, prepared, &scope, appended.as_ref())).await {
+        return if appended.is_some() { QueueCommandOutcome::AppendedWithoutDispatch } else { QueueCommandOutcome::Continue };
     }
     context.release_board_operation().await;
     prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
     if aborted_before_start_generation(&session_arc).await {
-        return QueueCommandOutcome::Continue;
+        return QueueCommandOutcome::AppendedWithoutDispatch;
     }
     start_generation(app, session_arc).await;
     QueueCommandOutcome::Finished
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    static PROMPT_HOOK_PREFLIGHT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+/// Identity and execution ownership, not a fence on ordinary reply settings.
+struct SendScope {
+    owner: (Option<refact_chat_api::TaskMeta>, bool, Option<String>, Option<String>),
+    project: Option<std::path::PathBuf>,
+    worktree: Option<WorktreeMeta>,
+    execution: Arc<AtomicBool>,
+    incarnation: refact_chat_api::versioned_settings::SettingsIncarnation,
+}
+
+impl SendScope {
+    fn capture(session: &ChatSession) -> Self {
+        Self {
+            owner: crate::chat::handlers::send_owner_scope(session),
+            project: session.work_project_root.clone(),
+            worktree: session.thread.worktree.clone(),
+            execution: session.execution_abort.clone(),
+            incarnation: session.settings_revision().incarnation(),
+        }
+    }
+
+    fn check(&self, app: &AppState, session: &ChatSession, pin: &SendPin) -> Result<(), &'static str> {
+        if pin.hook_cancellation.is_cancelled()
+            || !Arc::ptr_eq(&session.execution_abort, &self.execution)
+            || session.abort_flag.load(Ordering::Acquire)
+            || session.user_interrupt_flag.load(Ordering::Acquire)
+        {
+            return Err("Send was interrupted");
+        }
+        let worktree_key = |w: &WorktreeMeta| (w.id.clone(), w.root.clone(), w.source_workspace_root.clone());
+        if session.runner_lease.is_some()
+            || session.runtime.interruption.is_some()
+            || self.incarnation != session.settings_revision().incarnation()
+            || pin.revision.incarnation() != self.incarnation
+            || self.owner != crate::chat::handlers::send_owner_scope(session)
+            || self.project != session.work_project_root
+            || self.worktree.as_ref().map(worktree_key) != session.thread.worktree.as_ref().map(worktree_key)
+            || super::super::session_runtime::reserved_for_delete(&app.chat.sessions, &session.chat_id)
+        {
+            return Err("Conversation ownership or workspace changed while preparing Send; retry");
+        }
+        Ok(())
+    }
+}
+
+async fn verify_preparing_send<'a>(
+    context: &'a QueueCommandContext,
+    session: tokio::sync::MutexGuard<'a, ChatSession>,
+    scope: &SendScope,
+    pin: &SendPin,
+) -> (tokio::sync::MutexGuard<'a, ChatSession>, Result<(), &'static str>) {
+    let (session, verified) = verify_session_locked(&context.app, &context.session_arc, session, pin, false).await;
+    let verified = verified.map_err(|reason| match reason {
+        "scope_changed" | "settings_incarnation_changed" => "Conversation changed while preparing Send; retry",
+        "engine_stopping" => "Engine is stopping",
+        "settings_busy" => "Conversation is busy; retry shortly",
+        "send_interrupted" => "Send was interrupted",
+        other => other,
+    }).and_then(|_| scope.check(&context.app, &session, pin)).and_then(|_| {
+        session.settings.lock().unwrap().preparing_pin(&context.request_id)
+            .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
+            .then_some(())
+            .ok_or("Send is no longer active; retry")
+    });
+    (session, verified)
+}
+
+fn report_appended_send_failure(session: &mut ChatSession, reason: &str) {
+    if let Some(id) = session.turn_progress().map(|p| p.turn_id.get()) {
+        session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Blocked);
+    }
+    session.append_error_message_deduped(reason);
+    let event = session.runtime_update_event(
+        types::SessionState::Error,
+        Some(reason.to_owned()),
+        false,
+        session.compression_phase,
+        session.compression_reason,
+    );
+    session.emit(event);
+    session.set_runtime_state(types::SessionState::Idle, None);
+}
+
+fn needs_explicit_prompt_expansion(content: &serde_json::Value) -> bool {
+    content.as_str().is_some_and(|text| {
+        text.split_whitespace().any(|word| {
+            word.len() > 1 && (word.starts_with('/') || word.starts_with('@'))
+        })
+    })
+}
+
+async fn run_send_prompt_hooks(
+    context: &QueueCommandContext,
+    scope: &SendScope,
+    pin: &SendPin,
+    content: &serde_json::Value,
+) -> Result<(), String> {
+    let app = &context.app;
+    if !app.gcx.hooks_config.enabled {
+        return Ok(());
+    }
+    let session_arc = &context.session_arc;
+    let (chat_id, turn_id, trajectory_version) = {
+        let session = session_arc.lock().await;
+        (
+            session.chat_id.clone(),
+            session.turn_progress().map(|p| p.turn_id.get()),
+            session.trajectory_version,
+        )
+    };
+    let view = PromptHookView::capture(
+        app,
+        scope.project.clone(),
+        scope.worktree.as_ref().map(|w| (w.root.clone(), w.source_workspace_root.clone())),
+        pin.hook_cancellation.clone(),
+    ).await.map_err(str::to_owned)?;
+    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookSnapshot);
+    if !view.has_hooks() {
+        return Ok(());
+    }
+    let prompt_text = match content {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let payload = HookPayload::new(&HookEvent::UserPromptSubmit, chat_id, view.project_dir().to_owned())
+        .with_user_prompt(prompt_text);
+    let verdict = run_pinned_prompt_hooks(app.clone(), view, payload, async {
+        if let Some(id) = turn_id {
+            session_arc.lock().await.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
+        }
+    }, || async {
+        let current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
+        let sessions = app.chat.sessions.try_read().map_err(|_| PromptHookCheck::Busy)?;
+        if scope.check(app, &current, pin).is_err()
+            || current.trajectory_version != trajectory_version
+            || !crate::chat::handlers::instant_settings::admission_scope_open(&current)
+            || !current.settings.lock().unwrap().preparing_pin(&context.request_id).is_some_and(|candidate| {
+                Arc::ptr_eq(&candidate.compression_cap, &pin.compression_cap)
+            })
+            || !sessions.get(&current.chat_id).is_some_and(|active| Arc::ptr_eq(active, session_arc))
+        {
+            return Err(PromptHookCheck::Stale);
+        }
+        Ok((current, sessions))
+    }).await;
+    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookVerdict);
+    match verdict {
+        Ok(ControlVerdict::Allow) => Ok(()),
+        Ok(ControlVerdict::Deny(reason)) => Err(reason),
+        Ok(ControlVerdict::Rewrite(_)) => Err("Prompt hooks cannot rewrite the submitted message".into()),
+        Err(reason) => Err(reason.message().into()),
+    }
 }
 
 async fn prepare_user_message(
@@ -2514,218 +2686,9 @@ async fn prepare_user_message(
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-) -> Option<(PreparedUserMessage, Option<BrowserPreparation>)> {
+) -> (PreparedUserMessage, Option<BrowserPreparation>) {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0).await;
-    let caps = match caps {
-        Ok(caps) => {
-            let cache = app.gcx.caps_state.read().await;
-            let stamp = app.gcx.caps_config_probe.lock().unwrap();
-            match (&cache.caps, &*stamp) {
-                (Some(current), Some(stamp)) if Arc::ptr_eq(current, &caps) => {
-                    Ok((caps, stamp.generation))
-                }
-                _ => Err(crate::custom_error::ScratchError::new(
-                    hyper::StatusCode::SERVICE_UNAVAILABLE,
-                    "Model configuration changed while resolving capabilities; retry shortly".into(),
-                )),
-            }
-        }
-        Err(error) => Err(error),
-    };
-    let (pin, project, worktree, execution, trajectory_version) = {
-        let mut session = session_arc.lock().await;
-        let Some(pin) = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .preparing_pin(&context.request_id)
-            .cloned()
-        else {
-            return None;
-        };
-        let (mut session, verified) =
-            verify_session_locked(&app, &session_arc, session, &pin, false).await;
-        if let Err(reason) = verified {
-            pin.reject(&mut session, reason, "before_context");
-            return None;
-        }
-        let settings = session.settings.get_mut().unwrap();
-        let mut pin = settings.take_preparing(&context.request_id)?;
-        pin.refresh_before_preparation(&session, caps);
-        session.settings.get_mut().unwrap().begin_preparation(&context.request_id, pin.clone());
-        (
-            pin,
-            session.work_project_root.clone(),
-            session.thread.worktree.clone(),
-            session.execution_abort.clone(),
-            session.trajectory_version,
-        )
-    };
-    let view = match PromptHookView::capture(
-        &app,
-        project.clone(),
-        worktree
-            .as_ref()
-            .map(|w| (w.root.clone(), w.source_workspace_root.clone())),
-        pin.hook_cancellation.clone(),
-    )
-    .await
-    {
-        Ok(view) => view,
-        Err(reason) => {
-            let mut session = session_arc.lock().await;
-            if pin.hook_cancellation.is_cancelled() {
-                session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
-                    request_id: context.request_id.clone(),
-                    reason: "send_interrupted".into(),
-                });
-            } else {
-                pin.reject(&mut session, reason, "preparation");
-            }
-            return None;
-        }
-    };
-    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookSnapshot);
-    let (browser_chat_id, turn_id) = {
-        let session = session_arc.lock().await;
-        (
-            session.chat_id.clone(),
-            session.turn_progress().map(|p| p.turn_id.get()),
-        )
-    };
-    let prompt_text = match &content {
-        serde_json::Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    };
-    let prompt_payload = HookPayload::new(
-        &HookEvent::UserPromptSubmit,
-        browser_chat_id.clone(),
-        view.project_dir().to_owned(),
-    )
-    .with_user_prompt(prompt_text);
-    let on_hook_start = async {
-        if let Some(id) = turn_id {
-            session_arc
-                .lock()
-                .await
-                .advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
-        }
-    };
-    #[cfg(test)]
-    if let Ok((entered, release, _)) = PROMPT_HOOK_PREFLIGHT_GATE.try_with(Clone::clone) {
-        entered.notify_one();
-        release.notified().await;
-    }
-    // History can advance while an empty hook view is being prepared. Only a hook
-    // that may run is bound to the prompt's captured history version.
-    let has_hooks = view.has_hooks();
-    let args = (
-        &app,
-        &session_arc,
-        &project,
-        &worktree,
-        &execution,
-        &pin,
-        context.request_id.as_str(),
-    );
-    let prompt_verdict = run_pinned_prompt_hooks(
-        app.clone(),
-        view,
-        prompt_payload,
-        on_hook_start,
-        move || async move {
-            let (app, session_arc, project, worktree, execution, pin, request_id) = args;
-            #[cfg(test)]
-            let _ = PROMPT_HOOK_PREFLIGHT_GATE.try_with(|(_, _, attempted)| attempted.notify_one());
-            let current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
-            let sessions = app.chat.sessions.try_read().map_err(|_| PromptHookCheck::Busy)?;
-            if current.work_project_root != *project
-                || current.thread.worktree.as_ref().map(|w| (&w.id, &w.root, &w.source_workspace_root))
-                    != worktree.as_ref().map(|w| (&w.id, &w.root, &w.source_workspace_root))
-                || (has_hooks && current.trajectory_version != trajectory_version)
-                || !Arc::ptr_eq(&current.execution_abort, execution)
-                || current.closed
-                || !current.settings.lock().unwrap().preparing_pin(request_id).is_some_and(|candidate| {
-                    Arc::ptr_eq(&candidate.compression_cap, &pin.compression_cap)
-                })
-                || !sessions.get(&current.chat_id).is_some_and(|active| Arc::ptr_eq(active, session_arc))
-            {
-                return Err(PromptHookCheck::Stale);
-            }
-            if !crate::chat::handlers::instant_settings::admission_scope_open(&current) {
-                return Err(PromptHookCheck::Stale);
-            }
-            Ok((current, sessions))
-        },
-    )
-    .await;
-    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookVerdict);
-    let denial = match prompt_verdict {
-        Ok(ControlVerdict::Allow) => None,
-        Ok(ControlVerdict::Deny(reason)) => Some(reason),
-        Ok(ControlVerdict::Rewrite(_)) => Some("Prompt hooks cannot rewrite the submitted message".into()),
-        Err(PromptHookCheck::Stale) => Some(PromptHookCheck::Stale.message().into()),
-        Err(refusal) => {
-            let mut session = session_arc.lock().await;
-            match refusal {
-                PromptHookCheck::Cancelled => session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
-                    request_id: context.request_id.clone(), reason: "send_interrupted".into(),
-                }),
-                PromptHookCheck::Busy => pin.reject(&mut session, SETTINGS_BUSY, "preparation"),
-                PromptHookCheck::Settings(reason) => pin.reject(&mut session, reason, "preparation"),
-                PromptHookCheck::Stale => unreachable!(),
-            };
-            return None;
-        }
-    };
-    if let Some(reason) = denial {
-        let mut session = session_arc.lock().await;
-        if pin.hook_cancellation.is_cancelled() {
-            session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
-                request_id: context.request_id.clone(),
-                reason: "send_interrupted".into(),
-            });
-            return None;
-        }
-        if let Some(id) = turn_id {
-            session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Blocked);
-        }
-        session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
-            request_id: context.request_id.clone(),
-            reason: "hook_denied".into(),
-            phase: "preparation".into(),
-            retryable: false,
-        });
-        let compression_phase = session.compression_phase;
-        let compression_reason = session.compression_reason;
-        session.append_error_message_deduped(&format!("Message blocked by hook: {}", reason));
-        let event = session.runtime_update_event(
-            types::SessionState::Error,
-            Some(format!("Message blocked by hook: {}", reason)),
-            false,
-            compression_phase,
-            compression_reason,
-        );
-        session.emit(event);
-        session.set_runtime_state(types::SessionState::Idle, None);
-        return None;
-    }
-
-    {
-        let session = session_arc.lock().await;
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
-        if let Err(reason) = verified {
-            pin.reject(&mut session, reason, "before_context");
-            return None;
-        }
-        if !Arc::ptr_eq(&session.execution_abort, &execution)
-            || pin.hook_cancellation.is_cancelled()
-        {
-            return None;
-        }
-    }
     let mut skill_activation_info = None;
     if let Some(text) = content.as_str() {
         match expand_slash_command(app.clone(), text).await {
@@ -2787,18 +2750,19 @@ async fn prepare_user_message(
         let bm = session.thread.browser_meta.as_ref();
         let has_browser_meta = bm.is_some();
         let attach = bm.is_some_and(|m| m.attach_screenshot_on_send);
+        let turn_id = session.turn_progress().map(|p| p.turn_id.get());
         if let Some(id) = turn_id.filter(|_| has_browser_meta) {
             session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::ExplicitContext);
         }
-        let browser_preparation = has_browser_meta.then(|| BrowserPreparation {
+        let pin = session.settings.get_mut().unwrap().preparing_pin(&context.request_id).cloned();
+        let browser_preparation = pin.filter(|_| has_browser_meta).map(|pin| BrowserPreparation {
             pin,
-            execution,
+            scope: SendScope::capture(&session),
             turn_id,
-            incarnation: session.settings_revision().incarnation(),
-            source: crate::chat::handlers::send_owner_scope(&session),
         });
         (has_browser_meta, attach, browser_preparation)
     };
+    let browser_chat_id = session_arc.lock().await.chat_id.clone();
 
     let browser_ctx_result = prepare_browser_context(
         &app,
@@ -2820,7 +2784,7 @@ async fn prepare_user_message(
         browser_chat_id,
         browser_ctx_result,
     };
-    Some((prepared, browser_preparation))
+    (prepared, browser_preparation)
 }
 
 #[cfg(test)]
@@ -2932,8 +2896,14 @@ async fn handle_oversized_browser_context(
                     pending_message_id: pending_message_id.clone(),
                 };
                 park_browser_decision(context, preparation, pending, event).await;
+                return false;
             }
         }
+        reject_unappended_send(
+            &mut *context.session_arc.lock().await,
+            &context.request_id,
+            "Browser context changed before it could be reviewed; retry".into(),
+        );
         return false;
     }
     true
@@ -2945,52 +2915,21 @@ async fn park_browser_decision(
     pending: PendingBrowserMessage,
     event: ChatEvent,
 ) {
-    let app = &context.app;
-    let session_arc = &context.session_arc;
     let request_id = &context.request_id;
-    let pin = &preparation.pin;
-    let session = session_arc.lock().await;
-    let owns_preparation = |session: &ChatSession| {
-        let progress = session.turn_progress();
-        !session.closed
-            && Arc::ptr_eq(&session.execution_abort, &preparation.execution)
-            && !preparation.execution.load(Ordering::Acquire)
-            && !session.abort_flag.load(Ordering::Acquire)
-            && !session.user_interrupt_flag.load(Ordering::Acquire)
-            && !pin.hook_cancellation.is_cancelled()
-            && progress.map(|progress| progress.turn_id.get()) == preparation.turn_id
-            && progress.is_none_or(|progress| !progress.stage.is_terminal())
-            && session.settings_revision().incarnation() == preparation.incarnation
-            && preparation.source == crate::chat::handlers::send_owner_scope(session)
-            && !super::super::session_runtime::reserved_for_delete(
-                &app.chat.sessions,
-                &session.chat_id,
-            )
-            && session
-                .settings
-                .lock()
-                .unwrap()
-                .preparing_pin(request_id)
-                .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
-    };
-    let (mut session, verified) = verify_session_locked(app, session_arc, session, pin, true).await;
-    let verify = owns_preparation(&session).then_some(verified);
-    let live = app.chat.sessions.try_read().ok();
-    let still_owns = live.as_ref().is_some_and(|live| {
-        live.get(&session.chat_id)
-            .is_some_and(|owner| Arc::ptr_eq(owner, session_arc))
-    }) && owns_preparation(&session);
-    match verify.filter(|_| still_owns) {
-        None => return,
-        Some(Err(reason)) => {
-            pin.reject(&mut session, reason, "before_append");
-            return;
-        }
-        Some(Ok(())) => {}
-    }
-    let Some(pin) = session.settings.get_mut().unwrap().take_preparing(request_id) else {
+    let session = context.session_arc.lock().await;
+    let (mut session, verified) = verify_preparing_send(context, session, &preparation.scope, &preparation.pin).await;
+    if let Err(reason) = verified {
+        reject_unappended_send(&mut session, request_id, reason.into());
         return;
-    };
+    }
+    let progress = session.turn_progress();
+    if progress.map(|progress| progress.turn_id.get()) != preparation.turn_id
+        || progress.is_some_and(|progress| progress.stage.is_terminal())
+    {
+        reject_unappended_send(&mut session, request_id, "Browser context no longer belongs to this Send; retry".into());
+        return;
+    }
+    let pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
     if let Some(old) = session.pending_browser_message.take() {
         if let Some(old_pin) = session.settings.get_mut().unwrap().take_browser(&old.pending_message_id) {
             session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
@@ -3028,7 +2967,94 @@ fn normalized_input(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     messages
 }
 
+fn user_context_batch(
+    content: ChatContent,
+    client_message_id: Option<String>,
+    context_files: &[serde_json::Value],
+    app_context: Vec<ChatMessage>,
+) -> Vec<ChatMessage> {
+    let mut input = Vec::new();
+    if let Some(files) = manual_context_files_message(context_files) {
+        input.push(files);
+    }
+    let mut user_message = user_message_with_client_message_id(content, client_message_id);
+    for message in app_context {
+        if let Ok(records) = refact_privacy::records_from_messages(std::slice::from_ref(&message)) {
+            crate::privacy::records::merge_records(
+                &mut user_message,
+                records.into_iter().map(|(_, record)| record),
+            );
+        }
+        input.push(message);
+    }
+    input.push(user_message);
+    input
+}
+
+struct AppendedUserContext {
+    ids: Vec<String>,
+    quarantined: bool,
+}
+
+fn append_user_context_batch(
+    session: &mut ChatSession,
+    input: Vec<ChatMessage>,
+    quarantined: bool,
+) -> AppendedUserContext {
+    let mut ids = Vec::with_capacity(input.len());
+    for mut message in normalized_input(input) {
+        if quarantined {
+            message.extra.insert("_ui_only".into(), serde_json::Value::Bool(true));
+        }
+        ids.push(message.message_id.clone());
+        session.append_admitted_input(message);
+    }
+    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::UserAppend);
+    AppendedUserContext { ids, quarantined }
+}
+
+fn release_appended_user_context(
+    session: &mut ChatSession,
+    batch: &AppendedUserContext,
+    content: &ChatContent,
+) -> bool {
+    let Some(user_id) = batch.ids.last() else { return false; };
+    if !session.messages.iter().any(|message| message.message_id == *user_id && message.content == *content) {
+        return false;
+    }
+    if !batch.quarantined {
+        return true;
+    }
+    let Ok(start) = refact_core::active_context::active_context_mutable_start(&session.messages) else { return false; };
+    let Some(indices) = batch.ids.iter().map(|id| {
+        session.messages.iter().enumerate().skip(start).find_map(|(index, message)| {
+            (message.message_id == *id && crate::chat::diagnostics::is_ui_only_message(message)).then_some(index)
+        })
+    }).collect::<Option<Vec<_>>>() else { return false; };
+    for index in indices {
+        session.messages[index].extra.remove("_ui_only");
+        session.refresh_persistence_message(index);
+        let message = session.messages[index].clone();
+        session.emit(ChatEvent::MessageUpdated { message_id: message.message_id.clone(), message });
+    }
+    session.invalidate_instant_enrichment();
+    session.increment_version();
+    session.touch();
+    true
+}
+
+#[cfg(test)]
 async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUserMessage) -> bool {
+    let scope = SendScope::capture(&*context.session_arc.lock().await);
+    finish_user_message(context, prepared, &scope, None).await
+}
+
+async fn finish_user_message(
+    context: &QueueCommandContext,
+    prepared: PreparedUserMessage,
+    scope: &SendScope,
+    appended: Option<&(AppendedUserContext, ChatContent)>,
+) -> bool {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let PreparedUserMessage {
@@ -3044,48 +3070,53 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
         browser_ctx_result,
     } = prepared;
     let request_id = &context.request_id;
-    let chat_id_for_context = session_arc.lock().await.chat_id.clone();
-    let app_context_msgs = match crate::chat::app_context::messages_for(
-        &chat_id_for_context,
-        request_id,
-        &app_context_ids,
-    ) {
-        Ok(messages) => messages,
-        Err(error) => {
-            crate::chat::app_context::release(&chat_id_for_context, request_id);
-            reject_guard(&mut *session_arc.lock().await, request_id, error);
-            return false;
+    let app_context_msgs = if appended.is_some() {
+        Vec::new()
+    } else {
+        let chat_id = session_arc.lock().await.chat_id.clone();
+        match crate::chat::app_context::messages_for(&chat_id, request_id, &app_context_ids) {
+            Ok(messages) => messages,
+            Err(error) => {
+                reject_unappended_send(&mut *session_arc.lock().await, request_id, error);
+                return false;
+            }
         }
     };
-    let parsed_content = parse_content_with_attachments(&content, &attachments);
-    let (input, deferred) = {
+    let parsed_content = appended.map_or_else(|| parse_content_with_attachments(&content, &attachments), |(_, content)| content.clone());
+    let caps = published_caps(&app.gcx).await;
+    let attention_questions;
+    {
         let mut session = session_arc.lock().await;
-        let pin = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .preparing_pin(request_id)
-            .cloned();
+        let fail_send = |session: &mut ChatSession, reason: String| {
+            if appended.is_some() {
+                if !session.closed && !session.user_interrupt_flag.load(Ordering::Acquire) {
+                    report_appended_send_failure(session, &reason);
+                }
+            } else {
+                reject_unappended_send(session, request_id, reason);
+            }
+        };
+        let pin = session.settings.get_mut().unwrap().preparing_pin(request_id).cloned();
         let Some(pin) = pin else {
-            crate::chat::app_context::release(&session.chat_id, request_id);
-            reject_guard(
-                &mut session,
-                request_id,
-                "Send was not admitted by the engine".into(),
-            );
+            fail_send(&mut session, "Send is no longer active; retry".into());
             return false;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
+        let (mut session, verified) = verify_preparing_send(context, session, scope, &pin).await;
         if let Err(reason) = verified {
-            session
-                .settings
-                .get_mut()
-                .unwrap()
-                .take_preparing(request_id);
-            crate::chat::app_context::release(&session.chat_id, request_id);
-            pin.reject(&mut session, reason, "before_append");
+            fail_send(&mut session, reason.into());
             return false;
         }
+        if let Some((batch, _)) = appended {
+            if !release_appended_user_context(&mut session, batch, &parsed_content) {
+                fail_send(&mut session, "Message changed while preparing its reply; resend to retry".into());
+                return false;
+            }
+            if session.thread.active_skill.is_none() {
+                session.active_command = ActiveCommandContext::default();
+            }
+        }
+        let mut pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
+        pin.refresh_before_preparation(&session, caps);
         let defers_events = session.draft_message.is_some()
             || session.has_pending_tool_result_window()
             || crate::chat::context_rebuild::compression_attempt_active(&session);
@@ -3104,54 +3135,9 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
         if let Some(skill_msg) = skill_context_msg {
             input.push(skill_msg);
         }
-        if let Some(files) = manual_context_files_message(&context_files) {
-            input.push(files);
+        if appended.is_none() {
+            input.extend(user_context_batch(parsed_content.clone(), client_message_id, &context_files, app_context_msgs));
         }
-        let mut user_message =
-            user_message_with_client_message_id(parsed_content.clone(), client_message_id);
-        for message in app_context_msgs {
-            if let Ok(records) =
-                refact_privacy::records_from_messages(std::slice::from_ref(&message))
-            {
-                crate::privacy::records::merge_records(
-                    &mut user_message,
-                    records.into_iter().map(|(_, record)| record),
-                );
-            }
-            input.push(message);
-        }
-        input.push(user_message);
-        (normalized_input(input), deferred)
-    };
-    let mut accepted_user_messages = Vec::new();
-    let attention_questions;
-    {
-        let mut session = session_arc.lock().await;
-        let Some(pin) = session
-            .settings
-            .get_mut()
-            .unwrap()
-            .preparing_pin(request_id)
-            .cloned()
-        else {
-            crate::chat::app_context::release(&session.chat_id, request_id);
-            reject_guard(
-                &mut session,
-                request_id,
-                "Send was not admitted by the engine".into(),
-            );
-            return false;
-        };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
-        if let Err(reason) = verified {
-            crate::chat::app_context::release(&session.chat_id, request_id);
-            pin.reject(&mut session, reason, "before_append");
-            return false;
-        }
-        let Some(pin) = session.settings.get_mut().unwrap().take_preparing(request_id) else {
-            crate::chat::app_context::release(&session.chat_id, request_id);
-            return false;
-        };
         attention_questions = pending_attention_questions(&app, &session);
         session.cancel_pending_questions();
         if session.runtime.recovery.is_some() {
@@ -3163,21 +3149,24 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
         for message in deferred {
             session.add_message(message);
         }
-        for message in input {
-            session.append_admitted_input(message);
+        if appended.is_none() {
+            append_user_context_batch(&mut session, input, false);
+            crate::chat::app_context::commit(&session.chat_id, request_id);
         }
-        crate::chat::request_timing::mark(crate::chat::request_timing::Stage::UserAppend);
-        accepted_user_messages.push(AcceptedUserMessage {
+        let accepted_user_message = AcceptedUserMessage {
             chat_id: session.chat_id.clone(),
             thread: session.thread.clone(),
             content: parsed_content.clone(),
+        };
+        let observation_app = app.clone();
+        crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Reaction, async move {
+            maybe_enqueue_chat_reaction(observation_app, accepted_user_message).await;
         });
         let model_available = pin.caps_error.is_none();
         session.attach_send_dispatch(pin);
-        crate::chat::app_context::commit(&session.chat_id, request_id);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
-        if session.messages.iter().filter(|m| m.role == "user").count() == 1 {
+        if session.messages.iter().filter(|m| m.role == "user" && !refact_core::chat_types::is_never_model_visible(m)).count() == 1 {
             if model_available {
                 trajectories::start_live_title(&app, &session_arc, &session);
             }
@@ -3203,15 +3192,7 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
     }
 
     leave_attention_questions(&app, attention_questions);
-    if !accepted_user_messages.is_empty() {
-        let mut session = session_arc.lock().await;
-        let observation_app = app.clone();
-        crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Reaction, async move {
-            for message in accepted_user_messages {
-                maybe_enqueue_chat_reaction(observation_app.clone(), message).await;
-            }
-        });
-    }
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
     if context.native_guard.is_none() && context.supervision_guard.is_none() {
         if let Err(error) = Box::pin(crate::tasks::custody::repair_owner_on_planner_use(
@@ -3223,10 +3204,6 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             tracing::warn!(%error, "Legacy planner custody repair deferred");
         }
     }
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
     true
 }
 
@@ -3552,59 +3529,6 @@ mod queued_browser_tests {
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
-        }
-    }
-
-    #[tokio::test]
-    async fn empty_hook_preflight_rechecks_busy_authority_without_rejecting_history_advance() {
-        use tokio::sync::Notify;
-        for (project_changed, history_advanced) in [(false, false), (false, true), (true, false)] {
-            let id = uuid::Uuid::new_v4().to_string();
-            let (_dir, app, session) = fixture(&id).await;
-            let context = context(&app, &session, "prompt-preflight");
-            crate::chat::enqueue_live_test_send(&app, &session, crate::chat::queued_user_message(
-                "prompt-preflight", serde_json::json!({"content":"new prompt"}),
-            )).await;
-            session.lock().await.settings.get_mut().unwrap().claim_queued("prompt-preflight");
-            let entered = Arc::new(Notify::new());
-            let release = Arc::new(Notify::new());
-            let attempted = Arc::new(Notify::new());
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                let mut prepare = Box::pin(PROMPT_HOOK_PREFLIGHT_GATE.scope(
-                    (entered.clone(), release.clone(), attempted.clone()),
-                    prepare_user_message(&context, serde_json::json!("new prompt"), vec![], vec![], false, None, vec![]),
-                ));
-                tokio::select! {
-                    _ = entered.notified() => {},
-                    _ = &mut prepare => panic!("preparation completed before the authority check"),
-                }
-                let mut live = session.lock().await;
-                if project_changed {
-                    live.work_project_root = Some(_dir.path().join("new-project"));
-                } else if history_advanced {
-                    live.increment_version();
-                }
-                let caps = app.gcx.caps_state.write().await;
-                release.notify_one();
-                tokio::select! {
-                    _ = attempted.notified() => {},
-                    _ = &mut prepare => panic!("transient contention was not retried"),
-                }
-                drop(live);
-                drop(caps);
-                let prepared = prepare.await;
-                if project_changed {
-                    assert!(prepared.is_none());
-                    assert!(session.lock().await.messages.iter().any(|m| {
-                        m.role == "error" && m.content.content_text_only().contains("blocked by hook")
-                    }));
-                } else {
-                    let (prepared, _) = prepared.expect("empty hook view should not pin trajectory history");
-                    assert!(add_user_messages(&context, prepared).await);
-                    let live = session.lock().await;
-                    assert_eq!(live.messages.iter().filter(|m| m.role == "user" && m.content.content_text_only() == "new prompt").count(), 1);
-                }
-            }).await.unwrap();
         }
     }
 
@@ -4078,7 +4002,7 @@ mod recovery_acceptance_regressions {
             &context,
             serde_json::json!("new user"),
             vec![], vec![], true, None, vec![],
-        ).await.unwrap();
+        ).await;
         assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());

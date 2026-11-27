@@ -6,7 +6,7 @@ import { setUpStore } from "../../src/app/store";
 import { Chat } from "../../src/components/Chat/Chat";
 import { Theme } from "../../src/components/Theme";
 import { AbortControllerProvider } from "../../src/contexts/AbortControllers";
-import { createChatWithId, setChatModel } from "../../src/features/Chat/Thread";
+import { createChatWithId } from "../../src/features/Chat/Thread";
 import {
   selectCommandAckByThreadAndId,
   selectMessagesById,
@@ -42,7 +42,6 @@ const fresh = params.get("fresh") === "true";
 store.dispatch(
   createChatWithId({ id: chatId, model: "gpt-4o", locallyCreated: fresh }),
 );
-if (fresh) store.dispatch(setChatModel({ chatId, model: "gpt-4o" }));
 
 const readChat = (requestId: string | null = null) => {
   const state = store.getState();

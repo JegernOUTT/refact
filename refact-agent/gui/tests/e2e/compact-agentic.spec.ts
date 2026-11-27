@@ -142,9 +142,8 @@ test("controls stay unreachable while collapsed and only send on explicit click"
   await expect
     .poll(() => commands)
     .toEqual([
-      expect.objectContaining({ type: "open_chat" }),
       expect.objectContaining({
-        type: "user_message_versioned",
+        type: "user_message",
         priority: true,
         content:
           'pause(target={"kind":"card","card_id":"T-14"}, reason="Paused from agent pulse view.")',

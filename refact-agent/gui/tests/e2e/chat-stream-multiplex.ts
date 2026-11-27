@@ -1,7 +1,7 @@
 import { EventBusClient } from "../../src/services/refact/eventBus/client";
 import { fetchBusTransport } from "../../src/services/refact/eventBus/transport";
 import {
-  sendVersionedUserMessage,
+  sendUserMessage,
   submitQuestionResponse,
 } from "../../src/services/refact/chatCommands";
 
@@ -13,7 +13,6 @@ const ready = new Set<string>();
 const errors: string[] = [];
 const controllers: AbortController[] = [];
 let bus: EventBusClient | undefined;
-const revisions = new Map<string, string>();
 let commandState = "idle";
 
 const harness = {
@@ -55,7 +54,6 @@ const harness = {
             typeof frame.payload.settings_revision !== "string"
           )
             return;
-          revisions.set(frame.scope.chat_id, frame.payload.settings_revision);
           ready.add(frame.scope.chat_id);
         },
         status(_status, error) {
@@ -72,16 +70,11 @@ const harness = {
   send(engineUrl: string) {
     commandState = "pending";
     const config = { host: "web" as const, lspUrl: engineUrl };
-    const revision = revisions.get(chatIds[0]);
-    if (!revision) throw new Error("Missing scoped initial chat revision");
     void Promise.all([
-      sendVersionedUserMessage(
-        chatIds[0],
-        "socket regression",
-        config,
-        { revision },
-        { clientMessageId: "message-request" },
-      ),
+      sendUserMessage(chatIds[0], "socket regression", config, {
+        clientMessageId: "message-request",
+        requestId: "message-request",
+      }),
       submitQuestionResponse(
         chatIds[1],
         "pending-question",

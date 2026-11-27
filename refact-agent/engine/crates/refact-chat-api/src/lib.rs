@@ -50,10 +50,9 @@ pub use app_workspace::{
 pub use notification_event::{NotificationEvent, NotificationQuestion};
 pub use seal::SealReason;
 pub use send::{
-    OpenChatRequest, PendingSendSettings, PersistenceState, PreparationStage, RevisionSendSettings,
-    SendEvent, SendEventTopic, SendRequest, SendSettings, SetParamsVersionedRequest,
-    SettingsMutationRequest, SettingsMutationStatus, StopDisposition, StopDurability,
-    SubmissionProjection, SubmissionState, VersionedCommand,
+    OpenChatRequest, PersistenceState, PreparationStage, SendEvent, SendEventTopic, SendRequest,
+    SetParamsVersionedRequest, SettingsMutationRequest, SettingsMutationStatus, StopDisposition,
+    StopDurability, SubmissionProjection, SubmissionState, TypedCommand,
 };
 pub use question::{
     AskQuestion, QuestionContract, QuestionError, QuestionKind, QuestionLimits, QuestionRegistry,
@@ -2589,14 +2588,14 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_user_message_wire_is_not_decodable() {
+    fn test_user_message_is_not_decodable_as_a_generic_command() {
         for json in [
             json!({"type":"user_message","content":"hello"}),
             json!({"type":"user_message","content":"hi","attachments":[]}),
         ] {
             assert!(serde_json::from_value::<ChatCommand>(json.clone()).is_err());
             let mut request = json;
-            request["client_request_id"] = json!("legacy");
+            request["client_request_id"] = json!("send");
             assert!(serde_json::from_value::<CommandRequest>(request).is_err());
         }
         let queued = ChatCommand::UserMessage {

@@ -1,11 +1,7 @@
 import { expect, test, describe } from "vitest";
 import { chatReducer } from "./reducer";
-import {
-  applyChatEvent,
-  buildThreadParamsPatch,
-  createChatWithId,
-} from "./actions";
-import type { Chat, ChatThread } from "./types";
+import { applyChatEvent, createChatWithId } from "./actions";
+import type { Chat } from "./types";
 import type {
   ChatEventEnvelope,
   ThreadParams,
@@ -193,121 +189,5 @@ describe("Worktree chat thread reducer", () => {
     expect(state.threads["chat-transition"]?.thread.link_type).toBe(
       "mode_transition",
     );
-  });
-
-  test.each([false, true])(
-    "thread params patch sends context token cap but never writes Code mode (%s)",
-    (codeMode) => {
-      const thread: ChatThread = {
-        id: "chat-context-cap",
-        messages: [],
-        model: "gpt-4",
-        mode: "agent",
-        tool_use: "agent",
-        new_chat_suggested: { wasSuggested: false },
-        context_tokens_cap: 128000,
-        code_mode_enabled: codeMode,
-      };
-
-      expect(buildThreadParamsPatch(thread, true)).toHaveProperty(
-        "context_tokens_cap",
-        128000,
-      );
-      expect(buildThreadParamsPatch(thread, true)).not.toHaveProperty(
-        "code_mode_enabled",
-      );
-      expect(buildThreadParamsPatch(thread, false)).not.toHaveProperty(
-        "code_mode_enabled",
-      );
-    },
-  );
-
-  test("companion threads never push execution params", () => {
-    const buddyMeta = {
-      is_buddy_chat: true,
-      buddy_chat_kind: "companion",
-      workflow_id: null,
-      source_chat_id: "source-chat",
-    } as const;
-    const thread: ChatThread = {
-      id: "chat-companion",
-      messages: [],
-      model: "gpt-4",
-      mode: "agent",
-      tool_use: "agent",
-      new_chat_suggested: { wasSuggested: false },
-      context_tokens_cap: 128000,
-      buddy_meta: buddyMeta,
-    };
-
-    expect(buildThreadParamsPatch(thread, true)).toEqual({});
-    expect(
-      buildThreadParamsPatch(
-        {
-          ...thread,
-          buddy_meta: { ...buddyMeta, buddy_chat_kind: "conversation" },
-        },
-        true,
-      ),
-    ).toHaveProperty("model", "gpt-4");
-  });
-
-  test("thread params patch sends auto-compression cap", () => {
-    const thread: ChatThread = {
-      id: "chat-auto-compression-cap",
-      messages: [],
-      model: "gpt-4",
-      mode: "agent",
-      tool_use: "agent",
-      new_chat_suggested: { wasSuggested: false },
-      auto_compression_cap: 96000,
-    };
-
-    expect(buildThreadParamsPatch(thread, true)).toHaveProperty(
-      "auto_compression_cap",
-      96000,
-    );
-  });
-
-  test("thread params patch preserves worktree by id only", () => {
-    const thread: ChatThread = {
-      id: "chat-patch",
-      messages: [],
-      model: "gpt-4",
-      mode: "agent",
-      tool_use: "agent",
-      new_chat_suggested: { wasSuggested: false },
-      worktree: makeWorktreeMeta("wt-patch"),
-    };
-
-    const patch = buildThreadParamsPatch(thread, true);
-
-    expect(patch).not.toHaveProperty("worktree");
-    expect(patch).toHaveProperty("worktree_id", "wt-patch");
-  });
-
-  test("established thread params patch includes desired scope for changed-only sync", () => {
-    const thread: ChatThread = {
-      id: "chat-existing",
-      messages: [],
-      model: "gpt-4",
-      mode: "agent",
-      tool_use: "agent",
-      new_chat_suggested: { wasSuggested: false },
-      task_meta: {
-        task_id: "task-1",
-        role: "agent",
-        card_id: "T-1",
-      },
-      worktree: makeWorktreeMeta("wt-existing"),
-    };
-
-    const patch = buildThreadParamsPatch(thread, false);
-
-    expect(patch).toHaveProperty("model", "gpt-4");
-    expect(patch).toHaveProperty("mode", "agent");
-    expect(patch).toHaveProperty("tool_use", "agent");
-    expect(patch).toHaveProperty("task_meta", thread.task_meta);
-    expect(patch).toHaveProperty("worktree_id", "wt-existing");
   });
 });

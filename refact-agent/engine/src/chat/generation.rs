@@ -1,6 +1,8 @@
 #[cfg(test)]
 use crate::call_validation::SamplingParameters;
 use super::prepare::is_preamble_conversation_start;
+#[cfg(test)]
+use super::prepare::prepare_chat_passthrough;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -41,7 +43,7 @@ use super::trajectories::{
 };
 use super::tools::{process_tool_calls_once, ToolStepOutcome};
 use super::prepare::{
-    build_canonical_openai_tools_from_aliases, prepare_chat_passthrough, ChatPrepareOptions,
+    build_canonical_openai_tools_from_aliases, prepare_chat_passthrough_with_model, ChatPrepareOptions,
     PrepareOutcome,
 };
 use super::stream_core::{
@@ -654,7 +656,13 @@ pub fn prepare_session_preamble_and_knowledge(
             .phase("preamble", Instant::now());
         let preamble_span =
             perf_diagnostics::span(PerfComponent::StreamPreamblePrepare, None, None);
-        ensure_session_preamble_inner(app.clone(), session_arc.clone()).await;
+        let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
+        let preamble = ensure_session_preamble_inner(app.clone(), session_arc.clone());
+        if admitted_send {
+            instant_settings::with_cache_only_caps(preamble).await;
+        } else {
+            preamble.await;
+        }
         super::request_timing::mark(super::request_timing::Stage::EnrichmentStart);
         prepare_automatic_enrichment(&app, &session_arc, turn_id).await;
         super::request_timing::mark(super::request_timing::Stage::EnrichmentEnd);
@@ -749,9 +757,7 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
 
     if needs_preamble {
         let caps_span = perf_diagnostics::span(PerfComponent::PreambleCaps, None, None);
-        let caps = match crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-            .await
-        {
+        let caps = match instant_settings::published_caps(&gcx).await {
             Ok(caps) => caps,
             Err(e) => {
                 caps_span.finish(PerfOutcome::Failure, None, None, None, None);
@@ -1880,6 +1886,7 @@ async fn start_generation_iteration(
     session_arc: &Arc<AMutex<ChatSession>>,
     gcx: &Arc<crate::global_context::GlobalContext>,
     turn_id: Option<u32>,
+    admitted_send: bool,
 ) -> GenerationAttemptStart {
     {
         let mut session = session_arc.lock().await;
@@ -1969,11 +1976,11 @@ async fn start_generation_iteration(
     };
 
     if let Some(agent_name) = fork_agent_name {
-        if let Some(scope) = instant_settings::capture_provider_scope() {
+        if instant_settings::capture_provider_scope().is_some() {
+            let error = "This reply cannot start with a context fork".to_owned();
             let mut session = session_arc.lock().await;
-            scope
-                .pin
-                .reject(&mut session, "slash_fork_not_supported", "not_dispatched");
+            session.append_error_message_deduped(&error);
+            session.set_runtime_state(SessionState::Error, Some(error));
             return GenerationAttemptStart::Stop;
         }
         let user_content_opt = {
@@ -2039,9 +2046,7 @@ async fn start_generation_iteration(
         let scope = instant_settings::capture_provider_scope();
         let caps = match scope.as_ref() {
             Some(scope) => scope.pin.caps.clone(),
-            None => crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-                .await
-                .ok(),
+            None => instant_settings::published_caps(gcx).await.ok(),
         };
         if let Some(caps) = caps {
             if let Ok(model) = crate::caps::resolve_chat_model(caps, &thread.model) {
@@ -2176,7 +2181,7 @@ async fn start_generation_iteration(
         abort_token.clone(),
         stream_prepare_started_at,
         progress,
-        false,
+        admitted_send,
     )
     .await;
     return GenerationAttemptStart::Generated {
@@ -2251,7 +2256,7 @@ async fn generation_context_budget(
     model_id: &str,
     context_tokens_cap: Option<usize>,
 ) -> (Option<usize>, refact_core::provider_types::ImageTokenMode) {
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
+    let caps = instant_settings::published_caps(gcx).await;
     let model_rec = match caps {
         Ok(caps) => crate::caps::resolve_chat_model(caps, model_id).ok(),
         Err(_) => None,
@@ -2657,6 +2662,22 @@ pub fn start_generation(
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+        let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
+        let run = start_generation_inner(app, session_arc, admitted_send);
+        if admitted_send {
+            instant_settings::with_cache_only_caps(run).await;
+        } else {
+            run.await;
+        }
+    })
+}
+
+fn start_generation_inner(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    admitted_send: bool,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
         let gcx = app.gcx.clone();
         if app.runtime.shutdown_flag.load(Ordering::Relaxed) {
             session_arc.lock().await.invalidate_review_readiness();
@@ -2826,7 +2847,7 @@ pub fn start_generation(
                 &session_arc,
                 instant_settings::with_provider_scope(
                     scope,
-                    start_generation_iteration(&app, &session_arc, &gcx, turn_id),
+                    start_generation_iteration(&app, &session_arc, &gcx, turn_id, admitted_send),
                 ),
             )
             .await
@@ -3173,7 +3194,7 @@ async fn run_llm_generation_with_progress(
     abort_token: tokio_util::sync::CancellationToken,
     stream_prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
-    guarded_first_iteration: bool,
+    admitted_send: bool,
 ) -> Result<GenerationResult, LlmStreamError> {
     use crate::tools::tools_list::{
         project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
@@ -3210,13 +3231,19 @@ async fn run_llm_generation_with_progress(
     } else {
         None
     };
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
+    let scope = instant_settings::capture_provider_scope();
+    let (caps, authorities) = instant_settings::published_caps_with_authority(&gcx)
         .await
         .map_err(|e| e.message)?;
     let model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
-    let scope = instant_settings::capture_provider_scope();
+    let published_provider = (admitted_send || scope.is_some()).then(|| {
+        super::stream_core::PublishedProvider::new(&model_rec.base.id, &authorities)
+    });
+    if let Some(provider) = &published_provider {
+        provider.verify(&*app.model.providers.read().await)?;
+    }
     let settings_current = |session: &ChatSession| {
-        if guarded_first_iteration || scope.is_some() {
+        if scope.is_some() {
             let mut effective = session.effective_thread();
             effective.model = effective_generation_model(
                 &effective.model,
@@ -3230,12 +3257,8 @@ async fn run_llm_generation_with_progress(
     };
     if let Some(scope) = scope.as_ref() {
         if model_rec.base.id != scope.pin.model_id {
-            scope.pin.reject(
-                &mut *session_arc.lock().await,
-                "model_override_changed",
-                "not_dispatched",
-            );
-            return Err(SETTINGS_DISPATCH_REFUSED.to_owned().into());
+            return Err("The reply model changed while preparing the prompt. Retry the reply with the current model."
+                .to_owned().into());
         }
     }
     let model_n_ctx = if model_rec.base.n_ctx > 0 {
@@ -3243,14 +3266,11 @@ async fn run_llm_generation_with_progress(
     } else {
         tokens().default_n_ctx
     };
-    if !guarded_first_iteration {
-        let owner = match scope.as_ref() {
-            Some(scope) => CompressionCapOwner::Versioned(scope, &model_rec.base.id),
-            None => CompressionCapOwner::Legacy,
-        };
-        resolve_session_compression_cap(&app, &session_arc, &mut thread, model_n_ctx, owner)
-            .await?;
-    }
+    let owner = match scope.as_ref() {
+        Some(scope) => CompressionCapOwner::Versioned(scope, &model_rec.base.id),
+        None => CompressionCapOwner::Legacy,
+    };
+    resolve_session_compression_cap(&app, &session_arc, &mut thread, model_n_ctx, owner).await?;
     check_aborted_before_stream(&abort_flag)?;
 
     let execution_scope = thread
@@ -3468,13 +3488,14 @@ async fn run_llm_generation_with_progress(
     };
 
     check_aborted_before_stream(&abort_flag)?;
-    let prepared = prepare_chat_passthrough(
+    let prepared = prepare_chat_passthrough_with_model(
         gcx.clone(),
         ccx_arc.clone(),
         &t,
         messages,
         &thread,
         &model_rec.base.id,
+        &model_rec,
         &thread.mode,
         tools,
         &meta,
@@ -3516,17 +3537,20 @@ async fn run_llm_generation_with_progress(
     }
 
     check_aborted_before_stream(&abort_flag)?;
-    run_streaming_generation(
-        app,
-        session_arc,
-        prepared.llm_request,
-        &model_rec,
-        abort_flag,
-        abort_token,
-        stream_prepare_started_at,
-        expected_board_execution,
-        progress,
-        prepared.filename_policy,
+    super::stream_core::with_published_provider(
+        published_provider,
+        run_streaming_generation(
+            app,
+            session_arc,
+            prepared.llm_request,
+            &model_rec,
+            abort_flag,
+            abort_token,
+            stream_prepare_started_at,
+            expected_board_execution,
+            progress,
+            prepared.filename_policy,
+        ),
     )
     .await
 }
@@ -5238,7 +5262,7 @@ mod tests {
                 session.add_message(ChatMessage::new("user".into(), "hello again".into()));
                 session.thread.previous_response_id = Some("kept-provider-response".into());
             }
-            match start_generation_iteration(app, &session, &gcx, None).await {
+            match start_generation_iteration(app, &session, &gcx, None, false).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5477,7 +5501,7 @@ mod tests {
                 live.add_message(ChatMessage::new("user".into(), "second user input".into()));
             }
 
-            match start_generation_iteration(&app, &session, &gcx, None).await {
+            match start_generation_iteration(&app, &session, &gcx, None, false).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5772,7 +5796,7 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx, None).await {
+                match start_generation_iteration(&app, &session, &app.gcx, None, false).await {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
@@ -7260,13 +7284,9 @@ mod tests {
         let prepare_send = |request_id: &'static str| {
             let (session, command) = (&session, &command);
             async move {
-            let (revision, request_id) = {
-                let live = session.lock().await;
-                (live.settings_revision(), uuid::Uuid::new_v4().to_string())
-            };
             assert_eq!(command(serde_json::json!({
-                "type":"user_message_versioned", "client_request_id":request_id,
-                "content":"Implement the workspace enrichment regression", "settings":{"revision":revision}
+                "type":"user_message", "client_request_id":request_id,
+                "content":"Implement the workspace enrichment regression"
             })).await.unwrap().status(), StatusCode::ACCEPTED);
             let mut live = session.lock().await;
             let request = live.command_queue.pop_front().unwrap();
@@ -7348,7 +7368,7 @@ mod tests {
             locked.messages.push(make_tool_msg("work", "finished"));
         }
         assert!(matches!(
-            start_generation_iteration(&app, &session, &app.gcx, None).await,
+            start_generation_iteration(&app, &session, &app.gcx, None, false).await,
             GenerationAttemptStart::Stop
         ));
         let mut locked = session.lock().await;

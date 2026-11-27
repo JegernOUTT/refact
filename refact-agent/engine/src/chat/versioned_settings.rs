@@ -136,9 +136,7 @@ impl OrdinaryPatch {
         self.0.get("include_project_info").and_then(Value::as_bool)
     }
 
-    pub(crate) fn sets_compression_cap(&self) -> bool {
-        self.0.contains_key("auto_compression_cap")
-    }
+
 }
 
 pub(crate) fn ordinary_fields_in(patch: &Value) -> Vec<String> {
@@ -226,19 +224,6 @@ pub(crate) struct MutationOutcome {
     pub(crate) current_revision: SettingsRevision,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum SendSettings<'a> {
-    Revision(SettingsRevision),
-    Pending(&'a SettingsMutation),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub(crate) struct SendAdmission {
-    pub(crate) revision: SettingsRevision,
-    pub(crate) mutation: Option<MutationOutcome>,
-}
-
 struct Receipt {
     mutation: SettingsMutation,
     result: Result<SettingsRevision, SettingsConflict>,
@@ -297,64 +282,7 @@ impl SettingsCas {
         mutation: &SettingsMutation,
         apply: impl FnOnce(&mut ThreadParams, &OrdinaryPatch) -> bool,
     ) -> Result<MutationOutcome, SettingsConflict> {
-        self.compare_and_apply(thread, mutation, false, apply)
-    }
-
-    /// Call only after every fallible Send preflight (scope, content, IDs, queue
-    /// capacity, app context). On success enqueue with the returned revision
-    /// before unlocking; there must be no fallible work between apply and queue.
-    /// Prompt dedupe belongs to that queue, not this settings-only ledger.
-    #[cfg(test)]
-    pub(crate) fn admit_send(
-        &mut self,
-        thread: &mut ThreadParams,
-        settings: SendSettings<'_>,
-    ) -> Result<SendAdmission, SettingsConflict> {
-        self.admit_send_with(thread, settings, apply_ordinary_patch)
-    }
-
-    pub(crate) fn admit_send_with(
-        &mut self,
-        thread: &mut ThreadParams,
-        settings: SendSettings<'_>,
-        apply: impl FnOnce(&mut ThreadParams, &OrdinaryPatch) -> bool,
-    ) -> Result<SendAdmission, SettingsConflict> {
-        let mutation = match settings {
-            SendSettings::Revision(revision) => {
-                self.check_revision(revision)?;
-                None
-            }
-            SendSettings::Pending(mutation) => {
-                Some(self.compare_and_apply(thread, mutation, true, apply)?)
-            }
-        };
-        Ok(SendAdmission {
-            revision: self.current,
-            mutation,
-        })
-    }
-
-    /// The exact checks `admit_send_with` performs, without mutating anything.
-    pub(crate) fn check_send(&self, settings: SendSettings<'_>) -> Result<(), SettingsConflict> {
-        match settings {
-            SendSettings::Revision(revision) => self.check_revision(revision),
-            SendSettings::Pending(mutation) => match self.receipts.get(&mutation.id) {
-                _ if mutation.base.incarnation() != self.current.incarnation() => {
-                    Err(SettingsConflict::WrongIncarnation)
-                }
-                Some(receipt) if receipt.mutation != *mutation => {
-                    Err(SettingsConflict::MutationIdMismatch)
-                }
-                Some(receipt) => self.check_revision(receipt.result?),
-                None => {
-                    if self.receipts.len() >= MUTATION_CAPACITY {
-                        return Err(SettingsConflict::MutationCapacity);
-                    }
-                    self.check_revision(mutation.base)?;
-                    self.next().map(|_| ())
-                }
-            },
-        }
+        self.compare_and_apply(thread, mutation, apply)
     }
 
     /// Whether a new (not replayed) mutation could apply now. Replays never re-run effects.
@@ -389,7 +317,6 @@ impl SettingsCas {
         &mut self,
         thread: &mut ThreadParams,
         mutation: &SettingsMutation,
-        require_current_result: bool,
         apply: impl FnOnce(&mut ThreadParams, &OrdinaryPatch) -> bool,
     ) -> Result<MutationOutcome, SettingsConflict> {
         self.check_incarnation(mutation.base)?;
@@ -398,9 +325,6 @@ impl SettingsCas {
                 return Err(SettingsConflict::MutationIdMismatch);
             }
             let result = receipt.result?;
-            if require_current_result {
-                self.check_revision(result)?;
-            }
             (MutationStatus::Replayed, result)
         } else {
             // Evicting would let forgotten IDs silently acquire a new base or
@@ -510,7 +434,7 @@ mod tests {
         .unwrap();
         assert_eq!(patch.model(), Some("provider/model"));
         assert_eq!(patch.mode(), Some("agent"));
-        assert!(patch.sets_compression_cap());
+        assert_eq!(patch.as_json().get("auto_compression_cap"), Some(&Value::Null));
         let mut thread = ThreadParams::default();
         thread.previous_response_id = Some("resp".into());
         assert!(apply_ordinary_patch(&mut thread, &patch));
@@ -555,47 +479,6 @@ mod tests {
             Err(SettingsConflict::WrongIncarnation)
         );
         assert_eq!(thread.model, "a");
-    }
-
-    #[test]
-    fn check_send_predicts_admit_send_exactly_without_side_effects() {
-        let foreign = ledger(9).current();
-        for (setup, settings) in [
-            (0, "revision-current"),
-            (0, "revision-stale"),
-            (0, "pending-new"),
-            (1, "pending-replay"),
-            (1, "pending-rebound"),
-            (0, "pending-foreign"),
-            (2, "pending-stale-result"),
-        ] {
-            let mut cas = ledger(1);
-            let mut thread = ThreadParams::default();
-            let base = cas.current();
-            let edit = mutation(1, base, json!({"temperature": 0.5}));
-            if setup >= 1 {
-                cas.apply_standalone(&mut thread, &edit).unwrap();
-            }
-            if setup == 2 {
-                cas.advance().unwrap();
-            }
-            let rebound = mutation(1, cas.current(), json!({"temperature": 0.7}));
-            let foreign_edit = mutation(2, foreign, json!({"temperature": 0.7}));
-            let current = cas.current();
-            let send = match settings {
-                "revision-current" => SendSettings::Revision(current),
-                "revision-stale" => SendSettings::Revision(foreign),
-                "pending-new" | "pending-replay" | "pending-stale-result" => {
-                    SendSettings::Pending(&edit)
-                }
-                "pending-rebound" => SendSettings::Pending(&rebound),
-                _ => SendSettings::Pending(&foreign_edit),
-            };
-            let predicted = cas.check_send(send);
-            assert_eq!(cas.current(), current, "{settings}");
-            let actual = cas.admit_send(&mut thread, send).map(|_| ());
-            assert_eq!(predicted, actual, "{settings}");
-        }
     }
 
     #[test]
@@ -660,63 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn both_arrival_orders_apply_one_mutation_and_admit_the_same_result_revision() {
-        for standalone_first in [true, false] {
-            let mut cas = ledger(1);
-            let mut thread = ThreadParams::default();
-            let base = cas.current();
-            let edit = mutation(1, base, json!({"temperature":1}));
-            let pending = mutation(1, base, json!({"temperature":1.0}));
-            let (standalone, admission) = if standalone_first {
-                let standalone = cas.apply_standalone(&mut thread, &edit).unwrap();
-                let admission = cas
-                    .admit_send(&mut thread, SendSettings::Pending(&pending))
-                    .unwrap();
-                assert_eq!(
-                    standalone.status,
-                    MutationStatus::Applied {
-                        changed: true
-                    }
-                );
-                assert_eq!(admission.mutation.unwrap().status, MutationStatus::Replayed);
-                (standalone, admission)
-            } else {
-                let admission = cas
-                    .admit_send(&mut thread, SendSettings::Pending(&pending))
-                    .unwrap();
-                let standalone = cas.apply_standalone(&mut thread, &edit).unwrap();
-                assert_eq!(
-                    admission.mutation.unwrap().status,
-                    MutationStatus::Applied {
-                        changed: true
-                    }
-                );
-                assert_eq!(standalone.status, MutationStatus::Replayed);
-                (standalone, admission)
-            };
-            assert_eq!(thread.temperature, Some(1.0));
-            assert_eq!(cas.current(), base.checked_next().unwrap());
-            assert_eq!(standalone.result_revision, cas.current());
-            assert_eq!(standalone.current_revision, cas.current());
-            assert_eq!(admission.revision, cas.current());
-            assert_eq!(admission.mutation.unwrap().mutation_id, edit.id);
-            assert_eq!(cas.receipts.len(), 1);
-            assert_eq!(
-                cas.admit_send(&mut thread, SendSettings::Revision(base)),
-                Err(SettingsConflict::StaleRevision)
-            );
-            assert_eq!(
-                cas.admit_send(&mut thread, SendSettings::Revision(admission.revision)),
-                Ok(SendAdmission {
-                    revision: admission.revision,
-                    mutation: None
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn receipt_replay_is_not_permission_to_send_after_a_b_a() {
+    fn standalone_receipt_replay_does_not_apply_again_after_a_b_a() {
         let mut cas = ledger(1);
         let mut thread = ThreadParams::default();
         let edit = mutation(1, cas.current(), json!({"temperature":0.5}));
@@ -730,17 +557,6 @@ mod tests {
         assert_eq!(thread.temperature, Some(1.0));
         thread.temperature = Some(0.5);
         cas.advance().unwrap();
-        assert_eq!(
-            cas.admit_send(
-                &mut thread,
-                SendSettings::Revision(original.result_revision)
-            ),
-            Err(SettingsConflict::StaleRevision)
-        );
-        assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&edit)),
-            Err(SettingsConflict::StaleRevision)
-        );
         assert_eq!(
             cas.apply_standalone(&mut thread, &edit),
             Ok(MutationOutcome {
@@ -761,14 +577,6 @@ mod tests {
         let base = cas.current();
         let foreign_edit = mutation(1, foreign, json!({"temperature":1.5}));
         assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Revision(foreign)),
-            Err(SettingsConflict::WrongIncarnation)
-        );
-        assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&foreign_edit)),
-            Err(SettingsConflict::WrongIncarnation)
-        );
-        assert_eq!(
             cas.apply_standalone(&mut thread, &foreign_edit),
             Err(SettingsConflict::WrongIncarnation)
         );
@@ -777,10 +585,6 @@ mod tests {
         let actual = mutation(2, base, json!({"temperature":0.5}));
         cas.apply_standalone(&mut thread, &actual).unwrap();
         let stale = mutation(1, base, json!({"temperature":1.5}));
-        assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&stale)),
-            Err(SettingsConflict::StaleRevision)
-        );
         assert_eq!(
             cas.apply_standalone(&mut thread, &stale),
             Err(SettingsConflict::StaleRevision)
@@ -810,18 +614,8 @@ mod tests {
         assert_eq!(noop.result_revision, base);
         let different = mutation(1, base, json!({"temperature":null,"max_tokens":null}));
         assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&different)),
-            Err(SettingsConflict::MutationIdMismatch)
-        );
-        assert_eq!(
             cas.apply_standalone(&mut thread, &different),
             Err(SettingsConflict::MutationIdMismatch)
-        );
-        assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&edit))
-                .unwrap()
-                .revision,
-            base
         );
         cas.advance().unwrap();
         let different_base = mutation(1, cas.current(), edit.patch().as_json());
@@ -847,10 +641,6 @@ mod tests {
             json!({"temperature":0.5}),
         );
         assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&would_apply)),
-            Err(SettingsConflict::MutationCapacity)
-        );
-        assert_eq!(
             cas.apply_standalone(&mut thread, &would_apply),
             Err(SettingsConflict::MutationCapacity)
         );
@@ -864,9 +654,6 @@ mod tests {
             cas.apply_standalone(&mut thread, &original).unwrap().status,
             MutationStatus::Replayed
         );
-        assert!(cas
-            .admit_send(&mut thread, SendSettings::Revision(base))
-            .is_ok());
         assert_eq!(cas.current(), base);
         assert_eq!(thread.temperature, None);
         assert_eq!(cas.receipts.len(), MUTATION_CAPACITY);
@@ -885,10 +672,6 @@ mod tests {
         assert_eq!(cas.advance(), Err(SettingsConflict::RevisionExhausted));
         assert_eq!(
             cas.apply_standalone(&mut thread, &would_apply),
-            Err(SettingsConflict::RevisionExhausted)
-        );
-        assert_eq!(
-            cas.admit_send(&mut thread, SendSettings::Pending(&would_apply)),
             Err(SettingsConflict::RevisionExhausted)
         );
         assert_eq!(cas.current(), exhausted);

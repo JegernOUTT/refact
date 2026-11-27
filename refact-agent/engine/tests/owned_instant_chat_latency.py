@@ -5,7 +5,7 @@ From the repository root, using Python 3.11+ and the owned-engine test dependenc
     --binary /absolute/path/to/refact-lsp --binary-sha256 APPROVED_SHA256 \\
     --warmup 3 --samples 30
 
-Requires the event bus and strict Send v1.1. Pre-v1 binaries cannot be compared with this driver.
+Requires the event bus and the plain user_message command.
 A local OpenAI-compatible stub streams one deterministic response. This does not
 measure upstream provider latency, browser rendering, or internal engine spans.
 """
@@ -109,7 +109,6 @@ async def request_json(client, method, url, expected, body=None):
 
 async def observe_turn(feed, chat_id, command, stamps):
     request_id = command["client_request_id"]
-    revision = command["settings"]["revision"]
     user_id = assistant_id = None
     turn_id = None
     content = ""
@@ -121,7 +120,7 @@ async def observe_turn(feed, chat_id, command, stamps):
         if kind == "ack" and event.get("client_request_id") == request_id:
             result = event.get("result") or {}
             require(event.get("accepted") is True, f"engine rejected {request_id}: {result}")
-            queued = result.get("status") == "queued" and result.get("settings_revision") == revision
+            queued = result.get("status") == "queued" and result.get("client_request_id") == request_id
             if queued:
                 stamps.setdefault("queued_ack_sse", seen_at)
         elif kind == "turn_progress_updated" and "queued_ack_sse" in stamps:
@@ -165,17 +164,17 @@ async def observe_turn(feed, chat_id, command, stamps):
             return user_id, assistant_id, content
 
 
-async def sample(client, commands_url, chat_id, feed, provider, revision, window, timeout):
+async def sample(client, commands_url, chat_id, feed, provider, timeout):
     nonce = uuid.uuid4().hex
-    command = send_command(revision, window, PROMPT_PREFIX + nonce, request_id=nonce, client_message_id=nonce)
+    command = send_command(PROMPT_PREFIX + nonce, request_id=nonce, client_message_id=nonce)
     stamps = {}
     before = len(provider.calls)
 
     async def send():
         stamps["command_send"] = time.monotonic_ns()
         receipt = await request_json(client, "POST", commands_url, 202, command)
-        require(receipt.get("status") == "queued" and receipt.get("settings_revision") == revision,
-                f"unexpected strict Send receipt: {receipt}")
+        require(receipt.get("status") == "queued" and receipt.get("client_request_id") == nonce,
+                f"unexpected Send receipt: {receipt}")
 
     # Read SSE concurrently with the POST: waiting for the HTTP reply would bias
     # ACK/user/content timestamps when the event can arrive first.
@@ -215,13 +214,12 @@ async def measure(client, base, workspace, provider, args):
             await bus.subscribe(("catalog.caps", None))
             caps = (await bus.snapshot("catalog.caps"))["sections"]["caps"]
             require(MODEL in caps["chat_models"], f"owned model missing in catalog.caps: {MODEL}")
-        await open_chat(client, origin, chat_id, seed={"model": MODEL, "mode": CHAT_MODE})
+        revision = await open_chat(client, origin, chat_id, seed={"model": MODEL, "mode": CHAT_MODE})
         # Title is metadata, not an ordinary setting, and prevents extra inference.
         configured = await request_json(client, "POST", commands_url, 200, {
             "type": "set_params", "client_request_id": uuid.uuid4().hex, "patch": {"title": CHAT_TITLE},
         })
         require(configured.get("status") == "applied", f"chat setup did not apply: {configured}")
-        revision, window = await open_chat(client, origin, chat_id, send_identity=True)
 
     samples = []
     async with worker_bus(client, origin, timeout=args.timeout * (2 + args.warmup + args.samples)) as bus:
@@ -239,7 +237,7 @@ async def measure(client, base, workspace, provider, args):
             for index in range(args.warmup + args.samples):
                 warmup = index < args.warmup
                 try:
-                    result = await sample(client, commands_url, chat_id, feed, provider, revision, window, args.timeout)
+                    result = await sample(client, commands_url, chat_id, feed, provider, args.timeout)
                 except Exception as exc:
                     stage = f"warmup {index + 1}" if warmup else f"sample {index - args.warmup + 1}"
                     raise RuntimeError(f"{stage} failed") from exc
@@ -248,7 +246,7 @@ async def measure(client, base, workspace, provider, args):
         finally:
             await feed.aclose()
     require(len(provider.calls) == args.warmup + args.samples, "unexpected additional provider traffic")
-    return {"chat_id": chat_id, "settings_revision_used": revision, "samples": samples}
+    return {"chat_id": chat_id, "opened_settings_revision": revision, "samples": samples}
 
 
 async def run(args):
@@ -309,8 +307,8 @@ def main():
     samples = result["samples"]
     print(json.dumps({
         "binary": str(args.binary.resolve()), "binary_sha256": args.binary_sha256,
-        "wire_command_type": "user_message_versioned",
-        "send_path": "strict Send, stable opened revision",
+        "wire_command_type": "user_message",
+        "send_path": "plain Send",
         "chat_mode": CHAT_MODE, "model": MODEL, "provider": "local streaming OpenAI stub",
         "profile": "serial short text turns in one warm idle ordinary pre-titled chat; growing history; no tools invoked",
         "warmup_excluded": args.warmup, "samples_requested": args.samples, "timeout_seconds": args.timeout,

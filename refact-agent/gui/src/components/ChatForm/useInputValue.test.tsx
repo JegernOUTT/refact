@@ -108,8 +108,7 @@ describe("useInputValue", () => {
       expect(command).toHaveBeenCalledWith(
         currentId,
         expect.objectContaining({
-          type: "user_message_versioned",
-          settings: { revision: "buddy-fixture-revision" },
+          type: "user_message",
         }),
       ),
     );

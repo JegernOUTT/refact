@@ -463,19 +463,25 @@ async fn drive_chat(
             client.open_chat(&chat_id).await.map_err(map_client_error)
         })
         .await?;
+    with_setup_deadline(deadline, options.timeout_secs, "set chat settings", async {
+        client
+            .set_params_versioned(
+                &chat_id,
+                request_id("set-params"),
+                settings_revision,
+                settings_patch(options),
+            )
+            .await
+            .map_err(map_client_error)
+    })
+    .await?;
     let mut stream = with_setup_deadline(deadline, options.timeout_secs, "subscribe", async {
         client.subscribe(&chat_id).await.map_err(map_client_error)
     })
     .await?;
     with_setup_deadline(deadline, options.timeout_secs, "send user message", async {
         client
-            .send_user_message(
-                &chat_id,
-                request_id("user-message"),
-                &options.prompt,
-                settings_revision,
-                Some(settings_patch(options)),
-            )
+            .send_user_message(&chat_id, request_id("user-message"), &options.prompt)
             .await
             .map_err(map_client_error)
     })

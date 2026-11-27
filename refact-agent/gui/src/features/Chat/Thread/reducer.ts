@@ -1954,10 +1954,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt?.submission_incarnation;
     if (
       !rt ||
-      incarnation !== payload.incarnation ||
+      (incarnation !== undefined && incarnation !== payload.incarnation) ||
       payload.sequence <= (rt.submission_sequence ?? 0)
     )
       return;
+    rt.submission_incarnation = payload.incarnation;
     rt.submission_sequence = payload.sequence;
     applySubmissionReceipt(rt, payload.receipt);
   });
@@ -2884,27 +2885,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
           accepted: event.accepted,
           result: event.result,
         };
-        const result = event.result;
-        if (
-          !event.accepted &&
-          result &&
-          typeof result === "object" &&
-          "code" in result &&
-          result.code === "settings_conflict" &&
-          "phase" in result &&
-          (result.phase === "preparation" ||
-            result.phase === "before_context" ||
-            result.phase === "before_append" ||
-            result.phase === "not_dispatched") &&
-          "reason" in result &&
-          typeof result.reason === "string"
-        ) {
-          applySubmissionReceipt(rt, {
-            requestId: event.client_request_id,
-            state: "rejected",
-            reason: result.reason,
-          });
-        }
         rt.last_applied_seq = event.seq;
         break;
       }

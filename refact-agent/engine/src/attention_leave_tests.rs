@@ -283,17 +283,16 @@ async fn a_new_user_message_also_releases_its_cancelled_questions() {
     let mut fixture = Fixture::new().await;
     let id = fixture.ask(0, None).await;
     crate::chat::install_test_send_caps(&fixture.app).await;
-    let (chat_id, revision) = {
+    let chat_id = {
         let session = fixture.sessions[0].lock().await;
         session.user_interrupt_flag.store(true, Ordering::SeqCst);
-        (session.chat_id.clone(), session.settings_revision())
+        session.chat_id.clone()
     };
     let body = serde_json::json!({
-        "type": "user_message_versioned",
+        "type": "user_message",
         "client_request_id": uuid::Uuid::new_v4().to_string(),
         "content": "Never mind the question",
         "suppress_auto_enrichment": true,
-        "settings": {"revision": revision},
     });
     let response = crate::chat::handle_v1_chat_command(
         axum::extract::State(fixture.app.clone()),

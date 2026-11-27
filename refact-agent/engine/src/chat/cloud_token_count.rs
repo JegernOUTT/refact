@@ -1,6 +1,6 @@
 use super::handlers::instant_settings::{ProviderScope, SETTINGS_DISPATCH_REFUSED};
 use super::perf_diagnostics;
-use super::stream_core::{revalidate_filename_policy, CountHandoff, FilenameAudit, LlmStreamError, ABORT_ERROR_MESSAGE};
+use super::stream_core::{published_provider, revalidate_filename_policy, CountHandoff, FilenameAudit, LlmStreamError, PublishedProvider, ABORT_ERROR_MESSAGE};
 use super::types::ChatSession;
 use std::sync::{
     Arc,
@@ -19,7 +19,7 @@ use crate::global_context::SharedGlobalContext;
 use crate::llm::adapter::{AdapterSettings, HttpParts, LlmWireAdapter};
 use crate::llm::LlmRequest;
 use crate::privacy::filename_filter;
-use crate::providers::oauth_refresh::resolve_live_oauth_model;
+use crate::providers::{oauth_refresh::resolve_live_oauth_model, ProviderRegistry};
 use refact_core::model_caps::{ANTHROPIC_CLOUD_TOKENIZER, CLAUDE_CLOUD_TOKENIZER_ALIAS};
 
 const CLOUD_TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,6 +86,7 @@ pub(super) fn spawn_input_token_count_task(
     let started_at = perf_diagnostics::is_enabled().then(std::time::Instant::now);
     let req = req.clone();
     let model_rec = model_rec.clone();
+    let published = published_provider();
     Some(tokio::spawn(async move {
         let scoped = if let Some(admission) = admission {
             admission.wake.await.ok()?;
@@ -98,7 +99,7 @@ pub(super) fn spawn_input_token_count_task(
         }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, filename_policy).await
+                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, filename_policy, published).await
             }
         };
         if let Some(started_at) = started_at {
@@ -264,8 +265,9 @@ fn header_names(headers: &HeaderMap) -> Vec<String> {
 async fn send_cloud_count_request(
     client: &reqwest::Client,
     http_parts: &HttpParts,
+    gcx: &SharedGlobalContext,
     scope: Option<&ProviderScope>,
-    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
+    check: impl FnOnce(Option<&mut ChatSession>, &ProviderRegistry) -> Result<(), LlmStreamError>,
 ) -> Result<usize, String> {
     let mut request = client
         .post(&http_parts.url)
@@ -280,7 +282,7 @@ async fn send_cloud_count_request(
     let request = request
         .build()
         .map_err(|err| err.without_url().to_string())?;
-    check_count_handoff(scope, check).await?;
+    check_count_handoff(gcx, scope, check).await?;
     let response = client
         .execute(request)
         .await
@@ -303,13 +305,23 @@ async fn send_cloud_count_request(
 }
 
 async fn check_count_handoff(
+    gcx: &SharedGlobalContext,
     scope: Option<&ProviderScope>,
-    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
+    check: impl FnOnce(Option<&mut ChatSession>, &ProviderRegistry) -> Result<(), LlmStreamError>,
 ) -> Result<(), LlmStreamError> {
     let Some(scope) = scope else {
-        return check(None);
+        return check(None, &*gcx.providers.read().await);
     };
-    let mut live = scope.session.lock().await;
+    let (mut live, registry) = loop {
+        let live = scope.session.lock().await;
+        match gcx.providers.try_read() {
+            Ok(registry) => break (live, registry),
+            Err(_) => {
+                drop(live);
+                drop(gcx.providers.read().await);
+            }
+        }
+    };
     if scope.execution_abort.load(Ordering::Acquire)
         || live.user_interrupt_flag.load(Ordering::Acquire)
         || !Arc::ptr_eq(&scope.execution_abort, &live.execution_abort)
@@ -322,7 +334,7 @@ async fn check_count_handoff(
         .verify(&scope.app, &scope.session, &live)
         .map_err(|_| refused())?;
     {
-        let settings = live.settings.try_lock().map_err(|_| refused())?;
+        let settings = live.settings.lock().unwrap();
         if !scope.admitted.load(Ordering::Acquire)
             || !settings.dispatched
             || settings.awaiting_dispatch.as_ref().is_none_or(|pin| {
@@ -340,7 +352,7 @@ async fn check_count_handoff(
             return Err(refused().into());
         }
     }
-    check(Some(&mut live))
+    check(Some(&mut live), &registry)
 }
 
 async fn try_count_input_tokens(
@@ -351,15 +363,18 @@ async fn try_count_input_tokens(
     scoped: Option<(ProviderScope, CountHandoff)>,
     abort: &AtomicBool,
     filename_policy: Option<FilenameAudit>,
+    published: Option<PublishedProvider>,
 ) -> Option<CloudInputTokenCount> {
     let provider = model_rec.id.split('/').next().unwrap_or_default();
-    let revision = gcx
-        .providers
-        .read()
-        .await
-        .instance_revisions()
-        .get(provider)
-        .copied();
+    let revision = {
+        let registry = gcx.providers.read().await;
+        if let Some(published) = &published {
+            if published.verify(&registry).is_err() {
+                return None;
+            }
+        }
+        registry.instance_revisions().get(provider).copied()
+    };
     let (scope, handoff) = match scoped {
         Some((scope, handoff)) => (Some(scope), Some(handoff)),
         None => (None, None),
@@ -389,22 +404,20 @@ async fn try_count_input_tokens(
     );
 
     let auth_epoch = crate::providers::oauth_refresh::model_oauth_auth_epoch(model_rec);
-    let check = |session: Option<&mut ChatSession>| {
+    let check = |session: Option<&mut ChatSession>, providers: &ProviderRegistry| {
         if abort.load(Ordering::Acquire) {
             return Err(ABORT_ERROR_MESSAGE.to_owned().into());
         }
-        let providers = gcx
-            .providers
-            .try_read()
-            .map_err(|_| "Cloud count provider changed".to_owned())?;
+        if let Some(published) = &published {
+            published.verify(providers)?;
+        }
         if providers.instance_revisions().get(provider).copied() != revision
             || auth_epoch.is_some_and(|epoch| providers.auth_epoch(provider) != Some(epoch))
         {
             return Err("Cloud count provider changed".to_owned().into());
         }
-        drop(providers);
         if let (Some(handoff), Some(session)) = (&handoff, session) {
-            handoff.verify(session)?;
+            handoff.verify(session, providers)?;
         } else if let Some((mut audited_policy, _)) = filename_policy {
             revalidate_filename_policy(gcx, &mut audited_policy, &req.messages, &model_rec.id, None)?;
         } else {
@@ -412,7 +425,7 @@ async fn try_count_input_tokens(
         }
         Ok(())
     };
-    match send_cloud_count_request(client, &parts, scope.as_ref(), check).await {
+    match send_cloud_count_request(client, &parts, gcx, scope.as_ref(), check).await {
         Ok(input_tokens) => Some(CloudInputTokenCount {
             usage: ChatUsage {
                 prompt_tokens: input_tokens,

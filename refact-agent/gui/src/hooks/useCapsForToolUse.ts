@@ -140,8 +140,6 @@ export function useCapsForToolUse() {
     usableModels,
     usableModelsForPlan,
     currentModel,
-    preselectModel: resolution.preselect,
-    modelSelectionRequired: isNewChat && !currentModel,
     currentModelDiscoveryPending,
     setCapModel,
     isMultimodalitySupportedForCurrentModel,

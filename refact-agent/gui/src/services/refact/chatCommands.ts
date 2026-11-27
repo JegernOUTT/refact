@@ -59,10 +59,6 @@ export type SettingsMutation = {
   patch: OrdinarySettingsPatch;
 };
 
-export type SendSettings =
-  | { revision: string; pending_patch?: never }
-  | { revision?: never; pending_patch: SettingsMutation };
-
 type UserMessageFields = {
   app_context_ids?: string[];
   content: MessageContent;
@@ -79,20 +75,14 @@ export type SettingsMutationResult = {
   current_revision: string;
 };
 
-export type VersionedSendResult = {
+export type UserMessageReceipt = {
   status: "queued" | "duplicate";
   disposition?: string;
   client_request_id: string;
-  settings_revision: string;
-  settings?: SettingsMutationResult;
 };
 
-export type VersionedSendCommand = {
-  type: "user_message_versioned";
-  settings: SendSettings;
-} & UserMessageFields;
-
 export type ChatCommandBase =
+  | ({ type: "user_message" } & UserMessageFields)
   | {
       type: "python_approval_decision";
       request_id: string;
@@ -345,7 +335,7 @@ export class ChatSettingsConflictError extends ChatCommandHttpError {
   constructor(body: string) {
     super(
       409,
-      "Chat settings changed. Review the current settings before sending again.",
+      "Chat settings changed. Review the current settings before editing again.",
       body,
     );
     this.name = "ChatSettingsConflictError";
@@ -372,7 +362,6 @@ async function postChatCommand(
   apiKey: string | undefined,
   command:
     | ChatCommandBase
-    | VersionedSendCommand
     | { type: "open_chat"; seed?: OrdinarySettingsPatch },
   priority?: boolean,
   clientRequestId = uuidv4(),
@@ -466,7 +455,7 @@ function isSettingsMutationResult(
   );
 }
 
-async function readVersionedReceipt(
+async function readCommandReceipt(
   response: Response,
 ): Promise<Record<string, unknown>> {
   try {
@@ -500,7 +489,7 @@ export async function openChatSession(
     id,
     signal,
   );
-  const payload = await readVersionedReceipt(response);
+  const payload = await readCommandReceipt(response);
   if (
     response.status !== 200 ||
     payload.client_request_id !== id ||
@@ -527,7 +516,7 @@ export async function updateVersionedChatSettings(
     type: "set_params_versioned",
     mutation,
   });
-  const payload = await readVersionedReceipt(response);
+  const payload = await readCommandReceipt(response);
   if (
     !isSettingsMutationResult(payload.settings, mutation.mutation_id) ||
     payload.status !== payload.settings.status
@@ -539,11 +528,10 @@ export async function updateVersionedChatSettings(
   return payload.settings;
 }
 
-export async function sendVersionedUserMessage(
+export async function sendUserMessage(
   chatId: string,
   content: MessageContent,
   connection: PortOrConnection,
-  settings: SendSettings,
   options: {
     apiKey?: string;
     priority?: boolean;
@@ -555,13 +543,13 @@ export async function sendVersionedUserMessage(
     attachments?: unknown[];
     signal?: AbortSignal;
   },
-): Promise<VersionedSendResult> {
+): Promise<UserMessageReceipt> {
   const response = await postChatCommand(
     chatId,
     connection,
     options.apiKey,
     {
-      type: "user_message_versioned",
+      type: "user_message",
       ...userMessageFields(
         content,
         options.contextFiles,
@@ -572,61 +560,28 @@ export async function sendVersionedUserMessage(
       ...(options.attachments?.length
         ? { attachments: options.attachments }
         : {}),
-      settings,
     },
     options.priority ?? false,
     options.requestId,
     options.signal,
   );
-  const payload = await readVersionedReceipt(response);
-  const info = payload.settings;
-  const revision = payload.settings_revision;
+  const payload = await readCommandReceipt(response);
   if (
-    payload.client_request_id === options.requestId &&
-    isSettingsRevision(revision) &&
-    (settings.pending_patch !== undefined ||
-      revision === settings.revision ||
-      revisionPrecedes(settings.revision, revision))
+    payload.client_request_id !== options.requestId ||
+    (payload.status !== "queued" && payload.status !== "duplicate") ||
+    (payload.status === "queued"
+      ? response.status !== 202
+      : response.status !== 200) ||
+    (payload.disposition !== undefined &&
+      typeof payload.disposition !== "string")
   ) {
-    if (
-      response.status === 200 &&
-      payload.status === "duplicate" &&
-      info === undefined
-    ) {
-      return {
-        status: "duplicate",
-        disposition:
-          typeof payload.disposition === "string"
-            ? payload.disposition
-            : undefined,
-        client_request_id: options.requestId,
-        settings_revision: revision,
-      };
-    }
-    if (response.status === 202 && payload.status === "queued") {
-      if (settings.pending_patch) {
-        if (
-          isSettingsMutationResult(info, settings.pending_patch.mutation_id) &&
-          info.result_revision === revision &&
-          info.current_revision === revision
-        ) {
-          return {
-            status: "queued",
-            client_request_id: options.requestId,
-            settings_revision: revision,
-            settings: info,
-          };
-        }
-      } else if (info === undefined) {
-        return {
-          status: "queued",
-          client_request_id: options.requestId,
-          settings_revision: revision,
-        };
-      }
-    }
+    throw new Error("The engine did not confirm that the message was queued.");
   }
-  throw new Error("The engine did not confirm that the message was queued.");
+  return {
+    status: payload.status,
+    client_request_id: options.requestId,
+    disposition: payload.disposition,
+  };
 }
 
 export async function applyValidatedChatSettings(
@@ -639,7 +594,7 @@ export async function applyValidatedChatSettings(
     type: "set_params",
     patch,
   });
-  const payload = await readVersionedReceipt(response);
+  const payload = await readCommandReceipt(response);
   return payload.status === "applied" &&
     isSettingsRevision(payload.settings_revision)
     ? payload.settings_revision

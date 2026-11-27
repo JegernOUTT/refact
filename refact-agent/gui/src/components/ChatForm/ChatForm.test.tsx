@@ -1946,7 +1946,7 @@ describe("ChatForm", () => {
     expect(textarea).toHaveValue(draft);
   });
 
-  test("context rebuild gate disables send, explains why, keeps the draft and wires the rebuild action", async () => {
+  test("context rebuild warning explains the issue and wires the rebuild action without disabling Send", async () => {
     const fakeOnSubmit = vi.fn();
     const previewRequests: { path: string; body: unknown }[] = [];
     server.use(
@@ -1990,9 +1990,7 @@ describe("ChatForm", () => {
     expect(rebuildButton).toBeEnabled();
 
     await user.type(textarea, "keep this draft");
-    expect(screen.getByLabelText("Send message")).toBeDisabled();
-    await user.keyboard("{Enter}");
-    expect(fakeOnSubmit).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Send message")).toBeEnabled();
     expect(textarea).toHaveValue("keep this draft");
 
     await user.click(rebuildButton);

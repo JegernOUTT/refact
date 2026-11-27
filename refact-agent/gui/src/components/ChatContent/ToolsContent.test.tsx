@@ -283,13 +283,10 @@ describe("ToolsContent Python calls", () => {
   });
 
   it("uses dedicated check_agents actions for the nested result’s card IDs", async () => {
-    const send = vi
-      .spyOn(chatCommands, "sendVersionedUserMessage")
-      .mockResolvedValue({
-        status: "queued",
-        client_request_id: "fixture",
-        settings_revision: "r0",
-      });
+    const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
+      status: "queued",
+      client_request_id: "fixture",
+    });
     const record = {
       ...nestedCall("check_agents", CHECK_AGENTS_OUTPUT),
       line: 1,
@@ -312,7 +309,6 @@ describe("ToolsContent Python calls", () => {
         selectCurrentThreadId(store.getState()),
         formatAgentActionCommand("pulse", "T-1"),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,

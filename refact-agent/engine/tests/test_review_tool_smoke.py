@@ -86,9 +86,9 @@ def run(server, options):
     if boundary == 0:
         settings = server.call("POST", path, settings_command(revision, {"model": options.model, "mode": "review"}))
         assert settings["status"] == "applied", settings
-        revision = settings["settings"]["current_revision"]
-    receipt = server.call("POST", path, send_command(revision, options.prompt))
-    assert receipt["status"] == "queued" and receipt["settings_revision"] == revision, receipt
+    command = send_command(options.prompt)
+    receipt = server.call("POST", path, command)
+    assert receipt["status"] == "queued" and receipt["client_request_id"] == command["client_request_id"], receipt
     started, settled, outcome, current = time.time(), 0, "timeout", {}
     while time.time() - started < options.limit:
         time.sleep(6)

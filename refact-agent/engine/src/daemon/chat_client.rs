@@ -194,30 +194,40 @@ impl ProxyChatClient {
         .boxed())
     }
 
-    /// One revision-bound Send; a settings patch travels with it instead of a separate round trip.
+    pub(super) async fn set_params_versioned(
+        &self,
+        chat_id: &str,
+        client_request_id: String,
+        settings_revision: serde_json::Value,
+        patch: serde_json::Value,
+    ) -> Result<(), ChatClientError> {
+        self.send_command(
+            chat_id,
+            json!({
+                "client_request_id": client_request_id,
+                "type": "set_params_versioned",
+                "mutation": {
+                    "expected_revision": settings_revision,
+                    "mutation_id": uuid::Uuid::new_v4(),
+                    "patch": patch,
+                },
+            }),
+        )
+        .await
+    }
+
     pub async fn send_user_message(
         &self,
         chat_id: &str,
         client_request_id: String,
         prompt: &str,
-        settings_revision: serde_json::Value,
-        patch: Option<serde_json::Value>,
     ) -> Result<(), ChatClientError> {
-        let settings = match patch {
-            Some(patch) => json!({"pending_patch": {
-                "expected_revision": settings_revision,
-                "mutation_id": uuid::Uuid::new_v4(),
-                "patch": patch,
-            }}),
-            None => json!({"revision": settings_revision}),
-        };
         self.send_command(
             chat_id,
             json!({
                 "client_request_id": client_request_id,
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": prompt,
-                "settings": settings,
             }),
         )
         .await
@@ -636,7 +646,6 @@ async fn send_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test(start_paused = true)]
     async fn send_command_times_out_on_unresponsive_endpoint() {
@@ -654,7 +663,7 @@ mod tests {
                 .unwrap();
         let request = tokio::spawn(async move {
             client
-                .send_user_message("chat", "request".to_string(), "hello", json!(null), None)
+                .send_user_message("chat", "request".to_string(), "hello")
                 .await
         });
         accepted_rx.await.unwrap();
@@ -664,94 +673,6 @@ mod tests {
         assert!(error.contains("failed to send chat command"));
         assert!(error.contains("timed out") || error.contains("connection closed"));
         server.abort();
-    }
-
-    async fn capture_command(
-        listener: &tokio::net::TcpListener,
-        response: &str,
-    ) -> serde_json::Value {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0u8; 4096];
-        let body_start = loop {
-            let read = socket.read(&mut buf).await.unwrap();
-            assert!(read > 0, "client closed before sending its command");
-            request.extend_from_slice(&buf[..read]);
-            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&request[..body_start]).to_ascii_lowercase();
-        assert!(
-            headers.starts_with("post /p/p/v1/chats/chat/commands "),
-            "{headers}"
-        );
-        let length: usize = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        while request.len() < body_start + length {
-            let read = socket.read(&mut buf).await.unwrap();
-            assert!(read > 0);
-            request.extend_from_slice(&buf[..read]);
-        }
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len()
-        );
-        socket.write_all(reply.as_bytes()).await.unwrap();
-        serde_json::from_slice(&request[body_start..body_start + length]).unwrap()
-    }
-
-    #[tokio::test]
-    async fn run_send_is_one_versioned_message_carrying_its_patch_on_the_opened_revision() {
-        use refact_chat_api::versioned_settings::{SettingsIncarnation, SettingsRevision};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let revision =
-            serde_json::to_value(SettingsRevision::initial(SettingsIncarnation::fresh())).unwrap();
-        let opened = json!({"status": "existing", "settings_revision": revision}).to_string();
-        let server = tokio::spawn(async move {
-            let open = capture_command(&listener, &opened).await;
-            let send = capture_command(&listener, r#"{"status":"queued"}"#).await;
-            (open, send)
-        });
-        let client =
-            ProxyChatClient::new(format!("http://127.0.0.1:{port}"), "p".to_string(), None)
-                .unwrap();
-        let current = client.open_chat("chat").await.unwrap();
-        assert_eq!(current, revision);
-        let patch = json!({"mode": "agent", "tool_use": "agent"});
-        let send_id = uuid::Uuid::new_v4().to_string();
-        client
-            .send_user_message(
-                "chat",
-                send_id.clone(),
-                "hello",
-                current,
-                Some(patch.clone()),
-            )
-            .await
-            .unwrap();
-        let (open, send) = server.await.unwrap();
-        assert_eq!(open["type"], "open_chat");
-        let command: refact_chat_api::VersionedCommand = serde_json::from_value(send).unwrap();
-        let refact_chat_api::VersionedCommand::UserMessageVersioned(send) = command else {
-            panic!("the CLI must send user_message_versioned");
-        };
-        assert_eq!(send.client_request_id, send_id);
-        assert_eq!(send.content, json!("hello"));
-        let refact_chat_api::SendSettings::Pending(pending) = send.settings else {
-            panic!("the CLI settings patch must travel with the Send");
-        };
-        assert_eq!(
-            serde_json::to_value(pending.pending_patch.expected_revision).unwrap(),
-            revision
-        );
-        assert_eq!(pending.pending_patch.patch, patch);
     }
 
     #[tokio::test]

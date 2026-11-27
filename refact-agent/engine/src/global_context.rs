@@ -658,6 +658,12 @@ impl HttpClientAccess for GlobalContext {
 const CAPS_RELOAD_BACKOFF: u64 = 60; // seconds
 const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
 
+fn provider_caps_revisions(providers: &crate::providers::ProviderRegistry) -> Arc<HashMap<String, u64>> {
+    Arc::new(providers.iter().filter_map(|(id, _)| {
+        providers.instance_caps_revision(id).map(|revision| (id.to_owned(), revision))
+    }).collect())
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapsConfigProbe {
     pub(crate) generation: u64,
@@ -1027,6 +1033,7 @@ async fn rebuild_caps(
                     gcx.client_state_refresh
                         .remember_discovery(caps.clone(), revisions);
                     state.caps = Some(caps.clone());
+                    state.provider_revisions = provider_caps_revisions(&providers);
                     state.loaded_project_root = Some(probe.project_root);
                     state.last_error.clear();
                     gcx.tool_catalog_generations.advance_capabilities();
@@ -1232,6 +1239,7 @@ pub async fn create_global_context(
         config_dir: config_dir.clone(),
         caps_state: Arc::new(ARwLock::new(CapsState {
             caps: None,
+            provider_revisions: Default::default(),
             reading_lock: Arc::new(AMutex::<bool>::new(false)),
             last_error: String::new(),
             last_attempted_ts: 0,
@@ -1345,8 +1353,10 @@ pub mod tests {
         loaded_at: u64,
     ) {
         let probe = caps_config_probe(gcx).await;
+        let providers = gcx.providers.read().await;
         let mut state = gcx.caps_state.write().await;
         state.caps = Some(caps);
+        state.provider_revisions = provider_caps_revisions(&providers);
         state.loaded_project_root = Some(probe.project_root.clone());
         state.last_attempted_ts = loaded_at;
         *gcx.caps_config_probe.lock().unwrap() = Some(probe);
@@ -1806,6 +1816,7 @@ pub mod tests {
             config_dir,
             caps_state: Arc::new(ARwLock::new(CapsState {
                 caps: None,
+                provider_revisions: Default::default(),
                 reading_lock: Arc::new(AMutex::<bool>::new(false)),
                 last_error: String::new(),
                 last_attempted_ts: 0,

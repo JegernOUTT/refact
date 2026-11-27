@@ -7,12 +7,10 @@ import {
   newChatAction,
   applyChatEvent,
   beginChatSettingsStream,
-  buildThreadParamsPatch,
   observeChatSettingsHeader,
   restoreChat,
   createChatWithId,
 } from "./actions";
-import { settingsForSend } from "./versionedSettings";
 import {
   selectCodeModeEnabledById,
   selectCodeModeStatusById,
@@ -48,7 +46,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         chat_id: chatId,
         type: "snapshot",
         seq: "1",
-        versioned_send_supported: true,
         settings_revision: "r0",
         thread: {
           id: chatId,
@@ -109,7 +106,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           const runtime = state.threads[chatId];
           expect(runtime?.thread.boost_reasoning).toBe(expected);
           expect(runtime?.settings_intent).toBeUndefined();
-          expect(settingsForSend(runtime)).toEqual({ revision: "r0" });
         }
       },
     );
@@ -132,13 +128,12 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           const runtime = state.threads[chatId];
           expect(runtime?.thread.boost_reasoning).toBe(false);
           expect(runtime?.settings_revision).toBeUndefined();
-          expect(() => settingsForSend(runtime)).toThrow(/still loading/);
         }
       },
     );
 
     test.each(["header", "snapshot"] as const)(
-      "a rejected full %s requires a new valid full baseline before Send",
+      "a rejected full %s requires a new valid full baseline before accepting settings updates",
       (source) => {
         const valid = snapshot({ boost_reasoning: true });
         const bad = {
@@ -160,22 +155,13 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
               })
             : applyChatEvent({ ...bad, seq: "2", settings_revision: "r2" }),
         );
-        expect(() => settingsForSend(state.threads[chatId])).toThrow(
-          /still loading/,
-        );
 
         state = chatReducer(state, delta("3", { temperature: 0.6 }));
         expect(state.threads[chatId]?.last_applied_seq).toBe("3");
         expect(state.threads[chatId]?.thread.temperature).toBe(0.6);
         expect(state.threads[chatId]?.thread.boost_reasoning).toBe(true);
-        expect(() => settingsForSend(state.threads[chatId])).toThrow(
-          /still loading/,
-        );
 
         state = chatReducer(state, delta("4", { boost_reasoning: null }));
-        expect(() => settingsForSend(state.threads[chatId])).toThrow(
-          /still loading/,
-        );
 
         const recovered = snapshot();
         state = chatReducer(
@@ -195,9 +181,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         );
         expect(state.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
         expect(state.threads[chatId]?.settings_intent).toBeUndefined();
-        expect(settingsForSend(state.threads[chatId])).toEqual({
-          revision: "r5",
-        });
       },
     );
 
@@ -217,24 +200,20 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
       ).toBe(false);
       const inherited = update("4", { boost_reasoning: null });
       expect(inherited?.thread.boost_reasoning).toBeUndefined();
-      expect(settingsForSend(inherited)).toEqual({ revision: "r4" });
       expect(update("3", { boost_reasoning: true })).toBe(inherited);
 
       const malformed = update("5", { boost_reasoning: "false" });
       expect(malformed?.thread.boost_reasoning).toBeUndefined();
-      expect(() => settingsForSend(malformed)).toThrow(/still loading/);
       expect(update("4", { boost_reasoning: false })).toBe(malformed);
 
       const unrelated = update("6", { temperature: 0.7 });
       expect(unrelated?.thread.temperature).toBe(0.7);
       expect(unrelated?.last_applied_seq).toBe("6");
-      expect(() => settingsForSend(unrelated)).toThrow(/still loading/);
       expect(update("5", { boost_reasoning: false })).toBe(unrelated);
 
       const recovered = update("7", { boost_reasoning: null });
       expect(recovered?.thread.boost_reasoning).toBeUndefined();
       expect(recovered?.settings_intent).toBeUndefined();
-      expect(settingsForSend(recovered)).toEqual({ revision: "r7" });
     });
 
     test("a new settings stream cannot repair the replaced stream's incomplete baseline with a sparse update", () => {
@@ -256,18 +235,12 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         beginChatSettingsStream({ chatId, streamId: "replacement" }),
       );
       state = chatReducer(state, delta("3", { boost_reasoning: false }));
-      expect(() => settingsForSend(state.threads[chatId])).toThrow(
-        /still loading/,
-      );
 
       state = chatReducer(
         state,
         applyChatEvent({ ...snapshot(), settings_revision: "replacement-r0" }),
       );
       expect(state.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
-      expect(settingsForSend(state.threads[chatId])).toEqual({
-        revision: "replacement-r0",
-      });
     });
 
     test("metadata restores leave live reasoning alone; full restores can replace stale false with inheritance", () => {
@@ -290,15 +263,9 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
       };
       let state = chatReducer(initialState, restoreChat(metadata));
       expect(state.threads[chatId]?.thread.boost_reasoning).toBe(false);
-      expect(
-        buildThreadParamsPatch(state.threads[chatId]!.thread, false),
-      ).toHaveProperty("boost_reasoning", false);
       state = chatReducer(state, restoreChat({ ...metadata, boost_reasoning }));
       const restored = state.threads[chatId]!.thread;
       expect(restored.boost_reasoning).toBeUndefined();
-      expect(buildThreadParamsPatch(restored, false)).not.toHaveProperty(
-        "boost_reasoning",
-      );
 
       state = chatReducer(
         state,
@@ -310,12 +277,9 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         restoreChat({ ...metadata, boost_reasoning: false }),
       );
       expect(state.threads[chatId]?.thread.boost_reasoning).toBe(true);
-      expect(settingsForSend(state.threads[chatId])).toEqual({
-        revision: "r0",
-      });
     });
 
-    test("cached reasoning does not authorize Send without a live revision", () => {
+    test("cached reasoning does not establish a live revision", () => {
       const cached = {
         id: chatId,
         title: "Archived chat",
@@ -328,28 +292,18 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         boost_reasoning: false,
       };
       const state = chatReducer(initialState, restoreChat(cached));
-      expect(
-        buildThreadParamsPatch(state.threads[chatId]!.thread, false),
-      ).toHaveProperty("boost_reasoning", false);
 
       const live = chatReducer(
         state,
         applyChatEvent({
           ...snapshot(),
-          versioned_send_supported: undefined,
           settings_revision: undefined,
         }),
       );
       expect(live.threads[chatId]?.settings_revision).toBeUndefined();
       expect(live.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
       const reopened = chatReducer(live, restoreChat(cached));
-      expect(() => settingsForSend(reopened.threads[chatId])).toThrow(
-        /still loading/,
-      );
       expect(reopened.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
-      expect(
-        buildThreadParamsPatch(reopened.threads[chatId]!.thread, false),
-      ).not.toHaveProperty("boost_reasoning");
     });
   });
 

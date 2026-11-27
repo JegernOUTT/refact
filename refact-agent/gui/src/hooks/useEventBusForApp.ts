@@ -65,6 +65,7 @@ export function useEventBusForApp() {
           void dispatch(
             newChatWithInitialMessages({
               title: payload.title,
+              mode: payload.mode,
               messages: payload.messages,
             }),
           );

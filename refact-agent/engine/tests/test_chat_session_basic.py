@@ -12,7 +12,7 @@ async def test_subscribe_returns_snapshot(chat):
 
 
 async def test_send_command_accepted(chat):
-    body, request_id = await chat.command("user_message_versioned", content="Hello, world!")
+    body, request_id = await chat.command("user_message", content="Hello, world!")
     assert body["status"] == "queued"
     ack = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
     assert ack["accepted"] is True

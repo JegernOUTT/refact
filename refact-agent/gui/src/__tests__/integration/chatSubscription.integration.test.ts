@@ -10,7 +10,7 @@ import {
   ChatCommandHttpError,
   resetChatParamsSyncState,
   sendChatCommand,
-  sendVersionedUserMessage,
+  sendUserMessage,
   updateChatParams,
 } from "../../services/refact/chatCommands";
 import {
@@ -81,16 +81,10 @@ describe(
     }
 
     const send = (id: string, text: string) =>
-      sendVersionedUserMessage(
-        id,
-        text,
-        fixture.port,
-        { revision: fixture.revision },
-        {
-          clientMessageId: uuidv4(),
-          requestId: `00000000000000000000000000000001.00000000000000000000000000000001.${uuidv4()}`,
-        },
-      );
+      sendUserMessage(id, text, fixture.port, {
+        clientMessageId: uuidv4(),
+        requestId: `00000000000000000000000000000001.00000000000000000000000000000001.${uuidv4()}`,
+      });
 
     it("sends abort through the command API and returns its request ID", async () => {
       const id = await sendChatCommand("abort", fixture.port, undefined, {
@@ -120,7 +114,7 @@ describe(
       expect(fixture.requests[0]).toMatchObject({
         chatId: "chat /?é",
         command: {
-          type: "user_message_versioned",
+          type: "user_message",
           content: "Hello 🌍",
           client_request_id: expect.any(String) as unknown,
         },

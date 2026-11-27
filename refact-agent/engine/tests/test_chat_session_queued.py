@@ -80,7 +80,7 @@ async def test_queued_messages_order():
         for msg in messages:
             await fixture_command(session, LSP_URL, chat_id, {
                 "client_request_id": str(uuid.uuid4()),
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": msg
             })
             await asyncio.sleep(0.1)  # Tiny delay to ensure ordering
@@ -142,7 +142,7 @@ async def test_queue_size_updates():
         # Send first message
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "First"
         })
 
@@ -150,7 +150,7 @@ async def test_queue_size_updates():
         await asyncio.sleep(0.5)
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Second"
         })
 
@@ -203,7 +203,7 @@ async def test_two_subscribers():
         })
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Hello from both subscribers"
         })
 
@@ -279,7 +279,7 @@ async def test_concurrent_writers():
             for i in range(2):
                 await fixture_command(session, LSP_URL, chat_id, {
                     "client_request_id": str(uuid.uuid4()),
-                    "type": "user_message_versioned",
+                    "type": "user_message",
                     "content": f"Client A message {i+1}"
                 })
                 await asyncio.sleep(0.3)
@@ -289,7 +289,7 @@ async def test_concurrent_writers():
             for i in range(2):
                 await fixture_command(session, LSP_URL, chat_id, {
                     "client_request_id": str(uuid.uuid4()),
-                    "type": "user_message_versioned",
+                    "type": "user_message",
                     "content": f"Client B message {i+1}"
                 })
                 await asyncio.sleep(0.3)
@@ -352,7 +352,7 @@ async def test_abort_clears_draft():
         # Start generation
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Write a very long essay about programming"
         })
 
@@ -428,7 +428,7 @@ async def test_empty_message():
         # Send empty message
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": ""
         })
 
@@ -488,7 +488,7 @@ async def test_setparams_during_generation():
         # Start generation
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Hello"
         })
 
@@ -531,7 +531,7 @@ async def test_snapshot_after_messages():
         })
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "First message for snapshot test"
         })
 
@@ -542,7 +542,7 @@ async def test_snapshot_after_messages():
     async with aiohttp.ClientSession() as session:
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Second message for snapshot test"
         })
 
@@ -704,7 +704,7 @@ async def test_multiple_threads_simultaneously():
             })
             await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'user_message_versioned',
+                'type': 'user_message',
                 'content': thread['prompt']
             })
             if thread['type'] == 'abort':
@@ -792,7 +792,7 @@ async def test_thread_isolation():
             })
             await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'user_message_versioned',
+                'type': 'user_message',
                 'content': thread['prompt']
             })
 
@@ -885,7 +885,7 @@ async def test_thinking_mode():
 
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "What is 17 * 23? Think step by step."
         })
 
@@ -983,7 +983,7 @@ async def test_thinking_mode_with_tools():
 
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "List the files in the current directory using tree tool."
         })
 

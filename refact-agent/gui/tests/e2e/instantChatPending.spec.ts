@@ -4,9 +4,8 @@ import { expect, test, type Page } from "@playwright/test";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
 import type {
   ChatCommand,
-  VersionedSendCommand,
   SettingsMutationResult,
-  VersionedSendResult,
+  UserMessageReceipt,
 } from "../../src/services/refact/chatCommands";
 import type { ChatEventEnvelope } from "../../src/services/refact/chatSubscription";
 import type { ChatMessage } from "../../src/services/refact/types";
@@ -14,7 +13,6 @@ import type {} from "./instant-chat-pending";
 
 const REVISION = "2c26744e0d724da6bd9da5c62592f246.0000000000000000";
 const PENDING_LIST = "Pending message submissions";
-const WAITING = "Queued — not yet saved";
 
 const PROJECT = "pending-fixture";
 const INCARNATION = REVISION.split(".")[0];
@@ -103,10 +101,7 @@ async function startInstantChatMock(
   let opened = !fresh;
   const subscriptions: { url: URL; response: ServerResponse }[] = [];
   const commands: {
-    command:
-      | ChatCommand
-      | (VersionedSendCommand & { client_request_id: string })
-      | { type: "open_chat"; client_request_id: string };
+    command: ChatCommand | { type: "open_chat"; client_request_id: string };
     response: ServerResponse;
   }[] = [];
   const server = createServer((request, response) => {
@@ -300,18 +295,20 @@ async function startInstantChatMock(
     commands,
     open,
     close,
-    finishOpen() {
+    finishSend() {
       const command = commands.find(
-        (item) => item.command.type === "open_chat",
+        (item) => item.command.type === "user_message",
       );
-      if (!command) throw new Error("Expected explicit open_chat");
+      if (!command) throw new Error("Expected Send");
       opened = true;
-      json(command.response, {
-        status: "created",
-        client_request_id: command.command.client_request_id,
-        incarnation: INCARNATION,
-        settings_revision: REVISION,
-      });
+      json(
+        command.response,
+        {
+          status: "queued",
+          client_request_id: command.command.client_request_id,
+        },
+        202,
+      );
     },
   };
 }
@@ -457,16 +454,15 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
 
     await expect
       .poll(() => commands.map(({ command }) => command.type))
-      .toEqual(["user_message_versioned"]);
+      .toEqual(["user_message"]);
     const [{ command, response: receipt }] = commands;
-    if (command.type !== "user_message_versioned")
-      throw new Error("Expected versioned Send");
+    if (command.type !== "user_message") throw new Error("Expected Send");
     const requestId = command.client_request_id;
+    const clientMessageId = command.client_message_id;
     expect(requestId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
     expect(receipt.headersSent).toBe(false);
     expect(command).toMatchObject({
-      client_message_id: requestId,
-      settings: { revision: REVISION },
+      client_message_id: expect.any(String),
       content: [
         { type: "text", text: `${prompt}\n` },
         {
@@ -485,7 +481,6 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
     const accepted = {
       status: "queued",
       client_request_id: requestId,
-      settings_revision: REVISION,
     };
     frame(stream, {
       chat_id: chatId,
@@ -495,7 +490,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
       accepted: true,
       result: accepted,
     });
-    await expect(pending.getByText(WAITING)).toBeVisible();
+    await expect(pending).toHaveCount(0);
     expect((await readChat(requestId)).ack).toMatchObject({
       accepted: true,
       result: accepted,
@@ -506,7 +501,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
     json(receipt, accepted, 202);
     expect((await receiptResponse).status()).toBe(202);
     await expect(attachedImage).toHaveCount(0);
-    await expect(pendingPrompt).toBeVisible();
+    await expect(pending).toHaveCount(0);
     await expect(canonical.getByText(prompt, { exact: true })).toHaveCount(0);
 
     if (!Array.isArray(command.content))
@@ -514,7 +509,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
     const message = {
       role: "user" as const,
       message_id: "canonical-prompt",
-      client_message_id: requestId,
+      client_message_id: clientMessageId,
       content: command.content.map((part) =>
         part.type === "text"
           ? { m_type: "text", m_content: part.text }
@@ -531,7 +526,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
       index: history.length,
       message,
     });
-    await expect(pending.getByText(WAITING)).toBeVisible();
+    await expect(pending).toHaveCount(0);
     saved(stream, chatId, requestId, message.message_id);
     await expect(pending).toHaveCount(0);
     await expect(canonical.getByText(prompt, { exact: true })).toBeVisible();
@@ -541,177 +536,12 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
     expect(
       final.messages.filter(
         (entry) =>
-          "client_message_id" in entry && entry.client_message_id === requestId,
+          "client_message_id" in entry &&
+          entry.client_message_id === clientMessageId,
       ),
     ).toEqual([message]);
     expect(commands.map(({ command }) => command.client_request_id)).toEqual([
       requestId,
-    ]);
-  } finally {
-    await close();
-  }
-});
-
-test("settings change then immediate Send paints pending and pins the in-flight patch", async ({
-  page,
-  baseURL,
-}) => {
-  test.setTimeout(60_000);
-  const revised = "2c26744e0d724da6bd9da5c62592f246.0000000000000001";
-  const maxTokens = 1024;
-  const prompt = `Summarize the fixture for run ${randomUUID()}.`;
-  const { chatId, subscriptions, commands, open, close } =
-    await startInstantChatMock(baseURL);
-
-  try {
-    await open(page);
-    const draft = page.getByTestId("chat-form-textarea");
-    const send = page.getByRole("button", {
-      name: "Send message",
-      exact: true,
-    });
-    const pending = page.getByRole("list", { name: PENDING_LIST });
-    const pendingPrompt = pending.getByText(prompt, { exact: true });
-    const canonicalPrompt = page
-      .getByTestId("chat-virtuoso-item")
-      .getByText(prompt, { exact: true });
-
-    await expect
-      .poll(() => readInstantChat(page))
-      .toMatchObject({ revision: REVISION, snapshotReceived: true });
-    expect(subscriptions).toHaveLength(1);
-    const [{ response: stream }] = subscriptions;
-    await draft.fill(prompt);
-    await expect(send).toBeEnabled();
-    await page.getByTitle("gpt-4o", { exact: true }).click();
-    await page
-      .getByRole("button", { name: "Token limits", exact: true })
-      .click();
-    const slider = page.getByRole("slider", { name: "Max output tokens" });
-    await expect(slider).toBeVisible();
-    await expect(slider).toHaveAttribute("aria-valuenow", "4096");
-    await slider.press("Home");
-    await expect(slider).toHaveAttribute("aria-valuenow", String(maxTokens));
-    await page.keyboard.press("Escape");
-    const commandTypes = () => commands.map(({ command }) => command.type);
-    await expect.poll(commandTypes).toEqual(["set_params_versioned"]);
-    await send.click();
-
-    await expect(pendingPrompt).toBeVisible();
-    await expect(pending.getByRole("listitem")).toHaveCount(1);
-    await expect(pending.getByText("Sending message…")).toBeVisible();
-    await expect(canonicalPrompt).toHaveCount(0);
-    await expect
-      .poll(commandTypes)
-      .toEqual(["set_params_versioned", "user_message_versioned"]);
-    const [settingsPost, sendPost] = commands;
-    const mutationCommand = settingsPost.command;
-    const sendCommand = sendPost.command;
-    if (
-      mutationCommand.type !== "set_params_versioned" ||
-      sendCommand.type !== "user_message_versioned"
-    ) {
-      throw new Error(
-        "Expected one versioned settings change and one versioned Send",
-      );
-    }
-    const { mutation_id } = mutationCommand.mutation;
-    expect(mutation_id).toMatch(
-      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
-    );
-    expect(mutationCommand.mutation).toEqual({
-      mutation_id,
-      expected_revision: REVISION,
-      patch: { max_tokens: maxTokens },
-    });
-    const requestId = sendCommand.client_request_id;
-    expect(requestId).not.toBe(mutationCommand.client_request_id);
-    expect(sendCommand.client_message_id).toBe(requestId);
-    expect(sendCommand.content).toBe(`${prompt}\n`);
-    expect(sendCommand.settings).toEqual({
-      pending_patch: mutationCommand.mutation,
-    });
-    expect(settingsPost.response.headersSent).toBe(false);
-    expect(sendPost.response.headersSent).toBe(false);
-    expect(
-      await readInstantChat(page, mutationCommand.client_request_id),
-    ).toEqual({
-      revision: REVISION,
-      snapshotReceived: true,
-      messages: [],
-      ack: undefined,
-    });
-
-    const applied = {
-      status: "applied",
-      mutation_id,
-      result_revision: revised,
-      current_revision: revised,
-    } satisfies SettingsMutationResult;
-    const settingsReceipt = { status: "applied", settings: applied };
-    frame(stream, {
-      chat_id: chatId,
-      seq: "2",
-      type: "thread_updated",
-      settings_revision: revised,
-      max_tokens: maxTokens,
-    });
-    frame(stream, {
-      chat_id: chatId,
-      seq: "3",
-      type: "ack",
-      client_request_id: mutationCommand.client_request_id,
-      accepted: true,
-      result: settingsReceipt,
-    });
-    json(settingsPost.response, settingsReceipt);
-    await expect
-      .poll(() => readInstantChat(page, mutationCommand.client_request_id))
-      .toMatchObject({
-        revision: revised,
-        ack: { accepted: true, result: settingsReceipt },
-      });
-    await expect(pendingPrompt).toBeVisible();
-
-    const sendReceipt = {
-      status: "queued",
-      client_request_id: requestId,
-      settings_revision: revised,
-      settings: { ...applied, status: "replayed" },
-    } satisfies VersionedSendResult;
-    frame(stream, {
-      chat_id: chatId,
-      seq: "4",
-      type: "ack",
-      client_request_id: requestId,
-      accepted: true,
-      result: sendReceipt,
-    });
-    json(sendPost.response, sendReceipt, 202);
-    await expect(pending.getByText(WAITING)).toBeVisible();
-    await expect(canonicalPrompt).toHaveCount(0);
-
-    const message = {
-      role: "user" as const,
-      message_id: "canonical-prompt",
-      client_message_id: requestId,
-      content: sendCommand.content,
-    };
-    frame(stream, {
-      chat_id: chatId,
-      seq: "5",
-      type: "message_added",
-      index: 0,
-      message,
-    });
-    saved(stream, chatId, requestId, message.message_id);
-    await expect(pending).toHaveCount(0);
-    await expect(canonicalPrompt).toBeVisible();
-    await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
-    expect((await readInstantChat(page)).messages).toEqual([message]);
-    expect(commandTypes()).toEqual([
-      "set_params_versioned",
-      "user_message_versioned",
     ]);
   } finally {
     await close();
@@ -774,23 +604,21 @@ test("Stop cancels the accepted running turn without submitting the next draft",
     await expect(pending.getByText(prompt, { exact: true })).toBeVisible();
 
     const commandTypes = () => commands.map(({ command }) => command.type);
-    await expect.poll(commandTypes).toEqual(["user_message_versioned"]);
+    await expect.poll(commandTypes).toEqual(["user_message"]);
     const [{ command, response: sendHttp }] = commands;
-    if (command.type !== "user_message_versioned")
-      throw new Error("Expected versioned Send");
+    if (command.type !== "user_message") throw new Error("Expected Send");
     const requestId = command.client_request_id;
+    const clientMessageId = command.client_message_id;
     expect(command).toMatchObject({
-      client_message_id: requestId,
+      client_message_id: expect.any(String),
       content: `${prompt}\n`,
-      settings: { revision: REVISION },
     });
     const publish = (event: ChatEventEnvelope) => frame(stream, event);
     const target = { chat_id: chatId };
     const accepted = {
       status: "queued",
       client_request_id: requestId,
-      settings_revision: REVISION,
-    } satisfies VersionedSendResult;
+    } satisfies UserMessageReceipt;
     publish({
       ...target,
       seq: "2",
@@ -829,7 +657,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       role: "user",
       message_id: randomUUID(),
       content: `${prompt}\n`,
-      extra: { client_message_id: requestId },
+      extra: { client_message_id: clientMessageId },
     } satisfies ChatMessage;
     const assistantId = randomUUID();
     publish({
@@ -845,9 +673,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       type: "turn_progress_updated",
       turn_progress: { ...turn, stage: "queued" },
     });
-    await expect(
-      page.getByText("Message accepted — waiting to start…", { exact: true }),
-    ).toBeVisible();
+    await expect(queue).toHaveCount(0);
     saved(stream, chatId, requestId, message.message_id);
     publish({ ...target, seq: "6", type: "message_added", index: 0, message });
     publish({
@@ -884,7 +710,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
     await draft.fill(nextDraft);
     await expect(stop).toBeEnabled();
     expect(commandPosts).toEqual([commandURL]);
-    expect(commandTypes()).toEqual(["user_message_versioned"]);
+    expect(commandTypes()).toEqual(["user_message"]);
     const [abortPost] = await Promise.all([
       page.waitForRequest((request) => {
         if (request.url() !== commandURL || request.method() !== "POST") {
@@ -901,9 +727,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       stop.click(),
     ]);
 
-    await expect
-      .poll(commandTypes)
-      .toEqual(["user_message_versioned", "abort"]);
+    await expect.poll(commandTypes).toEqual(["user_message", "abort"]);
     const { command: abort, response: abortHttp } = commands[1];
     const abortId = abort.client_request_id;
     expect(abort).toEqual({ type: "abort", client_request_id: abortId });
@@ -974,47 +798,33 @@ test("Stop cancels the accepted running turn without submitting the next draft",
     await expect(stop).toHaveCount(0);
     await expect(draft).toHaveValue(nextDraft);
     await expect(send).toBeEnabled();
-    expect(commandTypes()).toEqual(["user_message_versioned", "abort"]);
+    expect(commandTypes()).toEqual(["user_message", "abort"]);
     expect(commandPosts).toEqual([commandURL, commandURL]);
   } finally {
     await close();
   }
 });
 
-test("fresh local draft paints pending before opening and sends one atomic settings patch", async ({
+test("fresh local draft paints pending without opening first", async ({
   page,
   baseURL,
 }) => {
   const mock = await startInstantChatMock(baseURL, [], true);
-  const text = "A fresh chat must not guess its settings revision.";
+  const text = "A fresh chat submits its first message directly.";
   try {
     await mock.open(page);
-    const draft = page.getByTestId("chat-form-textarea");
-    await draft.fill(text);
-    const send = page.getByRole("button", {
-      name: "Send message",
-      exact: true,
-    });
-    await send.click();
+    await page.getByTestId("chat-form-textarea").fill(text);
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
     const pending = page.getByRole("list", { name: PENDING_LIST });
     await expect(pending.getByText(text, { exact: true })).toBeVisible();
-    await expect(pending.getByText("Preparing message…")).toBeVisible();
+    await expect(pending.getByText("Sending message…")).toBeVisible();
     await expect
       .poll(() => mock.commands.map(({ command }) => command.type))
-      .toEqual(["open_chat"]);
-    mock.finishOpen();
-    await expect
-      .poll(() => mock.commands.map(({ command }) => command.type))
-      .toEqual(["open_chat", "user_message_versioned"]);
-    const command = mock.commands[1].command;
-    expect(command).toMatchObject({
-      settings: {
-        pending_patch: {
-          expected_revision: REVISION,
-          patch: { model: "gpt-4o" },
-        },
-      },
-    });
+      .toEqual(["user_message"]);
+    expect(mock.commands[0].command).not.toHaveProperty("settings");
+    mock.finishSend();
   } finally {
     await mock.close();
   }

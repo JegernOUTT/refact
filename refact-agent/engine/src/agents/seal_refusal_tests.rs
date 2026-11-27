@@ -157,12 +157,11 @@ async fn sealed_child_refuses_user_messages() {
         )
     };
 
-    let revision = session.lock().await.settings_revision();
     command(
         &fixture.app,
         child_id,
         "sealed-user-message",
-        json!({"type": "user_message_versioned", "content": "do not restart this child", "settings": {"revision": revision}}),
+        json!({"type": "user_message", "content": "do not restart this child"}),
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(20), async {

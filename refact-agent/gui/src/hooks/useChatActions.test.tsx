@@ -41,14 +41,12 @@ beforeEach(() => {
   fetchMock.mockImplementation((_input, init) => {
     const body = JSON.parse(String(init?.body)) as {
       client_request_id: string;
-      settings: { revision: string };
     };
     return Promise.resolve(
       Response.json(
         {
           status: "queued",
           client_request_id: body.client_request_id,
-          settings_revision: body.settings.revision,
         },
         { status: 202 },
       ),
@@ -130,8 +128,8 @@ describe("useChatActions", () => {
     expect(
       JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)),
     ).toMatchObject({
-      type: "user_message_versioned",
-      settings: { revision: "r0" },
+      type: "user_message",
+
       priority: true,
       suppress_auto_enrichment: true,
       client_request_id: expect.any(String) as unknown,

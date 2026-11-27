@@ -225,7 +225,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "messages": [],
             "background_agents": [],
         })
-        if not self.wait_for_command("user_message_versioned", 10):
+        if not self.wait_for_command("user_message", 10):
             return
         script = os.environ.get("FAKE_WORKER_CHAT_SCRIPT", "ok")
         if script == "pause":

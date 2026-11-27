@@ -120,7 +120,7 @@ async def native_call(chat, provider, label, name, **args):
     provider.turn = (call_id, prompt, name, args)
     async with chat.subscribe():
         await chat.next("snapshot")
-        await chat.command("user_message_versioned", content=prompt)
+        await chat.command("user_message", content=prompt)
         event = await chat.next("message_added", lambda e: (
             e["message"]["role"] == "tool" and e["message"].get("tool_call_id") == call_id
         ))

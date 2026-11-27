@@ -16,12 +16,12 @@ import { setApiKey, updateConfig } from "../../Config/configSlice";
 import {
   addThreadImage,
   applyChatEvent,
+  createChatWithId,
   observeSubmissionReceipt,
+  observeSubmissionSnapshot,
   observeChatSettingsHeader,
   setManualPreviewItems,
-  createChatWithId,
   setTemperature,
-  setChatModel,
 } from "../Thread/actions";
 import {
   selectManualPreviewItemsById,
@@ -38,8 +38,6 @@ const act = rtlAct as unknown as {
 
 const INCARNATION = "12345678123442348223123456789abc";
 const R0 = `${INCARNATION}.0000000000000000`;
-const R1 = `${INCARNATION}.0000000000000001`;
-const R2 = `${INCARNATION}.0000000000000002`;
 const TEXT = "My submitted prompt";
 
 function deferredResponse() {
@@ -78,7 +76,7 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
     commands.push(body);
     if (body.type === "set_params_versioned" || body.type === "set_params")
       return params.promise;
-    if (body.type === "user_message_versioned") return post.promise;
+    if (body.type === "user_message") return post.promise;
     if (body.type === "open_chat") return open.promise;
     throw new Error("Unexpected command");
   });
@@ -136,7 +134,6 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
           {
             status: "queued",
             client_request_id: requestId(),
-            settings_revision: R0,
           },
           { status: 202 },
         ),
@@ -148,7 +145,7 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
       store.dispatch(applyChatEvent(value));
     });
   const userCommand = () =>
-    commands.find((command) => command.type === "user_message_versioned");
+    commands.find((command) => command.type === "user_message");
   const id = () => {
     const value = userCommand()?.client_message_id;
     if (typeof value !== "string")
@@ -264,483 +261,28 @@ describe("ordinary composer Send", () => {
     );
   });
 
-  test("sends one guarded command with the same pending mutation without waiting for settings HTTP or SSE, even after switching chats", async () => {
+  test("posts independently of an in-flight settings edit even after switching chats", async () => {
     const chat = setup();
     act(() => {
       chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.8 }));
       chat.store.dispatch(createChatWithId({ id: "another-chat" }));
     });
-    const patch = chat.commands[0];
-    expect(patch).toMatchObject({
+    expect(chat.commands[0]).toMatchObject({
       type: "set_params_versioned",
       mutation: { expected_revision: R0, patch: { temperature: 0.8 } },
     });
     chat.send();
     expect(chat.commands).toHaveLength(2);
-    expect(chat.userCommand()).toMatchObject({
-      settings: { pending_patch: patch.mutation },
-    });
+    expect(chat.userCommand()).not.toHaveProperty("settings");
+    expect(screen.getByText("Sending message…")).toBeVisible();
+    await chat.accept();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_revision,
-    ).toBe(R0);
+      chat.store.getState().chat.threads[chat.chatId]?.settings_intent?.active,
+    ).toBeDefined();
     expect(
       chat.store.getState().chat.threads["another-chat"]?.settings_intent,
     ).toBeUndefined();
-    expect(screen.getByText("Sending message…")).toBeVisible();
-    const id = (patch.mutation as { mutation_id: string }).mutation_id;
-    const receipt = {
-      status: "applied",
-      mutation_id: id,
-      result_revision: R1,
-      current_revision: R1,
-    };
-    await act(async () => {
-      await Promise.resolve();
-      chat.params.resolve(
-        Response.json({ status: "applied", settings: receipt }),
-      );
-    });
-    expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_revision,
-    ).toBe(R0);
-    await act(async () => {
-      await Promise.resolve();
-      chat.post.resolve(
-        Response.json(
-          {
-            status: "queued",
-            client_request_id: chat.requestId(),
-            settings_revision: R1,
-            settings: { ...receipt, status: "replayed" },
-          },
-          { status: 202 },
-        ),
-      );
-    });
-    expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
-    ).not.toBeInTheDocument();
-    chat.event({
-      type: "thread_updated",
-      chat_id: chat.chatId,
-      seq: "1",
-      settings_revision: R1,
-      temperature: 0.8,
-    });
-    expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_revision,
-    ).toBe(R1);
-    expect(chat.commands).toHaveLength(2);
-  });
-
-  test("the inline Send receipt resolves a pending patch even if standalone HTTP is lost", async () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.7 }));
-    });
-    chat.send();
-    const id = (chat.commands[0].mutation as { mutation_id: string })
-      .mutation_id;
-    await act(async () => {
-      chat.post.resolve(
-        Response.json(
-          {
-            status: "queued",
-            client_request_id: chat.requestId(),
-            settings_revision: R1,
-            settings: {
-              status: "applied",
-              mutation_id: id,
-              result_revision: R1,
-              current_revision: R1,
-            },
-          },
-          { status: 202 },
-        ),
-      );
-      await Promise.resolve();
-    });
-    await act(async () => {
-      chat.params.reject(new Error("Standalone response lost"));
-      await Promise.resolve();
-    });
-    const runtime = chat.store.getState().chat.threads[chat.chatId];
-    expect(runtime?.settings_intent?.failure).toBeUndefined();
-    expect(runtime?.settings_revision).toBe(R0);
-    expect(runtime?.settings_intent?.receipt?.revision).toBe(R1);
-    expect(chat.commands).toHaveLength(2);
-    expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
-    ).not.toBeInTheDocument();
-  });
-
-  test("a valid inline Send receipt reconciles after the standalone response was already lost", async () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.7 }));
-    });
-    chat.send();
-    const mutation = chat.commands[0].mutation as { mutation_id: string };
-    await act(async () => {
-      chat.params.reject(new Error("Standalone response lost first"));
-      await Promise.resolve();
-    });
-    const runtime = () => chat.store.getState().chat.threads[chat.chatId];
-    expect(runtime()?.settings_intent?.failure?.detail).toContain(
-      "Could not confirm",
-    );
-    expect(runtime()?.settings_intent?.unresolved?.mutation).toEqual(mutation);
-    await act(async () => {
-      chat.post.resolve(
-        Response.json(
-          {
-            status: "queued",
-            client_request_id: chat.requestId(),
-            settings_revision: R1,
-            settings: {
-              status: "applied",
-              mutation_id: mutation.mutation_id,
-              result_revision: R1,
-              current_revision: R1,
-            },
-          },
-          { status: 202 },
-        ),
-      );
-      await Promise.resolve();
-    });
-    expect(runtime()?.settings_intent?.failure).toBeUndefined();
-    expect(runtime()?.settings_intent?.unresolved).toBeUndefined();
-    expect(runtime()?.settings_revision).toBe(R0);
-    expect(runtime()?.settings_intent?.receipt?.revision).toBe(R1);
-    expect(chat.commands).toHaveLength(2);
-    expect(
-      screen.queryByRole("list", { name: "Pending message submissions" }),
-    ).not.toBeInTheDocument();
-  });
-
-  test("settling an ambiguous sampling mutation never drops a newer buffered model", async () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.7 }));
-    });
-    chat.send();
-    const mutation = chat.commands[0].mutation as { mutation_id: string };
-    act(() => {
-      chat.store.dispatch(
-        setChatModel({ chatId: chat.chatId, model: "model-B" }),
-      );
-    });
-    await act(async () => {
-      chat.params.reject(new Error("Standalone lost"));
-      await Promise.resolve();
-    });
-    await act(async () => {
-      chat.post.resolve(
-        Response.json(
-          {
-            status: "queued",
-            client_request_id: chat.requestId(),
-            settings_revision: R1,
-            settings: {
-              status: "applied",
-              mutation_id: mutation.mutation_id,
-              result_revision: R1,
-              current_revision: R1,
-            },
-          },
-          { status: 202 },
-        ),
-      );
-      await Promise.resolve();
-    });
-    const rt = () => chat.store.getState().chat.threads[chat.chatId];
-    expect(rt()?.thread.model).toBe("model-B");
-    expect(rt()?.settings_intent?.ordinary).toEqual({ model: "model-B" });
-    chat.send();
-    expect(chat.commands).toHaveLength(3);
-    expect(chat.commands[2]).toMatchObject({
-      type: "user_message_versioned",
-      settings: {
-        pending_patch: { expected_revision: R1, patch: { model: "model-B" } },
-      },
-    });
-    chat.event({
-      type: "thread_updated",
-      chat_id: chat.chatId,
-      seq: "1",
-      settings_revision: R1,
-      temperature: 0.7,
-    });
-    expect(chat.commands).toHaveLength(3);
-  });
-
-  test.each(["sampling", "model"] as const)(
-    "a superseded %s HTTP receipt cannot override newer SSE or pin a Send",
-    async (kind) => {
-      const chat = setup();
-      act(() => {
-        if (kind === "sampling")
-          chat.store.dispatch(
-            setTemperature({ chatId: chat.chatId, value: 0.7 }),
-          );
-        else
-          chat.store.dispatch(
-            setChatModel({ chatId: chat.chatId, model: "superseded" }),
-          );
-      });
-      chat.event({
-        type: "thread_updated",
-        chat_id: chat.chatId,
-        seq: "1",
-        settings_revision: R1,
-        temperature: 0.7,
-        model: "superseded",
-      });
-      chat.event({
-        type: "thread_updated",
-        chat_id: chat.chatId,
-        seq: "2",
-        settings_revision: R2,
-        temperature: 0.95,
-        model: "authoritative",
-      });
-      await act(async () => {
-        const command = chat.commands[0];
-        const mutation = command.mutation as
-          | { mutation_id: string }
-          | undefined;
-        chat.params.resolve(
-          Response.json({
-            status: "applied",
-            settings: {
-              status: "applied",
-              mutation_id: mutation?.mutation_id,
-              result_revision: R1,
-              current_revision: R1,
-            },
-          }),
-        );
-        await Promise.resolve();
-      });
-      const runtime = chat.store.getState().chat.threads[chat.chatId];
-      expect(runtime).toMatchObject({
-        settings_revision: R2,
-        thread: { temperature: 0.95, model: "authoritative" },
-      });
-      expect(runtime?.settings_intent?.receipt).toBeUndefined();
-      expect(runtime?.settings_intent?.failure?.detail).toContain(
-        "Chat settings changed",
-      );
-      chat.send();
-      expect(chat.userCommand()?.settings).toEqual({ revision: R2 });
-      expect(chat.commands).toHaveLength(2);
-    },
-  );
-
-  test("a model change can ride the same revision-bound Send before standalone CAS resolves", () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(
-        setChatModel({ chatId: chat.chatId, model: "selected-model" }),
-      );
-    });
-    expect(chat.commands).toEqual([
-      expect.objectContaining({
-        type: "set_params_versioned",
-        mutation: {
-          expected_revision: R0,
-          mutation_id: expect.any(String) as unknown,
-          patch: { model: "selected-model" },
-        },
-      }),
-    ]);
-    chat.send();
-    expect(chat.userCommand()).toMatchObject({
-      settings: { pending_patch: chat.commands[0].mutation },
-    });
-    expect(chat.commands).toHaveLength(2);
-  });
-
-  test("rapid edits submit without the earlier pending patch", () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.5 }));
-      chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.9 }));
-    });
-    chat.send();
-    expect(chat.userCommand()?.settings).toEqual({ revision: R0 });
-    expect(chat.commands).toHaveLength(2);
-  });
-
-  test("a mismatched or malformed negotiated header cannot authorize Send using cached settings", () => {
-    const chat = setup({ noHeader: true });
-    const thread = {
-      id: "not-this-chat",
-      model: "",
-      mode: "agent",
-      tool_use: "agent",
-      title: "",
-      boost_reasoning: false,
-      context_tokens_cap: null,
-      include_project_info: true,
-      is_title_generated: false,
-      auto_approve_editing_tools: false,
-      auto_approve_dangerous_commands: false,
-    };
-    act(() => {
-      chat.store.dispatch(
-        observeChatSettingsHeader({
-          chatId: chat.chatId,
-          revision: "malformed",
-          supported: true,
-          thread,
-        }),
-      );
-    });
-    chat.send();
-    expect(chat.userCommand()).toBeUndefined();
-    expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_revision,
-    ).toBeUndefined();
-    act(() => {
-      chat.store.dispatch(
-        observeChatSettingsHeader({
-          chatId: chat.chatId,
-          revision: "malformed",
-          supported: true,
-          thread: {
-            ...thread,
-            id: chat.chatId,
-            auto_approve_editing_tools: undefined,
-          },
-        }),
-      );
-    });
-    chat.send();
-    expect(chat.userCommand()).toBeUndefined();
-    expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_revision,
-    ).toBeUndefined();
-  });
-
-  test("a cold chat paints pending before open and sends one atomic initial patch", async () => {
-    const chat = setup({ noHeader: true });
-    act(() => {
-      chat.store.dispatch(
-        setChatModel({ chatId: chat.chatId, model: "first-model" }),
-      );
-    });
-    chat.send();
-    expect(chat.commands.map((command) => command.type)).toEqual(["open_chat"]);
-    expect(screen.getByText("Preparing message…")).toBeVisible();
-    expect(screen.getByText(TEXT)).toBeVisible();
-    await act(async () => {
-      chat.open.resolve(
-        Response.json({
-          status: "created",
-          client_request_id: chat.commands[0].client_request_id,
-          settings_revision: R0,
-          incarnation: INCARNATION,
-        }),
-      );
-      await Promise.resolve();
-    });
-    expect(chat.commands.map((command) => command.type)).toEqual([
-      "open_chat",
-      "user_message_versioned",
-    ]);
-    expect(chat.userCommand()).toMatchObject({
-      settings: {
-        pending_patch: {
-          expected_revision: R0,
-          patch: { model: "first-model" },
-        },
-      },
-    });
-  });
-
-  test("a header with inherited reasoning makes Send pin its revision without a settings mutation", async () => {
-    const chat = setup({ noHeader: true });
-    act(() => {
-      chat.store.dispatch(
-        observeChatSettingsHeader({
-          chatId: chat.chatId,
-          revision: R0,
-
-          supported: true,
-          thread: {
-            id: chat.chatId,
-            model: "",
-            mode: "agent",
-            tool_use: "agent",
-            title: "",
-            context_tokens_cap: null,
-            include_project_info: true,
-            is_title_generated: false,
-            auto_approve_editing_tools: false,
-            auto_approve_dangerous_commands: false,
-          },
-        }),
-      );
-    });
-    const runtime = chat.store.getState().chat.threads[chat.chatId];
-    expect(runtime?.thread.boost_reasoning).toBeUndefined();
-    expect(runtime?.settings_revision).toBe(R0);
-    expect(chat.commands).toHaveLength(0);
-
-    chat.send();
-    await chat.accept();
-    expect(chat.userCommand()?.settings).toEqual({ revision: R0 });
-    expect(chat.commands).toHaveLength(1);
-  });
-
-  test("a same-endpoint readiness bounce refreshes authority without downgrading Send", async () => {
-    const chat = setup();
-    act(() => {
-      chat.store.dispatch(updateConfig({ backendReady: false }));
-      chat.store.dispatch(updateConfig({ backendReady: true }));
-      chat.store.dispatch(observeChatSettingsHeader({ chatId: chat.chatId }));
-    });
-    expect(
-      chat.store.getState().chat.threads[chat.chatId]?.settings_profile,
-    ).toBe("versioned");
-    chat.send();
-    expect(chat.commands.map(({ type }) => type)).toEqual(["open_chat"]);
-    expect(chat.userCommand()).toBeUndefined();
-    await act(async () => {
-      chat.open.resolve(
-        Response.json({
-          status: "existing",
-          client_request_id: chat.commands[0].client_request_id,
-          settings_revision: R1,
-          incarnation: INCARNATION,
-        }),
-      );
-    });
-    expect(chat.commands.map(({ type }) => type)).toEqual([
-      "open_chat",
-      "user_message_versioned",
-    ]);
-    expect(chat.userCommand()?.settings).toEqual({ revision: R1 });
-    await chat.accept();
-  });
-
-  test("a typed settings conflict is a definite rejection and never triggers legacy fallback", async () => {
-    const chat = setup();
-    chat.send();
-    await act(async () => {
-      await Promise.resolve();
-      chat.post.resolve(
-        Response.json(
-          { code: "settings_conflict", current_revision: "other" },
-          { status: 409 },
-        ),
-      );
-    });
-    expect(screen.getByText("Message not sent")).toBeVisible();
-    expect(screen.getByText(/Chat settings changed/)).toBeVisible();
-    expect(chat.commands).toHaveLength(1);
   });
 
   test("a delayed Send receipt does not clear new images or manual preview files", async () => {
@@ -790,7 +332,6 @@ describe("ordinary composer Send", () => {
         engine_instance_id: engineInstanceId,
         settings_revision: R0,
 
-        versioned_send_supported: true,
         thread: {
           id: chat.chatId,
           model: "",
@@ -891,7 +432,7 @@ describe("ordinary composer Send", () => {
     });
     chat.send();
     expect(screen.getByText(TEXT)).toBeVisible();
-    expect(chat.userCommand()?.settings).toEqual({ revision: R0 });
+    expect(chat.userCommand()).not.toHaveProperty("settings");
     expect(
       selectThreadImagesById(chat.store.getState(), chat.chatId),
     ).toHaveLength(1);
@@ -915,54 +456,46 @@ describe("ordinary composer Send", () => {
     expect(screen.getByText(/Delivery not confirmed/)).toBeVisible();
     expect(screen.getByText(TEXT)).toBeVisible();
     expect(
-      chat.commands.filter(
-        (command) => command.type === "user_message_versioned",
-      ),
+      chat.commands.filter((command) => command.type === "user_message"),
     ).toHaveLength(1);
     chat.addUserMessage("1", chat.id());
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
   });
 
-  test("shows an authoritative rejection even after HTTP admission", async () => {
-    const chat = setup();
-    await act(async () => {
-      await Promise.resolve();
+  test.each(["delta", "snapshot"] as const)(
+    "shows a queued-message rejection after admission from a %s",
+    async (source) => {
+      const chat = setup();
       chat.send();
-    });
-    await chat.accept();
-    chat.event({
-      type: "ack",
-      chat_id: chat.chatId,
-      seq: "1",
-      accepted: false,
-      client_request_id: chat.requestId(),
-      result: {
-        code: "settings_conflict",
-        phase: "before_append",
+      await chat.accept();
+      const receipt = {
+        requestId: chat.requestId(),
+        state: "rejected" as const,
         reason: "scope_changed",
-      },
-    });
-    expect(screen.getByText("scope_changed")).toBeVisible();
-    act(() =>
-      chat.store.dispatch(
-        observeSubmissionReceipt({
-          chatId: chat.chatId,
-          incarnation: INCARNATION,
-          sequence: 1,
-          receipt: {
-            requestId: chat.requestId(),
-            state: "rejected",
-            reason: "scope_changed",
-          },
-        }),
-      ),
-    );
-    expect(
-      screen.getByText("The engine rejected this submission."),
-    ).toBeVisible();
-    expect(screen.getByText("scope_changed")).toBeVisible();
-    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
-  });
+      };
+      act(() =>
+        chat.store.dispatch(
+          source === "delta"
+            ? observeSubmissionReceipt({
+                chatId: chat.chatId,
+                incarnation: INCARNATION,
+                sequence: 1,
+                receipt,
+              })
+            : observeSubmissionSnapshot({
+                chatId: chat.chatId,
+                receipts: [receipt],
+              }),
+        ),
+      );
+      expect(
+        screen.getByText("The engine rejected this queued message."),
+      ).toBeVisible();
+      expect(screen.getByText("scope_changed")).toBeVisible();
+      expect(screen.queryByText("Message not sent")).not.toBeInTheDocument();
+      expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+    },
+  );
 
   test("hands off to the authoritative queue and never restarts the pending timer", async () => {
     vi.useFakeTimers();
@@ -1022,9 +555,7 @@ describe("ordinary composer Send", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     expect(
-      chat.commands.filter(
-        (command) => command.type === "user_message_versioned",
-      ),
+      chat.commands.filter((command) => command.type === "user_message"),
     ).toHaveLength(1);
   });
 

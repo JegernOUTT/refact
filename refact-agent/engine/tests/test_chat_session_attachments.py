@@ -6,7 +6,7 @@ IMAGE = {"type": "image_url", "image_url": {"url": TINY_PNG}}
 
 
 async def assert_images(chat, content, attachments, count, text):
-    await chat.command("user_message_versioned", content=content, attachments=attachments)
+    await chat.command("user_message", content=content, attachments=attachments)
     message = (await chat.next("message_added", lambda e: e["message"]["role"] == "user"))["message"]
     parts = message["content"]
     assert isinstance(parts, list), message
@@ -27,16 +27,16 @@ async def test_multimodal_content_with_attachments(chat):
 
 
 async def test_attachments_exceed_image_limit(chat):
-    body, _ = await chat.command("user_message_versioned", expected=400,
+    body, _ = await chat.command("user_message", expected=400,
                                  content=[IMAGE] * 25, attachments=[IMAGE] * 26)
     assert "image" in body["error"].lower()
 
 
 async def test_attachment_missing_url(chat):
-    body, _ = await chat.command("user_message_versioned", expected=400, content="Missing", attachments=[{"image_url": {}}])
+    body, _ = await chat.command("user_message", expected=400, content="Missing", attachments=[{"image_url": {}}])
     assert "image_url.url" in body["error"]
 
 
 async def test_attachment_invalid_data_url(chat):
-    body, _ = await chat.command("user_message_versioned", expected=400, content="Invalid", attachments=[{"image_url": {"url": "not-a-valid-data-url"}}])
+    body, _ = await chat.command("user_message", expected=400, content="Invalid", attachments=[{"image_url": {"url": "not-a-valid-data-url"}}])
     assert "image" in body["error"].lower()

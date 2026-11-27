@@ -1345,7 +1345,7 @@ impl PromptHookView {
                     };
                     let (project, cwd) = if config.enabled { capture()? } else { (None, None) };
                     let mut view = Self::capture_files(cwd, project, config, config_dir, global_claude, scope, roots, cancellation, shutdown, Some(cache))?;
-                    if let Some(registry) = registry {
+                    if let Some(registry) = registry.filter(|_| view.has_hooks()) {
                         if registry.try_read_current().is_none() { return Err(STALE_PROMPT_HOOK_SCOPE); }
                         Arc::get_mut(&mut view.evidence).expect("new hook view has unique evidence").registry = Some(registry);
                     }
@@ -1371,6 +1371,16 @@ impl PromptHookView {
         let invalid = |_| STALE_PROMPT_HOOK_SCOPE;
         let cwd_path = cwd.clone();
         let global_claude_path = global_claude.clone();
+        let project_root = project;
+        let metadata = if let Some(cache) = cache.as_ref() {
+            cache.get_or_load(project_root.as_deref(), &config, &config_dir, global_claude)?
+        } else {
+            Arc::new(load_prompt_hook_metadata(project_root.as_deref(), &config, &config_dir, global_claude)?)
+        };
+        // A cached absence still needs a config freshness check: a newly added hook must run.
+        // Do not pin a cwd or verify live hook authority when no callback can run.
+        let has_hooks = config.enabled && !metadata.hooks.is_empty();
+        let cwd = if has_hooks { cwd } else { None };
         let cwd = cwd
             .map(|path| {
                 let canonical = dunce::canonicalize(&path).map_err(invalid)?;
@@ -1384,7 +1394,6 @@ impl PromptHookView {
                 })
             })
             .transpose()?;
-        let project_root = project;
         let project = match cwd.as_ref() {
             Some(cwd) => cwd
                 .canonical
@@ -1393,11 +1402,6 @@ impl PromptHookView {
                 .to_owned(),
             None => String::new(),
         };
-        let metadata = if let Some(cache) = cache.as_ref() {
-            cache.get_or_load(project_root.as_deref(), &config, &config_dir, global_claude)?
-        } else {
-            Arc::new(load_prompt_hook_metadata(project_root.as_deref(), &config, &config_dir, global_claude)?)
-        };
         let evidence = Arc::new(PromptHookEvidence {
             workspace,
             roots,
@@ -1405,7 +1409,7 @@ impl PromptHookView {
             files: metadata.files.clone(),
             registry: None,
         });
-        if !evidence.is_current() {
+        if !(if has_hooks { evidence.is_current() } else { evidence.files_current() }) {
             if let Some(cache) = cache {
                 cache.changed();
                 return Self::capture_files(cwd_path, project_root, config, config_dir, global_claude_path, evidence.workspace.clone(), evidence.roots.clone(), cancellation, shutdown, None);
@@ -1467,7 +1471,6 @@ impl PromptHookView {
 pub(crate) enum PromptHookCheck {
     Busy,
     Stale,
-    Settings(&'static str),
     Cancelled,
 }
 
@@ -1476,7 +1479,6 @@ impl PromptHookCheck {
         match self {
             Self::Busy => "prompt hook authority is busy",
             Self::Stale => STALE_PROMPT_HOOK_SCOPE,
-            Self::Settings(reason) => reason,
             Self::Cancelled => CANCELLED_PROMPT_HOOK,
         }
     }
@@ -1742,14 +1744,14 @@ where
     if payload.hook_event_name != event.as_str() || payload.tool_name.is_some() {
         return Err(PromptHookCheck::Stale);
     }
-    view.verify(&check_authority).await?;
-    let limits = HookLimits::from(&view.config);
     if view.is_cancelled() {
         return Err(PromptHookCheck::Cancelled);
     }
-    if !view.config.enabled {
+    if !view.has_hooks() {
         return Ok(ControlVerdict::Allow);
     }
+    view.verify(&check_authority).await?;
+    let limits = HookLimits::from(&view.config);
     use crate::ext::hooks::{
         validate_hook_output_bytes, validate_hook_recursion_depth, validate_hook_timeout_secs,
     };
@@ -1762,9 +1764,6 @@ where
     if let Err(error) = check_hook_recursion(&event, payload.depth, limits.max_recursion_depth) {
         hook_activity().record(recursion_activity(&event, None, &error));
         return Ok(ControlVerdict::Deny(error.to_string()));
-    }
-    if view.hooks.is_empty() {
-        return Ok(ControlVerdict::Allow);
     }
     payload.project_dir.clone_from(&view.project);
     let input = tokio::select! {
@@ -1804,7 +1803,7 @@ where
     .await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut decision = resolve_control_decision(&outcomes);
     if let Err(reason) = view.verify(check_authority).await {
-        if matches!(reason, PromptHookCheck::Busy | PromptHookCheck::Settings(_)) {
+        if matches!(reason, PromptHookCheck::Busy) {
             return Err(reason);
         }
         if !matches!(decision.verdict, ControlVerdict::Deny(_)) {

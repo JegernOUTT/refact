@@ -179,11 +179,10 @@ describe("AgentStatusContent", () => {
 
   it("dispatches action commands on button clicks", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .spyOn(chatCommands, "sendUserMessage")
       .mockResolvedValue({
         status: "queued",
         client_request_id: "fixture",
-        settings_revision: "r0",
       });
     renderStatus(COMPACT_OUTPUT);
     const outer = screen.getByTestId("transcript-toggle");
@@ -196,7 +195,6 @@ describe("AgentStatusContent", () => {
         expect.any(String),
         formatAgentActionCommand("pulse", "T-1"),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -211,7 +209,6 @@ describe("AgentStatusContent", () => {
         expect.any(String),
         formatAgentActionCommand("diff", "T-1"),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -234,7 +231,6 @@ describe("AgentStatusContent", () => {
           "Please check the failing test",
         ),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -255,7 +251,6 @@ describe("AgentStatusContent", () => {
           "Cancelled from agent status view.",
         ),
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -288,13 +283,10 @@ describe("AgentStatusView transcript route", () => {
   });
 
   it("keeps queued, parked and planner-paused A/B rows distinct without inventing approval", async () => {
-    const send = vi
-      .spyOn(chatCommands, "sendVersionedUserMessage")
-      .mockResolvedValue({
-        status: "queued",
-        client_request_id: "fixture",
-        settings_revision: "r0",
-      });
+    const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
+      status: "queued",
+      client_request_id: "fixture",
+    });
     const output = `⚠️  Alerts: 0 stuck, 0 failed, 1 needing approval, 1 needing attention
 
 Delta since seq 42
@@ -352,7 +344,6 @@ showing 3 of 8; pass offset=3 for next page
         expect.any(String),
         'agent_pulse(card_id="T-AB/a")',
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -366,7 +357,6 @@ showing 3 of 8; pass offset=3 for next page
         expect.any(String),
         'agent_diff(card_id="T-AB/b")',
         expect.anything(),
-        { revision: "r0" },
         expect.objectContaining({
           priority: true,
           clientMessageId: expect.any(String) as unknown,
@@ -580,13 +570,10 @@ T-AB: ⚠ needs attention: summary attention sentinel (since 2026-05-21T23:30:00
   ])(
     "keeps empty, missing and malformed results distinct: %s",
     (content, failed, waiting, target, status, pillText) => {
-      const send = vi
-        .spyOn(chatCommands, "sendVersionedUserMessage")
-        .mockResolvedValue({
-          status: "queued",
-          client_request_id: "fixture",
-          settings_revision: "r0",
-        });
+      const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+      });
       renderStatus(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

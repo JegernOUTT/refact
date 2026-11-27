@@ -1,4 +1,4 @@
-import { confirmSettingsFromSend } from "../Thread/versionedSettings";
+import { confirmSettingsReceipt } from "../Thread/versionedSettings";
 import { isSettingsRevision } from "../../../services/refact/chatCommands";
 import { subscribeToBus } from "../../../services/refact/eventBus/store";
 import {
@@ -165,7 +165,7 @@ export function useSubmissionReceiptSubscriptions() {
             !isSettingsRevision(event.current_revision)
           )
             return;
-          confirmSettingsFromSend(store, chatId, {
+          confirmSettingsReceipt(store, chatId, {
             mutation_id: event.mutation_id,
             status: event.status,
             result_revision: event.result_revision,

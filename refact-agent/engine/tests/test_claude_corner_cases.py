@@ -62,7 +62,7 @@ async def test_claude_models():
             })
             await fixture_command(session, LSP_URL, chat_id, {
                 "client_request_id": str(uuid.uuid4()),
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": "Say hello only"
             })
 
@@ -152,7 +152,7 @@ async def test_tool_call_advancement():
 
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "List the files in the current directory using tree tool, then summarize what you found."
         })
 
@@ -230,7 +230,7 @@ async def test_send_message_during_generation():
         print("  Sending first message...")
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Count from 1 to 10 slowly, one number per line."
         })
 
@@ -238,7 +238,7 @@ async def test_send_message_during_generation():
         print("  Sending second message (during generation)...")
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "After counting, say DONE"
         })
 
@@ -278,7 +278,7 @@ async def test_reconnection():
         })
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Remember this: APPLE"
         })
 
@@ -369,7 +369,7 @@ async def test_rapid_messages_during_generation():
         # Send first message
         await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message_versioned",
+            "type": "user_message",
             "content": "Write a haiku about coding"
         })
 
@@ -378,7 +378,7 @@ async def test_rapid_messages_during_generation():
         for i in range(3):
             await fixture_command(session, LSP_URL, chat_id, {
                 "client_request_id": str(uuid.uuid4()),
-                "type": "user_message_versioned",
+                "type": "user_message",
                 "content": f"Follow up message {i+1}"
             })
 

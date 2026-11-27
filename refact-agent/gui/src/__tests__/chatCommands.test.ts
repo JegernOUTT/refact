@@ -12,7 +12,7 @@ import {
   sendChatCommand,
   sendPythonApprovalDecision,
   sendPythonRunControl,
-  sendVersionedUserMessage,
+  sendUserMessage,
   updateChatParams,
   abortGeneration,
   respondToToolConfirmation,
@@ -299,7 +299,7 @@ describe("chatCommands", () => {
           ([url, init]) =>
             init.method === "POST" &&
             url.endsWith("/commands") &&
-            getRequestBody([url, init]).type === "user_message_versioned",
+            getRequestBody([url, init]).type === "user_message",
         ),
       ).toBe(false);
     });
@@ -307,12 +307,10 @@ describe("chatCommands", () => {
 
   describe("strict Send", () => {
     const options = { clientMessageId: "request-1", requestId: "request-1" };
-    const settings = { revision: "r1" };
-    it("encodes one strict revision-bound command with correlated message and request IDs", async () => {
+    it("encodes one plain command with correlated message and request IDs", async () => {
       const queued = {
         status: "queued",
         client_request_id: "request-1",
-        settings_revision: "r1",
       };
       mockFetch.mockResolvedValueOnce(
         new Response(JSON.stringify(queued), { status: 202 }),
@@ -325,42 +323,33 @@ describe("chatCommands", () => {
         },
       ];
       await expect(
-        sendVersionedUserMessage("test-chat", content, 8001, settings, options),
+        sendUserMessage("test-chat", content, 8001, options),
       ).resolves.toEqual(queued);
       expect(mockFetch).toHaveBeenCalledTimes(1);
       expect(getRequestBody(mockFetch.mock.calls[0] as MockCall)).toEqual({
-        type: "user_message_versioned",
+        type: "user_message",
         content,
-        settings,
         priority: false,
         client_request_id: "request-1",
         client_message_id: "request-1",
       });
     });
-    it("accepts a correlated duplicate but refuses a mismatched request ID, revision, or status", async () => {
+    it("accepts a correlated duplicate but refuses a mismatched request ID or status", async () => {
       const duplicate = {
         status: "duplicate",
         client_request_id: "request-1",
-        settings_revision: "r1",
       };
       mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(duplicate)));
       await expect(
-        sendVersionedUserMessage("test-chat", "Hello", 8001, settings, options),
+        sendUserMessage("test-chat", "Hello", 8001, options),
       ).resolves.toEqual(duplicate);
       for (const receipt of [
         { ...duplicate, client_request_id: "wrong" },
-        { ...duplicate, settings_revision: "r2" },
         { ...duplicate, status: "queued" },
       ]) {
         mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(receipt)));
         await expect(
-          sendVersionedUserMessage(
-            "test-chat",
-            "Hello",
-            8001,
-            settings,
-            options,
-          ),
+          sendUserMessage("test-chat", "Hello", 8001, options),
         ).rejects.toThrow(/did not confirm/);
       }
     });

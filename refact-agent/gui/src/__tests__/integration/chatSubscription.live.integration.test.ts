@@ -18,7 +18,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.setConfig({ testTimeout: 30000 });
 import {
   sendChatCommand,
-  sendVersionedUserMessage,
+  sendUserMessage,
   openChatSession,
   updateChatParams,
   abortGeneration,
@@ -77,16 +77,11 @@ async function withRetry<T>(
   throw lastError;
 }
 
-async function sendUserMessage(chatId: string, content: string, port: number) {
-  const { revision } = await openChatSession(chatId, port);
-  await sendVersionedUserMessage(
-    chatId,
-    content,
-    port,
-    { revision },
-    { clientMessageId: uuidv4(), requestId: uuidv4() },
-  );
-}
+const sendLiveMessage = (chatId: string, content: string, port: number) =>
+  sendUserMessage(chatId, content, port, {
+    clientMessageId: uuidv4(),
+    requestId: uuidv4(),
+  });
 
 async function collectEvents(
   chatId: string,
@@ -188,7 +183,7 @@ describe.skipIf(
       );
 
       await expect(
-        sendUserMessage(chatId, "Hello, test!", LSP_PORT),
+        sendLiveMessage(chatId, "Hello, test!", LSP_PORT),
       ).resolves.toBeUndefined();
     });
 
@@ -269,7 +264,7 @@ describe.skipIf(
         ),
       );
 
-      await withRetry(() => sendUserMessage(chatId, "Say hi", LSP_PORT));
+      await withRetry(() => sendLiveMessage(chatId, "Say hi", LSP_PORT));
 
       const events = await eventsPromise;
 
@@ -302,7 +297,7 @@ describe.skipIf(
         ),
       );
 
-      await withRetry(() => sendUserMessage(chatId, "Say hello", LSP_PORT));
+      await withRetry(() => sendLiveMessage(chatId, "Say hello", LSP_PORT));
 
       const events = await eventsPromise;
       const eventTypes = events.map(
@@ -345,7 +340,7 @@ describe.skipIf(
       );
 
       await withRetry(() =>
-        sendUserMessage(
+        sendLiveMessage(
           chatId,
           "Write a long essay about programming",
           LSP_PORT,
@@ -408,10 +403,10 @@ describe.skipIf(
       );
 
       await withRetry(() =>
-        sendUserMessage(chatId1, "Chat 1 message", LSP_PORT),
+        sendLiveMessage(chatId1, "Chat 1 message", LSP_PORT),
       );
       await withRetry(() =>
-        sendUserMessage(chatId2, "Chat 2 message", LSP_PORT),
+        sendLiveMessage(chatId2, "Chat 2 message", LSP_PORT),
       );
 
       const [events1, events2] = await Promise.all([

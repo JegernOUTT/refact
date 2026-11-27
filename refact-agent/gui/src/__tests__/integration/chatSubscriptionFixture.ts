@@ -1,10 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
 import { setImmediate } from "node:timers/promises";
-import type {
-  ChatCommand,
-  VersionedSendCommand,
-} from "../../services/refact/chatCommands";
+import type { ChatCommand } from "../../services/refact/chatCommands";
 import type {
   BusFrame,
   ControlRequest,
@@ -17,9 +14,7 @@ import {
   sseWire,
 } from "../chatBusFixture";
 
-type FixtureCommand =
-  | ChatCommand
-  | (VersionedSendCommand & { client_request_id: string });
+type FixtureCommand = ChatCommand;
 
 const SETTINGS_REVISION = "0123456789abcdef0123456789abcdef.1";
 
@@ -199,7 +194,7 @@ export async function startChatSubscriptionFixture() {
         accepted: true,
         result: { [status]: true },
       });
-      if (command.type === "user_message_versioned") {
+      if (command.type === "user_message") {
         emit(chatId, {
           type: "message_added",
           index: 0,
@@ -214,14 +209,16 @@ export async function startChatSubscriptionFixture() {
       if (command.type === "abort")
         emit(chatId, { type: "message_removed", message_id: "assistant-1" });
       res
-        .writeHead(command.type === "user_message_versioned" ? 202 : 200, {
+        .writeHead(command.type === "user_message" ? 202 : 200, {
           "Content-Type": "application/json",
         })
         .end(
           JSON.stringify({
             status,
             client_request_id: command.client_request_id,
-            settings_revision: SETTINGS_REVISION,
+            ...(command.type === "set_params"
+              ? { settings_revision: SETTINGS_REVISION }
+              : {}),
           }),
         );
     })().catch((error: unknown) => {

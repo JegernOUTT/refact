@@ -8,17 +8,19 @@ import {
   revisionPrecedes,
   updateVersionedChatSettings,
   type OrdinarySettingsPatch,
-  type SendSettings,
   type SettingsMutation,
   type SettingsMutationResult,
 } from "../../../services/refact/chatCommands";
-import { replaceChatSettingsIntent, requestSseRefresh } from "./actions";
+import {
+  openChatForSubscription,
+  replaceChatSettingsIntent,
+  requestSseRefresh,
+} from "./actions";
 import { selectRuntimeById } from "./selectors";
 import { normalizeLegacyMode, type ChatThreadRuntime } from "./types";
 
 export type SettingsIntent = {
   ordinary?: OrdinarySettingsPatch;
-  deferOrdinary?: boolean;
   validated?: Record<string, unknown>;
   active?: SettingsOperation;
   unresolved?: OrdinaryOperation;
@@ -45,7 +47,7 @@ type SettingsOperation =
     };
 
 const SETTINGS_CHANGED =
-  "Chat settings changed. Review the current settings before sending again.";
+  "Chat settings changed. Review the current settings before editing again.";
 
 type SettingsStore = { getState: () => RootState; dispatch: AppDispatch };
 
@@ -65,45 +67,6 @@ export function sameSettingsConnection(before: RootState, now: RootState) {
       JSON.stringify(now.current_project.workspaceRoots) &&
     before.config.currentWorkspaceName === now.config.currentWorkspaceName
   );
-}
-
-export function settingsForSend(
-  rt: ChatThreadRuntime | null | undefined,
-  base = rt?.settings_revision,
-  requested?: OrdinarySettingsPatch,
-): SendSettings {
-  if (!base) {
-    throw new Error(
-      "Chat settings are still loading. Try sending again when they are ready.",
-    );
-  }
-  const intent = rt?.settings_intent;
-  if (intent?.failure?.validated) throw new Error(intent.failure.detail);
-  if (Boolean(intent?.validated) || intent?.active?.kind === "validated") {
-    throw new Error(
-      "The latest settings are not confirmed yet. Review them before sending again.",
-    );
-  }
-  const revision =
-    base === rt?.settings_revision ? intent?.receipt?.revision ?? base : base;
-  if (intent?.failure) return { revision };
-  if (intent?.active?.kind === "ordinary") {
-    return !intent.ordinary &&
-      !requested &&
-      intent.active.mutation.expected_revision === revision
-      ? { pending_patch: intent.active.mutation }
-      : { revision };
-  }
-  const patch = { ...intent?.ordinary, ...requested };
-  return Object.keys(patch).length > 0
-    ? {
-        pending_patch: {
-          expected_revision: revision,
-          mutation_id: uuidv4(),
-          patch,
-        },
-      }
-    : { revision };
 }
 
 export function ordinarySettingsPatch(
@@ -143,19 +106,10 @@ function put(
   store.dispatch(replaceChatSettingsIntent({ chatId, intent }));
 }
 
-export function stageInitialChatSettings(
-  store: SettingsStore,
-  chatId: string,
-  patch: Record<string, unknown>,
-) {
-  stageOrdinarySettings(store, chatId, ordinarySettingsPatch(patch), true);
-}
-
 export function stageOrdinarySettings(
   store: SettingsStore,
   chatId: string,
   patch: OrdinarySettingsPatch,
-  defer = false,
 ) {
   const rt = selectRuntimeById(store.getState(), chatId);
   patch = ordinarySettingsPatch(patch);
@@ -166,8 +120,6 @@ export function stageOrdinarySettings(
     ...current,
     failure: undefined,
     unresolved: undefined,
-    deferOrdinary:
-      defer || current?.deferOrdinary === true || !rt.settings_revision,
     ordinary: {
       ...current?.ordinary,
       ...patch,
@@ -208,15 +160,36 @@ export function flushChatSettings(store: SettingsStore, chatId: string) {
   const { config } = state;
   const apiKey = config.apiKey ?? undefined;
   const base = intent.receipt?.revision ?? rt.settings_revision;
-  if (
-    !base ||
-    (intent.receipt && rt.settings_revision !== intent.receipt.revision)
-  )
+  if (!base) {
+    if (rt.locally_created && !rt.snapshot_received) {
+      const opened = openChatForSubscription(store, chatId);
+      void opened.catch((error: unknown) => {
+        const current = selectRuntimeById(store.getState(), chatId)
+          ?.settings_intent;
+        if (
+          !current ||
+          Boolean(current.failure) ||
+          !sameSettingsConnection(state, store.getState())
+        )
+          return;
+        put(store, chatId, {
+          failure: {
+            detail:
+              error instanceof Error
+                ? error.message
+                : "Could not open the chat to update settings.",
+          },
+        });
+      });
+    }
+    return;
+  }
+  if (intent.receipt && rt.settings_revision !== intent.receipt.revision)
     return;
   const id = uuidv4();
   const active: SettingsOperation | undefined = intent.validated
     ? { id, kind: "validated", patch: intent.validated, base }
-    : intent.ordinary && !intent.deferOrdinary
+    : intent.ordinary
       ? {
           id,
           kind: "ordinary",
@@ -269,7 +242,7 @@ export function flushChatSettings(store: SettingsStore, chatId: string) {
         detail:
           error instanceof ChatSettingsConflictError
             ? error.message
-            : "Could not confirm the settings change. Refresh and review settings before sending.",
+            : "Could not confirm the settings change. Refresh and review settings.",
       },
     });
     store.dispatch(requestSseRefresh({ chatId }));
@@ -352,7 +325,7 @@ function completeSettingsOperation(
   flushChatSettings(store, chatId);
 }
 
-export function confirmSettingsFromSend(
+export function confirmSettingsReceipt(
   store: SettingsStore,
   chatId: string,
   result: SettingsMutationResult,
@@ -372,57 +345,6 @@ export function confirmSettingsFromSend(
     intent,
     operation,
     result.result_revision,
-  );
-}
-
-export function reserveSettingsForSend(
-  store: SettingsStore,
-  chatId: string,
-  settings: SendSettings,
-) {
-  if (!settings.pending_patch) return;
-  const intent = selectRuntimeById(store.getState(), chatId)?.settings_intent;
-  if (intent?.active) return;
-  put(store, chatId, {
-    ...intent,
-    ordinary: undefined,
-    deferOrdinary: undefined,
-    active: {
-      id: settings.pending_patch.mutation_id,
-      kind: "ordinary",
-      mutation: settings.pending_patch,
-    },
-  });
-}
-
-export function rejectSettingsFromSend(
-  store: SettingsStore,
-  chatId: string,
-  id: string,
-  conflict: boolean,
-) {
-  const intent = selectRuntimeById(store.getState(), chatId)?.settings_intent;
-  const operation = intent?.active;
-  if (!intent || operation?.kind !== "ordinary" || operation.id !== id) return;
-  put(
-    store,
-    chatId,
-    conflict
-      ? {
-          failure: {
-            detail: SETTINGS_CHANGED,
-            validated: Boolean(intent.validated),
-          },
-        }
-      : {
-          ...intent,
-          active: undefined,
-          unresolved: operation,
-          failure: {
-            detail:
-              "Could not confirm the settings change. Refresh and review settings before sending.",
-          },
-        },
   );
 }
 

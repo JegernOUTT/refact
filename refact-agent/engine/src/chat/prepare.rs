@@ -438,6 +438,31 @@ pub async fn prepare_chat_passthrough(
     sampling_parameters: &mut SamplingParameters,
     options: &ChatPrepareOptions,
 ) -> Result<PrepareOutcome, String> {
+    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
+        .await
+        .map_err(|e| e.message)?;
+    let model = resolve_chat_model(caps, model_id)?;
+    prepare_chat_passthrough_with_model(
+        gcx, ccx, t, messages, thread, model_id, &model, mode_id, tools, meta,
+        sampling_parameters, options,
+    )
+    .await
+}
+
+pub(super) async fn prepare_chat_passthrough_with_model(
+    gcx: Arc<GlobalContext>,
+    ccx: Arc<AMutex<AtCommandsContext>>,
+    t: &HasTokenizerAndEot,
+    messages: Vec<ChatMessage>,
+    thread: &ThreadParams,
+    model_id: &str,
+    model_record: &ChatModelRecord,
+    mode_id: &str,
+    tools: Vec<ToolDesc>,
+    meta: &ChatMeta,
+    sampling_parameters: &mut SamplingParameters,
+    options: &ChatPrepareOptions,
+) -> Result<PrepareOutcome, String> {
     let companion = crate::buddy::companion::is_companion(thread);
     let companion_options;
     let options = if companion {
@@ -481,11 +506,6 @@ pub async fn prepare_chat_passthrough(
         .unwrap_or(&tools);
     let tool_names: HashSet<String> = execution_tools.iter().map(|x| x.name.clone()).collect();
 
-    // 1. Resolve model early to get reasoning params before history limiting
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-        .await
-        .map_err(|e| e.message)?;
-    let model_record = resolve_chat_model(caps, model_id)?;
     let filename_policy = crate::privacy::filename_filter::policy(&gcx)?;
 
     let model_n_ctx = if model_record.base.n_ctx > 0 {
@@ -504,7 +524,7 @@ pub async fn prepare_chat_passthrough(
     };
 
     // 2. Adapt sampling parameters for reasoning models BEFORE history limiting
-    adapt_sampling_for_reasoning_models(sampling_parameters, &model_record);
+    adapt_sampling_for_reasoning_models(sampling_parameters, model_record);
 
     // 3. System prompt injection (decoupled from allow_at_commands)
     let prompt_tool_names = if options.allow_at_commands {
@@ -697,8 +717,8 @@ pub async fn prepare_chat_passthrough(
 
     // 8. Strip thinking blocks if thinking is disabled
     let mut limited_adapted_msgs =
-        strip_thinking_blocks_if_disabled(limited_msgs, sampling_parameters, &model_record);
-    limited_adapted_msgs = replace_images_for_text_only_model(limited_adapted_msgs, &model_record);
+        strip_thinking_blocks_if_disabled(limited_msgs, sampling_parameters, model_record);
+    limited_adapted_msgs = replace_images_for_text_only_model(limited_adapted_msgs, model_record);
 
     // OpenAI Responses API stateful multi-turn: when we chain with previous_response_id,
     // we should send only the new tail items (tool outputs and/or new user message).
@@ -733,7 +753,7 @@ pub async fn prepare_chat_passthrough(
         n: Some(1),
     };
 
-    let reasoning = sampling_params_to_reasoning_intent(sampling_parameters, &model_record);
+    let reasoning = sampling_params_to_reasoning_intent(sampling_parameters, model_record);
 
     let tool_choice = options.tool_choice.as_ref().map(|tc| match tc {
         ToolChoice::Auto => CanonicalToolChoice::Auto,

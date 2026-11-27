@@ -53,7 +53,7 @@ import {
   openBuddyChat,
   newBuddyChatAction,
   createChatWithId,
-  buildThreadParamsPatch,
+  seedExplicitNewChat,
   hydratePersistedChatTabs,
   removeChatFromCache,
   closeThread,
@@ -150,7 +150,6 @@ import { sendChatCommand } from "../services/refact/chatCommands";
 import {
   flushChatSettings,
   sameSettingsConnection,
-  stageInitialChatSettings,
   stageOrdinarySettings,
   stageValidatedSettings,
 } from "../features/Chat/Thread/versionedSettings";
@@ -988,16 +987,22 @@ startListening({
     );
     listenerApi.dispatch(clearError());
 
-    const runtime = state.chat.threads[chatId];
-    if (!runtime || !hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    const patch = buildThreadParamsPatch(runtime.thread, true);
-    const isReasoningEnabled =
-      Boolean(runtime.thread.boost_reasoning) ||
-      runtime.thread.reasoning_effort != null ||
-      runtime.thread.thinking_budget != null;
-    if (isReasoningEnabled) patch.temperature = null;
-    stageInitialChatSettings(listenerApi, chatId, patch);
+    const mode = _action.payload?.mode;
+    if (!mode || !hasConfiguredEngineEndpoint(state) || !chatId) return;
+    void seedExplicitNewChat(listenerApi, chatId, { mode }).catch(
+      (error: unknown) => {
+        listenerApi.dispatch(
+          updateChatRuntimeFromSessionState({
+            id: chatId,
+            session_state: "error",
+            error:
+              error instanceof Error
+                ? error.message
+                : "Could not set the initial chat mode.",
+          }),
+        );
+      },
+    );
   },
 });
 

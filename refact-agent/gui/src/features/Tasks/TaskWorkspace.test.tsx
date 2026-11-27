@@ -811,8 +811,8 @@ describe("TaskWorkspace owner workflow requests", () => {
     expect(fixture.commands).toHaveLength(1);
     expect(fixture.commands[0].chatId).toBe(ownerId);
     expect(fixture.commands[0].body).toMatchObject({
-      type: "user_message_versioned",
-      settings: { revision: "task-revision" },
+      type: "user_message",
+
       priority: false,
       client_request_id: expect.any(String) as unknown,
     });

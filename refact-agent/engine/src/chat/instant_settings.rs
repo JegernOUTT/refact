@@ -14,13 +14,12 @@ use crate::chat::stream_core::LlmStreamError;
 use crate::chat::types::{ChatEvent, ChatSession, SessionState, ThreadParams};
 use crate::chat::versioned_settings::{
     apply_ordinary_patch, MutationOutcome, MutationStatus, OrdinaryPatch, PatchError, SettingsCas,
-    SettingsConflict, SendAdmission, SendSettings, SettingsMutation,
+    SettingsConflict, SettingsMutation,
 };
 
 pub(crate) struct SettingsState {
     pub(crate) cas: SettingsCas,
     observed: Option<Value>,
-    compression_cap_intent: u64,
     pub(crate) queued: HashMap<String, SendPin>,
     preparing: Option<(String, SendPin)>,
     pub(crate) browser: Option<(String, SendPin)>,
@@ -37,7 +36,6 @@ impl Default for SettingsState {
         Self {
             cas: SettingsCas::new(SettingsIncarnation::fresh()),
             observed: None,
-            compression_cap_intent: 0,
             queued: HashMap::new(),
             preparing: None,
             browser: None,
@@ -200,17 +198,6 @@ impl SettingsState {
 }
 
 impl ChatSession {
-    pub(crate) fn record_explicit_compression_cap_intent(&mut self) {
-        let stamp = &mut self.settings.get_mut().unwrap().compression_cap_intent;
-        *stamp = stamp
-            .checked_add(1)
-            .expect("compression-cap intent exhausted");
-    }
-
-    pub(crate) fn compression_cap_intent(&self) -> u64 {
-        self.settings.lock().unwrap().compression_cap_intent
-    }
-
     pub(crate) fn compression_cap_fence(&self) -> Arc<std::sync::Mutex<CompressionCapFence>> {
         Arc::new(std::sync::Mutex::new(CompressionCapFence::capture(self)))
     }
@@ -397,21 +384,15 @@ impl PinnedOrdinary {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CompressionCapFence {
-    intent: u64,
     value: Option<usize>,
     pending: bool,
 }
 
 impl CompressionCapFence {
     pub(crate) fn capture(session: &ChatSession) -> Self {
-        Self::from_thread(&session.thread, session.compression_cap_intent())
-    }
-
-    fn from_thread(thread: &ThreadParams, intent: u64) -> Self {
         Self {
-            intent,
-            value: thread.auto_compression_cap,
-            pending: thread.auto_compression_cap_pending,
+            value: session.thread.auto_compression_cap,
+            pending: session.thread.auto_compression_cap_pending,
         }
     }
 }
@@ -433,22 +414,39 @@ impl std::ops::Deref for SendPin {
 }
 
 impl SendPin {
+    pub(crate) fn admit(session: &ChatSession, request_id: &str, digest: [u8; 32]) -> Self {
+        let revision = session.settings.lock().unwrap().cas.current();
+        Self {
+            timing: None,
+            digest: Some(digest),
+            settings: SettingsPin {
+                revision,
+                request_id: request_id.to_owned(),
+                compression_cap: session.compression_cap_fence(),
+                caps: None,
+                caps_error: None,
+                model_id: String::new(),
+            },
+            ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
+            hook_cancellation: Default::default(),
+        }
+    }
+
     pub(crate) fn refresh_before_preparation(
         &mut self,
         session: &ChatSession,
-        caps: Result<(Arc<crate::caps::CodeAssistantCaps>, u64), crate::custom_error::ScratchError>,
+        caps: Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError>,
     ) {
         self.ordinary = Arc::new(PinnedOrdinary::capture(&session.thread));
         self.settings.compression_cap = session.compression_cap_fence();
-        let resolved = caps.and_then(|(caps, generation)| {
+        let resolved = caps.and_then(|caps| {
             let model = crate::caps::resolve_chat_model(caps.clone(), &session.thread.model)
                 .map_err(|error| crate::custom_error::ScratchError::new(hyper::StatusCode::BAD_REQUEST, error))?;
-            Ok((caps, generation, model.base.id.clone()))
+            Ok((caps, model.base.id.clone()))
         });
         match resolved {
-            Ok((caps, generation, model_id)) => {
+            Ok((caps, model_id)) => {
                 self.settings.caps = Some(caps);
-                self.settings.caps_generation = generation;
                 self.settings.model_id = model_id;
                 self.settings.caps_error = None;
             }
@@ -471,8 +469,9 @@ impl SendPin {
             return Err("send_interrupted".into());
         }
         SettingsPin::verify_scope(app, arc, session)?;
+        self.settings.verify_incarnation(session)?;
         if verify_settings {
-            self.settings.check_settings(app, session)?;
+            self.settings.check_settings(session)?;
         }
         Ok(())
     }
@@ -485,7 +484,6 @@ pub(crate) struct SettingsPin {
     pub(crate) compression_cap: Arc<std::sync::Mutex<CompressionCapFence>>,
     pub(crate) caps: Option<Arc<crate::caps::CodeAssistantCaps>>,
     pub(crate) caps_error: Option<crate::custom_error::ScratchError>,
-    pub(crate) caps_generation: u64,
     pub(crate) model_id: String,
 }
 
@@ -506,14 +504,17 @@ impl SettingsPin {
         session: &ChatSession,
     ) -> Result<(), SettingsCheckError> {
         Self::verify_scope(app, arc, session)?;
-        self.check_settings(app, session)
+        self.verify_incarnation(session)?;
+        self.check_settings(session)
     }
 
-    fn check_settings(&self, app: &AppState, session: &ChatSession) -> Result<(), SettingsCheckError> {
-        if !admission_scope_open(session) {
-            return Err("scope_changed".into());
-        }
-        self.caps_are_current(&app.gcx)?;
+    fn verify_incarnation(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
+        (session.settings.lock().unwrap().cas.current().incarnation() == self.revision.incarnation())
+            .then_some(())
+            .ok_or("scope_changed".into())
+    }
+
+    fn check_settings(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
         let cap = CompressionCapFence::capture(session);
         Ok(Self::check_compression(&self.compression_cap.lock().unwrap(), &cap)?)
     }
@@ -560,22 +561,6 @@ impl SettingsPin {
             .ok_or("auto_compression_cap_changed")
     }
 
-    fn caps_are_current(&self, gcx: &crate::global_context::GlobalContext) -> Result<(), SettingsCheckError> {
-        let caps = self.caps.as_ref().ok_or("model_unavailable")?;
-        let cached = gcx.caps_state.try_read().map_err(|_| SettingsCheckError::Caps)?;
-        let _generation = gcx
-            .client_state_refresh
-            .try_current_caps(self.caps_generation)
-            .map_err(|_| SettingsCheckError::CapsGeneration)?
-            .ok_or("model_configuration_changed")?;
-        cached
-            .caps
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, caps))
-            .then_some(())
-            .ok_or("model_configuration_changed".into())
-    }
-
     pub(crate) fn reject(&self, session: &mut ChatSession, reason: &str, phase: &str) {
         let revision = session.settings_revision();
         session.emit(ChatEvent::Ack {
@@ -598,8 +583,6 @@ enum SettingsCheckError {
     Refused(&'static str),
     Session,
     Sessions,
-    Caps,
-    CapsGeneration,
 }
 
 impl From<&'static str> for SettingsCheckError {
@@ -642,8 +625,6 @@ async fn wait_for_settings<T>(
             match busy {
                 SettingsCheckError::Session => drop(session.lock().await),
                 SettingsCheckError::Sessions => drop(app.chat.sessions.read().await),
-                SettingsCheckError::Caps => drop(app.gcx.caps_state.read().await),
-                SettingsCheckError::CapsGeneration => app.gcx.client_state_refresh.wait_for_caps_generation_reader().await,
                 SettingsCheckError::Refused(_) => unreachable!(),
             }
         };
@@ -712,10 +693,15 @@ pub(crate) struct ProviderScope {
 
 tokio::task_local! {
     pub(crate) static PROVIDER_SCOPE: ProviderScope;
+    static CACHE_ONLY_CAPS: ();
+}
+
+pub(crate) async fn with_cache_only_caps<F: Future>(future: F) -> F::Output {
+    CACHE_ONLY_CAPS.scope((), future).await
 }
 
 pub(crate) const SETTINGS_DISPATCH_REFUSED: &str =
-    "Versioned prompt was not dispatched because its settings or session changed";
+    "Message recorded. Reply didn't start because its settings or session changed.";
 pub(crate) const MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED: &str =
     "managed_cloud_credentials_not_supported";
 
@@ -753,6 +739,23 @@ pub(crate) fn guarded_claude_transport_allowed(config: &ClaudeTransportConfig) -
 }
 
 impl ProviderScope {
+    pub(crate) fn commit_admission_locked(&self, session: &mut ChatSession) {
+        if self.admitted.load(Ordering::Acquire) {
+            return;
+        }
+        if self.main_request {
+            self.admitted.store(true, Ordering::Release);
+            session.settings.get_mut().unwrap().dispatched = true;
+        }
+        if let Some(sender) = self
+            .count_start
+            .as_ref()
+            .and_then(|signal| signal.lock().unwrap().take())
+        {
+            let _ = sender.send(());
+        }
+    }
+
     fn check_execution(&self, session: &ChatSession) -> Result<(), LlmStreamError> {
         if self.execution_abort.load(Ordering::Acquire)
             || session.user_interrupt_flag.load(Ordering::Acquire)
@@ -795,7 +798,7 @@ impl ProviderScope {
         admit: bool,
     ) -> Result<tokio::sync::MutexGuard<'_, ChatSession>, LlmStreamError> {
         let result = wait_for_settings(&self.app, &self.session, || self.execution_abort.load(Ordering::Acquire), self.execution_cancellation.cancelled(), || {
-            let mut session = self.session.try_lock().map_err(|_| SettingsCheckError::Session)?;
+            let session = self.session.try_lock().map_err(|_| SettingsCheckError::Session)?;
             if self.check_execution(&session).is_err() {
                 return Err("send_interrupted".into());
             }
@@ -803,13 +806,15 @@ impl ProviderScope {
                 match self.verify_pending_locked(&session) {
                     Ok(()) => {},
                     Err(SettingsCheckError::Refused(reason)) => {
-                        self.pin.reject(&mut session, reason, "not_dispatched");
+                        tracing::debug!(reason, "pre-dispatch authority check refused reply");
                         return Ok(Err(SETTINGS_DISPATCH_REFUSED.to_owned().into()));
                     }
                     Err(busy) => return Err(busy),
                 }
             } else if admit {
-                match SettingsPin::verify_scope(&self.app, &self.session, &session) {
+                match SettingsPin::verify_scope(&self.app, &self.session, &session)
+                    .and_then(|()| self.pin.verify_incarnation(&session))
+                {
                     Ok(()) => {},
                     Err(SettingsCheckError::Refused(_)) => return Ok(Err(SETTINGS_DISPATCH_REFUSED.to_owned().into())),
                     Err(busy) => return Err(busy),
@@ -821,11 +826,7 @@ impl ProviderScope {
             Ok(result) => result,
             Err("send_interrupted") => Err(crate::chat::stream_core::ABORT_ERROR_MESSAGE.to_owned().into()),
             Err(reason) => {
-                if retry || !self.admitted.load(Ordering::Acquire) {
-                    if let Ok(mut session) = self.session.try_lock() {
-                        self.pin.reject(&mut session, reason, "not_dispatched");
-                    }
-                }
+                tracing::debug!(reason, "reply authority unavailable");
                 Err(SETTINGS_DISPATCH_REFUSED.to_owned().into())
             }
         }
@@ -846,8 +847,6 @@ impl ProviderScope {
             return Ok(false);
         }
         if resolved_model_id != self.pin.model_id {
-            self.pin
-                .reject(session, "model_override_changed", "not_dispatched");
             return Err(SETTINGS_DISPATCH_REFUSED.to_owned().into());
         }
         let before = CompressionCapFence::capture(session);
@@ -876,20 +875,9 @@ async fn provider_boundary(
         return check(None);
     };
     let mut session = scope.lock_for_boundary(retry, admit).await?;
-    let admitted = scope.admitted.load(Ordering::Acquire);
     check(Some(&mut session))?;
-    if admit && !admitted {
-        if scope.main_request {
-            scope.admitted.store(true, Ordering::Release);
-            session.settings.get_mut().unwrap().dispatched = true;
-        }
-        if let Some(sender) = scope
-            .count_start
-            .as_ref()
-            .and_then(|signal| signal.lock().unwrap().take())
-        {
-            let _ = sender.send(());
-        }
+    if admit {
+        scope.commit_admission_locked(&mut session);
     }
     Ok(())
 }
@@ -924,22 +912,42 @@ pub(crate) fn capture_provider_scope() -> Option<ProviderScope> {
     PROVIDER_SCOPE.try_with(Clone::clone).ok()
 }
 
+pub(crate) async fn published_caps(
+    gcx: &crate::global_context::GlobalContext,
+) -> Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError> {
+    published_caps_with_authority(gcx).await.map(|(caps, _)| caps)
+}
+
+pub(crate) async fn published_caps_with_authority(
+    gcx: &crate::global_context::GlobalContext,
+) -> Result<(Arc<crate::caps::CodeAssistantCaps>, Arc<HashMap<String, u64>>), crate::custom_error::ScratchError> {
+    let state = gcx.caps_state.read().await;
+    state.caps.clone().map(|caps| (caps, state.provider_revisions.clone())).ok_or_else(|| {
+        crate::custom_error::ScratchError::new(
+            hyper::StatusCode::SERVICE_UNAVAILABLE,
+            "Model capabilities are not available yet".into(),
+        )
+    })
+}
+
 pub(crate) async fn scoped_cached_caps(
     gcx: &Arc<crate::global_context::GlobalContext>,
 ) -> Option<Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError>> {
-    let scope = capture_provider_scope()?;
-    if !Arc::ptr_eq(gcx, &scope.app.gcx) {
-        return None;
-    }
+    let Some(scope) = capture_provider_scope().filter(|scope| Arc::ptr_eq(gcx, &scope.app.gcx)) else {
+        return if CACHE_ONLY_CAPS.try_with(|_| ()).is_ok() {
+            Some(published_caps(gcx).await)
+        } else {
+            None
+        };
+    };
     if let Some(error) = scope.pin.caps_error {
         return Some(Err(error));
     }
     Some(match verify_provider_request().await {
-        Ok(()) if wait_for_settings(&scope.app, &scope.session, || scope.execution_abort.load(Ordering::Acquire), scope.execution_cancellation.cancelled(), || scope.pin.caps_are_current(gcx)).await.is_ok() => Ok(scope.pin.caps.expect("verified caps must be present")),
-        Ok(()) => Err(crate::custom_error::ScratchError::new(
-            hyper::StatusCode::CONFLICT,
-            SETTINGS_DISPATCH_REFUSED.into(),
-        )),
+        Ok(()) => match scope.pin.caps {
+            Some(caps) => Ok(caps),
+            None => published_caps(gcx).await,
+        },
         Err(error) => Err(crate::custom_error::ScratchError::new(
             hyper::StatusCode::CONFLICT,
             error.message,
@@ -1004,8 +1012,6 @@ pub(crate) struct StagedSettings {
 pub(crate) struct StagedModel {
     pub(crate) caps: Arc<crate::caps::CodeAssistantCaps>,
     pub(crate) caps_generation: u64,
-    pub(crate) model_id: String,
-    pub(crate) managed_cloud_refused: bool,
 }
 
 #[derive(Clone)]
@@ -1034,32 +1040,6 @@ impl StagedSettings {
                         .is_some_and(|caps| Arc::ptr_eq(caps, &model.caps))
                 })
         })
-    }
-
-    /// The immutable settings pin of an admitted Send; capture it after the patch is applied.
-    pub(crate) fn send_pin(
-        &self,
-        session: &ChatSession,
-        revision: SettingsRevision,
-        request_id: &str,
-        digest: [u8; 32],
-    ) -> SendPin {
-        let model = self.model.as_ref();
-        SendPin {
-            timing: None,
-            digest: Some(digest),
-            settings: SettingsPin {
-                revision,
-                request_id: request_id.to_owned(),
-                compression_cap: session.compression_cap_fence(),
-                caps: model.map(|model| model.caps.clone()),
-                caps_error: None,
-                caps_generation: model.map_or(0, |model| model.caps_generation),
-                model_id: model.map_or_else(String::new, |model| model.model_id.clone()),
-            },
-            ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
-            hook_cancellation: Default::default(),
-        }
     }
 
     fn apply_thread(&self, thread: &mut ThreadParams, patch: &OrdinaryPatch) -> bool {
@@ -1118,24 +1098,9 @@ pub(crate) async fn stage_settings(
         let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
             .await
             .map_err(|_| StageError::Conflict("model_unavailable"))?;
-        let resolved = crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
+        crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
             .map_err(|_| StageError::Conflict("model_unavailable"))?;
-        let managed_cloud_refused = resolved
-            .base
-            .extra_headers
-            .get(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
-            .is_some_and(|raw| {
-                !serde_json::from_str::<ClaudeTransportConfig>(raw).is_ok_and(|config| {
-                    serde_json::from_str::<Value>(raw).is_ok_and(|tag| tag.get("backend").is_some())
-                        && guarded_claude_transport_allowed(&config)
-                })
-            });
-        Some(StagedModel {
-            caps,
-            caps_generation,
-            model_id: resolved.base.id.clone(),
-            managed_cloud_refused,
-        })
+        Some(StagedModel { caps, caps_generation })
     } else {
         None
     };
@@ -1249,9 +1214,6 @@ fn finish_effects(
 ) {
     if !matches!(outcome.status, MutationStatus::Applied { .. }) {
         return;
-    }
-    if patch.sets_compression_cap() {
-        session.record_explicit_compression_cap_intent();
     }
     if !matches!(
         outcome.status,
@@ -1374,31 +1336,6 @@ pub(super) fn apply_versioned_locked(
     finish_effects(session, before, mutation.patch(), staged, &outcome);
     session.publish_send_event(settings_event(&outcome));
     Ok(outcome)
-}
-
-pub(super) fn admit_send_locked(
-    session: &mut ChatSession,
-    settings: SendSettings<'_>,
-    staged: &StagedSettings,
-) -> Result<SendAdmission, SettingsConflict> {
-    session.settings_revision();
-    let before = begin_effects(session);
-    let result = {
-        let state = session.settings.get_mut().unwrap();
-        let result =
-            state
-                .cas
-                .admit_send_with(&mut session.thread, settings, |thread, patch| {
-                    staged.apply_thread(thread, patch)
-                })?;
-        state.observe_cas_application(&session.thread);
-        result
-    };
-    if let (Some(outcome), SendSettings::Pending(mutation)) = (result.mutation.as_ref(), settings) {
-        finish_effects(session, before, mutation.patch(), staged, outcome);
-        session.publish_send_event(settings_event(outcome));
-    }
-    Ok(result)
 }
 
 pub(super) fn reject_settings_locked(
@@ -1573,7 +1510,6 @@ pub(crate) fn test_command_request(
 fn admit_test_send(
     session: &mut ChatSession,
     caps: Arc<crate::caps::CodeAssistantCaps>,
-    caps_generation: u64,
     request: crate::chat::types::CommandRequest,
 ) {
     let model_id = crate::caps::resolve_chat_model(caps.clone(), &session.thread.model)
@@ -1588,7 +1524,6 @@ fn admit_test_send(
             compression_cap: session.compression_cap_fence(),
             caps: Some(caps),
             caps_error: None,
-            caps_generation,
             model_id,
         },
         ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
@@ -1603,7 +1538,7 @@ pub(crate) fn enqueue_test_send(
     session: &mut ChatSession,
     request: crate::chat::types::CommandRequest,
 ) {
-    admit_test_send(session, Arc::new(Default::default()), u64::MAX, request);
+    admit_test_send(session, Arc::new(Default::default()), request);
 }
 
 /// Queues an admitted Send pinned to the app's current fixture caps and settings revision.
@@ -1615,8 +1550,7 @@ pub(crate) async fn enqueue_live_test_send(
 ) {
     install_test_send_caps(app).await;
     let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
-    let generation = app.gcx.client_state_refresh.caps_generation();
-    admit_test_send(&mut *session_arc.lock().await, caps, generation, request);
+    admit_test_send(&mut *session_arc.lock().await, caps, request);
 }
 
 #[cfg(test)]
@@ -1639,7 +1573,6 @@ async fn checked_provider_admission_requires_success_before_dispatch() {
         compression_cap: session.compression_cap_fence(),
         caps: Some(caps),
         caps_error: None,
-        caps_generation: app.gcx.client_state_refresh.caps_generation(),
         model_id: session.thread.model.clone(),
     };
     session.attach_settings_dispatch(Some(pin.clone()));
@@ -1717,93 +1650,6 @@ async fn checked_provider_admission_requires_success_before_dispatch() {
         assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED);
     })
     .await;
-}
-
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn settings_generation_wait_only_wakes_when_the_writer_releases() {
-    struct Wakes(std::sync::atomic::AtomicUsize);
-    impl futures::task::ArcWake for Wakes {
-        fn wake_by_ref(wakes: &Arc<Self>) {
-            wakes.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-    let session = tokio::sync::Mutex::new(ChatSession::new("settings-wake".into()));
-    let refresh = &app.gcx.client_state_refresh;
-    let generation = refresh.caps_generation();
-    let writer = refresh.test_caps_generation_writer();
-    let mut wait = Box::pin(wait_for_settings(&app, &session, || false, std::future::pending(), || {
-        refresh.try_current_caps(generation)
-            .map_err(|_| SettingsCheckError::CapsGeneration)?
-            .map(drop)
-            .ok_or("model_configuration_changed".into())
-    }));
-    let wakes = Arc::new(Wakes(Default::default()));
-    let waker = futures::task::waker_ref(&wakes);
-    assert!(std::future::Future::poll(wait.as_mut(), &mut std::task::Context::from_waker(&waker)).is_pending());
-    tokio::time::advance(Duration::from_millis(100)).await;
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-    let released_at = tokio::time::Instant::now();
-    drop(writer);
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(wait.await, Ok(()));
-    assert_eq!(tokio::time::Instant::now(), released_at);
-}
-
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn prepared_settings_wait_for_caps_writers_and_refuse_a_changed_generation() {
-    use tokio::sync::Mutex;
-    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-    install_test_send_caps(&app).await;
-    let refresh = &app.gcx.client_state_refresh;
-    let generation = refresh.caps_generation();
-    let first = refresh.try_current_caps(generation).ok().flatten().unwrap();
-    assert!(refresh.try_current_caps(generation).ok().flatten().is_some());
-    drop(first);
-    for changed in [false, true] {
-        let id = uuid::Uuid::new_v4().to_string();
-        let arc = Arc::new(Mutex::new(ChatSession::new(id.clone())));
-        app.chat.sessions.write().await.insert(id, arc.clone());
-        enqueue_live_test_send(&app, &arc, queued_user_message("send", json!({"content":"pending"}))).await;
-        let mut live = arc.lock().await;
-        live.settings.get_mut().unwrap().claim_queued("send");
-        let pin = live.settings.get_mut().unwrap().take_preparing("send").unwrap();
-        let cached = app.gcx.caps_state.write().await;
-        let mut writer = refresh.test_caps_generation_writer();
-        let mut verify = Box::pin(verify_session_locked(&app, &arc, live, &pin, true));
-        assert!(futures::poll!(verify.as_mut()).is_pending());
-        assert!(arc.try_lock().is_ok(), "the retry must not keep the session locked");
-        if changed {
-            *writer += 1;
-        }
-        drop(writer);
-        drop(cached);
-        let (mut live, result) = verify.await;
-        if changed {
-            assert_eq!(result, Err("model_configuration_changed"));
-            continue;
-        }
-        result.unwrap();
-        live.append_admitted_input(crate::call_validation::ChatMessage::new("user".into(), "pending".into()));
-        let execution_abort = live.execution_abort.clone();
-        let execution_cancellation = live.execution_cancellation.clone();
-        let settings = pin.settings.clone();
-        live.attach_send_dispatch(pin);
-        drop(live);
-        let (count_start, mut dispatched) = tokio::sync::oneshot::channel();
-        let scope = ProviderScope {
-            app: app.clone(), session: arc.clone(), pin: settings, execution_abort, execution_cancellation,
-            main_request: true, admitted: Default::default(), count_start: Some(Arc::new(std::sync::Mutex::new(Some(count_start)))),
-        };
-        with_provider_scope(Some(scope.clone()), async {
-            admit_provider_request().await.unwrap();
-            assert_eq!(dispatched.try_recv(), Ok(()));
-            assert!(scope.count_start.unwrap().lock().unwrap().is_none());
-        }).await;
-    }
 }
 
 #[cfg(test)]
