@@ -110,14 +110,14 @@ async fn caps_load_failure_is_distinct_from_pending_on_live_stream_and_reconnect
     let mut live = subscribe(&app, None).await;
     assert!(next(&mut live).await.data["sections"]["caps"].is_null());
 
-    app.runtime.client_state.publish(SectionUpdate::CapsUnavailable);
+    app.runtime.client_state.publish_caps_unavailable_if_absent();
     let failure = next(&mut live).await;
     assert_eq!(failure.event, "change");
     assert_eq!(failure.data["section"], "caps");
     let mut reconnect = subscribe(&app, None).await;
     assert_eq!(
         next(&mut reconnect).await.data["sections"]["caps"],
-        json!({"status":"unavailable"})
+        json!({"status":"unavailable","last_error":"Model capabilities could not be loaded."})
     );
 }
 

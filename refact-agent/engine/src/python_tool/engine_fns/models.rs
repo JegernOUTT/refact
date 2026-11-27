@@ -670,7 +670,7 @@ fn reload<'a>(
                 .map_err(EngineError::Failed)?;
         }
         crate::providers::http::invalidate_caps(gcx.clone()).await;
-        let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx, 0)
+        let caps = crate::global_context::refresh_caps_if_needed(&gcx, 0)
             .await
             .map_err(|e| {
                 EngineError::Failed(format!(

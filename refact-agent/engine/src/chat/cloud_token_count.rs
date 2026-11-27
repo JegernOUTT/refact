@@ -86,7 +86,9 @@ pub(super) fn spawn_input_token_count_task(
     let started_at = perf_diagnostics::is_enabled().then(std::time::Instant::now);
     let req = req.clone();
     let model_rec = model_rec.clone();
-    let published = published_provider();
+    let published = published_provider()
+        .filter(|provider| model_rec.id.split_once('/').is_some_and(|(id, _)| provider.is_instance(id)))
+        .or_else(|| PublishedProvider::from_model(&model_rec));
     Some(tokio::spawn(async move {
         let scoped = if let Some(admission) = admission {
             admission.wake.await.ok()?;

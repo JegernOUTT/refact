@@ -726,7 +726,7 @@ fn reload_config_preview<'a>(
             items.push(item(
                 "capabilities",
                 Some(json!("cached")),
-                Some(json!("reloaded on next use")),
+                Some(json!("background refresh scheduled")),
             ));
         }
         let approved = previewed::plan(Value::Null);
@@ -779,7 +779,7 @@ fn reload_config<'a>(
         }
         if caps {
             crate::providers::http::invalidate_caps(gcx.clone()).await;
-            text.push("capabilities reload on next use".into());
+            text.push("capabilities refresh scheduled in background".into());
         }
         data.insert("caps_invalidated".into(), json!(caps));
         text.push("integrations and privacy.yaml engine settings are not reloaded".into());

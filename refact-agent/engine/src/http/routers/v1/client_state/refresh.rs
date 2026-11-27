@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use refact_core::provider_types::ProviderDefaults;
@@ -7,12 +8,13 @@ use tokio::sync::Notify;
 
 use super::{CapsMetadata, ModesMetadata, Section, SectionUpdate};
 use crate::caps::CodeAssistantCaps;
-use crate::global_context::GlobalContext;
+use crate::global_context::{CAPS_BACKGROUND_RELOAD, CAPS_RELOAD_BACKOFF, GlobalContext};
 
 #[derive(Default)]
 pub(crate) struct MetadataRefresh {
     caps: RefreshSection,
     legacy_caps: RefreshSection,
+    requested_caps_age: Mutex<Option<u64>>,
     caps_revisions: tokio::sync::watch::Sender<()>,
     pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
     provider_files: RefreshSection,
@@ -66,6 +68,13 @@ impl RefreshSection {
 impl MetadataRefresh {
     pub(crate) fn provider_files_changed(&self) {
         self.provider_files.update();
+    }
+
+    pub(crate) fn request_caps_refresh(&self, max_age_seconds: u64) {
+        let mut requested = self.requested_caps_age.lock();
+        let max_age_seconds = if max_age_seconds == 0 { CAPS_BACKGROUND_RELOAD } else { max_age_seconds };
+        *requested = Some(requested.map_or(max_age_seconds, |previous| previous.min(max_age_seconds)));
+        self.legacy_caps.update();
     }
 
     pub(crate) fn caps_changed(&self) {
@@ -142,10 +151,14 @@ async fn refresh_caps(gcx: &Arc<GlobalContext>) {
     let mut defaults = Some(ProviderDefaults::default());
     let mut projection_dirty = false;
     let _ = refresh_local_caps(gcx, seen_files, &mut defaults, &mut projection_dirty).await;
-    let _ = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
+    let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
+    let interval = Duration::from_secs(CAPS_RELOAD_BACKOFF);
+    let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
+            _ = gcx.shutdown.cancelled() => return,
             generation = refresh.provider_files.next(Some(seen_files)) => {
                 seen_files = generation;
                 for _ in 0..3 {
@@ -158,7 +171,11 @@ async fn refresh_caps(gcx: &Arc<GlobalContext>) {
             }
             generation = refresh.legacy_caps.next(Some(seen_legacy)) => {
                 seen_legacy = generation;
-                let _ = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
+                let age = refresh.requested_caps_age.lock().take().unwrap_or(0);
+                let _ = crate::global_context::refresh_caps_if_needed(gcx, age).await;
+            }
+            _ = retry.tick() => {
+                let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
             }
         }
     }
@@ -223,7 +240,7 @@ async fn refresh_local_caps(
             let mut published = false;
             refresh.provider_files.with_current(file_generation, || {
                 published = refresh.with_current_caps(generation, || {
-                    gcx.client_state.publish(SectionUpdate::CapsUnavailable)
+                    gcx.client_state.publish_caps_unavailable_if_absent()
                 });
             });
             return if published {
@@ -236,7 +253,6 @@ async fn refresh_local_caps(
     let defaults = normalized_defaults(&observed);
     let (registry_revision, providers, committed_generation, changed) = {
         let mut registry = gcx.providers.write().await;
-        let mut state = gcx.caps_state.write().await;
         let mut committed = None;
         refresh.provider_files.with_current(file_generation, || {
             let mut current = refresh.caps.generation.write();
@@ -254,10 +270,8 @@ async fn refresh_local_caps(
             let changed = provider_changed || defaults_changed;
             if changed {
                 *current = current.wrapping_add(1);
-                state.caps = None;
-                state.last_attempted_ts = 0;
-                gcx.tool_catalog_generations.advance_capabilities();
-                *gcx.caps_config_probe.lock().unwrap() = None;
+                refresh.legacy_caps.update();
+                refresh.caps_revisions.send_replace(());
             }
             *projection_dirty |= changed;
             committed = Some((*current, changed));
@@ -295,20 +309,19 @@ async fn refresh_local_caps(
         previous_defaults.clone().unwrap_or_default(),
     )
     .await;
-    let update = match result {
-        Ok((caps, pending)) => SectionUpdate::Caps(
-            CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending),
-        ),
-        Err(_) => SectionUpdate::CapsUnavailable,
-    };
+    let update = result.map(|(caps, pending)| {
+        SectionUpdate::Caps(CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending))
+    });
     let registry = gcx.providers.read().await;
     if registry.revision() != registry_revision {
         return LocalRefresh::Retry;
     }
     let mut published = false;
     refresh.provider_files.with_current(file_generation, || {
-        published =
-            refresh.with_current_caps(committed_generation, || gcx.client_state.publish(update));
+        published = refresh.with_current_caps(committed_generation, || match update {
+            Ok(update) => gcx.client_state.publish(update),
+            Err(_) => gcx.client_state.publish_caps_unavailable_if_absent(),
+        });
     });
     if published {
         *projection_dirty = false;
@@ -591,10 +604,15 @@ pub(crate) mod tests {
                 .enabled_models(),
             &["edited"]
         );
+        let caps_guard = gcx.caps_state.read().await;
+        let runtime = caps_guard.caps.as_ref().unwrap();
         assert!(
-            gcx.caps_state.read().await.caps.is_none(),
+            !runtime.chat_models.contains_key("local-custom/edited")
+                || gcx.client_state_refresh.discovered.lock().as_ref()
+                    .is_some_and(|(discovered, _)| Arc::ptr_eq(discovered, runtime)),
             "display caps must not become runtime authority"
         );
+        drop(caps_guard);
 
         let unchanged_authority = gcx.client_state_refresh.caps_generation();
         let processed = &gcx.client_state_refresh.observed_provider_files;

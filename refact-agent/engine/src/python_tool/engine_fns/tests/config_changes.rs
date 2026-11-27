@@ -78,6 +78,8 @@ async fn models_set_defaults_merges_one_slot_and_invalidates_caps() {
     let untouched =
         std::fs::read_to_string(project(&dir).join(".refact/model_defaults.yaml")).unwrap();
     assert!(!untouched.contains("chat_light"));
+    let generation = app.gcx.client_state_refresh.caps_generation();
+    let cached = app.gcx.caps_state.read().await.caps.clone().unwrap();
     let (request, m) = approve(&app, "(await engine('models.set_defaults', scope='project', slots={'chat_light': {'model': 'zone/model-b'}}))['data']").await;
     let engine = request.engine.unwrap();
     assert!(engine
@@ -96,10 +98,13 @@ async fn models_set_defaults_merges_one_slot_and_invalidates_caps() {
         "{saved}"
     );
     assert!(
-        app.gcx.caps_state.read().await.caps.is_none(),
-        "caps were not invalidated"
+        app.gcx.client_state_refresh.caps_generation() != generation,
+        "a caps refresh was not scheduled"
     );
-    install(&app).await;
+    assert!(Arc::ptr_eq(
+        app.gcx.caps_state.read().await.caps.as_ref().unwrap(),
+        &cached,
+    ));
     let (request, _) = approve(&app, "await engine('models.set_defaults', scope='project', slots={'chat': {'model': 'other/model-c'}})").await;
     let engine = request.engine.unwrap();
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);

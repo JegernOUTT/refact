@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_disk_rotation_preserves_caps_only_for_same_account() {
+    async fn claude_disk_rotation_schedules_caps_refresh_only_for_account_change() {
         use super::*;
         use std::collections::BTreeMap;
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -2970,7 +2970,11 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("identity changed"));
         assert_ne!(gcx.providers.read().await.auth_epoch(id), Some(epoch));
-        assert!(gcx.caps_state.read().await.caps.is_none());
+        assert_ne!(gcx.client_state_refresh.caps_generation(), generation);
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps,
+        ));
     }
 
     #[tokio::test]
@@ -3070,7 +3074,10 @@ mod tests {
                 .unwrap()
         );
         assert_ne!(gcx.client_state_refresh.caps_generation(), generation);
-        assert!(gcx.caps_state.read().await.caps.is_none());
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps,
+        ));
         assert!(resolve_live_oauth_model(&gcx, &model).await.is_err());
     }
 

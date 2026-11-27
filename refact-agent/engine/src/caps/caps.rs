@@ -324,6 +324,7 @@ fn build_chat_model_record(
             wire_format: effective_wire_format,
             api_key: runtime_api_key.to_string(),
             credential: runtime_credential.cloned(),
+            provider_caps_revision: None,
             auth_token: runtime_auth_token.to_string(),
             tokenizer_api_key: runtime_tokenizer_api_key.to_string(),
             extra_headers,
@@ -1333,6 +1334,54 @@ mod tests {
                 .collect(),
         );
         caps
+    }
+
+    #[tokio::test]
+    async fn caps_refresh_keeps_live_readers_on_last_publication_until_discovery_finishes() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut provider = discovery_provider("refresh-fixture", &started, &counter, &counter);
+        provider.inner.custom_models.insert("first".into(), Default::default());
+        let releases = provider.release.clone();
+        gcx.providers.write().await.add(Box::new(provider));
+        let timeout = Duration::from_secs(10);
+        let start = |gcx: Arc<GlobalContext>| {
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                crate::global_context::refresh_caps_if_needed(&gcx, 0).await
+            }))
+        };
+        let first = start(gcx.clone());
+        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        releases.notify_one();
+        let old = tokio::time::timeout(timeout, first).await.unwrap().unwrap().unwrap();
+        assert!(old.chat_models.contains_key("refresh-fixture/first"));
+
+        crate::providers::http::invalidate_caps(gcx.clone()).await;
+        let superseded = start(gcx.clone());
+        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        let still_old = tokio::time::timeout(
+            timeout,
+            crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(Arc::ptr_eq(&old, &still_old));
+        assert!(Arc::ptr_eq(&old, &crate::chat::test_published_caps(&gcx).await.unwrap()));
+
+        crate::providers::http::invalidate_caps(gcx.clone()).await;
+        releases.notify_one();
+        let error = tokio::time::timeout(timeout, superseded).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.status_code, hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(Arc::ptr_eq(&old, &crate::chat::test_published_caps(&gcx).await.unwrap()));
+
+        let latest = start(gcx.clone());
+        assert_eq!(tokio::time::timeout(timeout, starts.recv()).await.unwrap().unwrap(), "refresh-fixture");
+        releases.notify_one();
+        let latest = tokio::time::timeout(timeout, latest).await.unwrap().unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&old, &latest));
+        assert!(Arc::ptr_eq(&latest, &crate::chat::test_published_caps(&gcx).await.unwrap()));
     }
 
     #[tokio::test]

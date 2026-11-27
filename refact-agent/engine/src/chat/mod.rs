@@ -60,6 +60,7 @@ mod handlers;
 pub(crate) use handlers::instant_settings::{scoped_cached_caps, verify_provider_request};
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
+    published_caps as test_published_caps,
     enqueue_live_test_send, enqueue_test_send, install_test_send_caps, queued_user_message,
     test_command_request,
 };

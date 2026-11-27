@@ -2981,6 +2981,17 @@ impl PublishedProvider {
         Self { instance, revision }
     }
 
+    pub(super) fn is_instance(&self, instance: &str) -> bool {
+        self.instance == instance
+    }
+
+    pub(super) fn from_model(model: &BaseModelRecord) -> Option<Self> {
+        Some(Self {
+            instance: model.id.split_once('/')?.0.to_owned(),
+            revision: Some(model.provider_caps_revision?),
+        })
+    }
+
     pub(super) fn verify(&self, registry: &ProviderRegistry) -> Result<(), String> {
         if registry.instance_caps_revision(&self.instance) != self.revision {
             return Err("Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.".into());
@@ -3416,7 +3427,9 @@ async fn prepare_owned_llm_stream_request(
     };
     let fence = RequestFence {
         app: app.clone(),
-        published_provider: published_provider().filter(|provider| provider.instance == provider_instance),
+        published_provider: published_provider()
+            .filter(|provider| provider.instance == provider_instance)
+            .or_else(|| PublishedProvider::from_model(&params.model_rec)),
         provider_instance,
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
@@ -4198,9 +4211,10 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     let mut params = params;
     let request = std::mem::replace(&mut params.llm_request, LlmRequest::new(String::new(), Vec::new()));
     advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
-    if let Some(provider) = published_provider().filter(|provider| {
-        params.model_rec.id.split('/').next() == Some(provider.instance.as_str())
-    }) {
+    if let Some(provider) = published_provider()
+        .filter(|provider| params.model_rec.id.split('/').next() == Some(provider.instance.as_str()))
+        .or_else(|| PublishedProvider::from_model(&params.model_rec))
+    {
         provider.verify(&*app.model.providers.read().await)?;
     }
     let receipt = tokio::select! {
@@ -7744,6 +7758,36 @@ mod tests {
             timeout_secs,
         );
         model
+    }
+
+    #[tokio::test]
+    async fn stale_caps_model_cannot_send_to_a_removed_provider() {
+        let server = counting_server(Some("400 Bad Request")).await;
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let provider = crate::providers::custom::CustomProvider {
+            enabled: true,
+            chat_endpoint: server.endpoint.clone(),
+            enabled_models: vec!["fixture-model".into()],
+            custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
+            ..Default::default()
+        };
+        app.model.providers.write().await.add(Box::new(provider));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        let model = &caps.chat_models["custom/fixture-model"].base;
+        assert!(model.provider_caps_revision.is_some());
+        let run = || async {
+            let mut collector = ReplayCollector::default();
+            run_llm_stream(app.clone(), controlled_params(model, None, None), &mut collector).await
+        };
+        let baseline = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        assert!(baseline.is_err());
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+        app.model.providers.write().await.remove("custom");
+        crate::providers::http::invalidate_caps(app.gcx.clone()).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        assert!(result.err().unwrap().message.starts_with("Provider configuration changed before dispatch"));
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

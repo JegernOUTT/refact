@@ -38,12 +38,6 @@ fn json_response(
 }
 
 pub(crate) async fn invalidate_caps(gcx: Arc<GlobalContext>) {
-    let caps_state = gcx.caps_state.clone();
-    let mut caps_state = caps_state.write().await;
-    caps_state.caps = None;
-    caps_state.last_attempted_ts = 0;
-    gcx.tool_catalog_generations.advance_capabilities();
-    *gcx.caps_config_probe.lock().unwrap() = None;
     gcx.client_state_refresh.caps_changed();
     crate::event_bus::metadata::changed(&gcx);
 }

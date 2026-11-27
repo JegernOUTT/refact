@@ -254,9 +254,11 @@ async fn reload_config_counts_modes_and_invalidates_caps() {
         let g = &app.gcx.tool_catalog_generations;
         (
             g.customization.load(std::sync::atomic::Ordering::SeqCst),
-            g.capabilities.load(std::sync::atomic::Ordering::SeqCst),
+            app.gcx.client_state_refresh.caps_generation(),
         )
     };
+    let cached = Arc::new(crate::caps::CodeAssistantCaps::default());
+    crate::global_context::tests::install_stamped_caps(&app.gcx, cached.clone(), 0).await;
     let before = generations(&app);
     let task = spawn(
         &app,
@@ -287,7 +289,10 @@ async fn reload_config_counts_modes_and_invalidates_caps() {
     assert!(out[1].as_str().unwrap().contains("not reloaded"));
     let after = generations(&app);
     assert!(after.0 > before.0 && after.1 > before.1);
-    assert!(app.gcx.caps_state.read().await.caps.is_none());
+    assert!(Arc::ptr_eq(
+        app.gcx.caps_state.read().await.caps.as_ref().unwrap(),
+        &cached,
+    ));
 
     let task = spawn(&app, "await engine('system.reload_config', parts=['caps'])");
     let request = next_request(&app, &task).await;

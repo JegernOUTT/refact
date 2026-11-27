@@ -655,8 +655,8 @@ impl HttpClientAccess for GlobalContext {
     }
 }
 
-const CAPS_RELOAD_BACKOFF: u64 = 60; // seconds
-const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
+pub(crate) const CAPS_RELOAD_BACKOFF: u64 = 60; // seconds
+pub(crate) const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
 
 fn provider_caps_revisions(providers: &crate::providers::ProviderRegistry) -> Arc<HashMap<String, u64>> {
     Arc::new(providers.iter().filter_map(|(id, _)| {
@@ -862,66 +862,54 @@ pub async fn try_load_caps_quickly_if_not_present(
     if let Some(scoped) = Box::pin(crate::chat::scoped_cached_caps(&gcx)).await {
         return scoped;
     }
-    let now = caps_clock();
+    let probe = caps_config_probe(&gcx).await;
+    {
+        let state = gcx.caps_state.read().await;
+        if let Some(caps) = &state.caps {
+            if caps_refresh_due(&gcx, &state, &probe, caps_clock(), max_age_seconds) {
+                gcx.client_state_refresh.request_caps_refresh(max_age_seconds);
+            }
+            return Ok(caps.clone());
+        }
+    }
+    refresh_caps_if_needed(&gcx, max_age_seconds).await
+}
+
+fn caps_refresh_due(
+    gcx: &GlobalContext,
+    state: &CapsState,
+    probe: &CapsConfigProbe,
+    now: u64,
+    max_age_seconds: u64,
+) -> bool {
     let max_age = if max_age_seconds > 0 {
         max_age_seconds
     } else {
         CAPS_BACKGROUND_RELOAD
     };
-    let probe = caps_config_probe(&gcx).await;
-    let reading_lock = {
-        let state = gcx.caps_state.read().await;
-        if gcx.client_state_refresh.caps_generation() != probe.generation {
-            return Err(stale_caps_load());
+    gcx.caps_config_probe.lock().unwrap().as_ref() != Some(probe)
+        || if state.last_error.is_empty() {
+            state.last_attempted_ts.saturating_add(max_age) < now
+        } else {
+            state.last_attempted_ts.saturating_add(CAPS_RELOAD_BACKOFF) <= now
         }
-        if let Some(caps) = stable_cached_caps(&gcx, &state, &probe) {
-            if state.last_attempted_ts.saturating_add(max_age) < now {
-                if let Ok(reader) = state.reading_lock.clone().try_lock_owned() {
-                    let gcx = gcx.clone();
-                    let previous = caps.clone();
-                    tokio::spawn(async move {
-                        let _reader = reader;
-                        let _ = rebuild_caps(&gcx, probe, now, Some(previous)).await;
-                    });
-                }
-            }
-            return Ok(caps);
-        }
-        state.reading_lock.clone()
-    };
+}
 
-    {
-        let mut state = gcx.caps_state.write().await;
-        if gcx.client_state_refresh.caps_generation() != probe.generation {
-            return Err(stale_caps_load());
-        }
-        if stable_cached_caps(&gcx, &state, &probe).is_none() && state.caps.take().is_some() {
-            state.last_attempted_ts = 0;
-            gcx.tool_catalog_generations.advance_capabilities();
-        }
-    }
-    let _reader = reading_lock.lock().await;
+pub(crate) async fn refresh_caps_if_needed(
+    gcx: &Arc<GlobalContext>,
+    max_age_seconds: u64,
+) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
+    let reader = gcx.caps_state.read().await.reading_lock.clone();
+    let _reader = reader.lock().await;
     let now = caps_clock();
-    let probe = caps_config_probe(&gcx).await;
-    {
+    let probe = caps_config_probe(gcx).await;
+    let previous = {
         let state = gcx.caps_state.read().await;
         if gcx.client_state_refresh.caps_generation() != probe.generation {
             return Err(stale_caps_load());
-        }
-        if let Some(caps) = stable_cached_caps(&gcx, &state, &probe) {
-            return Ok(caps);
-        }
-    }
-    {
-        let mut state = gcx.caps_state.write().await;
-        if gcx.client_state_refresh.caps_generation() != probe.generation {
-            return Err(stale_caps_load());
-        }
-        if state.caps.take().is_some() {
-            state.last_attempted_ts = 0;
-            gcx.tool_catalog_generations.advance_capabilities();
         }
         if gcx.caps_config_probe.lock().unwrap().as_ref() == Some(&probe)
+            && !state.last_error.is_empty()
             && state.last_attempted_ts.saturating_add(CAPS_RELOAD_BACKOFF) > now
         {
             return Err(ScratchError::new(
@@ -929,8 +917,14 @@ pub async fn try_load_caps_quickly_if_not_present(
                 state.last_error.clone(),
             ));
         }
-    }
-    rebuild_caps(&gcx, probe, now, None).await
+        if state.last_error.is_empty() && !caps_refresh_due(gcx, &state, &probe, now, max_age_seconds) {
+            if let Some(caps) = &state.caps {
+                return Ok(caps.clone());
+            }
+        }
+        state.caps.clone()
+    };
+    rebuild_caps(gcx, probe, now, previous).await
 }
 
 fn caps_clock() -> u64 {
@@ -996,6 +990,17 @@ async fn rebuild_caps(
     }
     let revisions = gcx.providers.read().await.instance_revisions().clone();
     let result = crate::caps::load_caps(gcx.cmdline.clone(), gcx.clone()).await;
+    publish_caps_rebuild(gcx, probe, now, previous, revisions, result).await
+}
+
+async fn publish_caps_rebuild(
+    gcx: &Arc<GlobalContext>,
+    probe: CapsConfigProbe,
+    now: u64,
+    previous: Option<Arc<CodeAssistantCaps>>,
+    revisions: HashMap<String, u64>,
+    result: Result<Arc<CodeAssistantCaps>, String>,
+) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
     if caps_config_probe(gcx).await != probe {
         return Err(stale_caps_load());
     }
@@ -1025,7 +1030,12 @@ async fn rebuild_caps(
             state.last_attempted_ts = now;
             *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
             outcome = match result {
-                Ok(caps) => {
+                Ok(mut caps) => {
+                    let authorities = provider_caps_revisions(&providers);
+                    for record in Arc::make_mut(&mut caps).chat_models.values_mut() {
+                        let provider_id = record.base.id.split('/').next().unwrap_or_default();
+                        Arc::make_mut(record).base.provider_caps_revision = authorities.get(provider_id).copied();
+                    }
                     let mut revisions = revisions;
                     revisions.retain(|id, revision| {
                         providers.instance_revisions().get(id) == Some(revision)
@@ -1033,7 +1043,7 @@ async fn rebuild_caps(
                     gcx.client_state_refresh
                         .remember_discovery(caps.clone(), revisions);
                     state.caps = Some(caps.clone());
-                    state.provider_revisions = provider_caps_revisions(&providers);
+                    state.provider_revisions = authorities;
                     state.loaded_project_root = Some(probe.project_root);
                     state.last_error.clear();
                     gcx.tool_catalog_generations.advance_capabilities();
@@ -1048,17 +1058,13 @@ async fn rebuild_caps(
                 Err(e) => {
                     error!("caps fetch failed: {:?}", e);
                     state.last_error = format!("caps fetch failed: {}", e);
-                    if let Some(previous) = previous {
-                        Ok(previous)
-                    } else {
-                        gcx.client_state.publish(
-                            crate::http::routers::v1::client_state::SectionUpdate::CapsUnavailable,
-                        );
-                        Err(ScratchError::new(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            state.last_error.clone(),
-                        ))
+                    if state.caps.is_none() {
+                        gcx.client_state.publish_caps_unavailable_if_absent();
                     }
+                    Err(ScratchError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        state.last_error.clone(),
+                    ))
                 }
             };
         });
@@ -1076,23 +1082,20 @@ pub async fn look_for_piggyback_fields(
     gcx: Arc<GlobalContext>,
     anything_from_server: &serde_json::Value,
 ) {
-    let caps_state = gcx.caps_state.clone();
-    let mut caps_state = caps_state.write().await;
+    let state = gcx.caps_state.read().await;
     if let Some(dict) = anything_from_server.as_object() {
         let new_caps_version = dict
             .get("caps_version")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         if new_caps_version > 0 {
-            if let Some(caps) = caps_state.caps.clone() {
+            if let Some(caps) = &state.caps {
                 if caps.caps_version < new_caps_version {
                     info!(
                         "detected biggyback caps version {} is newer than the current version {}",
                         new_caps_version, caps.caps_version
                     );
-                    caps_state.caps = None;
-                    caps_state.last_attempted_ts = 0;
-                    gcx.tool_catalog_generations.advance_capabilities();
+                    gcx.client_state_refresh.caps_changed();
                 }
             }
         }
@@ -1381,6 +1384,31 @@ pub mod tests {
             gcx.caps_state.read().await.caps.as_ref().unwrap(),
             &caps
         ));
+    }
+
+    #[tokio::test]
+    async fn failed_caps_rebuild_leaves_the_published_snapshot_in_place() {
+        let gcx = make_test_gcx().await;
+        let caps = Arc::new(CodeAssistantCaps::default());
+        install_stamped_caps(&gcx, caps.clone(), caps_clock()).await;
+        crate::providers::http::invalidate_caps(gcx.clone()).await;
+        let probe = caps_config_probe(&gcx).await;
+        let result = publish_caps_rebuild(
+            &gcx,
+            probe,
+            caps_clock(),
+            Some(caps.clone()),
+            HashMap::new(),
+            Err("offline fixture".to_owned()),
+        )
+        .await;
+        assert!(result.unwrap_err().message.contains("offline fixture"));
+        assert!(Arc::ptr_eq(
+            &crate::chat::test_published_caps(&gcx).await.unwrap(),
+            &caps,
+        ));
+        let latest = try_load_caps_quickly_if_not_present(gcx, 0).await.unwrap();
+        assert!(Arc::ptr_eq(&latest, &caps));
     }
 
     #[tokio::test]

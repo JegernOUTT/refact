@@ -54,6 +54,8 @@ pub struct BaseModelRecord {
     pub api_key: String,
     #[serde(skip)]
     pub credential: Option<CredentialSpec>,
+    #[serde(skip)]
+    pub provider_caps_revision: Option<u64>,
     #[serde(default, skip_serializing)]
     pub auth_token: String,
     #[serde(default, skip_serializing)]

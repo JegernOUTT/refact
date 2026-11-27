@@ -34,7 +34,6 @@ pub(crate) enum Section {
 
 pub(crate) enum SectionUpdate {
     Caps(CapsMetadata),
-    CapsUnavailable,
     Modes(ModesMetadata),
 }
 
@@ -272,7 +271,6 @@ impl ClientStateHub {
     pub(crate) fn publish(&self, update: SectionUpdate) {
         let (section, payload) = match update {
             SectionUpdate::Caps(value) => (Section::Caps, serde_json::value::to_raw_value(&value)),
-            SectionUpdate::CapsUnavailable => return self.caps_unavailable(),
             SectionUpdate::Modes(value) => {
                 (Section::Modes, serde_json::value::to_raw_value(&value))
             }
@@ -287,17 +285,20 @@ impl ClientStateHub {
                     "client-state projection exceeded its transport budget or failed serialization"
                 );
                 match section {
-                    Section::Caps => self.caps_unavailable(),
+                    Section::Caps => self.publish_caps_unavailable_if_absent(),
                     _ => self.invalidate(section),
                 }
             }
         }
     }
 
-    fn caps_unavailable(&self) {
-        let value = RawValue::from_string(r#"{"status":"unavailable","last_error":"Model capabilities could not be loaded."}"#.to_owned())
-            .expect("valid constant caps status");
-        self.replace(Section::Caps, Some(Arc::from(value)));
+    pub(crate) fn publish_caps_unavailable_if_absent(&self) {
+        let mut state = self.state.lock();
+        if state.sections.caps.is_none() {
+            let value = RawValue::from_string(r#"{"status":"unavailable","last_error":"Model capabilities could not be loaded."}"#.to_owned())
+                .expect("valid constant caps status");
+            self.replace_locked(&mut state, Section::Caps, Some(Arc::from(value)));
+        }
     }
 
     pub(crate) fn invalidate(&self, section: Section) {
