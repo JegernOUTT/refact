@@ -384,7 +384,6 @@ export function PythonTool({
       data-python-run-id={extra?.run_id ?? run?.run_id}
       aria-label={`Script: ${title.text}`}
       icon={<SquareCode />}
-      verb="Script"
       target={
         <span
           className={classNames(title.mono && styles.monoTitle)}

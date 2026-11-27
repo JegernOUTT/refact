@@ -161,16 +161,15 @@ describe("PythonTool", () => {
     },
   });
 
-  it("is a Script row titled by the description and never says Python", () => {
+  it("shows only the description in the row title", () => {
     render(
       <PythonTool
         toolCall={withCode("print(42)", "Count the answer")}
         result={done({})}
       />,
     );
-    expect(screen.getByTestId("transcript-verb")).toHaveTextContent("Script");
-    expect(screen.getByTestId("transcript-target")).toHaveTextContent(
-      "Count the answer",
+    expect(screen.getByTestId("transcript-title")).toHaveTextContent(
+      /^Count the answer$/,
     );
     expect(card()).toHaveAttribute("data-python-run-id", "r");
     expect(card()).toHaveAttribute("aria-label", "Script: Count the answer");
@@ -660,9 +659,8 @@ describe("PythonTool", () => {
           result={done({})}
         />,
       );
-      expect(screen.getByTestId("transcript-verb")).toHaveTextContent("Script");
-      expect(screen.getByTestId("transcript-target")).toHaveTextContent(
-        "Count the answer",
+      expect(screen.getByTestId("transcript-title")).toHaveTextContent(
+        /^Count the answer$/,
       );
       expect(screen.getByTestId("transcript-meta")).toHaveTextContent(
         "1 call · 1 file · 1.0 s",
@@ -711,6 +709,9 @@ describe("PythonTool", () => {
     it("is collapsed while running and still offers Stop", async () => {
       vi.mocked(sendPythonRunControl).mockClear();
       render(<PythonTool toolCall={call} />);
+      expect(screen.getByTestId("transcript-title")).toHaveTextContent(
+        /^print\(42\)$/,
+      );
       expect(toggle()).toHaveAttribute("aria-expanded", "false");
       expect(hasBody()).toBe(false);
       expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
