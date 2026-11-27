@@ -107,6 +107,7 @@ pub(crate) mod tests {
         .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = "model".into();
         caps.chat_models.insert(
             "model".into(),
             Arc::new(crate::caps::ChatModelRecord {
@@ -238,12 +239,11 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn shipping_bridge_lands_retained_result_and_repairs_lost_ack_without_submission() {
-        for lost_ack in [false, true] {
-            let chat = if lost_ack {
-                "startup-lost-ack"
-            } else {
-                "startup-retained"
-            };
+        for (chat, use_default_model, lost_ack) in [
+            ("startup-retained", false, false),
+            ("startup-default-model", true, false),
+            ("startup-lost-ack", false, true),
+        ] {
             let (_temp, app, session, receipt) = policy_fixture(chat).await;
             let snapshot = app.runtime.tool_jobs.get(chat, &receipt.job_id).unwrap();
             let delivery_id = format!("tool_job:{}:{}", receipt.job_id, snapshot.revision);
@@ -252,6 +252,9 @@ pub(crate) mod tests {
                 // The pre-restart chat has only its accepted receipt, not an
                 // already-enqueued completion hint.
                 session.pending_deliveries.clear();
+                if use_default_model {
+                    session.thread.model.clear();
+                }
                 session.add_message(receipt_message(&receipt));
             }
             if lost_ack {
@@ -324,6 +327,10 @@ pub(crate) mod tests {
             );
             assert_eq!(locked.messages[1].message_id, format!("{delivery_id}:0"));
             assert!(locked.delivered_delivery_ids.contains(&delivery_id));
+            assert!(locked.pending_deliveries.is_empty());
+            if !lost_ack {
+                assert!(locked.delivery_wake_sources.contains("external"));
+            }
             assert_eq!(
                 appended.load(std::sync::atomic::Ordering::SeqCst),
                 usize::from(!lost_ack)
@@ -1567,6 +1574,7 @@ pub(crate) async fn checked_snapshot(
     current_tool_authority(
         app,
         &thread,
+        &thread.model,
         agent_id.as_deref(),
         &snapshot.receipt.binding.tool_name,
     )
@@ -1700,6 +1708,7 @@ async fn capture_current_clearance(app: &AppState) -> Result<ClearanceStamp, Str
 async fn current_tool_authority(
     app: &AppState,
     thread: &super::types::ThreadParams,
+    model_id: &str,
     agent_id: Option<&str>,
     tool_name: &str,
 ) -> Result<(), String> {
@@ -1707,7 +1716,7 @@ async fn current_tool_authority(
         .tool_registry
         .acquire_tool_catalog(
             &thread.mode,
-            Some(&thread.model),
+            Some(model_id),
             thread
                 .worktree
                 .as_ref()
@@ -2010,7 +2019,7 @@ pub(crate) async fn land_deferred_jobs(
                 receipt_ownership(&session, reference),
             )
         };
-        if !owner.allows(&reference.tool_name) || thread.model.trim().is_empty() {
+        if !owner.allows(&reference.tool_name) {
             continue;
         }
         let Ok(caps) =
@@ -2027,9 +2036,20 @@ pub(crate) async fn land_deferred_jobs(
         let Ok(stamp) = capture_current_clearance(app).await else {
             continue;
         };
-        if current_tool_authority(app, &thread, agent_id.as_deref(), &reference.tool_name)
-            .await
-            .is_err()
+        let policy_model_id = if thread.model.is_empty() {
+            &caps.defaults.chat_default_model
+        } else {
+            &thread.model
+        };
+        if current_tool_authority(
+            app,
+            &thread,
+            policy_model_id,
+            agent_id.as_deref(),
+            &reference.tool_name,
+        )
+        .await
+        .is_err()
         {
             continue;
         }
