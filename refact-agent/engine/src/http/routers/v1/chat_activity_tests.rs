@@ -256,6 +256,23 @@ async fn activity_excludes_other_project_hidden_chats_and_non_time_targets() {
 }
 
 #[tokio::test]
+async fn activity_discovers_all_directories_in_large_trajectory_storage() {
+    let root = crate::test_paths::tempdir();
+    let storage = root.path().join(".refact");
+    let trajectories = storage.join("trajectories");
+    let mut expected = BTreeSet::from([root.path().to_path_buf(), storage, trajectories.clone()]);
+    for i in 0..4097 {
+        let directory = trajectories.join(format!("chat-{i}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        expected.insert(directory);
+    }
+
+    let directories = activity_directories(root.path()).await.unwrap();
+    assert_eq!(directories.watched, expected);
+    assert_eq!(directories.indexed, vec![trajectories]);
+}
+
+#[tokio::test]
 async fn activity_storage_errors_are_visible() {
     let (root, app) = fixture().await;
     std::fs::create_dir_all(root.path().join(".refact")).unwrap();

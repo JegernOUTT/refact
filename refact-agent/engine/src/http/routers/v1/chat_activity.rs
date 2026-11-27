@@ -366,16 +366,12 @@ async fn child_directories(path: &Path) -> Result<Vec<std::path::PathBuf>, Strin
             .is_dir()
         {
             directories.push(entry.path());
-            if directories.len() > MAX_WATCH_DIRECTORIES {
-                return Err("Chat activity has too many storage directories".into());
-            }
         }
     }
     directories.sort();
     Ok(directories)
 }
 
-const MAX_WATCH_DIRECTORIES: usize = 4096;
 const MAX_DIRTY_DIRECTORIES: usize = 128;
 const MAX_SNAPSHOT_ROWS: usize = 4096;
 const MAX_SNAPSHOT_TEXT_BYTES: usize = 1024 * 1024;
@@ -388,41 +384,29 @@ struct ActivityDirectories {
     watched: BTreeSet<PathBuf>,
 }
 
-impl ActivityDirectories {
-    fn watch(&mut self, directory: PathBuf) -> Result<(), String> {
-        self.watched.insert(directory);
-        if self.watched.len() > MAX_WATCH_DIRECTORIES {
-            return Err("Chat activity has too many storage directories".into());
-        }
-        Ok(())
-    }
-}
-
 async fn activity_directories(root: &Path) -> Result<ActivityDirectories, String> {
     let mut dirs = ActivityDirectories::default();
-    dirs.watch(root.to_path_buf())?;
+    dirs.watched.insert(root.to_path_buf());
     let storage = root.join(".refact");
     if !real_directory(&storage).await? {
         return Ok(dirs);
     }
-    dirs.watch(storage.clone())?;
+    dirs.watched.insert(storage.clone());
     let chats = storage.join("trajectories");
     if real_directory(&chats).await? {
-        dirs.watch(chats.clone())?;
-        for child in child_directories(&chats).await? {
-            dirs.watch(child)?;
-        }
+        dirs.watched.insert(chats.clone());
+        dirs.watched.extend(child_directories(&chats).await?);
         dirs.indexed.push(chats);
     }
     let tasks = storage.join("tasks");
     if real_directory(&tasks).await? {
-        dirs.watch(tasks.clone())?;
+        dirs.watched.insert(tasks.clone());
     }
     for task in child_directories(&tasks).await? {
-        dirs.watch(task.clone())?;
+        dirs.watched.insert(task.clone());
         let trajectories = task.join("trajectories");
         if real_directory(&trajectories).await? {
-            dirs.watch(trajectories.clone())?;
+            dirs.watched.insert(trajectories.clone());
         }
         let mut pending: Vec<_> = child_directories(&trajectories)
             .await?
@@ -436,7 +420,7 @@ async fn activity_directories(root: &Path) -> Result<ActivityDirectories, String
             })
             .collect();
         while let Some(directory) = pending.pop() {
-            dirs.watch(directory.clone())?;
+            dirs.watched.insert(directory.clone());
             pending.extend(child_directories(&directory).await?);
             dirs.indexed.push(directory);
         }
@@ -703,10 +687,10 @@ impl DiskActivity {
                 Ok(directories) => directories,
                 Err(error) => {
                     let mut base = ActivityDirectories::default();
-                    base.watch(root.to_path_buf())?;
+                    base.watched.insert(root.to_path_buf());
                     let storage = root.join(".refact");
                     if real_directory(&storage).await.unwrap_or(false) {
-                        base.watch(storage)?;
+                        base.watched.insert(storage);
                     }
                     self.watcher = Some(watch_disk(root, journal, &base, signals).await?);
                     return Err(error);
