@@ -5,6 +5,7 @@ import {
   applyValidatedChatSettings,
   ChatCommandHttpError,
   ChatSettingsConflictError,
+  revisionPrecedes,
   updateVersionedChatSettings,
   type OrdinarySettingsPatch,
   type SendSettings,
@@ -26,7 +27,7 @@ export type SettingsIntent = {
     revision: string;
     ordinary?: OrdinarySettingsPatch;
   };
-  failure?: { detail: string };
+  failure?: { detail: string; validated?: boolean };
 };
 
 type OrdinaryOperation = {
@@ -77,23 +78,21 @@ export function settingsForSend(
     );
   }
   const intent = rt?.settings_intent;
-  if (intent?.failure) throw new Error(intent.failure.detail);
-  if (
-    Boolean(intent?.validated) ||
-    intent?.active?.kind === "validated" ||
-    (intent?.active && (Boolean(intent.ordinary) || Boolean(requested)))
-  ) {
+  if (intent?.failure?.validated) throw new Error(intent.failure.detail);
+  if (Boolean(intent?.validated) || intent?.active?.kind === "validated") {
     throw new Error(
       "The latest settings are not confirmed yet. Review them before sending again.",
     );
   }
   const revision =
     base === rt?.settings_revision ? intent?.receipt?.revision ?? base : base;
+  if (intent?.failure) return { revision };
   if (intent?.active?.kind === "ordinary") {
-    if (intent.active.mutation.expected_revision !== revision) {
-      throw new Error(SETTINGS_CHANGED);
-    }
-    return { pending_patch: intent.active.mutation };
+    return !intent.ordinary &&
+      !requested &&
+      intent.active.mutation.expected_revision === revision
+      ? { pending_patch: intent.active.mutation }
+      : { revision };
   }
   const patch = { ...intent?.ordinary, ...requested };
   return Object.keys(patch).length > 0
@@ -266,6 +265,7 @@ export function flushChatSettings(store: SettingsStore, chatId: string) {
       ordinary: unresolved ? current.ordinary : undefined,
       validated: unresolved ? current.validated : undefined,
       failure: {
+        validated: active.kind === "validated" || Boolean(current.validated),
         detail:
           error instanceof ChatSettingsConflictError
             ? error.message
@@ -296,15 +296,6 @@ function operationBase(operation: SettingsOperation): string | undefined {
     : operation.base;
 }
 
-function revisionPrecedes(observed: string, revision: string): boolean {
-  return (
-    /^[0-9a-f]{32}\.[0-9a-f]{16}$/.test(observed) &&
-    /^[0-9a-f]{32}\.[0-9a-f]{16}$/.test(revision) &&
-    observed.slice(0, 32) === revision.slice(0, 32) &&
-    observed < revision
-  );
-}
-
 function completeSettingsOperation(
   store: SettingsStore,
   chatId: string,
@@ -329,7 +320,12 @@ function completeSettingsOperation(
         revisionPrecedes(authoritative, previousReceipt.revision))
     )
   ) {
-    put(store, chatId, { failure: { detail: SETTINGS_CHANGED } });
+    put(store, chatId, {
+      failure: {
+        detail: SETTINGS_CHANGED,
+        validated: operation.kind === "validated" || Boolean(intent.validated),
+      },
+    });
     store.dispatch(requestSseRefresh({ chatId }));
     return;
   }
@@ -412,7 +408,12 @@ export function rejectSettingsFromSend(
     store,
     chatId,
     conflict
-      ? { failure: { detail: SETTINGS_CHANGED } }
+      ? {
+          failure: {
+            detail: SETTINGS_CHANGED,
+            validated: Boolean(intent.validated),
+          },
+        }
       : {
           ...intent,
           active: undefined,

@@ -527,8 +527,8 @@ describe("ordinary composer Send", () => {
         "Chat settings changed",
       );
       chat.send();
-      expect(screen.getByText(/Chat settings changed/)).toBeVisible();
-      expect(chat.commands).toHaveLength(1);
+      expect(chat.userCommand()?.settings).toEqual({ revision: R2 });
+      expect(chat.commands).toHaveLength(2);
     },
   );
 
@@ -556,17 +556,15 @@ describe("ordinary composer Send", () => {
     expect(chat.commands).toHaveLength(2);
   });
 
-  test("rapid edits don't submit using the earlier pending patch", () => {
+  test("rapid edits submit without the earlier pending patch", () => {
     const chat = setup();
     act(() => {
       chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.5 }));
       chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.9 }));
     });
     chat.send();
-    expect(chat.userCommand()).toBeUndefined();
-    expect(chat.commands).toHaveLength(1);
-    expect(screen.getByText("Message not sent")).toBeVisible();
-    expect(screen.getByText(/latest settings are not confirmed/)).toBeVisible();
+    expect(chat.userCommand()?.settings).toEqual({ revision: R0 });
+    expect(chat.commands).toHaveLength(2);
   });
 
   test("a mismatched or malformed negotiated header cannot authorize Send using cached settings", () => {
@@ -862,7 +860,7 @@ describe("ordinary composer Send", () => {
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
   });
 
-  test("keeps text after a rejected settings sync, sends no message, and does not auto-replay", async () => {
+  test("sends text and attachments after a rejected settings edit without replaying it", async () => {
     const chat = setup({ image: true });
     act(() => {
       chat.store.dispatch(setTemperature({ chatId: chat.chatId, value: 0.5 }));
@@ -872,18 +870,14 @@ describe("ordinary composer Send", () => {
       chat.params.resolve(new Response("Invalid settings", { status: 400 }));
     });
     chat.send();
-    expect(screen.getByText("Message not sent")).toBeVisible();
     expect(screen.getByText(TEXT)).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "Copy message text" }),
-    ).toBeVisible();
-    expect(chat.userCommand()).toBeUndefined();
+    expect(chat.userCommand()?.settings).toEqual({ revision: R0 });
     expect(
       selectThreadImagesById(chat.store.getState(), chat.chatId),
     ).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
-    expect(chat.commands).toHaveLength(1);
+    await chat.accept();
+    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(chat.commands).toHaveLength(2);
   });
 
   test("treats a dropped POST response as unknown and still reconciles a later message", async () => {

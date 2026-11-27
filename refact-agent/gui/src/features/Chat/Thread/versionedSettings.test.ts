@@ -82,7 +82,7 @@ afterEach(() => {
 });
 
 describe("versioned settings", () => {
-  it("clears a conflict only after a fresh snapshot, then allows Send", async () => {
+  it("clears a conflict after a fresh snapshot and does not replay the edit on Send", async () => {
     const f = setup();
     vi.stubGlobal(
       "fetch",
@@ -96,7 +96,10 @@ describe("versioned settings", () => {
     await vi.waitFor(() =>
       expect(f.runtime()?.settings_intent?.failure).toBeDefined(),
     );
-    expect(() => settingsForSend(f.runtime())).toThrow(/settings changed/i);
+    expect(f.runtime()?.settings_intent?.failure?.detail).toMatch(
+      /settings changed/i,
+    );
+    expect(settingsForSend(f.runtime())).toEqual({ revision: R0 });
     f.snapshot(R1, "1");
     expect(f.runtime()?.settings_intent?.failure).toBeUndefined();
     expect(settingsForSend(f.runtime())).toEqual({ revision: R1 });

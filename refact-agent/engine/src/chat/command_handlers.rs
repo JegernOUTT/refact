@@ -2340,7 +2340,7 @@ async fn handle_user_message(
             .get_mut()
             .unwrap()
             .take_preparing(&context.request_id);
-        let Some(pin) = pin else {
+        let Some(mut pin) = pin else {
             crate::chat::app_context::release(&session.chat_id, &context.request_id);
             reject_guard(
                 &mut session,
@@ -2349,6 +2349,7 @@ async fn handle_user_message(
             );
             return QueueCommandOutcome::Continue;
         };
+        pin.settings.compression_cap = session.compression_cap_fence();
         let (mut session, verified) =
             verify_session_locked(&context.app, &context.session_arc, session, &pin).await;
         if let Err(reason) = verified {

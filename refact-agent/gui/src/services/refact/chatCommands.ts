@@ -444,6 +444,16 @@ export function isSettingsRevision(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+export function revisionPrecedes(observed: string, revision: string): boolean {
+  const token = /^[0-9a-f]{32}\.[0-9a-f]{16}$/;
+  return (
+    token.test(observed) &&
+    token.test(revision) &&
+    observed.slice(0, 32) === revision.slice(0, 32) &&
+    observed < revision
+  );
+}
+
 function isSettingsMutationResult(
   value: unknown,
   id: string,
@@ -583,7 +593,9 @@ export async function sendVersionedUserMessage(
   if (
     payload.client_request_id === options.requestId &&
     isSettingsRevision(revision) &&
-    (settings.pending_patch !== undefined || revision === settings.revision)
+    (settings.pending_patch !== undefined ||
+      revision === settings.revision ||
+      revisionPrecedes(settings.revision, revision))
   ) {
     if (
       response.status === 200 &&
@@ -623,9 +635,7 @@ export async function sendVersionedUserMessage(
       }
     }
   }
-  throw new Error(
-    "The engine did not confirm that the message was queued with the requested settings.",
-  );
+  throw new Error("The engine did not confirm that the message was queued.");
 }
 
 export async function applyValidatedChatSettings(

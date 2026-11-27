@@ -1056,7 +1056,7 @@ async fn queued_send_runs_with_its_admitted_settings_after_a_later_change() {
 }
 
 #[tokio::test]
-async fn guarded_send_refuses_equal_legacy_cap_writes_and_cap_aba() {
+async fn queued_send_survives_equal_legacy_cap_writes_and_cap_aba() {
     use crate::chat::queue::process_command_queue;
 
     let (_workspace, app) = app().await;
@@ -1071,7 +1071,6 @@ async fn guarded_send_refuses_equal_legacy_cap_writes_and_cap_aba() {
         initial.thread.auto_compression_cap = initial_cap;
         initial.thread.auto_compression_cap_pending = initial_cap.is_none();
         let session = insert(&app, initial).await;
-        let cap_id = format!("{}.cap-send", session.lock().await.send_admission_window());
         let (revision, mut rx, running) = {
             let session = session.lock().await;
             session
@@ -1087,7 +1086,7 @@ async fn guarded_send_refuses_equal_legacy_cap_writes_and_cap_aba() {
             &app,
             &chat_id,
             "cap-send",
-            json!("must not be appended"),
+            json!("queued with current compression settings"),
             json!({"revision":revision}),
         )
         .await;
@@ -1152,15 +1151,14 @@ async fn guarded_send_refuses_equal_legacy_cap_writes_and_cap_aba() {
             session.clone(),
             running,
         )));
-        let refusal = event_matching(&mut rx, |evt| {
-            evt["type"] == "ack"
-                && evt["client_request_id"] == cap_id
-                && evt["accepted"] == false
+        let appended = event_matching(&mut rx, |evt| {
+            evt["type"] == "message_added" && evt["message"]["role"] == "user"
         })
         .await;
-        assert_eq!(refusal["result"]["phase"], "before_append");
-        assert_eq!(refusal["result"]["reason"], "auto_compression_cap_changed");
-        assert!(session.lock().await.messages.is_empty());
+        assert_eq!(
+            appended["message"]["content"],
+            "queued with current compression settings"
+        );
     }
 }
 
@@ -1175,7 +1173,6 @@ async fn queued_equal_cap_patch_records_intent_when_applied_not_admitted() {
     let mut initial = fixture_session(chat_id);
     initial.thread.auto_compression_cap = Some(6_000);
     let session = insert(&app, initial).await;
-    let cap_id = format!("{}.cap-send", session.lock().await.send_admission_window());
     let (revision, mut rx, running) = {
         let mut session = session.lock().await;
         session
@@ -1200,7 +1197,7 @@ async fn queued_equal_cap_patch_records_intent_when_applied_not_admitted() {
             &app,
             chat_id,
             "cap-send",
-            json!("must not be appended"),
+            json!("queued with current compression settings"),
             json!({"revision":revision})
         )
         .await
@@ -1212,15 +1209,17 @@ async fn queued_equal_cap_patch_records_intent_when_applied_not_admitted() {
         session.clone(),
         running,
     )));
-    let refusal = event_matching(&mut rx, |evt| {
-        evt["type"] == "ack" && evt["client_request_id"] == cap_id && evt["accepted"] == false
+    let appended = event_matching(&mut rx, |evt| {
+        evt["type"] == "message_added" && evt["message"]["role"] == "user"
     })
     .await;
-    assert_eq!(refusal["result"]["reason"], "auto_compression_cap_changed");
+    assert_eq!(
+        appended["message"]["content"],
+        "queued with current compression settings"
+    );
     let session = session.lock().await;
     assert_eq!(session.compression_cap_intent(), 1);
     assert_eq!(session.thread.auto_compression_cap, Some(6_000));
-    assert!(session.messages.is_empty());
 }
 
 fn oversized_browser_snapshot() -> crate::chat::browser_context::BrowserContextSnapshot {

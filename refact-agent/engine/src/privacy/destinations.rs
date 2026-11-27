@@ -56,9 +56,9 @@ pub(crate) fn clear_for_model_at_handoff<T: PrivacyAudited>(
     value: T,
     model_rec: &BaseModelRecord,
 ) -> Result<(Cleared<T>, ClearanceStamp), String> {
-    let stamp = ClearanceStamp::capture(gcx)?;
     let (cleared, snapshot) = clear_for_model_stamped(gcx, value, model_rec)
         .map_err(|refusal| refusal.model_facing().to_string())?;
+    let stamp = ClearanceStamp::capture(gcx)?;
     if !stamp.matches_snapshot(&snapshot) {
         return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
     }

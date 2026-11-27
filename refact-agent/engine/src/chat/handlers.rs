@@ -2109,6 +2109,17 @@ async fn admit_send(
                 reason,
             ));
         }
+        let current_revision = session.settings_revision();
+        let send_settings = match send_settings {
+            // A plain Send does not edit settings. Pin the current revision instead.
+            SendSettings::Revision(revision)
+                if revision.incarnation() == current_revision.incarnation()
+                    && String::from(revision) < String::from(current_revision) =>
+            {
+                SendSettings::Revision(current_revision)
+            }
+            settings => settings,
+        };
         if let Err(error) = session
             .settings
             .get_mut()
