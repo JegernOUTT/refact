@@ -645,8 +645,8 @@ impl Tool for ToolChrome {
                         .ok_or("Named request requires expected_session_id")?;
                     let named = named_sessions::resolve_named_session(&owner, name, expected)?;
                     let image_policy = image_policy_for_model(gcx.clone(), &model).await;
-                    let report_result = browser_controller::execute_request_with_runtime_validated(
-                        named.runtime.clone(),
+                    let report_result = browser_controller::execute_named_request(
+                        &named,
                         request.clone(),
                         &image_policy,
                         gcx,

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use headless_chrome::Tab;
-use headless_chrome::protocol::cdp::{Browser, Emulation, Network};
+use headless_chrome::protocol::cdp::types::Method;
+use headless_chrome::protocol::cdp::{Browser, Emulation, Network, Storage, Target};
+use headless_chrome::{Browser as Chrome, Tab};
 use refact_integrations::browser_models::{
     BrowserContextSummary, BrowserCookie, BrowserCookieSameSite, BrowserIndexedDbDatabase,
     BrowserIndexedDbRecord, BrowserIndexedDbStore, BrowserPermissionState, BrowserStorageItem,
@@ -482,6 +483,54 @@ pub fn get_cookies(tab: &Tab, urls: Option<Vec<String>>) -> Result<Vec<BrowserCo
     .map(|response| response.cookies.into_iter().map(cookie_from_cdp).collect())
 }
 
+#[derive(Clone, Copy)]
+pub enum CookieScope<'a> {
+    PageUrls,
+    /// Only for a caller authorized to access the selected tab's entire context.
+    OwnedContext(&'a Chrome),
+}
+
+#[derive(Debug, serde::Serialize)]
+struct GetContextCookies {
+    #[serde(rename = "browserContextId")]
+    browser_context_id: Browser::BrowserContextID,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GetContextCookiesResult {
+    cookies: Vec<Network::Cookie>,
+}
+
+// The vendored Storage.getCookies binding expects a single cookie instead of an array.
+impl Method for GetContextCookies {
+    const NAME: &'static str = "Storage.getCookies";
+    type ReturnObject = GetContextCookiesResult;
+}
+
+fn owned_cookie_context(browser: &Chrome, tab: &Tab) -> Result<Browser::BrowserContextID, String> {
+    browser
+        .call_method(Target::GetTargetInfo {
+            target_id: Some(tab.get_target_id().clone()),
+        })
+        .map_err(|error| format!("Failed to identify the tab's cookie context: {error}"))?
+        .target_info
+        .browser_context_id
+        .filter(|context_id| !context_id.is_empty())
+        .ok_or_else(|| "The tab has no browser context ID for cookie access".to_string())
+}
+
+fn get_context_cookies(
+    browser: &Chrome,
+    browser_context_id: Browser::BrowserContextID,
+) -> Result<Vec<Network::Cookie>, String> {
+    browser
+        .call_method(GetContextCookies {
+            browser_context_id,
+        })
+        .map(|response| response.cookies)
+        .map_err(|error| format!("Failed to get context cookies: {error}"))
+}
+
 pub fn set_cookies(tab: &Tab, cookies: &[BrowserCookie]) -> Result<(), String> {
     tab.call_method(Network::SetCookies {
         cookies: cookies.iter().map(cookie_to_cdp).collect(),
@@ -492,10 +541,23 @@ pub fn set_cookies(tab: &Tab, cookies: &[BrowserCookie]) -> Result<(), String> {
 
 pub fn clear_cookies(
     tab: &Tab,
+    scope: CookieScope<'_>,
     name: Option<&str>,
     domain: Option<&str>,
     path: Option<&str>,
 ) -> Result<usize, String> {
+    if name.is_none() && domain.is_none() && path.is_none() {
+        if let CookieScope::OwnedContext(browser) = scope {
+            let browser_context_id = owned_cookie_context(browser, tab)?;
+            let count = get_context_cookies(browser, browser_context_id.clone())?.len();
+            browser
+                .call_method(Storage::ClearCookies {
+                    browser_context_id: Some(browser_context_id),
+                })
+                .map_err(|error| format!("Failed to clear context cookies: {error}"))?;
+            return Ok(count);
+        }
+    }
     let cookies = get_cookies(tab, None)?;
     let matching = cookies
         .into_iter()
@@ -570,8 +632,20 @@ pub fn clear_storage(tab: &Tab, kind: BrowserStorageKind) -> Result<(), String> 
         .map_err(|error| format!("Failed to clear storage: {error}"))
 }
 
-pub fn storage_state(tab: &Tab, indexed_db: bool) -> Result<BrowserStorageState, String> {
-    let cookies = get_cookies(tab, None)?;
+pub fn storage_state(
+    tab: &Tab,
+    scope: CookieScope<'_>,
+    indexed_db: bool,
+) -> Result<BrowserStorageState, String> {
+    let cookies = match scope {
+        CookieScope::PageUrls => get_cookies(tab, None)?,
+        CookieScope::OwnedContext(browser) => {
+            get_context_cookies(browser, owned_cookie_context(browser, tab)?)?
+                .into_iter()
+                .map(cookie_from_cdp)
+                .collect()
+        }
+    };
     let origin = current_origin(tab)?;
     let local_storage = get_storage(tab, BrowserStorageKind::Local, None).unwrap_or_default();
     let origins = if origin == "null" {
@@ -1027,6 +1101,154 @@ mod tests {
         assert!(!serialized.contains("cookie-secret"));
         assert!(!serialized.contains("storage-secret"));
         assert!(serialized.contains("[REDACTED]"));
+    }
+
+    #[test]
+    #[ignore = "launches an isolated owned Chrome"]
+    fn chrome_context_cookie_scope() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (stop, shutdown) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let _ = socket.read(&mut [0u8; 4096]);
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if shutdown.recv_timeout(Duration::from_millis(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+                Err(error) => panic!("Cookie fixture listener failed: {error}"),
+            }
+        });
+        let profile = tempfile::tempdir().unwrap();
+        let browser = Chrome::new(headless_chrome::LaunchOptions {
+            headless: true,
+            sandbox: false,
+            enable_gpu: false,
+            user_data_dir: Some(profile.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        let separate = browser.new_context().unwrap();
+        let owned_tab = separate.new_tab().unwrap();
+        let default_tab = browser.new_tab().unwrap();
+        let active_url = format!("{origin}/a");
+        let scoped_url = format!("{origin}/scoped");
+        let cookie = |name: &str, path: &str| BrowserCookie {
+            name: name.into(),
+            value: format!("{name}-test-value"),
+            domain: String::new(),
+            path: path.into(),
+            http_only: true,
+            secure: false,
+            same_site: None,
+            expires: None,
+            url: Some(active_url.clone()),
+        };
+        for tab in [&owned_tab, &default_tab] {
+            tab.navigate_to(&active_url)
+                .unwrap()
+                .wait_until_navigated()
+                .unwrap();
+        }
+        set_cookies(
+            &owned_tab,
+            &[cookie("visible", "/"), cookie("owned", "/scoped")],
+        )
+        .unwrap();
+        set_cookies(&default_tab, &[cookie("other", "/scoped")]).unwrap();
+        let cookie_names = |cookies: Vec<BrowserCookie>| {
+            let mut names = cookies
+                .into_iter()
+                .map(|cookie| cookie.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let owned_scope = CookieScope::OwnedContext(&browser);
+        let page_scope = CookieScope::PageUrls;
+
+        assert_eq!(
+            cookie_names(get_cookies(&owned_tab, None).unwrap()),
+            ["visible"]
+        );
+        assert_eq!(
+            cookie_names(get_cookies(&owned_tab, Some(vec![scoped_url.clone()])).unwrap()),
+            ["owned", "visible"]
+        );
+        let state = storage_state(&owned_tab, owned_scope, false).unwrap();
+        let masked = mask_storage_state(&state);
+        assert!(masked
+            .cookies
+            .iter()
+            .all(|cookie| cookie.value == "[REDACTED]"));
+        assert_eq!(cookie_names(state.cookies), ["owned", "visible"]);
+        assert_eq!(
+            cookie_names(
+                storage_state(&owned_tab, page_scope, false)
+                    .unwrap()
+                    .cookies
+            ),
+            ["visible"]
+        );
+        assert_eq!(
+            clear_cookies(&owned_tab, owned_scope, Some("owned"), None, None).unwrap(),
+            0
+        );
+        assert_eq!(
+            clear_cookies(&owned_tab, page_scope, None, None, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            clear_cookies(&owned_tab, owned_scope, None, None, None).unwrap(),
+            1
+        );
+        assert!(get_cookies(&owned_tab, Some(vec![scoped_url.clone()]))
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            cookie_names(
+                storage_state(&default_tab, owned_scope, false)
+                    .unwrap()
+                    .cookies
+            ),
+            ["other"]
+        );
+        assert_eq!(
+            clear_cookies(&default_tab, page_scope, None, None, None).unwrap(),
+            0
+        );
+        assert_eq!(
+            cookie_names(get_cookies(&default_tab, Some(vec![scoped_url.clone()])).unwrap()),
+            ["other"]
+        );
+        assert_eq!(
+            clear_cookies(&default_tab, owned_scope, None, None, None).unwrap(),
+            1
+        );
+        assert!(get_cookies(&default_tab, Some(vec![scoped_url]))
+            .unwrap()
+            .is_empty());
+
+        drop(stop);
+        server.join().unwrap();
     }
 
     #[test]

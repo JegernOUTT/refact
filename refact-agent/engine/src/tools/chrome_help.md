@@ -95,7 +95,8 @@ Non-selecting actions are strict: ambiguous locators fail loudly with the match 
 
 ## navigation
 
-navigate, reload, go_back, go_forward.
+navigate, reload, go_back, go_forward. Chromium cannot reload a top-level `data:` document;
+use `navigate` with its URL to open it again.
 
 `navigate` with `timeout_ms` spends at most that long on the whole navigation, load event included,
 and otherwise fails with `Timed out after Nms`. The error says whether the navigation was sent and
@@ -372,8 +373,10 @@ again. Explicit devices on individual tabs keep their own viewport and user agen
 Send an empty `locale`, `timezone`, or `user_agent` string to restore that launch setting without
 resetting the other overrides.
 
-Cookie state uses get_cookies, set_cookies, clear_cookies. Web storage uses get_storage, set_storage,
-clear_storage with `kind` local or session.
+Cookie state uses get_cookies, set_cookies, clear_cookies. In an owned named session,
+unfiltered `clear_cookies` and `storage_state` cover all cookies in the selected browser context.
+Shared sessions retain page-URL scope. Web storage uses get_storage, set_storage, clear_storage
+with `kind` local or session.
 
 `storage_state` and `set_storage_state` use Playwright's
 `{cookies,origins:[{origin,local_storage}]}` login-reuse shape, and `indexed_db` true additionally
@@ -429,8 +432,9 @@ If the PDF exceeds the per-artifact quota, print smaller `page_ranges` or use a 
 ## artifacts
 
 PDF, coverage, HAR, large snapshots, oversized CDP results, and oversized http_request bodies are
-written to the runtime artifact directory and returned as
-`{artifact:{kind,mime,path,bytes}}` plus a summary rather than inlined.
+written to the runtime artifact directory and returned as artifact metadata rather than inlined.
+Managed artifacts include an opaque `id`; HARs explicitly written to an existing or named file
+return the path instead.
 
 Use `read_artifact` with an opaque artifact `id`. For PNGs, PDFs, and other non-text bytes,
 pass `encoding:"base64"`. Results return `content_base64`; decode each chunk separately and
@@ -651,7 +655,9 @@ Flaky waits: replace `wait_seconds` with `wait_for_selector`, `wait_for_load_sta
 `wait_for_response`, or `wait_for_function`.
 
 `networkidle` never arrives on apps that poll or hold sockets open; its timeout error lists the
-requests still in flight. Wait for the specific response, text, selector or predicate instead.
+requests still in flight. Chromium may leave a fetch pending in its network events if the page
+neither consumes nor cancels its response body. Wait for the specific response, text, selector
+or predicate when full network quiescence is not needed.
 
 `tab_log` returns the session console buffer (most recent 50 entries); `page.console` carries
 error/warning counts and `console` the entries captured by the batch itself.

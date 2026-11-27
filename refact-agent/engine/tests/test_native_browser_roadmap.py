@@ -384,6 +384,45 @@ class Qualification:
         check_completion(report, 2, failed=1)
         self.oracle(name, 'timeouts===1 && responses===1 && downloads===1 && popups===1 && dialogs===1')
 
+    def browser_regressions_case(self):
+        name, _ = self.fresh('regressions')
+        self.call([{'action': 'eval', 'expression': 'window.reloadSentinel = 123'},
+                   {'action': 'reload'}], session=name)
+        self.oracle(name, 'typeof window.reloadSentinel === "undefined"')
+        self.call([{'action': 'navigate', 'url': 'data:text/html,<title>Reload fixture</title>'},
+                   {'action': 'eval', 'expression': 'window.reloadSentinel = 123'}], session=name)
+        failed = self.call([{'action': 'reload'}], session=name, failure=True)
+        require('use navigate instead' in failed['steps'][0]['error'], 'data reload did not fail explicitly')
+        self.oracle(name, 'window.reloadSentinel === 123')
+        self.call([{'action': 'navigate', 'url': self.base}], session=name)
+        route = self.base + 'route'
+        cookie = {'name': 'roadmap_scoped', 'value': 'fixture-value',
+                  'url': self.base, 'path': '/route'}
+        self.call([{'action': 'set_cookies', 'cookies': [cookie]}], session=name)
+        state = self.data(name, {'action': 'storage_state'})['state']
+        require([(item['name'], item['path'], item['value']) for item in state['cookies']]
+                == [('roadmap_scoped', '/route', '[REDACTED]')], 'named state did not capture the off-path cookie')
+        self.call([{'action': 'clear_cookies'}], session=name)
+        require(not self.data(name, {'action': 'get_cookies', 'urls': [route]})['cookies'],
+                'off-path cookie survived named clear')
+        har = self.call([{'action': 'start_har_recording', 'mode': 'full', 'content': 'embed', 'url_filter': route},
+                         {'action': 'navigate', 'url': route}, {'action': 'stop_har_recording'}], session=name)
+        artifact = har['steps'][2]['data']['artifact']
+        read = self.data(name, {'action': 'read_artifact', 'id': artifact['id']})
+        har_doc = json.loads(base64.b64decode(read['content_base64'], validate=True))
+        entries = har_doc['log']['entries']
+        require(len(entries) == 1 and entries[0]['request']['url'] == route
+                and entries[0]['response']['status'] == 200, 'managed HAR readback did not contain the captured request')
+        popup_html = """<button id="blank" onclick="window.open('about:blank','_blank')">Open</button>"""
+        self.call([{'action': 'set_content', 'html': popup_html}], session=name)
+        parent = self.data(name, {'action': 'list_tabs'})['tabs'][0]['id']
+        info = self.call([{'action': 'wait_for_popup', 'timeout_ms': 3000}, self.click('blank')],
+                         session=name, target={'type': 'id', 'id': parent})
+        popup_id = info['steps'][0]['data']['tab_id']
+        popup = next(tab for tab in info['new_tabs'] if tab['id'] == popup_id)
+        require(popup_id != parent and popup['opener']['tab_id'] == parent and popup['url'] == 'about:blank',
+                'blank popup was not attributed to pinned opener')
+
     def preflight_touch_case(self):
         probe = self.chat + '-preflight'
         def status():
@@ -441,6 +480,7 @@ class Qualification:
                          ('search_frames_shadow_and_stale_ref', self.search_case),
                          ('network_identity_redaction_redirect', self.network_case),
                          ('armed_waits_and_no_replay', self.waits_case),
+                         ('reload_cookie_artifact_and_blank_popup_regressions', self.browser_regressions_case),
                          ('help_preflight_touch_clock', self.preflight_touch_case),
                          ('structured_report_limits', self.report_case)):
             self.case(name, fn)
@@ -564,7 +604,7 @@ def main():
         thread.join(timeout=2)
         if thread.is_alive():
             cleanup.append('fixture thread did not stop')
-        passed = error is None and not cleanup and len(runner.results) == 6 and all(
+        passed = error is None and not cleanup and len(runner.results) == 7 and all(
             result['passed'] for result in runner.results.values())
         summary = {'passed': passed, 'chat_id': runner.chat, 'cases': runner.results,
                    'not_covered': runner.not_covered,

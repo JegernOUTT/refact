@@ -2298,6 +2298,65 @@ mod tests {
     }
 
     #[test]
+    fn network_idle_waits_for_the_404_terminal_event_after_other_requests_complete() {
+        const TAB: &str = "tab";
+        const FRAME: &str = "main";
+        const GET: &str = "tab\0get";
+        const POST: &str = "tab\0post";
+        const PIXEL: &str = "tab\0pixel";
+        const API_URL: &str = "https://x.test/api";
+        let networkidle = NetworkLoadState::Networkidle;
+
+        for failed in [false, true] {
+            let monitor = NetworkMonitorHandle::default();
+            monitor.attach_frame(TAB, FRAME.into(), None);
+            monitor.request_started(request(GET, FRAME, API_URL, "Fetch"));
+            let mut post = request(POST, FRAME, API_URL, "Fetch");
+            post.method = "POST".into();
+            monitor.request_started(post);
+            monitor.response_received(response(GET, 404, BTreeMap::new()));
+            monitor.response_received(response(POST, 201, BTreeMap::new()));
+            let post = monitor
+                .loading_finished(POST, 12.0, Some(20))
+                .unwrap()
+                .entry;
+            assert_eq!((post.method.as_str(), post.status), ("POST", Some(201)));
+
+            monitor.request_started(request(PIXEL, FRAME, "https://x.test/pixel", "Image"));
+            monitor.response_received(response(PIXEL, 200, BTreeMap::new()));
+            assert!(monitor.loading_finished(PIXEL, 13.0, Some(30)).is_some());
+
+            let error = monitor
+                .wait_for_load_state(TAB, networkidle, Duration::ZERO)
+                .unwrap_err();
+            assert!(error.contains("1 request(s) still in flight: GET https://x.test/api"));
+            {
+                let state = monitor.state.lock().unwrap();
+                let idle = &state.idle[TAB];
+                assert_eq!(idle.inflight_request_ids(), [GET]);
+                assert!(!idle.frame_load_state(FRAME, networkidle, state.now_ms() + 10_000));
+            }
+
+            let get = if failed {
+                monitor.loading_failed(GET, 14.0, "net::ERR_ABORTED".into())
+            } else {
+                monitor.loading_finished(GET, 14.0, Some(40))
+            }
+            .unwrap()
+            .entry;
+            assert_eq!((get.method.as_str(), get.status), ("GET", Some(404)));
+            assert_eq!(get.timing.unwrap().response_end, Some(14.0));
+
+            let state = monitor.state.lock().unwrap();
+            let idle = &state.idle[TAB];
+            let idle_since = idle.frames[FRAME].idle_since_ms.unwrap();
+            assert!(idle.inflight_request_ids().is_empty());
+            assert!(!idle.load_state(networkidle, idle_since + NETWORK_IDLE_MS - 1));
+            assert!(idle.load_state(networkidle, idle_since + NETWORK_IDLE_MS));
+        }
+    }
+
+    #[test]
     fn redirect_chain_finishes_previous_request_and_links_next() {
         let mut monitor = NetworkMonitor::default();
         monitor.record_request(request("nav", "main", "https://x.test/start", "Document"));

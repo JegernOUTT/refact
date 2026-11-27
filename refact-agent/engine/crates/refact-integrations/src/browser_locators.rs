@@ -1,7 +1,25 @@
 use crate::browser_models::{BrowserTextMode, ElementInfo};
 
-pub const INSPECT_ELEMENT_JS: &str = r#"
+macro_rules! utf16_prefix_js {
+    () => {
+        r#"function utf16Prefix(text, limit) {
+  if (text.length <= limit) return text;
+  if (limit > 0 && text.codePointAt(limit - 1) > 0xffff) limit--;
+  return text.slice(0, limit);
+}"#
+    };
+}
+
+const UTF16_PREFIX_JS: &str = utf16_prefix_js!();
+const HTML_TRUNCATION_MARKER: &str = "... (truncated)";
+pub const GET_HTML_MAX_CHARS: usize = 5_000;
+
+pub const INSPECT_ELEMENT_JS: &str = concat!(
+    r#"
 if (!window.__refact_inspect_element) {
+  "#,
+    utf16_prefix_js!(),
+    r#"
   window.__refact_inspect_element = function(el, count) {
     var rect = el.getBoundingClientRect();
     var tag = el.tagName.toLowerCase();
@@ -38,13 +56,14 @@ if (!window.__refact_inspect_element) {
       readonly: !!target.readOnly,
       content_editable: !!target.isContentEditable,
       value: (target.value !== undefined) ? String(target.value) : null,
-      inner_text: (el.innerText || '').substring(0, 500),
+      inner_text: utf16Prefix(el.innerText || '', 500),
       bbox: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       field_kind: fieldKind
     };
   };
 }
-"#;
+"#,
+);
 
 pub fn parse_element_info(json_str: &str) -> Result<ElementInfo, String> {
     let value: serde_json::Value =
@@ -128,14 +147,33 @@ pub fn js_get_text() -> &'static str {
 }"#
 }
 
-pub fn js_get_html() -> &'static str {
-    r#"function() {
+pub fn js_get_html() -> String {
+    format!(
+        r#"function() {{
   var el = this;
-  if (!el) return JSON.stringify({error: 'No resolved element'});
-  var html = el.outerHTML;
-  if (html.length > 5000) html = html.substring(0, 5000) + '... (truncated)';
-  return JSON.stringify({ok: true, html: html});
-}"#
+  if (!el) return JSON.stringify({{error: 'No resolved element'}});
+  {UTF16_PREFIX_JS}
+  var full = el.outerHTML;
+  var truncated = full.length > {GET_HTML_MAX_CHARS};
+  var html = truncated ? utf16Prefix(full, {GET_HTML_MAX_CHARS}) + '{HTML_TRUNCATION_MARKER}' : full;
+  return JSON.stringify({{ok: true, html: html, truncated: truncated, total_chars: full.length}});
+}}"#
+    )
+}
+
+pub fn js_dom_snapshot(selector: &str, limit: usize) -> String {
+    format!(
+        r#"(function() {{
+  var el = document.querySelector({selector});
+  if (!el) return JSON.stringify({{error: 'Selector not found'}});
+  {UTF16_PREFIX_JS}
+  var full = el.outerHTML;
+  var truncated = full.length > {limit};
+  var html = truncated ? utf16Prefix(full, {limit}) + '{HTML_TRUNCATION_MARKER}' : full;
+  return JSON.stringify({{ok: true, html: html, length: full.length, truncated: truncated, max_chars: {limit}}});
+}})()"#,
+        selector = js_string_literal(selector),
+    )
 }
 
 pub fn js_get_attribute(attribute: &str) -> String {
@@ -241,18 +279,25 @@ pub const DISMISS_OVERLAY_SELECTORS: [&str; 16] = [
 ];
 
 const DISMISS_OVERLAY_REMOVAL_JS: &str = r#"
-  var overlays = document.querySelectorAll('[style*="position: fixed"], [style*="position:fixed"]');
-  overlays.forEach(function(el) {
-    var rect = el.getBoundingClientRect();
-    if (rect.width > window.innerWidth * 0.5 && rect.height > window.innerHeight * 0.3) {
-      var z = parseInt(window.getComputedStyle(el).zIndex) || 0;
-      if (z > 1000) {
-        if (!dryRun) el.remove();
-        count++;
-        removed++;
+  if (document.body) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ALL);
+    const overlays = [];
+    const maxNodes = 4096;
+    for (let i = 0; i < maxNodes; i++) {
+      const el = walker.nextNode();
+      if (!el) break;
+      if (el.nodeType !== Node.ELEMENT_NODE) continue;
+      const style = window.getComputedStyle(el);
+      if (style.position !== 'fixed' || !(Number(style.zIndex) > 1000)) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > window.innerWidth * 0.5 && rect.height > window.innerHeight * 0.3) {
+        overlays.push(el);
       }
     }
-  });"#;
+    if (!dryRun) overlays.forEach(el => el.remove());
+    count += overlays.length;
+    removed += overlays.length;
+  }"#;
 
 fn overlay_selectors_js() -> String {
     DISMISS_OVERLAY_SELECTORS

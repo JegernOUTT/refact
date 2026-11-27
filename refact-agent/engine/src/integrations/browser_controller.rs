@@ -66,8 +66,6 @@ const MAX_EXTRACT_TABLE_ROWS: usize = 100;
 const DEFAULT_ALL_TEXTS: usize = 50;
 const MAX_ALL_TEXTS: usize = 500;
 const DEFAULT_EXTRACT_LINKS: usize = 50;
-const GET_HTML_MAX_CHARS: usize = 5_000;
-const GET_HTML_TRUNCATION_MARKER: &str = "... (truncated)";
 #[allow(dead_code)]
 const DEFAULT_ARIA_SNAPSHOT_CHARS: usize = 20_000;
 #[allow(dead_code)]
@@ -2148,6 +2146,7 @@ fn execute_context_management_step(
     step: &BrowserStep,
     idx: usize,
     write_tabs: &[Arc<Tab>],
+    owned_cookie_context: bool,
 ) -> StepResult {
     if let BrowserStep::GetStorage {
         kind,
@@ -2161,6 +2160,7 @@ fn execute_context_management_step(
             idx,
         );
     }
+    use refact_browser::context_state::CookieScope;
     let mut candidate = runtime.context_state.clone();
     let result: Result<StepResult, String> = (|| match step {
         BrowserStep::SetViewport {
@@ -2397,6 +2397,11 @@ fn execute_context_management_step(
                     .get_active_tab()
                     .ok_or_else(|| "No active tab in browser runtime".to_string())?
                     .as_ref(),
+                if owned_cookie_context {
+                    CookieScope::OwnedContext(&runtime.browser)
+                } else {
+                    CookieScope::PageUrls
+                },
                 name.as_deref(),
                 domain.as_deref(),
                 path.as_deref(),
@@ -2444,6 +2449,11 @@ fn execute_context_management_step(
                     .get_active_tab()
                     .ok_or_else(|| "No active tab in browser runtime".to_string())?
                     .as_ref(),
+                if owned_cookie_context {
+                    CookieScope::OwnedContext(&runtime.browser)
+                } else {
+                    CookieScope::PageUrls
+                },
                 indexed_db.unwrap_or(false),
             )?;
             let masked = refact_browser::context_state::mask_storage_state(&state);
@@ -2704,32 +2714,30 @@ fn execute_route_management_step(
                 .get_store()
                 .and_then(|store| runtime.har_recorder.stop_with_store(&store))
             {
-                Ok(summary) => StepResult::success(
-                    idx,
-                    match &summary.updated_from {
-                        Some(_) => format!(
+                Ok(summary) => {
+                    let text = if summary.updated_from.is_some() {
+                        format!(
                             "Updated HAR to {} entries ({} replaced, {} appended, {} bytes)",
-                            summary.entry_count,
-                            summary.replaced_entries,
-                            summary.appended_entries,
-                            summary.bytes
-                        ),
-                        None => format!(
-                            "Saved HAR with {} entries ({} bytes)",
-                            summary.entry_count, summary.bytes
-                        ),
-                    },
-                )
-                .with_data(serde_json::json!({"artifact": {
-                    "kind": "har",
-                    "mime": "application/json",
-                    "path": summary.path,
-                    "bytes": summary.bytes,
-                    "entry_count": summary.entry_count,
-                    "updated_from": summary.updated_from,
-                    "replaced_entries": summary.replaced_entries,
-                    "appended_entries": summary.appended_entries
-                }})),
+                            summary.entry_count, summary.replaced_entries, summary.appended_entries, summary.bytes
+                        )
+                    } else {
+                        format!("Saved HAR with {} entries ({} bytes)", summary.entry_count, summary.bytes)
+                    };
+                    let mut artifact = serde_json::json!({
+                        "kind": "har",
+                        "mime": "application/json",
+                        "path": summary.path,
+                        "bytes": summary.bytes,
+                        "entry_count": summary.entry_count,
+                        "updated_from": summary.updated_from,
+                        "replaced_entries": summary.replaced_entries,
+                        "appended_entries": summary.appended_entries
+                    });
+                    if let Some(id) = summary.artifact_id {
+                        artifact["id"] = Value::String(id);
+                    }
+                    StepResult::success(idx, text).with_data(serde_json::json!({"artifact": artifact}))
+                }
                 Err(error) => StepResult::failure(idx, "Stop HAR recording", error),
             },
         ),
@@ -3797,6 +3805,18 @@ fn filmstrip_step_data(result: &FilmstripResult) -> Value {
     })
 }
 
+fn frame_burst_summary(
+    captured: usize,
+    plan: &FrameBurstPlan,
+    actual_span_ms: u64,
+    elapsed_note: &str,
+) -> String {
+    format!(
+        "Captured {captured} of {} planned frame(s); actual span {actual_span_ms}ms, planned duration {}ms{elapsed_note}",
+        plan.frame_count, plan.duration_ms
+    )
+}
+
 fn execute_screencast_step(
     runtime: &mut BrowserRuntime,
     step: &BrowserStep,
@@ -3852,14 +3872,22 @@ fn execute_screencast_step(
                     image_policy,
                     warnings,
                 )?;
-                Ok(StepResult::success(
-                    idx,
-                    format!(
-                        "Captured {captured} of {} planned frame(s) over {}ms{elapsed_note}",
-                        plan.frame_count, plan.duration_ms
-                    ),
-                )
-                .with_data(filmstrip_step_data(&filmstrip)))
+                let actual_span_ms = filmstrip
+                    .duration_ms
+                    .saturating_sub(filmstrip.frames[0].offset_ms);
+                Ok(merge_step_data(
+                    StepResult::success(
+                        idx,
+                        frame_burst_summary(captured, &plan, actual_span_ms, elapsed_note),
+                    )
+                    .with_data(filmstrip_step_data(&filmstrip)),
+                    serde_json::json!({
+                        "planned_frame_count": plan.frame_count,
+                        "planned_duration_ms": plan.duration_ms,
+                        "captured_span_ms": actual_span_ms,
+                        "budget_exhausted": budget_exhausted,
+                    }),
+                ))
             }
             BrowserStep::ScreencastStart {
                 quality,
@@ -4267,10 +4295,12 @@ fn http_request_result(
                     .as_deref()
                     .unwrap_or("application/octet-stream"),
             ) {
-                Ok(path) => {
+                Ok(stored) => {
                     entry["artifact"] = serde_json::json!({
-                        "path": path,
-                        "bytes": response.body.len(),
+                        "id": stored.id,
+                        "path": stored.path,
+                        "bytes": stored.bytes,
+                        "mime": stored.mime,
                     })
                 }
                 Err(error) => return StepResult::failure(idx, "HTTP request", error),
@@ -4482,6 +4512,31 @@ pub async fn execute_request_with_runtime_validated(
     execute_request_with_project_chat(runtime_arc, request, image_policy, gcx, None).await
 }
 
+pub(crate) async fn execute_named_request(
+    named: &crate::integrations::browser_runtime::named_sessions::NamedRuntime,
+    request: BrowserActionRequest,
+    image_policy: &ImagePolicy,
+    gcx: Arc<GlobalContext>,
+) -> Result<ExecutionReport, String> {
+    let deadline = Instant::now() + BROWSER_REQUEST_DEADLINE;
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        validate_upload_paths(gcx, &request),
+    )
+    .await
+    .map_err(|_| "Browser deadline exceeded during upload validation".to_string())??;
+    execute_request_with_runtime_before_deadline(
+        named.runtime.clone(),
+        request,
+        image_policy,
+        deadline,
+        None,
+        false,
+        true,
+    )
+    .await
+}
+
 pub(crate) async fn execute_request_with_project_chat(
     runtime_arc: Arc<AMutex<BrowserRuntime>>,
     request: BrowserActionRequest,
@@ -4519,17 +4574,8 @@ pub(crate) async fn execute_request_for_chat(
     )
     .await
     .map_err(|_| "Browser deadline exceeded during upload validation".to_string())??;
-    // Named sessions never enter chat-default reconnect or replacement lookup.
     if matches!(request.session, SessionPolicy::Named(_)) {
-        return execute_request_with_runtime_before_deadline(
-            runtime_arc,
-            request,
-            image_policy,
-            deadline,
-            actor,
-            project,
-        )
-        .await;
+        return Err("Named browser sessions require an authorized session handle".to_string());
     }
     let plan = {
         let rt = lock_browser_before(&runtime_arc, deadline).await?;
@@ -4545,6 +4591,7 @@ pub(crate) async fn execute_request_for_chat(
             deadline,
             actor,
             project,
+            false,
         )
         .await;
     };
@@ -4566,7 +4613,7 @@ pub(crate) async fn execute_request_for_chat(
         alive
     };
     if transport_alive {
-        return execute_request_with_runtime_before_deadline(runtime_arc, request, image_policy, deadline, actor, project)
+        return execute_request_with_runtime_before_deadline(runtime_arc, request, image_policy, deadline, actor, project, false)
             .await.map_err(|error| {
                 if refact_browser::is_transport_dead_error(&error) {
                     format!("Browser transport was lost during dispatch; batch incomplete, effect unknown, retry_safe=false. No action was retried. Submit a new request and inspect/acknowledge the current session_generation before explicit bootstrap. Original error: {error}")
@@ -4595,6 +4642,7 @@ pub(crate) async fn execute_request_for_chat(
             deadline,
             actor,
             project,
+            false,
         )
         .await?;
         report.warnings.push("CDP connection reattached to the same verified document; no interrupted action was retried".to_string());
@@ -5089,7 +5137,28 @@ fn attribute_transport_markers(
     transport_failed: bool,
     transport_open: bool,
 ) {
-    if transport_failed || !transport_open {
+    if !transport_open {
+        return;
+    }
+    if transport_failed {
+        if result.outcome.as_deref() != Some("not_dispatched") {
+            if let Some(error) = result.error.as_mut() {
+                if refact_browser::transport_dead_marker(error)
+                    == Some("cdp command deadline exceeded")
+                {
+                    let not_sent = error.contains("(effect_unknown=false)");
+                    *error = page_error_text(error);
+                    result.outcome = Some(
+                        if not_sent {
+                            "not_dispatched"
+                        } else {
+                            "effect_unknown"
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+        }
         return;
     }
     if let Some(error) = result.error.as_mut() {
@@ -5124,6 +5193,7 @@ pub async fn execute_request_for_actor(
         Instant::now() + BROWSER_REQUEST_DEADLINE,
         actor,
         project,
+        false,
     )
     .await
 }
@@ -5135,6 +5205,7 @@ async fn execute_request_with_runtime_before_deadline(
     deadline: Instant,
     actor: Option<&refact_browser::shell::activity::AgentActor>,
     project: bool,
+    owned_cookie_context: bool,
 ) -> Result<ExecutionReport, String> {
     WITNESSED_TRANSPORT_FAILURES
         .scope(
@@ -5146,6 +5217,7 @@ async fn execute_request_with_runtime_before_deadline(
                 deadline,
                 actor,
                 project,
+                owned_cookie_context,
             ),
         )
         .await
@@ -5570,6 +5642,7 @@ async fn execute_request_steps_before_deadline(
     deadline: Instant,
     actor: Option<&refact_browser::shell::activity::AgentActor>,
     project: bool,
+    owned_cookie_context: bool,
 ) -> Result<ExecutionReport, String> {
     let project_chat = actor
         .filter(|_| project)
@@ -6560,7 +6633,13 @@ async fn execute_request_steps_before_deadline(
                         }),
                         step if is_context_management_step(step) => {
                             browser_block_in_place(deadline, || {
-                                execute_context_management_step(&mut rt, step, idx, &write_tabs)
+                                execute_context_management_step(
+                                    &mut rt,
+                                    step,
+                                    idx,
+                                    &write_tabs,
+                                    owned_cookie_context,
+                                )
                             })
                         }
                         _ => {
@@ -6850,15 +6929,31 @@ async fn execute_request_steps_before_deadline(
                     let popup = {
                         let mut rt = runtime_before!(@after result);
                         browser_block_in_place(deadline, || {
-                            refact_browser::adopt_new_tabs(&mut rt, Some(idx))
+                            refact_browser::adopt_new_tabs(&mut rt, (!pinned_target).then_some(idx))
                         });
                         let opener = current_tab
                             .as_ref()
                             .map(|tab| tab.get_target_id().to_string());
+                        let live_tabs = rt.live_tabs();
+                        if pinned_target {
+                            for tab in &live_tabs {
+                                let id = tab.get_target_id();
+                                if !wait.baseline.contains(id) && !rt.tab_openers.contains_key(id) {
+                                    let info = tab.cached_target_info();
+                                    if let Some(tab_id) = info.opener_id {
+                                        rt.tab_openers.insert(
+                                            id.clone(),
+                                            TabOpener {
+                                                tab_id,
+                                                frame_id: info.opener_frame_id,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let popup_id = awaited_popup_id(
-                            rt.live_tabs()
-                                .iter()
-                                .map(|tab| tab.get_target_id().to_string()),
+                            live_tabs.iter().map(|tab| tab.get_target_id().to_string()),
                             &wait.baseline,
                             &rt.tab_meta,
                             &rt.tab_openers,
@@ -7741,7 +7836,7 @@ fn execute_steps_from_tab(
                 }
                 step if is_context_management_step(step) => {
                     let tabs = runtime.open_tabs();
-                    execute_context_management_step(runtime, step, idx, &tabs)
+                    execute_context_management_step(runtime, step, idx, &tabs, false)
                 }
                 BrowserStep::WaitForPopup {
                     timeout_ms,
@@ -11947,6 +12042,11 @@ fn js_navigation_target(tab: &Tab, js: &str) -> Result<NavigationWaitTarget, Str
         .map_err(|error| format!("Failed to read the main frame before navigation: {error}"))?
         .frame_tree
         .frame;
+    if js == "location.reload()" && frame.url.starts_with("data:") {
+        return Err(
+            "Chromium does not reload top-level data: documents; use navigate instead".to_string(),
+        );
+    }
     let expected_url = match js {
         "history.back()" => history_target_url(tab, -1)?,
         "history.forward()" => history_target_url(tab, 1)?,
@@ -12067,12 +12167,22 @@ fn wait_for_triggered_navigation(
         .map_err(|error| format!("Failed to listen for CDP navigation events: {error}"))?;
     let timeout = Duration::from_millis(timeout_ms);
     let result = match trigger() {
-        Ok(target) => wait_for_navigation_event(
-            &receiver,
-            &target,
-            deadline.unwrap_or_else(|| Instant::now() + timeout),
-            timeout,
-        ),
+        Ok(target) => {
+            let requires_new_document = matches!(
+                &target,
+                NavigationWaitTarget::Triggered {
+                    allow_same_document: false,
+                    ..
+                }
+            );
+            wait_for_navigation_event(
+                &receiver,
+                &target,
+                deadline.unwrap_or_else(|| Instant::now() + timeout),
+                timeout,
+            )
+            .map(|outcome| (outcome, requires_new_document))
+        }
         Err(NavigationTriggerError::Failed(error) | NavigationTriggerError::Concluded(error)) => {
             Err(error)
         }
@@ -12080,7 +12190,7 @@ fn wait_for_triggered_navigation(
     let removal = tab
         .remove_event_listener(&listener)
         .map_err(|error| format!("Failed to remove CDP navigation listener: {error}"));
-    let outcome = result?;
+    let (outcome, requires_new_document) = result?;
     removal?;
     match outcome {
         NavigationWaitOutcome::Completed => Ok(None),
@@ -12090,6 +12200,11 @@ fn wait_for_triggered_navigation(
         NavigationWaitOutcome::TimedOut {
             message, ..
         } if deadline.is_some() => Err(message),
+        NavigationWaitOutcome::TimedOut {
+            committed: false,
+            message,
+            ..
+        } if requires_new_document => Err(message),
         NavigationWaitOutcome::TimedOut {
             committed,
             expected_url,
@@ -13599,22 +13714,18 @@ fn step_get_html(
 ) -> StepResult {
     match resolve_scoped_element(tab, world, locator) {
         Ok(info) => {
-            match call_handle_json(tab, world, &info.handle, browser_locators::js_get_html()) {
+            match call_handle_json(tab, world, &info.handle, &browser_locators::js_get_html()) {
                 Ok(result) => {
                     let html = result.get("html").and_then(|v| v.as_str()).unwrap_or("");
                     let mut data = serde_json::json!({"html": html, "truncated": false});
                     let mut summary = format!("Got HTML from <{}>", info.tag);
-                    if get_html_was_truncated(html) {
+                    if result.get("truncated").and_then(Value::as_bool) == Some(true) {
+                        let limit = browser_locators::GET_HTML_MAX_CHARS;
                         data["truncated"] = Value::Bool(true);
-                        data["max_chars"] = Value::from(GET_HTML_MAX_CHARS);
-                        summary.push_str(&format!(" (truncated to {GET_HTML_MAX_CHARS} chars)"));
-                        if let Ok(total) = world.call_function_on(
-                            tab,
-                            &info.handle,
-                            "function() { return this.outerHTML.length; }",
-                            Vec::new(),
-                        ) {
-                            data["total_chars"] = total;
+                        data["max_chars"] = Value::from(limit);
+                        summary.push_str(&format!(" (truncated to {limit} chars)"));
+                        if let Some(total) = result.get("total_chars") {
+                            data["total_chars"] = total.clone();
                         }
                     }
                     StepResult::success(idx, summary).with_data(data)
@@ -13624,11 +13735,6 @@ fn step_get_html(
         }
         Err(e) => StepResult::failure(idx, "Get HTML: resolution failed", e),
     }
-}
-
-fn get_html_was_truncated(html: &str) -> bool {
-    html.ends_with(GET_HTML_TRUNCATION_MARKER)
-        && html.encode_utf16().count() == GET_HTML_MAX_CHARS + GET_HTML_TRUNCATION_MARKER.len()
 }
 
 fn step_get_attribute(
@@ -13940,22 +14046,7 @@ fn step_dom_snapshot(
     let limit = max_chars
         .unwrap_or(5000)
         .min(settings.capture.max_dom_snapshot_chars);
-    let js = format!(
-        r#"(function() {{
-  var el = document.querySelector({sel});
-  if (!el) return JSON.stringify({{error: 'Selector not found'}});
-  var full = el.outerHTML;
-  var truncated = false;
-  var html = full;
-  if (html.length > {limit}) {{
-    html = html.substring(0, {limit}) + '... (truncated)';
-    truncated = true;
-  }}
-  return JSON.stringify({{ok: true, html: html, length: full.length, truncated: truncated, max_chars: {limit}}});
-}})()"#,
-        sel = js_string_literal(selector),
-        limit = limit,
-    );
+    let js = browser_locators::js_dom_snapshot(selector, limit);
     match eval_js_ok(tab, &js) {
         Ok(result) => {
             StepResult::success(idx, "DOM snapshot captured".to_string()).with_data(result)
@@ -14408,11 +14499,17 @@ fn capture_screenshot(
     } else {
         Ok(())
     };
-    if cleanup {
-        let _ = world.eval_in_utility(tab, "window.__refactScreenshotCleanup?.()");
-    }
+    let overlay_cleanup = if cleanup {
+        world
+            .eval_in_utility(tab, "window.__refactScreenshotCleanup?.()")
+            .map(|_| ())
+            .map_err(|error| format!("Failed to remove screenshot overlays: {error}"))
+    } else {
+        Ok(())
+    };
     let raw = raw?;
     background_cleanup?;
+    overlay_cleanup?;
     let raw_bytes = base64::prelude::BASE64_STANDARD
         .decode(raw.data)
         .map_err(|error| format!("Screenshot decode failed: {error}"))?;
@@ -16223,6 +16320,34 @@ mod tests {
     }
 
     #[test]
+    fn live_screenshot_deadline_stops_dispatch_without_session_loss() {
+        let mut step = StepResult::failure(0, "Element screenshot failed", "Screenshot capture failed: CDP command deadline exceeded: Page.captureScreenshot (effect_unknown=true)");
+        attribute_transport_markers(&mut step, true, true);
+        assert!(terminalize_transport_result(&mut step));
+        let recovery = transport_recovery(std::slice::from_ref(&step)).unwrap();
+        assert!(recovery.incomplete && recovery.effect_unknown && !recovery.retry_safe);
+        assert!(!recovery.state_lost);
+    }
+
+    #[test]
+    fn unsent_command_deadline_does_not_claim_an_unknown_effect() {
+        let mut step = StepResult::failure(0, "Element screenshot failed", "Screenshot capture failed: CDP command deadline exceeded: Page.captureScreenshot (effect_unknown=false)");
+        attribute_transport_markers(&mut step, true, true);
+        assert_eq!(step.outcome.as_deref(), Some("not_dispatched"));
+        assert!(!terminalize_transport_result(&mut step));
+        assert!(transport_recovery(&[step]).is_none());
+    }
+
+    #[test]
+    fn slow_frame_burst_separates_measured_from_planned_span() {
+        let plan = FrameBurstPlan::resolve(Some(600), Some(3), None).unwrap();
+        assert_eq!(
+            frame_burst_summary(2, &plan, 4514, ""),
+            "Captured 2 of 3 planned frame(s); actual span 4514ms, planned duration 600ms"
+        );
+    }
+
+    #[test]
     fn managed_open_tab_timeout_text_does_not_classify_a_live_transport_as_lost() {
         let timeout = "CDP command deadline exceeded: Runtime.evaluate (effect_unknown=true)";
         for (close, cleanup_name, effect_unknown) in [
@@ -16652,22 +16777,6 @@ mod tests {
             readout_summary("Read 3 of 3 text(s)".to_string(), 3, 3, 50, 500),
             "Read 3 of 3 text(s)"
         );
-    }
-
-    #[test]
-    fn get_html_truncation_is_read_from_the_marker_at_the_cut_length() {
-        let marker = GET_HTML_TRUNCATION_MARKER;
-        assert!(get_html_was_truncated(&format!(
-            "{}{marker}",
-            "x".repeat(GET_HTML_MAX_CHARS)
-        )));
-        assert!(get_html_was_truncated(&format!(
-            "{}{marker}",
-            "é".repeat(GET_HTML_MAX_CHARS)
-        )));
-        assert!(!get_html_was_truncated(&format!("<p>{marker}</p>")));
-        assert!(!get_html_was_truncated(&format!("<p>{marker}")));
-        assert!(!get_html_was_truncated(&"x".repeat(GET_HTML_MAX_CHARS)));
     }
 
     #[test]
@@ -17656,7 +17765,11 @@ mod tests {
         assert_eq!(data["artifact"]["bytes"], body.len());
         let path = PathBuf::from(data["artifact"]["path"].as_str().unwrap());
         assert!(path.starts_with(dir.path()));
-        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let id = data["artifact"]["id"]
+            .as_str()
+            .expect("managed artifact ID");
+        assert_eq!(data["artifact"]["mime"], "text/plain");
+        assert_eq!(store.read_bytes(id, 0, body.len()).unwrap().content, body);
         assert_eq!(data["headers"]["set-cookie"], "[REDACTED]");
         assert_eq!(data["headers"]["server"], "fixture");
     }

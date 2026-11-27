@@ -147,6 +147,8 @@ pub struct HarReplay {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarRecordingSummary {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     pub entry_count: usize,
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,19 +412,20 @@ impl HarRecorder {
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|error| format!("Failed to serialize HAR: {error}"))?;
-        let path = if recording.managed {
-            store
+        let (path, artifact_id) = if recording.managed {
+            let stored = store
                 .ok_or("automatic HAR capture requires the runtime artifact store")?
-                .write(&bytes, "application/json")?
-                .path
+                .write(&bytes, "application/json")?;
+            (stored.path, Some(stored.id))
         } else {
             std::fs::write(&recording.path, &bytes).map_err(|error| {
                 format!("Failed to write HAR {}: {error}", recording.path.display())
             })?;
-            recording.path
+            (recording.path, None)
         };
         Ok(HarRecordingSummary {
             path: path.to_string_lossy().into_owned(),
+            artifact_id,
             entry_count: file.log.entries.len(),
             bytes: bytes.len() as u64,
             updated_from,
@@ -884,7 +887,11 @@ mod tests {
             );
             recorder.capture_body(&entry, Box::new(|| None));
         }
-        assert_eq!(recorder.stop().unwrap().entry_count, 1);
+        let store = ArtifactStore::new(dir.path()).unwrap();
+        let summary = recorder.stop_with_store(&store).unwrap();
+        assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.path, path.to_string_lossy());
+        assert_eq!(summary.artifact_id, None);
         let text = std::fs::read_to_string(path).unwrap();
         let har: HarFile = serde_json::from_str(&text).unwrap();
         let request = &har.log.entries[0].request;
@@ -917,7 +924,10 @@ mod tests {
         let summary = recorder.stop_with_store(&store).unwrap();
         let path = PathBuf::from(&summary.path);
         assert_eq!(summary.entry_count, 1);
-        let file: HarFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let id = summary.artifact_id.as_deref().expect("managed HAR ID");
+        let readback = store.read_bytes(id, 0, summary.bytes as usize).unwrap();
+        assert_eq!(readback.content, std::fs::read(&path).unwrap());
+        let file: HarFile = serde_json::from_slice(&readback.content).unwrap();
         assert_eq!(file.log.entries.len(), 1);
         for _ in 0..64 {
             store.write(b"other", "text/plain").unwrap();
@@ -1251,6 +1261,8 @@ mod tests {
         let summary = recorder.stop().unwrap();
 
         assert_eq!(summary.entry_count, 1);
+        assert_eq!(summary.path, path.to_string_lossy());
+        assert_eq!(summary.artifact_id, None);
         assert_eq!((summary.replaced_entries, summary.appended_entries), (1, 0));
         assert_eq!(
             summary.updated_from.as_deref(),

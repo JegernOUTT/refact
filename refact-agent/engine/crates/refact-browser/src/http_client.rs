@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use crate::artifact_store::ArtifactStore;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -10,6 +8,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::Value;
 use url::Url;
 
+use crate::artifact_store::{ArtifactStore, StoredArtifact};
 use crate::network::{mask_headers, mask_text};
 
 pub const HTTP_INLINE_BODY_LIMIT_BYTES: usize = 8 * 1024;
@@ -234,8 +233,8 @@ pub fn save_response_body(
     bytes: &[u8],
     store: &ArtifactStore,
     mime: &str,
-) -> Result<PathBuf, String> {
-    store.write(bytes, mime).map(|stored| stored.path)
+) -> Result<StoredArtifact, String> {
+    store.write(bytes, mime)
 }
 
 pub async fn send_http_request(
@@ -562,10 +561,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArtifactStore::new(dir.path()).unwrap();
         let first = save_response_body(b"first", &store, "text/plain").unwrap();
+        let readback = store.read_bytes(&first.id, 0, first.bytes).unwrap();
+        assert_eq!(readback.content, b"first");
+        assert_eq!(std::fs::read(&first.path).unwrap(), readback.content);
         for _ in 0..64 {
             save_response_body(b"next", &store, "text/plain").unwrap();
         }
-        assert!(!first.exists(), "consumer bypassed the shared file quota");
+        assert!(
+            !first.path.exists(),
+            "consumer bypassed the shared file quota"
+        );
         assert!(save_response_body(
             &vec![0; 8 * 1024 * 1024 + 1],
             &store,
