@@ -1036,10 +1036,14 @@ pub(crate) async fn execute_process_wait(
         "\nnext_seq: {}\nlatest_seq: {}\n",
         read.next_seq, read.latest_seq
     ));
+    let output_filter = OutputFilter {
+        valuable_top_or_bottom: "bottom".into(),
+        ..Default::default()
+    };
     content.push_str(&format_read_sections(
         &read,
         ProcessStreamSelection::All,
-        &OutputFilter::no_limits(),
+        &output_filter,
     ));
     let mut extra = exec_extra(&snapshot, Some(&read), None, None);
     if let Some(exec) = extra.get_mut("exec").and_then(Value::as_object_mut) {
@@ -1079,7 +1083,17 @@ pub(crate) async fn execute_process_wait(
         )
         .await?;
     }
-    let evidence = result_message.content.content_text_only();
+    let mut evidence = result_message.content.content_text_only();
+    if !output_withheld(&result_message) {
+        if let Some(path) = &read.disk_log_path {
+            evidence.push_str(&format!(
+                "persisted_output_path: {}\nUse process_read with from_disk: true to inspect the saved log.\n",
+                path.display()
+            ));
+        } else {
+            evidence.push_str("Use process_read to inspect more output.\n");
+        }
+    }
     result_message.content = ChatContent::SimpleText(
         json!({
             "outcome": outcome,
@@ -3360,6 +3374,71 @@ mod tests {
         assert_eq!(exec(&completed)["status"], "exited");
         assert_eq!(exec(&completed)["exit_code"], 0);
         assert_eq!(exec(&completed)["wait_timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn process_wait_bounds_noisy_output_and_points_to_the_existing_spill_file() {
+        let (gcx, ccx) = test_ccx().await;
+        let registry = &gcx.exec_registry;
+        let runtime = registry
+            .register_test_process(
+                ExecProcessMeta::new(ExecMode::Background, "test".into()).with_chat_id("chat"),
+            )
+            .await;
+        let id = runtime.process_id().clone();
+        let temp = tempfile::tempdir().unwrap();
+        let spill = SpillTarget::with_root(temp.path().to_path_buf(), "chat", &id);
+        registry
+            .set_spill_target_for_test(&id, spill.clone())
+            .await
+            .unwrap();
+
+        let stdout = format!(
+            "old log header\n{}latest test progress\n",
+            "ordinary test output with details\n".repeat(10_000)
+        );
+        let stderr = "error: test diagnostic\n";
+        registry
+            .append_output(&id, ExecOutputStream::Stdout, stdout.clone())
+            .await
+            .unwrap();
+        registry
+            .append_output(&id, ExecOutputStream::Stderr, stderr.into())
+            .await
+            .unwrap();
+
+        let args = make_args_map(vec![
+            ("process_id", json!(id.as_str())),
+            ("timeout_ms", json!(0)),
+        ]);
+        let timed_out = run_process_wait(ccx.clone(), args.clone()).await.unwrap();
+        registry.mark_exited(&id, Some(1)).await.unwrap();
+        let completed = run_process_wait(ccx, args).await.unwrap();
+
+        for (message, outcome, status) in [
+            (timed_out, "timed_out", "running"),
+            (completed, "completed", "exited"),
+        ] {
+            let result: Value = serde_json::from_str(&text(&message)).unwrap();
+            assert_eq!(result["outcome"], outcome);
+            assert_eq!(result["process_id"], id.as_str());
+            assert_eq!(exec(&message)["status"], status);
+            let evidence = result["evidence"].as_str().unwrap();
+            assert!(evidence.len() < 10_000, "{} bytes", evidence.len());
+            assert!(!evidence.contains("old log header"));
+            assert!(evidence.contains("latest test progress"));
+            assert!(evidence.contains(stderr));
+            assert!(evidence.contains(&format!(
+                "persisted_output_path: {}\n",
+                spill.path().display()
+            )));
+            assert!(evidence.contains("process_read with from_disk: true"));
+            assert_eq!(exec(&message)["transcript"]["latest_seq"], 2);
+        }
+        assert_eq!(
+            tokio::fs::read_to_string(spill.path()).await.unwrap(),
+            stdout + stderr
+        );
     }
 
     #[test]
