@@ -813,7 +813,18 @@ test("fresh local draft paints pending without opening first", async ({
   const text = "A fresh chat submits its first message directly.";
   try {
     await mock.open(page);
-    await page.getByTestId("chat-form-textarea").fill(text);
+    const draft = page.getByTestId("chat-form-textarea");
+    await expect(draft).toBeEditable();
+    await expect(draft).toHaveAttribute(
+      "placeholder",
+      "Type @ or / for commands",
+    );
+    await expect(page.getByTestId("composer-loading")).toHaveCount(0);
+    await expect(
+      page.locator("[data-composer-surface][data-activity]"),
+    ).toHaveCount(0);
+    expect(mock.commands).toHaveLength(0);
+    await draft.fill(text);
     await page
       .getByRole("button", { name: "Send message", exact: true })
       .click();

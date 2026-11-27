@@ -88,6 +88,19 @@ function renderProbe(
 }
 
 describe("useComposerActivity", () => {
+  test.each([null, "connecting"] as const)(
+    "a local draft is ready before its first snapshot (connection: %s)",
+    (sse) => {
+      expect(
+        renderProbe(
+          { locally_created: true, snapshot_received: false },
+          sse,
+          false,
+        ),
+      ).toBe("null");
+    },
+  );
+
   test("an empty chat waiting for its first snapshot is loading", () => {
     expect(renderProbe({ snapshot_received: false }, "connecting", false)).toBe(
       "loading",
