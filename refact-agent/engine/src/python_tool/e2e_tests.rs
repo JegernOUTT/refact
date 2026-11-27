@@ -131,7 +131,7 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
                 endpoint: format!("http://{address}/v1/chat/completions"),
                 wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
                 tokenizer: "fake".into(),
-                n_ctx: 8192,
+                n_ctx: 131_072,
                 enabled: true,
                 ..Default::default()
             },
@@ -275,6 +275,11 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
             } if message.role == "assistant" && message.content.content_text_only() == REPLY => {
                 Some(())
             }
+            ChatEvent::RuntimeUpdated {
+                state: SessionState::Error,
+                error,
+                ..
+            } => panic!("urgent turn failed: {error:?}"),
             _ => None,
         },
     )
@@ -333,17 +338,22 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     drop(target);
     let requests = requests.lock().await;
     assert_eq!(requests.len(), 2);
-    assert!(requests[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|message| {
-            message["role"] == "user"
-                && (message["content"] == URGENT
-                    || message["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|part| part["text"] == URGENT)))
-        }));
+    let first = requests[0]["messages"].as_array().unwrap();
+    let second = requests[1]["messages"].as_array().unwrap();
+    assert!(second.starts_with(first));
+    assert!(second[first.len()..].windows(2).any(|pair| {
+        pair[0]["role"] == "assistant"
+            && pair[0]["tool_calls"][0]["id"] == OLD
+            && pair[1]["role"] == "tool"
+            && pair[1]["tool_call_id"] == OLD
+    }));
+    assert!(second[first.len()..].iter().any(|message| {
+        message["role"] == "user"
+            && (message["content"] == URGENT
+                || message["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["text"] == URGENT)))
+    }));
     loop {
         let raw = match target_log.try_recv() {
             Ok(raw) => raw,

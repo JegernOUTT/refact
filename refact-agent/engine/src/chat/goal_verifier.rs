@@ -599,6 +599,7 @@ fn goal_verifier_prepare_inputs_from_parts(
         tool_choice: Some(ToolChoice::None),
         parallel_tool_calls: Some(false),
         cache_control: CacheControl::Ephemeral,
+        append_only_history: false,
         frozen_request_prefix: thread.frozen_request_prefix.clone(),
         code_mode_mcp_lazy: false,
         code_mode_engine_restricted: false,

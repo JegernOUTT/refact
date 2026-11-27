@@ -3749,6 +3749,7 @@ impl PatchCommit {
             prefix.system_prompt = Some(prompt.clone());
         }
         thread.previous_response_id = None;
+        thread.sent_provider_history = None;
         thread.claude_code_identity = None;
         let removed = planned
             .removed_delivery_ids

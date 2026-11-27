@@ -279,8 +279,8 @@ async fn a_user_answer_leaves_the_budget_and_never_becomes_a_timeout_default() {
 }
 
 #[tokio::test]
-async fn a_new_user_message_also_releases_its_cancelled_questions() {
-    let mut fixture = Fixture::new().await;
+async fn a_new_user_message_keeps_the_question_answerable() {
+    let fixture = Fixture::new().await;
     let id = fixture.ask(0, None).await;
     crate::chat::install_test_send_caps(&fixture.app).await;
     let chat_id = {
@@ -291,7 +291,7 @@ async fn a_new_user_message_also_releases_its_cancelled_questions() {
     let body = serde_json::json!({
         "type": "user_message",
         "client_request_id": uuid::Uuid::new_v4().to_string(),
-        "content": "Never mind the question",
+        "content": "A different message before I answer",
         "suppress_auto_enrichment": true,
     });
     let response = crate::chat::handle_v1_chat_command(
@@ -306,14 +306,35 @@ async fn a_new_user_message_also_releases_its_cancelled_questions() {
 
     assert_eq!(
         fixture.sessions[0].lock().await.pending_questions[0].status,
-        PendingQuestionStatus::Cancelled
+        PendingQuestionStatus::Pending
     );
-    assert_eq!(fixture.app.attention().blocked_runs(&id), 0);
-    assert_eq!(
-        crate::attention_delivery::deliver_due(&fixture.app, fixture.after_window(&id)).await,
-        0
-    );
-    assert!(fixture.notifications.try_recv().is_err());
+    assert_eq!(fixture.app.attention().blocked_runs(&id), 1);
+    let (asked_at_ms, before) = {
+        let mut live = fixture.sessions[0].lock().await;
+        assert!(live.messages.iter().any(|m| m.content.content_text_only() == "A different message before I answer"));
+        live.user_interrupt_flag.store(true, Ordering::SeqCst);
+        (live.pending_questions[0].asked_at_ms, serde_json::to_value(&live.messages).unwrap())
+    };
+    fixture.command(0, ChatCommand::AnswerQuestions {
+        tool_call_id: "ask-call".into(),
+        asked_at_ms: Some(asked_at_ms),
+        answers: vec![QuestionAnswer { id: "q1".into(), answer: serde_json::json!("later answer") }],
+    }, "late-answer").await;
+    tokio::time::timeout(WAIT_BOUND, async {
+        loop {
+            if fixture.sessions[0].lock().await.pending_questions[0].status == PendingQuestionStatus::Answered {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    {
+        let live = fixture.sessions[0].lock().await;
+        let prior = before.as_array().unwrap().len();
+        assert_eq!(serde_json::to_value(&live.messages[..prior]).unwrap(), before);
+        assert_eq!(live.messages.len(), prior + 1);
+        assert!(live.messages[prior].content.content_text_only().contains("later answer"));
+    }
     fixture.close().await;
 }
 

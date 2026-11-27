@@ -1449,6 +1449,7 @@ async fn create_investigation_chat(
         max_tokens: None,
         parallel_tool_calls: None,
         previous_response_id: None,
+        sent_provider_history: None,
         active_skill: None,
         auto_enrichment_enabled: Some(true),
         code_mode_enabled: Some(true),

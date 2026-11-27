@@ -79,8 +79,9 @@ impl LlmWireAdapter for AnthropicAdapter {
         } else {
             None
         };
-        let (system, mut messages) =
-            convert_to_anthropic(&req.messages, instruction_sanitizer.as_deref());
+        let (system, mut messages) = convert_anthropic_history(
+            &req.messages, instruction_sanitizer.as_deref(), req.append_only_history,
+        );
 
         if !settings.native_web_search_enabled || !settings.supports_tools {
             for message in &mut messages {
@@ -145,6 +146,11 @@ impl LlmWireAdapter for AnthropicAdapter {
             if is_cc {
                 let sanitized = claude_code_compat::sanitize_system_for_cc(sys);
                 body["system"] = claude_code_compat::prepend_system(sanitized);
+            } else if req.append_only_history {
+                body["system"] = match sys.as_str() {
+                    Some(text) if !text.is_empty() => json!([{"type": "text", "text": text}]),
+                    _ => sys,
+                };
             } else {
                 body["system"] = sys;
             }
@@ -538,9 +544,18 @@ impl LlmWireAdapter for AnthropicAdapter {
     }
 }
 
+#[cfg(test)]
 fn convert_to_anthropic(
     messages: &[refact_core::chat_types::ChatMessage],
     instruction_sanitizer: Option<&dyn Fn(&str) -> String>,
+) -> (Option<Value>, Vec<Value>) {
+    convert_anthropic_history(messages, instruction_sanitizer, false)
+}
+
+fn convert_anthropic_history(
+    messages: &[refact_core::chat_types::ChatMessage],
+    instruction_sanitizer: Option<&dyn Fn(&str) -> String>,
+    append_only: bool,
 ) -> (Option<Value>, Vec<Value>) {
     use super::render_extra::{
         is_context_role, is_event_role, is_goal_role, is_plan_role, render_context_message,
@@ -564,7 +579,10 @@ fn convert_to_anthropic(
                 system_text = Some(msg.content.content_text_only());
             }
             role if is_goal_role(role) || is_plan_role(role) => {
-                if !pending_context_text.is_empty() && pending_tool_results.is_empty() {
+                if append_only {
+                    flush_tool_results(&mut result, &mut pending_tool_results);
+                    flush_pending_context_text(&mut result, &mut pending_context_text);
+                } else if !pending_context_text.is_empty() && pending_tool_results.is_empty() {
                     flush_pending_context_text(&mut result, &mut pending_context_text);
                 }
                 flush_tool_results(&mut result, &mut pending_tool_results);
@@ -609,7 +627,10 @@ fn convert_to_anthropic(
                     Some(_) => raw_text,
                     None => raw_text,
                 };
-                if !pending_tool_results.is_empty() {
+                if append_only {
+                    flush_tool_results(&mut result, &mut pending_tool_results);
+                    result.push(json!({"role": "user", "content": [{"type": "text", "text": text}]}));
+                } else if !pending_tool_results.is_empty() {
                     // Keep supplemental context/events with the pending tool-result turn.
                     // Delaying them until a later assistant turn rewrites Anthropic message
                     // positions and can invalidate prompt-cache prefix comparisons.
@@ -625,7 +646,10 @@ fn convert_to_anthropic(
                 let mut content = Vec::new();
                 // Merge pending tool_results (and any trailing context blocks) into
                 // the user message to avoid consecutive user turns.
-                if msg.role == "user" && !pending_context_text.is_empty() {
+                if append_only {
+                    flush_tool_results(&mut result, &mut pending_tool_results);
+                    flush_pending_context_text(&mut result, &mut pending_context_text);
+                } else if msg.role == "user" && !pending_context_text.is_empty() {
                     flush_tool_results(&mut result, &mut pending_tool_results);
                     for pending in pending_context_text.drain(..) {
                         content.push(json!({"type": "text", "text": pending.text}));
@@ -910,7 +934,7 @@ fn convert_to_anthropic(
 
     // Flush any remaining context and tool results.
     if !pending_context_text.is_empty() {
-        if pending_context_text.iter().any(|pending| pending.is_event) {
+        if append_only || pending_context_text.iter().any(|pending| pending.is_event) {
             flush_tool_results(&mut result, &mut pending_tool_results);
             flush_pending_context_text(&mut result, &mut pending_context_text);
         } else {
@@ -2317,6 +2341,30 @@ mod tests {
 
         assert!(http.body.get("cache_control").is_none());
         assert_eq!(count_cache_control_markers(&http.body), 0);
+    }
+
+    #[test]
+    fn append_only_anthropic_keeps_system_shape_across_rolling_cache_threshold() {
+        let adapter = AnthropicAdapter;
+        let mut req = LlmRequest::new(
+            "claude-sonnet-4-5".into(),
+            vec![
+                ChatMessage::new("system".into(), "stable system".into()),
+                ChatMessage::new("user".into(), "first message".into()),
+            ],
+        )
+        .with_cache_control(CacheControl::Ephemeral);
+        req.append_only_history = true;
+        let first = adapter.build_http(&req, &settings()).unwrap().body;
+        assert!(first["system"][0].get("cache_control").is_some());
+
+        req.messages.extend((1..=44).map(|i| {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            ChatMessage::new(role.into(), format!("message {i}"))
+        }));
+        let next = adapter.build_http(&req, &settings()).unwrap().body;
+        assert_eq!(next["system"], json!([{"type": "text", "text": "stable system"}]));
+        assert_eq!(count_cache_control_markers(&next), 4);
     }
 
     #[test]

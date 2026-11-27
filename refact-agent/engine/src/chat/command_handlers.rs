@@ -1184,9 +1184,8 @@ async fn handle_answer_questions(
         .strip_prefix("attention-timeout:")
         .and_then(|question_id| app.questions().get(question_id))
         .and_then(|question| question.default_answer);
-    let mut staged_at = None;
     let mut attention_questions = Vec::new();
-    let resolved = {
+    let staged_at = {
         let mut session = session_arc.lock().await;
         let chat_id = session.chat_id.clone();
         match crate::buddy::supervision_authority::with_command_guard(
@@ -1207,44 +1206,38 @@ async fn handle_answer_questions(
                 ),
             },
         ) {
-            Ok(resolved) => {
-                if resolved {
-                    if !request_id.starts_with("attention-timeout:") {
-                        let waiter = format!("{chat_id}:{tool_call_id}");
-                        let question_ids = app.attention().questions_for_waiter(&waiter);
-                        attention_questions.push((waiter, question_ids));
-                    }
-                    if let (Some(question_id), Some(default_answer)) = (
-                        request_id.strip_prefix("attention-timeout:"),
-                        timeout_default_notice,
-                    ) {
-                        session.add_message(crate::chat::internal_roles::event(
-                            crate::chat::internal_roles::EventSubkind::SystemNotice,
-                            "chat.attention_timeout",
-                            serde_json::json!({ "question_id": question_id }),
-                            format!("No answer before the deadline; applied the documented default: {default_answer}"),
-                        ));
-                    }
-                    let message = user_message_with_client_message_id(
-                        ChatContent::SimpleText(content),
-                        Some(request_id.clone()),
-                    );
-                    staged_at = Some(std::time::Instant::now());
-                    session.add_message(message);
-                    crate::buddy::decision_receipts::transition(
-                        &mut session,
-                        &resolution_id,
-                        "applied",
-                        None,
-                    );
+            Ok(true) => {
+                if !request_id.starts_with("attention-timeout:") {
+                    let waiter = format!("{chat_id}:{tool_call_id}");
+                    let question_ids = app.attention().questions_for_waiter(&waiter);
+                    attention_questions.push((waiter, question_ids));
                 }
-                resolved
-                    || session.pending_questions.iter().any(|set| {
-                        set.tool_call_id == tool_call_id
-                            && set.status == PendingQuestionStatus::Answered
-                            && set.resolution_id.as_deref() == Some(resolution_id.as_str())
-                    })
+                if let (Some(question_id), Some(default_answer)) = (
+                    request_id.strip_prefix("attention-timeout:"),
+                    timeout_default_notice,
+                ) {
+                    session.add_message(crate::chat::internal_roles::event(
+                        crate::chat::internal_roles::EventSubkind::SystemNotice,
+                        "chat.attention_timeout",
+                        serde_json::json!({ "question_id": question_id }),
+                        format!("No answer before the deadline; applied the documented default: {default_answer}"),
+                    ));
+                }
+                let message = user_message_with_client_message_id(
+                    ChatContent::SimpleText(content),
+                    Some(request_id.clone()),
+                );
+                let staged_at = std::time::Instant::now();
+                session.append_admitted_input(message);
+                crate::buddy::decision_receipts::transition(
+                    &mut session,
+                    &resolution_id,
+                    "applied",
+                    None,
+                );
+                staged_at
             }
+            Ok(false) => return QueueCommandOutcome::Continue,
             Err(error) => {
                 crate::buddy::decision_receipts::transition(
                     &mut session,
@@ -1257,69 +1250,58 @@ async fn handle_answer_questions(
             }
         }
     };
-    if resolved {
-        leave_attention_questions(&app, attention_questions);
-        match crate::agents::approval::answer_from_user(
-            &app,
-            &session_arc,
-            &tool_call_id,
-            &resolution_id,
-        )
-        .await
-        {
-            Ok(true) => return QueueCommandOutcome::Continue,
-            Ok(false) => {}
-            Err(error) => {
-                let mut session = session_arc.lock().await;
-                crate::buddy::decision_receipts::transition(
-                    &mut session,
-                    &resolution_id,
-                    "rejected",
-                    Some(error.clone()),
-                );
-                reject_question_answers(&mut session, &resolution_id, error);
-                return QueueCommandOutcome::Continue;
-            }
-        }
-        {
+    leave_attention_questions(&app, attention_questions);
+    match crate::agents::approval::answer_from_user(
+        &app,
+        &session_arc,
+        &tool_call_id,
+        &resolution_id,
+    )
+    .await
+    {
+        Ok(true) => return QueueCommandOutcome::Continue,
+        Ok(false) => {}
+        Err(error) => {
             let mut session = session_arc.lock().await;
-            let chat_id = session.chat_id.clone();
-            if let Err(error) = crate::buddy::supervision_authority::with_command_guard(
-                supervision_guard,
-                &chat_id,
-                || {
-                    note_user_turn_resets_goal_pursuit(&mut session);
-                    if let Some(staged_at) = staged_at {
-                        session.live_diagnostics.accept(staged_at);
-                    }
-                    session.set_runtime_state(SessionState::Generating, None);
-                    Ok(())
-                },
-            ) {
-                reject_guard(&mut session, &resolution_id, error);
-                return QueueCommandOutcome::Continue;
-            }
-        }
-        context.release_board_operation().await;
-        prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-        {
-            let session = session_arc.lock().await;
-            if !session.user_interrupt_flag.load(Ordering::SeqCst) {
-                session.abort_flag.store(false, Ordering::SeqCst);
-            }
-        }
-        if aborted_before_start_generation(&session_arc).await {
+            crate::buddy::decision_receipts::transition(
+                &mut session,
+                &resolution_id,
+                "rejected",
+                Some(error.clone()),
+            );
+            reject_question_answers(&mut session, &resolution_id, error);
             return QueueCommandOutcome::Continue;
         }
-        start_generation(app.clone(), session_arc.clone()).await;
-    } else {
-        let mut session = session_arc.lock().await;
-        if session.runtime.state == SessionState::Generating {
-            let state = next_state_after_released_answer(&session);
-            session.set_runtime_state(state, None);
-        }
-        session.queue_notify.notify_one();
     }
+    {
+        let mut session = session_arc.lock().await;
+        let chat_id = session.chat_id.clone();
+        if let Err(error) = crate::buddy::supervision_authority::with_command_guard(
+            supervision_guard,
+            &chat_id,
+            || {
+                note_user_turn_resets_goal_pursuit(&mut session);
+                session.live_diagnostics.accept(staged_at);
+                session.set_runtime_state(SessionState::Generating, None);
+                Ok(())
+            },
+        ) {
+            reject_guard(&mut session, &resolution_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+    }
+    context.release_board_operation().await;
+    prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+    {
+        let session = session_arc.lock().await;
+        if !session.user_interrupt_flag.load(Ordering::SeqCst) {
+            session.abort_flag.store(false, Ordering::SeqCst);
+        }
+    }
+    if aborted_before_start_generation(&session_arc).await {
+        return QueueCommandOutcome::Continue;
+    }
+    start_generation(app, session_arc).await;
     QueueCommandOutcome::Finished
 }
 
@@ -3084,7 +3066,6 @@ async fn finish_user_message(
     };
     let parsed_content = appended.map_or_else(|| parse_content_with_attachments(&content, &attachments), |(_, content)| content.clone());
     let caps = published_caps(&app.gcx).await;
-    let attention_questions;
     {
         let mut session = session_arc.lock().await;
         let fail_send = |session: &mut ChatSession, reason: String| {
@@ -3138,8 +3119,6 @@ async fn finish_user_message(
         if appended.is_none() {
             input.extend(user_context_batch(parsed_content.clone(), client_message_id, &context_files, app_context_msgs));
         }
-        attention_questions = pending_attention_questions(&app, &session);
-        session.cancel_pending_questions();
         if session.runtime.recovery.is_some() {
             session.archive_recovery();
             session.update_recovery(None);
@@ -3191,7 +3170,6 @@ async fn finish_user_message(
         }
     }
 
-    leave_attention_questions(&app, attention_questions);
     maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
     if context.native_guard.is_none() && context.supervision_guard.is_none() {
@@ -3457,6 +3435,8 @@ mod answer_replay_tests {
             serde_json::json!({"content": "next turn"}),
         );
         session.command_queue.push_back(queued);
+        let original_messages = serde_json::to_vec(&session.messages).unwrap();
+        let original_questions = session.pending_questions.clone();
         let session_arc = Arc::new(AMutex::new(session));
         app.chat
             .sessions
@@ -3479,9 +3459,15 @@ mod answer_replay_tests {
         assert!(matches!(outcome, QueueCommandOutcome::Continue));
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.state, SessionState::Idle);
-        assert!(session.delivery_wake_sources.contains("queue-boundary"));
+        assert!(session.delivery_wake_sources.is_empty());
         assert!(session.draft_message.is_none());
         assert_eq!(session.command_queue.len(), 1);
+        assert_eq!(session.command_queue[0].client_request_id, "next-user");
+        assert_eq!(
+            serde_json::to_vec(&session.messages).unwrap(),
+            original_messages
+        );
+        assert_eq!(session.pending_questions, original_questions);
         let users: Vec<_> = session
             .messages
             .iter()
@@ -3495,9 +3481,9 @@ mod answer_replay_tests {
             Some(original_accepted_at)
         );
         assert_eq!(
-            session.live_diagnostics.phase.map(|(phase, _)| phase),
-            Some("request_preparing"),
-            "replay did not reach the continuation after persistence"
+            session.live_diagnostics.phase,
+            Some(("accepted", original_accepted_at)),
+            "replay advanced the original turn's diagnostics"
         );
     }
 }
@@ -3817,7 +3803,7 @@ mod recovery_acceptance_regressions {
     }
 
     #[tokio::test]
-    async fn accepted_question_cancellation_releases_attention_waiter() {
+    async fn late_question_response_appends_after_intervening_send_and_event() {
         let context = context("accepted-cancel-attention").await;
         let workspace = tempfile::tempdir().unwrap();
         *context
@@ -3828,13 +3814,34 @@ mod recovery_acceptance_regressions {
             .lock()
             .unwrap() = vec![workspace.path().to_path_buf()];
         let question_id = pending_question_with_waiter(&context).await;
+        crate::chat::install_test_send_caps(&context.app).await;
+        context.session_arc.lock().await.user_interrupt_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         admit_test_pin(&context).await;
         assert!(add_user_messages(&context, prepared()).await);
-        assert_eq!(context.app.attention().blocked_runs(&question_id), 0);
+        assert_eq!(context.app.attention().blocked_runs(&question_id), 1);
         assert_eq!(
             context.session_arc.lock().await.pending_questions[0].status,
-            PendingQuestionStatus::Cancelled
+            PendingQuestionStatus::Pending
         );
+        let before = {
+            let mut session = context.session_arc.lock().await;
+            session.add_message(ChatMessage::new("event".into(), "intervening event".into()));
+            session.user_interrupt_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            serde_json::to_value(&session.messages).unwrap()
+        };
+        let response = refact_chat_api::QuestionResponse::default();
+        Box::pin(handle_answer_questions(&context, "ask".into(), vec![], Some(1), Some(response.clone()))).await;
+        Box::pin(handle_answer_questions(&context, "ask".into(), vec![], Some(1), Some(response))).await;
+        let session = context.session_arc.lock().await;
+        let previous = before.as_array().unwrap();
+        let after = serde_json::to_value(&session.messages).unwrap();
+        let after = after.as_array().unwrap();
+        assert_eq!(&after[..previous.len()], previous.as_slice());
+        assert_eq!(after.len(), previous.len() + 1);
+        let answer: serde_json::Value = serde_json::from_str(&session.messages.last().unwrap().content.content_text_only()).unwrap();
+        assert_eq!(answer["type"], "ask_questions_answer");
+        assert_eq!(answer["tool_call_id"], "ask");
+        assert_eq!(context.app.attention().blocked_runs(&question_id), 0);
     }
 
     fn prepared() -> PreparedUserMessage {
@@ -3906,7 +3913,13 @@ mod recovery_acceptance_regressions {
             .workspace_folders
             .lock()
             .unwrap() = vec![workspace.path().to_path_buf()];
+        crate::chat::install_test_send_caps(&context.app).await;
         park_test_browser_pin(&context, "pending").await;
+        {
+            let mut session = context.session_arc.lock().await;
+            session.user_interrupt_flag.store(false, Ordering::SeqCst);
+            session.set_planner_pause("test hold".into(), None);
+        }
         let mut events = context.session_arc.lock().await.subscribe();
         handle_browser_context_decision(
             &context,
@@ -3957,6 +3970,13 @@ mod recovery_acceptance_regressions {
     #[tokio::test]
     async fn accepted_user_archives_before_first_append() {
         let context = context("accept-recovery").await;
+        crate::chat::install_test_send_caps(&context.app).await;
+        context
+            .session_arc
+            .lock()
+            .await
+            .user_interrupt_flag
+            .store(false, Ordering::SeqCst);
         admit_test_pin(&context).await;
         assert!(add_user_messages(&context, prepared()).await);
         let session = context.session_arc.lock().await;
@@ -4013,9 +4033,11 @@ mod recovery_acceptance_regressions {
 
     #[serial_test::serial(trajectory_perf)]
     #[tokio::test]
-    async fn cancelled_questions_do_not_gate_the_accepted_user_and_archived_recovery() {
+    async fn pending_questions_do_not_gate_the_accepted_user_and_archived_recovery() {
         let context = context("reject-cancel-save-recovery").await;
         let question_id = pending_question_with_waiter(&context).await;
+        crate::chat::install_test_send_caps(&context.app).await;
+        context.session_arc.lock().await.user_interrupt_flag.store(false, std::sync::atomic::Ordering::SeqCst);
         admit_test_pin(&context).await;
         let (prepared, _) = prepare_user_message(
             &context,
@@ -4028,9 +4050,9 @@ mod recovery_acceptance_regressions {
         assert!(session.recovery_budget.is_none());
         assert_eq!(
             session.pending_questions[0].status,
-            PendingQuestionStatus::Cancelled
+            PendingQuestionStatus::Pending
         );
-        assert_eq!(context.app.attention().blocked_runs(&question_id), 0);
+        assert_eq!(context.app.attention().blocked_runs(&question_id), 1);
         let prior_error = session.messages.iter().find(|m| m.role == "error").unwrap();
         assert_eq!(prior_error.extra["recovery_record"]["state"], "cancelled");
         assert!(session

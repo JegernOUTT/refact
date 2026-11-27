@@ -542,6 +542,7 @@ pub fn apply_setparams_patch(
     if let Some(model) = patch.get("model").and_then(|v| v.as_str()) {
         if thread.model != model {
             thread.model = model.to_string();
+            thread.sent_provider_history = None;
             // Clear provider-specific state that's invalid across models.
             // OpenAI Responses API previous_response_id is tied to a specific
             // model+endpoint; switching models makes it invalid.
@@ -557,6 +558,7 @@ pub fn apply_setparams_patch(
             crate::yaml_configs::customization_registry::map_legacy_mode_to_id(mode);
         if thread.mode != normalized_mode {
             thread.mode = normalized_mode.to_string();
+            thread.sent_provider_history = None;
             changed = true;
         }
     }
@@ -748,6 +750,7 @@ pub fn apply_setparams_patch(
             let enabled = val.as_bool();
             if thread.code_mode_enabled != enabled {
                 thread.code_mode_enabled = enabled;
+                thread.sent_provider_history = None;
                 changed = true;
             }
         }
@@ -5574,12 +5577,13 @@ mod tests {
             .collect();
         assert_eq!(
             users.len(),
-            2,
+            3,
             "queued Send did not reach the provider: {second}; Send acknowledgements: {send_acks:?}"
         );
+        assert!(second["messages"].as_array().unwrap().starts_with(initial["messages"].as_array().unwrap()));
         assert!(users[0]["content"].to_string().contains("first"));
-        assert!(users[1]["content"].to_string().contains("second"));
-        assert!(second.to_string().contains("retained context"));
+        assert!(users[1]["content"].to_string().contains("retained context"));
+        assert!(users[2]["content"].to_string().contains("second"));
         tokio::time::timeout(QUEUE_TEST_TIMEOUT, generation)
             .await
             .unwrap()

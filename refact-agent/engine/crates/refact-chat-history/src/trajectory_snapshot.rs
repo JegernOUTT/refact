@@ -1,7 +1,7 @@
 use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
     BuddyThreadMeta, ClaudeCodeIdentity, FrozenRequestPrefix, GoalLedgerEntry, GoalSnapshot,
-    StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
+    SentProviderHistory, StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
 use refact_core::chat_types::{ChatMessage, DeliveryStatusRecord, PendingDelivery};
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,8 @@ pub struct TrajectorySnapshot {
     pub max_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
     pub previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_provider_history: Option<SentProviderHistory>,
     pub active_skill: Option<String>,
     pub auto_enrichment_enabled: Option<bool>,
     pub code_mode_enabled: Option<bool>,
@@ -171,6 +173,7 @@ impl TrajectorySnapshot {
             max_tokens: thread.max_tokens,
             parallel_tool_calls: thread.parallel_tool_calls,
             previous_response_id: thread.previous_response_id.clone(),
+            sent_provider_history: thread.sent_provider_history.clone(),
             active_skill: thread.active_skill.clone(),
             auto_enrichment_enabled: thread.auto_enrichment_enabled,
             code_mode_enabled: thread.code_mode_enabled,

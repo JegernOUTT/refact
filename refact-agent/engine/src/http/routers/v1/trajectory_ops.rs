@@ -105,6 +105,7 @@ fn canonical_transition_mode(raw_mode: &str) -> String {
 
 fn reset_transition_snapshot_identity(snapshot: &mut TrajectorySnapshot) {
     snapshot.previous_response_id = None;
+    snapshot.sent_provider_history = None;
     snapshot.frozen_request_prefix = None;
     snapshot.claude_code_identity = None;
 }
@@ -210,6 +211,7 @@ fn validate_tool_refresh(
 
 fn apply_tool_refresh(session: &mut ChatSession) {
     session.thread.previous_response_id = None;
+    session.thread.sent_provider_history = None;
     session.thread.frozen_request_prefix = None;
     session.thread.claude_code_identity = None;
     session.openai_codex_websocket = Default::default();
@@ -691,6 +693,7 @@ pub async fn handle_transform_apply(
         }
 
         session.thread.previous_response_id = None;
+        session.thread.sent_provider_history = None;
         session.thread.frozen_request_prefix = None;
         session.thread.claude_code_identity = None;
         session.openai_codex_websocket = Default::default();
@@ -969,6 +972,7 @@ pub async fn handle_mode_transition_apply(
         max_tokens: thread.max_tokens,
         parallel_tool_calls: thread.parallel_tool_calls,
         previous_response_id: None,
+        sent_provider_history: None,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
@@ -1207,6 +1211,7 @@ pub async fn handle_planner_from_transition(
         max_tokens: thread.max_tokens,
         parallel_tool_calls: thread.parallel_tool_calls,
         previous_response_id: None,
+        sent_provider_history: None,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
@@ -2058,6 +2063,7 @@ mod tests {
             max_tokens: None,
             parallel_tool_calls: None,
             previous_response_id: Some("resp_source".to_string()),
+            sent_provider_history: None,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
@@ -2719,6 +2725,7 @@ mod tests {
             max_tokens: None,
             parallel_tool_calls: None,
             previous_response_id: None,
+            sent_provider_history: None,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,

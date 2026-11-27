@@ -1344,6 +1344,7 @@ pub(crate) fn build_agent_thread_params(
         max_tokens: None,
         parallel_tool_calls: None,
         previous_response_id: None,
+        sent_provider_history: None,
         browser_meta: None,
         active_skill: None,
         auto_enrichment_enabled: None,

@@ -650,6 +650,13 @@ pub struct FrozenRequestPrefix {
     pub tools_canonical: Option<serde_json::Value>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SentProviderHistory {
+    pub route: String,
+    pub len: usize,
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ClaudeCodeIdentity {
     pub device_id: String,
@@ -706,6 +713,8 @@ pub struct ThreadParams {
     pub root_chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_response_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_provider_history: Option<SentProviderHistory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_meta: Option<BrowserMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -814,6 +823,7 @@ impl Default for ThreadParams {
             link_type: None,
             root_chat_id: None,
             previous_response_id: None,
+            sent_provider_history: None,
             browser_meta: None,
             active_skill: None,
             auto_enrichment_enabled: None,

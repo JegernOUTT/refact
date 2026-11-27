@@ -121,7 +121,7 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn goal_event_subkind(message: &ChatMessage) -> Option<&str> {
+fn event_subkind(message: &ChatMessage) -> Option<&str> {
     if message.role != crate::chat::internal_roles::EVENT_ROLE {
         return None;
     }
@@ -134,7 +134,7 @@ fn goal_event_subkind(message: &ChatMessage) -> Option<&str> {
 
 fn is_goal_projection_event(message: &ChatMessage) -> bool {
     matches!(
-        goal_event_subkind(message),
+        event_subkind(message),
         Some("goal_delta" | "goal_pursuit")
     )
 }
@@ -247,7 +247,7 @@ fn synthesized_goal_content(messages: &[ChatMessage], base: &ChatMessage) -> Str
                 .map_or(true, |id| id == base_id)
         })
         .filter(|message| {
-            goal_event_subkind(message) == Some("goal_delta")
+            event_subkind(message) == Some("goal_delta")
                 && !crate::chat::goal_role::is_plan_delta(message)
         })
         .map(|message| message.content.content_text_only())
@@ -274,7 +274,7 @@ fn goal_events_from_messages(messages: &[ChatMessage]) -> Vec<GoalEvent> {
             {
                 return None;
             }
-            let subkind = goal_event_subkind(message)?;
+            let subkind = event_subkind(message)?;
             if !matches!(subkind, "goal_delta" | "goal_pursuit") {
                 return None;
             }
@@ -2111,6 +2111,7 @@ impl ChatSession {
     }
 
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.thread.sent_provider_history = None;
         self.invalidate_instant_enrichment();
         self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
@@ -2984,25 +2985,33 @@ impl ChatSession {
         history_patch::latest_tool_call_window(&self.messages, start, tool_call_id)
     }
 
-    fn result_ids_after_assistant(&self, assistant_index: usize) -> HashSet<String> {
-        history_patch::tool_results_after(&self.messages, assistant_index)
-    }
-
-    fn answered_tool_call_ids_for_interruption(&self, assistant_index: usize) -> HashSet<String> {
-        let mut result_ids = HashSet::new();
-        for message in self.messages.iter().skip(assistant_index + 1) {
+    fn tool_window_tail(&self, assistant_index: usize) -> (HashSet<&str>, bool) {
+        let mut answered = HashSet::new();
+        for message in &self.messages[assistant_index + 1..] {
             match message.role.as_str() {
-                "tool" | "diff" if !message.tool_call_id.is_empty() => {
-                    result_ids.insert(message.tool_call_id.clone());
+                "tool" | "diff" => {
+                    answered.insert(message.tool_call_id.as_str());
                 }
-                role if role == crate::chat::internal_roles::EVENT_ROLE
-                    || role == crate::chat::internal_roles::PLAN_ROLE
-                    || role == crate::chat::internal_roles::GOAL_ROLE
-                    || role == crate::chat::internal_roles::ERROR_ROLE => {}
-                _ => break,
+                "context_file" | crate::chat::internal_roles::ERROR_ROLE => {}
+                "event" if event_subkind(message) == Some("tick") => {}
+                _ => return (answered, false),
             }
         }
-        result_ids
+        (answered, true)
+    }
+
+    fn pending_tool_call_ids(&self) -> Vec<String> {
+        let Some((index, ids)) = self.latest_assistant_tool_call_window(None) else {
+            return Vec::new();
+        };
+        let (answered, reaches_tail) = self.tool_window_tail(index);
+        if !reaches_tail {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        ids.into_iter()
+            .filter(|id| !id.is_empty() && !answered.contains(id.as_str()) && seen.insert(id.clone()))
+            .collect()
     }
 
     fn all_tool_call_ids_have_results_after(
@@ -3010,13 +3019,12 @@ impl ChatSession {
         assistant_index: usize,
         tool_call_ids: &[String],
     ) -> bool {
-        let result_ids = self.result_ids_after_assistant(assistant_index);
-        tool_call_ids.iter().all(|id| result_ids.contains(id))
+        let (result_ids, _) = self.tool_window_tail(assistant_index);
+        tool_call_ids.iter().all(|id| result_ids.contains(id.as_str()))
     }
 
     pub(super) fn has_pending_tool_result_window(&self) -> bool {
-        self.mutable_message_start()
-            .is_some_and(|start| history_patch::pending_tool_result_window(&self.messages, start))
+        !self.pending_tool_call_ids().is_empty()
     }
 
     fn tool_result_window_closed_for_tool_call(&self, tool_call_id: &str) -> bool {
@@ -3760,6 +3768,13 @@ impl ChatSession {
         content: String,
         tool_failed: bool,
     ) -> bool {
+        if self.runtime.state != SessionState::WaitingIde || self.draft_message.is_some() {
+            return false;
+        }
+        let pending = self.pending_tool_call_ids();
+        if !pending.contains(&tool_call_id) {
+            return false;
+        }
         let ok = !tool_failed;
         self.add_message(ChatMessage {
             message_id: Uuid::new_v4().to_string(),
@@ -3775,7 +3790,7 @@ impl ChatSession {
             json!({"tool_call_id": tool_call_id.clone(), "ok": ok, "summary": content.clone()}),
             content,
         ));
-        let completed = self.tool_result_window_closed_for_tool_call(&tool_call_id);
+        let completed = pending.len() == 1;
         if completed {
             self.drain_post_tool_side_effects();
         }
@@ -3936,34 +3951,17 @@ impl ChatSession {
         report
     }
 
-    pub fn insert_message(&mut self, index: usize, mut message: ChatMessage) {
-        if message.message_id.is_empty() {
-            message.message_id = Uuid::new_v4().to_string();
-        }
-        let affects_goal = message_affects_goal_projection(&message);
-        let insert_idx = index.min(self.messages.len());
-        self.filename_history.invalidate_from(insert_idx);
-        self.persistence_history.insert(insert_idx, &message);
-        self.messages.insert(insert_idx, message.clone());
-        if affects_goal {
-            self.rebuild_goal_projection_from_messages();
-        }
-        self.emit(ChatEvent::MessageAdded {
-            message,
-            index: insert_idx,
-        });
-        self.increment_version();
-        self.touch();
-    }
-
     /// Insert into the active view: inside the reconstructed payload when a boundary
     /// hides the raw head, otherwise into the raw history at the same index.
-    pub fn insert_active_message(
+    pub(super) fn insert_initial_context(
         &mut self,
         active_index: usize,
         mut message: ChatMessage,
     ) -> Result<refact_core::active_context::MessageOrigin, String> {
         use refact_core::active_context::MessageOrigin;
+        if super::generation::provider_history_started(self) {
+            return Err("Cannot insert initial context after provider history has started".into());
+        }
         if message.message_id.is_empty() {
             message.message_id = Uuid::new_v4().to_string();
         }
@@ -4038,6 +4036,7 @@ impl ChatSession {
                 self.rebuild_goal_projection_from_messages();
             }
             self.thread.previous_response_id = None;
+            self.thread.sent_provider_history = None;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessageUpdated {
@@ -4081,6 +4080,7 @@ impl ChatSession {
                 self.rebuild_goal_projection_from_messages();
             }
             self.thread.previous_response_id = None;
+            self.thread.sent_provider_history = None;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessageRemoved {
@@ -4121,6 +4121,7 @@ impl ChatSession {
             self.messages.truncate(from_index);
             self.rebuild_goal_projection_from_messages();
             self.thread.previous_response_id = None;
+            self.thread.sent_provider_history = None;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessagesTruncated {
@@ -5110,38 +5111,13 @@ impl ChatSession {
     }
 
     pub fn clear_pending_tool_calls_for_interruption(&mut self) {
-        let latest_window = self.latest_assistant_tool_call_window(None);
-        let mut updated_message = None;
-        if let Some((assistant_index, _)) = latest_window {
-            let answered_ids = self.answered_tool_call_ids_for_interruption(assistant_index);
-            let Some(message) = self.messages.get_mut(assistant_index) else {
-                return;
-            };
-            let Some(tool_calls) = message.tool_calls.as_ref() else {
-                return;
-            };
-            let retained_tool_calls: Vec<_> = tool_calls
-                .iter()
-                .filter(|tool_call| answered_ids.contains(&tool_call.id))
-                .cloned()
-                .collect();
-
-            if retained_tool_calls.len() != tool_calls.len() {
-                message.tool_calls = if retained_tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(retained_tool_calls)
-                };
-                updated_message = Some((assistant_index, message.clone()));
-            }
-        }
-
-        if let Some((index, message)) = updated_message {
-            self.refresh_persistence_message(index);
-            self.increment_version();
-            self.emit(ChatEvent::MessageUpdated {
-                message_id: message.message_id.clone(),
-                message,
+        for tool_call_id in self.pending_tool_call_ids() {
+            self.add_message(ChatMessage {
+                role: "tool".into(),
+                content: ChatContent::SimpleText("Tool call cancelled by interruption.".into()),
+                tool_call_id,
+                tool_failed: Some(true),
+                ..Default::default()
             });
         }
     }
@@ -7358,11 +7334,12 @@ mod tests {
             },
         });
 
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
         assert!(session.reprioritize_queued_command("promoted-request", true));
 
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.messages[0].tool_calls.is_none());
+        assert_cancelled_suffix(&session, 1, &prefix, &["pending-tool"]);
         let request = session.command_queue.front().unwrap();
         assert_eq!(request.client_request_id, "promoted-request");
         assert!(request.priority);
@@ -9089,71 +9066,48 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_pending_tool_calls_for_interruption_updates_last_assistant() {
+    fn interruption_appends_each_pending_result_once() {
         let mut session = make_session();
-        session.add_message(ChatMessage {
-            message_id: "assistant-with-tool".to_string(),
-            role: "assistant".to_string(),
-            content: ChatContent::SimpleText("I'll use a tool".to_string()),
-            tool_calls: Some(vec![crate::call_validation::ChatToolCall {
-                id: "call_1".to_string(),
-                index: Some(0),
-                tool_type: "function".to_string(),
-                function: crate::call_validation::ChatToolFunction {
-                    name: "shell".to_string(),
-                    arguments: "{}".to_string(),
-                },
-                extra_content: None,
-                started_at_ms: None,
-                completed_at_ms: None,
-            }]),
-            ..Default::default()
-        });
+        session.add_message(make_assistant_with_tool_calls(&["call_1", "call_2"]));
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
 
         session.clear_pending_tool_calls_for_interruption();
 
-        assert!(session.messages[0].tool_calls.is_none());
+        assert_cancelled_suffix(&session, 1, &prefix, &["call_1", "call_2"]);
+        let closed = serde_json::to_vec(&session.messages).unwrap();
+        let version = session.trajectory_version;
+        session.clear_pending_tool_calls_for_interruption();
+        assert_eq!(serde_json::to_vec(&session.messages).unwrap(), closed);
+        assert_eq!(session.trajectory_version, version);
     }
 
     #[test]
     fn interruption_keeps_answered_tool_calls_across_error_messages() {
         let mut session = make_session();
-        let tool_call = |id: &str| crate::call_validation::ChatToolCall {
-            id: id.to_string(),
-            index: Some(0),
-            tool_type: "function".to_string(),
-            function: crate::call_validation::ChatToolFunction {
-                name: "shell".to_string(),
-                arguments: "{}".to_string(),
-            },
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        };
-        session.add_message(ChatMessage {
-            message_id: "assistant-with-tools".to_string(),
-            role: "assistant".to_string(),
-            tool_calls: Some(vec![tool_call("answered"), tool_call("pending")]),
-            ..Default::default()
-        });
+        session.add_message(make_assistant_with_tool_calls(&["answered", "pending"]));
         session.append_error_message_deduped("goal cannot resume");
-        session.add_message(ChatMessage {
-            role: "tool".to_string(),
-            tool_call_id: "answered".to_string(),
-            content: ChatContent::SimpleText("done".to_string()),
-            ..Default::default()
-        });
+        let mut result = make_tool_result("answered", "done");
+        result.role = "diff".into();
+        session.add_message(result);
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
 
         session.clear_pending_tool_calls_for_interruption();
 
-        let retained: Vec<_> = session.messages[0]
-            .tool_calls
-            .as_ref()
-            .expect("answered tool call must survive the abort")
-            .iter()
-            .map(|call| call.id.as_str())
-            .collect();
-        assert_eq!(retained, vec!["answered"]);
+        assert_cancelled_suffix(&session, 3, &prefix, &["pending"]);
+    }
+
+    #[test]
+    fn interruption_ignores_historical_unanswered_calls_after_a_boundary() {
+        for role in ["user", "assistant", "system", "event", "plan", "goal"] {
+            let mut session = make_session();
+            session.add_message(make_assistant_with_tool_calls(&["historical"]));
+            session.messages.push(ChatMessage::new(role.into(), "next".into()));
+            let prefix = serde_json::to_vec(&session.messages).unwrap();
+
+            session.clear_pending_tool_calls_for_interruption();
+
+            assert_cancelled_suffix(&session, 2, &prefix, &[]);
+        }
     }
 
     #[test]
@@ -9189,7 +9143,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_abort_clears_running_wait_tool_card() {
+    fn interruption_direct_abort_finishes_running_wait_tool_card() {
         let mut session = make_session();
         session.set_runtime_state(SessionState::ExecutingTools, None);
         session.messages.push(ChatMessage {
@@ -9209,6 +9163,7 @@ mod tests {
             }]),
             ..Default::default()
         });
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
         let mut events = session.subscribe();
 
         session.abort_stream();
@@ -9216,20 +9171,25 @@ mod tests {
 
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(session.messages[0].tool_calls.is_none());
+        assert_cancelled_suffix(&session, 1, &prefix, &["sleep-call"]);
         assert!(session.trajectory_dirty);
-        let mut saw_sleep_removed = false;
+        let mut saw_sleep_cancelled = false;
         while let Ok(json) = events.try_recv() {
             let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
-            if let ChatEvent::MessageUpdated {
-                message, ..
-            } = envelope.event
-            {
-                saw_sleep_removed =
-                    message.message_id == "assistant-with-sleep" && message.tool_calls.is_none();
+            match envelope.event {
+                ChatEvent::MessageAdded { message, index } => {
+                    assert_eq!(index, 1);
+                    assert_eq!(message.tool_call_id, "sleep-call");
+                    assert_eq!(message.tool_failed, Some(true));
+                    saw_sleep_cancelled = true;
+                }
+                ChatEvent::MessageUpdated { .. } | ChatEvent::MessageRemoved { .. } => {
+                    panic!("interruption changed a committed message");
+                }
+                _ => {}
             }
         }
-        assert!(saw_sleep_removed);
+        assert!(saw_sleep_cancelled);
     }
 
     #[test]
@@ -9553,7 +9513,7 @@ mod tests {
     }
 
     #[test]
-    fn enqueue_priority_command_clears_unanswered_tool_calls() {
+    fn interruption_priority_command_cancels_unanswered_tool_calls() {
         let mut session = make_session();
         session.set_runtime_state(SessionState::ExecutingTools, None);
         session.messages.push(ChatMessage {
@@ -9574,6 +9534,7 @@ mod tests {
             ..Default::default()
         });
 
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
         assert_eq!(
             session.enqueue_priority_command(crate::chat::queued_user_message(
                 "raw-priority-user",
@@ -9592,12 +9553,12 @@ mod tests {
 
         assert!(session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(session.runtime.state, SessionState::Idle);
-        assert!(session.messages[0].tool_calls.is_none());
+        assert_cancelled_suffix(&session, 1, &prefix, &["tool-pending"]);
         assert!(session.command_queue[0].priority);
     }
 
     #[test]
-    fn enqueue_priority_command_preserves_answered_tool_calls() {
+    fn interruption_priority_command_preserves_answered_tool_calls() {
         let mut session = make_session();
         session.set_runtime_state(SessionState::ExecutingTools, None);
         session.messages.push(ChatMessage {
@@ -9643,6 +9604,7 @@ mod tests {
             content: ChatContent::SimpleText("done".into()),
             ..Default::default()
         });
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
 
         session.enqueue_priority_command(CommandRequest {
             native_approval_guard: None,
@@ -9652,9 +9614,7 @@ mod tests {
             command: ChatCommand::Regenerate {},
         });
 
-        let tool_calls = session.messages[0].tool_calls.as_ref().unwrap();
-        assert_eq!(tool_calls.len(), 1);
-        assert_eq!(tool_calls[0].id, "tool-answered");
+        assert_cancelled_suffix(&session, 3, &prefix, &["tool-pending"]);
     }
 
     #[test]
@@ -10050,43 +10010,24 @@ mod tests {
     #[test]
     fn ide_tool_result_emits_event_not_user_message() {
         let mut session = make_session();
+        session.add_message(make_assistant_with_tool_calls(&["call_ide_1"]));
         session.runtime.state = SessionState::WaitingIde;
         let mut rx = session.subscribe();
 
-        session.record_ide_tool_result(
+        assert!(session.record_ide_tool_result(
             "call_ide_1".to_string(),
             "The user accepted the changes.".to_string(),
             false,
-        );
+        ));
 
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.messages[0].role, "tool");
-        assert_eq!(session.messages[0].tool_call_id, "call_ide_1");
-        assert_eq!(session.messages[0].tool_failed, Some(false));
+        assert_eq!(role_sequence(&session), vec!["assistant", "tool", "event"]);
+        assert_eq!(session.messages[1].tool_call_id, "call_ide_1");
+        assert_eq!(session.messages[1].tool_failed, Some(false));
+        let callback = &session.messages[2];
+        assert_eq!(callback.extra["event"]["subkind"], json!("ide_callback"));
+        assert_eq!(callback.extra["event"]["source"], json!("ide.bridge"));
         assert_eq!(
-            session.messages[1].role,
-            crate::chat::internal_roles::EVENT_ROLE
-        );
-        assert!(!session.messages.iter().any(|message| {
-            message.role == "user"
-                && message
-                    .content
-                    .content_text_only()
-                    .contains("accepted the changes")
-        }));
-        assert_eq!(
-            session.messages[1]
-                .extra
-                .get("event")
-                .unwrap_or(&serde_json::Value::Null)["subkind"],
-            json!("ide_callback")
-        );
-        assert_eq!(
-            session.messages[1].extra["event"]["source"],
-            json!("ide.bridge")
-        );
-        assert_eq!(
-            session.messages[1].extra["event"]["payload"],
+            callback.extra["event"]["payload"],
             json!({
                 "tool_call_id": "call_ide_1",
                 "ok": true,
@@ -10094,7 +10035,7 @@ mod tests {
             })
         );
         assert_eq!(
-            session.messages[1].content.content_text_only(),
+            callback.content.content_text_only(),
             "The user accepted the changes."
         );
         assert_eq!(session.runtime.state, SessionState::WaitingIde);
@@ -10634,6 +10575,22 @@ mod tests {
             .collect()
     }
 
+    fn assert_cancelled_suffix(session: &ChatSession, prefix_len: usize, prefix: &[u8], ids: &[&str]) {
+        assert_eq!(session.messages.len(), prefix_len + ids.len());
+        let actual = serde_json::to_vec(&session.messages[..prefix_len]).unwrap();
+        assert_eq!(actual.as_slice(), prefix);
+        for (message, id) in session.messages[prefix_len..].iter().zip(ids) {
+            assert_eq!(message.role, "tool");
+            assert_eq!(message.tool_call_id.as_str(), *id);
+            assert_eq!(message.tool_failed, Some(true));
+            assert_eq!(
+                message.content.content_text_only(),
+                "Tool call cancelled by interruption."
+            );
+        }
+        assert!(!session.has_pending_tool_result_window());
+    }
+
     #[test]
     fn denied_tool_call_produces_synthetic_tool_result_message() {
         let mut session = make_session();
@@ -10808,6 +10765,9 @@ mod tests {
         assert_eq!(role_sequence(&session), vec!["assistant", "tool"]);
         assert_eq!(session.runtime.state, SessionState::WaitingIde);
         assert_eq!(session.post_tool_side_effects.len(), 1);
+        assert!(!session.record_ide_tool_result("tc1".into(), "duplicate".into(), false));
+        assert_eq!(role_sequence(&session), vec!["assistant", "tool"]);
+        assert_eq!(session.post_tool_side_effects.len(), 1);
 
         let completed =
             session.record_ide_tool_result("tc2".to_string(), "second".to_string(), false);
@@ -10849,6 +10809,32 @@ mod tests {
 
         assert!(!completed);
         assert_eq!(session.post_tool_side_effects.len(), 1);
+        assert!(session.record_ide_tool_result("tc1".into(), "current result".into(), false));
+        assert_eq!(
+            session.messages[5].content.content_text_only(),
+            "current result"
+        );
+    }
+
+    #[test]
+    fn interruption_refuses_late_and_unmatched_ide_callbacks() {
+        let mut session = make_session();
+        session.add_message(make_assistant_with_tool_calls(&["cancelled"]));
+        session.runtime.state = SessionState::WaitingIde;
+        assert!(!session.record_ide_tool_result("unknown".into(), "late".into(), false));
+        assert_eq!(role_sequence(&session), vec!["assistant"]);
+        session.clear_pending_tool_calls_for_interruption();
+        let closed = serde_json::to_vec(&session.messages).unwrap();
+        assert!(!session.record_ide_tool_result("cancelled".into(), "late".into(), false));
+        assert_eq!(serde_json::to_vec(&session.messages).unwrap(), closed);
+
+        session.add_message(make_assistant_with_tool_calls(&["current"]));
+        let current = serde_json::to_vec(&session.messages).unwrap();
+        assert!(!session.record_ide_tool_result("cancelled".into(), "stale".into(), false));
+        session.runtime.state = SessionState::ExecutingTools;
+        assert!(!session.record_ide_tool_result("current".into(), "not waiting".into(), false));
+        assert_eq!(serde_json::to_vec(&session.messages).unwrap(), current);
+        assert!(session.post_tool_side_effects.is_empty());
     }
 
     #[test]
@@ -10859,23 +10845,11 @@ mod tests {
         session.add_message(ChatMessage::new("user".to_string(), "again".to_string()));
         session.add_message(make_assistant_with_tool_calls(&["tc1", "tc2"]));
         session.add_message(make_tool_result("tc2", "current second result"));
+        let prefix = serde_json::to_vec(&session.messages).unwrap();
 
         session.clear_pending_tool_calls_for_interruption();
 
-        let latest_assistant = session
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "assistant")
-            .unwrap();
-        let ids: Vec<_> = latest_assistant
-            .tool_calls
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(|tool_call| tool_call.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["tc2"]);
+        assert_cancelled_suffix(&session, 5, &prefix, &["tc1"]);
     }
 
     #[test]

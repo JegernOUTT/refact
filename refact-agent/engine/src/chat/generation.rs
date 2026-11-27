@@ -30,7 +30,7 @@ use crate::scratchpad_abstract::HasTokenizerAndEot;
 use crate::constants::CHAT_TOP_N;
 use crate::knowledge::enrichment::{
     enrichment_identity_from_context, knowledge_query_fingerprint, lookup_knowledge_context,
-    record_enrichment_identity_on_user_message, KnowledgeEnrichmentInput,
+    KnowledgeEnrichmentInput,
 };
 use super::instant_enrichment::{self, AtCutoff, InstantEnrichmentResult, InstantEnrichmentTicket};
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
@@ -516,7 +516,18 @@ pub(crate) fn refresh_code_mode_mcp_hint(
     }
 }
 
+pub(super) fn provider_history_started(session: &ChatSession) -> bool {
+    session.thread.sent_provider_history.is_some()
+        || session.messages.iter().any(|message| message.role == "assistant" && message.usage.is_some())
+        || session.messages.iter().skip_while(|message| message.role != "user").any(|message| {
+            message.role == "assistant" && !refact_core::chat_types::is_never_model_visible(message)
+        })
+}
+
 fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
+    if provider_history_started(session) {
+        return false;
+    }
     let active = match refact_core::active_context::active_context(&session.messages) {
         Ok(active) => active.messages,
         Err(error) => {
@@ -541,7 +552,7 @@ fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
         content: ChatContent::SimpleText(build_mcp_lazy_hint(total)),
         ..Default::default()
     };
-    match session.insert_active_message(insert_pos, hint) {
+    match session.insert_initial_context(insert_pos, hint) {
         Ok(_) => true,
         Err(error) => {
             warn!("Failed to inject MCP lazy hint: {}", error);
@@ -571,6 +582,9 @@ fn persist_preamble_messages(
     session: &mut ChatSession,
     messages_with_preamble: &[ChatMessage],
 ) -> usize {
+    if provider_history_started(session) {
+        return 0;
+    }
     let first_conv_idx = messages_with_preamble
         .iter()
         .position(is_preamble_conversation_start)
@@ -600,7 +614,7 @@ fn persist_preamble_messages(
             context_insert_idx += 1;
             idx
         };
-        match session.insert_active_message(insert_idx, msg.clone()) {
+        match session.insert_initial_context(insert_idx, msg.clone()) {
             Ok(_) => {
                 active_view.insert(insert_idx.min(active_view.len()), msg.clone());
                 inserted += 1;
@@ -728,6 +742,9 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
     let revision = super::preamble_cache::Revision::read(&gcx);
     let (thread, chat_id, settings_revision, authority, has_system, has_project_context) = {
         let session = session_arc.lock().await;
+        if provider_history_started(&session) {
+            return;
+        }
         let active = match refact_core::active_context::active_context(&session.messages) {
             Ok(active) => active.messages,
             Err(error) => {
@@ -1018,7 +1035,10 @@ impl WorkContextLookup {
         }
         session.work_capsule_state = self.next_state;
         if let Some(message) = self.message {
-            session.add_message(message);
+            if let Err(error) = queue_context_at_tail(session, "chat.work_context", message) {
+                warn!(%error, "Could not queue work context");
+                return;
+            }
         }
     }
 }
@@ -1060,14 +1080,12 @@ fn capture_knowledge_input(
 fn insert_knowledge_context(session: &mut ChatSession, (turn, message): KnowledgeLookup) {
     let identity = enrichment_identity_from_context(&message);
     let index = enrichment_insertion_index(session, &turn, identity.as_deref());
-    if let (Some(index), Some(identity)) = (index, identity) {
-        record_enrichment_identity_on_user_message(
-            &mut session.messages[index],
-            &identity,
-            &turn.query_fingerprint,
-        );
+    if let (Some(_), Some(identity)) = (index, identity) {
+        if let Err(error) = queue_context_at_tail(session, "chat.knowledge", message) {
+            warn!(%error, "Could not queue knowledge context");
+            return;
+        }
         session.record_enrichment_identity(identity);
-        session.insert_message(index, message);
         perf_diagnostics::record_enrichment(
             PerfComponent::EnrichmentPersistenceScheduling,
             &session.chat_id,
@@ -1240,27 +1258,17 @@ pub async fn prepare_project_work_context(app: &AppState, session_arc: &Arc<AMut
     }
 }
 
-pub fn save_rag_results_to_session(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
-    let tail_start = super::prepare::review_context_tail_start(&session.messages);
-    let last_user_idx = session.messages[..tail_start]
-        .iter()
-        .rposition(is_prompt_turn_message);
-    if let Some(insert_idx) = last_user_idx {
-        let existing_content: std::collections::HashSet<String> = session
-            .messages
-            .iter()
-            .filter(|m| m.role == "context_file" || m.role == "plain_text")
-            .map(|m| m.content.content_text_only())
-            .collect();
-        let mut offset = 0;
-        for rag_msg_json in rag_results {
-            if let Ok(msg) = serde_json::from_value::<ChatMessage>(rag_msg_json.clone()) {
-                if (msg.role == "context_file" || msg.role == "plain_text")
-                    && !existing_content.contains(&msg.content.content_text_only())
-                {
-                    session.insert_message(insert_idx + offset, msg);
-                    offset += 1;
-                }
+fn queue_context_at_tail(session: &mut ChatSession, source: &str, message: ChatMessage) -> Result<(), String> {
+    use refact_core::chat_types::{PendingDelivery, PushMode};
+    session.enqueue_delivery(PendingDelivery::new(vec![message], PushMode::Append, source, false))?;
+    Ok(())
+}
+
+fn append_prepared_context(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
+    for value in rag_results {
+        if let Ok(message) = serde_json::from_value::<ChatMessage>(value.clone()) {
+            if matches!(message.role.as_str(), "context_file" | "plain_text") {
+                session.append_admitted_input(message);
             }
         }
     }
@@ -1614,7 +1622,7 @@ pub(crate) async fn maybe_recover_after_length_stop(
     if crate::agents::seal::is_sealed(&app, &chat_id).await {
         return false;
     }
-    let (kind, dead_end_message_id, attempts) = {
+    let (kind, attempts) = {
         let session = session_arc.lock().await;
         if !matches!(
             session.runtime.state,
@@ -1630,7 +1638,6 @@ pub(crate) async fn maybe_recover_after_length_stop(
         };
         (
             kind,
-            last.message_id.clone(),
             length_stop_recovery_attempts(&session.messages),
         )
     };
@@ -1671,24 +1678,6 @@ pub(crate) async fn maybe_recover_after_length_stop(
     }
 
     let mut session = session_arc.lock().await;
-    if kind == LengthStopKind::EmptyOutput {
-        if !dead_end_message_id.is_empty() {
-            session.remove_message(&dead_end_message_id);
-        } else if let Some(index) = last_length_stop_message(&session.messages)
-            .filter(|message| length_stop_kind(message) == Some(LengthStopKind::EmptyOutput))
-            .and_then(|last| {
-                session
-                    .messages
-                    .iter()
-                    .rposition(|message| std::ptr::eq(message, last))
-            })
-        {
-            session.remove_persistence_message(index);
-            session.messages.remove(index);
-            session.increment_version();
-            session.touch();
-        }
-    }
     if thread.max_tokens.is_none() {
         let input_and_output_cap = [
             effective_n_ctx,
@@ -3109,7 +3098,8 @@ fn deliver_review_context_at_boundary(
     if !should_deliver_review_context(&messages, &context) {
         return Ok(false);
     }
-    Ok(session.try_add_event_at_boundary(context).is_some())
+    queue_context_at_tail(session, "review.context", context)?;
+    Ok(true)
 }
 
 async fn prepare_review_context_at_boundary(
@@ -3381,7 +3371,6 @@ async fn run_llm_generation_with_progress(
         restricted,
     )
     .await;
-    refresh_code_mode_mcp_hint(&mut messages, code_mode_active, mcp_lazy_active);
     let system_prompt = first_system_prompt(&messages);
     let canonical_value = serde_json::Value::Array(canonical_tools.tools);
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
@@ -3475,6 +3464,7 @@ async fn run_llm_generation_with_progress(
 
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
+        append_only_history: true,
         allow_at_commands: true,
         allow_tool_prerun: true,
         supports_tools: model_rec.supports_tools,
@@ -3533,7 +3523,7 @@ async fn run_llm_generation_with_progress(
         }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
-        save_rag_results_to_session(&mut session, &prepared.rag_results);
+        append_prepared_context(&mut session, &prepared.rag_results);
     }
 
     check_aborted_before_stream(&abort_flag)?;
@@ -5266,7 +5256,15 @@ mod tests {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
-                } => {}
+                } => assert!(!restricted, "unannounced exposure change reached the provider"),
+                GenerationAttemptStart::Generated {
+                    result: Err(error),
+                    ..
+                } if restricted => {
+                    assert!(error.message.contains("already-sent provider history"), "{}", error.message);
+                    assert!(rx.try_recv().is_err());
+                    break;
+                }
                 GenerationAttemptStart::Generated {
                     result: Err(error),
                     ..
@@ -5382,7 +5380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_approval_toggle_preserves_responses_continuation() {
+    async fn code_mode_approval_toggle_preserves_serialized_responses_prefix() {
         use axum::{extract::State, routing::post, Json, Router};
         use crate::caps::{ChatModelRecord, WireFormat};
         use serde_json::{json, Value};
@@ -5403,7 +5401,7 @@ mod tests {
                 post(
                     |State(tx): State<tokio::sync::mpsc::UnboundedSender<Value>>,
                      Json(body): Json<Value>| async move {
-                        let id = if body.get("previous_response_id").is_some() {
+                        let id = if body["input"].to_string().contains("second user input") {
                             "resp_followup"
                         } else {
                             "resp_initial"
@@ -5517,7 +5515,8 @@ mod tests {
             let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
             assert!(prefix.code_mode);
             if let Some((first, first_prefix)) = initial.as_ref() {
-                assert_eq!(body["previous_response_id"], "resp_initial");
+                assert!(body.get("previous_response_id").is_none());
+                assert!(body["input"].as_array().unwrap().starts_with(first["input"].as_array().unwrap()));
                 assert_eq!(body["instructions"], first["instructions"]);
                 assert_eq!(body["tools"], first["tools"]);
                 assert_eq!(prefix, first_prefix);
@@ -5527,7 +5526,7 @@ mod tests {
                 );
                 let input = body["input"].to_string();
                 assert!(input.contains("second user input"), "{input}");
-                assert!(!input.contains("first user input"), "{input}");
+                assert!(input.contains("first user input"), "{input}");
             } else {
                 assert_eq!(
                     live.thread.previous_response_id.as_deref(),
@@ -5668,12 +5667,16 @@ mod tests {
         let mut late = ChatSession::new("review-too-late".into());
         assert!(late.start_stream().is_some());
         let before = serde_json::to_value(&late.messages).expect("frontier");
-        assert!(!deliver_review_context_at_boundary(&mut late, context).expect("late boundary"));
+        assert!(deliver_review_context_at_boundary(&mut late, context.clone()).expect("late boundary"));
         assert_eq!(
             serde_json::to_value(&late.messages).expect("frontier"),
             before
         );
-        assert!(late.pending_deliveries.is_empty());
+        assert_eq!(late.pending_deliveries.len(), 1);
+        assert_eq!(late.pending_deliveries[0].messages[0].message_id, context.message_id);
+        late.discard_draft_for_pause();
+        assert_eq!(late.drain_pending_deliveries().0.len(), 1);
+        assert_eq!(late.messages.last().unwrap().message_id, context.message_id);
     }
 
     #[test]
@@ -6033,6 +6036,7 @@ mod tests {
         let mut file_meta = meta.clone();
         file_meta.request_attempt_id = "prepare-context-at-file".into();
         let file_options = ChatPrepareOptions {
+            append_only_history: true,
             allow_at_commands: true,
             ..options
         };
@@ -6094,92 +6098,29 @@ mod tests {
             .iter()
             .find(|message| message.role == "user")
             .expect("user");
-        assert!(!user.content.content_text_only().contains("@file"));
-        let user_text = user.content.content_text_only();
-        let expanded_path = user_text
-            .strip_prefix("Review the change ")
-            .expect("preserved request");
-        assert!(std::path::Path::new(expanded_path.trim()).ends_with("tracked"));
-        assert_eq!(
-            serde_json::to_value(&sent[sent.len() - 2..]).unwrap(),
-            expected_events
-        );
-        assert_eq!(
-            serde_json::to_value(&session.lock().await.messages).unwrap(),
-            persisted
-        );
+        assert_eq!(user.content.content_text_only(), "Review the change @file tracked");
+        let last = sent.last().unwrap();
+        assert_eq!(last.role, "context_file");
+        assert_eq!(serde_json::to_value(&sent[initial_len..sent.len() - 1]).unwrap(), expected_events);
         let mut saved = session.lock().await;
-        let original_prefix = serde_json::to_value(&saved.messages[..user_index]).unwrap();
-        let original_user = serde_json::to_value(&saved.messages[user_index]).unwrap();
-        save_rag_results_to_session(&mut saved, &prepared.rag_results);
-        assert_eq!(saved.messages.len(), initial_len + 3);
-        assert_eq!(
-            serde_json::to_value(&saved.messages[..user_index]).unwrap(),
-            original_prefix
-        );
-        assert_eq!(saved.messages[user_index].role, "context_file");
-        assert_eq!(
-            serde_json::to_value(&saved.messages[user_index].content).unwrap(),
-            serde_json::to_value(
-                &sent
-                    .iter()
-                    .find(|m| m.role == "context_file")
-                    .unwrap()
-                    .content
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            serde_json::to_value(&saved.messages[user_index + 1]).unwrap(),
-            original_user
-        );
-        assert_eq!(
-            serde_json::to_value(&saved.messages[initial_len + 1..]).unwrap(),
-            expected_events
-        );
+        assert_eq!(serde_json::to_value(&saved.messages).unwrap(), persisted);
+        let prior = saved.messages.len();
+        append_prepared_context(&mut saved, &prepared.rag_results);
+        assert_eq!(serde_json::to_value(&saved.messages[..prior]).unwrap(), persisted);
+        assert_eq!(saved.messages.len(), prior + 1);
+        assert_eq!(saved.messages[prior].content, last.content);
     }
 
     #[test]
-    fn rag_save_keeps_non_review_prompt_boundaries() {
-        let review = crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "review.context",
-            serde_json::json!({"id": "review"}),
-            "Review context",
-        );
-        let other = crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            "exec.registry",
-            serde_json::json!({}),
-            "Other event",
-        );
+    fn prepared_context_does_not_move_prior_messages() {
+        let mut session = ChatSession::new("rag-boundary".into());
+        session.add_message(make_user_msg("Request"));
+        session.add_message(ChatMessage::new("event".into(), "Intervening event".into()));
+        let before = serde_json::to_value(&session.messages).unwrap();
         let context = ChatMessage::new("plain_text".into(), "Expanded context".into());
-        for boundary in [
-            other,
-            ChatMessage::new("event".into(), "Unknown event".into()),
-        ] {
-            let mut session = ChatSession::new("rag-boundary".into());
-            session.messages = vec![
-                ChatMessage::new("user".into(), "Request".into()),
-                review.clone(),
-                boundary.clone(),
-                review.clone(),
-            ];
-            save_rag_results_to_session(&mut session, &[serde_json::to_value(&context).unwrap()]);
-            assert_eq!(session.messages.len(), 5);
-            assert_eq!(
-                session.messages[2].content.content_text_only(),
-                "Expanded context"
-            );
-            assert_eq!(
-                serde_json::to_value(&session.messages[3]).unwrap(),
-                serde_json::to_value(&boundary).unwrap()
-            );
-            assert_eq!(
-                serde_json::to_value(&session.messages[4]).unwrap(),
-                serde_json::to_value(&review).unwrap()
-            );
-        }
+        append_prepared_context(&mut session, &[serde_json::to_value(&context).unwrap()]);
+        assert_eq!(serde_json::to_value(&session.messages[..2]).unwrap(), before);
+        assert_eq!(session.messages[2].content, context.content);
     }
 
     fn ready_continuation(session: &ChatSession, nonce: &str) -> ReviewReadinessContinuation {
@@ -7540,7 +7481,15 @@ mod tests {
     async fn empty_length_stop_low_pressure_retries_with_boost_and_marker() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut session = ChatSession::new("length-stop-retry".to_string());
-        session.messages = vec![make_user_msg("continue"), make_low_pressure_length_stop()];
+        let mut stopped = make_low_pressure_length_stop();
+        stopped.message_id = "empty-stop".into();
+        session.messages = vec![make_user_msg("continue"), stopped];
+        session.thread.sent_provider_history = Some(refact_chat_api::SentProviderHistory {
+            route: "route".into(),
+            len: 1,
+            digest: "digest".into(),
+        });
+        let before = serde_json::to_value(&session.messages).unwrap();
         let thread = session.thread.clone();
         let session_arc = Arc::new(AMutex::new(session));
 
@@ -7560,10 +7509,8 @@ mod tests {
             session.pending_max_new_tokens_boost,
             Some(LENGTH_STOP_BOOSTED_MAX_NEW_TOKENS)
         );
-        assert!(!session
-            .messages
-            .iter()
-            .any(|message| length_stop_kind(message) == Some(LengthStopKind::EmptyOutput)));
+        assert_eq!(serde_json::to_value(&session.messages[..2]).unwrap(), before);
+        assert_eq!(session.thread.sent_provider_history, thread.sent_provider_history);
         let markers = session
             .messages
             .iter()
@@ -7603,7 +7550,7 @@ mod tests {
 
         let session = session_arc.lock().await;
         assert_eq!(
-            serde_json::to_value(&session.messages[1]).unwrap(),
+            serde_json::to_value(&session.messages[2]).unwrap(),
             stored_notice
         );
         assert_eq!(
@@ -7615,7 +7562,7 @@ mod tests {
         assert!(!wire
             .iter()
             .any(|message| message.tool_call_id == "token_budget_info"));
-        assert_eq!(wire.len(), 2);
+        assert_eq!(wire.len(), 3);
         assert_eq!(
             session
                 .messages

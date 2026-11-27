@@ -37,7 +37,7 @@ impl LlmWireAdapter for OllamaAdapter {
 
         let mut body = json!({
             "model": settings.model_name,
-            "messages": convert_messages_to_ollama(&req.messages),
+            "messages": convert_messages_to_ollama(&req.messages, req.append_only_history),
             "stream": req.stream,
         });
 
@@ -198,7 +198,7 @@ fn reasoning_requested(reasoning: &ReasoningIntent) -> bool {
     )
 }
 
-fn convert_messages_to_ollama(messages: &[ChatMessage]) -> Vec<Value> {
+fn convert_messages_to_ollama(messages: &[ChatMessage], append_only: bool) -> Vec<Value> {
     use super::render_extra::{
         append_text_to_tool_json, is_context_role, is_event_role, is_goal_role, is_plan_role,
         render_context_message, render_event_message, render_goal_message, render_plan_message,
@@ -244,7 +244,9 @@ fn convert_messages_to_ollama(messages: &[ChatMessage]) -> Vec<Value> {
             let Some(text) = text else {
                 continue;
             };
-            if is_context_role(&msg.role) {
+            if append_only {
+                result.push(json!({"role": "user", "content": text}));
+            } else if is_context_role(&msg.role) {
                 let target = if !msg.tool_call_id.is_empty() {
                     result.iter_mut().rev().find(|m| {
                         m["role"].as_str() == Some("tool")
@@ -341,6 +343,9 @@ fn convert_messages_to_ollama(messages: &[ChatMessage]) -> Vec<Value> {
         }
 
         result.push(obj);
+        if append_only {
+            push_pending_user_message(&mut result, &mut pending_user_text, &mut pending_user_images);
+        }
     }
 
     push_pending_user_message(
@@ -630,7 +635,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let converted = convert_messages_to_ollama(&messages);
+        let converted = convert_messages_to_ollama(&messages, false);
         let serialized = json!({"messages": converted}).to_string();
 
         assert_eq!(serialized.matches("<goal mode=").count(), 1);
@@ -770,7 +775,7 @@ mod tests {
             },
         ];
 
-        let converted = convert_messages_to_ollama(&messages);
+        let converted = convert_messages_to_ollama(&messages, false);
 
         assert_eq!(converted[0]["role"], "assistant");
         assert_eq!(converted[0]["tool_calls"][0]["type"], "function");
@@ -945,7 +950,7 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_messages_to_ollama(&messages))
+            let wire = serde_json::to_value(convert_messages_to_ollama(&messages, false))
                 .unwrap()
                 .to_string();
             assert!(wire.contains(expected), "{wire}");

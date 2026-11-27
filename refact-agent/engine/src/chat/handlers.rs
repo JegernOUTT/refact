@@ -3628,23 +3628,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.state, SessionState::Idle);
-        assert!(session.messages[1].tool_calls.is_none());
+        assert_eq!(session.messages[1].tool_calls.as_ref().unwrap()[0].id, "sleep-call");
+        assert_eq!(session.messages[2].tool_call_id, "sleep-call");
+        assert_eq!(session.messages[2].tool_failed, Some(true));
         assert!(session.trajectory_dirty);
         assert!(!path.exists());
         drop(session);
 
-        let mut saw_sleep_removed = false;
+        let mut saw_sleep_cancelled = false;
         while let Ok(json) = events.try_recv() {
             let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
-            if let ChatEvent::MessageUpdated {
-                message, ..
-            } = envelope.event
-            {
-                saw_sleep_removed =
-                    message.message_id == "assistant-with-sleep" && message.tool_calls.is_none();
+            if let ChatEvent::MessageAdded { message, index: 2 } = envelope.event {
+                saw_sleep_cancelled |= message.tool_call_id == "sleep-call" && message.tool_failed == Some(true);
             }
         }
-        assert!(saw_sleep_removed);
+        assert!(saw_sleep_cancelled);
 
         drop(writer);
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
@@ -3658,9 +3656,11 @@ mod tests {
             serde_json::from_str(&tokio::fs::read_to_string(trajectory_path).await.unwrap())
                 .unwrap();
         assert_eq!(
-            trajectory["messages"][1]["tool_calls"],
-            serde_json::Value::Null
+            trajectory["messages"][1]["tool_calls"][0]["id"],
+            "sleep-call"
         );
+        assert_eq!(trajectory["messages"][2]["tool_call_id"], "sleep-call");
+        assert_eq!(trajectory["messages"][2]["tool_failed"], true);
     }
 
     #[tokio::test]

@@ -1380,8 +1380,12 @@ mod tests {
             panic!("the real Python invocation must be terminal and inspectable before preempt");
         };
         assert_eq!(job.status, crate::tool_jobs::JobStatus::Succeeded);
-        {
+        let preempted_messages = {
             let mut locked = session.lock().await;
+            let prefix_len = locked.messages.len();
+            let original_messages = serde_json::to_value(&locked.messages).unwrap();
+            assert!(locked.messages.iter().any(|message| message.role == "assistant"
+                && message.tool_calls.iter().flatten().any(|call| call.id == OLD)));
             assert_eq!(
                 locked
                     .enqueue_delivery(PendingDelivery::new(
@@ -1393,21 +1397,39 @@ mod tests {
                     .unwrap(),
                 DeliveryOutcome::Delivered,
             );
-        }
+            assert_eq!(
+                serde_json::to_value(&locked.messages[..prefix_len]).unwrap(),
+                original_messages,
+                "preempt changed the original assistant call"
+            );
+            let results: Vec<_> = locked
+                .messages
+                .iter()
+                .filter(|message| message.tool_call_id == OLD)
+                .collect();
+            let [result] = results.as_slice() else {
+                panic!("expected one cancellation result before releasing the late Python result");
+            };
+            assert_eq!(result.role, "tool");
+            assert_eq!(result.tool_failed, Some(true));
+            assert_eq!(
+                result.content.content_text_only(),
+                "Tool call cancelled by interruption."
+            );
+            assert!(!locked.has_pending_tool_result_window());
+            serde_json::to_value(&locked.messages).unwrap()
+        };
         release.notify_one();
         let outcome = tokio::time::timeout(Duration::from_secs(10), execution)
             .await
             .unwrap()
             .unwrap();
         let locked = session.lock().await;
-        assert!(locked.messages.iter().all(|message| {
-            message.tool_call_id != OLD
-                && !message
-                    .tool_calls
-                    .iter()
-                    .flatten()
-                    .any(|call| call.id == OLD)
-        }));
+        assert_eq!(
+            serde_json::to_value(&locked.messages).unwrap(),
+            preempted_messages,
+            "the late Python result changed the closed transcript"
+        );
         assert!(matches!(outcome, ToolStepOutcome::Stop));
         drop(locked);
         assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
@@ -4099,6 +4121,9 @@ pub async fn process_tool_calls_once(
     };
     if super::session_runtime::board_execution_interrupted(&*session_arc.lock().await) {
         let mut session = session_arc.lock().await;
+        if execution_abort.load(Ordering::Acquire) {
+            return ToolStepOutcome::Stop;
+        }
         for message in tool_results {
             session.add_message(message);
         }
@@ -4111,8 +4136,8 @@ pub async fn process_tool_calls_once(
         let session_merge_span =
             perf_diagnostics::span(PerfComponent::ToolSessionMergeEvents, None, None);
         let mut session = session_arc.lock().await;
-        if thread.task_meta.is_none() && execution_abort.load(Ordering::SeqCst) {
-            remove_interrupted_inline_python(&mut tool_results, &tools_to_execute);
+        if execution_abort.load(Ordering::Acquire) {
+            return ToolStepOutcome::Stop;
         }
         for result_msg in tool_results {
             session.add_message(result_msg);
@@ -4200,6 +4225,11 @@ pub async fn process_tool_calls_once(
     let mut verify_completion = false;
     {
         let mut session = session_arc.lock().await;
+        if execution_abort.load(Ordering::Acquire)
+            && session.user_interrupt_flag.load(Ordering::Acquire)
+        {
+            return ToolStepOutcome::Stop;
+        }
         if thread.task_meta.is_none() && execution_abort.load(Ordering::SeqCst) {
             was_aborted |= remove_interrupted_inline_python(&mut tool_results, &tools_to_execute);
         }

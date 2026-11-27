@@ -28,7 +28,7 @@ use super::tools::execute_tools;
 use super::types::ThreadParams;
 
 use refact_chat_api::diagnostics::is_never_model_visible;
-use super::history_limit::fix_and_limit_messages_history;
+use super::history_limit::{fix_and_limit_messages_history, validate_chat_history};
 use super::linearize::apply_summarization_linearize;
 use super::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages;
 use super::config::tokens;
@@ -302,6 +302,7 @@ pub struct ChatPrepareOptions {
     pub tool_choice: Option<ToolChoice>,
     pub parallel_tool_calls: Option<bool>,
     pub cache_control: CacheControl,
+    pub append_only_history: bool,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
     pub code_mode: bool,
     pub code_mode_mcp_lazy: bool,
@@ -331,6 +332,7 @@ impl Default for ChatPrepareOptions {
             tool_choice: None,
             parallel_tool_calls: None,
             cache_control: CacheControl::Off,
+            append_only_history: false,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -474,6 +476,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             tool_choice: Some(ToolChoice::None),
             parallel_tool_calls: Some(false),
             cache_control: options.cache_control,
+            append_only_history: options.append_only_history,
             frozen_request_prefix: None,
             code_mode_mcp_lazy: false,
             code_mode_engine_restricted: false,
@@ -599,6 +602,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // 4. Run @-commands
     let (mut messages, _) = if options.allow_at_commands {
         let mut messages = messages;
+        let append_base = options.append_only_history.then(|| messages.clone());
         let review_context = detach_trailing_review_context(&mut messages);
         let first_at_result = has_rag_results.in_json.len();
         let (mut messages, context_produced) = run_at_commands_locally(
@@ -622,8 +626,19 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         crate::privacy::filename_filter::check_messages_with_policy(
             &gcx, &filename_policy, &at_results, &model_record.base.id,
         )?;
-        messages.extend(review_context);
-        (messages, context_produced)
+        if let Some(mut base) = append_base {
+            let results = &mut has_rag_results.in_json;
+            let mut tail = results.split_off(first_at_result);
+            tail.retain(|value| matches!(value["role"].as_str(), Some("context_file" | "plain_text")));
+            for value in &tail {
+                base.push(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
+            }
+            results.extend(tail);
+            (base, context_produced)
+        } else {
+            messages.extend(review_context);
+            (messages, context_produced)
+        }
     } else {
         (messages, false)
     };
@@ -672,12 +687,13 @@ pub(super) async fn prepare_chat_passthrough_with_model(
                 || prefix.tools_canonical.as_ref().and_then(Value::as_array)
                     == Some(&canonical_tools.tools))
     });
-    let previous_response_id = if matching_frozen_prefix.is_none()
-        && (options.code_mode
-            || options
-                .frozen_request_prefix
-                .as_ref()
-                .is_some_and(|prefix| prefix.code_mode))
+    let previous_response_id = if options.append_only_history
+        || (matching_frozen_prefix.is_none()
+            && (options.code_mode
+                || options
+                    .frozen_request_prefix
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.code_mode)))
     {
         None
     } else {
@@ -713,11 +729,18 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let linearized_msgs = apply_summarization_linearize(messages)?;
 
     // 7.5. History validation and fixing
-    let limited_msgs = fix_and_limit_messages_history(&linearized_msgs, sampling_parameters)?;
+    let limited_msgs = if options.append_only_history {
+        validate_chat_history(&linearized_msgs)?
+    } else {
+        fix_and_limit_messages_history(&linearized_msgs, sampling_parameters)?
+    };
 
     // 8. Strip thinking blocks if thinking is disabled
-    let mut limited_adapted_msgs =
-        strip_thinking_blocks_if_disabled(limited_msgs, sampling_parameters, model_record);
+    let mut limited_adapted_msgs = if options.append_only_history {
+        limited_msgs
+    } else {
+        strip_thinking_blocks_if_disabled(limited_msgs, sampling_parameters, model_record)
+    };
     limited_adapted_msgs = replace_images_for_text_only_model(limited_adapted_msgs, model_record);
 
     // OpenAI Responses API stateful multi-turn: when we chain with previous_response_id,
@@ -779,6 +802,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         .with_cache_control(options.cache_control);
 
     llm_request.native_web_search_enabled = native_web_search_enabled;
+    llm_request.append_only_history = options.append_only_history;
 
     if !companion && model_record.base.wire_format == WireFormat::OpenaiResponses {
         llm_request = llm_request.with_previous_response_id(previous_response_id);

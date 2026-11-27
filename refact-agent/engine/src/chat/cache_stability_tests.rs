@@ -368,6 +368,59 @@ fn cache_tool() -> Value {
 }
 
 #[tokio::test]
+async fn question_answer_appends_to_serialized_history_after_reload() {
+    use crate::chat::cache_diagnostics::check_sent_history;
+    use crate::llm::adapters::openai_responses::OpenAiResponsesAdapter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+    let call: ChatMessage = serde_json::from_value(json!({
+        "role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_1", "type": "function", "function": {
+                "name": "ask_questions", "arguments": "{}"
+            }
+        }]
+    })).unwrap();
+    let messages = vec![system("Be concise"), user("Ask before proceeding"), call,
+        tool(r#"{"type":"ask_questions","tool_call_id":"call_1"}"#)];
+    for wire in [WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
+        let render = |messages| {
+            let mut req = LlmRequest::new("test/question".into(), messages)
+                .with_cache_control(CacheControl::Ephemeral);
+            req.append_only_history = true;
+            match wire {
+                WireFormat::OpenaiResponses => OpenAiResponsesAdapter
+                    .build_http(&req, &openai_settings("test/question")).unwrap().body,
+                _ => claude_body(&req, "test/question"),
+            }
+        };
+        let route = wire.to_string();
+        let first = render(messages.clone());
+        let history = check_sent_history(route.clone(), &first, wire, None).unwrap();
+        let thread = ThreadParams {
+            model: "test/question".into(),
+            mode: "agent".into(),
+            sent_provider_history: Some(history.clone()),
+            ..Default::default()
+        };
+        save_trajectory_snapshot(gcx.clone(), TrajectorySnapshot::from_thread_parts(
+            route.clone(), &thread, messages.clone(), "2026-05-29T00:00:00Z".into(), 1,
+        )).await.unwrap();
+        let loaded = load_trajectory_for_chat(gcx.clone(), &route).await.unwrap();
+        assert_eq!(loaded.thread.sent_provider_history.as_ref(), Some(&history));
+        let mut resumed = loaded.messages;
+        resumed.push(user(r#"{"type":"ask_questions_answer","tool_call_id":"call_1","answers":[{"id":"proceed","disposition":"skipped"}]}"#));
+        let next = render(resumed.clone());
+        let after = check_sent_history(route.clone(), &next, wire, Some(&history)).unwrap();
+        assert_eq!(after.len, history.len + 1);
+        assert!(next.to_string().contains("ask_questions_answer"));
+        resumed.insert(1, user("Unexpected retrospective insertion"));
+        assert!(check_sent_history(route, &render(resumed), wire, Some(&history)).is_err());
+    }
+}
+
+#[tokio::test]
 async fn cache_stability_reasoning_toggle_preserves_prefix_and_strips_stale_thinking() {
     let model_id = "test/reasoning-openai";
     let frozen_tools = json!([cache_tool()]);

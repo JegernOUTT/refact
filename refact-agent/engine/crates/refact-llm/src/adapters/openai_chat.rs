@@ -124,7 +124,7 @@ impl LlmWireAdapter for OpenAiChatAdapter {
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
         let litellm = is_litellm(settings);
-        let mut messages = convert_messages_to_openai(&req.messages, litellm);
+        let mut messages = convert_messages_to_openai(&req.messages, litellm, req.append_only_history);
 
         // OpenRouter Anthropic targets use provider automatic caching via the top-level field only.
         let use_top_level_cache_control = matches!(req.cache_control, CacheControl::Ephemeral)
@@ -458,6 +458,7 @@ fn nonempty_thinking_blocks(value: &Value) -> Option<&Vec<Value>> {
 fn convert_messages_to_openai(
     messages: &[refact_core::chat_types::ChatMessage],
     is_litellm: bool,
+    append_only: bool,
 ) -> Vec<Value> {
     use super::render_extra::{
         append_text_to_tool_json, is_context_role, is_event_role, is_goal_role, is_plan_role,
@@ -500,7 +501,9 @@ fn convert_messages_to_openai(
             let Some(text) = text else {
                 continue;
             };
-            if is_context_role(&msg.role) && !pending_user_content.is_empty() {
+            if append_only {
+                result.push(json!({"role": "user", "content": text}));
+            } else if is_context_role(&msg.role) && !pending_user_content.is_empty() {
                 pending_user_content.push(json!({"type": "text", "text": text}));
             } else if is_context_role(&msg.role) {
                 // Fold into the matching tool result by tool_call_id when possible
@@ -668,6 +671,12 @@ fn convert_messages_to_openai(
                     }));
                 }
             }
+        }
+        if append_only && !pending_user_content.is_empty() {
+            result.push(json!({
+                "role": "user",
+                "content": std::mem::take(&mut pending_user_content),
+            }));
         }
     }
 
@@ -995,7 +1004,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let converted = convert_messages_to_openai(&messages, false);
+        let converted = convert_messages_to_openai(&messages, false, false);
         let serialized = json!({"messages": converted}).to_string();
 
         assert_eq!(serialized.matches("<goal mode=").count(), 1);
@@ -1480,7 +1489,7 @@ mod tests {
             },
         ];
 
-        let converted = convert_messages_to_openai(&messages, false);
+        let converted = convert_messages_to_openai(&messages, false, false);
 
         // Should have 3 messages: user, assistant (with only regular tool call), tool result (only regular)
         assert_eq!(converted.len(), 3);
@@ -1734,7 +1743,7 @@ mod edit_projection_wire_tests {
             {"role":"assistant", "content":"answer"}
         ]))
         .unwrap();
-        let wire = json!(convert_messages_to_openai(&messages, false)).to_string();
+        let wire = json!(convert_messages_to_openai(&messages, false, false)).to_string();
         assert!(wire.contains("question"));
         assert!(wire.contains("answer"));
         assert!(!wire.contains("sensitive diagnostic"));
@@ -1765,7 +1774,7 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_messages_to_openai(&messages, false))
+            let wire = serde_json::to_value(convert_messages_to_openai(&messages, false, false))
                 .unwrap()
                 .to_string();
             assert!(wire.contains(expected), "{wire}");

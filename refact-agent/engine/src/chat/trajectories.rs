@@ -2981,6 +2981,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "frequency_penalty"
             | "max_tokens"
             | "previous_response_id"
+            | "sent_provider_history"
             | "parallel_tool_calls"
             | "active_skill"
             | "auto_enrichment_enabled"
@@ -3943,6 +3944,12 @@ async fn load_trajectory_candidate_with_delivery_view(
         parallel_tool_calls: t.get("parallel_tool_calls").and_then(|v| v.as_bool()),
 
         previous_response_id,
+        sent_provider_history: if transition_prefix_repaired {
+            None
+        } else {
+            t.get("sent_provider_history")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+        },
 
         browser_meta: t
             .get("browser_meta")
@@ -4495,6 +4502,7 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
         max_tokens: None,
         parallel_tool_calls: None,
         previous_response_id: None,
+        sent_provider_history: None,
         active_skill: None,
         buddy_meta: None,
         auto_compact_enabled: None,
@@ -4587,6 +4595,7 @@ pub async fn save_trajectory_as_checked(
         max_tokens: thread.max_tokens,
         parallel_tool_calls: thread.parallel_tool_calls,
         previous_response_id: thread.previous_response_id.clone(),
+        sent_provider_history: thread.sent_provider_history.clone(),
         active_skill: thread.active_skill.clone(),
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
@@ -4985,6 +4994,9 @@ fn trajectory_value_from_snapshot(
     }
     if let Some(ref prev) = snapshot.previous_response_id {
         trajectory["previous_response_id"] = serde_json::Value::String(prev.clone());
+    }
+    if let Some(ref history) = snapshot.sent_provider_history {
+        trajectory["sent_provider_history"] = json!(history);
     }
     if let Some(parallel) = snapshot.parallel_tool_calls {
         trajectory["parallel_tool_calls"] = json!(parallel);
@@ -6315,6 +6327,7 @@ pub(crate) async fn persist_loaded_trajectory_repair_raw(
     }
 
     trajectory_object.remove("previous_response_id");
+    trajectory_object.remove("sent_provider_history");
     trajectory_object.remove("claude_code_identity");
     match &repair.frozen_request_prefix {
         Some(frozen_request_prefix) => {
@@ -13258,6 +13271,7 @@ mod tests {
             max_tokens: None,
             parallel_tool_calls: None,
             previous_response_id: None,
+            sent_provider_history: None,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
@@ -19140,6 +19154,7 @@ mod tests {
                 link_type: Some("subagent".to_string()),
                 root_chat_id: Some("root-chat-id".to_string()),
                 previous_response_id: None,
+                sent_provider_history: None,
                 browser_meta: None,
                 active_skill: None,
                 auto_enrichment_enabled: None,
@@ -20233,6 +20248,7 @@ mod tests {
             max_tokens: None,
             parallel_tool_calls: None,
             previous_response_id: None,
+            sent_provider_history: None,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,

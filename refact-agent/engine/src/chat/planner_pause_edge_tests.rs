@@ -172,7 +172,7 @@ async fn parked_fixture(needs_confirmation: bool) -> (Fixture, Arc<AtomicUsize>,
 #[tokio::test]
 async fn queued_abort_on_paused_agent_cancels_parked_batch() {
     let (f, calls, _) = parked_fixture(false).await;
-    let running = {
+    let (running, original_messages) = {
         let mut session = f.agent.lock().await;
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert_eq!(
@@ -186,7 +186,10 @@ async fn queued_abort_on_paused_agent_cancels_parked_batch() {
             EnqueueCommandOutcome::Accepted
         );
         assert!(!session.abort_flag.load(Ordering::SeqCst));
-        session.queue_processor_running.clone()
+        (
+            session.queue_processor_running.clone(),
+            serde_json::to_value(&session.messages).unwrap(),
+        )
     };
     let worker = tokio::spawn(crate::chat::process_command_queue(
         f.app.clone(),
@@ -244,10 +247,27 @@ async fn queued_abort_on_paused_agent_cancels_parked_batch() {
     );
     let session = f.agent.lock().await;
     assert!(!session.planner_pause_pending_tools);
-    assert!(session.messages.iter().all(|message| message
-        .tool_calls
-        .as_ref()
-        .is_none_or(|calls| calls.iter().all(|call| call.id != "parked-tool"))));
+    let original_len = original_messages.as_array().unwrap().len();
+    assert_eq!(
+        serde_json::to_value(&session.messages[..original_len]).unwrap(),
+        original_messages,
+        "abort or resume changed the parked assistant call"
+    );
+    let results: Vec<_> = session
+        .messages
+        .iter()
+        .filter(|message| message.tool_call_id == "parked-tool")
+        .collect();
+    let [result] = results.as_slice() else {
+        panic!("expected one cancellation result for parked-tool after resume");
+    };
+    assert_eq!(result.role, "tool");
+    assert_eq!(result.tool_failed, Some(true));
+    assert_eq!(
+        result.content.content_text_only(),
+        "Tool call cancelled by interruption."
+    );
+    assert!(!session.has_pending_tool_result_window());
 }
 
 #[tokio::test]

@@ -1338,6 +1338,7 @@ fn commit_report(
     }
     session.touch();
     session.thread.previous_response_id = None;
+    session.thread.sent_provider_history = None;
     session.thread.frozen_request_prefix = None;
     session.thread.claude_code_identity = None;
     session.openai_codex_websocket = Default::default();

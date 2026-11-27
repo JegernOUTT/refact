@@ -69,7 +69,7 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         insert_extra_headers(&mut headers, &settings.extra_headers);
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
-        let (input, instructions) = convert_to_responses_format(&req.messages);
+        let (input, instructions) = convert_to_responses_format(&req.messages, req.append_only_history);
         let mut body = json!({
             "model": settings.model_name,
             "stream": req.stream,
@@ -744,6 +744,7 @@ impl OpenAiResponsesAdapter {
 
 fn convert_to_responses_format(
     messages: &[refact_core::chat_types::ChatMessage],
+    append_only: bool,
 ) -> (Value, Option<String>) {
     use super::render_extra::{
         is_context_role, is_event_role, is_goal_role, is_plan_role, render_context_message,
@@ -805,7 +806,12 @@ fn convert_to_responses_format(
                 let Some(text) = text else {
                     continue;
                 };
-                if is_context_role(role) {
+                if append_only {
+                    input_messages.push(json!({
+                        "type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    }));
+                } else if is_context_role(role) {
                     // Fold into the matching function_call_output by call_id when possible
                     // so the model receives file content as part of the correct tool output.
                     // Fall back to the last function_call_output if tool_call_id is absent.
@@ -899,6 +905,12 @@ fn convert_to_responses_format(
                             pending_user_content.push(json!({
                                 "type": "input_image",
                                 "image_url": format!("data:{};base64,{}", el.m_type, el.m_content)
+                            }));
+                        }
+                        if append_only && !pending_user_content.is_empty() {
+                            input_messages.push(json!({
+                                "type": "message", "role": "user",
+                                "content": std::mem::take(&mut pending_user_content),
                             }));
                         }
                     }
@@ -1422,7 +1434,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages);
+        let (input, instructions) = convert_to_responses_format(&messages, false);
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
         assert!(instructions.is_none());
@@ -1442,7 +1454,7 @@ mod tests {
             ChatMessage::new("user".to_string(), "third user".to_string()),
         ];
 
-        let (input, instructions) = convert_to_responses_format(&messages);
+        let (input, instructions) = convert_to_responses_format(&messages, false);
         let input = input.as_array().unwrap();
         let serialized = json!({"input": input, "instructions": instructions}).to_string();
 
@@ -1746,7 +1758,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages);
+        let (input, _) = convert_to_responses_format(&messages, false);
         let input_arr = input.as_array().unwrap();
 
         assert_eq!(input_arr.len(), 3);
@@ -1928,7 +1940,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages);
+        let (input, _) = convert_to_responses_format(&messages, false);
         let items = input.as_array().unwrap();
 
         // Should be: user message, reasoning item, function_call, function_call_output
@@ -1970,7 +1982,7 @@ mod tests {
             },
         ];
 
-        let (input, _) = convert_to_responses_format(&messages);
+        let (input, _) = convert_to_responses_format(&messages, false);
         let items = input.as_array().unwrap();
 
         // Should only have user message + assistant message, no thinking blocks
@@ -2219,7 +2231,7 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_to_responses_format(&messages))
+            let wire = serde_json::to_value(convert_to_responses_format(&messages, false))
                 .unwrap()
                 .to_string();
             assert!(wire.contains(expected), "{wire}");

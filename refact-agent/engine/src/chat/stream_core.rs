@@ -2590,6 +2590,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                     &params.model_rec,
                 ),
                 filename: None,
+                sent_history: None,
             }
         }
     };
@@ -3023,6 +3024,7 @@ struct RequestFence {
     published_provider: Option<PublishedProvider>,
     oauth_epoch: Option<u64>,
     filename: Option<Arc<FilenameDispatch>>,
+    sent_history: Option<Arc<super::cache_diagnostics::PreparedSentHistory>>,
 }
 
 pub(super) type FilenameAudit = (
@@ -3191,6 +3193,15 @@ async fn admit_model_send(
         if let (Some(fence), Some(registry)) = (&fence, &registry) {
             fence.verify_locked(registry)?;
             fence.verify_filename(session.as_deref_mut().or(unscoped_history.as_deref_mut()))?;
+            if let Some(history) = &fence.sent_history {
+                let live = session.as_deref_mut().or(unscoped_history.as_deref_mut())
+                    .ok_or(ABORT_ERROR_MESSAGE)?;
+                let checkpoint = history.checkpoint(live.thread.sent_provider_history.as_ref())?;
+                if live.thread.sent_provider_history.as_ref() != Some(checkpoint) {
+                    live.thread.sent_provider_history = Some(checkpoint.clone());
+                    live.mark_persisted_runtime_changed();
+                }
+            }
         }
         if let (Some(scope), Some(session)) = (&scope, session.as_deref_mut()) {
             if let (Some(handoff), Some(fence)) = (&handoff, &fence) {
@@ -3384,7 +3395,7 @@ async fn prepare_owned_llm_stream_request(
     let chat_id = params.chat_id.clone();
     let gcx = app.gcx.clone();
     let model = params.model_rec.clone();
-    let (mut http_parts, http_body, estimated_wire_size, adapter_settings, filename) = tokio::select! {
+    let (mut http_parts, http_body, estimated_wire_size, adapter_settings, filename, sent_history) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
@@ -3409,6 +3420,19 @@ async fn prepare_owned_llm_stream_request(
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?
             };
             check_wire_cancellation(cancellation)?;
+            let sent_history = if request.append_only_history && history_session.is_some() {
+                let route = super::cache_diagnostics::sent_history_route(
+                    &model_id, &model.name, wire_format, &http_parts.url,
+                );
+                let prepared = super::cache_diagnostics::prepare_sent_history(
+                    route, &http_parts.body, wire_format,
+                    || check_wire_cancellation(cancellation).map_err(String::from),
+                )?;
+                Some(Arc::new(prepared))
+            } else {
+                None
+            };
+            check_wire_cancellation(cancellation)?;
             crate::chat::cache_diagnostics::log_provider_request_hashes(
                 chat_id.as_deref(), &model_id, &http_parts.body,
             );
@@ -3422,7 +3446,7 @@ async fn prepare_owned_llm_stream_request(
                 model: model.id,
                 history_session,
             };
-            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings, filename))
+            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings, filename, sent_history))
         }) => prepared?,
     };
     let fence = RequestFence {
@@ -3434,6 +3458,7 @@ async fn prepare_owned_llm_stream_request(
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
         filename: Some(Arc::new(filename)),
+        sent_history,
     };
     let mut snapshot_for_commit = None;
 
@@ -4562,6 +4587,62 @@ mod tests {
     };
     use refact_privacy::{Attribution, FileRecord, PolicyLoad, PrivacyPolicy, PrivacyRecord};
     use refact_privacy::{ShellBehavior, SubagentPolicy, Zone};
+
+    #[tokio::test]
+    async fn sent_history_admission_checks_the_live_reloaded_prefix() {
+        let app = app_with_privacy_policy(privacy_policy("history-fixture")).await;
+        let model = model_record("history-fixture");
+        let params = controlled_params(&model, None, None);
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new("history-fixture".into())));
+        let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(&session));
+        let prepare = |contents: &[&str]| {
+            let mut request = LlmRequest::new(
+                model.id.clone(),
+                contents
+                    .iter()
+                    .map(|s| ChatMessage::new("user".into(), (*s).into()))
+                    .collect(),
+            );
+            request.append_only_history = true;
+            prepare_owned_llm_stream_request(
+                &app, &params, request, false, None, Some(audit.clone()),
+            )
+        };
+        let initial = prepare(&["sent"]).await.unwrap().unwrap();
+        let appended = prepare(&["sent", "appended"]).await.unwrap().unwrap();
+        let mutated = prepare(&["changed", "appended"]).await.unwrap().unwrap();
+        assert!(session.lock().await.thread.sent_provider_history.is_none());
+
+        REQUEST_FENCE
+            .scope(initial.fence.clone(), admit_model_send(None, None))
+            .await
+            .unwrap();
+        {
+            let mut live = session.lock().await;
+            let checkpoint = live.thread.sent_provider_history.take().unwrap();
+            assert_eq!(checkpoint.len, 1);
+            let saved = serde_json::to_vec(&checkpoint).unwrap();
+            live.thread.sent_provider_history = Some(serde_json::from_slice(&saved).unwrap());
+        }
+        REQUEST_FENCE
+            .scope(appended.fence, admit_model_send(None, None))
+            .await
+            .unwrap();
+        let admitted = session.lock().await.thread.sent_provider_history.clone().unwrap();
+        assert_eq!(admitted.len, 2);
+
+        for stale in [initial, mutated] {
+            let error = REQUEST_FENCE
+                .scope(stale.fence, admit_model_send(None, None))
+                .await
+                .unwrap_err();
+            assert!(error.contains("changed already-sent provider history"), "{error}");
+            assert_eq!(
+                session.lock().await.thread.sent_provider_history.as_ref(),
+                Some(&admitted),
+            );
+        }
+    }
 
     #[tokio::test]
     async fn oauth_registry_validation_precedes_wire_preparation() {

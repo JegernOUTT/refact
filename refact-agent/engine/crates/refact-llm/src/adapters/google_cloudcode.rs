@@ -48,7 +48,7 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         }
         insert_extra_headers(&mut headers, &extra_headers);
 
-        let (system, contents) = convert_messages(&req.messages);
+        let (system, contents) = convert_history(&req.messages, req.append_only_history);
         let mut inner = Map::new();
         inner.insert("contents".to_string(), Value::Array(contents));
         if !system.is_empty() {
@@ -400,7 +400,12 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
     }
 }
 
+#[cfg(test)]
 fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    convert_history(messages, false)
+}
+
+fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<Value>) {
     let mut systems = Vec::new();
     let mut contents = Vec::new();
     let mut call_names = HashMap::new();
@@ -506,7 +511,14 @@ fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
         if parts.is_empty() {
             continue;
         }
-        push_merged_content(&mut contents, role, parts);
+        let continues_tool_batch = matches!(message.role.as_str(), "tool" | "diff")
+            && contents.last().and_then(|item: &Value| item["parts"].as_array())
+                .is_some_and(|previous| previous.iter().all(|part| part.get("functionResponse").is_some()));
+        if !append_only || continues_tool_batch {
+            push_merged_content(&mut contents, role, parts);
+        } else {
+            contents.push(json!({"role": role, "parts": parts}));
+        }
     }
 
     (systems.join("\n\n"), contents)
