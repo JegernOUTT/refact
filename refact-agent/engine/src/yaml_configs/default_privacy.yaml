@@ -10,14 +10,13 @@
 # Destinations are provider ids, MCP server names, and subagent model providers.
 
 privacy_rules:
+  enabled: false
   blocked:
-    - "secrets.yaml"                  # This is the real ~/.config/refact/secrets.yaml; models must not read its passwords.
+    - "secrets.yaml"                  # Example filename rule when the filter is enabled.
 
   # Zones are the current per-destination policy. Project `.refact/privacy.yaml` files may add
-  # patterns, but can only remove destinations or make shell handling stricter.
+  # patterns, but can only remove destinations.
   # send_to: [] denies every destination. send_to: ["*"] allows all current and future destinations.
-  # on_shell_read is withhold, ask, or deny when syscall observation sees a guarded read.
-  # If observation is unavailable, commands stay fail-open and heuristic attribution can miss indirect reads.
   # zones:
   #   - name: secrets
   #     patterns:
@@ -25,13 +24,11 @@ privacy_rules:
   #       - ".env*"
   #       - "*.pem"
   #     send_to: []
-  #     on_shell_read: deny
   #   - name: normal
   #     patterns:
   #       - "*"
   #     send_to:
   #       - "*"
-  #     on_shell_read: withhold
   #
   # Subagent reports declassify by default. Set false to preserve the union of subchat records
   # so the parent model's destination check independently authorizes the returned report.

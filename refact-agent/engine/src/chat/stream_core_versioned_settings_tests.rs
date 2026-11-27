@@ -300,15 +300,6 @@ async fn assert_http_refuses_at_handoff(change: AuthorityChange, expected_reason
     .await
     .unwrap();
     match change {
-        AuthorityChange::PrivacyIdentity
-        | AuthorityChange::PrivacyEpoch
-        | AuthorityChange::AllowedDestinationRemoved => {
-            assert_eq!(
-                error.message,
-                refact_privacy::gate::PRIVACY_CONTEXT_CHANGED,
-                "{change:?}"
-            );
-        }
         AuthorityChange::ClosedSession => assert_eq!(error.message, ABORT_ERROR_MESSAGE),
         _ => assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED, "{change:?}"),
     }
@@ -372,13 +363,45 @@ async fn http_transport_refuses_changed_cap_value_or_pending_at_handoff() {
 }
 
 #[tokio::test]
-async fn http_transport_refuses_changed_privacy_evidence_after_preparation() {
+async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
     for change in [
         AuthorityChange::PrivacyIdentity,
         AuthorityChange::PrivacyEpoch,
         AuthorityChange::AllowedDestinationRemoved,
     ] {
-        assert_http_refuses_at_handoff(change, None).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, params, scope, mut count) = http_fixture(&listener, "versioned-http", true).await;
+        let mut prepared = with_provider_scope(
+            Some(scope.clone()),
+            prepare_llm_stream_request(&app, &params, None, None),
+        ).await.unwrap().unwrap();
+        change.apply(&app, &scope, &params.model_rec, &listener).await;
+        let send = with_provider_scope(
+            Some(scope.clone()),
+            send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+        );
+        if matches!(change, AuthorityChange::AllowedDestinationRemoved) {
+            let error = tokio::time::timeout(DEADLINE, async {
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => panic!("tightened filename rules allowed provider I/O"),
+                    result = send => result.err().expect("filename policy must refuse the send"),
+                }
+            }).await.unwrap();
+            assert!(error.message.starts_with("Filename privacy rules do not allow"), "{error}");
+            assert_not_dispatched(&scope, &mut count, &listener);
+            continue;
+        }
+        let (result, ()) = tokio::time::timeout(DEADLINE, async {
+            tokio::join!(send, async {
+                let (mut socket, request) = read_request(&listener).await;
+                assert!(request.contains("guarded"));
+                assert_eq!(count.try_recv(), Ok(()));
+                reply(&mut socket, "200 OK", SSE, COMPLETED).await;
+            })
+        }).await.unwrap();
+        assert!(result.is_ok(), "{change:?}");
+        assert!(scope.admitted.load(Ordering::Acquire));
     }
 }
 
@@ -476,7 +499,7 @@ async fn stop_before_handoff_never_runs_credential_or_reaches_wire() {
     let mut collector = ReplayCollector::default();
     let stream = with_provider_scope(
         Some(scope.clone()),
-        run_llm_stream_with_prepare_started(app, params, &mut collector, None, Some(progress)),
+        run_llm_stream_with_prepare_started(app, params, &mut collector, None, Some(progress), None),
     );
     tokio::pin!(stream);
     assert!(futures::poll!(&mut stream).is_pending());
@@ -657,7 +680,6 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
         REQUEST_FENCE.scope(
             prepared.fence.clone(),
             send_claude_cloud_request_with_progress(
-                &app,
                 &params,
                 &prepared,
                 &config,
@@ -670,7 +692,9 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
     assert_not_dispatched(&scope, &mut count, &listener);
     if let Some(change) = change {
         change.apply(&app, &scope, &model, &listener).await;
-        drop(parked);
+    }
+    drop(parked);
+    if let Some(change) = change.filter(|change| !matches!(change, AuthorityChange::PrivacyIdentity)) {
         let result = tokio::time::timeout(DEADLINE, async {
             tokio::select! {
                 biased;
@@ -681,19 +705,12 @@ async fn exercise_cloud_boundary(change: Option<AuthorityChange>) {
         .await
         .unwrap();
         let error = result.unwrap_err();
-        let expected = match change {
-            AuthorityChange::PrivacyIdentity
-            | AuthorityChange::PrivacyEpoch
-            | AuthorityChange::AllowedDestinationRemoved => {
-                refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
-            }
-            _ => SETTINGS_DISPATCH_REFUSED,
-        };
-        assert_eq!(error, expected, "{change:?}");
+        assert_eq!(error, SETTINGS_DISPATCH_REFUSED, "{change:?}");
         assert_not_dispatched(&scope, &mut count, &listener);
     } else {
-        apply_benign_settings(&mut *scope.session.lock().await);
-        drop(parked);
+        if change.is_none() {
+            apply_benign_settings(&mut *scope.session.lock().await);
+        }
         let (result, ()) = tokio::time::timeout(DEADLINE, async {
             tokio::join!(send, async {
                 let (mut socket, request) = read_request(&listener).await;
@@ -723,7 +740,7 @@ async fn cloud_transport_rechecks_pin_after_credential_preparation() {
 
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn cloud_transport_rechecks_privacy_after_credential_preparation() {
+async fn cloud_transport_sends_after_privacy_drift_during_credential_preparation() {
     exercise_cloud_boundary(Some(AuthorityChange::PrivacyIdentity)).await;
 }
 
@@ -770,10 +787,10 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
                 None,
                 &mut collector,
                 &mut partial_output_emitted,
-                Some(prepared.fence.as_ref().unwrap().privacy.clone()),
             ),
         ),
     );
+    let refuses = matches!(change, Some(AuthorityChange::ExternalReload | AuthorityChange::CapsGeneration | AuthorityChange::CompressionIntent));
     let peer = async {
         let completed = r#"{"type":"response.completed","response":{"id":"response_1","status":"completed","output":[]}}"#;
         let (tcp, _) = listener.accept().await.unwrap();
@@ -799,7 +816,7 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
         }
         drop(live);
         let first = ws.next().await;
-        if change.is_some() {
+        if refuses {
             assert!(!matches!(first, Some(Ok(frame)) if frame.is_text() || frame.is_binary()));
             assert_eq!(count.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         } else {
@@ -819,19 +836,14 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
     let (outcome, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(worker, peer) })
         .await
         .unwrap();
-    if change.is_some() {
-        let expected = if matches!(change, Some(AuthorityChange::PrivacyEpoch)) {
-            refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
-        } else {
-            SETTINGS_DISPATCH_REFUSED
-        };
-        assert_eq!(outcome.err().unwrap(), expected);
+    if refuses {
+        assert_eq!(outcome.err().unwrap(), SETTINGS_DISPATCH_REFUSED);
         assert!(!scope.admitted.load(Ordering::Acquire));
     } else {
         assert!(outcome.is_ok());
         assert!(scope.admitted.load(Ordering::Acquire));
     }
-    if change.is_some() {
+    if refuses {
         assert!(!partial_output_emitted);
     }
     assert!(listener.accept().now_or_never().is_none());
@@ -850,7 +862,7 @@ async fn ws_admits_before_the_first_generating_frame() {
 }
 
 #[tokio::test]
-async fn ws_worker_rechecks_privacy_after_upgrade_before_prewarm() {
+async fn ws_worker_sends_after_privacy_drift_during_upgrade() {
     exercise_ws_prewarm(Some(AuthorityChange::PrivacyEpoch)).await;
 }
 
@@ -955,7 +967,7 @@ async fn scoped_header_timeout_reports_unknown_delivery_without_resending() {
 }
 
 #[tokio::test]
-async fn privacy_change_while_admission_waits_releases_no_count_and_sends_no_frame() {
+async fn privacy_change_while_admission_waits_does_not_block_generation_or_count() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (app, mut params, scope, wake) =
         http_fixture(&listener, "versioned-held-admission", false).await;
@@ -985,28 +997,30 @@ async fn privacy_change_while_admission_waits_releases_no_count_and_sends_no_fra
     crate::privacy::classification_cache::invalidate(&app.gcx);
     drop(live);
 
-    let error = tokio::time::timeout(DEADLINE, &mut send)
-        .await
-        .expect("admission settles")
-        .err()
-        .expect("the old privacy stamp cannot dispatch");
-    assert_eq!(error, refact_privacy::gate::PRIVACY_CONTEXT_CHANGED);
-    assert!(!scope.admitted.load(Ordering::Acquire));
-    let count_start = scope.count_start.as_ref().unwrap();
-    assert!(
-        count_start.lock().unwrap().is_some(),
-        "count wake was not released"
-    );
-    count_start.lock().unwrap().take();
-    assert!(tokio::time::timeout(DEADLINE, count)
-        .await
-        .unwrap()
-        .unwrap()
-        .is_none());
-    assert!(
-        listener.accept().now_or_never().is_none(),
-        "no generation or count request"
-    );
+    let peer = async {
+        let serve = |mut socket, request: String| async move {
+            if request.starts_with("POST /v1/messages/count_tokens ") {
+                reply(&mut socket, "200 OK", "Content-Type: application/json\r\n", r#"{"input_tokens":42}"#).await;
+                true
+            } else {
+                assert!(request.starts_with("POST /v1/messages "));
+                reply(&mut socket, "200 OK", "", "").await;
+                false
+            }
+        };
+        let (first, first_request) = read_request(&listener).await;
+        let first_was_count = serve(first, first_request).await;
+        let (second, second_request) = read_request(&listener).await;
+        let second_was_count = serve(second, second_request).await;
+        assert_ne!(first_was_count, second_was_count);
+    };
+    let (result, count, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(send, count, peer)
+    }).await.unwrap();
+    assert!(result.is_ok());
+    assert_eq!(count.unwrap().unwrap().usage.prompt_tokens, 42);
+    assert!(scope.admitted.load(Ordering::Acquire));
+    assert!(listener.accept().now_or_never().is_none());
 }
 
 async fn configure_count_fixture(
@@ -1039,6 +1053,7 @@ fn spawn_scoped_count(
             handoff: handoff.clone(),
         }),
         params.abort_flag.clone().unwrap(),
+        None,
     )
     .expect("fixture selects the external counter")
 }
@@ -1082,8 +1097,9 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
             .unwrap();
         assert_eq!(result.is_ok(), stopped);
         assert!(scope.admitted.load(Ordering::Acquire));
+        let mut session = scope.session.lock().await;
         if stopped {
-            assert!(handoff.verify().is_ok(), "only Stop invalidates this count");
+            assert!(handoff.verify(&mut session).is_ok(), "only Stop invalidates this count");
             params
                 .abort_flag
                 .as_ref()
@@ -1091,10 +1107,11 @@ async fn admitted_wake_cannot_authorize_count_after_auth_retry_boundary_or_stop(
                 .store(true, Ordering::Release);
         } else {
             assert!(
-                handoff.verify().is_err(),
+                handoff.verify(&mut session).is_err(),
                 "a rejection revokes the old count authority"
             );
         }
+        drop(session);
         let count = spawn_scoped_count(&app, &params, &scope, wake, &handoff);
         assert!(tokio::time::timeout(DEADLINE, count)
             .await

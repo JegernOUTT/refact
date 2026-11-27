@@ -184,7 +184,7 @@ pub(crate) fn attach_output(
     );
 }
 
-pub(crate) fn output_withheld(message: &ChatMessage) -> bool {
+fn output_withheld(message: &ChatMessage) -> bool {
     message
         .extra
         .get("privacy_shell")
@@ -356,21 +356,6 @@ impl Tool for ToolProcessStart {
         };
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let destination = crate::privacy::records::provider_destination(&current_model);
-        let observe_reason = crate::privacy::records::shell_observation_reason_for_session(
-            &gcx,
-            &destination,
-            &derived_privacy_zones,
-        );
-        let observe = observe_reason.needed();
-        tracing::debug!(
-            "process observation {} for destination {}: {} blocked patterns, {} zones excluding \
-             it, {} derived labels",
-            if observe { "on" } else { "off" },
-            destination.id.0,
-            observe_reason.blocked_patterns,
-            observe_reason.guarded_zones,
-            observe_reason.derived_labels
-        );
         let checkout = command_checkout::resolve(&ccx, args).await?;
         let parsed = parse_start_args(
             gcx.clone(),
@@ -461,7 +446,6 @@ impl Tool for ToolProcessStart {
             .with_transcript_limit(PROCESS_TRANSCRIPT_MAX_BYTES)
             .with_short_description(short_description)
             .with_tty(tty)
-            .with_observe(observe)
             .with_push(parsed.push)
             .with_chat_spawn_notification();
         if tty {
@@ -530,31 +514,12 @@ impl Tool for ToolProcessStart {
             Some(extra),
             tool_failed_for_status(&result.snapshot.status),
         );
-        if observe {
-            let observation = process_observation_status(
-                exec_registry.as_ref(),
-                &result.snapshot.meta.process_id,
-                false,
-            )
-            .await
-            .unwrap_or(result.observation);
-            apply_process_privacy(
-                &gcx,
-                &result.snapshot,
-                &destination,
-                observation,
-                &derived_privacy_zones,
-                &mut result_message,
-            )
-            .await?;
-        }
-        let withheld = output_withheld(&result_message);
         attach_output(
             &mut result_message.extra,
             ProcessStartOutput {
                 process_id: result.snapshot.meta.process_id.as_str().into(),
                 status: status_label(&result.snapshot.status).into(),
-                next_seq: (!withheld).then_some(read.next_seq),
+                next_seq: Some(read.next_seq),
             },
         );
         Ok((false, vec![ContextEnum::ChatMessage(result_message)]))
@@ -4484,18 +4449,13 @@ mod tests {
         assert_eq!(completed.meta.process_id, id);
         assert_eq!(completed.meta.cwd, request.cwd);
         assert_eq!(completed.meta.cwd, Some(fixture.root.clone()));
-        if let Some(reader) = fixture
+        assert!(fixture
             .app
             .runtime
             .exec_registry
             .observation_reader(&id)
             .await
-        {
-            assert!(!matches!(
-                reader.wait_status().await,
-                refact_exec::ObservationStatus::Pending(_)
-            ));
-        }
+            .is_none());
         let mut read = ToolProcessRead {
             config_path: String::new(),
         };

@@ -238,7 +238,7 @@ describe("PrivacySettingsSection", () => {
     });
   });
 
-  it("defers zone name and pattern edits until Save changes is clicked", async () => {
+  it("keeps zone edits staged when the global filename switch is saved", async () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
@@ -259,13 +259,28 @@ describe("PrivacySettingsSection", () => {
 
     expect(savedPolicies).toHaveLength(0);
 
+    const filenameSwitch = screen.getByRole("switch", {
+      name: "Filter files by name or path",
+    });
+    expect(filenameSwitch).toBeChecked();
+    await view.user.click(filenameSwitch);
+    await waitFor(() => expect(filenameSwitch).not.toBeChecked());
+    expect(savedPolicies).toEqual([{ ...policy, enabled: false }]);
+
     await view.user.click(screen.getByRole("button", { name: "Save changes" }));
 
-    await waitFor(() => expect(savedPolicies).toHaveLength(1));
-    expect(savedPolicies[0]?.zones[0]).toEqual({
-      ...policy.zones[0],
-      name: "credentials",
-      patterns: [".env*", "*.pem"],
+    await waitFor(() => expect(savedPolicies).toHaveLength(2));
+    expect(savedPolicies[1]).toEqual({
+      ...policy,
+      enabled: false,
+      zones: [
+        {
+          ...policy.zones[0],
+          name: "credentials",
+          patterns: [".env*", "*.pem"],
+        },
+        policy.zones[1],
+      ],
     });
   });
 
@@ -331,7 +346,7 @@ describe("PrivacySettingsSection", () => {
     expect(within(matrix).getAllByRole("columnheader")).toHaveLength(3);
   });
 
-  it("shows configuration and degraded-observation errors loudly", async () => {
+  it("shows configuration errors without exposing shell observation controls", async () => {
     privacyBus(
       {
         ...response,
@@ -355,29 +370,28 @@ describe("PrivacySettingsSection", () => {
         name: /Privacy configuration error/i,
       }),
     ).toHaveTextContent("privacy.yaml: malformed glob");
-    expect(screen.getByText("Degraded attribution")).toBeInTheDocument();
-    expect(
-      screen.getByText("PTRACE_TRACEME is unavailable"),
-    ).toBeInTheDocument();
+    expect(screen.queryByText("PTRACE_TRACEME is unavailable")).toBeNull();
+    expect(screen.queryByLabelText(/Shell read behavior/)).toBeNull();
   });
 
-  it("does not claim runtime availability before an observation attempt", async () => {
-    privacyBus(response, {
-      platform: "linux",
-      observation: {
-        platform_supported: true,
-        runtime_available: false,
-        last_error: null,
-      },
-      config_error: null,
+  it("shows the global default off and discloses active project file rules", async () => {
+    privacyBus({
+      ...response,
+      policy: { ...policy, blocked: [], zones: [] },
+      effective_filename_filter_enabled: true,
+      has_project_overrides: true,
     });
 
     mount();
 
-    expect(await screen.findByText("Runtime unknown")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("switch", {
+        name: "Filter files by name or path",
+      }),
+    ).not.toBeChecked();
     expect(
       screen.getByText(
-        "No observation attempt has run yet. Runtime availability is unknown.",
+        "Global file filtering is off, but project file rules are active.",
       ),
     ).toBeInTheDocument();
   });

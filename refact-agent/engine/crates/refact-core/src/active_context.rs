@@ -118,7 +118,7 @@ pub fn is_legacy_summary(message: &ChatMessage) -> bool {
         || message.extra.contains_key("summarized_source_message_ids")
 }
 
-fn is_boundary_candidate(message: &ChatMessage) -> bool {
+pub fn is_boundary_candidate(message: &ChatMessage) -> bool {
     message.extra.contains_key(COMPRESSION_REPORT_KEY)
         && !is_static_compression_report(message)
         && (message.role == COMPRESSION_REPORT_KEY || !is_legacy_summary(message))

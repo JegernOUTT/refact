@@ -1,16 +1,10 @@
-use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::matching::CompiledPolicy;
 use crate::policy::PrivacyPolicy;
 
 pub(crate) const PROFILES_DIR: &str = "project_browser_profiles";
-const PROBE_TTL: Duration = Duration::from_secs(1);
-const LIST_LIMIT: usize = 4096;
 
 pub fn deny_patterns() -> Vec<String> {
     [
@@ -37,146 +31,13 @@ pub fn is_private_path(path: &Path) -> bool {
         == "blocked"
 }
 
-pub fn user_files_present(cache_dir: &Path) -> bool {
-    global_probe().present(cache_dir, PROBE_TTL)
-}
-
-pub fn user_files_changed() {
-    global_probe().changed();
-}
-
-#[derive(Default)]
-struct UserFileProbe {
-    generation: AtomicU64,
-    answers: Mutex<HashMap<PathBuf, (Instant, u64, bool)>>,
-}
-
-fn global_probe() -> &'static UserFileProbe {
-    static PROBE: OnceLock<UserFileProbe> = OnceLock::new();
-    PROBE.get_or_init(UserFileProbe::default)
-}
-
-impl UserFileProbe {
-    fn answers(&self) -> MutexGuard<'_, HashMap<PathBuf, (Instant, u64, bool)>> {
-        self.answers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    fn changed(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn present(&self, cache_dir: &Path, ttl: Duration) -> bool {
-        let generation = self.generation.load(Ordering::Acquire);
-        let now = Instant::now();
-        if let Some((checked, seen, present)) = self.answers().get(cache_dir).copied() {
-            if seen == generation && now.duration_since(checked) < ttl {
-                return present;
-            }
-        }
-        let present = scan(cache_dir, LIST_LIMIT);
-        self.answers()
-            .insert(cache_dir.to_path_buf(), (now, generation, present));
-        present
-    }
-}
-
-enum Listing {
-    Absent,
-    Unknown,
-    Entries(Vec<PathBuf>),
-}
-
-fn list(dir: &Path, limit: usize) -> Listing {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Listing::Absent
-        }
-        Err(_) => return Listing::Unknown,
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(entry) if paths.len() < limit => paths.push(entry.path()),
-            _ => return Listing::Unknown,
-        }
-    }
-    Listing::Entries(paths)
-}
-
-fn is_directory(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-}
-
-fn is_marker_or_meta(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with('.') || name.ends_with(".json"))
-}
-
-fn is_never_ignored(_: &Path) -> bool {
-    false
-}
-
-fn holds_entry(dir: &Path, ignored: fn(&Path) -> bool, limit: usize) -> bool {
-    match list(dir, limit) {
-        Listing::Absent => false,
-        Listing::Unknown => true,
-        Listing::Entries(entries) => entries.iter().any(|entry| !ignored(entry)),
-    }
-}
-
-fn holds_entry_below(dir: &Path, ignored: fn(&Path) -> bool, limit: usize) -> bool {
-    match list(dir, limit) {
-        Listing::Absent => false,
-        Listing::Unknown => true,
-        Listing::Entries(children) => children.iter().any(|child| {
-            if is_directory(child) {
-                holds_entry(child, ignored, limit)
-            } else {
-                !ignored(child)
-            }
-        }),
-    }
-}
-
-fn holds_uploads(artifacts: &Path, limit: usize) -> bool {
-    match list(artifacts, limit) {
-        Listing::Absent => false,
-        Listing::Unknown => true,
-        Listing::Entries(runtimes) => runtimes
-            .iter()
-            .any(|runtime| holds_entry(&runtime.join("uploads"), is_never_ignored, limit)),
-    }
-}
-
-fn profile_holds_user_files(profile: &Path, limit: usize) -> bool {
-    let shell = profile.join("refact-shell");
-    holds_entry_below(&shell.join("downloads"), is_marker_or_meta, limit)
-        || holds_entry_below(&shell.join("incoming"), is_never_ignored, limit)
-        || holds_uploads(&profile.join("artifacts"), limit)
-}
-
-fn scan(cache_dir: &Path, limit: usize) -> bool {
-    match list(&cache_dir.join(PROFILES_DIR), limit) {
-        Listing::Absent => false,
-        Listing::Unknown => true,
-        Listing::Entries(profiles) => profiles
-            .iter()
-            .any(|profile| profile_holds_user_files(profile, limit)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
 
     use refact_core::privacy_types::FilePrivacyLevel;
 
-    use super::{is_private_path, scan, user_files_changed, user_files_present, UserFileProbe};
+    use super::is_private_path;
     use crate::policy::{PrivacyPolicy, ShellBehavior, Zone};
     use crate::{allows_native_file_write, file_privacy_level_with_policy, CompiledPolicy};
 
@@ -466,25 +327,16 @@ mod tests {
         cache.join("project_browser_profiles").join("p1")
     }
 
-    fn touch(path: &Path) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "x").unwrap();
-    }
-
-    fn fresh(cache: &Path) -> bool {
-        UserFileProbe::default().present(cache, Duration::ZERO)
-    }
-
     #[test]
-    fn the_default_deny_patterns_cover_exactly_the_probed_locations() {
+    fn the_default_deny_patterns_cover_user_file_locations() {
         let cache = Path::new("/home/dev/.cache/refact");
         let profile = profile(cache);
-        for probed in [
+        for private in [
             profile.join("artifacts/rt-1/uploads/up_1/0/a.bin"),
             profile.join("refact-shell/downloads/rt-1/dl_1"),
             profile.join("refact-shell/incoming/rt-1/guid"),
         ] {
-            assert!(is_private_path(&probed), "{}", probed.display());
+            assert!(is_private_path(&private), "{}", private.display());
         }
         for other in [
             profile.join("artifacts/rt-1/screenshots/a.png"),
@@ -493,116 +345,5 @@ mod tests {
         ] {
             assert!(!is_private_path(&other), "{}", other.display());
         }
-    }
-
-    #[test]
-    fn without_browser_profiles_no_user_files_are_present() {
-        let cache = tempfile::tempdir().unwrap();
-        assert!(!fresh(cache.path()));
-        std::fs::create_dir_all(profile(cache.path())).unwrap();
-        assert!(!fresh(cache.path()));
-    }
-
-    #[test]
-    fn a_staged_upload_turns_the_probe_on_until_it_is_removed() {
-        let cache = tempfile::tempdir().unwrap();
-        let uploads = profile(cache.path()).join("artifacts/rt-1/uploads");
-        std::fs::create_dir_all(&uploads).unwrap();
-        assert!(!fresh(cache.path()));
-
-        touch(&uploads.join("up_1/0/report.pdf"));
-        assert!(fresh(cache.path()));
-
-        std::fs::remove_dir_all(uploads.join("up_1")).unwrap();
-        assert!(!fresh(cache.path()));
-    }
-
-    #[test]
-    fn retained_downloads_count_but_markers_and_metas_do_not() {
-        let cache = tempfile::tempdir().unwrap();
-        let runtime = profile(cache.path()).join("refact-shell/downloads/rt-1");
-        touch(&runtime.join(".stopped"));
-        touch(&runtime.join("dl_1.json"));
-        assert!(!fresh(cache.path()));
-
-        touch(&runtime.join("dl_1"));
-        assert!(fresh(cache.path()));
-
-        std::fs::remove_file(runtime.join("dl_1")).unwrap();
-        assert!(!fresh(cache.path()));
-    }
-
-    #[test]
-    fn in_progress_downloads_count_whatever_they_are_called() {
-        for name in [".com.google.Chrome.x1y2", "guid.crdownload", "guid"] {
-            let cache = tempfile::tempdir().unwrap();
-            touch(
-                &profile(cache.path())
-                    .join("refact-shell/incoming/rt-1")
-                    .join(name),
-            );
-            assert!(fresh(cache.path()), "{name}");
-        }
-    }
-
-    #[test]
-    fn history_agent_files_and_foreign_profiles_do_not_count() {
-        let cache = tempfile::tempdir().unwrap();
-        let profile = profile(cache.path());
-        touch(&profile.join("refact-shell/history.sqlite"));
-        touch(&profile.join("artifacts/rt-1/screenshots/home.png"));
-        touch(&profile.join("downloads/rt-1/0a1b2c3d-0000-4000-8000-000000000000"));
-        touch(&profile.join("Default/Preferences"));
-        touch(
-            &cache
-                .path()
-                .join("browser_profiles/chat-1/artifacts/rt-1/uploads/up_1/a"),
-        );
-        touch(
-            &cache
-                .path()
-                .join("named_browser_profiles/work/refact-shell/downloads/rt-1/dl_1"),
-        );
-        assert!(!fresh(cache.path()));
-    }
-
-    #[test]
-    fn answers_are_cached_until_the_change_hint() {
-        let cache = tempfile::tempdir().unwrap();
-        let probe = UserFileProbe::default();
-        let hour = Duration::from_secs(3600);
-        let upload = profile(cache.path()).join("artifacts/rt-1/uploads/up_1");
-        assert!(!probe.present(cache.path(), hour));
-
-        touch(&upload.join("0/a.bin"));
-        assert!(!probe.present(cache.path(), hour));
-        probe.changed();
-        assert!(probe.present(cache.path(), hour));
-
-        std::fs::remove_dir_all(&upload).unwrap();
-        assert!(probe.present(cache.path(), hour));
-        probe.changed();
-        assert!(!probe.present(cache.path(), hour));
-    }
-
-    #[test]
-    fn the_public_probe_follows_the_disk_after_the_change_hint() {
-        let cache = tempfile::tempdir().unwrap();
-        assert!(!user_files_present(cache.path()));
-
-        touch(&profile(cache.path()).join("refact-shell/downloads/rt-1/dl_1"));
-        user_files_changed();
-        assert!(user_files_present(cache.path()));
-    }
-
-    #[test]
-    fn a_listing_over_the_limit_fails_closed() {
-        let cache = tempfile::tempdir().unwrap();
-        for index in 0..3 {
-            std::fs::create_dir_all(profile(cache.path()).join(format!("artifacts/rt-{index}")))
-                .unwrap();
-        }
-        assert!(!scan(cache.path(), 8));
-        assert!(scan(cache.path(), 2));
     }
 }

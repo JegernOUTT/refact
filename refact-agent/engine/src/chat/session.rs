@@ -957,6 +957,7 @@ impl ChatSession {
                 ..Default::default()
             },
             messages: Vec::new(),
+            filename_history: Default::default(),
             persistence_history: Default::default(),
             persistence_source: None,
             persistence_binding: None,
@@ -1138,6 +1139,7 @@ impl ChatSession {
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             recovery_notify: Arc::new(Notify::new()),
             thread,
+            filename_history: Default::default(),
             persistence_history: super::persistence::history::History::from_slice(&messages),
             persistence_source: None,
             persistence_binding: None,
@@ -1305,18 +1307,22 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_persistence_message(&mut self, index: usize) {
+        self.filename_history.invalidate_from(index);
         self.persistence_history.replace(index, &self.messages[index]);
     }
 
     pub(crate) fn refresh_persistence_history(&mut self) {
+        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
     }
 
     pub(crate) fn remove_persistence_message(&mut self, index: usize) {
+        self.filename_history.invalidate_from(index);
         self.persistence_history.remove(index);
     }
 
     pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
+        self.filename_history.invalidate_from(index);
         self.persistence_history.insert(index, message);
     }
 
@@ -2106,6 +2112,7 @@ impl ChatSession {
 
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
         self.invalidate_instant_enrichment();
+        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         self.refresh_work_provenance();
@@ -2373,6 +2380,7 @@ impl ChatSession {
                 }
             }
         }
+        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if self.runner_lease.is_some() && self.refresh_runner_history().is_err() {
@@ -3934,6 +3942,7 @@ impl ChatSession {
         }
         let affects_goal = message_affects_goal_projection(&message);
         let insert_idx = index.min(self.messages.len());
+        self.filename_history.invalidate_from(insert_idx);
         self.persistence_history.insert(insert_idx, &message);
         self.messages.insert(insert_idx, message.clone());
         if affects_goal {
@@ -3965,6 +3974,7 @@ impl ChatSession {
         )
         .map_err(|error| error.to_string())?;
         let affects_goal = message_affects_goal_projection(&message);
+        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if affects_goal {
@@ -4021,6 +4031,7 @@ impl ChatSession {
             }
             let affects_goal = message_affects_goal_projection(&self.messages[idx])
                 || message_affects_goal_projection(&message);
+            self.filename_history.invalidate_from(idx);
             self.persistence_history.replace(idx, &message);
             self.messages[idx] = message.clone();
             if affects_goal {
@@ -4063,6 +4074,7 @@ impl ChatSession {
                 .map(|tcs| tcs.iter().map(|tc| tc.id.clone()).collect())
                 .unwrap_or_default();
 
+            self.filename_history.invalidate_from(idx);
             self.persistence_history.remove(idx);
             self.messages.remove(idx);
             if affects_goal {
@@ -4104,6 +4116,7 @@ impl ChatSession {
     pub fn truncate_messages(&mut self, from_index: usize) {
         if from_index < self.messages.len() {
             self.invalidate_instant_enrichment();
+            self.filename_history.invalidate_from(from_index);
             self.persistence_history.truncate(from_index);
             self.messages.truncate(from_index);
             self.rebuild_goal_projection_from_messages();

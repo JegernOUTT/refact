@@ -21,6 +21,7 @@ use crate::files_correction::{
     registered_worktree_path_mappings, resolve_codegraph_queue_path,
 };
 use crate::postprocessing::pp_command_output::OutputFilter;
+use crate::privacy::filename_filter::check_path as check_codegraph_path;
 use crate::tools::scope_utils::resolve_existing_path_with_execution_scope_for_model_context;
 use crate::tools::tools_description::{
     json_schema_from_params, Tool, ToolDesc, ToolSource, ToolSourceType,
@@ -406,6 +407,17 @@ async fn resolve_codegraph_file(
     ccx: Arc<AMutex<AtCommandsContext>>,
     raw_path: &str,
 ) -> Result<ResolvedCodegraphFile, String> {
+    let (gcx, model) = model_context(&ccx).await;
+    let resolved = resolve_codegraph_file_before_filename_filter(ccx, raw_path).await?;
+    check_codegraph_path(&gcx, &model, &resolved.read_path)?;
+    check_codegraph_path(&gcx, &model, Path::new(&resolved.indexed_path))?;
+    Ok(resolved)
+}
+
+async fn resolve_codegraph_file_before_filename_filter(
+    ccx: Arc<AMutex<AtCommandsContext>>,
+    raw_path: &str,
+) -> Result<ResolvedCodegraphFile, String> {
     let (gcx, top_n, execution_scope) = {
         let ccx = ccx.lock().await;
         (ccx.app.gcx.clone(), ccx.top_n, ccx.execution_scope.clone())
@@ -469,10 +481,11 @@ async fn resolve_codegraph_filter_path(
     raw_path: &str,
 ) -> Result<String, String> {
     let normalized_raw = raw_path.trim().replace('\\', "/");
-    let (gcx, execution_scope) = {
+    let (gcx, execution_scope, model) = {
         let ccx = ccx.lock().await;
-        (ccx.app.gcx.clone(), ccx.execution_scope.clone())
+        (ccx.app.gcx.clone(), ccx.execution_scope.clone(), ccx.current_model.clone())
     };
+    check_codegraph_path(&gcx, &model, Path::new(&normalized_raw))?;
     if let Some(scope) = execution_scope.as_ref().filter(|scope| scope.is_enforced()) {
         scope.ensure_active_root()?;
         if !normalized_raw.contains('/') {
@@ -485,14 +498,17 @@ async fn resolve_codegraph_filter_path(
                 resolved.path.display()
             ));
         }
-        crate::files_in_workspace::check_file_privacy_for_model_context(gcx, &resolved.path)
+        check_codegraph_path(&gcx, &model, &resolved.path)?;
+        crate::files_in_workspace::check_file_privacy_for_model_context(gcx.clone(), &resolved.path)
             .await?;
-        return Ok(scoped_indexed_path(scope, &resolved.path)?
-            .to_string_lossy()
-            .to_string());
+        let indexed = scoped_indexed_path(scope, &resolved.path)?;
+        check_codegraph_path(&gcx, &model, &indexed)?;
+        return Ok(indexed.to_string_lossy().to_string());
     }
 
-    if let Ok(resolved) = resolve_codegraph_file(ccx, &normalized_raw).await {
+    if let Ok(resolved) = resolve_codegraph_file_before_filename_filter(ccx, &normalized_raw).await {
+        check_codegraph_path(&gcx, &model, &resolved.read_path)?;
+        check_codegraph_path(&gcx, &model, Path::new(&resolved.indexed_path))?;
         return Ok(resolved.indexed_path);
     }
 
@@ -507,6 +523,7 @@ async fn resolve_codegraph_filter_path(
                 project_dirs
             ));
         }
+        check_codegraph_path(&gcx, &model, &normalized)?;
         crate::files_in_workspace::check_file_privacy_for_model_context(gcx, &normalized).await?;
         return Ok(normalized.to_string_lossy().to_string());
     }
@@ -560,6 +577,85 @@ async fn codegraph_project_roots(
         indexed_root: root,
         analytics_scope_enforced: false,
     }))
+}
+
+async fn model_context(
+    ccx: &Arc<AMutex<AtCommandsContext>>,
+) -> (Arc<crate::global_context::GlobalContext>, String) {
+    let ccx = ccx.lock().await;
+    (ccx.app.gcx.clone(), ccx.current_model.clone())
+}
+
+fn codegraph_result_allowed(
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    model: &str,
+    roots: Option<&CodegraphProjectRoots>,
+    path: &str,
+) -> bool {
+    if !crate::privacy::filename_filter::is_enabled(gcx) {
+        return true;
+    }
+    let indexed = Path::new(path);
+    if check_codegraph_path(gcx, model, indexed).is_err() {
+        return false;
+    }
+    roots.is_none_or(|roots| {
+        code_intel_relative_path(&roots.indexed_root, path).is_none_or(|relative| {
+            check_codegraph_path(gcx, model, &roots.indexed_root.join(&relative)).is_ok()
+                && check_codegraph_path(gcx, model, &roots.git_root.join(relative)).is_ok()
+        })
+    })
+}
+
+fn model_graph_paths(
+    data: &refact_codegraph::analytics::GraphData,
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    model: &str,
+    roots: Option<&CodegraphProjectRoots>,
+) -> Option<HashSet<String>> {
+    let scope_root = analytics_scope_root(roots);
+    if scope_root.is_none() && !crate::privacy::filename_filter::is_enabled(gcx) {
+        return None;
+    }
+    let mut paths = match scope_root {
+        Some(root) => scoped_graph_paths(data, root),
+        None => data.nodes.iter().map(|(_, _, path)| path.clone()).collect(),
+    };
+    paths.retain(|path| codegraph_result_allowed(gcx, model, roots, path));
+    Some(paths)
+}
+
+fn filter_git_intel(
+    intel: &mut refact_git_intel::GitIntel,
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    model: &str,
+    roots: &CodegraphProjectRoots,
+) {
+    if !crate::privacy::filename_filter::is_enabled(gcx) {
+        return;
+    }
+    let mut checked = HashMap::new();
+    let mut allowed = |path: &str| *checked.entry(path.to_owned()).or_insert_with(|| {
+        codegraph_result_allowed(gcx, model, Some(roots), path)
+    });
+    intel.file_churn.retain(|path, _| allowed(path));
+    intel.fix_commit_counts.retain(|path, _| allowed(path));
+    intel.file_authors.retain(|path, _| allowed(path));
+    intel.co_change.retain(|(a, b), _| allowed(a) && allowed(b));
+    // Commit prose is indivisible: omit commits with a denied or unknown source path.
+    intel.commit_records.retain(|commit| {
+        !commit.files.is_empty() && commit.files.iter().all(|(path, _, _)| allowed(path))
+    });
+}
+
+fn codegraph_record_path(roots: Option<&CodegraphProjectRoots>, path: &str) -> PathBuf {
+    match roots.and_then(|roots| {
+        code_intel_relative_path(&roots.indexed_root, path)
+            .map(|relative| roots.indexed_root.join(relative))
+    }) {
+        Some(absolute) => absolute,
+        None => PathBuf::from(path),
+    }
 }
 
 fn analytics_scope_root(roots: Option<&CodegraphProjectRoots>) -> Option<&Path> {
@@ -628,12 +724,12 @@ fn scoped_graph_paths(
 
 async fn scoped_clone_analysis(
     analysis: &CloneAnalysis,
-    indexed_root: &Path,
+    allowed: impl Fn(&str) -> bool,
 ) -> Result<CloneAnalysis, String> {
     let text_by_path = analysis
         .text_by_path
         .iter()
-        .filter(|(path, _)| code_intel_path_allowed(indexed_root, path))
+        .filter(|(path, _)| allowed(path))
         .map(|(path, text)| (path.clone(), text.clone()))
         .collect::<HashMap<_, _>>();
     let generation = analysis.generation;
@@ -1026,6 +1122,7 @@ pub(crate) async fn dead_code_report(
         repo_dir.as_deref(),
         repo_dir.as_deref(),
         None,
+        None,
     )
     .await
 }
@@ -1038,6 +1135,7 @@ async fn dead_code_report_with_roots(
     git_root: Option<&Path>,
     indexed_root: Option<&Path>,
     analytics_scope_root: Option<&Path>,
+    model_context: Option<(&str, Option<&CodegraphProjectRoots>)>,
 ) -> Result<DeadCodeReport, String> {
     let service = gcx
         .codegraph
@@ -1048,16 +1146,15 @@ async fn dead_code_report_with_roots(
     let readiness = service.index_readiness().await?;
     let index_state = dead_code_index_state(&readiness);
     let mut warning = dead_code_partial_warning(&index_state);
-    let dead = match analytics_scope_root {
-        Some(root) => {
+    let allowed_paths = match model_context {
+        Some((model, roots)) if analytics_scope_root.is_some() || crate::privacy::filename_filter::is_enabled(&gcx) => {
             let cached = service.cached_graph_analytics().await?;
-            let paths = scoped_graph_paths(&cached.data, root);
-            service
-                .scoped_graph_analytics(&paths)
-                .await?
-                .dead_code
-                .clone()
+            model_graph_paths(&cached.data, &gcx, model, roots)
         }
+        _ => None,
+    };
+    let dead = match allowed_paths {
+        Some(paths) => service.scoped_graph_analytics(&paths).await?.dead_code.clone(),
         None => service.dead_code().await?,
     };
     let intel = match git_root {
@@ -2557,7 +2654,7 @@ impl Tool for ToolCodegraphOverview {
         tool_call_id: &String,
         _args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
-        let gcx = ccx.lock().await.app.gcx.clone();
+        let (gcx, model) = model_context(&ccx).await;
         let roots = codegraph_project_roots(ccx.clone()).await?;
         let service = gcx
             .codegraph
@@ -2568,9 +2665,8 @@ impl Tool for ToolCodegraphOverview {
         let readiness = service.index_readiness().await?;
         let index_state = pr_blast_index_state(&readiness);
         let cached = service.cached_graph_analytics().await?;
-        let view = match analytics_scope_root(roots.as_ref()) {
-            Some(root) => {
-                let paths = scoped_graph_paths(&cached.data, root);
+        let view = match model_graph_paths(&cached.data, &gcx, &model, roots.as_ref()) {
+            Some(paths) => {
                 service.scoped_graph_analytics(&paths).await?
             }
             None => cached,
@@ -2626,6 +2722,7 @@ impl Tool for ToolCodegraphOverview {
             .filter(|(path, _)| {
                 analytics_scope_root(roots.as_ref())
                     .is_none_or(|root| code_intel_path_allowed(root, path))
+                    && codegraph_result_allowed(&gcx, &model, roots.as_ref(), path)
             })
             .collect::<Vec<_>>();
         let centrality = analytics.file_centrality.truncated(100);
@@ -2735,12 +2832,19 @@ impl Tool for ToolCodegraphOverview {
         if let Some(notice) = data.warning.as_ref() {
             summary.push_str(&format!("; {notice}"));
         }
+        let record_paths = graph.nodes.iter().map(|(_, _, path)| path)
+            .chain(all_files.iter().map(|(path, _)| path))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|path| codegraph_record_path(roots.as_ref(), path));
         Ok((
             false,
-            tool_message(
+            tool_message_with_records(
+                &gcx,
                 tool_call_id,
                 ToolJson::new("codegraph_overview", summary, data).to_text(),
-            ),
+                record_paths,
+            )?,
         ))
     }
 
@@ -3193,7 +3297,7 @@ impl Tool for ToolDeadCode {
             None => None,
         };
         let roots = codegraph_project_roots(ccx.clone()).await?;
-        let gcx = ccx.lock().await.app.gcx.clone();
+        let (gcx, model) = model_context(&ccx).await;
         let report = dead_code_report_with_roots(
             gcx.clone(),
             limit,
@@ -3202,6 +3306,7 @@ impl Tool for ToolDeadCode {
             roots.as_ref().map(|roots| roots.git_root.as_path()),
             roots.as_ref().map(|roots| roots.indexed_root.as_path()),
             analytics_scope_root(roots.as_ref()),
+            Some((&model, roots.as_ref())),
         )
         .await?;
         let shown = report.entries.len();
@@ -3216,41 +3321,19 @@ impl Tool for ToolDeadCode {
                 total_candidates, report.analysis_total_found
             ));
         }
+        let record_paths = report.entries.iter()
+            .map(|entry| codegraph_record_path(roots.as_ref(), &entry.path))
+            .chain(path.as_deref().map(|path| codegraph_record_path(roots.as_ref(), path)))
+            .chain(requested_path.map(PathBuf::from))
+            .collect::<Vec<_>>();
         Ok((
             false,
-            match requested_path {
-                Some(requested_path) => {
-                    crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-                    tool_message_with_records(
-                        &gcx,
-                        tool_call_id,
-                        ToolJson::new(
-                            "dead_code",
-                            summary,
-                            DeadCodeToolResponse {
-                                report,
-                                shown,
-                                total_candidates,
-                            },
-                        )
-                        .to_text(),
-                        [PathBuf::from(requested_path)],
-                    )?
-                }
-                None => tool_message(
-                    tool_call_id,
-                    ToolJson::new(
-                        "dead_code",
-                        summary,
-                        DeadCodeToolResponse {
-                            report,
-                            shown,
-                            total_candidates,
-                        },
-                    )
-                    .to_text(),
-                ),
-            },
+            tool_message_with_records(
+                &gcx,
+                tool_call_id,
+                ToolJson::new("dead_code", summary, DeadCodeToolResponse { report, shown, total_candidates }).to_text(),
+                record_paths,
+            )?,
         ))
     }
 
@@ -3315,12 +3398,14 @@ impl Tool for ToolCodeHealth {
         let resolved_file = resolve_codegraph_file(ccx.clone(), &requested_file_path).await?;
         let file_path = resolved_file.indexed_path;
         let coverage_path = resolved_file.read_path.clone();
-        let gcx = ccx.lock().await.app.gcx.clone();
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+        let (gcx, model) = model_context(&ccx).await;
+        let read_context = crate::files_in_workspace::prepare_model_file_read_context(gcx.clone(), model.clone()).await;
         let mut record_paths = vec![resolved_file.read_path.clone()];
-        let text = crate::files_in_workspace::get_file_text_from_memory_or_disk(
+        let text = crate::files_in_workspace::get_file_text_from_memory_or_disk_with_context(
             gcx.clone(),
             &resolved_file.read_path,
+            &read_context,
+            None,
         )
         .await?
         .to_string();
@@ -3328,12 +3413,14 @@ impl Tool for ToolCodeHealth {
             Some(Value::String(cov_path)) if !cov_path.trim().is_empty() => {
                 let resolved_coverage = resolve_codegraph_file(ccx.clone(), cov_path).await?;
                 record_paths.push(resolved_coverage.read_path.clone());
-                let rope = crate::files_in_workspace::get_file_text_from_memory_or_disk(
+                let rope = crate::files_in_workspace::get_file_text_from_memory_or_disk_with_context(
                     gcx.clone(),
                     &resolved_coverage.read_path,
+                    &read_context,
+                    None,
                 )
                 .await?;
-                refact_codehealth::coverage::detect_and_parse(&rope.to_string())
+                refact_codehealth::coverage::detect_and_parse(&rope)
             }
             _ => None,
         };
@@ -3341,11 +3428,14 @@ impl Tool for ToolCodeHealth {
         let roots = codegraph_project_roots(ccx.clone()).await?;
         let git_root = roots.as_ref().map(|roots| roots.git_root.clone());
         let indexed_root = roots.as_ref().map(|roots| roots.indexed_root.clone());
-        let intel = match roots.as_ref().map(|roots| roots.git_root.as_path()) {
-            Some(dir) => cached_mine_history_async(dir, GIT_HISTORY_MAX_COMMITS)
+        let intel = match roots.as_ref() {
+            Some(roots) => cached_mine_history_async(&roots.git_root, GIT_HISTORY_MAX_COMMITS)
                 .await
                 .ok()
-                .map(Arc::new),
+                .map(|mut intel| {
+                    filter_git_intel(&mut intel, &gcx, &model, roots);
+                    Arc::new(intel)
+                }),
             None => None,
         };
         let snapshots = match service.as_deref() {
@@ -3354,13 +3444,15 @@ impl Tool for ToolCodeHealth {
         };
         let trend_findings = refact_codehealth::trends::evaluate_trends(&snapshots);
         let git_function_fact_paths = top_git_function_fact_paths(intel.as_deref());
-        let graph = health_graph_snapshot_with_scope(
-            service.as_ref(),
-            indexed_root.as_deref(),
-            analytics_scope_root(roots.as_ref()),
-        )
-        .await
-        .map(Arc::new);
+        let graph = if crate::privacy::filename_filter::is_enabled(&gcx) {
+            None
+        } else {
+            health_graph_snapshot_with_scope(
+                service.as_ref(),
+                indexed_root.as_deref(),
+                analytics_scope_root(roots.as_ref()),
+            ).await.map(Arc::new)
+        };
         let coverage = coverage.map(Arc::new);
         let analysis = {
             let file_path = file_path.clone();
@@ -3615,8 +3707,9 @@ impl Tool for ToolGitRisk {
         let roots = codegraph_project_roots(ccx.clone())
             .await?
             .ok_or_else(|| "no project directory available".to_string())?;
-        let gcx = ccx.lock().await.app.gcx.clone();
-        let intel = cached_mine_history_async(&roots.git_root, 1000).await?;
+        let (gcx, model) = model_context(&ccx).await;
+        let mut intel = cached_mine_history_async(&roots.git_root, 1000).await?;
+        filter_git_intel(&mut intel, &gcx, &model, &roots);
         if intel.hotspots(1).is_empty() {
             let data = git_risk_response(
                 &intel,
@@ -3645,6 +3738,7 @@ impl Tool for ToolGitRisk {
         )
         .await;
         let response = git_risk_response(&intel, &assembly);
+        let record_paths = intel.file_churn.keys().map(|path| roots.git_root.join(path)).collect::<Vec<_>>();
         let mut summary = format!(
             "Git risk over {} commits: {} hotspots",
             intel.commits_analyzed,
@@ -3655,10 +3749,12 @@ impl Tool for ToolGitRisk {
         }
         Ok((
             false,
-            tool_message(
+            tool_message_with_records(
+                &gcx,
                 tool_call_id,
                 ToolJson::new("git_risk", summary, response).to_text(),
-            ),
+                record_paths,
+            )?,
         ))
     }
 
@@ -3910,16 +4006,18 @@ fn select_code_why_file_candidates(
 
 async fn file_code_why_sources(
     gcx: Arc<crate::global_context::GlobalContext>,
+    model: &str,
     repo_path: &Path,
     candidates: Vec<CodeWhyFileCandidate>,
 ) -> Vec<CodeWhySource> {
+    let read_context = crate::files_in_workspace::prepare_model_file_read_context(gcx.clone(), model.to_string()).await;
     let mut sources = Vec::new();
     for candidate in candidates {
         let absolute = repo_path.join(&candidate.relative);
         #[cfg(test)]
         CODE_WHY_FILE_READ_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Ok(text) =
-            crate::files_in_workspace::get_file_text_from_memory_or_disk(gcx.clone(), &absolute)
+            crate::files_in_workspace::get_file_text_from_memory_or_disk_with_context(gcx.clone(), &absolute, &read_context, None)
                 .await
         else {
             continue;
@@ -3955,16 +4053,19 @@ fn cap_code_why_sources(mut sources: Vec<CodeWhySource>) -> Vec<CodeWhySource> {
 
 async fn assemble_code_why_sources(
     gcx: Arc<crate::global_context::GlobalContext>,
+    model: &str,
     repo_path: &Path,
     intel: &refact_git_intel::GitIntel,
 ) -> Vec<CodeWhySource> {
     let mut sources = git_code_why_sources(intel);
+    let mut candidates = code_why_file_candidates(repo_path);
+    candidates.retain(|candidate| check_codegraph_path(&gcx, model, &repo_path.join(&candidate.relative)).is_ok());
     let file_candidates = select_code_why_file_candidates(
-        code_why_file_candidates(repo_path),
+        candidates,
         &sources,
         CODE_WHY_SOURCE_LIMIT,
     );
-    sources.extend(file_code_why_sources(gcx, repo_path, file_candidates).await);
+    sources.extend(file_code_why_sources(gcx, model, repo_path, file_candidates).await);
     cap_code_why_sources(sources)
 }
 
@@ -4278,9 +4379,17 @@ impl Tool for ToolCodeWhy {
         let roots = codegraph_project_roots(ccx.clone())
             .await?
             .ok_or_else(|| "no project directory available".to_string())?;
-        let gcx = ccx.lock().await.app.gcx.clone();
-        let intel = cached_mine_history_async(&roots.git_root, CODE_WHY_HISTORY_COMMITS).await?;
-        let sources = assemble_code_why_sources(gcx, &roots.git_root, &intel).await;
+        let (gcx, model) = model_context(&ccx).await;
+        let mut intel = cached_mine_history_async(&roots.git_root, CODE_WHY_HISTORY_COMMITS).await?;
+        let git_record_paths = intel.commit_records.iter()
+            .filter(|commit| commit.files.iter().all(|(path, _, _)| codegraph_result_allowed(&gcx, &model, Some(&roots), path)))
+            .flat_map(|commit| commit.files.iter().map(|(path, _, _)| roots.git_root.join(path)))
+            .collect::<BTreeSet<_>>();
+        filter_git_intel(&mut intel, &gcx, &model, &roots);
+        let sources = assemble_code_why_sources(gcx.clone(), &model, &roots.git_root, &intel).await;
+        let record_paths = sources.iter()
+            .filter(|source| matches!(source.kind.as_str(), "adr" | "changelog"))
+            .map(|source| roots.git_root.join(&source.reference)).chain(git_record_paths).collect::<Vec<_>>();
         let Some(response) = code_why_response(&query, &sources, intel.commits_analyzed) else {
             let response = CodeWhyResponse {
                 query: query.clone(),
@@ -4309,10 +4418,12 @@ impl Tool for ToolCodeWhy {
         );
         Ok((
             false,
-            tool_message(
+            tool_message_with_records(
+                &gcx,
                 tool_call_id,
                 ToolJson::new("code_why", summary, response).to_text(),
-            ),
+                record_paths,
+            )?,
         ))
     }
 
@@ -4353,14 +4464,21 @@ impl Tool for ToolCodeDuplication {
         tool_call_id: &String,
         _args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
-        let gcx = ccx.lock().await.app.gcx.clone();
+        let (gcx, model) = model_context(&ccx).await;
         let roots = codegraph_project_roots(ccx.clone()).await?;
         let global_analysis = cached_cross_file_clones(gcx.clone()).await?;
-        let analysis = match analytics_scope_root(roots.as_ref()) {
-            Some(root) => Some(scoped_clone_analysis(&global_analysis, root).await?),
-            None => None,
+        let scope_root = analytics_scope_root(roots.as_ref());
+        let analysis = if scope_root.is_some() || crate::privacy::filename_filter::is_enabled(&gcx) {
+            Some(scoped_clone_analysis(&global_analysis, |path| {
+                scope_root.is_none_or(|root| code_intel_path_allowed(root, path))
+                    && codegraph_result_allowed(&gcx, &model, roots.as_ref(), path)
+            }).await?)
+        } else {
+            None
         };
         let analysis = analysis.as_ref().unwrap_or(global_analysis.as_ref());
+        let record_paths = analysis.text_by_path.keys()
+            .map(|path| codegraph_record_path(roots.as_ref(), path));
         if analysis.clones.is_empty() {
             let data = DuplicationResponse {
                 aggregate: DuplicationAggregateResponse {
@@ -4375,11 +4493,13 @@ impl Tool for ToolCodeDuplication {
             };
             return Ok((
                 false,
-                tool_message(
+                tool_message_with_records(
+                    &gcx,
                     tool_call_id,
                     ToolJson::new("code_duplication", "No cross-file clones detected", data)
                         .to_text(),
-                ),
+                    record_paths,
+                )?,
             ));
         }
         let dup_pct = analysis.duplication_pct * 100.0;
@@ -4514,10 +4634,12 @@ impl Tool for ToolCodeDuplication {
         );
         Ok((
             false,
-            tool_message(
+            tool_message_with_records(
+                &gcx,
                 tool_call_id,
                 ToolJson::new("code_duplication", summary, data).to_text(),
-            ),
+                record_paths,
+            )?,
         ))
     }
 
@@ -4558,12 +4680,14 @@ impl Tool for ToolSecurityScan {
         let requested_file_path = string_arg(args, "file_path")?;
         let resolved_file = resolve_codegraph_file(ccx.clone(), &requested_file_path).await?;
         let file_path = resolved_file.indexed_path;
-        let gcx = ccx.lock().await.app.gcx.clone();
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+        let (gcx, model) = model_context(&ccx).await;
+        let read_context = crate::files_in_workspace::prepare_model_file_read_context(gcx.clone(), model).await;
         let record_path = resolved_file.read_path.clone();
-        let text = crate::files_in_workspace::get_file_text_from_memory_or_disk(
+        let text = crate::files_in_workspace::get_file_text_from_memory_or_disk_with_context(
             gcx.clone(),
             &resolved_file.read_path,
+            &read_context,
+            None,
         )
         .await?
         .to_string();
@@ -4690,7 +4814,7 @@ impl Tool for ToolPrBlast {
         for path in &changed_files {
             resolved_changed_files.push(resolve_codegraph_filter_path(ccx.clone(), path).await?);
         }
-        let gcx = ccx.lock().await.app.gcx.clone();
+        let (gcx, model) = model_context(&ccx).await;
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let service = gcx
             .codegraph
@@ -4702,14 +4826,16 @@ impl Tool for ToolPrBlast {
         let index_state = pr_blast_index_state(&readiness);
         let warning = pr_blast_partial_warning(&index_state);
         let roots = codegraph_project_roots(ccx.clone()).await?;
-        let report = match analytics_scope_root(roots.as_ref()) {
-            Some(root) => {
-                let cached = service.cached_graph_analytics().await?;
-                let paths = scoped_graph_paths(&cached.data, root);
-                service
-                    .pr_blast_scoped(&resolved_changed_files, max_depth, &paths)
-                    .await?
-            }
+        let allowed_paths = if analytics_scope_root(roots.as_ref()).is_some()
+            || crate::privacy::filename_filter::is_enabled(&gcx)
+        {
+            let cached = service.cached_graph_analytics().await?;
+            model_graph_paths(&cached.data, &gcx, &model, roots.as_ref())
+        } else {
+            None
+        };
+        let report = match allowed_paths {
+            Some(paths) => service.pr_blast_scoped(&resolved_changed_files, max_depth, &paths).await?,
             None => service.pr_blast(&resolved_changed_files, max_depth).await?,
         };
         let intel = match roots.as_ref().map(|roots| roots.git_root.as_path()) {
@@ -4738,6 +4864,12 @@ impl Tool for ToolPrBlast {
             },
             max_depth,
         };
+        let record_paths = data.response.changed_files.iter().map(String::as_str)
+            .chain(data.response.directly_impacted.iter().map(|impact| impact.path.as_str()))
+            .chain(data.response.transitively_impacted.iter().map(|impact| impact.path.as_str()))
+            .map(|path| codegraph_record_path(roots.as_ref(), path))
+            .chain(changed_files.into_iter().map(PathBuf::from))
+            .collect::<Vec<_>>();
         let summary = format!(
             "PR blast radius for {changed_count} changed files: {impacted_count} impacted files"
         );
@@ -4747,7 +4879,7 @@ impl Tool for ToolPrBlast {
                 &gcx,
                 tool_call_id,
                 ToolJson::new("pr_blast", summary, data).to_text(),
-                changed_files.into_iter().map(PathBuf::from),
+                record_paths,
             )?,
         ))
     }
@@ -5611,7 +5743,7 @@ impl Tool for ToolCodeMap {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let args = code_map_args(args)?;
-        let gcx = ccx.lock().await.app.gcx.clone();
+        let (gcx, model) = model_context(&ccx).await;
         let service = gcx
             .codegraph
             .lock()
@@ -5623,7 +5755,7 @@ impl Tool for ToolCodeMap {
         let node_records = service.graph_node_records().await?;
         let readiness = service.index_readiness().await?;
         let roots = codegraph_project_roots(ccx.clone()).await?;
-        let (files_text, node_records, edges, centrality) =
+        let (mut files_text, mut node_records, edges, centrality) =
             match analytics_scope_root(roots.as_ref()) {
                 Some(root) => {
                     let paths = scoped_graph_paths(&cached.data, root);
@@ -5643,6 +5775,14 @@ impl Tool for ToolCodeMap {
                     cached.analytics.file_centrality.truncated(5000),
                 ),
             };
+        files_text.retain(|(path, _)| codegraph_result_allowed(&gcx, &model, roots.as_ref(), path));
+        node_records.retain(|(_, _, _, path, _)| codegraph_result_allowed(&gcx, &model, roots.as_ref(), path));
+        let allowed_ids: HashSet<_> = node_records.iter().map(|(id, _, _, _, _)| *id).collect();
+        let edges = edges.into_iter().filter(|(src, dst, _)| allowed_ids.contains(src) && allowed_ids.contains(dst)).collect();
+        let record_paths = files_text.iter().map(|(path, _)| path)
+            .chain(node_records.iter().map(|(_, _, _, path, _)| path))
+            .collect::<BTreeSet<_>>().into_iter()
+            .map(|path| codegraph_record_path(roots.as_ref(), path)).collect::<Vec<_>>();
         let intel = match roots.as_ref().map(|roots| roots.git_root.as_path()) {
             Some(dir) => cached_mine_history_async(dir, 1000).await.ok(),
             None => None,
@@ -5667,10 +5807,12 @@ impl Tool for ToolCodeMap {
         };
         Ok((
             false,
-            tool_message(
+            tool_message_with_records(
+                &gcx,
                 tool_call_id,
                 ToolJson::new("code_map", summary, data).to_text(),
-            ),
+                record_paths,
+            )?,
         ))
     }
 

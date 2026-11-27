@@ -19,6 +19,7 @@ pub trait OsBackend: Send {
         _capture_dir: Option<std::path::PathBuf>,
         _deny_write: PathDenyRules,
         _deny_read: PathDenyRules,
+        _filename_filter: Option<FilenameFilterSnapshot>,
     ) {
     }
     fn run_finished(&mut self) {}
@@ -199,9 +200,16 @@ impl Kernel {
                 capture_dir,
                 deny_write,
                 deny_read,
+                filename_filter,
             } => {
-                self.os
-                    .configure(project_root, env, capture_dir, deny_write, deny_read);
+                self.os.configure(
+                    project_root,
+                    env,
+                    capture_dir,
+                    deny_write,
+                    deny_read,
+                    filename_filter,
+                );
                 if let Some(cwd) = self.os.cwd() {
                     let mut repl = self.session();
                     repl.set_cwd(&cwd);

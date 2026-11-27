@@ -5,7 +5,6 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use refact_core::chat_types::{ChatContent, ChatMessage, ChatUsage};
-use refact_privacy::Cleared;
 use refact_core::antigravity_client::{antigravity_headers, ANTIGRAVITY_VERSION};
 use crate::adapter::{
     insert_extra_headers, AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError,
@@ -20,7 +19,7 @@ pub struct GoogleCloudCodeAdapter;
 impl LlmWireAdapter for GoogleCloudCodeAdapter {
     fn build_http(
         &self,
-        req: &Cleared<LlmRequest>,
+        req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
         let mut extra_headers = settings.extra_headers.clone();
@@ -1206,11 +1205,11 @@ mod tests {
 
         let repeated_request = request.clone();
         let http = GoogleCloudCodeAdapter
-            .build_http(&refact_privacy::testing::cleared(request), &settings)
+            .build_http(&request, &settings)
             .unwrap();
         let repeated_http = GoogleCloudCodeAdapter
             .build_http(
-                &refact_privacy::testing::cleared(repeated_request),
+                &repeated_request,
                 &settings,
             )
             .unwrap();
@@ -1272,7 +1271,7 @@ mod tests {
 
         let http = GoogleCloudCodeAdapter
             .build_http(
-                &refact_privacy::testing::cleared(request),
+                &request,
                 &cloudcode_settings(true, "oauth-token"),
             )
             .unwrap();
@@ -1310,7 +1309,7 @@ mod tests {
         .with_extra_body(protected);
         let none_http = GoogleCloudCodeAdapter
             .build_http(
-                &refact_privacy::testing::cleared(none_request),
+                &none_request,
                 &cloudcode_settings(true, "oauth-token"),
             )
             .unwrap();
@@ -1333,7 +1332,7 @@ mod tests {
         );
         let named_http = GoogleCloudCodeAdapter
             .build_http(
-                &refact_privacy::testing::cleared(named_request),
+                &named_request,
                 &cloudcode_settings(true, "oauth-token"),
             )
             .unwrap();

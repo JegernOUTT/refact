@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use reqwest::header::HeaderMap;
-use refact_privacy::Cleared;
 use serde_json::{Map, Value};
 
 use crate::canonical::{LlmRequest, LlmStreamDelta};
@@ -35,7 +34,7 @@ pub struct AdapterSettings {
 pub trait LlmWireAdapter: Send + Sync {
     fn build_http(
         &self,
-        req: &Cleared<LlmRequest>,
+        req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String>;
 

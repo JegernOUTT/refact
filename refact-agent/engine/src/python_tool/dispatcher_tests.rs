@@ -225,7 +225,7 @@ async fn nested_native_result_is_gui_only_and_keeps_dispatched_args_and_ids() {
         let request = crate::llm::LlmRequest::new("test".into(), vec![message]);
         OpenAiChatAdapter
             .build_http(
-                &refact_privacy::testing::cleared(request),
+                &request,
                 &AdapterSettings {
                     api_key: "test".into(),
                     auth_token: String::new(),

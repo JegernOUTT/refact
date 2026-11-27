@@ -2,7 +2,6 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_
 use serde_json::{json, Value};
 
 use refact_core::chat_types::ChatUsage;
-use refact_privacy::Cleared;
 use crate::adapter::{
     AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError, extract_extra_fields,
     insert_extra_headers,
@@ -49,7 +48,7 @@ fn supports_openai_include_extensions(endpoint: &str) -> bool {
 impl LlmWireAdapter for OpenAiResponsesAdapter {
     fn build_http(
         &self,
-        req: &Cleared<LlmRequest>,
+        req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
@@ -1326,10 +1325,6 @@ mod tests {
     use super::*;
     use refact_core::chat_types::{ChatContent, ChatMessage};
 
-    fn cleared(request: &LlmRequest) -> Cleared<LlmRequest> {
-        refact_privacy::testing::cleared(request.clone())
-    }
-
     fn default_settings() -> AdapterSettings {
         AdapterSettings {
             api_key: "test-key".to_string(),
@@ -1357,7 +1352,7 @@ mod tests {
         let request = LlmRequest::new("gpt-4.1".to_string(), vec![message]);
 
         let http = OpenAiResponsesAdapter
-            .build_http(&cleared(&request), &default_settings())
+            .build_http(&request, &default_settings())
             .unwrap();
 
         assert!(!http.body.to_string().contains("\"privacy\""));
@@ -1484,7 +1479,7 @@ mod tests {
         req.params.stop = vec!["STOP".to_string()];
 
         let http = adapter
-            .build_http(&cleared(&req), &chatgpt_backend_settings())
+            .build_http(&req, &chatgpt_backend_settings())
             .unwrap();
 
         assert!(
@@ -1531,7 +1526,7 @@ mod tests {
         req.extra_body = Some(extra);
 
         let http = adapter
-            .build_http(&cleared(&req), &chatgpt_backend_settings())
+            .build_http(&req, &chatgpt_backend_settings())
             .unwrap();
 
         assert!(
@@ -1562,7 +1557,7 @@ mod tests {
             "wss://chatgpt.com/backend-api/codex/responses".to_string(),
         );
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert!(http
             .headers
@@ -1587,7 +1582,7 @@ mod tests {
         req.params.top_p = Some(0.9);
 
         let http = adapter
-            .build_http(&cleared(&req), &default_settings())
+            .build_http(&req, &default_settings())
             .unwrap();
 
         assert!(
@@ -1613,7 +1608,7 @@ mod tests {
         );
 
         let http = adapter
-            .build_http(&cleared(&request), &xai_responses_settings())
+            .build_http(&request, &xai_responses_settings())
             .unwrap();
 
         assert!(http.body.get("include").is_none());
@@ -1996,7 +1991,7 @@ mod tests {
         .with_reasoning(crate::params::ReasoningIntent::Medium);
 
         let http = adapter
-            .build_http(&cleared(&req), &default_settings())
+            .build_http(&req, &default_settings())
             .unwrap();
 
         // Should include reasoning.encrypted_content for multi-turn support

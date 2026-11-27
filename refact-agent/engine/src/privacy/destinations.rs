@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
 use refact_privacy::{Cleared, Destination, DestinationId, DestinationKind, PrivacyAudited};
 
 use crate::caps::BaseModelRecord;
 use crate::global_context::SharedGlobalContext;
-use super::classification_cache::{ClearanceStamp, Snapshot};
 
 pub(crate) trait DestinationExt<T> {
     fn from_model_record(model_rec: &T) -> Destination;
@@ -40,37 +37,6 @@ pub(crate) fn clear_current<T: PrivacyAudited>(
     value: T,
     destination: &Destination,
 ) -> Result<Cleared<T>, refact_privacy::Refusal> {
-    clear_current_stamped(gcx, value, destination).map(|(cleared, _)| cleared)
-}
-
-pub(crate) fn clear_for_model_stamped<T: PrivacyAudited>(
-    gcx: &SharedGlobalContext,
-    value: T,
-    model_rec: &BaseModelRecord,
-) -> Result<(Cleared<T>, Arc<Snapshot>), refact_privacy::Refusal> {
-    clear_current_stamped(gcx, value, &Destination::from_model_record(model_rec))
-}
-
-pub(crate) fn clear_for_model_at_handoff<T: PrivacyAudited>(
-    gcx: &SharedGlobalContext,
-    value: T,
-    model_rec: &BaseModelRecord,
-) -> Result<(Cleared<T>, ClearanceStamp), String> {
-    let (cleared, snapshot) = clear_for_model_stamped(gcx, value, model_rec)
-        .map_err(|refusal| refusal.model_facing().to_string())?;
-    let stamp = ClearanceStamp::capture(gcx)?;
-    if !stamp.matches_snapshot(&snapshot) {
-        return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
-    }
-    stamp.finish_audit(gcx)?;
-    Ok((cleared, stamp))
-}
-
-fn clear_current_stamped<T: PrivacyAudited>(
-    gcx: &SharedGlobalContext,
-    value: T,
-    destination: &Destination,
-) -> Result<(Cleared<T>, Arc<Snapshot>), refact_privacy::Refusal> {
     let refuse = |message: String| refact_privacy::Refusal {
         destination: destination.clone(),
         offending: Vec::new(),
@@ -116,10 +82,7 @@ fn clear_current_stamped<T: PrivacyAudited>(
         #[cfg(test)]
         super::classification_cache::observe(gcx, "clearance");
         match snapshot.finish(gcx) {
-            Ok(()) => {
-                let cleared = refact_privacy::clear(value, destination, &snapshot.compiled)?;
-                return Ok((cleared, snapshot));
-            }
+            Ok(()) => return refact_privacy::clear(value, destination, &snapshot.compiled),
             Err(message)
                 if message == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
                     && attempt + 1 < MAX_ATTEMPTS => {}

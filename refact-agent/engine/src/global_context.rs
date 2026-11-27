@@ -420,6 +420,7 @@ pub struct GlobalContext {
     pub(crate) python_write_revocations:
         StdMutex<Vec<std::sync::Weak<refact_python_kernel::write_revocation::WriteRevocation>>>,
     pub privacy_classification: crate::privacy::classification_cache::ClassificationCache,
+    pub(crate) filename_privacy: crate::privacy::filename_filter::FilenameCache,
     pub file_index: Arc<crate::file_index::FileIndex>,
     pub privacy_match_counts: Arc<StdRwLock<crate::privacy::PrivacyMatchCounts>>,
     pub privacy_observation_runtime: Arc<StdRwLock<PrivacyObservationRuntimeState>>,
@@ -1253,6 +1254,7 @@ pub async fn create_global_context(
         privacy_policy_io: AMutex::new(()),
         python_write_revocations: StdMutex::new(Vec::new()),
         privacy_classification: Default::default(),
+        filename_privacy: Default::default(),
         file_index: Arc::new(crate::file_index::FileIndex::default()),
         privacy_match_counts: Arc::new(StdRwLock::new(Default::default())),
         privacy_observation_runtime: Arc::new(StdRwLock::new(
@@ -1826,6 +1828,7 @@ pub mod tests {
             privacy_policy_io: AMutex::new(()),
             python_write_revocations: StdMutex::new(Vec::new()),
             privacy_classification: Default::default(),
+            filename_privacy: Default::default(),
             file_index: Arc::new(crate::file_index::FileIndex::default()),
             privacy_match_counts: Arc::new(StdRwLock::new(Default::default())),
             privacy_observation_runtime: Arc::new(StdRwLock::new(

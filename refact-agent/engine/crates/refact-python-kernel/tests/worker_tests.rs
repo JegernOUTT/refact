@@ -236,6 +236,7 @@ async fn worker_serves_file_io_and_reports_fs_events() {
         capture_dir: Some(root.join("captures")),
         deny_write: Default::default(),
         deny_read: Default::default(),
+        filename_filter: None,
     })
     .await
     .unwrap();
@@ -297,6 +298,7 @@ async fn worker_checks_live_privacy_without_receiving_an_engine_reply() {
             ..Default::default()
         },
         deny_read: PathDenyRules::default(),
+        filename_filter: None,
     })
     .await
     .unwrap();

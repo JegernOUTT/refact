@@ -19,6 +19,8 @@ use crate::privacy::records::DerivedPrivacyZones;
 #[derive(Debug, Serialize)]
 pub struct PrivacyPolicyResponse {
     pub policy: PrivacyPolicy,
+    pub filename_filter_enabled: bool,
+    pub effective_filename_filter_enabled: bool,
     pub destinations: Vec<Destination>,
     pub match_counts: BTreeMap<String, usize>,
     pub discovery_deferred: bool,
@@ -580,6 +582,8 @@ fn policy_response(
 ) -> PrivacyPolicyResponse {
     let has_project_overrides = policy != effective;
     PrivacyPolicyResponse {
+        filename_filter_enabled: policy.filename_filter_enabled(),
+        effective_filename_filter_enabled: effective.filename_filter_enabled(),
         policy,
         destinations,
         match_counts,
@@ -922,6 +926,8 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(posted["policy"]["zones"][0]["name"], "secrets");
+        assert_eq!(posted["filename_filter_enabled"], true);
+        assert_eq!(posted["effective_filename_filter_enabled"], true);
         assert_eq!(posted["match_counts"], json!({}));
         assert_eq!(posted["destinations"], json!([]));
         assert_eq!(posted["discovery_deferred"], true);
@@ -937,7 +943,7 @@ mod tests {
         assert_eq!(posted["has_project_overrides"], false);
 
         let (status, loaded) = json_request(
-            router,
+            router.clone(),
             Request::builder()
                 .uri("/v1/privacy/policy")
                 .body(Body::empty())
@@ -954,6 +960,19 @@ mod tests {
             .unwrap()
             .iter()
             .any(|destination| destination["id"] == "trusted"));
+
+        let mut switched_off = loaded["policy"].clone();
+        switched_off["enabled"] = json!(false);
+        let (status, saved_policy) = json_request(
+            router,
+            post_json("/v1/privacy/policy", switched_off.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved_policy["policy"], switched_off);
+        assert_eq!(saved_policy["filename_filter_enabled"], false);
+        assert_eq!(saved_policy["effective_filename_filter_enabled"], false);
+
         let saved = tokio::fs::read_to_string(config.path().join("privacy.yaml"))
             .await
             .unwrap();

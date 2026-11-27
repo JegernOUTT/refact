@@ -452,6 +452,7 @@ async fn hostfs_import_glob_append_and_reconfiguration() {
             capture_dir: Some(root.join("captures")),
             deny_write: Default::default(),
             deny_read: Default::default(),
+            filename_filter: None,
         })
         .await
         .unwrap();

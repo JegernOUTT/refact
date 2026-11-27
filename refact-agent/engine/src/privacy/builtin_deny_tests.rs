@@ -10,8 +10,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
 use crate::privacy::records::{
-    apply_shell_observation, new_derived_privacy_zones, provider_destination,
-    shell_observation_needed_for_session, shell_observation_reason_for_session, ShellReadDecision,
+    apply_shell_observation, new_derived_privacy_zones, provider_destination, ShellReadDecision,
 };
 use crate::tools::tools_description::Tool;
 use crate::worktrees::types::WorktreeMeta;
@@ -474,54 +473,6 @@ async fn edit_tools_cannot_read_change_create_or_remove_the_users_private_browse
 }
 
 #[tokio::test]
-async fn shell_observation_is_needed_exactly_while_the_users_files_exist() {
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let destination = provider_destination("model");
-    let derived = new_derived_privacy_zones();
-    let cache = dunce::canonicalize(&gcx.cache_dir).unwrap();
-    assert!(!shell_observation_needed_for_session(
-        &gcx,
-        &destination,
-        &derived
-    ));
-
-    let layout = layout_under(&cache);
-    refact_privacy::builtin::user_files_changed();
-    let reason = shell_observation_reason_for_session(&gcx, &destination, &derived);
-    assert!(reason.needed());
-    assert_eq!(reason.private_user_files, 1);
-    assert_eq!(reason.blocked_patterns, 0);
-    assert_eq!(reason.guarded_zones, 0);
-    assert_eq!(reason.derived_labels, 0);
-
-    std::fs::remove_dir_all(
-        layout
-            .upload
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap(),
-    )
-    .unwrap();
-    refact_privacy::builtin::user_files_changed();
-    assert!(
-        shell_observation_needed_for_session(&gcx, &destination, &derived),
-        "a retained download is still on disk"
-    );
-
-    std::fs::remove_file(&layout.download).unwrap();
-    std::fs::remove_file(&layout.meta).unwrap();
-    refact_privacy::builtin::user_files_changed();
-    assert!(
-        !shell_observation_needed_for_session(&gcx, &destination, &derived),
-        "no private file is left; the agent's own artifacts do not count"
-    );
-    assert!(layout.control.is_file());
-}
-
-#[tokio::test]
 async fn a_shell_read_of_a_private_file_is_denied_whatever_the_policy_says() {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let cache = dunce::canonicalize(&gcx.cache_dir).unwrap();
@@ -679,10 +630,10 @@ async fn read_admission_upload_validation_and_model_context_refuse_the_private_f
 }
 
 #[tokio::test]
-async fn the_browser_shells_real_profile_layout_is_private_and_turns_observation_on() {
+async fn the_browser_shells_real_profile_layout_is_private() {
     use crate::integrations::browser_runtime::project_browser::ProjectBrowserScope;
     use refact_browser::shell::downloads::{downloads_root, incoming_root, staging_root};
-    use refact_privacy::builtin::{is_private_path, user_files_changed, user_files_present};
+    use refact_privacy::builtin::is_private_path;
 
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let cache = dunce::canonicalize(&gcx.cache_dir).unwrap();
@@ -709,28 +660,4 @@ async fn the_browser_shells_real_profile_layout_is_private_and_turns_observation
     for path in [&agent_download, &agent_artifact] {
         assert!(!is_private_path(path), "{}", path.display());
     }
-
-    user_files_changed();
-    assert!(!user_files_present(&cache));
-    for (path, cleanup) in [
-        (&staged, &staged_dir),
-        (&retained, &retained),
-        (&incoming, &incoming),
-    ] {
-        write(path, "x");
-        user_files_changed();
-        assert!(user_files_present(&cache), "{}", path.display());
-        if cleanup.is_dir() {
-            std::fs::remove_dir_all(cleanup).unwrap();
-        } else {
-            std::fs::remove_file(cleanup).unwrap();
-        }
-        user_files_changed();
-        assert!(!user_files_present(&cache), "{}", path.display());
-    }
-
-    write(&agent_download, "x");
-    write(&agent_artifact, "x");
-    user_files_changed();
-    assert!(!user_files_present(&cache));
 }

@@ -76,7 +76,7 @@ async fn custom_bearer_full_request_omits_internal_config_and_subscription_mutat
 }
 
 #[tokio::test]
-async fn cloud_retry_rechecks_sealed_privacy_before_preparation() {
+async fn secondary_claude_stream_keeps_its_privacy_audit() {
     let app = tests::app_with_privacy_policy(tests::privacy_policy("trusted")).await;
     let mut model = tests::model_record("untrusted");
     model.wire_format = WireFormat::AnthropicMessages;
@@ -93,33 +93,9 @@ async fn cloud_retry_rechecks_sealed_privacy_before_preparation() {
         reasoning_type: None,
         supports_temperature: true,
     };
-    let prepared = PreparedLlmStreamRequest {
-        client: reqwest::Client::new(),
-        wire_format: model.wire_format,
-        adapter: get_adapter(model.wire_format),
-        adapter_settings: tests::adapter_settings(&model),
-        http_parts: Arc::new(HttpParts {
-            url: "http://127.0.0.1:1".into(),
-            headers: Default::default(),
-            body: json!({}),
-        }),
-        http_body: hyper::body::Bytes::from_static(b"{}"),
-        command_credential: None,
-        snapshot_for_commit: None,
-        header_deadline: Some(Duration::from_secs(1)),
-        request_model_id: String::new(),
-        request_message_count: 0,
-        fence: None,
-    };
-    let config = ClaudeTransportConfig {
-        backend: ClaudeBackend::Bedrock,
-        ..Default::default()
-    };
-    let error = send_claude_cloud_request(&app, &params, &prepared, &config)
-        .await
-        .err()
-        .unwrap();
-    assert!(error.starts_with("Request not sent: user privacy policy"));
+    let mut collector = ReplayCollector::default();
+    let error = run_llm_stream(app, params, &mut collector).await.err().unwrap();
+    assert!(error.message.starts_with("Request not sent: user privacy policy"));
 }
 
 fn crc(bytes: &[u8]) -> u32 {

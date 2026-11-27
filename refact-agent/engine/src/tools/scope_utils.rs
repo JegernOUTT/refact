@@ -966,6 +966,15 @@ pub fn validate_scope_files(files: Vec<String>, scope: &str) -> Result<Vec<Strin
     }
 }
 
+pub(crate) fn filter_filename_candidates<T>(
+    files: &mut Vec<T>,
+    gcx: &Arc<GlobalContext>,
+    model: &str,
+    path: impl Fn(&T) -> &Path,
+) {
+    files.retain(|file| crate::privacy::filename_filter::check_path(gcx, model, path(file)).is_ok());
+}
+
 #[cfg(test)]
 mod worktree_scope_read_tools {
     use super::*;

@@ -31,12 +31,13 @@ use crate::postprocessing::pp_command_output::OutputFilter;
 use crate::files_correction::shortify_paths;
 use crate::files_in_workspace::{
     check_file_privacy_for_read_preparation_with_context,
-    get_file_text_from_memory_or_disk_for_model_context_with_context, prepare_file_read_context,
+    get_file_text_from_memory_or_disk_for_model_context_with_context, prepare_model_file_read_context,
     FileReadContext,
 };
 use crate::global_context::GlobalContext;
 use crate::tools::scope_utils::{
-    format_scope_notices, resolve_scope_with_execution_scope_limited_for_model_context,
+    filter_filename_candidates, format_scope_notices,
+    resolve_scope_with_execution_scope_limited_for_model_context,
     validate_scope_files,
 };
 use crate::tools::tools_description::{
@@ -423,12 +424,13 @@ impl Tool for ToolRegexSearch {
             .unwrap_or(DEFAULT_MAX_TOTAL_MATCHES)
             .clamp(1, CAP_MAX_TOTAL_MATCHES);
 
-        let (gcx, execution_scope, abort_flag, memory_reader) = {
+        let (gcx, execution_scope, abort_flag, current_model, memory_reader) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
                 cgcx.abort_flag.clone(),
+                cgcx.current_model.clone(),
                 crate::tools::tool_task_memory::related_memory_access_context(
                     cgcx.task_meta.as_ref(),
                 ),
@@ -444,8 +446,10 @@ impl Tool for ToolRegexSearch {
             Some(&abort_flag),
         )
         .await?;
-        let read_context = Arc::new(prepare_file_read_context(gcx.clone()).await);
-        let files_in_scope = validate_scope_files(scoped_files.files, &scope)?
+        let read_context = Arc::new(
+            prepare_model_file_read_context(gcx.clone(), current_model.clone()).await,
+        );
+        let mut files_in_scope = validate_scope_files(scoped_files.files, &scope)?
             .into_iter()
             .filter(|path| {
                 check_file_privacy_for_read_preparation_with_context(
@@ -456,7 +460,15 @@ impl Tool for ToolRegexSearch {
             })
             .collect::<Vec<_>>();
 
-        let mut all_content = format_scope_notices(&scoped_files.notices);
+        let had_search_candidates = !files_in_scope.is_empty();
+        filter_filename_candidates(&mut files_in_scope, &gcx, &current_model, |path| {
+            std::path::Path::new(path)
+        });
+        let mut all_content = if had_search_candidates && files_in_scope.is_empty() {
+            String::new()
+        } else {
+            format_scope_notices(&scoped_files.notices)
+        };
         let mut all_search_results = Vec::new();
 
         let regex = match Regex::new(&pattern) {
@@ -478,11 +490,14 @@ impl Tool for ToolRegexSearch {
         )
         .await?;
         let RegexSearchOutcome {
-            matches: search_results,
+            matches: mut search_results,
             files_scanned,
             files_total,
             stopped_early,
         } = search_outcome;
+        filter_filename_candidates(&mut search_results, &gcx, &current_model, |result| {
+            std::path::Path::new(&result.file_name)
+        });
         let mut references = NativeReferences::new();
         references.add_query(
             &pattern,
@@ -581,7 +596,7 @@ impl Tool for ToolRegexSearch {
         }
 
         // Append related memories (short form) based on the matched file paths.
-        let related_section = {
+        let (related_section, related_paths) = {
             let idx_arc = { gcx.knowledge_index.clone() };
             let idx_guard = idx_arc.lock().await;
             let matched_files: Vec<String> = all_search_results
@@ -593,12 +608,17 @@ impl Tool for ToolRegexSearch {
             if cards.is_empty() {
                 cards = idx_guard.related_for_related_files(&matched_files, 8);
             }
-            format_related_memories_section(&cards, &memory_reader)
+            cards.retain(|card| crate::tools::tool_task_memory::memory_tags_visible_to_reader(&card.tags, &memory_reader));
+            filter_filename_candidates(&mut cards, &gcx, &current_model, |card| card.file_path.as_path());
+            cards.truncate(5);
+            let related_paths = cards.iter().map(|card| card.file_path.clone()).collect::<Vec<_>>();
+            (format_related_memories_section(&cards, &memory_reader), related_paths)
         };
 
-        let disclosed_paths = all_search_results
+        let disclosed_paths = search_results
             .iter()
-            .map(|cf| PathBuf::from(&cf.file_name))
+            .map(|result| PathBuf::from(&result.file_name))
+            .chain(related_paths)
             .unique()
             .collect::<Vec<_>>();
         let mut results = vec_context_file_to_context_tools(all_search_results);
@@ -805,7 +825,7 @@ mod tests {
         }
 
         let abort = Arc::new(AtomicBool::new(true));
-        let read_context = Arc::new(prepare_file_read_context(gcx.clone()).await);
+        let read_context = Arc::new(crate::files_in_workspace::prepare_file_read_context(gcx.clone()).await);
         let result =
             search_files_with_regex(gcx, "needle", &files, 0, 50, 25, 200, abort, read_context)
                 .await;
@@ -829,7 +849,7 @@ mod tests {
         let files = vec![file.to_string_lossy().to_string()];
 
         let abort = Arc::new(AtomicBool::new(false));
-        let read_context = Arc::new(prepare_file_read_context(gcx.clone()).await);
+        let read_context = Arc::new(crate::files_in_workspace::prepare_file_read_context(gcx.clone()).await);
         let outcome =
             search_files_with_regex(gcx, "needle", &files, 1, 50, 25, 200, abort, read_context)
                 .await

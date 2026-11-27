@@ -147,10 +147,6 @@ impl ClearanceStamp {
         &self.key.workspaces
     }
 
-    pub(crate) fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
-        self.key == snapshot.key
-    }
-
     pub(crate) fn finish_audit(&self, gcx: &GlobalContext) -> Result<(), String> {
         if privacy_key(gcx)? != self.key || self.try_commit_scope(gcx).is_none() {
             return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());

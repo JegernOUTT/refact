@@ -16,6 +16,3 @@ rand.workspace = true
 sha2.workspace = true
 lazy_static.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-refact-privacy = { path = "../refact-privacy", features = ["test-util"] }

@@ -76,6 +76,7 @@ async fn assert_self_exec_worker_runs_code_and_host_filesystem_and_is_killed(pro
             capture_dir: None,
             deny_write: Default::default(),
             deny_read: Default::default(),
+            filename_filter: None,
         })
         .await
         .unwrap();

@@ -870,14 +870,14 @@ impl ProviderScope {
 async fn provider_boundary(
     admit: bool,
     retry: bool,
-    check: impl FnOnce() -> Result<(), LlmStreamError>,
+    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
 ) -> Result<(), LlmStreamError> {
     let Ok(scope) = PROVIDER_SCOPE.try_with(Clone::clone) else {
-        return check();
+        return check(None);
     };
     let mut session = scope.lock_for_boundary(retry, admit).await?;
     let admitted = scope.admitted.load(Ordering::Acquire);
-    check()?;
+    check(Some(&mut session))?;
     if admit && !admitted {
         if scope.main_request {
             scope.admitted.store(true, Ordering::Release);
@@ -895,11 +895,11 @@ async fn provider_boundary(
 }
 
 pub(crate) async fn verify_provider_request() -> Result<(), LlmStreamError> {
-    provider_boundary(false, false, || Ok(())).await
+    provider_boundary(false, false, |_| Ok(())).await
 }
 
 pub(crate) async fn verify_provider_retry() -> Result<(), LlmStreamError> {
-    provider_boundary(false, true, || Ok(())).await
+    provider_boundary(false, true, |_| Ok(())).await
 }
 
 pub(crate) async fn admit_provider_request() -> Result<(), LlmStreamError> {
@@ -909,6 +909,13 @@ pub(crate) async fn admit_provider_request() -> Result<(), LlmStreamError> {
 pub(crate) async fn admit_provider_request_checked(
     retry: bool,
     check: impl FnOnce() -> Result<(), LlmStreamError>,
+) -> Result<(), LlmStreamError> {
+    admit_provider_request_with_session_check(retry, |_| check()).await
+}
+
+pub(crate) async fn admit_provider_request_with_session_check(
+    retry: bool,
+    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
 ) -> Result<(), LlmStreamError> {
     provider_boundary(true, retry, check).await
 }

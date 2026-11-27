@@ -18,6 +18,7 @@ async fn raised(code: &str, globals: &[&str]) -> (String, String) {
                 capture_dir: None,
                 deny_write: Default::default(),
                 deny_read: Default::default(),
+                filename_filter: None,
             })
             .await
             .unwrap();

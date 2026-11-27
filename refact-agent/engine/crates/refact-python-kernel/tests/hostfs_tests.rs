@@ -4168,6 +4168,7 @@ async fn script_write_policy_rechecks_open_handles_in_later_runs() {
                 capture_dir: config.capture_dir,
                 deny_write: config.deny_write,
                 deny_read: config.deny_read,
+                filename_filter: config.filename_filter,
             })
             .await
             .unwrap();

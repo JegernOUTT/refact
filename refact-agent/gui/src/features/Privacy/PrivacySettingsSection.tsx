@@ -2,22 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 
 import {
-  Badge,
   Button,
   Dialog,
   ErrorState,
   LoadingState,
   SaveStatus,
   SettingItem,
-  StatusDot,
   Switch,
 } from "../../components/ui";
 import { useReducedMotion } from "../../hooks";
 import {
+  filenameFilterEnabled,
   type PrivacyPolicy,
+  type PrivacyPolicyResponse,
   type PrivacyZone,
   useGetPrivacyPolicyQuery,
-  useGetPrivacyStatusQuery,
   useUpdatePrivacyPolicyMutation,
 } from "../../services/refact/privacy";
 import { SettingsGroup, SettingsSection } from "../Settings/SettingsSection";
@@ -114,20 +113,21 @@ interface PendingRemoval {
 
 export function PrivacySettingsSection() {
   const policyQuery = useGetPrivacyPolicyQuery();
-  const statusQuery = useGetPrivacyStatusQuery(undefined);
   const [updatePolicy, updateState] = useUpdatePrivacyPolicyMutation();
   const [saveError, setSaveError] = useState<string | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(
     null,
   );
-  const [serverPolicy, setServerPolicy] = useState<PrivacyPolicy | null>(null);
+  const [savedResponse, setSavedResponse] =
+    useState<PrivacyPolicyResponse | null>(null);
+  const serverPolicy = savedResponse?.policy;
   const [draftZones, setDraftZones] = useState<PrivacyZone[] | null>(null);
   const draftZonesRef = useRef<PrivacyZone[] | null>(null);
   const [baselineZones, setBaselineZones] = useState<PrivacyZone[] | null>(
     null,
   );
   const baselineZonesRef = useRef<PrivacyZone[] | null>(null);
-  const queriedPolicyRef = useRef<PrivacyPolicy | null>(null);
+  const queriedResponseRef = useRef<PrivacyPolicyResponse | null>(null);
   const pendingSavedPolicyRef = useRef<PrivacyPolicy | null>(null);
   const [matrixOpen, setMatrixOpen] = useState(false);
   const matrixRef = useRef<HTMLDivElement>(null);
@@ -168,7 +168,7 @@ export function PrivacySettingsSection() {
   );
 
   useEffect(() => {
-    if (!data || data.policy === queriedPolicyRef.current) return;
+    if (!data || data === queriedResponseRef.current) return;
 
     const pendingSavedPolicy = pendingSavedPolicyRef.current;
     if (pendingSavedPolicy && !policiesEqual(data.policy, pendingSavedPolicy)) {
@@ -176,8 +176,8 @@ export function PrivacySettingsSection() {
     }
 
     pendingSavedPolicyRef.current = null;
-    queriedPolicyRef.current = data.policy;
-    setServerPolicy(data.policy);
+    queriedResponseRef.current = data;
+    setSavedResponse(data);
     const currentZones = draftZonesRef.current;
     const currentBaseline = baselineZonesRef.current;
     if (
@@ -215,7 +215,7 @@ export function PrivacySettingsSection() {
       try {
         const response = await updatePolicy(policy).unwrap();
         pendingSavedPolicyRef.current = response.policy;
-        setServerPolicy(response.policy);
+        setSavedResponse(response);
         if (replaceZoneBaseline) {
           setZoneBaseline(response.policy.zones);
         }
@@ -308,7 +308,7 @@ export function PrivacySettingsSection() {
           zones: base.zones.filter((zone) => zone.name !== removal.origin),
         }).unwrap();
         pendingSavedPolicyRef.current = response.policy;
-        setServerPolicy(response.policy);
+        setSavedResponse(response);
         baselineZonesRef.current = response.policy.zones;
         setBaselineZones(response.policy.zones);
         const latest = draftZonesRef.current ?? draft;
@@ -351,7 +351,7 @@ export function PrivacySettingsSection() {
     return (
       <SettingsSection
         title="Privacy & Access"
-        description="Decide which files leave your machine, and what each destination is allowed to touch."
+        description="Configure filename and path rules, and manage destination access."
       >
         <LoadingState label="Loading privacy policy" variant="full" />
       </SettingsSection>
@@ -362,7 +362,7 @@ export function PrivacySettingsSection() {
     return (
       <SettingsSection
         title="Privacy & Access"
-        description="Decide which files leave your machine, and what each destination is allowed to touch."
+        description="Configure filename and path rules, and manage destination access."
       >
         <ErrorState
           title="Failed to load privacy policy"
@@ -379,37 +379,12 @@ export function PrivacySettingsSection() {
   }
 
   const displayedPolicy = policyWithDraft ?? data.policy;
-  const configError = data.error ?? statusQuery.data?.config_error;
-  const observation = statusQuery.data?.observation;
-  const observationDescription = statusQuery.isError
-    ? "Observation status could not be checked."
-    : observation?.platform_supported === false
-      ? `File observation is not implemented on ${
-          statusQuery.data?.platform ?? "this platform"
-        }.`
-      : observation?.runtime_available
-        ? "Tracks files read by shell and process tools."
-        : observation?.last_error ??
-          "No observation attempt has run yet. Runtime availability is unknown.";
-  const observationLabel = statusQuery.isLoading
-    ? "Checking"
-    : statusQuery.isError
-      ? "Status unavailable"
-      : observation?.platform_supported === false
-        ? "Unsupported platform"
-        : observation?.runtime_available
-          ? "Runtime active"
-          : observation?.last_error
-            ? "Degraded attribution"
-            : "Runtime unknown";
-  const observationTone =
-    statusQuery.isError ||
-    observation?.platform_supported === false ||
-    observation?.last_error
-      ? "warning"
-      : observation?.runtime_available
-        ? "success"
-        : "muted";
+  const currentResponse = savedResponse ?? data;
+  const configError = currentResponse.error;
+  const filenameFilterOn = filenameFilterEnabled(currentResponse);
+  const projectFilterOn =
+    !filenameFilterOn &&
+    currentResponse.effective_filename_filter_enabled === true;
 
   const saveStatus = updateState.isLoading
     ? "saving"
@@ -437,7 +412,7 @@ export function PrivacySettingsSection() {
   return (
     <SettingsSection
       title="Privacy & Access"
-      description="Decide which files leave your machine, and what each destination is allowed to touch."
+      description="Configure filename and path rules, and manage destination access."
       width="wide"
     >
       {configError ? (
@@ -454,7 +429,7 @@ export function PrivacySettingsSection() {
           description={saveError}
         />
       ) : null}
-      {data.has_project_overrides ? (
+      {currentResponse.has_project_overrides ? (
         <p className={styles.noteLine}>
           A project <code>.refact/privacy.yaml</code> tightens this policy
           further. You are editing the global policy here; project files can
@@ -462,30 +437,31 @@ export function PrivacySettingsSection() {
         </p>
       ) : null}
 
-      <SettingsGroup
-        title="Shell file observation"
-        description={observationDescription}
-      >
-        <div className={`${styles.capabilityBanner} rf-enter`}>
-          <Badge tone={observationTone} variant="soft">
-            <StatusDot
-              aria-hidden="true"
-              status={
-                observationTone === "warning"
-                  ? "warning"
-                  : observationTone === "success"
-                    ? "success"
-                    : "in_progress"
+      <SettingsGroup title="File privacy">
+        <SettingItem
+          title="Filter files by name or path"
+          description="Apply the filename and path rules below when Refact accesses files through supported tools. This does not scan pasted text or protect shell commands or their output. MCP and subagent access rules, sandboxing, and credential protections are separate."
+          control={
+            <Switch
+              aria-label="Filter files by name or path"
+              checked={filenameFilterOn}
+              disabled={updateState.isLoading || configError !== null}
+              onCheckedChange={(enabled) =>
+                void save({ ...(currentPolicy ?? data.policy), enabled })
               }
             />
-            {observationLabel}
-          </Badge>
-        </div>
+          }
+        />
+        {projectFilterOn ? (
+          <p className={styles.noteLine}>
+            Global file filtering is off, but project file rules are active.
+          </p>
+        ) : null}
       </SettingsGroup>
 
       <SettingsGroup
         title="What is sensitive"
-        description="A zone is a set of files matched by glob patterns. A file belongs to the first zone listed here whose patterns match it, so put narrow zones above broad ones."
+        description="When file filtering is on, the first zone with a matching glob pattern applies. Put narrow zones above broad ones."
       >
         <div className={styles.groupContent}>
           <SaveStatus state={zoneSaveStatus} />
@@ -528,13 +504,13 @@ export function PrivacySettingsSection() {
 
       <SettingsGroup
         title="Blocked patterns"
-        description="Blocked from every destination, including local models. Overrides every zone."
+        description="When file filtering is on, matching files are blocked from every destination, including local models. Overrides every zone."
       >
         <div className={styles.blockedBox}>
           <PatternChips
             addLabel="Add blocked pattern"
             disabled={updateState.isLoading}
-            emptyLabel="Nothing is globally blocked"
+            emptyLabel="No global blocked patterns"
             patterns={currentPolicy?.blocked ?? data.policy.blocked}
             placeholder="e.g. id_rsa"
             onChange={(blocked) =>

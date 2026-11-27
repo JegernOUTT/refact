@@ -1,6 +1,7 @@
 use super::handlers::instant_settings::{ProviderScope, SETTINGS_DISPATCH_REFUSED};
 use super::perf_diagnostics;
-use super::stream_core::{CountHandoff, LlmStreamError, ABORT_ERROR_MESSAGE};
+use super::stream_core::{revalidate_filename_policy, CountHandoff, FilenameAudit, LlmStreamError, ABORT_ERROR_MESSAGE};
+use super::types::ChatSession;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,7 +18,7 @@ use crate::caps::BaseModelRecord;
 use crate::global_context::SharedGlobalContext;
 use crate::llm::adapter::{AdapterSettings, HttpParts, LlmWireAdapter};
 use crate::llm::LlmRequest;
-use crate::privacy::{classification_cache::ClearanceStamp, destinations::clear_for_model_at_handoff};
+use crate::privacy::filename_filter;
 use crate::providers::oauth_refresh::resolve_live_oauth_model;
 use refact_core::model_caps::{ANTHROPIC_CLOUD_TOKENIZER, CLAUDE_CLOUD_TOKENIZER_ALIAS};
 
@@ -73,6 +74,7 @@ pub(super) fn spawn_input_token_count_task(
     chat_id: Option<String>,
     admission: Option<ScopedCount>,
     abort: Arc<AtomicBool>,
+    filename_policy: Option<FilenameAudit>,
 ) -> Option<JoinHandle<Option<CloudInputTokenCount>>> {
     let cloud_tokenizer_kind = cloud_tokenizer_kind(&model_rec.tokenizer)?;
     if admission.is_some()
@@ -96,7 +98,7 @@ pub(super) fn spawn_input_token_count_task(
         }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort).await
+                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, filename_policy).await
             }
         };
         if let Some(started_at) = started_at {
@@ -189,32 +191,28 @@ fn body_usize(body: &Value, key: &str) -> Option<usize> {
 }
 
 fn anthropic_count_http_parts(
-    gcx: &SharedGlobalContext,
     req: &LlmRequest,
-    model_rec: &BaseModelRecord,
     settings: &AdapterSettings,
-) -> Result<(HttpParts, usize, ClearanceStamp), String> {
+) -> Result<(HttpParts, usize), String> {
     if settings.api_key.is_empty() && settings.auth_token.is_empty() {
         return Err("Anthropic cloud token count requires an API key or auth token".to_string());
     }
     let count_url = anthropic_count_url(&settings.endpoint)
         .ok_or_else(|| "Anthropic cloud token count requires a /messages endpoint".to_string())?;
 
-    let (cleared_req, privacy) = clear_for_model_at_handoff(gcx, req.clone(), model_rec)?;
     let mut http =
-        crate::llm::adapters::anthropic::AnthropicAdapter.build_http(&cleared_req, settings)?;
+        crate::llm::adapters::anthropic::AnthropicAdapter.build_http(req, settings)?;
     let output_token_reserve =
         body_usize(&http.body, "max_tokens").unwrap_or(req.params.max_tokens);
     http.url = count_url;
     strip_anthropic_count_unsupported_fields(&mut http.body);
-    Ok((http, output_token_reserve, privacy))
+    Ok((http, output_token_reserve))
 }
 
 fn cloud_count_http_parts(
-    gcx: &SharedGlobalContext,
     req: &LlmRequest,
     model_rec: &BaseModelRecord,
-) -> Result<Option<(HttpParts, usize, ClearanceStamp)>, String> {
+) -> Result<Option<(HttpParts, usize)>, String> {
     if model_rec
         .extra_headers
         .contains_key(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
@@ -249,7 +247,7 @@ fn cloud_count_http_parts(
 
     let parts = match kind {
         CloudTokenizerKind::Anthropic => {
-            anthropic_count_http_parts(gcx, req, model_rec, &settings)?
+            anthropic_count_http_parts(req, &settings)?
         }
     };
     Ok(Some(parts))
@@ -267,7 +265,7 @@ async fn send_cloud_count_request(
     client: &reqwest::Client,
     http_parts: &HttpParts,
     scope: Option<&ProviderScope>,
-    check: impl FnOnce() -> Result<(), LlmStreamError>,
+    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
 ) -> Result<usize, String> {
     let mut request = client
         .post(&http_parts.url)
@@ -306,12 +304,12 @@ async fn send_cloud_count_request(
 
 async fn check_count_handoff(
     scope: Option<&ProviderScope>,
-    check: impl FnOnce() -> Result<(), LlmStreamError>,
+    check: impl FnOnce(Option<&mut ChatSession>) -> Result<(), LlmStreamError>,
 ) -> Result<(), LlmStreamError> {
     let Some(scope) = scope else {
-        return check();
+        return check(None);
     };
-    let live = scope.session.lock().await;
+    let mut live = scope.session.lock().await;
     if scope.execution_abort.load(Ordering::Acquire)
         || live.user_interrupt_flag.load(Ordering::Acquire)
         || !Arc::ptr_eq(&scope.execution_abort, &live.execution_abort)
@@ -342,7 +340,7 @@ async fn check_count_handoff(
             return Err(refused().into());
         }
     }
-    check()
+    check(Some(&mut live))
 }
 
 async fn try_count_input_tokens(
@@ -352,6 +350,7 @@ async fn try_count_input_tokens(
     model_rec: &BaseModelRecord,
     scoped: Option<(ProviderScope, CountHandoff)>,
     abort: &AtomicBool,
+    filename_policy: Option<FilenameAudit>,
 ) -> Option<CloudInputTokenCount> {
     let provider = model_rec.id.split('/').next().unwrap_or_default();
     let revision = gcx
@@ -373,7 +372,7 @@ async fn try_count_input_tokens(
         }
     };
     let model_rec = live_model.as_ref().unwrap_or(model_rec);
-    let (parts, output_token_reserve, privacy) = match cloud_count_http_parts(gcx, req, model_rec) {
+    let (parts, output_token_reserve) = match cloud_count_http_parts(req, model_rec) {
         Ok(Some(parts)) => parts,
         Ok(None) => return None,
         Err(err) => {
@@ -390,7 +389,7 @@ async fn try_count_input_tokens(
     );
 
     let auth_epoch = crate::providers::oauth_refresh::model_oauth_auth_epoch(model_rec);
-    let check = || {
+    let check = |session: Option<&mut ChatSession>| {
         if abort.load(Ordering::Acquire) {
             return Err(ABORT_ERROR_MESSAGE.to_owned().into());
         }
@@ -403,13 +402,13 @@ async fn try_count_input_tokens(
         {
             return Err("Cloud count provider changed".to_owned().into());
         }
-        let _privacy = privacy
-            .try_commit_scope(gcx)
-            .ok_or_else(|| refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.to_owned())?;
         drop(providers);
-        drop(_privacy);
-        if let Some(handoff) = &handoff {
-            handoff.verify()?;
+        if let (Some(handoff), Some(session)) = (&handoff, session) {
+            handoff.verify(session)?;
+        } else if let Some((mut audited_policy, _)) = filename_policy {
+            revalidate_filename_policy(gcx, &mut audited_policy, &req.messages, &model_rec.id, None)?;
+        } else {
+            filename_filter::check_messages(gcx, &req.messages, &model_rec.id)?;
         }
         Ok(())
     };
@@ -457,7 +456,6 @@ mod tests {
     use super::*;
     use crate::call_validation::ChatMessage;
     use crate::llm::WireFormat;
-    use refact_privacy::PrivacyPolicy;
 
     #[tokio::test(start_paused = true)]
     async fn ready_cloud_count_is_preserved_on_stop() {
@@ -563,6 +561,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
 
@@ -607,9 +606,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn native_search_count_body_matches_stream_permission() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
+    #[test]
+    fn native_search_count_body_matches_stream_permission() {
         let mut model = base_model(
             ANTHROPIC_CLOUD_TOKENIZER,
             WireFormat::AnthropicMessages,
@@ -619,22 +617,21 @@ mod tests {
         for enabled in [false, true] {
             let mut request = req();
             request.native_web_search_enabled = enabled;
-            let (count, _, _) = cloud_count_http_parts(&gcx, &request, &model)
+            let (count, _) = cloud_count_http_parts(&request, &model)
                 .unwrap()
                 .unwrap();
             let mut settings = test_settings(&model);
             settings.native_web_search_enabled = request.native_web_search_enabled;
             let stream = crate::llm::adapters::anthropic::AnthropicAdapter
-                .build_http(&cleared(request.clone(), &model), &settings)
+                .build_http(&request, &settings)
                 .unwrap();
             assert_eq!(count.body.get("tools"), stream.body.get("tools"));
             assert_eq!(count.body.get("tools").is_some(), enabled);
         }
     }
 
-    #[tokio::test]
-    async fn native_claude_count_never_derives_anthropic_endpoint() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
+    #[test]
+    fn native_claude_count_never_derives_anthropic_endpoint() {
         for backend in ["bedrock", "vertex", "custom", "foundry", "anthropic"] {
             let mut model = base_model(
                 ANTHROPIC_CLOUD_TOKENIZER,
@@ -646,7 +643,7 @@ mod tests {
                 refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER.into(),
                 format!("{{\"backend\":\"{backend}\"}}"),
             );
-            let error = cloud_count_http_parts(&gcx, &req(), &model).err().unwrap();
+            let error = cloud_count_http_parts(&req(), &model).err().unwrap();
             assert!(error.contains("unsupported for the selected Claude backend"));
         }
     }
@@ -680,34 +677,6 @@ mod tests {
             native_web_search_enabled: false,
             supports_cache_control: model.supports_cache_control,
         }
-    }
-
-    fn cleared(
-        request: LlmRequest,
-        model: &BaseModelRecord,
-    ) -> refact_privacy::Cleared<LlmRequest> {
-        let policy = PrivacyPolicy {
-            blocked: Vec::new(),
-            zones: vec![refact_privacy::Zone {
-                name: "normal".to_string(),
-                patterns: vec!["*".to_string()],
-                send_to: vec!["*".to_string()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            subagents: refact_privacy::SubagentPolicy::default(),
-            ..Default::default()
-        };
-        let compiled = policy.compile().unwrap();
-        refact_privacy::clear(
-            request,
-            &refact_privacy::Destination {
-                id: refact_privacy::DestinationId("openai".to_string()),
-                kind: refact_privacy::DestinationKind::Provider,
-                display_name: model.id.clone(),
-            },
-            &compiled,
-        )
-        .unwrap()
     }
 
     #[test]

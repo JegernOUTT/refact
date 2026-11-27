@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use headless_chrome::Tab;
 use headless_chrome::protocol::cdp::DOM;
 use refact_integrations::browser_models::{DownloadInfo, DownloadState, UploadInfo};
-use refact_privacy::builtin::user_files_changed;
 use serde_json::{Value, json};
 
 use crate::{ElementHandle, WorldManager};
@@ -516,14 +515,6 @@ impl DownloadTracker {
             .is_some_and(|&index| !state.downloads[index].user)
     }
 
-    fn received_bytes(&self, guid: &str) -> Option<u64> {
-        let state = self.state.lock().unwrap();
-        state
-            .indexes
-            .get(guid)
-            .map(|&index| state.downloads[index].info.received_bytes)
-    }
-
     pub fn latest_active(&self) -> Option<String> {
         self.state
             .lock()
@@ -858,9 +849,6 @@ impl DownloadMonitor {
             "Browser.downloadWillBegin" => {
                 let guid = string_field(&params, "guid");
                 let shell = self.shell_observer.get().is_some() || self.incoming.get().is_some();
-                if self.incoming.get().is_some() {
-                    user_files_changed();
-                }
                 self.tracker.begin(
                     guid.clone(),
                     string_field(&params, "url"),
@@ -898,11 +886,6 @@ impl DownloadMonitor {
     fn settle_incoming(&self, incoming: &Path, guid: &str, state: &DownloadState) {
         let source = incoming.join(guid);
         match state {
-            DownloadState::InProgress => {
-                if self.tracker.received_bytes(guid) == Some(0) {
-                    user_files_changed();
-                }
-            }
             DownloadState::Completed if source.exists() && self.tracker.is_agent(guid) => {
                 let target = self.agent_path(guid);
                 let moved = std::fs::rename(&source, &target).is_ok()
@@ -916,12 +899,10 @@ impl DownloadMonitor {
                         "Could not move the agent's download {guid} out of the private directory"
                     );
                 }
-                user_files_changed();
             }
-            DownloadState::Completed => {}
+            DownloadState::InProgress | DownloadState::Completed => {}
             DownloadState::Canceled => {
                 let _ = std::fs::remove_file(&source);
-                user_files_changed();
             }
         }
     }

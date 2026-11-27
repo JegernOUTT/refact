@@ -1358,7 +1358,7 @@ mod tests {
             .with_tools(vec![tool.clone()], None);
             refact_llm::get_adapter(format)
                 .build_http(
-                    &refact_privacy::testing::cleared(request),
+                    &request,
                     &settings(format == refact_llm::WireFormat::GoogleCloudCode),
                 )
                 .unwrap()

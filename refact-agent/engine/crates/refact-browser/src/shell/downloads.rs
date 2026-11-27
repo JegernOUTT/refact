@@ -12,7 +12,6 @@ use headless_chrome::protocol::cdp::types::Event;
 use headless_chrome::protocol::cdp::Browser::DownloadProgressEventStateOption as Progress;
 use headless_chrome::protocol::cdp::{Network, IO};
 use headless_chrome::Tab;
-use refact_privacy::builtin::user_files_changed;
 use serde::{Deserialize, Serialize};
 
 use super::activity::batch_chat;
@@ -295,13 +294,9 @@ impl RuntimeFiles {
     }
 
     fn delete_copies(&self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            return;
-        }
         for path in paths.iter().filter(|path| self.owns_copy(path)) {
             let _ = std::fs::remove_file(path);
         }
-        user_files_changed();
     }
 
     fn own_dir(&self) -> Option<PathBuf> {
@@ -539,7 +534,6 @@ impl RuntimeFiles {
             }
             ids.push(record.download.download_id);
         }
-        user_files_changed();
         lock(&self.removed).extend(ids);
     }
 
@@ -650,10 +644,8 @@ impl RuntimeFiles {
                     }
                     (Actor::User, Some(source), Some(dir)) => {
                         let target = dir.join(&record.download.download_id);
-                        user_files_changed();
                         let moved =
                             private_dir(&dir).is_ok() && std::fs::rename(&source, &target).is_ok();
-                        user_files_changed();
                         if moved {
                             record.content = Some(target);
                             record.download.available = true;
@@ -688,18 +680,15 @@ impl RuntimeFiles {
                 continue;
             };
             let target = dir.join(&id);
-            user_files_changed();
             let moved = private_dir(&dir)
                 .and_then(|_| std::fs::copy(&source, &target))
                 .map(|_| {
                     let _ = std::fs::remove_file(&source);
                 });
-            user_files_changed();
             let download = {
                 let mut store = lock(&self.downloads);
                 let Some(record) = store.records.get_mut(&id) else {
                     let _ = std::fs::remove_file(&target);
-                    user_files_changed();
                     continue;
                 };
                 match moved {
@@ -710,7 +699,6 @@ impl RuntimeFiles {
                     }
                     Err(_) => {
                         let _ = std::fs::remove_file(&target);
-                        user_files_changed();
                         record.download.error = Some("The download could not be stored".into());
                     }
                 }
@@ -786,12 +774,9 @@ impl RuntimeFiles {
         } else if resource.stream.is_none() {
             Err("The response has no body".to_owned())
         } else {
-            user_files_changed();
-            let created = private_dir(&dir)
+            private_dir(&dir)
                 .and_then(|_| create_private_file(&path))
-                .map_err(|error| format!("The download could not be stored: {error}"));
-            user_files_changed();
-            created
+                .map_err(|error| format!("The download could not be stored: {error}"))
         };
         let events = ownership.shell_events().cloned();
         let file = match opened {
@@ -893,7 +878,6 @@ impl RuntimeFiles {
                 result => {
                     if let Some(path) = record.content.take() {
                         let _ = std::fs::remove_file(path);
-                        user_files_changed();
                     }
                     if canceled {
                         record.download.state = DownloadState::Canceled;
@@ -990,7 +974,6 @@ impl RuntimeFiles {
         {
             if std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
                 let _ = std::fs::remove_dir_all(&root);
-                user_files_changed();
             }
         }
         if let Some(dir) = self.own_dir().filter(|dir| dir.is_dir()) {
@@ -1160,7 +1143,6 @@ impl FetchJob {
         });
         if !finished {
             let _ = std::fs::remove_file(&path);
-            user_files_changed();
         }
     }
 }
@@ -1267,9 +1249,7 @@ fn persist(dir: &Path, record: &Record) -> Option<PathBuf> {
     let path = dir.join(format!("{}.json", record.download.download_id));
     let bytes = serde_json::to_vec(&meta).ok()?;
     private_dir(dir).ok()?;
-    user_files_changed();
     let written = create_private_file(&path).and_then(|mut file| file.write_all(&bytes));
-    user_files_changed();
     written.ok().map(|_| path)
 }
 
@@ -1386,7 +1366,6 @@ pub fn remove_retained(profile_dir: &Path, download_id: &str) -> bool {
     if meta.download.actor == Actor::User {
         let _ = std::fs::remove_file(&meta.content);
     }
-    user_files_changed();
     true
 }
 
@@ -1420,13 +1399,11 @@ fn expire_runtime_dir(dir: &Path, now_ms: u64) -> Option<u64> {
     let gone_at = stopped.saturating_add(RETAIN_AFTER_STOP_MS);
     if now_ms >= gone_at {
         let _ = std::fs::remove_dir_all(dir);
-        user_files_changed();
         return dir
             .exists()
             .then(|| now_ms.saturating_add(RETENTION_TICK.as_millis() as u64));
     }
     let mut next = gone_at;
-    let mut deleted = false;
     for (path, meta) in metas(dir) {
         if meta.download.actor != Actor::User {
             continue;
@@ -1440,10 +1417,6 @@ fn expire_runtime_dir(dir: &Path, now_ms: u64) -> Option<u64> {
             let _ = std::fs::remove_file(&meta.content);
         }
         let _ = std::fs::remove_file(&path);
-        deleted = true;
-    }
-    if deleted {
-        user_files_changed();
     }
     Some(next)
 }
@@ -1514,14 +1487,10 @@ pub(super) fn sweep_profile(profile_dir: &Path, own_runtime: &str, now_ms: u64) 
     let staging = other_runtimes(&profile_dir.join("artifacts"), own_runtime)
         .into_iter()
         .map(|dir| dir.join("uploads"));
-    let mut deleted = false;
     for dir in incoming.into_iter().chain(staging) {
         if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-            deleted |= std::fs::remove_dir_all(&dir).is_ok();
+            let _ = std::fs::remove_dir_all(&dir);
         }
-    }
-    if deleted {
-        user_files_changed();
     }
     removed
 }
@@ -2412,36 +2381,5 @@ mod tests {
             "a finished copy outlives the runtime until it expires"
         );
         assert!(marker_ms(copy.parent().unwrap()).is_some());
-    }
-
-    #[test]
-    fn the_privacy_probe_learns_at_once_when_a_user_copy_lands_and_goes() {
-        use refact_privacy::builtin::user_files_present;
-        let cache = tempfile::tempdir().unwrap();
-        let profile = cache
-            .path()
-            .join("project_browser_profiles")
-            .join("project");
-        let files = runtime_files(&profile, "rt");
-        let source = agent_file(&profile, "guid", b"abc");
-        files.began(
-            "guid",
-            None,
-            "https://example.test/f",
-            "f",
-            Actor::User,
-            source,
-        );
-        assert!(!user_files_present(cache.path()));
-        let finished = completed(&files, "guid").finished_ms.unwrap();
-        assert!(
-            user_files_present(cache.path()),
-            "the probe learns about a new copy at once"
-        );
-        files.expire_copies(None, finished + COPY_RETENTION_MS);
-        assert!(
-            !user_files_present(cache.path()),
-            "the probe learns about a deleted copy at once"
-        );
     }
 }

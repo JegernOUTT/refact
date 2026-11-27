@@ -1,18 +1,8 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
 
-import {
-  Badge,
-  Card,
-  FieldSelect,
-  FieldText,
-  IconButton,
-} from "../../components/ui";
-import type {
-  PrivacyShellBehavior,
-  PrivacyZone,
-} from "../../services/refact/privacy";
-import { SHELL_BEHAVIOR_OPTIONS } from "./access";
+import { Badge, Card, FieldText, IconButton } from "../../components/ui";
+import type { PrivacyZone } from "../../services/refact/privacy";
 import { PatternChips } from "./PatternChips";
 import styles from "./PrivacySettingsSection.module.css";
 
@@ -100,21 +90,6 @@ export function ZoneCard({
       <p className={styles.noteLine}>
         A folder path also covers everything inside it.
       </p>
-
-      <div className={styles.zoneShellRow}>
-        <span className={styles.zoneShellLabel}>
-          When a shell command reads one of these files
-        </span>
-        <FieldSelect
-          aria-label={`Shell read behavior for ${zone.name}`}
-          disabled={saving}
-          options={SHELL_BEHAVIOR_OPTIONS}
-          value={zone.on_shell_read}
-          onChange={(value) =>
-            onChange({ on_shell_read: value as PrivacyShellBehavior })
-          }
-        />
-      </div>
     </Card>
   );
 }

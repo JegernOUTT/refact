@@ -124,83 +124,6 @@ pub fn provider_destination(model_id: &str) -> Destination {
     }
 }
 
-/// Counts only: never carries paths, patterns or zone names, so it is safe to log.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ObservationReason {
-    pub blocked_patterns: usize,
-    pub guarded_zones: usize,
-    pub derived_labels: usize,
-    pub private_user_files: usize,
-}
-
-impl ObservationReason {
-    pub fn needed(&self) -> bool {
-        self.blocked_patterns > 0
-            || self.guarded_zones > 0
-            || self.derived_labels > 0
-            || self.private_user_files > 0
-    }
-}
-
-pub fn shell_observation_reason(
-    gcx: &Arc<GlobalContext>,
-    destination: &Destination,
-) -> ObservationReason {
-    let policy = gcx.privacy_policy_load.read().unwrap().policy.clone();
-    ObservationReason {
-        blocked_patterns: policy.blocked.len(),
-        guarded_zones: policy
-            .zones
-            .iter()
-            .filter(|zone| !destination.matches_send_to(&zone.send_to))
-            .count(),
-        derived_labels: 0,
-        private_user_files: usize::from(refact_privacy::builtin::user_files_present(
-            &gcx.cache_dir,
-        )),
-    }
-}
-
-pub fn shell_observation_reason_for_session(
-    gcx: &Arc<GlobalContext>,
-    destination: &Destination,
-    derived_zones: &DerivedPrivacyZones,
-) -> ObservationReason {
-    let mut reason = shell_observation_reason(gcx, destination);
-    let derived_zone_names = derived_zones
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .map(|derived| derived.zone.clone())
-        .collect::<Vec<_>>();
-    let policy = gcx.privacy_policy_load.read().unwrap().policy.clone();
-    reason.derived_labels = derived_zone_names
-        .iter()
-        .filter(|name| {
-            *name == "blocked"
-                || policy
-                    .zones
-                    .iter()
-                    .find(|zone| zone.name == **name)
-                    .map(|zone| !destination.matches_send_to(&zone.send_to))
-                    .unwrap_or(true)
-        })
-        .count();
-    reason
-}
-
-pub fn shell_observation_needed(gcx: &Arc<GlobalContext>, destination: &Destination) -> bool {
-    shell_observation_reason(gcx, destination).needed()
-}
-
-pub fn shell_observation_needed_for_session(
-    gcx: &Arc<GlobalContext>,
-    destination: &Destination,
-    derived_zones: &DerivedPrivacyZones,
-) -> bool {
-    shell_observation_reason_for_session(gcx, destination, derived_zones).needed()
-}
-
 pub(crate) async fn filter_path_enrichment_for_model_context(
     gcx: Arc<GlobalContext>,
     destination: &Destination,
@@ -1422,7 +1345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removed_session_label_still_requires_observation_and_withholds() {
+    async fn observed_read_with_removed_session_label_still_withholds() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("derived.txt");
         std::fs::write(&path, "fixture").unwrap();
@@ -1436,11 +1359,6 @@ mod tests {
             },
         );
         let destination = provider_destination("other/model");
-        assert!(shell_observation_needed_for_session(
-            &gcx,
-            &destination,
-            &derived
-        ));
         let mut message = tool_message("guarded derived output");
         apply_shell_observation(
             &gcx,
@@ -2363,7 +2281,6 @@ mod tests {
         let derived_zones = new_derived_privacy_zones();
         let mut message = tool_message("allowed output");
 
-        assert!(!shell_observation_needed(&gcx, &destination));
         let decision = apply_shell_observation(
             &gcx,
             "cat secret.txt",
@@ -2412,11 +2329,6 @@ mod tests {
         .unwrap();
 
         gcx.documents_state.workspace_files.lock().unwrap().clear();
-        assert!(shell_observation_needed_for_session(
-            &gcx,
-            &destination,
-            &derived_zones
-        ));
 
         let mut read_message = tool_message("derived secret");
         apply_shell_observation(
@@ -2562,70 +2474,6 @@ mod tests {
         assert!(refact_privacy::records_from_messages(&[message])
             .unwrap()
             .is_empty());
-    }
-
-    #[tokio::test]
-    async fn restrictive_policy_requires_observation_outside_the_workspace() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
-            zones: vec![Zone {
-                name: "secrets".to_string(),
-                patterns: vec![".env".to_string()],
-                send_to: Vec::new(),
-                on_shell_read: ShellBehavior::Withhold,
-            }],
-            ..PrivacyPolicy::default()
-        });
-
-        assert!(shell_observation_needed(
-            &gcx,
-            &provider_destination("untrusted/model")
-        ));
-    }
-
-    #[tokio::test]
-    async fn observation_reason_counts_match_the_boolean_decision() {
-        let temp = tempfile::tempdir().unwrap();
-        let secret = temp.path().join("secret.txt");
-        std::fs::write(&secret, "secret").unwrap();
-        let gcx = gcx_with_policy(&secret, &["trusted"], ShellBehavior::Withhold).await;
-        let allowed = provider_destination("trusted/model");
-        let guarded = provider_destination("untrusted/model");
-        let derived_zones = new_derived_privacy_zones();
-
-        let allowed_reason = shell_observation_reason(&gcx, &allowed);
-        assert_eq!(allowed_reason.blocked_patterns, 0);
-        assert_eq!(allowed_reason.guarded_zones, 0);
-        assert_eq!(allowed_reason.derived_labels, 0);
-        assert!(!allowed_reason.needed());
-        assert_eq!(
-            allowed_reason.needed(),
-            shell_observation_needed(&gcx, &allowed)
-        );
-
-        let guarded_reason = shell_observation_reason(&gcx, &guarded);
-        assert_eq!(guarded_reason.guarded_zones, 1);
-        assert!(guarded_reason.needed());
-        assert_eq!(
-            guarded_reason.needed(),
-            shell_observation_needed(&gcx, &guarded)
-        );
-
-        derived_zones.write().unwrap().insert(
-            temp.path().join("derived.txt"),
-            DerivedZone {
-                zone: "blocked".to_string(),
-                origin: None,
-            },
-        );
-        let session_reason = shell_observation_reason_for_session(&gcx, &allowed, &derived_zones);
-        assert_eq!(session_reason.guarded_zones, 0);
-        assert_eq!(session_reason.derived_labels, 1);
-        assert!(session_reason.needed());
-        assert_eq!(
-            session_reason.needed(),
-            shell_observation_needed_for_session(&gcx, &allowed, &derived_zones)
-        );
     }
 
     #[test]

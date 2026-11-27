@@ -79,7 +79,6 @@ fn attach_shell_output(
     detached: bool,
 ) {
     let exec = &message.extra["exec"];
-    let withheld = detached || crate::tools::tool_process::output_withheld(message);
     let status = if detached || matches!(exec["status"].as_str(), Some("running" | "starting")) {
         ShellOutputStatus::Detached
     } else {
@@ -95,19 +94,19 @@ fn attach_shell_output(
         exit_code: exec["exit_code"]
             .as_i64()
             .and_then(|v| i32::try_from(v).ok()),
-        stdout: if withheld {
+        stdout: if detached {
             String::new()
         } else {
             stdout.into()
         },
-        stderr: if withheld {
+        stderr: if detached {
             String::new()
         } else {
             stderr.into()
         },
         process_id: exec["process_id"].as_str().map(str::to_owned),
         duration_ms: duration.as_millis() as u64,
-        output_withheld: withheld,
+        output_withheld: detached,
     };
     crate::tools::tool_process::attach_output(&mut message.extra, output);
 }
@@ -128,53 +127,10 @@ const SHELL_PROGRESS_MAX_CHARS_PER_STREAM: usize = 4 * 1024;
 const SHELL_PROGRESS_MIN_INTERVAL_MS: u64 = 250;
 pub(crate) const SHELL_FOREGROUND_WINDOW: Duration =
     Duration::from_secs(crate::chat::tools::TOOL_JOB_INLINE_BUDGET.as_secs() - 5);
-const SHELL_OBSERVATION_GRACE_AFTER_EXIT: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static TEST_FOREGROUND_WINDOW: Duration;
-}
-
-/// Nested Python waits for observation without the foreground window, but never past Stop
-/// or the run deadline; then the observation is reported unavailable.
-async fn observation_until_stopped(
-    wait: impl std::future::Future<Output = refact_exec::ObservationStatus>,
-    abort: &tokio_util::sync::CancellationToken,
-    shutdown: &tokio_util::sync::CancellationToken,
-    deadline: Option<tokio::time::Instant>,
-) -> refact_exec::ObservationStatus {
-    let deadline = async {
-        match deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        biased;
-        status = wait => status,
-        _ = deadline => refact_exec::ObservationStatus::Unavailable(
-            "observation did not finish before the Python run deadline".into(),
-        ),
-        _ = async { tokio::select! { _ = abort.cancelled() => {}, _ = shutdown.cancelled() => {} } } => {
-            refact_exec::ObservationStatus::Unavailable("stopped before observation finished".into())
-        }
-    }
-}
-
-async fn python_run_deadline(
-    ccx: &Arc<AMutex<AtCommandsContext>>,
-    chat_id: &str,
-    tool_call_id: &str,
-) -> Option<tokio::time::Instant> {
-    let app = ccx.lock().await.app.clone();
-    let outer = app
-        .python_tool
-        .nested_parents
-        .lock()
-        .unwrap()
-        .get(&(chat_id.to_string(), tool_call_id.to_string()))
-        .cloned()?;
-    app.python_tool.run_deadline(chat_id, &outer)
 }
 
 fn foreground_window() -> Duration {
@@ -315,7 +271,16 @@ impl Tool for ToolShell {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let prepare_span = perf_diagnostics::span(PerfComponent::ShellPrepare, None, None);
-        let (gcx, exec_registry, abort_flag, cancellation, execution_scope, chat_id, derived_privacy_zones) = {
+        let (
+            gcx,
+            exec_registry,
+            abort_flag,
+            cancellation,
+            execution_scope,
+            chat_id,
+            current_model,
+            derived_privacy_zones,
+        ) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
@@ -324,27 +289,12 @@ impl Tool for ToolShell {
                 ccx_lock.execution_cancellation.clone(),
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
+                ccx_lock.current_model.clone(),
                 ccx_lock.derived_privacy_zones.clone(),
             )
         };
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let current_model = ccx.lock().await.current_model.clone();
         let destination = crate::privacy::records::provider_destination(&current_model);
-        let observe_reason = crate::privacy::records::shell_observation_reason_for_session(
-            &gcx,
-            &destination,
-            &derived_privacy_zones,
-        );
-        let observe = observe_reason.needed();
-        tracing::debug!(
-            "shell observation {} for destination {}: {} blocked patterns, {} zones excluding it, \
-             {} derived labels",
-            if observe { "on" } else { "off" },
-            destination.id.0,
-            observe_reason.blocked_patterns,
-            observe_reason.guarded_zones,
-            observe_reason.derived_labels
-        );
         let shell_policy = shell_gate::load_policy(gcx.clone()).await;
         let mut default_filter = self.cfg.output_filter.clone();
         default_filter.limit_lines = shell_policy.execution.output_limit_lines;
@@ -416,7 +366,7 @@ impl Tool for ToolShell {
         let tty = parsed
             .tty
             .unwrap_or(parsed.run_in_background && refact_exec::default_tty());
-        let (progress_tx, progress_task) = if parsed.run_in_background || observe {
+        let (progress_tx, progress_task) = if parsed.run_in_background {
             (None, None)
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -472,7 +422,6 @@ impl Tool for ToolShell {
             .with_transcript_limit(SHELL_TRANSCRIPT_MAX_BYTES)
             .with_short_description(short_description)
             .with_tty(tty)
-            .with_observe(observe)
             .with_push(parsed.push)
             .with_chat_spawn_notification();
         if tty {
@@ -589,7 +538,6 @@ impl Tool for ToolShell {
         ));
         let scope_guard = Arc::new(ShellScopeGuard(std::sync::Mutex::new(Some(lease))));
         request.execution_guard = Some(scope_guard.clone());
-        let shutdown_for_observation = gcx.shutdown.clone();
         request = request.with_abort_flag(abort_flag);
         request.return_after_monitor_attach = !parsed.run_in_background;
         let mut result = match exec_registry.spawn(request).await {
@@ -615,40 +563,14 @@ impl Tool for ToolShell {
                     .contains_key(&(chat_id.clone(), tool_call_id.clone()));
                 nested
             };
-            let nested_deadline = if nested_python {
-                python_run_deadline(&ccx, &chat_id, &tool_call_id).await
-            } else {
-                None
-            };
-            let wait = async {
-                let snapshot = exec_registry.wait(process_id).await?;
-                let observation = match exec_registry.observation_reader(process_id).await {
-                    Some(reader) if nested_python => Some(
-                        observation_until_stopped(
-                            reader.wait_status(),
-                            &cancellation,
-                            &shutdown_for_observation,
-                            nested_deadline,
-                        )
-                        .await,
-                    ),
-                    Some(reader) => tokio::time::timeout(
-                        SHELL_OBSERVATION_GRACE_AFTER_EXIT,
-                        reader.wait_status(),
-                    )
-                    .await
-                    .ok(),
-                    None => Some(result.observation.clone()),
-                };
-                Ok::<_, String>((snapshot, observation))
-            };
+            let wait = exec_registry.wait(process_id);
             let completed = if nested_python {
                 Ok(wait.await)
             } else {
                 tokio::time::timeout(foreground_window(), wait).await
             };
             match completed {
-                Ok(Ok((snapshot, Some(observation)))) => {
+                Ok(Ok(snapshot)) => {
                     if nested_python {
                         crate::chat::notifications::emit_attached_foreground_completion_sse(
                             &gcx,
@@ -658,12 +580,11 @@ impl Tool for ToolShell {
                         .await;
                     }
                     result.snapshot = snapshot;
-                    result.observation = observation;
                 }
                 Ok(Err(error)) => return Err(error),
-                Ok(Ok((_, None))) | Err(_) => {
+                Err(_) => {
                     // Only the caller stops waiting. The registry monitor still owns the same
-                    // child, original timeout, output drain, observation and cancellation flag.
+                    // child, original timeout, output drain and cancellation flag.
                     let snapshot = exec_registry.detach_foreground(process_id).await?;
                     if let Some(task) = progress_task {
                         task.abort();
@@ -689,7 +610,7 @@ impl Tool for ToolShell {
                         role: "tool".into(),
                         tool_call_id: tool_call_id.clone(),
                         content: ChatContent::SimpleText(format!(
-                            "Foreground command continues under runtime ownership.\nprocess_id: {}\nUse process_read or wait with this process ID; do not rerun the command. Output is withheld until observation is ready.\n",
+                            "Foreground command continues under runtime ownership.\nprocess_id: {}\nUse process_read or wait with this process ID; do not rerun the command.\n",
                             snapshot.meta.process_id)),
                         tool_failed: None,
                         output_filter: Some(OutputFilter::no_limits()),
@@ -743,27 +664,6 @@ impl Tool for ToolShell {
                 &collect_combined(&read.chunks),
             )
             .await;
-            if observe {
-                let observation = exec_registry
-                    .observation_reader(&result.snapshot.meta.process_id)
-                    .await
-                    .map(|reader| reader.status())
-                    .unwrap_or(result.observation);
-                if let Err(error) = apply_shell_privacy(
-                    &gcx,
-                    &parsed.command,
-                    request_cwd(&result.snapshot),
-                    &destination,
-                    observation,
-                    &derived_privacy_zones,
-                    &mut message,
-                )
-                .await
-                {
-                    postprocess_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
-                    return Err(error);
-                }
-            }
             attach_shell_output(&mut message, "", "", duration, true);
             postprocess_span.finish_tool(PerfOutcome::Success, 1, 1, None);
             return Ok((false, vec![ContextEnum::ChatMessage(message)]));
@@ -833,23 +733,6 @@ impl Tool for ToolShell {
             &format!("{stdout}\n{stderr}"),
         )
         .await;
-        if observe {
-            if let Err(error) = apply_shell_privacy(
-                &gcx,
-                &parsed.command,
-                request_cwd(&result.snapshot),
-                &destination,
-                result.observation,
-                &derived_privacy_zones,
-                &mut message,
-            )
-            .await
-            {
-                postprocess_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
-                return Err(error);
-            }
-        }
-
         attach_shell_output(
             &mut message,
             &filtered_stdout,
@@ -950,41 +833,6 @@ fn shell_scope_refusal(error: crate::tool_jobs::ScopeChangeError) -> String {
         crate::tool_jobs::ScopeChangeError::Cancelled => {
             "The command was not started: aborted while waiting for tool admission.".to_string()
         }
-    }
-}
-
-fn request_cwd(snapshot: &ExecProcessSnapshot) -> &std::path::Path {
-    snapshot
-        .meta
-        .cwd
-        .as_deref()
-        .or(snapshot.meta.owner.workspace.as_deref())
-        .unwrap_or_else(|| std::path::Path::new("."))
-}
-
-async fn apply_shell_privacy(
-    gcx: &Arc<GlobalContext>,
-    command: &str,
-    cwd: &std::path::Path,
-    destination: &refact_privacy::Destination,
-    observation: refact_exec::ObservationStatus,
-    derived_zones: &crate::privacy::records::DerivedPrivacyZones,
-    message: &mut ChatMessage,
-) -> Result<(), String> {
-    match crate::privacy::records::apply_shell_observation(
-        gcx,
-        command,
-        cwd,
-        destination,
-        observation,
-        derived_zones,
-        message,
-    )
-    .await
-    .map_err(crate::privacy::records::unstable_context_notice)?
-    {
-        crate::privacy::records::ShellReadDecision::Pass => Ok(()),
-        crate::privacy::records::ShellReadDecision::Ask => Ok(()),
     }
 }
 
@@ -1602,25 +1450,6 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn nested_observation_wait_stops_on_abort_and_deadline() {
-        let abort = tokio_util::sync::CancellationToken::new();
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let now = tokio::time::Instant::now();
-        let wait = observation_until_stopped(std::future::pending(), &abort, &shutdown, None);
-        tokio::pin!(wait);
-        assert!(futures::poll!(&mut wait).is_pending());
-        abort.cancel();
-        assert!(matches!(wait.await, refact_exec::ObservationStatus::Unavailable(_)));
-        assert_eq!(tokio::time::Instant::now(), now);
-        let deadline = now + Duration::from_secs(1);
-        let status = observation_until_stopped(std::future::pending(), &Default::default(), &shutdown, Some(deadline)).await;
-        assert!(matches!(status, refact_exec::ObservationStatus::Unavailable(_)));
-        assert_eq!(tokio::time::Instant::now(), deadline);
-        let ready = refact_exec::ObservationStatus::Unavailable("ready".into());
-        assert_eq!(observation_until_stopped(async { ready.clone() }, &abort, &shutdown, None).await, ready);
-    }
-
     #[test]
     fn closed_or_busy_scope_is_a_plain_sentence_for_the_model() {
         for error in [
@@ -2084,10 +1913,6 @@ mod tests {
     #[test]
     fn foreground_window_stays_below_tool_job_inline_budget() {
         assert!(SHELL_FOREGROUND_WINDOW < crate::chat::tools::TOOL_JOB_INLINE_BUDGET);
-        assert!(
-            SHELL_FOREGROUND_WINDOW + SHELL_OBSERVATION_GRACE_AFTER_EXIT
-                <= crate::chat::tools::TOOL_JOB_INLINE_BUDGET
-        );
         assert!(SHELL_FOREGROUND_WINDOW >= Duration::from_secs(30));
     }
 
@@ -2205,15 +2030,6 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            let observation = match gcx.exec_registry.observation_reader(&id).await {
-                Some(reader) => Some(reader.wait_status().await),
-                None => None,
-            };
-            // Terminal execution alone does not make observed output safe to disclose.
-            assert!(!matches!(
-                observation,
-                Some(refact_exec::ObservationStatus::Pending(_))
-            ));
             let read = gcx.exec_registry.read(&id, 0, None).await;
             let raw = gcx.exec_registry.read_raw_capture(&id).await;
             let (stdout, stderr) = collect_foreground_output(&read, raw.as_ref());
@@ -2242,19 +2058,6 @@ mod tests {
                 Some(timeout),
                 snapshot.meta.tty,
             );
-            if let Some(observation) = observation {
-                apply_shell_privacy(
-                    &gcx,
-                    &snapshot.meta.command,
-                    request_cwd(&snapshot),
-                    &crate::privacy::records::provider_destination("model"),
-                    observation,
-                    &Default::default(),
-                    &mut message,
-                )
-                .await
-                .unwrap();
-            }
             assert_eq!(process_id(&message), id);
             assert_eq!(gcx.exec_registry.list(Default::default()).await.len(), 1);
         }
@@ -2893,12 +2696,7 @@ mod tests {
         assert_eq!(terminal.meta.process_id, id);
         assert_eq!(terminal.status, ExecStatus::Killed);
         assert_eq!(tool_failed_for_status(&terminal.status), Some(true));
-        if let Some(reader) = gcx.exec_registry.observation_reader(&id).await {
-            assert!(!matches!(
-                reader.wait_status().await,
-                refact_exec::ObservationStatus::Pending(_)
-            ));
-        }
+        assert!(gcx.exec_registry.observation_reader(&id).await.is_none());
         let mut read = crate::tools::tool_process::ToolProcessRead {
             config_path: String::new(),
         };
@@ -3001,21 +2799,18 @@ mod structured_output_tests {
     use super::*;
 
     #[test]
-    fn shell_output_withholds_guarded_streams_without_changing_text() {
+    fn shell_output_omits_detached_streams_without_changing_text() {
         let mut message = ChatMessage::new("tool".into(), "unchanged".into());
         message.extra.insert(
             "exec".into(),
-            json!({"status":"exited", "exit_code":0, "process_id":"exec_test"}),
+            json!({"status":"running", "process_id":"exec_test"}),
         );
-        message
-            .extra
-            .insert("privacy_shell".into(), json!({"withheld":true}));
         attach_shell_output(
             &mut message,
-            "private stdout",
-            "private stderr",
+            "stdout",
+            "stderr",
             Duration::from_millis(3),
-            false,
+            true,
         );
         let output = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
         assert_eq!(output["stdout"], "");

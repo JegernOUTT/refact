@@ -1205,6 +1205,7 @@ fn handle_set_goal_budget_command(
             &messages,
         )
         .map_err(|e| e.to_string())?;
+        session.refresh_persistence_history();
     }
     session.rebuild_goal_projection_from_messages();
     session.goal_ledger_append(GoalLedgerOp::BudgetSet {

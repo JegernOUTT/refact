@@ -240,6 +240,8 @@ fn workspace_relative_path(path: &Path, roots: &[PathBuf]) -> Option<String> {
 async fn related_memory_references(
     gcx: Arc<crate::global_context::GlobalContext>,
     cards: Vec<KnowledgeCard>,
+    model: &str,
+    record_paths: &mut BTreeSet<PathBuf>,
     roots: &[PathBuf],
     execution_scope: Option<&ExecutionScope>,
     abort_flag: &Arc<AtomicBool>,
@@ -248,6 +250,9 @@ async fn related_memory_references(
     for card in cards.into_iter().take(RELATED_MEMORIES_LIMIT) {
         if abort_flag.load(Ordering::SeqCst) {
             break;
+        }
+        if crate::privacy::filename_filter::check_path(&gcx, model, &card.file_path).is_err() {
+            continue;
         }
         let context_file = ContextFile {
             file_name: card.file_path.to_string_lossy().to_string(),
@@ -269,7 +274,11 @@ async fn related_memory_references(
         else {
             continue;
         };
-        let Some(target) = workspace_relative_path(Path::new(&context_file.file_name), roots)
+        let path = Path::new(&context_file.file_name);
+        if crate::privacy::filename_filter::check_path(&gcx, model, path).is_err() {
+            continue;
+        }
+        let Some(target) = workspace_relative_path(path, roots)
         else {
             continue;
         };
@@ -278,6 +287,7 @@ async fn related_memory_references(
         reference.label = Some(card.title);
         reference.status = Some("related_memory".to_string());
         reference.source = Some("search_symbol_definition".to_string());
+        record_paths.extend([card.file_path, path.to_path_buf()]);
         references.push(reference);
     }
     references
@@ -285,6 +295,7 @@ async fn related_memory_references(
 
 async fn symbol_def_via_codegraph(
     gcx: Arc<crate::global_context::GlobalContext>,
+    model: &str,
     service: Arc<crate::codegraph::CodeGraphService>,
     symbols: &[String],
     symbols_str: &str,
@@ -300,6 +311,7 @@ async fn symbol_def_via_codegraph(
     let mut all_notices: Vec<String> = Vec::new();
     let roots = workspace_roots(&gcx, execution_scope);
     let mut references = NativeReferences::new();
+    let mut record_paths = BTreeSet::new();
 
     for symbol in symbols {
         if abort_flag.load(Ordering::SeqCst) {
@@ -315,6 +327,10 @@ async fn symbol_def_via_codegraph(
             output.not_found.push(symbol.clone());
             references.add_symbol(symbol, "not_found", "search_symbol_definition");
             corrections = true;
+            if crate::privacy::filename_filter::is_enabled(&gcx) {
+                all_messages.push(format!("For symbol `{symbol}`: no definitions found."));
+                continue;
+            }
             let fuzzy = service
                 .definition_paths_fuzzy(symbol, 20)
                 .await
@@ -343,7 +359,12 @@ async fn symbol_def_via_codegraph(
         }
 
         let mut context_files = Vec::new();
+        let mut visible_defs = Vec::new();
+        let mut truncated = false;
         for res in defs.iter() {
+            if crate::privacy::filename_filter::check_path(&gcx, model, Path::new(&res.cpath)).is_err() {
+                continue;
+            }
             let context_file = ContextFile {
                 file_name: res.cpath.clone(),
                 file_content: "".to_string(),
@@ -363,6 +384,16 @@ async fn symbol_def_via_codegraph(
                 )
                 .await?
             {
+                let path = PathBuf::from(&context_file.file_name);
+                if crate::privacy::filename_filter::check_path(&gcx, model, &path).is_err() {
+                    continue;
+                }
+                if context_files.len() >= DEFS_LIMIT {
+                    truncated = true;
+                    break;
+                }
+                record_paths.extend([PathBuf::from(&res.cpath), path]);
+                visible_defs.push(res.clone());
                 output.definitions.push(SymbolDefinition {
                     symbol: symbol.clone(),
                     path: context_file.file_name.clone(),
@@ -372,15 +403,16 @@ async fn symbol_def_via_codegraph(
                 });
                 context_files.push(context_file);
                 all_notices.extend(notices);
-                if context_files.len() >= DEFS_LIMIT {
-                    break;
-                }
             }
         }
 
         if context_files.is_empty() {
             references.add_symbol(symbol, "suppressed", "search_symbol_definition");
             corrections = true;
+            if crate::privacy::filename_filter::is_enabled(&gcx) {
+                all_messages.push(format!("For symbol `{symbol}`: no definitions available in this scope."));
+                continue;
+            }
             all_messages.push(format!(
                 "For symbol `{}`:\n⚠️ Definitions found only outside the active worktree and were suppressed. 💡 Use search_pattern() within the worktree\n",
                 symbol
@@ -418,17 +450,20 @@ async fn symbol_def_via_codegraph(
             all_messages.push("⚠️ Aborted before type hierarchy was computed.".to_string());
             break;
         }
-        let hierarchy_sections = type_hierarchy_sections(&service, &defs, &abort_flag).await?;
+        let hierarchy_sections = if crate::privacy::filename_filter::is_enabled(&gcx) {
+            Vec::new()
+        } else {
+            type_hierarchy_sections(&service, &visible_defs, &abort_flag).await?
+        };
         if !hierarchy_sections.is_empty() {
             tool_message.push_str("Inheritance:\n");
             tool_message.push_str(&hierarchy_sections.join("\n\n"));
             tool_message.push('\n');
         }
-        if defs.len() > context_files.len() {
+        if truncated {
             references.mark_truncated();
             tool_message.push_str(&format!(
-                "⚠️ {} more definitions not shown (limit: {}). 💡 Use more specific symbol name\n",
-                defs.len() - context_files.len(),
+                "⚠️ Additional definitions not shown (limit: {}). 💡 Use more specific symbol name\n",
                 DEFS_LIMIT
             ));
         }
@@ -454,6 +489,8 @@ async fn symbol_def_via_codegraph(
         related_memory_references(
             gcx.clone(),
             related_memories,
+            model,
+            &mut record_paths,
             &roots,
             execution_scope,
             &abort_flag,
@@ -484,6 +521,8 @@ async fn symbol_def_via_codegraph(
         serde_json::to_value(output).unwrap(),
     );
     references.attach(&mut tool_message);
+    let records = crate::privacy::records::declared_file_records(&gcx, record_paths)?;
+    crate::privacy::records::merge_records(&mut tool_message, records);
     all_context_files.push(ContextEnum::ChatMessage(tool_message));
 
     Ok((corrections, all_context_files))
@@ -524,13 +563,14 @@ impl Tool for ToolAstDefinition {
             return Err("No valid symbols provided".to_string());
         }
 
-        let (gcx, execution_scope, abort_flag, cancellation) = {
+        let (gcx, execution_scope, abort_flag, cancellation, current_model) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
                 cgcx.abort_flag.clone(),
                 cgcx.execution_cancellation.clone(),
+                cgcx.current_model.clone(),
             )
         };
 
@@ -539,6 +579,7 @@ impl Tool for ToolAstDefinition {
             Some(service) => {
                 symbol_def_via_codegraph(
                     gcx.clone(),
+                    &current_model,
                     service,
                     &symbols,
                     &symbols_str,
@@ -638,6 +679,7 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let result = symbol_def_via_codegraph(
             gcx,
+            "test-model",
             service,
             &["shared".into()],
             "shared",
@@ -813,6 +855,7 @@ mod tests {
 
         let (_corrections, results) = symbol_def_via_codegraph(
             gcx.clone(),
+            "test-model",
             service,
             &["shared".to_string()],
             "shared",
@@ -873,6 +916,7 @@ mod tests {
 
         let (corrections, results) = symbol_def_via_codegraph(
             gcx.clone(),
+            "test-model",
             service,
             &["only_source".to_string()],
             "only_source",
@@ -913,6 +957,7 @@ mod tests {
 
         let result = symbol_def_via_codegraph(
             gcx.clone(),
+            "test-model",
             service,
             &["shared".to_string()],
             "shared",
@@ -948,6 +993,7 @@ mod tests {
             Duration::from_millis(100),
             symbol_def_via_codegraph(
                 gcx,
+                "test-model",
                 service,
                 &["shared".to_string()],
                 "shared",

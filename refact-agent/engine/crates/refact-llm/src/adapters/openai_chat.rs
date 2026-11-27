@@ -2,7 +2,6 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_
 use serde_json::{json, Value};
 
 use refact_core::chat_types::ChatUsage;
-use refact_privacy::Cleared;
 use crate::adapter::{
     AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError, extract_extra_fields,
     insert_extra_headers,
@@ -103,7 +102,7 @@ fn normalize_legacy_function_call_delta(fc: &Value) -> Option<Value> {
 impl LlmWireAdapter for OpenAiChatAdapter {
     fn build_http(
         &self,
-        req: &Cleared<LlmRequest>,
+        req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
@@ -902,10 +901,6 @@ mod tests {
     use super::*;
     use refact_core::chat_types::{ChatContent, ChatMessage};
 
-    fn cleared(request: &LlmRequest) -> Cleared<LlmRequest> {
-        refact_privacy::testing::cleared(request.clone())
-    }
-
     fn default_settings() -> AdapterSettings {
         AdapterSettings {
             api_key: "test-key".to_string(),
@@ -939,7 +934,7 @@ mod tests {
         );
 
         let http = OpenAiChatAdapter
-            .build_http(&cleared(&req), &settings)
+            .build_http(&req, &settings)
             .unwrap();
 
         assert_eq!(http.body["model"], json!("openai/gpt-4o"));
@@ -959,7 +954,7 @@ mod tests {
         let request = LlmRequest::new("gpt-4".to_string(), vec![message]);
 
         let http = OpenAiChatAdapter
-            .build_http(&cleared(&request), &default_settings())
+            .build_http(&request, &default_settings())
             .unwrap();
 
         assert!(!http.body.to_string().contains("\"privacy\""));
@@ -1027,7 +1022,7 @@ mod tests {
         settings.endpoint = "https://api.githubcopilot.com/v1/chat/completions".to_string();
         settings.api_key = "copilot-token".to_string();
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(
             http.headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
@@ -1054,7 +1049,7 @@ mod tests {
             "github_copilot/gpt-4.1".to_string(),
             vec![ChatMessage::new("user".to_string(), "Hello".to_string())],
         );
-        let text_http = adapter.build_http(&cleared(&text_req), &settings).unwrap();
+        let text_http = adapter.build_http(&text_req, &settings).unwrap();
         assert!(text_http.headers.get("Copilot-Vision-Request").is_none());
     }
 
@@ -1078,7 +1073,7 @@ mod tests {
             .extra_headers
             .insert("Copilot-Vision-Request".to_string(), "true".to_string());
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(
             http.headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
@@ -1103,7 +1098,7 @@ mod tests {
         settings.supports_reasoning = true;
         settings.supports_temperature = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert!(http.body.get("temperature").is_none());
         assert!(http.body.get("top_p").is_none());
@@ -1126,7 +1121,7 @@ mod tests {
             "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string();
         settings.supports_reasoning = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["enable_thinking"], true);
         assert_eq!(http.body["thinking_budget"], 2048);
@@ -1145,7 +1140,7 @@ mod tests {
         settings.model_name = "qwen3-max".to_string();
         settings.supports_reasoning = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["enable_thinking"], false);
         assert!(http.body.get("thinking_budget").is_none());
@@ -1167,7 +1162,7 @@ mod tests {
         settings.model_name = "qwen3-max".to_string();
         settings.supports_reasoning = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert!(http.body.get("enable_thinking").is_none());
         assert!(http.body.get("thinking_budget").is_none());
@@ -1189,7 +1184,7 @@ mod tests {
         settings.model_name = "glm-4.7".to_string();
         settings.supports_reasoning = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["thinking"], json!({"type": "enabled"}));
         assert!(http.body.get("reasoning_effort").is_none());
@@ -1207,7 +1202,7 @@ mod tests {
         settings.model_name = "glm-4.7".to_string();
         settings.supports_reasoning = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["thinking"], json!({"type": "disabled"}));
         assert!(http.body.get("reasoning_effort").is_none());
@@ -1380,7 +1375,7 @@ mod tests {
         req.params.max_tokens = 500;
         let settings = default_settings();
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["max_tokens"], 500);
         assert!(http.body.get("max_completion_tokens").is_none());
@@ -1394,7 +1389,7 @@ mod tests {
         let mut settings = default_settings();
         settings.supports_max_completion_tokens = true;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(http.body["max_completion_tokens"], 500);
         assert!(http.body.get("max_tokens").is_none());
@@ -1418,7 +1413,7 @@ mod tests {
         ]));
 
         let http = adapter
-            .build_http(&cleared(&req), &default_settings())
+            .build_http(&req, &default_settings())
             .unwrap();
 
         assert_eq!(http.body["model"], "gpt-4");
@@ -1542,7 +1537,7 @@ mod tests {
             .insert(BASE_PROVIDER_HEADER.to_string(), "litellm".to_string());
 
         let http = OpenAiChatAdapter
-            .build_http(&cleared(&req), &settings)
+            .build_http(&req, &settings)
             .unwrap();
         let converted = http.body["messages"].as_array().unwrap();
 
@@ -1575,7 +1570,7 @@ mod tests {
         let req = LlmRequest::new("gpt-4".to_string(), messages);
 
         let http = OpenAiChatAdapter
-            .build_http(&cleared(&req), &default_settings())
+            .build_http(&req, &default_settings())
             .unwrap();
 
         assert!(http.body["messages"][0].get("thinking_blocks").is_none());
@@ -1674,7 +1669,7 @@ mod tests {
         settings.endpoint = "https://openrouter.ai/api/v1/chat/completions".to_string();
         settings.model_name = "anthropic/claude-sonnet-4.6".to_string();
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
         assert_eq!(http.body["cache_control"]["type"], "ephemeral");
         assert_eq!(http.body["cache_control"]["ttl"], "1h");
 
@@ -1712,7 +1707,7 @@ mod tests {
             .extra_headers
             .insert(BASE_PROVIDER_HEADER.to_string(), "litellm".to_string());
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
         let messages = http.body["messages"].as_array().unwrap();
         let marker_count = messages
             .iter()

@@ -7,8 +7,6 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use refact_privacy::builtin::user_files_changed;
-
 use super::chooser::PendingChooser;
 use super::downloads::random_id;
 use super::events::ChooserMode;
@@ -194,14 +192,10 @@ pub struct Uploads {
 }
 
 fn delete(staged: Vec<Release>) {
-    if staged.is_empty() {
-        return;
-    }
     for (dir, writer) in staged {
         let _writing = lock(&writer);
         let _ = std::fs::remove_dir_all(dir);
     }
-    user_files_changed();
 }
 
 impl Uploads {
@@ -266,10 +260,8 @@ impl Uploads {
                 },
             );
         }
-        user_files_changed();
-        let staged = stage(root, &dir, &layout);
-        user_files_changed();
-        if let Err(error) = staged {
+
+        if let Err(error) = stage(root, &dir, &layout) {
             let staged = {
                 let mut state = lock(&self.state);
                 let staged = state.release(&upload_id);
@@ -1103,38 +1095,6 @@ mod tests {
         assert_eq!(uploads.reserved_bytes(), 0);
     }
 
-    #[test]
-    fn the_privacy_probe_sees_staged_files_as_soon_as_they_are_made_and_deleted() {
-        use refact_privacy::builtin::user_files_present;
-        let cache = tempfile::tempdir().unwrap();
-        let root = cache
-            .path()
-            .join("project_browser_profiles")
-            .join("project")
-            .join("artifacts")
-            .join("rt")
-            .join("uploads");
-        let uploads = Uploads::default();
-        assert!(!user_files_present(cache.path()));
-        let id = uploads
-            .begin(
-                &root,
-                &chooser("tab", ChooserMode::Single, false),
-                &[file("a", 1)],
-                NOW,
-            )
-            .unwrap()
-            .upload_id;
-        assert!(
-            user_files_present(cache.path()),
-            "the probe learns about a staged upload at once"
-        );
-        uploads.abort(&id).unwrap();
-        assert!(
-            !user_files_present(cache.path()),
-            "the probe learns about a deleted upload at once"
-        );
-    }
     #[test]
     fn clear_deletes_every_staged_upload() {
         let dir = tempfile::tempdir().unwrap();

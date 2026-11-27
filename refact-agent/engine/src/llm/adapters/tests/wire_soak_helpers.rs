@@ -28,7 +28,7 @@ pub fn lower_body(
 ) -> Value {
     let req = LlmRequest::new(settings.model_name.clone(), messages);
     adapter
-        .build_http(&refact_privacy::testing::cleared(req), &settings)
+        .build_http(&req, &settings)
         .unwrap()
         .body
 }

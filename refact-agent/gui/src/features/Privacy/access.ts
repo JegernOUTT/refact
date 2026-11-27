@@ -3,12 +3,6 @@ import type {
   PrivacyZone,
 } from "../../services/refact/privacy";
 
-export const SHELL_BEHAVIOR_OPTIONS = [
-  { value: "withhold", label: "Withhold output" },
-  { value: "ask", label: "Ask first" },
-  { value: "deny", label: "Deny command" },
-];
-
 export function isCatchAllZone(zone: PrivacyZone) {
   return zone.patterns.some(
     (pattern) => pattern === "*" || pattern === "**" || pattern === "**/*",

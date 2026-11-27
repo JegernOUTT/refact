@@ -1,5 +1,4 @@
 export {
-  SHELL_BEHAVIOR_OPTIONS,
   isCatchAllZone,
   mcpAllowedForProvider,
   zoneAllowsDestination,

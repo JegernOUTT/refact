@@ -4,8 +4,6 @@ pub mod gate;
 pub mod matching;
 pub mod policy;
 pub mod record;
-#[cfg(feature = "test-util")]
-pub mod testing;
 
 pub use destination::{Destination, DestinationId, DestinationKind};
 pub use gate::{clear, records_from_messages, Cleared, PrivacyAuditError, PrivacyAudited, Refusal};

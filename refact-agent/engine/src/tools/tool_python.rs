@@ -12,7 +12,6 @@ use crate::{
     app_state::AppState,
     at_commands::at_commands::AtCommandsContext,
     call_validation::{ChatMessage, ChatContent, ContextEnum},
-    privacy::classification_cache::Snapshot,
     python_tool::{CallSink, NestedDispatcher, NestedDispatchConfig, workspace::PythonWorkspace},
     tools::tools_description::{Tool, ToolDesc},
 };
@@ -377,6 +376,15 @@ impl Tool for ToolPython {
                 }
             }
         };
+        let filename_policy = python_filename_policy(&app.gcx)?;
+        let filename_filter =
+            python_filename_filter(&app.gcx, &filename_policy, &model, scope.as_ref());
+        let grep_filter = filename_filter
+            .as_ref()
+            .map(refact_python_kernel::hostfs::FilenameFilter::new)
+            .transpose()
+            .map_err(|error| format!("filename privacy policy failed to compile: {error}"))?
+            .map(Arc::new);
         configure_script_writes(
             &mut deny_write,
             write_policy,
@@ -577,6 +585,7 @@ impl Tool for ToolPython {
                 capture_dir: Some(run_dir.join("captures")),
                 deny_write,
                 deny_read,
+                filename_filter,
             })
             .await
             .map_err(|e| e.to_string());
@@ -660,7 +669,7 @@ impl Tool for ToolPython {
         };
         let mut privacy_merge_failed = false;
         let run_outcome: Result<&str, String> = async {
-            let mut grep_admission: Option<(u32, Arc<Snapshot>)> = None;
+            let mut grep_admission = None;
             let (nested_done, mut completed) = tokio::sync::mpsc::unbounded_channel();
             let mut ready = std::collections::HashSet::new();
             Ok(loop {
@@ -927,9 +936,10 @@ impl Tool for ToolPython {
                         let listing_abort = Arc::new(AtomicBool::new(false));
                         let listing = tokio::task::spawn_blocking({
                             let (gcx, args, abort) = (app.gcx.clone(), args.clone(), listing_abort.clone());
+                            let filter = grep_filter.clone();
                             move || {
                                 tokio::runtime::Handle::current()
-                                    .block_on(grep_files(gcx, &args, &abort))
+                                    .block_on(grep_files(gcx, &args, &abort, filter.as_deref()))
                             }
                         });
                         let answer = tokio::select! {
@@ -941,8 +951,8 @@ impl Tool for ToolPython {
                         };
                         match answer {
                             Some(answer) if !stop() => match answer {
-                                Ok(Ok((list, snapshot))) => {
-                                    grep_admission = Some((call_id, snapshot));
+                                Ok(Ok(list)) => {
+                                    grep_admission = Some(call_id);
                                     HostResult::Ok(list)
                                 }
                                 Ok(Err(message)) => grep_listing_error(message),
@@ -1018,9 +1028,14 @@ impl Tool for ToolPython {
                 }) => {
                     #[cfg(test)]
                     crate::python_tool::workspace::pause_point(&root, "grep_scanned").await;
-                    let allowed = grep_admission.take().is_some_and(|(admitted_id, snapshot)| {
-                        run_id == run && call_id == admitted_id && snapshot.finish(&app.gcx).is_ok()
-                    });
+                    let allowed = grep_admission.take() == Some(call_id)
+                        && run_id == run
+                        && python_filename_policy(&app.gcx).is_ok_and(|current| {
+                            current.filename_filter_enabled() == filename_policy.filename_filter_enabled()
+                                && (!current.filename_filter_enabled()
+                                    || (current.blocked == filename_policy.blocked
+                                        && current.zones == filename_policy.zones))
+                        });
                     if stop() {
                         suspended = Some(vec![]);
                         continue;
@@ -1742,6 +1757,46 @@ fn sync_helper(
             message: format!("Invalid arguments or unknown function: {function}"),
         })
 }
+fn python_filename_policy(
+    gcx: &crate::global_context::GlobalContext,
+) -> Result<Arc<refact_privacy::PrivacyPolicy>, String> {
+    let load = gcx
+        .privacy_policy_load
+        .read()
+        .map_err(|_| "privacy policy unavailable")?;
+    if load.error.is_some() {
+        return Err("privacy policy unavailable".into());
+    }
+    Ok(load.policy.clone())
+}
+
+fn python_filename_filter(
+    gcx: &crate::global_context::SharedGlobalContext,
+    policy: &refact_privacy::PrivacyPolicy,
+    model_id: &str,
+    scope: Option<&refact_worktrees::scope::ExecutionScope>,
+) -> Option<FilenameFilterSnapshot> {
+    if !policy.filename_filter_enabled() {
+        return None;
+    }
+    let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
+    let mut roots = crate::privacy::records::privacy_roots(gcx, &mappings);
+    let worktree = scope.map(|scope| {
+        let effective = scope.effective_root().to_path_buf();
+        let source = scope.source_workspace_root().to_path_buf();
+        roots.extend([effective.clone(), source.clone()]);
+        (effective, source)
+    });
+    roots.sort();
+    roots.dedup();
+    Some(FilenameFilterSnapshot {
+        policy: policy.clone(),
+        destination: crate::privacy::records::provider_destination(model_id),
+        roots,
+        worktree,
+    })
+}
+
 /// Answers `grep.files`: the files under a directory with `search_pattern`'s ignore rules, or a
 /// named file, without the files the privacy policy blocks for model context. Only the requested
 /// directory is walked, and the call's glob is applied before the privacy partition, so the
@@ -1750,7 +1805,8 @@ async fn grep_files(
     gcx: crate::global_context::SharedGlobalContext,
     args: &Value,
     abort: &std::sync::atomic::AtomicBool,
-) -> Result<(Value, Arc<Snapshot>), String> {
+    filter: Option<&refact_python_kernel::hostfs::FilenameFilter>,
+) -> Result<Value, String> {
     let request: FileListRequest = match args
         .get(0)
         .cloned()
@@ -1772,6 +1828,9 @@ async fn grep_files(
     let aborted = || format!("the listing of '{}' was aborted", request.path.display());
     crate::python_tool::workspace::blocking_pause_point(&request.path, "grep_listing");
     let (candidates, truncated) = if request.path.is_dir() {
+        if filter.is_some_and(|filter| !filter.allows(&request.path)) {
+            return Err("path is blocked by filename privacy policy for this model".into());
+        }
         let indexing =
             crate::files_blocklist::reload_indexing_everywhere_if_needed(gcx.clone()).await;
         match crate::files_in_workspace::ls_dir_files_limited(
@@ -1796,39 +1855,25 @@ async fn grep_files(
                 })
         })
         .partition(|path| path.to_str().is_some());
-    let read_context = crate::files_in_workspace::prepare_file_read_context(gcx.clone()).await;
-    let snapshot = crate::privacy::classification_cache::snapshot(&gcx)?;
     let mut files = Vec::new();
     let mut blocked = 0;
     for path in named {
         if abort.load(Ordering::Acquire) {
             return Err(aborted());
         }
-        if crate::files_in_workspace::check_file_privacy_for_read_preparation_with_context(
-            &read_context,
-            &path,
-        )
-        .is_err()
-        {
-            blocked += 1;
-            continue;
-        }
-        let zone = snapshot.classify_for_read_admission(&gcx, &path);
-        if zone.name == "blocked" || zone.send_to.is_empty() {
+        if filter.is_some_and(|filter| !filter.allows(&path)) {
             blocked += 1;
         } else {
             files.push(path);
         }
     }
-    snapshot.finish(&gcx)?;
-    let list = serde_json::to_value(FileList {
+    serde_json::to_value(FileList {
         files,
         blocked,
         truncated,
         unlisted: unnamed.len(),
     })
-    .map_err(|e| e.to_string())?;
-    Ok((list, snapshot))
+    .map_err(|e| e.to_string())
 }
 fn grep_listing_error(message: String) -> HostResult {
     HostResult::Err {

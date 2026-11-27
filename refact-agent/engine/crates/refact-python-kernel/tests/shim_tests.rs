@@ -101,6 +101,7 @@ async fn the_io_shim_wins_over_a_project_file() {
         capture_dir: None,
         deny_write: Default::default(),
         deny_read: Default::default(),
+        filename_filter: None,
     })
     .await
     .unwrap();

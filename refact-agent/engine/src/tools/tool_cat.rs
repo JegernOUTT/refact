@@ -45,12 +45,13 @@ use crate::files_correction::{
 use crate::files_in_workspace::{
     check_file_privacy_for_model_context,
     get_file_text_from_memory_or_disk_for_model_context_with_context, ls_files_limited,
-    prepare_file_read_context,
+    prepare_model_file_read_context,
 };
 use crate::scratchpads::multimodality::MultimodalElement;
 use crate::knowledge_index::format_related_memories_section;
 use crate::tools::scope_utils::{
-    format_scope_notices, list_scoped_files_under_dir_limited_for_model_context,
+    filter_filename_candidates, format_scope_notices,
+    list_scoped_files_under_dir_limited_for_model_context,
     resolve_existing_path_with_execution_scope_for_model_context,
 };
 use crate::tools::native_enrichment::{workspace_roots, NativeReferences};
@@ -223,11 +224,12 @@ impl Tool for ToolCat {
         let mut corrections = false;
         let limits = CatLimits::current();
         let (paths, symbols, mut input_notices) = parse_cat_args(args, limits.max_input_paths)?;
-        let (gcx, execution_scope, memory_reader) = {
+        let (gcx, execution_scope, current_model, memory_reader) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
+                cgcx.current_model.clone(),
                 crate::tools::tool_task_memory::related_memory_access_context(
                     cgcx.task_meta.as_ref(),
                 ),
@@ -304,7 +306,7 @@ impl Tool for ToolCat {
 
         // Append related memories (short form) based on involved file paths.
         // This is fast: uses in-memory KnowledgeIndex only.
-        let related_section = {
+        let (related_section, related_paths) = {
             let gcx = ccx.lock().await.app.gcx.clone();
             let idx_arc = { gcx.knowledge_index.clone() };
             let idx_guard = idx_arc.lock().await;
@@ -312,7 +314,11 @@ impl Tool for ToolCat {
             if cards.is_empty() {
                 cards = idx_guard.related_for_related_files(&filenames_present, 8);
             }
-            format_related_memories_section(&cards, &memory_reader)
+            cards.retain(|card| crate::tools::tool_task_memory::memory_tags_visible_to_reader(&card.tags, &memory_reader));
+            filter_filename_candidates(&mut cards, &gcx, &current_model, |card| card.file_path.as_path());
+            cards.truncate(5);
+            let related_paths = cards.iter().map(|card| card.file_path.clone()).collect::<Vec<_>>();
+            (format_related_memories_section(&cards, &memory_reader), related_paths)
         };
 
         let chat_content = if multimodal.is_empty() {
@@ -354,7 +360,7 @@ impl Tool for ToolCat {
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let records = crate::privacy::records::declared_file_records(
             &gcx,
-            filenames_present.iter().map(PathBuf::from),
+            filenames_present.iter().map(PathBuf::from).chain(related_paths),
         )?;
         crate::privacy::records::merge_records(&mut tool_message, records);
         output
@@ -418,6 +424,7 @@ async fn load_image(
     path: &String,
     f_type: &String,
     image_policy: &ImagePolicy,
+    allow_external_svg_images: bool,
 ) -> Result<MultimodalElement, String> {
     let metadata = tokio::fs::metadata(path)
         .await
@@ -449,6 +456,9 @@ async fn load_image(
                     .await
                     .ok()
                     .and_then(|p| p.parent().map(|p| p.to_path_buf()));
+                if !allow_external_svg_images {
+                    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+                }
                 opt.fontdb_mut().load_system_fonts();
 
                 let svg_data = tokio::fs::read(&path)
@@ -683,6 +693,14 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
             .await
             {
                 Ok(Some(resolved)) => {
+                    if resolved.path.is_file() {
+                        if let Err(error) = crate::privacy::filename_filter::check_path(
+                            &gcx, &current_model, &resolved.path,
+                        ) {
+                            not_found_messages.push(error);
+                            continue;
+                        }
+                    }
                     scope_notices.extend(resolved.notices);
                     if resolved.path.is_dir() {
                         match list_scoped_files_under_dir_limited_for_model_context(
@@ -694,7 +712,10 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                         )
                         .await
                         {
-                            Ok(listing) => {
+                            Ok(mut listing) => {
+                                filter_filename_candidates(
+                                    &mut listing.files, &gcx, &current_model, PathBuf::as_path,
+                                );
                                 expansion_capped |= listing.truncated;
                                 expansion_total_is_lower_bound |= listing.truncated;
                                 expansion_seen_files =
@@ -793,7 +814,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
             let path_buf = PathBuf::from(candidate);
             let indexing_everywhere =
                 crate::files_blocklist::reload_indexing_everywhere_if_needed(gcx.clone()).await;
-            let listing = ls_files_limited(
+            let mut listing = ls_files_limited(
                 &indexing_everywhere,
                 &path_buf,
                 false,
@@ -801,6 +822,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 Some(&abort_flag),
             )
             .unwrap_or_default();
+            filter_filename_candidates(&mut listing.files, &gcx, &current_model, PathBuf::as_path);
             expansion_capped |= listing.truncated;
             expansion_total_is_lower_bound |= listing.truncated;
             expansion_seen_files = expansion_seen_files.saturating_add(listing.files.len());
@@ -831,6 +853,7 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         ));
     }
 
+    let read_context = prepare_model_file_read_context(gcx.clone(), current_model).await;
     {
         let mut allowed_paths: Vec<CatResolvedPath> = Vec::with_capacity(resolved_paths.len());
         for request in resolved_paths.into_iter() {
@@ -839,6 +862,12 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 .await
                 .is_err()
             {
+                continue;
+            }
+            if let Err(error) = read_context.check_filename(&gcx, &path_buf) {
+                if request.source == CatResolvedSource::ExplicitFile {
+                    not_found_messages.push(error);
+                }
                 continue;
             }
             allowed_paths.push(request);
@@ -932,7 +961,6 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         })
         .collect::<Vec<_>>();
 
-    let read_context = prepare_file_read_context(gcx.clone()).await;
     let mut image_counter = 0;
     for request in resolved_paths
         .iter()
@@ -945,6 +973,12 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
         let line_range = request.line_range;
 
         let path_buf = PathBuf::from(p);
+        if let Err(error) = read_context.check_filename(&gcx, &path_buf) {
+            if request.source == CatResolvedSource::ExplicitFile {
+                not_found_messages.push(error);
+            }
+            continue;
+        }
         if let Err(e) = check_file_privacy_for_model_context(gcx.clone(), &path_buf).await {
             not_found_messages.push(format!("{}: {}", p, e));
             continue;
@@ -962,7 +996,12 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
                 }
                 continue;
             }
-            match load_image(p, &f_type, &image_policy).await {
+            match load_image(
+                p,
+                &f_type,
+                &image_policy,
+                !crate::privacy::filename_filter::is_enabled(&gcx),
+            ).await {
                 Ok(mm) => {
                     output.images.push(CatImageOutput {
                         path: p.clone(),

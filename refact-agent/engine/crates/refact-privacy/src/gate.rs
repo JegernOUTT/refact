@@ -28,13 +28,6 @@ impl<T> Deref for Cleared<T> {
     }
 }
 
-impl<T> Cleared<T> {
-    #[cfg(feature = "test-util")]
-    pub(crate) fn for_testing(value: T) -> Self {
-        Self(value)
-    }
-}
-
 pub trait PrivacyAudited {
     fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError>;
 }

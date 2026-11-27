@@ -122,14 +122,14 @@ fn provider_bodies(messages: Vec<ChatMessage>) -> [Value; 2] {
     });
     let openai = OpenAiChatAdapter
         .build_http(
-            &refact_privacy::testing::cleared(request.clone()),
+            &request,
             &adapter_settings("gpt-4.1", "https://api.openai.com/v1/chat/completions"),
         )
         .unwrap()
         .body;
     let anthropic = AnthropicAdapter
         .build_http(
-            &refact_privacy::testing::cleared(request),
+            &request,
             &adapter_settings("claude-3-sonnet", "https://api.anthropic.com/v1/messages"),
         )
         .unwrap()

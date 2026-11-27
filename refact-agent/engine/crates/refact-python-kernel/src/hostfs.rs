@@ -1,6 +1,9 @@
 use crate::{
     kernel::{exception, HelperCall, HelperError, Mark, OsBackend},
-    protocol::{FileListRequest, KernelEvent, PathDenyRules, ScriptWritePolicy, WriteOriginal},
+    protocol::{
+        FileList, FileListRequest, FilenameFilterSnapshot, KernelEvent, PathDenyRules,
+        ScriptWritePolicy, WriteOriginal,
+    },
 };
 use monty_types::{
     *,
@@ -67,6 +70,7 @@ pub fn virtual_path(path: &Path, platform: Platform) -> String {
 pub struct HostFsConfig {
     pub deny_write: PathDenyRules,
     pub deny_read: PathDenyRules,
+    pub filename_filter: Option<FilenameFilterSnapshot>,
     pub project_root: PathBuf,
     pub env: BTreeMap<String, String>,
     pub capture_dir: Option<PathBuf>,
@@ -88,6 +92,7 @@ impl Default for HostFsConfig {
             env: BTreeMap::new(),
             deny_write: PathDenyRules::default(),
             deny_read: PathDenyRules::default(),
+            filename_filter: None,
             capture_dir: None,
             max_capture_file_bytes: 2 * 1024 * 1024,
             max_capture_run_bytes: 32 * 1024 * 1024,
@@ -105,9 +110,53 @@ pub struct HostFs {
     captured: HashSet<PathBuf>,
     capture_bytes: u64,
     clock: Instant,
+    filename_filter: Option<Result<FilenameFilter, refact_privacy::PolicyError>>,
     write_privacy: Option<Result<refact_privacy::CompiledPolicy, refact_privacy::PolicyError>>,
     privacy_revocation: Option<crate::write_revocation::WorkerWriteRevocation>,
 }
+
+pub struct FilenameFilter {
+    policy: refact_privacy::CompiledPolicy,
+    destination: refact_privacy::Destination,
+    roots: Vec<PathBuf>,
+    worktree: Option<(PathBuf, PathBuf)>,
+}
+
+impl FilenameFilter {
+    pub fn new(snapshot: &FilenameFilterSnapshot) -> Result<Self, refact_privacy::PolicyError> {
+        Ok(Self {
+            policy: snapshot.policy.compile()?,
+            destination: snapshot.destination.clone(),
+            roots: snapshot.roots.clone(),
+            worktree: snapshot.worktree.clone(),
+        })
+    }
+
+    pub fn allows(&self, path: &Path) -> bool {
+        let mut paths = vec![path.to_path_buf()];
+        if let Ok(canonical) = resolved_path(path) {
+            if canonical != path {
+                paths.push(canonical);
+            }
+        }
+        if let Some((effective, source)) = &self.worktree {
+            let effective_canonical = fs::canonicalize(effective).ok();
+            let mapped = paths
+                .iter()
+                .filter_map(|path| {
+                    path.strip_prefix(effective)
+                        .ok()
+                        .or_else(|| path.strip_prefix(effective_canonical.as_deref()?).ok())
+                        .map(|relative| source.join(relative))
+                })
+                .collect::<Vec<_>>();
+            paths.extend(mapped);
+        }
+        let zone = self.policy.strictest_zone_for_paths_with_roots(paths, &self.roots);
+        zone.name != "blocked" && self.destination.matches_send_to(&zone.send_to)
+    }
+}
+
 impl Default for HostFs {
     fn default() -> Self {
         Self::new(HostFsConfig::default())
@@ -228,6 +277,7 @@ impl HostFs {
             .as_ref()
             .and_then(|scope| scope.privacy.as_ref())
             .map(refact_privacy::PrivacyPolicy::compile);
+        let filename_filter = config.filename_filter.as_ref().map(FilenameFilter::new);
         let privacy_revocation = config
             .deny_write
             .write_scope
@@ -237,6 +287,7 @@ impl HostFs {
         Self {
             config,
             worktree_scope,
+            filename_filter,
             write_privacy,
             privacy_revocation,
             events: vec![],
@@ -255,6 +306,26 @@ impl HostFs {
     }
     fn guard_read(&self, p: &Path) -> io::Result<()> {
         self.check(p, Access::Read).map(drop)
+    }
+    fn filename_allows(&self, p: &Path) -> io::Result<bool> {
+        match &self.filename_filter {
+            None => Ok(true),
+            Some(Ok(filter)) => Ok(filter.allows(p)),
+            Some(Err(_)) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "filename privacy policy unavailable",
+            )),
+        }
+    }
+    fn guard_filename(&self, p: &Path) -> io::Result<()> {
+        if self.filename_allows(p)? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path is blocked by filename privacy policy for this model",
+            ))
+        }
     }
     /// Whether a script may read `p`: the check `open()` makes before reading.
     pub fn may_read(&self, p: &Path) -> bool {
@@ -286,6 +357,9 @@ impl HostFs {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Python run output is not published"));
         }
         let checked = self.judge(&self.rules(write), p, access)?;
+        if !write {
+            self.guard_filename(p)?;
+        }
         if access == Access::Content
             && self.config.deny_write.write_policy.is_some()
             && fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
@@ -927,13 +1001,32 @@ impl HostFs {
         } else {
             None
         };
+        let raw = p;
         let p = checked_path.as_deref().or(read.as_deref()).unwrap_or(p);
+        if p != raw
+            && ((mutation.is_none() && !matches!(&call, OsFunctionCall::Absolute(_)))
+                || matches!(&call, OsFunctionCall::Open(a) if a.mode.readable()))
+        {
+            self.guard_filename(raw)?;
+        }
         let mut bytes = 0;
         let result = match call {
-            OsFunctionCall::Exists(_) => MontyObject::bool(p.try_exists()?),
-            OsFunctionCall::IsFile(_) => MontyObject::bool(p.is_file()),
-            OsFunctionCall::IsDir(_) => MontyObject::bool(p.is_dir()),
-            OsFunctionCall::IsSymlink(_) => MontyObject::bool(p.is_symlink()),
+            OsFunctionCall::Exists(_) => {
+                self.guard_filename(p)?;
+                MontyObject::bool(p.try_exists()?)
+            }
+            OsFunctionCall::IsFile(_) => {
+                self.guard_filename(p)?;
+                MontyObject::bool(p.is_file())
+            }
+            OsFunctionCall::IsDir(_) => {
+                self.guard_filename(p)?;
+                MontyObject::bool(p.is_dir())
+            }
+            OsFunctionCall::IsSymlink(_) => {
+                self.guard_filename(p)?;
+                MontyObject::bool(p.is_symlink())
+            }
             OsFunctionCall::ReadText(_) => {
                 self.guard_read(p)?;
                 reject_dir(p)?;
@@ -967,9 +1060,13 @@ impl HostFs {
                 if p.exists() && !p.is_dir() {
                     return Err(io::Error::from(io::ErrorKind::NotADirectory));
                 }
-                let entries = fs::read_dir(p)?
-                    .map(|e| e.map(|e| MontyObject::path(virtual_path(&e.path(), platform()))))
-                    .collect::<io::Result<Vec<_>>>()?;
+                let mut entries = Vec::new();
+                for entry in fs::read_dir(p)? {
+                    let path = entry?.path();
+                    if self.filename_allows(&path)? {
+                        entries.push(MontyObject::path(virtual_path(&path, platform())));
+                    }
+                }
                 MontyObject::list(entries)
             }
             OsFunctionCall::Scan(args) => {
@@ -984,6 +1081,7 @@ impl HostFs {
                     .into_object()
             }
             OsFunctionCall::Resolve(_) => {
+                self.guard_filename(p)?;
                 MontyObject::path(virtual_path(&fs::canonicalize(p)?, platform()))
             }
             OsFunctionCall::Absolute(_) => MontyObject::path(virtual_path(p, platform())),
@@ -1203,6 +1301,7 @@ impl OsBackend for HostFs {
         capture_dir: Option<PathBuf>,
         deny_write: PathDenyRules,
         deny_read: PathDenyRules,
+        filename_filter: Option<FilenameFilterSnapshot>,
     ) {
         let config = HostFsConfig {
             project_root,
@@ -1210,6 +1309,7 @@ impl OsBackend for HostFs {
             capture_dir,
             deny_write,
             deny_read,
+            filename_filter,
             ..self.config.clone()
         };
         *self = Self::new(config);
@@ -1310,12 +1410,16 @@ impl HostFs {
         let start = a.int("start", 1)?;
         let end = a.optional_int("end")?;
         let numbered = a.flag("numbered", true)?;
+        let raw = self.resolve(&path);
         let p = self
-            .read_path(self.resolve(&path))
+            .read_path(raw.clone())
             .map_err(|e| HelperError::from(error(e)))?;
         let shown = self.shown(&p);
         let failed = |e: io::Error| HelperError::from(helper_error("read", &shown, e));
         self.guard_read(&p).map_err(failed)?;
+        if raw != p {
+            self.guard_filename(&raw).map_err(failed)?;
+        }
         reject_dir(&p).map_err(failed)?;
         let file = fs::File::open(&p).map_err(failed)?;
         let refusal = match (start, end) {
@@ -1492,8 +1596,9 @@ impl HostFs {
                     .map_err(|e| raise("ValueError", format!("grep(): invalid glob: {e}")))
             })
             .transpose()?;
+        let raw = self.resolve(&path);
         let p: PathBuf = self
-            .read_path(self.resolve(&path))
+            .read_path(raw.clone())
             .map_err(|e| HelperError::from(error(e)))?
             .components()
             .collect();
@@ -1502,17 +1607,30 @@ impl HostFs {
         let rules = self.rules(false);
         self.judge(&rules, &p, Access::Read).map_err(failed)?;
         let single = !fs::metadata(&p).map_err(failed)?.is_dir();
+        if !single {
+            self.guard_filename(&p).map_err(failed)?;
+            if raw != p {
+                self.guard_filename(&raw).map_err(failed)?;
+            }
+        }
         if single && glob.is_some() {
             return Err(raise(
                 "ValueError",
                 "grep(): glob filters directory searches; path is a file".into(),
             ));
         }
-        let listing = (call.list_files)(&FileListRequest {
-            path: p.clone(),
-            max_entries: GREP_MAX_ENTRIES,
-            glob: glob_text,
-        })?;
+        let listing = if single && !self.filename_allows(&raw).map_err(failed)? {
+            FileList {
+                blocked: 1,
+                ..Default::default()
+            }
+        } else {
+            (call.list_files)(&FileListRequest {
+                path: p.clone(),
+                max_entries: GREP_MAX_ENTRIES,
+                glob: glob_text,
+            })?
+        };
         let mut files: Vec<PathBuf> = listing
             .files
             .into_iter()
@@ -1536,6 +1654,10 @@ impl HostFs {
         let mut matches = vec![];
         let mut out = Text::default();
         for file in &files {
+            if !self.filename_allows(file).map_err(failed)? {
+                skipped.blocked += 1;
+                continue;
+            }
             match self.judge(&rules, file, Access::Read) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -1665,10 +1787,10 @@ impl HostFs {
         let old = a.string("old")?;
         let new = a.string("new")?;
         let count = a.int("count", 1)?;
-        let p = self.resolve(&path);
-        let shown = self.shown(&p);
+        let raw = self.resolve(&path);
+        let shown = self.shown(&raw);
         let failed = |e: io::Error| HelperError::from(helper_error("replace", &shown, e));
-        let p = self.mutation_path(&p, Access::Content).map_err(failed)?;
+        let p = self.mutation_path(&raw, Access::Content).map_err(failed)?;
         let checked = self
             .check_write(&p, Access::Content, WriteOperation::Update)
             .map_err(failed)?;
@@ -1698,6 +1820,12 @@ impl HostFs {
             p.clone()
         };
         self.guard_read(&target).map_err(failed)?;
+        if raw != p {
+            self.guard_filename(&raw).map_err(failed)?;
+        }
+        if target != p {
+            self.guard_filename(&p).map_err(failed)?;
+        }
         reject_dir(&target).map_err(failed)?;
         let unchanged = "the file is unchanged.";
         let not_regular = || {

@@ -26,6 +26,7 @@ export type PrivacyToolAccess = {
 export type PrivacyMatchCounts = Record<string, number | undefined>;
 
 export type PrivacyPolicy = {
+  enabled?: boolean;
   blocked: string[];
   zones: PrivacyZone[];
   subagents: {
@@ -44,6 +45,8 @@ export type PrivacyDestination = {
 
 export type PrivacyPolicyResponse = {
   policy: PrivacyPolicy;
+  filename_filter_enabled?: boolean;
+  effective_filename_filter_enabled?: boolean;
   destinations: PrivacyDestination[];
   match_counts: PrivacyMatchCounts;
   discovery_deferred?: boolean;
@@ -51,6 +54,27 @@ export type PrivacyPolicyResponse = {
   source_paths: string[];
   has_project_overrides: boolean;
 };
+
+export function filenameFilterEnabled(response: PrivacyPolicyResponse) {
+  const { policy } = response;
+  const explicit = response.filename_filter_enabled ?? policy.enabled;
+  if (explicit !== undefined) return explicit;
+
+  const hasPattern = (pattern: string) => pattern.trim().length > 0;
+  return (
+    policy.blocked.some(hasPattern) ||
+    policy.zones.some((zone) =>
+      zone.name === "normal"
+        ? !zone.send_to.includes("*") ||
+          zone.on_shell_read !== "withhold" ||
+          zone.patterns.some(
+            (pattern) =>
+              hasPattern(pattern) && pattern !== "*" && pattern !== "**",
+          )
+        : zone.patterns.some(hasPattern),
+    )
+  );
+}
 
 export type PrivacyObservationCapability = {
   platform_supported: boolean;
@@ -282,14 +306,5 @@ export function useGetPrivacyPolicyQuery(
 ) {
   return useBusProjection<PrivacyPolicyResponse>(
     options?.skip ? undefined : { topic: "settings.privacy-policy" },
-  );
-}
-
-export function useGetPrivacyStatusQuery(
-  _arg?: undefined,
-  options?: { skip?: boolean },
-) {
-  return useBusProjection<PrivacyStatusResponse>(
-    options?.skip ? undefined : { topic: "settings.privacy-status" },
   );
 }

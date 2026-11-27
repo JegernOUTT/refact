@@ -13,6 +13,7 @@ use crate::global_context::GlobalContext;
 
 pub mod classification_cache;
 pub mod destinations;
+pub(crate) mod filename_filter;
 pub mod heuristic;
 pub mod records;
 
@@ -394,6 +395,27 @@ thread_local! {
 
 pub(crate) struct LegacyPrivacyMatcher {
     policy: Result<refact_privacy::CompiledPolicy, String>,
+    read_credentials_path: Option<PathBuf>,
+    user_read_rules_disabled: bool,
+}
+
+const READ_BLOCKED: &str = "privacy level Blocked";
+
+fn check_builtin_read_path(credentials_path: &Path, path: &Path) -> Result<(), String> {
+    use crate::files_correction::canonicalize_normalized_path;
+
+    if path == credentials_path
+        || canonicalize_normalized_path(path.to_path_buf())
+            == canonicalize_normalized_path(credentials_path.to_path_buf())
+        || refact_privacy::builtin::is_private_path(path)
+    {
+        return Err(READ_BLOCKED.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_builtin_read_privacy(gcx: &GlobalContext, path: &Path) -> Result<(), String> {
+    check_builtin_read_path(&gcx.config_dir.join("secrets.yaml"), path)
 }
 
 impl LegacyPrivacyMatcher {
@@ -404,7 +426,32 @@ impl LegacyPrivacyMatcher {
             policy: refact_privacy::legacy_path_policy(privacy_settings)
                 .compile()
                 .map_err(|error| error.to_string()),
+            read_credentials_path: None,
+            user_read_rules_disabled: false,
         }
+    }
+
+    pub(crate) fn for_read_context(
+        privacy_settings: &PrivacySettings,
+        config_dir: &Path,
+        user_read_rules_disabled: bool,
+    ) -> Self {
+        let mut matcher = Self::new(privacy_settings);
+        matcher.read_credentials_path = Some(config_dir.join("secrets.yaml"));
+        matcher.user_read_rules_disabled = user_read_rules_disabled;
+        matcher
+    }
+
+    pub(crate) fn same_read_configuration(&self, other: &Self) -> bool {
+        self.user_read_rules_disabled == other.user_read_rules_disabled
+            && self.read_credentials_path == other.read_credentials_path
+    }
+
+    pub(crate) fn check_read_builtins(&self, path: &Path) -> Result<(), String> {
+        if let Some(credentials_path) = &self.read_credentials_path {
+            check_builtin_read_path(credentials_path, path)?;
+        }
+        Ok(())
     }
 
     fn level(&self, path: &Path) -> FilePrivacyLevel {
@@ -419,6 +466,7 @@ impl LegacyPrivacyMatcher {
         path: &Path,
         min_allowed_privacy_level: &FilePrivacyLevel,
     ) -> Result<(), String> {
+        self.check_read_builtins(path)?;
         let file_privacy_level = self.level(path);
         if file_privacy_level < *min_allowed_privacy_level {
             return Err(format!("privacy level {:?}", file_privacy_level));
@@ -426,12 +474,19 @@ impl LegacyPrivacyMatcher {
         Ok(())
     }
 
-    pub(crate) fn check_for_read_preparation(&self, path: &Path) -> Result<(), String> {
-        let file_privacy_level = self.level(path);
-        if file_privacy_level == FilePrivacyLevel::Blocked {
-            return Err(format!("privacy level {:?}", file_privacy_level));
+    pub(crate) fn check_for_read(
+        &self,
+        path: &Path,
+        minimum: FilePrivacyLevel,
+    ) -> Result<(), String> {
+        if self.user_read_rules_disabled {
+            return self.check_read_builtins(path);
         }
-        Ok(())
+        self.check(path, &minimum)
+    }
+
+    pub(crate) fn check_for_read_preparation(&self, path: &Path) -> Result<(), String> {
+        self.check_for_read(path, FilePrivacyLevel::OnlySendToServersIControl)
     }
 }
 

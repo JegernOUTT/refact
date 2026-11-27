@@ -3005,7 +3005,7 @@ async fn show_is_not_a_variable_and_provider_requests_omit_display_data() {
             supports_cache_control: false,
         };
         let body = crate::llm::get_adapter(format)
-            .build_http(&refact_privacy::testing::cleared(request), &settings)
+            .build_http(&request, &settings)
             .unwrap()
             .body
             .to_string();
@@ -4326,10 +4326,6 @@ async fn grep_blocks_project_relative_paths_before_reading() {
     );
 }
 
-fn listed(answer: Result<(Value, Arc<Snapshot>), String>) -> Value {
-    answer.unwrap().0
-}
-
 #[tokio::test]
 async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_privacy_partition() {
     let (dir, app, _) = fixture().await;
@@ -4359,8 +4355,13 @@ async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_p
         .await
         .unwrap();
     let abort = std::sync::atomic::AtomicBool::new(false);
+    let policy = super::python_filename_policy(&app.gcx).unwrap();
+    let snapshot = super::python_filename_filter(&app.gcx, &policy, "model", None).unwrap();
+    let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap();
     let request = |glob: Option<&str>| json!([{"path": src, "max_entries": 4, "glob": glob}]);
-    let all = listed(super::grep_files(app.gcx.clone(), &request(None), &abort).await);
+    let all = super::grep_files(app.gcx.clone(), &request(None), &abort, Some(&filter))
+        .await
+        .unwrap();
     assert_eq!(
         (
             all["files"].as_array().unwrap().len(),
@@ -4370,7 +4371,9 @@ async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_p
         (2, &json!(1), &json!(false)),
         "{all}"
     );
-    let rust = listed(super::grep_files(app.gcx.clone(), &request(Some("*.rs")), &abort).await);
+    let rust = super::grep_files(app.gcx.clone(), &request(Some("*.rs")), &abort, Some(&filter))
+        .await
+        .unwrap();
     assert_eq!(
         (rust["files"].as_array().unwrap().len(), &rust["blocked"]),
         (2, &json!(0)),
@@ -4388,14 +4391,14 @@ async fn the_grep_listing_leaves_out_and_counts_names_that_are_not_utf8() {
     std::fs::write(src.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "x").unwrap();
     std::fs::write(src.join("plain.txt"), "x").unwrap();
     let abort = std::sync::atomic::AtomicBool::new(false);
-    let list = listed(
-        super::grep_files(
-            app.gcx.clone(),
-            &json!([{"path": src, "max_entries": 100}]),
-            &abort,
-        )
-        .await,
-    );
+    let list = super::grep_files(
+        app.gcx.clone(),
+        &json!([{"path": src, "max_entries": 100}]),
+        &abort,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(list["unlisted"], 1, "{list}");
     assert_eq!(list["files"].as_array().unwrap().len(), 1, "{list}");
 }
@@ -4409,14 +4412,14 @@ async fn the_grep_listing_returns_at_most_twenty_thousand_files_whatever_is_aske
         std::fs::File::create(many.join(n.to_string())).unwrap();
     }
     let abort = std::sync::atomic::AtomicBool::new(false);
-    let list = listed(
-        super::grep_files(
-            app.gcx.clone(),
-            &json!([{"path": many, "max_entries": 1_000_000}]),
-            &abort,
-        )
-        .await,
-    );
+    let list = super::grep_files(
+        app.gcx.clone(),
+        &json!([{"path": many, "max_entries": 1_000_000}]),
+        &abort,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(list["files"].as_array().unwrap().len(), 20_000);
     assert_eq!(list["truncated"], true);
 }

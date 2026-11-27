@@ -319,6 +319,7 @@ pub struct ChatSession {
     pub derived_privacy_zones: crate::privacy::records::DerivedPrivacyZones,
     pub thread: ThreadParams,
     pub messages: Vec<ChatMessage>,
+    pub(crate) filename_history: crate::privacy::filename_filter::HistoryCheck,
     pub(super) persistence_history: super::persistence::history::History,
     pub(super) persistence_source: Option<super::persistence::Source>,
     pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,

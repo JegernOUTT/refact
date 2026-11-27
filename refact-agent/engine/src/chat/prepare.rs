@@ -283,6 +283,7 @@ pub struct PreparedChat {
     pub llm_request: LlmRequest,
     pub limited_messages: Vec<ChatMessage>,
     pub rag_results: Vec<serde_json::Value>,
+    pub(crate) filename_policy: Arc<refact_privacy::PrivacyPolicy>,
 }
 
 pub enum PrepareOutcome {
@@ -485,6 +486,7 @@ pub async fn prepare_chat_passthrough(
         .await
         .map_err(|e| e.message)?;
     let model_record = resolve_chat_model(caps, model_id)?;
+    let filename_policy = crate::privacy::filename_filter::policy(&gcx)?;
 
     let model_n_ctx = if model_record.base.n_ctx > 0 {
         model_record.base.n_ctx
@@ -578,6 +580,7 @@ pub async fn prepare_chat_passthrough(
     let (mut messages, _) = if options.allow_at_commands {
         let mut messages = messages;
         let review_context = detach_trailing_review_context(&mut messages);
+        let first_at_result = has_rag_results.in_json.len();
         let (mut messages, context_produced) = run_at_commands_locally(
             ccx.clone(),
             t.tokenizer.clone(),
@@ -586,6 +589,19 @@ pub async fn prepare_chat_passthrough(
             &mut has_rag_results,
         )
         .await;
+        let at_results = has_rag_results.in_json[first_at_result..]
+            .iter()
+            .filter(|result| {
+                result.get("privacy").is_some()
+                    || result.get("role").and_then(Value::as_str) == Some("context_file")
+            })
+            .cloned()
+            .map(serde_json::from_value::<ChatMessage>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Could not prepare @-command context: {error}"))?;
+        crate::privacy::filename_filter::check_messages_with_policy(
+            &gcx, &filename_policy, &at_results, &model_record.base.id,
+        )?;
         messages.extend(review_context);
         (messages, context_produced)
     } else {
@@ -602,7 +618,7 @@ pub async fn prepare_chat_passthrough(
         if !unanswered_calls.is_empty() {
             let mut prerun_thread = thread.clone();
             prerun_thread.context_tokens_cap = Some(effective_n_ctx);
-            prerun_thread.model = model_id.to_string();
+            prerun_thread.model = model_record.base.id.clone();
             let (tool_results, _) = execute_tools(
                 app.clone(),
                 &unanswered_calls,
@@ -613,6 +629,9 @@ pub async fn prepare_chat_passthrough(
                 super::tools::ExecuteToolsOptions::default(),
             )
             .await;
+            crate::privacy::filename_filter::check_messages_with_policy(
+                &gcx, &filename_policy, &tool_results, &model_record.base.id,
+            )?;
             messages.extend(tool_results);
         }
     }
@@ -762,6 +781,7 @@ pub async fn prepare_chat_passthrough(
         llm_request,
         limited_messages: limited_adapted_msgs,
         rag_results: has_rag_results.in_json,
+        filename_policy,
     }))
 }
 
@@ -1306,7 +1326,7 @@ mod tests {
             };
             let body = get_adapter(WireFormat::AnthropicMessages)
                 .build_http(
-                    &refact_privacy::testing::cleared(prepared.llm_request),
+                    &prepared.llm_request,
                     &settings,
                 )
                 .unwrap()

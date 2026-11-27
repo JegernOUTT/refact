@@ -305,7 +305,7 @@ pub(crate) async fn prepare_request(
 fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
     OpenAiChatAdapter
         .build_http(
-            &refact_privacy::testing::cleared(req.clone()),
+            &req,
             &openai_settings(model_name),
         )
         .unwrap()
@@ -315,7 +315,7 @@ fn openai_body(req: &LlmRequest, model_name: &str) -> Value {
 fn claude_body(req: &LlmRequest, model_name: &str) -> Value {
     AnthropicAdapter
         .build_http(
-            &refact_privacy::testing::cleared(req.clone()),
+            &req,
             &claude_code_settings(model_name),
         )
         .unwrap()
@@ -475,13 +475,13 @@ async fn cache_stability_claude_code_identity_survives_reload_and_reuses_bytes()
     let req_b = req_a.clone();
     let http_a = AnthropicAdapter
         .build_http(
-            &refact_privacy::testing::cleared(req_a),
+            &req_a,
             &claude_code_settings("claude-opus-4"),
         )
         .unwrap();
     let http_b = AnthropicAdapter
         .build_http(
-            &refact_privacy::testing::cleared(req_b),
+            &req_b,
             &claude_code_settings("claude-opus-4"),
         )
         .unwrap();
@@ -654,7 +654,7 @@ async fn completed_prefix_fork_keeps_parent_wire_bytes_and_thinking_signatures_p
         settings.supports_reasoning = true;
         normalize_claude_code_cache_body(
             AnthropicAdapter
-                .build_http(&refact_privacy::testing::cleared(req.clone()), &settings)
+                .build_http(&req, &settings)
                 .unwrap()
                 .body,
         )

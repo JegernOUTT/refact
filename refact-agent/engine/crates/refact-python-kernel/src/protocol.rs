@@ -37,6 +37,14 @@ pub struct ScriptWriteScope {
     pub privacy_revocation: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilenameFilterSnapshot {
+    pub policy: refact_privacy::PrivacyPolicy,
+    pub destination: refact_privacy::Destination,
+    pub roots: Vec<std::path::PathBuf>,
+    pub worktree: Option<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
 pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 128 * 1024 * 1024;
@@ -62,6 +70,8 @@ pub enum KernelCommand {
         deny_write: PathDenyRules,
         #[serde(default)]
         deny_read: PathDenyRules,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename_filter: Option<FilenameFilterSnapshot>,
     },
     Feed {
         run_id: String,

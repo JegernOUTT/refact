@@ -21,10 +21,9 @@ use crate::files_in_workspace::{
     check_file_privacy_for_read_preparation_with_context, prepare_file_read_context,
 };
 use crate::postprocessing::pp_command_output::OutputFilter;
-use crate::privacy::{check_file_privacy_for_read_preparation, load_privacy_if_needed};
 use crate::tools::scope_utils::{
-    format_scope_notices, resolve_scope_with_execution_scope_limited_for_model_context,
-    validate_scope_files,
+    filter_filename_candidates, format_scope_notices,
+    resolve_scope_with_execution_scope_limited_for_model_context, validate_scope_files,
 };
 use crate::tools::tools_description::{
     json_schema_from_params, Tool, ToolDesc, ToolSource, ToolSourceType,
@@ -88,7 +87,7 @@ fn run_glob(
     pattern: &Pattern,
     files_in_scope: &[String],
     max_results: usize,
-    privacy_settings: Arc<crate::privacy::PrivacySettings>,
+    allows_path: impl Fn(&str) -> bool,
     abort_flag: &AtomicBool,
 ) -> Result<GlobOutcome, String> {
     let opts = glob_match_options();
@@ -101,9 +100,7 @@ fn run_glob(
         if !path_matches_glob(pattern, path, &opts) {
             continue;
         }
-        if check_file_privacy_for_read_preparation(privacy_settings.clone(), Path::new(path))
-            .is_err()
-        {
+        if !allows_path(path) {
             continue;
         }
         matches.push(path.clone());
@@ -192,12 +189,13 @@ impl Tool for ToolGlob {
         let pattern = Pattern::new(&pattern_str)
             .map_err(|e| format!("⚠️ Invalid glob pattern '{}': {}. 💡 Use `**` to match across directories and `*` within a segment.", pattern_str, e))?;
 
-        let (gcx, execution_scope, abort_flag) = {
+        let (gcx, execution_scope, abort_flag, model) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
                 cgcx.abort_flag.clone(),
+                cgcx.current_model.clone(),
             )
         };
 
@@ -214,24 +212,25 @@ impl Tool for ToolGlob {
         )
         .await?;
         let read_context = prepare_file_read_context(gcx.clone()).await;
-        let files_in_scope = validate_scope_files(scoped_files.files, &scope)?
-            .into_iter()
-            .filter(|path| {
-                check_file_privacy_for_read_preparation_with_context(&read_context, Path::new(path))
-                    .is_ok()
-            })
-            .collect::<Vec<_>>();
-        let privacy_settings = load_privacy_if_needed(gcx.clone()).await;
-
+        let mut files_in_scope = validate_scope_files(scoped_files.files, &scope)?;
+        let had_search_candidates = !files_in_scope.is_empty();
+        filter_filename_candidates(&mut files_in_scope, &gcx, &model, |path| Path::new(path));
         let outcome = run_glob(
             &pattern,
             &files_in_scope,
             max_results,
-            privacy_settings,
+            |path| {
+                check_file_privacy_for_read_preparation_with_context(&read_context, Path::new(path))
+                    .is_ok()
+            },
             &abort_flag,
         )?;
 
-        let mut content = format_scope_notices(&scoped_files.notices);
+        let mut content = if had_search_candidates && files_in_scope.is_empty() {
+            String::new()
+        } else {
+            format_scope_notices(&scoped_files.notices)
+        };
         content.push_str(&format!("Glob matches for pattern '{}':\n", pattern_str));
 
         if outcome.matches.is_empty() {
@@ -307,8 +306,20 @@ mod tests {
             "/scope/keep.rs".to_string(),
             "/scope/secret.pem".to_string(),
         ];
-        let outcome =
-            run_glob(&pat("**/*"), &files, 100, privacy, &AtomicBool::new(false)).unwrap();
+        let outcome = run_glob(
+            &pat("**/*"),
+            &files,
+            100,
+            |path| {
+                crate::privacy::check_file_privacy_for_read_preparation(
+                    privacy.clone(),
+                    Path::new(path),
+                )
+                .is_ok()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(outcome.matches.contains(&"/scope/keep.rs".to_string()));
         assert!(
             !outcome.matches.iter().any(|p| p.ends_with(".pem")),

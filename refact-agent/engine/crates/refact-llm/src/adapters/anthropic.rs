@@ -2,7 +2,6 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
 use refact_core::chat_types::ChatUsage;
-use refact_privacy::Cleared;
 use crate::adapter::{
     AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError, extract_extra_fields,
     insert_extra_headers,
@@ -33,7 +32,7 @@ pub struct AnthropicAdapter;
 impl LlmWireAdapter for AnthropicAdapter {
     fn build_http(
         &self,
-        req: &Cleared<LlmRequest>,
+        req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
         let mut headers = HeaderMap::new();
@@ -1552,10 +1551,6 @@ mod tests {
         ChatContent, ChatMessage, ChatToolCall, ChatToolFunction, ContextFile,
     };
 
-    fn cleared(request: &LlmRequest) -> Cleared<LlmRequest> {
-        refact_privacy::testing::cleared(request.clone())
-    }
-
     #[test]
     fn native_search_replay_tracks_request_permission_without_mutating_history() {
         let mut assistant = ChatMessage::new("assistant".into(), "Found it".into());
@@ -1583,14 +1578,14 @@ mod tests {
         let mut config = settings();
         config.native_web_search_enabled = true;
         let on = AnthropicAdapter
-            .build_http(&cleared(&request), &config)
+            .build_http(&request, &config)
             .unwrap()
             .body;
         let (_, expected) = convert_to_anthropic(&request.messages, None);
         assert_eq!(on["messages"], json!(expected));
         config.native_web_search_enabled = false;
         let off = AnthropicAdapter
-            .build_http(&cleared(&request), &config)
+            .build_http(&request, &config)
             .unwrap()
             .body;
         let blocks = off["messages"][1]["content"].as_array().unwrap();
@@ -1631,7 +1626,7 @@ mod tests {
             assistant.citations = vec![citation];
             let request = LlmRequest::new("claude".into(), vec![assistant]);
             let body = AnthropicAdapter
-                .build_http(&cleared(&request), &settings())
+                .build_http(&request, &settings())
                 .unwrap()
                 .body;
             assert!(body["messages"][0]["content"]
@@ -1659,7 +1654,7 @@ mod tests {
                     config.native_web_search_enabled = enabled;
                     config.supports_tools = supports_tools;
                     let body = AnthropicAdapter
-                        .build_http(&cleared(&request), &config)
+                        .build_http(&request, &config)
                         .unwrap()
                         .body;
                     let count = body
@@ -1688,7 +1683,7 @@ mod tests {
             json!({"type": "function", "function": {"name": "web_search", "description": "Search", "parameters": {"type": "object"}}}),
         ]);
         let body = AnthropicAdapter
-            .build_http(&cleared(&request), &settings())
+            .build_http(&request, &settings())
             .unwrap()
             .body;
         assert_eq!(body["tools"][0]["name"], "web_search");
@@ -1736,7 +1731,7 @@ mod tests {
         let request = LlmRequest::new("claude-3-sonnet".to_string(), vec![message]);
 
         let http = AnthropicAdapter
-            .build_http(&cleared(&request), &settings())
+            .build_http(&request, &settings())
             .unwrap();
 
         assert!(!http.body.to_string().contains("\"privacy\""));
@@ -1914,7 +1909,7 @@ mod tests {
         ];
         let req = LlmRequest::new("claude_code/claude-sonnet-4".into(), messages.clone());
         let http = AnthropicAdapter
-            .build_http(&cleared(&req), &claude_code_settings())
+            .build_http(&req, &claude_code_settings())
             .unwrap();
         assert_eq!(http.body["system"][2]["text"], "use patch");
         let blocks: Vec<_> = http.body["messages"]
@@ -1953,7 +1948,7 @@ mod tests {
         );
 
         let http = AnthropicAdapter
-            .build_http(&cleared(&request), &claude_code_settings())
+            .build_http(&request, &claude_code_settings())
             .unwrap();
 
         assert_eq!(
@@ -1993,7 +1988,7 @@ mod tests {
         .with_claude_code_identity(Some(identity.clone()));
 
         let http = adapter
-            .build_http(&cleared(&req), &claude_code_settings())
+            .build_http(&req, &claude_code_settings())
             .unwrap();
 
         assert_eq!(
@@ -2157,7 +2152,7 @@ mod tests {
             .extra_headers
             .insert("Copilot-Vision-Request".to_string(), "true".to_string());
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert_eq!(
             http.headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
@@ -2185,7 +2180,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let image_http = adapter.build_http(&cleared(&image_req), &settings).unwrap();
+        let image_http = adapter.build_http(&image_req, &settings).unwrap();
         assert_eq!(
             image_http
                 .headers
@@ -2206,7 +2201,7 @@ mod tests {
         )
         .with_cache_control(CacheControl::Ephemeral);
 
-        let http = adapter.build_http(&cleared(&req), &settings()).unwrap();
+        let http = adapter.build_http(&req, &settings()).unwrap();
         assert!(http.body.get("cache_control").is_none());
         assert_eq!(count_cache_control_markers(&http.body), 1);
         assert_eq!(
@@ -2264,7 +2259,7 @@ mod tests {
             Some(CanonicalToolChoice::Auto),
         );
 
-        let http = adapter.build_http(&cleared(&req), &settings()).unwrap();
+        let http = adapter.build_http(&req, &settings()).unwrap();
 
         assert!(http.body.get("cache_control").is_none());
         assert_eq!(count_cache_control_markers(&http.body), 3);
@@ -2301,7 +2296,7 @@ mod tests {
         )
         .with_cache_control(CacheControl::Off);
 
-        let http = adapter.build_http(&cleared(&req), &settings()).unwrap();
+        let http = adapter.build_http(&req, &settings()).unwrap();
 
         assert!(http.body.get("cache_control").is_none());
         assert_eq!(count_cache_control_markers(&http.body), 0);
@@ -2318,7 +2313,7 @@ mod tests {
         let mut settings = settings();
         settings.supports_cache_control = false;
 
-        let http = adapter.build_http(&cleared(&req), &settings).unwrap();
+        let http = adapter.build_http(&req, &settings).unwrap();
 
         assert!(http.body.get("cache_control").is_none());
         assert_eq!(count_cache_control_markers(&http.body), 0);
@@ -2437,7 +2432,7 @@ mod tests {
         )
         .with_cache_control(CacheControl::Ephemeral);
 
-        let http = adapter.build_http(&cleared(&req), &settings()).unwrap();
+        let http = adapter.build_http(&req, &settings()).unwrap();
 
         let assistant_content = http.body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(assistant_content[0]["type"], "thinking");
@@ -2476,7 +2471,7 @@ mod tests {
         );
 
         let http = adapter
-            .build_http(&cleared(&req), &claude_code_settings())
+            .build_http(&req, &claude_code_settings())
             .unwrap();
 
         assert!(http.body.get("cache_control").is_none());
@@ -2615,7 +2610,7 @@ mod tests {
             ("custom_field".to_string(), json!("allowed")),
         ]));
 
-        let http = adapter.build_http(&cleared(&req), &settings()).unwrap();
+        let http = adapter.build_http(&req, &settings()).unwrap();
 
         assert_eq!(http.body["model"], "claude-3-sonnet");
         assert_ne!(
@@ -2926,7 +2921,7 @@ mod tests {
         req_low_max.stream = true;
 
         let http = adapter
-            .build_http(&cleared(&req_low_max), &settings())
+            .build_http(&req_low_max, &settings())
             .unwrap();
         // Should be adjusted: budget + max(current_max, 1024)
         assert_eq!(http.body["max_tokens"], DEFAULT_THINKING_BUDGET + 4096);
@@ -2945,7 +2940,7 @@ mod tests {
         req_high_max.stream = true;
 
         let http2 = adapter
-            .build_http(&cleared(&req_high_max), &settings())
+            .build_http(&req_high_max, &settings())
             .unwrap();
         // Should remain unchanged
         assert_eq!(http2.body["max_tokens"], 20000);
@@ -2960,7 +2955,7 @@ mod tests {
         req_no_thinking.stream = true;
 
         let http3 = adapter
-            .build_http(&cleared(&req_no_thinking), &settings())
+            .build_http(&req_no_thinking, &settings())
             .unwrap();
         assert_eq!(http3.body["max_tokens"], 4096);
         assert!(http3.body.get("thinking").is_none());
@@ -3353,7 +3348,7 @@ mod tests {
         )
         .with_reasoning(ReasoningIntent::Medium);
         let http = adapter
-            .build_http(&cleared(&req), &effort_settings())
+            .build_http(&req, &effort_settings())
             .unwrap();
         assert_eq!(http.body["thinking"]["type"], "adaptive");
         assert_eq!(http.body["thinking"]["display"], "summarized");
@@ -3379,7 +3374,7 @@ mod tests {
         .with_reasoning(ReasoningIntent::Medium)
         .with_extra_body(extra);
         let http = adapter
-            .build_http(&cleared(&req), &effort_settings())
+            .build_http(&req, &effort_settings())
             .unwrap();
         assert_eq!(http.body["thinking"]["type"], "enabled");
         let beta = http

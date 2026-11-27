@@ -25,21 +25,21 @@ use crate::call_validation::ChatUsage;
 use crate::caps::BaseModelRecord;
 use crate::chat::diagnostics::safe_provider_error_diagnostic;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
+use crate::global_context::SharedGlobalContext;
 use crate::llm::{LlmRequest, LlmStreamDelta, WireFormat, get_adapter, safe_truncate};
 use crate::llm::adapter::{AdapterSettings, HttpParts, StreamParseError};
-use crate::privacy::{
-    classification_cache::ClearanceStamp,
-    destinations::{clear_for_model, clear_for_model_at_handoff, clear_for_model_stamped},
-};
+use crate::privacy::destinations::clear_for_model;
+use crate::privacy::filename_filter;
 use crate::providers::ProviderRegistry;
 use crate::providers::xai_oauth::{XAIOAuthProvider, XAIQuotaRequestAuth};
 use refact_chat_api::TurnProgressStage;
+use refact_privacy::PrivacyPolicy;
 
 use super::openai_codex_ws::{
     CodexWebSocketConnection, OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession,
 };
 use super::handlers::instant_settings::{
-    admit_provider_request_checked, capture_provider_scope, verify_provider_request,
+    admit_provider_request_with_session_check, capture_provider_scope, verify_provider_request,
     verify_provider_retry, with_provider_scope,
 };
 use super::types::{ChatSession, DeltaOp};
@@ -2496,7 +2496,6 @@ fn set_oauth_retry_headers(
 async fn refresh_oauth_after_rejection(
     app: &AppState,
     params: &StreamRunParams,
-    fence: Option<&RequestFence>,
     status: reqwest::StatusCode,
 ) -> Result<Option<crate::providers::oauth_refresh::RefreshReceipt>, String> {
     #[cfg(test)]
@@ -2549,9 +2548,6 @@ async fn refresh_oauth_after_rejection(
         return Ok(None);
     }
     verify_provider_retry().await?;
-    if let Some(fence) = fence {
-        fence.verify_privacy()?;
-    }
     tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => Err(ABORT_ERROR_MESSAGE.to_owned()),
@@ -2568,17 +2564,30 @@ async fn run_codex_websocket_job<C: StreamCollector>(
     progress: Option<&StreamProgress>,
     collector: &mut C,
     partial_output_emitted: &mut bool,
-    clearance: Option<Arc<ClearanceStamp>>,
 ) -> Result<Vec<ChoiceFinal>, String> {
-    let provider_instance = params.model_rec.id.split('/').next().unwrap_or_default();
-    let provider_revision = app
-        .model
-        .providers
-        .read()
-        .await
-        .instance_revisions()
-        .get(provider_instance)
-        .copied();
+    let fence = match REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
+        Some(fence) => fence,
+        None => {
+            let provider_instance = params.model_rec.id.split('/').next().unwrap_or_default();
+            let provider_revision = app
+                .model
+                .providers
+                .read()
+                .await
+                .instance_revisions()
+                .get(provider_instance)
+                .copied();
+            RequestFence {
+                app: app.clone(),
+                provider_instance: provider_instance.to_owned(),
+                provider_revision,
+                oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(
+                    &params.model_rec,
+                ),
+                filename: None,
+            }
+        }
+    };
     let key = CodexWorkerKey {
         endpoint: websocket_endpoint.to_owned(),
         model: params.model_rec.id.clone(),
@@ -2610,19 +2619,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
             ..Default::default()
         },
         result,
-        fence: REQUEST_FENCE
-            .try_with(Clone::clone)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                clearance.map(|privacy| RequestFence {
-                    app: app.clone(),
-                    privacy,
-                    provider_instance: provider_instance.to_owned(),
-                    provider_revision,
-                    oauth_epoch: None,
-                })
-            }),
+        fence: Some(fence),
         count_handoff: COUNT_HANDOFF.try_with(Clone::clone).ok().flatten(),
         auth_retry: AUTH_RETRY.try_with(|_| ()).is_ok(),
     };
@@ -2969,10 +2966,55 @@ pub enum LlmStreamOutcome {
 #[derive(Clone)]
 struct RequestFence {
     app: AppState,
-    privacy: Arc<ClearanceStamp>,
     provider_instance: String,
     provider_revision: Option<u64>,
     oauth_epoch: Option<u64>,
+    filename: Option<Arc<FilenameDispatch>>,
+}
+
+pub(super) type FilenameAudit = (
+    Arc<PrivacyPolicy>,
+    Weak<tokio::sync::Mutex<ChatSession>>,
+);
+
+struct FilenameDispatch {
+    audited_policy: std::sync::Mutex<Arc<PrivacyPolicy>>,
+    messages: Vec<refact_core::chat_types::ChatMessage>,
+    model: String,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+}
+
+fn same_filename_rules(left: &Arc<PrivacyPolicy>, right: &Arc<PrivacyPolicy>) -> bool {
+    Arc::ptr_eq(left, right)
+        || (left.filename_filter_enabled() == right.filename_filter_enabled()
+            && left.blocked == right.blocked
+            && left.zones == right.zones)
+}
+
+pub(super) fn revalidate_filename_policy(
+    gcx: &SharedGlobalContext,
+    audited_policy: &mut Arc<PrivacyPolicy>,
+    messages: &[refact_core::chat_types::ChatMessage],
+    model: &str,
+    mut session: Option<&mut ChatSession>,
+) -> Result<(), String> {
+    for _ in 0..3 {
+        let current = filename_filter::policy(gcx)?;
+        if same_filename_rules(audited_policy, &current) {
+            *audited_policy = current;
+            return Ok(());
+        }
+        if let Some(session) = session.as_deref_mut() {
+            filename_filter::check_history_with_policy(gcx, session, model, current.clone())?;
+        }
+        filename_filter::check_messages_with_policy(gcx, &current, messages, model)?;
+        *audited_policy = current;
+    }
+    let current = filename_filter::policy(gcx)?;
+    if same_filename_rules(audited_policy, &current) {
+        return Ok(());
+    }
+    Err("Filename privacy rules changed during verification. No context was sent.".into())
 }
 
 #[derive(Clone, Default)]
@@ -2987,13 +3029,11 @@ impl CountHandoff {
         self.0.lock().unwrap().is_some()
     }
 
-    pub(super) fn verify(&self) -> Result<(), LlmStreamError> {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?
-            .verify()?;
+    pub(super) fn verify(&self, session: &mut ChatSession) -> Result<(), LlmStreamError> {
+        let handoff = self.0.lock().unwrap();
+        let fence = handoff.as_ref().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+        fence.verify()?;
+        fence.verify_filename(Some(session))?;
         Ok(())
     }
 }
@@ -3025,14 +3065,7 @@ impl RequestFence {
         {
             return Err("Provider OAuth credentials changed before dispatch".into());
         }
-        self.verify_privacy()
-    }
-
-    fn verify_privacy(&self) -> Result<(), String> {
-        self.privacy
-            .try_commit_scope(&self.app.gcx)
-            .map(|_| ())
-            .ok_or_else(|| refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into())
+        Ok(())
     }
 }
 
@@ -3040,6 +3073,21 @@ fn verify_request_fence() -> Result<(), String> {
     REQUEST_FENCE
         .try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify))
         .unwrap_or(Ok(()))
+}
+
+impl RequestFence {
+    fn verify_filename(&self, session: Option<&mut ChatSession>) -> Result<(), String> {
+        let Some(filename) = &self.filename else {
+            return Ok(());
+        };
+        revalidate_filename_policy(
+            &self.app.gcx,
+            &mut filename.audited_policy.lock().unwrap(),
+            &filename.messages,
+            &filename.model,
+            if filename.history_session.is_some() { session } else { None },
+        )
+    }
 }
 
 async fn admit_model_send(
@@ -3050,17 +3098,31 @@ async fn admit_model_send(
     let retry = AUTH_RETRY.try_with(|_| ()).is_ok();
     let scope = capture_provider_scope();
     let handoff = COUNT_HANDOFF.try_with(Clone::clone).ok().flatten();
-    admit_provider_request_checked(retry, || {
+    let fence = REQUEST_FENCE.try_with(Clone::clone).ok().flatten();
+    let mut unscoped_history = None;
+    if scope.is_none() {
+        if let Some(history) = fence.as_ref()
+            .and_then(|fence| fence.filename.as_ref())
+            .and_then(|filename| filename.history_session.as_ref())
+        {
+            let session = history.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+            unscoped_history = Some(session.lock_owned().await);
+        }
+    }
+    admit_provider_request_with_session_check(retry, |session| {
         if abort_requested(abort_flag) {
             return Err(ABORT_ERROR_MESSAGE.to_owned().into());
         }
         verify_request_fence()?;
+        if let Some(fence) = &fence {
+            fence.verify_filename(session.or(unscoped_history.as_deref_mut()))?;
+        }
         if let Some(handoff) = &handoff {
             if scope
                 .as_ref()
                 .is_some_and(|scope| scope.main_request && !scope.admitted.load(Ordering::Acquire))
             {
-                if let Ok(Some(fence)) = REQUEST_FENCE.try_with(Clone::clone) {
+                if let Some(fence) = fence {
                     *handoff.0.lock().unwrap() = Some(fence);
                 }
             }
@@ -3079,17 +3141,25 @@ fn invalidate_count_handoff() {
     });
 }
 
-fn build_http_for_attempt(
-    app: &AppState,
+fn build_audited_secondary_http(
+    gcx: &crate::global_context::SharedGlobalContext,
     llm_request: &LlmRequest,
     model_rec: &BaseModelRecord,
     adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     adapter_settings: &AdapterSettings,
 ) -> Result<HttpParts, String> {
-    let cleared_request = clear_for_model(&app.gcx, llm_request.clone(), model_rec)
+    struct BorrowedRequest<'a>(&'a LlmRequest);
+    impl refact_privacy::PrivacyAudited for BorrowedRequest<'_> {
+        fn privacy_records(
+            &self,
+        ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
+            refact_privacy::PrivacyAudited::privacy_records(self.0)
+        }
+    }
+    let cleared_request = clear_for_model(gcx, BorrowedRequest(llm_request), model_rec)
         .map_err(|refusal| refusal.model_facing().to_string())?;
     adapter
-        .build_http(&cleared_request, adapter_settings)
+        .build_http((*cleared_request).0, adapter_settings)
         .map_err(|error| format!("Failed to build LLM request: {error}"))
 }
 
@@ -3157,23 +3227,6 @@ fn check_wire_cancellation(
     Ok(())
 }
 
-type PreparedClearance = (refact_privacy::Cleared<LlmRequest>, ClearanceStamp);
-
-async fn prepare_destination_clearance(
-    gcx: crate::global_context::SharedGlobalContext,
-    request: LlmRequest,
-    model: BaseModelRecord,
-) -> Result<PreparedClearance, LlmStreamError> {
-    super::request_timing::mark(super::request_timing::Stage::PrivacyStart);
-    let result = prepare_wire_on_worker(move |cancellation| {
-        let cleared = clear_for_model_at_handoff(&gcx, request, &model)?;
-        check_wire_cancellation(cancellation)?;
-        Ok(cleared)
-    }).await;
-    super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
-    result
-}
-
 #[cfg(test)]
 async fn prepare_llm_stream_request(
     app: &AppState,
@@ -3183,15 +3236,24 @@ async fn prepare_llm_stream_request(
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     verify_provider_request().await?;
     advance_stream_progress(progress, TurnProgressStage::Privacy).await;
-    let cleared = prepare_destination_clearance(app.gcx.clone(), params.llm_request.clone(), params.model_rec.clone()).await?;
-    prepare_owned_llm_stream_request(app, params, cleared, prepare_started_at).await
+    prepare_owned_llm_stream_request(
+        app,
+        params,
+        params.llm_request.clone(),
+        false,
+        prepare_started_at,
+        None,
+    )
+    .await
 }
 
 async fn prepare_owned_llm_stream_request(
     app: &AppState,
     params: &StreamRunParams,
-    (cleared, privacy): PreparedClearance,
+    request: LlmRequest,
+    audit_secondary_request: bool,
     prepare_started_at: Option<Instant>,
+    filename_policy: Option<FilenameAudit>,
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     let partial_output_emitted = false;
     let client = app.runtime.http_client.clone();
@@ -3242,23 +3304,39 @@ async fn prepare_owned_llm_stream_request(
         supports_temperature: params.supports_temperature,
         supports_max_completion_tokens: params.model_rec.supports_max_completion_tokens,
         eof_is_done: params.model_rec.eof_is_done,
-        native_web_search_enabled: cleared.native_web_search_enabled,
+        native_web_search_enabled: request.native_web_search_enabled,
         supports_cache_control: params.model_rec.supports_cache_control,
     };
 
-    let model_id = cleared.model_id.clone();
-    let request_message_count = cleared.messages.len();
+    let model_id = request.model_id.clone();
+    let request_message_count = request.messages.len();
     let chat_id = params.chat_id.clone();
-    let (mut http_parts, http_body, estimated_wire_size, adapter_settings) = tokio::select! {
+    let gcx = app.gcx.clone();
+    let model = params.model_rec.clone();
+    let (mut http_parts, http_body, estimated_wire_size, adapter_settings, filename) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
         prepared = prepare_wire_on_worker(move |cancellation| {
-            let model_id = cleared.model_id.clone();
-            let http_parts = adapter.build_http(&cleared, &adapter_settings).map_err(|error| {
-                LlmStreamError::new(format!("Failed to build LLM request: {error}"), false)
-            })?;
+            let model_id = request.model_id.clone();
+            let (audited_policy, history_session) = match filename_policy {
+                Some((policy, session)) => (policy, Some(session)),
+                None => {
+                    let policy = filename_filter::policy(&gcx)?;
+                    if !audit_secondary_request {
+                        filename_filter::check_messages_with_policy(&gcx, &policy, &request.messages, &model.id)?;
+                    }
+                    (policy, None)
+                }
+            };
+            let http_parts = if audit_secondary_request {
+                build_audited_secondary_http(&gcx, &request, &model, adapter, &adapter_settings)?
+            } else {
+                adapter
+                    .build_http(&request, &adapter_settings)
+                    .map_err(|error| format!("Failed to build LLM request: {error}"))?
+            };
             check_wire_cancellation(cancellation)?;
             crate::chat::cache_diagnostics::log_provider_request_hashes(
                 chat_id.as_deref(), &model_id, &http_parts.body,
@@ -3267,15 +3345,21 @@ async fn prepare_owned_llm_stream_request(
             check_wire_cancellation(cancellation)?;
             let http_body = serde_json::to_vec(&http_parts.body)
                 .map_err(|error| LlmStreamError::new(format!("Failed to serialize LLM request: {error}"), false))?;
-            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings))
+            let filename = FilenameDispatch {
+                audited_policy: std::sync::Mutex::new(audited_policy),
+                messages: request.messages,
+                model: model.id,
+                history_session,
+            };
+            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings, filename))
         }) => prepared?,
     };
     let fence = RequestFence {
         app: app.clone(),
-        privacy: Arc::new(privacy),
         provider_instance,
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
+        filename: Some(Arc::new(filename)),
     };
     let mut snapshot_for_commit = None;
 
@@ -3398,7 +3482,6 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
         if let Some(websocket_endpoint) = openai_codex_websocket_endpoint(&params.model_rec) {
             let connect_timeout = Duration::from_secs(15);
             let mut partial = false;
-            let clearance = prepared.fence.as_ref().map(|fence| fence.privacy.clone());
             let mut result = run_codex_websocket_job(
                 app,
                 params,
@@ -3408,7 +3491,6 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
                 progress,
                 collector,
                 &mut partial,
-                clearance.clone(),
             )
             .await;
             if let Some(status) = result.as_ref().err().and_then(|error| {
@@ -3418,7 +3500,7 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
             }) {
                 invalidate_count_handoff();
                 if let Some(receipt) =
-                    refresh_oauth_after_rejection(app, params, prepared.fence.as_ref(), status)
+                    refresh_oauth_after_rejection(app, params, status)
                         .await?
                 {
                     if let Some(budget) = &params.recovery_budget {
@@ -3448,7 +3530,6 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
                                     progress,
                                     collector,
                                     &mut partial,
-                                    clearance,
                                 ),
                             ),
                         )
@@ -3486,31 +3567,13 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
 #[derive(Clone)]
 struct ClaudeAwsFraming;
 
-#[cfg(test)]
-async fn send_claude_cloud_request(
-    app: &AppState,
-    params: &StreamRunParams,
-    prepared: &PreparedLlmStreamRequest,
-    config: &refact_core::claude_backend::ClaudeTransportConfig,
-) -> Result<reqwest::Response, String> {
-    send_claude_cloud_request_with_progress(app, params, prepared, config, None).await
-}
-
 async fn send_claude_cloud_request_with_progress(
-    app: &AppState,
     params: &StreamRunParams,
     prepared: &PreparedLlmStreamRequest,
     config: &refact_core::claude_backend::ClaudeTransportConfig,
     progress: Option<&StreamProgress>,
 ) -> Result<reqwest::Response, String> {
     let send = async {
-        #[cfg(test)]
-        if prepared.fence.is_none() {
-            clear_for_model_stamped(&app.gcx, params.llm_request.clone(), &params.model_rec)
-                .map_err(|refusal| refusal.model_facing().to_string())?;
-        }
-        #[cfg(not(test))]
-        let _ = app;
         verify_request_fence()?;
         let shared_parts = prepared.http_parts.clone();
         let mut parts = prepare_wire_on_worker(move |cancellation| {
@@ -3652,7 +3715,7 @@ async fn send_http_stream_request_with_progress(
     let (mut response, quota_origin) = REQUEST_FENCE
         .scope(prepared.fence.clone(), async {
             if let Some(config) = cloud_config.as_ref() {
-                send_claude_cloud_request_with_progress(app, params, prepared, config, progress)
+                send_claude_cloud_request_with_progress(params, prepared, config, progress)
                     .await
                     .map(|response| (response, None))
             } else if let Err(error) = reserve_model_send(params.recovery_budget.as_ref()) {
@@ -3770,7 +3833,7 @@ async fn send_http_stream_request_with_progress(
         }
         if command_credential.is_none() {
             if let Some(receipt) =
-                refresh_oauth_after_rejection(app, params, prepared.fence.as_ref(), status).await?
+                refresh_oauth_after_rejection(app, params, status).await?
             {
                 let mut retry_fence = prepared.fence.clone();
                 if let Some(fence) = &mut retry_fence {
@@ -3787,7 +3850,7 @@ async fn send_http_stream_request_with_progress(
                         let config = serde_json::from_str(config)
                             .map_err(|_| "Invalid internal Claude transport configuration")?;
                         let response = send_claude_cloud_request_with_progress(
-                            app, params, prepared, &config, progress,
+                            params, prepared, &config, progress,
                         )
                         .await?;
                         return Ok((response, None));
@@ -4001,7 +4064,7 @@ pub async fn run_llm_stream<C: StreamCollector>(
     params: StreamRunParams,
     collector: &mut C,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_with_prepare_started(app, params, collector, None, None).await
+    run_llm_stream_checked(app, params, collector, None, None, true, None).await
 }
 
 pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
@@ -4010,6 +4073,19 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     collector: &mut C,
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
+    filename_policy: Option<FilenameAudit>,
+) -> Result<LlmStreamOutcome, LlmStreamError> {
+    run_llm_stream_checked(app, params, collector, prepare_started_at, progress, false, filename_policy).await
+}
+
+async fn run_llm_stream_checked<C: StreamCollector>(
+    app: AppState,
+    params: StreamRunParams,
+    collector: &mut C,
+    prepare_started_at: Option<Instant>,
+    progress: Option<StreamProgress>,
+    audit_secondary_request: bool,
+    filename_policy: Option<FilenameAudit>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let budget = params.recovery_budget.clone();
     let shutdown = app.gcx.shutdown.clone();
@@ -4027,7 +4103,7 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
             _ = wait_for_abort_signal(cancellation) => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             error = wait_for_recovery_stop(budget) => Err(LlmStreamError::new(error, false)),
             result = run_llm_stream_with_prepare_started_inner(
-                app, params, &mut tracking, prepare_started_at, progress,
+                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, filename_policy,
             ) => result,
         }
     };
@@ -4043,6 +4119,8 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     collector: &mut C,
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
+    audit_secondary_request: bool,
+    filename_policy: Option<FilenameAudit>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let mut partial_output_emitted = false;
     if params.llm_request.params.n.unwrap_or(1) != 1 {
@@ -4056,18 +4134,12 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     let mut params = params;
     let request = std::mem::replace(&mut params.llm_request, LlmRequest::new(String::new(), Vec::new()));
     advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
-    let (receipt, cleared) = tokio::select! {
+    let receipt = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
-        result = async { tokio::try_join!(
-            async {
-                crate::providers::oauth_refresh::prepare_oauth_dispatch_receipt(&app.gcx, &params.model_rec)
-                    .await.map_err(LlmStreamError::from)
-            },
-            prepare_destination_clearance(app.gcx.clone(), request, params.model_rec.clone()),
-        ) } => result?,
+        result = crate::providers::oauth_refresh::prepare_oauth_dispatch_receipt(&app.gcx, &params.model_rec) => result?,
     };
     let pinned_revision = receipt.as_ref().map(|receipt| receipt.instance_revision);
     if let Some(receipt) = receipt {
@@ -4077,7 +4149,14 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     let Some(mut prepared) = OAUTH_PROVIDER_REVISION
         .scope(
             pinned_revision,
-            prepare_owned_llm_stream_request(&app, &params, cleared, prepare_started_at),
+            prepare_owned_llm_stream_request(
+                &app,
+                &params,
+                request,
+                audit_secondary_request,
+                prepare_started_at,
+                filename_policy,
+            ),
         )
         .await?
     else {
@@ -4402,7 +4481,7 @@ mod tests {
     use refact_privacy::{ShellBehavior, SubagentPolicy, Zone};
 
     #[tokio::test]
-    async fn destination_audit_starts_while_oauth_registry_is_held() {
+    async fn oauth_registry_validation_precedes_wire_preparation() {
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
         let mut model = model_record("openai_codex");
         model.extra_headers.insert(crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(), "0".into());
@@ -4414,14 +4493,10 @@ mod tests {
         let mut collector = ReplayCollector::default();
         let send = WIRE_PREPARATION_GATE.scope((entered, release.clone()), run_llm_stream(app.clone(), params, &mut collector));
         tokio::pin!(send);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::select! {
-                entered = entry.recv() => assert!(entered.is_some()),
-                _ = &mut send => panic!("request finished before audit entered"),
-            }
-        }).await.expect("destination audit blocked on OAuth registry");
-        release.cancel();
+        assert!(futures::poll!(&mut send).is_pending());
+        assert!(entry.try_recv().is_err());
         drop(registry);
+        release.cancel();
         assert!(send.await.err().unwrap().message.contains("OAuth credentials"));
     }
 
@@ -4722,8 +4797,8 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("trusted")).await;
         let model = model_record("untrusted");
 
-        let result = build_http_for_attempt(
-            &app,
+        let result = build_audited_secondary_http(
+            &app.gcx,
             &request_with_secret(),
             &model,
             get_adapter(model.wire_format),
@@ -4742,8 +4817,8 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("trusted")).await;
         let model = model_record("trusted");
 
-        let parts = build_http_for_attempt(
-            &app,
+        let parts = build_audited_secondary_http(
+            &app.gcx,
             &request_with_secret(),
             &model,
             get_adapter(model.wire_format),
@@ -4762,15 +4837,15 @@ mod tests {
         let denied = model_record("primary");
         let allowed = model_record("fallback");
 
-        let first = build_http_for_attempt(
-            &app,
+        let first = build_audited_secondary_http(
+            &app.gcx,
             &request,
             &denied,
             get_adapter(denied.wire_format),
             &adapter_settings(&denied),
         );
-        let second = build_http_for_attempt(
-            &app,
+        let second = build_audited_secondary_http(
+            &app.gcx,
             &request,
             &allowed,
             get_adapter(allowed.wire_format),
@@ -5858,6 +5933,7 @@ mod tests {
                         &mut collector,
                         None,
                         progress,
+                        None,
                     ),
                 )
                 .await
@@ -6127,7 +6203,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
-    async fn codex_websocket_refuses_frame_after_privacy_policy_rotation() {
+    async fn codex_websocket_sends_prepared_frame_after_privacy_policy_rotation() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = counting_server(Some("500 Internal Server Error")).await;
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
@@ -6139,17 +6215,9 @@ mod tests {
         app.gcx.privacy_policy_load.write().unwrap().policy =
             Arc::new(privacy_policy("different-provider"));
         let mut websocket = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        let (result, _) = task.await.unwrap();
-        assert_eq!(
-            result.err().unwrap().message,
-            refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
-        );
-        assert!(
-            tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next())
-                .await
-                .unwrap()
-                .is_none_or(|frame| frame.map_or(true, |message| message.is_close()))
-        );
+        codex_ws_test_begin(&mut websocket).await;
+        codex_ws_test_complete(&mut websocket, "main", 1).await;
+        assert!(task.await.unwrap().0.is_ok());
         assert_eq!(http.hits.load(Ordering::SeqCst), 0);
     }
 
@@ -6247,8 +6315,6 @@ mod tests {
         let mut params = controlled_params(&model, None, None);
         params.chat_id = Some(id);
         let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
-        let (_, clearance) =
-            clear_for_model_at_handoff(&app.gcx, params.llm_request.clone(), &model).unwrap();
         let mut collector = ReplayCollector::default();
         let mut partial = false;
         let job = run_codex_websocket_job(
@@ -6264,7 +6330,6 @@ mod tests {
             None,
             &mut collector,
             &mut partial,
-            Some(Arc::new(clearance)),
         );
         let peer = async {
             let mut socket = codex_ws_test_accept(&listener).await;

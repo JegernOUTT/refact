@@ -399,9 +399,17 @@ pub(crate) struct FileReadContext {
     privacy_matcher: LegacyPrivacyMatcher,
     privacy_settings: Arc<PrivacySettings>,
     worktree_mappings: crate::files_correction::WorktreePathMappings,
+    filename_filter_model: Option<String>,
 }
 
 impl FileReadContext {
+    pub(crate) fn check_filename(&self, gcx: &Arc<GlobalContext>, path: &Path) -> Result<(), String> {
+        if let Some(model) = &self.filename_filter_model {
+            crate::privacy::filename_filter::check_path(gcx, model, path)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn refresh_review_mappings(&mut self, cache_dir: &Path) {
         self.worktree_mappings = Arc::new(
             crate::files_correction::registered_worktree_path_mappings_uncached(cache_dir),
@@ -419,6 +427,7 @@ impl FileReadContext {
                     .privacy_settings
                     .privacy_rules
                     .only_send_to_servers_I_control
+            && self.privacy_matcher.same_read_configuration(&other.privacy_matcher)
             && self.worktree_mappings == other.worktree_mappings
     }
 
@@ -469,10 +478,11 @@ pub(crate) fn check_file_privacy_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
+    read_context.privacy_matcher.check_read_builtins(path)?;
     for alias in registered_alias_paths(path, &read_context.worktree_mappings) {
         read_context
             .privacy_matcher
-            .check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
+            .check_for_read(&alias, FilePrivacyLevel::AllowToSendAnywhere)?;
     }
     Ok(())
 }
@@ -481,6 +491,7 @@ pub(crate) fn check_file_privacy_for_read_preparation_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
+    read_context.privacy_matcher.check_read_builtins(path)?;
     for alias in registered_alias_paths(path, &read_context.worktree_mappings) {
         read_context
             .privacy_matcher
@@ -492,14 +503,33 @@ pub(crate) fn check_file_privacy_for_read_preparation_with_context(
 pub(crate) async fn prepare_file_read_context(
     global_context: Arc<GlobalContext>,
 ) -> FileReadContext {
-    let privacy_settings = load_privacy_if_needed(global_context.clone()).await;
+    load_privacy_if_needed(global_context.clone()).await;
+    let (privacy_settings, user_read_rules_disabled) = {
+        let installed = global_context.privacy_policy_load.read().unwrap();
+        let settings = global_context.privacy_settings.read().unwrap().clone();
+        (settings, installed.policy.enabled == Some(false))
+    };
     FileReadContext {
-        privacy_matcher: LegacyPrivacyMatcher::new(&privacy_settings),
+        privacy_matcher: LegacyPrivacyMatcher::for_read_context(
+            &privacy_settings,
+            &global_context.config_dir,
+            user_read_rules_disabled,
+        ),
         privacy_settings,
         worktree_mappings: crate::files_correction::registered_worktree_path_mappings(
             global_context.cache_dir.as_path(),
         ),
+        filename_filter_model: None,
     }
+}
+
+pub(crate) async fn prepare_model_file_read_context(
+    gcx: Arc<GlobalContext>,
+    model_id: String,
+) -> FileReadContext {
+    let mut context = prepare_file_read_context(gcx).await;
+    context.filename_filter_model = Some(model_id);
+    context
 }
 
 pub(crate) async fn get_file_text_from_memory_or_disk_with_context(
@@ -547,11 +577,20 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
         &read_context.worktree_mappings,
     )
     .unwrap_or_else(|| requested_path.clone());
+    read_context.privacy_matcher.check_read_builtins(file_path)?;
     if for_model_context {
         check_file_privacy_for_read_preparation_with_context(read_context, &requested_path)?;
-    } else {
+    } else if read_context.filename_filter_model.is_some() {
         check_file_privacy_with_context(read_context, &requested_path)?;
+    } else {
+        // This read is also used by editor transactions; retain their legacy policy.
+        for alias in registered_alias_paths(&requested_path, &read_context.worktree_mappings) {
+            read_context
+                .privacy_matcher
+                .check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
+        }
     }
+    read_context.check_filename(&global_context, file_path)?;
 
     let doc = {
         let doc_map = global_context
@@ -561,7 +600,9 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
             .await;
         doc_map.get(&requested_path).cloned().or_else(|| {
             if mapped_path != requested_path {
-                doc_map.get(&mapped_path).cloned()
+                doc_map.get(&mapped_path).cloned().filter(|_| {
+                    read_context.check_filename(&global_context, &mapped_path).is_ok()
+                })
             } else {
                 None
             }
@@ -698,6 +739,7 @@ pub async fn update_document_text_from_disk(
     doc: &mut Document,
     gcx: Arc<GlobalContext>,
 ) -> Result<(), String> {
+    crate::privacy::check_builtin_read_privacy(&gcx, &doc.doc_path)?;
     match read_file_from_disk(load_privacy_if_needed(gcx.clone()).await, &doc.doc_path).await {
         Ok(res) => {
             doc.doc_text = Some(res);
@@ -711,6 +753,7 @@ pub async fn get_document_text_or_read_from_disk(
     doc: &mut Document,
     gcx: Arc<GlobalContext>,
 ) -> Result<String, String> {
+    crate::privacy::check_builtin_read_privacy(&gcx, &doc.doc_path)?;
     if doc.doc_text.is_some() {
         return Ok(doc.doc_text.as_ref().unwrap().to_string());
     }
@@ -4199,6 +4242,7 @@ mod tests {
             privacy_matcher: LegacyPrivacyMatcher::new(&controlled_settings),
             privacy_settings: controlled_settings,
             worktree_mappings: mappings.clone(),
+            filename_filter_model: None,
         };
 
         assert!(check_file_privacy_for_read_preparation_with_context(
@@ -4224,6 +4268,7 @@ mod tests {
                 loaded_ts: 0,
             }),
             worktree_mappings: mappings,
+            filename_filter_model: None,
         };
         assert!(check_file_privacy_for_read_preparation_with_context(
             &blocked_alias_context,
