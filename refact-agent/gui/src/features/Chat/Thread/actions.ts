@@ -315,16 +315,9 @@ export async function submitChatMessage(
     if (selectContextRebuildRequiredById(state, chatId))
       throw new Error("Rebuild context before sending.");
     let revision = runtime()?.settings_revision;
-    let admissionWindow = runtime()?.admission_window;
-    if (!revision && runtime()?.settings_last_observed_revision) {
-      throw new Error(
-        "Chat settings are still loading. Try sending again when they are ready.",
-      );
-    }
-    if (!revision || !admissionWindow) {
+    if (!revision) {
       const opened = await openChatForSubscription(store, chatId);
       revision = opened.revision;
-      admissionWindow = opened.admissionWindow;
       if (!pending.bindIncarnation(revision.split(".")[0])) {
         throw new Error(
           "The chat changed before sending. Review current settings and try again.",
@@ -361,7 +354,7 @@ export async function submitChatMessage(
       ownMutation = settings.pending_patch.mutation_id;
       reserveSettingsForSend(store, chatId, settings);
     }
-    const requestId = `${admissionWindow}.${uuidv4()}`;
+    const requestId = uuidv4();
     pending.sending(requestId);
     input.onRequestId?.(requestId);
     attemptedPost = true;
@@ -384,16 +377,20 @@ export async function submitChatMessage(
     if (stillCurrent()) {
       if (receipt.settings)
         confirmSettingsFromSend(store, chatId, receipt.settings);
+      if (receipt.status === "duplicate")
+        store.dispatch(requestSseRefresh({ chatId }));
+      if (receipt.disposition === "rejected") {
+        pending.fail("The engine rejected this message.", false);
+        return false;
+      }
       if (receipt.disposition === "outcome_unknown") {
         pending.fail(
           "The previous Send outcome is unknown. Resend explicitly to try again.",
           true,
         );
-      } else {
-        pending.accepted();
+        return false;
       }
-      if (receipt.status === "duplicate")
-        store.dispatch(requestSseRefresh({ chatId }));
+      pending.accepted();
     }
     return stillCurrent();
   } catch (error) {
@@ -920,7 +917,6 @@ export const clearChatSettingsConnection = createAction<{
 export const observeChatSettingsHeader = createAction<{
   chatId: string;
   revision?: string;
-  admissionWindow?: string;
   supported?: boolean;
   thread?: import("../../../services/refact/chatSubscription").ThreadParams;
 }>("chatThread/observeChatSettingsHeader");

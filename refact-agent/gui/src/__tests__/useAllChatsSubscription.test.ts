@@ -54,9 +54,6 @@ import {
   hydrateHistoryFromMeta,
 } from "../features/History/historySlice";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 const ReduxProvider = Provider as unknown as (props: {
   store: AppStore;
   children?: ReactNode;
@@ -239,7 +236,6 @@ describe("chat.thread adapter", () => {
           client_request_id,
           settings_revision: revision,
           incarnation,
-          admission_window: WINDOW,
         });
       }
       if (!original) throw new Error("Missing mock fetch");
@@ -572,7 +568,6 @@ describe("chat.thread adapter", () => {
                 client_request_id: body.client_request_id,
                 settings_revision: revision,
                 incarnation,
-                admission_window: WINDOW,
               }),
         );
       }
@@ -642,7 +637,6 @@ describe("chat.thread adapter", () => {
         client_request_id: body.client_request_id,
         settings_revision: `${incarnation}.0000000000000000`,
         incarnation,
-        admission_window: WINDOW,
       });
     });
     f.bus.fetchMock.mockImplementation((input, init) => {
@@ -729,7 +723,6 @@ describe("chat.thread adapter", () => {
         client_request_id: body.client_request_id,
         settings_revision: revision,
         incarnation,
-        admission_window: WINDOW,
       });
     });
     f.bus.fetchMock.mockImplementation(async (input, init) => {
@@ -820,7 +813,6 @@ describe("chat.thread adapter", () => {
               {
                 ...chatSnapshot(chatId),
                 settings_revision: revision,
-                admission_window: WINDOW,
               },
               "0",
             );
@@ -857,7 +849,6 @@ describe("chat.thread adapter", () => {
             {
               ...chatSnapshot(chatId),
               settings_revision: revision,
-              admission_window: WINDOW,
             },
             "0",
           );
@@ -999,12 +990,10 @@ describe("chat.thread adapter", () => {
         const a = {
           ...chatSnapshot("a"),
           settings_revision: revision,
-          admission_window: WINDOW,
         };
         const b = {
           ...chatSnapshot("b"),
           settings_revision: revision,
-          admission_window: WINDOW,
         };
         await f.send(a, "0");
         await f.send(b, "0");
@@ -1046,9 +1035,7 @@ describe("chat.thread adapter", () => {
           },
         ];
         expect(pending()).toMatchObject(unknown);
-        expect(
-          pendingSubmissionScope(f.store, "b").getSnapshot(),
-        ).toMatchObject([{ phase: "queued", text: "sibling text" }]);
+        expect(pendingSubmissionScope(f.store, "b").getSnapshot()).toEqual([]);
         release.resolve();
         await asyncAct(async () => {
           if (!sending) throw new Error("Send was not started");

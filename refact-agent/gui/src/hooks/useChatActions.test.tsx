@@ -7,9 +7,6 @@ import { useChatActions } from "./useChatActions";
 import { pendingSubmissionScope } from "../features/Chat/PendingSubmission/state";
 import type { ChatThreadRuntime } from "../features/Chat/Thread/types";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 const commandMocks = vi.hoisted(() => {
   vi.resetModules();
   return {
@@ -65,7 +62,6 @@ function makeRuntime(id: string): ChatThreadRuntime {
   const runtime = Object.values(chat.threads)[0];
   runtime.thread.id = id;
   runtime.settings_revision = "r0";
-  runtime.admission_window = WINDOW;
   runtime.thread.model = "model-a";
   runtime.thread.mode = "agent";
   return runtime;

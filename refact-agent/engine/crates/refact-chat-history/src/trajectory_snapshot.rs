@@ -32,8 +32,6 @@ pub struct SnapshotSendReceipt {
 pub struct SnapshotPersistence {
     pub generation: String,
     pub version: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub send_receipts: Vec<SnapshotSendReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_draft: Option<ChatMessage>,
 }
@@ -244,8 +242,6 @@ mod tests {
 
     #[test]
     fn persistence_metadata_is_optional_and_roundtrips() {
-        use refact_chat_api::versioned_settings::SettingsIncarnation;
-
         let mut snapshot = snapshot();
         let original = serde_json::to_value(&snapshot).unwrap();
         assert!(original.get("persistence").is_none());
@@ -258,18 +254,15 @@ mod tests {
         snapshot.persistence = Some(SnapshotPersistence {
             generation: "owner-generation".into(),
             version: 1,
-            send_receipts: vec![SnapshotSendReceipt {
-                request_id: "request".into(),
-                input_digest: "digest".into(),
-                accepted_revision: SettingsRevision::initial(SettingsIncarnation::fresh()),
-                client_message_id: Some("optimistic".into()),
-                turn_id: Some("turn".into()),
-                disposition: SendReceiptDisposition::OutcomeUnknown,
-            }],
             interrupted_draft: Some(ChatMessage::new("assistant".into(), "interrupted".into())),
         });
         let mut encoded = serde_json::to_value(&snapshot).unwrap();
-        let restored = serde_json::from_value::<TrajectorySnapshot>(encoded.clone()).unwrap();
+        let mut legacy = encoded.clone();
+        legacy["persistence"]["send_receipts"] = serde_json::json!([{
+            "request_id": "legacy-request",
+            "disposition": "outcome_unknown",
+        }]);
+        let restored = serde_json::from_value::<TrajectorySnapshot>(legacy).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
         encoded.as_object_mut().unwrap().remove("persistence");
         assert_eq!(encoded, original);

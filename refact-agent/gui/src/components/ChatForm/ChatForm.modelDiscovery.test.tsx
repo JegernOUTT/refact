@@ -2,9 +2,6 @@ import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
 import { SYSTEM_PROMPTS } from "../../__fixtures__/prompts";
@@ -377,7 +374,6 @@ describe("first Send in a new chat", () => {
             client_request_id: body.client_request_id,
             settings_revision: revision,
             incarnation,
-            admission_window: WINDOW,
           });
         if (body.type === "user_message_versioned") {
           const settings = body.settings as {

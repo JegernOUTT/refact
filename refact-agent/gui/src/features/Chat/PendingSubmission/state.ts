@@ -19,25 +19,15 @@ type SubmissionContent = { text: string; imageCount: number };
 
 export type PendingSubmission = SubmissionContent & {
   id: string;
-  phase:
-    | "preparing"
-    | "sending"
-    | "queued"
-    | "saving"
-    | "saved"
-    | "failed"
-    | "unknown";
+  requestId?: string;
+  phase: "preparing" | "sending" | "failed" | "unknown";
   detail?: string;
-  queuedInEngine?: boolean;
-  inTranscript?: boolean;
 };
 
 type Entry = {
   item: PendingSubmission;
   timer?: ReturnType<typeof setTimeout>;
   retired?: boolean;
-  requestId?: string;
-  observedReceipt?: import("../Thread/types").SubmissionReceipt;
 };
 
 type Scope = ReturnType<typeof createScope>;
@@ -156,8 +146,7 @@ function createScope(
   let snapshot = archived;
   let unsubscribe: (() => void) | undefined;
   let lastMessages: ReturnType<typeof selectMessagesById> | undefined;
-  let visibleRequestIds = new Set<string>();
-  let visibleMessageIds = new Set<string>();
+  let visibleClientMessageIds = new Set<string>();
   let engineInstanceId = identity.engineInstanceId;
   let busWorkerId = identity.busWorkerId;
   let incarnation = identity.incarnation;
@@ -192,8 +181,7 @@ function createScope(
       store,
       chatId,
       [...entries.values()].some(
-        ({ item, retired }) =>
-          retired !== true && item.phase !== "failed" && item.phase !== "saved",
+        ({ item, retired }) => retired !== true && item.phase !== "failed",
       ),
     );
     for (const listener of listeners) listener();
@@ -206,27 +194,12 @@ function createScope(
     entry: Entry,
     phase: PendingSubmission["phase"],
     detail?: string,
-    queuedInEngine?: boolean,
-    inTranscript = entry.item.inTranscript,
   ) => {
     if (!entries.has(entry.item.id)) return;
     const item = entry.item;
-    if (
-      item.phase === phase &&
-      item.detail === detail &&
-      item.queuedInEngine === queuedInEngine &&
-      item.inTranscript === inTranscript
-    )
-      return;
-    entry.item = { ...item, phase, detail, queuedInEngine, inTranscript };
+    if (item.phase === phase && item.detail === detail) return;
+    entry.item = { ...item, phase, detail };
     publish();
-  };
-  const waitForConfirmation = (entry: Entry) => {
-    clearTimer(entry);
-    entry.timer = setTimeout(() => {
-      entry.timer = undefined;
-      setPhase(entry, "unknown");
-    }, CONFIRMATION_WAIT_MS);
   };
 
   const stopIfSettled = () => {
@@ -235,8 +208,7 @@ function createScope(
     unsubscribe?.();
     unsubscribe = undefined;
     lastMessages = undefined;
-    visibleRequestIds.clear();
-    visibleMessageIds.clear();
+    visibleClientMessageIds.clear();
   };
 
   const dismiss = (id: string) => {
@@ -254,18 +226,8 @@ function createScope(
     for (const entry of entries.values()) {
       clearTimer(entry);
       entry.retired = true;
-      if (
-        detail &&
-        entry.item.phase !== "failed" &&
-        entry.item.phase !== "saved"
-      )
-        entry.item = {
-          ...entry.item,
-          phase: "unknown",
-          detail,
-          queuedInEngine: undefined,
-          inTranscript: false,
-        };
+      if (detail && entry.item.phase !== "failed")
+        entry.item = { ...entry.item, phase: "unknown", detail };
     }
     if (!detail) entries.clear();
     unsubscribe?.();
@@ -288,21 +250,17 @@ function createScope(
     }
     const state = store.getState();
     const messages = selectMessagesById(state, chatId);
-    const checkMessages = messages !== lastMessages;
-    lastMessages = messages;
-    if (checkMessages && entries.size) {
-      visibleRequestIds = new Set();
-      visibleMessageIds = new Set();
+    if (entries.size && messages !== lastMessages) {
+      lastMessages = messages;
+      visibleClientMessageIds = new Set();
       for (const message of messages) {
         if (message.role !== "user") continue;
-        if ("message_id" in message && typeof message.message_id === "string")
-          visibleMessageIds.add(message.message_id);
         const id =
           message.extra?.client_message_id ??
           ("client_message_id" in message
             ? message.client_message_id
             : undefined);
-        if (typeof id === "string") visibleRequestIds.add(id);
+        if (typeof id === "string") visibleClientMessageIds.add(id);
       }
     }
     const receipts = selectRuntimeById(state, chatId)?.submission_receipts;
@@ -315,64 +273,41 @@ function createScope(
         entry.item.phase === "failed"
       )
         continue;
-      const requestId = entry.requestId ?? id;
+      const requestId = entry.item.requestId ?? id;
       const receipt =
         receipts && Object.prototype.hasOwnProperty.call(receipts, requestId)
           ? receipts[requestId]
           : undefined;
-      const inTranscript =
-        visibleRequestIds.has(id) ||
-        Boolean(receipt?.messageId && visibleMessageIds.has(receipt.messageId));
-      if (receipt?.state === "saved" || receipt?.state === "dispatched") {
-        clearTimer(entry);
-        if (inTranscript) dismiss(id);
-        else setPhase(entry, "saved");
-        continue;
-      }
-      if (receipt?.state === "rejected" || receipt?.state === "cancelled") {
-        clearTimer(entry);
-        setPhase(
-          entry,
-          "failed",
-          receipt.reason ?? "The engine did not save this message.",
-          false,
-          inTranscript,
-        );
-        continue;
-      }
-      if (receipt?.state === "preparing") {
-        clearTimer(entry);
-        setPhase(entry, "saving", undefined, false, inTranscript);
-        continue;
-      }
-      if (receipt?.state === "queued" && receipt !== entry.observedReceipt) {
-        entry.observedReceipt = receipt;
-        setPhase(entry, "queued", undefined, false, inTranscript);
-        waitForConfirmation(entry);
-      }
-      if (inTranscript && !entry.item.inTranscript)
-        setPhase(entry, entry.item.phase, entry.item.detail, false, true);
       const ack = selectCommandAckByThreadAndId(state, chatId, requestId);
+      const cancelled = selectCommandCancelledByThreadAndId(
+        state,
+        chatId,
+        requestId,
+      );
       if (
+        receipt?.state === "rejected" ||
+        receipt?.state === "cancelled" ||
         ack?.accepted === false ||
-        selectCommandCancelledByThreadAndId(state, chatId, requestId)
+        cancelled
       ) {
         clearTimer(entry);
         setPhase(
           entry,
           "failed",
-          ack?.accepted === false
-            ? rejectionDetail(ack.result)
-            : "The queued message was cancelled.",
+          receipt?.reason ??
+            (ack?.accepted === false
+              ? rejectionDetail(ack.result)
+              : receipt?.state === "rejected"
+                ? "The engine rejected this message."
+                : "The queued message was cancelled."),
         );
-      } else if (queue.some((item) => item.client_request_id === requestId)) {
-        clearTimer(entry);
-        setPhase(entry, "queued", undefined, true);
-      } else if (entry.item.queuedInEngine) {
-        setPhase(entry, "queued");
-        waitForConfirmation(entry);
-      } else if (ack?.accepted && entry.item.phase === "sending") {
-        setPhase(entry, "queued");
+      } else if (
+        receipt != null ||
+        (ack?.accepted ?? false) ||
+        queue.some((item) => item.client_request_id === requestId) ||
+        visibleClientMessageIds.has(id)
+      ) {
+        dismiss(id);
       }
     }
     stopIfSettled();
@@ -425,24 +360,22 @@ function createScope(
         },
         sending(requestId?: string) {
           if (!isCurrentConnection()) return;
-          entry.requestId = requestId;
+          entry.item = { ...entry.item, requestId };
           setPhase(entry, "sending");
-          waitForConfirmation(entry);
+          entry.timer = setTimeout(() => {
+            entry.timer = undefined;
+            setPhase(entry, "unknown");
+          }, CONFIRMATION_WAIT_MS);
+          reconcile();
         },
         accepted() {
           if (!isCurrentConnection()) return;
-          if (
-            entry.item.phase === "sending" ||
-            entry.item.phase === "unknown"
-          ) {
-            setPhase(entry, "queued");
-            waitForConfirmation(entry);
-          }
+          if (entry.item.phase !== "failed") dismiss(id);
         },
         fail(detail: string, outcomeUnknown: boolean) {
           if (!isCurrentConnection()) return;
           if (entry.item.phase === "failed") return;
-          if (outcomeUnknown && entry.item.phase === "queued") return;
+          if (!entries.has(id)) return;
           clearTimer(entry);
           setPhase(entry, outcomeUnknown ? "unknown" : "failed", detail);
           stopIfSettled();

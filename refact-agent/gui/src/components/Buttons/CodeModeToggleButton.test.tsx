@@ -20,9 +20,6 @@ import {
 } from "../../utils/test-utils";
 import { CodeModeToggleButton } from "./CodeModeToggleButton";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 function LegacyChatComposer() {
   const { submit } = useChatActions();
   return (
@@ -68,7 +65,7 @@ describe("CodeModeToggleButton", () => {
             status: "existing",
             client_request_id: command.client_request_id,
             incarnation,
-            admission_window: WINDOW,
+
             settings_revision,
           });
         }

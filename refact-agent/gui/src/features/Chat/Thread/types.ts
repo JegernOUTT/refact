@@ -255,7 +255,6 @@ export type ChatThreadRuntime = {
   settings_baseline?: "complete" | "reasoning_unknown";
   settings_revision?: string;
   settings_last_observed_revision?: string;
-  admission_window?: string;
   settings_intent?: import("./versionedSettings").SettingsIntent;
   /** Ephemeral server feedback only; never grants permission or gates sending. */
   review_readiness?: ReviewReadiness;

@@ -76,9 +76,8 @@ describe("pending submission authority", () => {
     });
     expect(pendingSubmissionScope(store, chatId)).toBe(scope);
     expect(pending.isCurrentConnection()).toBe(true);
-    pending.accepted();
     expect(scope.getSnapshot()).toEqual([
-      expect.objectContaining({ id: pending.id, phase: "queued" }),
+      expect.objectContaining({ id: pending.id, phase: "sending" }),
     ]);
     snapshot("0", "87654321-4321-4321-8321-cba987654321");
     expect(pending.isCurrentConnection()).toBe(false);
@@ -130,13 +129,10 @@ describe("pending submission authority", () => {
           role: "user",
           message_id: "saved-message",
           content: "original project prompt",
-          extra: { client_message_id: pending.id },
         },
       }),
     );
-    expect(pendingSubmissionScope(store, chatId).getSnapshot()).toMatchObject([
-      { inTranscript: true },
-    ]);
+    expect(pendingSubmissionScope(store, chatId).getSnapshot()).toHaveLength(1);
     store.dispatch(
       observeSubmissionReceipt({
         chatId,

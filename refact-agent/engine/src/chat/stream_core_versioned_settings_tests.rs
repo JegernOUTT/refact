@@ -37,7 +37,8 @@ async fn scoped_chat(
         revision: session.settings_revision(),
         request_id: REQUEST_ID.into(),
         compression_cap: session.compression_cap_fence(),
-        caps,
+        caps: Some(caps),
+        caps_error: None,
         caps_generation: app.gcx.client_state_refresh.caps_generation(),
         model_id: session.thread.model.clone(),
     };
@@ -198,8 +199,9 @@ impl AuthorityChange {
             Self::ClosedSession => scope.session.lock().await.close_event_channel(),
             Self::ReplacedCaps => {
                 let mut caps = app.model.caps.write().await;
-                assert!(Arc::ptr_eq(caps.caps.as_ref().unwrap(), &scope.pin.caps));
-                caps.caps = Some(Arc::new((*scope.pin.caps).clone()));
+                let pinned = scope.pin.caps.as_ref().unwrap();
+                assert!(Arc::ptr_eq(caps.caps.as_ref().unwrap(), pinned));
+                caps.caps = Some(Arc::new((**pinned).clone()));
                 assert_eq!(
                     scope.pin.caps_generation,
                     app.gcx.client_state_refresh.caps_generation()

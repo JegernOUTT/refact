@@ -2037,7 +2037,7 @@ async fn start_generation_iteration(
     if thread.auto_compression_cap_pending {
         let scope = instant_settings::capture_provider_scope();
         let caps = match scope.as_ref() {
-            Some(scope) => Some(scope.pin.caps.clone()),
+            Some(scope) => scope.pin.caps.clone(),
             None => crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
                 .await
                 .ok(),
@@ -7226,7 +7226,7 @@ mod tests {
             async move {
             let (revision, request_id) = {
                 let live = session.lock().await;
-                (live.settings_revision(), format!("{}.{request_id}", live.send_admission_window()))
+                (live.settings_revision(), uuid::Uuid::new_v4().to_string())
             };
             assert_eq!(command(serde_json::json!({
                 "type":"user_message_versioned", "client_request_id":request_id,

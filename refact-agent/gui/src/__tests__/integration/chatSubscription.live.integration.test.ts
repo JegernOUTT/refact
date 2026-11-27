@@ -78,13 +78,13 @@ async function withRetry<T>(
 }
 
 async function sendUserMessage(chatId: string, content: string, port: number) {
-  const { revision, admissionWindow } = await openChatSession(chatId, port);
+  const { revision } = await openChatSession(chatId, port);
   await sendVersionedUserMessage(
     chatId,
     content,
     port,
     { revision },
-    { clientMessageId: uuidv4(), requestId: `${admissionWindow}.${uuidv4()}` },
+    { clientMessageId: uuidv4(), requestId: uuidv4() },
   );
 }
 

@@ -47,8 +47,6 @@ function renderStatus(
   const chat = createDefaultChatState();
   const threadId = chat.current_thread_id;
   chat.threads[threadId].settings_revision = "r0";
-  chat.threads[threadId].admission_window =
-    "12345678123442348223123456789abc.12345678123442348223123456789abc";
   chat.threads[threadId].thread.messages =
     content === null
       ? [{ role: "assistant", content: "", tool_calls: [toolCall] }]

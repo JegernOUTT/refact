@@ -659,7 +659,7 @@ const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapsConfigProbe {
-    generation: u64,
+    pub(crate) generation: u64,
     provider_revision: u64,
     project_root: Option<PathBuf>,
 }

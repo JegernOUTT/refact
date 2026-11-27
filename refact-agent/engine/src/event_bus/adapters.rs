@@ -677,7 +677,7 @@ fn prepare_thread_snapshot(payload: &mut Value) {
 fn project_chat_snapshot(topic: Topic, payload: &Value) -> Value {
     match topic {
         Topic::ChatSettings => {
-            json!({"type": "snapshot", "chat_id": payload["chat_id"], "seq": payload["seq"], "thread": payload["thread"], "settings_revision": payload["settings_revision"], "admission_window": payload["admission_window"]})
+            json!({"type": "snapshot", "chat_id": payload["chat_id"], "seq": payload["seq"], "thread": payload["thread"], "settings_revision": payload["settings_revision"]})
         }
         Topic::ChatSubmission => {
             json!({"type": "snapshot", "chat_id": payload["chat_id"], "seq": payload["seq"], "submissions": payload.get("submissions").cloned().unwrap_or_else(|| json!([]))})

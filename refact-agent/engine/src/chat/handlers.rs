@@ -1790,14 +1790,20 @@ fn duplicate_send(
     request_id: &str,
     row: refact_chat_history::trajectory_snapshot::SnapshotSendReceipt,
 ) -> Response<Body> {
-    session.emit(ChatEvent::Ack {
-        client_request_id: request_id.to_owned(),
-        accepted: true,
-        result: Some(serde_json::json!({"duplicate":true})),
-    });
+    use refact_chat_history::trajectory_snapshot::SendReceiptDisposition;
+    if !matches!(
+        row.disposition,
+        SendReceiptDisposition::Rejected | SendReceiptDisposition::OutcomeUnknown
+    ) {
+        session.emit(ChatEvent::Ack {
+            client_request_id: request_id.to_owned(),
+            accepted: true,
+            result: Some(serde_json::json!({"duplicate":true})),
+        });
+    }
     json_command_response(
         StatusCode::OK,
-        serde_json::json!({"status":"duplicate", "client_request_id":request_id, "settings_revision":row.accepted_revision,"disposition":row.disposition,"admission_window":session.send_admission_window()}),
+        serde_json::json!({"status":"duplicate", "client_request_id":request_id, "settings_revision":row.accepted_revision,"disposition":row.disposition}),
     )
 }
 
@@ -1813,7 +1819,6 @@ fn send_id_conflict(request_id: &str) -> Response<Body> {
 enum RepeatedSend {
     Duplicate(refact_chat_history::trajectory_snapshot::SnapshotSendReceipt),
     Conflict,
-    OutcomeUnknown,
 }
 
 fn repeated_send(session: &ChatSession, request_id: &str, digest: &[u8; 32]) -> Option<RepeatedSend> {
@@ -1823,9 +1828,6 @@ fn repeated_send(session: &ChatSession, request_id: &str, digest: &[u8; 32]) -> 
         return Some(if ledger.digest(request_id).is_some_and(|(admitted, _)| &admitted == digest) {
             RepeatedSend::Duplicate(row.clone())
         } else { RepeatedSend::Conflict });
-    }
-    if !ledger.contains_fresh_request(request_id) {
-        return Some(RepeatedSend::OutcomeUnknown);
     }
     session.has_seen_request(request_id).then_some(RepeatedSend::Conflict)
 }
@@ -1960,11 +1962,12 @@ async fn admit_send(
     loop {
         attempt += 1;
         let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
+        let require_model = crate::buddy::companion::is_companion(&session_arc.lock().await.thread);
         let staged = instant_settings::stage_settings(
             &app,
             &session_arc,
             mutation.as_ref().map(|m| m.patch()),
-            true,
+            require_model,
         )
         .await;
         let mut session = session_arc.clone().lock_owned().await;
@@ -2003,14 +2006,10 @@ async fn admit_send(
             super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
                 .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
         match repeated_send(&session, &request_id, &digest) {
-            Some(RepeatedSend::Duplicate(revision)) => {
-                return Ok(duplicate_send(&mut session, &request_id, revision))
+            Some(RepeatedSend::Duplicate(receipt)) => {
+                return Ok(duplicate_send(&mut session, &request_id, receipt))
             }
             Some(RepeatedSend::Conflict) => return Ok(send_id_conflict(&request_id)),
-            Some(RepeatedSend::OutcomeUnknown) => return Ok(send_error_response(
-                &request_id, StatusCode::CONFLICT, "outcome_unknown",
-                "The engine cannot confirm this Send. Resend explicitly to try again.".into(),
-            )),
             None => {}
         }
         if crate::buddy::companion::is_companion(&session.thread) && mutation.is_some() {
@@ -2203,7 +2202,7 @@ async fn admit_send(
             timing.mark(super::request_timing::Stage::Queued);
         }
         session.enqueue_admitted_send(instant_settings::AdmittedSend::new(request, pin, digest));
-        let mut payload = json!({"status":"queued", "client_request_id":request_id, "settings_revision":admitted.revision,"admission_window":session.send_admission_window()});
+        let mut payload = json!({"status":"queued", "client_request_id":request_id, "settings_revision":admitted.revision});
         let mut changed = false;
         if let Some(outcome) = admitted.mutation {
             changed = matches!(
@@ -2508,7 +2507,6 @@ async fn handle_open_chat(
             "client_request_id": command.client_request_id,
             "settings_revision": revision,
             "incarnation": revision.incarnation().to_string(),
-            "admission_window": session.send_admission_window(),
         }),
     ))
 }
@@ -2777,14 +2775,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_send_can_later_emit_negative_ack_and_terminal_rejection() {
+    async fn accepted_send_survives_model_cache_refresh() {
         let root = tempfile::tempdir().unwrap();
         let app = test_app_with_workspace(root.path()).await;
         let model = instant_settings::install_test_send_caps(&app).await;
         let chat_id = uuid::Uuid::new_v4().to_string();
         let mut live = ChatSession::new(chat_id.clone());
-        let request = format!("{}.late-settings-refusal", live.send_admission_window());
-        let request_id = request.as_str();
+        let request_id = "send-before-cache-refresh";
         live.thread.model = model;
         live.queue_processor_running.store(true, Ordering::SeqCst);
         let running = live.queue_processor_running.clone();
@@ -2828,32 +2825,18 @@ mod tests {
             app, session.clone(), running,
         )));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut negative_ack = false;
             loop {
                 match next(events.recv().await.unwrap()) {
-                    ChatEvent::Ack { client_request_id, accepted, result } => {
-                        assert_eq!(client_request_id, request_id);
-                        assert!(!accepted);
-                        assert!(!negative_ack);
-                        let conflict = result.unwrap();
-                        assert_eq!(conflict["code"], "settings_conflict");
-                        assert_eq!(conflict["reason"], "model_configuration_changed");
-                        negative_ack = true;
+                    ChatEvent::Ack { accepted: false, .. }
+                    | ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected { .. }, .. } => {
+                        panic!("model cache refresh must not reject an accepted Send")
                     }
-                    ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected {
-                        request_id: rejected, reason, retryable, ..
-                    }, .. } => {
-                        assert_eq!(rejected, request_id);
-                        assert_eq!(reason, "model_configuration_changed");
-                        assert!(retryable);
-                        assert!(negative_ack, "terminal rejection must follow the negative ACK");
-                        break;
-                    }
+                    ChatEvent::MessageAdded { message, .. } if message.role == "user" => break,
                     _ => {}
                 }
             }
         }).await.unwrap();
-        assert!(session.lock().await.messages.iter().all(|m| m.role != "user"));
+        assert_eq!(session.lock().await.messages.iter().filter(|m| m.role == "user").count(), 1);
         drop(worker);
     }
 

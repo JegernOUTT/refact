@@ -120,7 +120,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
             self.server.commands.append(command)
             self.server.chat_cond.notify_all()
         if command.get("type") == "open_chat":
-            self.send_json({"status": "created", "client_request_id": command.get("client_request_id"), "settings_revision": "00000000000000000000000000000001:0", "admission_window": "00000000000000000000000000000002", "incarnation": "00000000000000000000000000000001"})
+            self.send_json({"status": "created", "client_request_id": command.get("client_request_id"), "settings_revision": "00000000000000000000000000000001:0", "incarnation": "00000000000000000000000000000001"})
         else:
             self.send_json({"status": "accepted"})
 

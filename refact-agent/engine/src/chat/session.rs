@@ -2663,7 +2663,6 @@ impl ChatSession {
             pending_questions: self.pending_questions.clone(),
             thread,
             settings_revision: Some(self.settings_revision()),
-            admission_window: Some(self.send_admission_window()),
             runtime,
             messages,
             background_agents,

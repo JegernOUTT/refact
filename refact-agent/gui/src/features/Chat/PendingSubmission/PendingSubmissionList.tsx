@@ -1,5 +1,8 @@
+import { useState } from "react";
 import { Button } from "../../../components/ui";
+import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
+import { selectRuntimeById } from "../Thread/selectors";
 import type { PendingSubmission } from "./state";
 import { usePendingSubmissions } from "./usePendingSubmissions";
 import styles from "./PendingSubmissionList.module.css";
@@ -7,9 +10,6 @@ import styles from "./PendingSubmissionList.module.css";
 const STATUS: Record<PendingSubmission["phase"], string> = {
   preparing: "Preparing message…",
   sending: "Sending message…",
-  queued: "Queued — not yet saved",
-  saving: "Preparing submission — not yet saved",
-  saved: "Saved — waiting for the message to appear",
   failed: "Message not sent",
   unknown: "Delivery not confirmed. Check the chat before sending again.",
 };
@@ -17,12 +17,44 @@ const STATUS: Record<PendingSubmission["phase"], string> = {
 export function PendingSubmissionList({ chatId }: { chatId: string }) {
   const { submissions, dismiss } = usePendingSubmissions(chatId);
   const copy = useCopyToClipboard();
-  const visible = submissions.filter((item) => !item.queuedInEngine);
-  if (visible.length === 0) return null;
+  const rejection = useAppSelector((state) => {
+    const receipts = selectRuntimeById(state, chatId)?.submission_receipts;
+    return (
+      receipts &&
+      Object.values(receipts)
+        .reverse()
+        .find((receipt) => receipt.state === "rejected")
+    );
+  });
+  const [dismissed, setDismissed] = useState<string>();
+  const engineFailure =
+    rejection &&
+    rejection.requestId !== dismissed &&
+    !submissions.some((item) => item.requestId === rejection.requestId)
+      ? rejection
+      : undefined;
+  if (!submissions.length && !engineFailure) return null;
 
   return (
     <ul className={styles.list} aria-label="Pending message submissions">
-      {visible.map((item) => {
+      {engineFailure && (
+        <li key={engineFailure.requestId} className={styles.item}>
+          <div className={styles.status} role="status">
+            The engine rejected this submission.
+            {engineFailure.reason && <div>{engineFailure.reason}</div>}
+          </div>
+          <div className={styles.actions}>
+            <Button
+              size="sm"
+              type="button"
+              onClick={() => setDismissed(engineFailure.requestId)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </li>
+      )}
+      {submissions.map((item) => {
         const unconfirmed = item.phase === "failed" || item.phase === "unknown";
         return (
           <li key={item.id} className={styles.item}>
@@ -30,10 +62,8 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
               {STATUS[item.phase]}
               {item.detail && <div>{item.detail}</div>}
             </div>
-            {!item.inTranscript && item.text && (
-              <div className={styles.text}>{item.text}</div>
-            )}
-            {!item.inTranscript && item.imageCount > 0 && (
+            {item.text && <div className={styles.text}>{item.text}</div>}
+            {item.imageCount > 0 && (
               <div className={styles.status}>
                 {item.imageCount} image{" "}
                 {item.imageCount === 1 ? "attachment" : "attachments"}
@@ -53,7 +83,10 @@ export function PendingSubmissionList({ chatId }: { chatId: string }) {
                 <Button
                   size="sm"
                   type="button"
-                  onClick={() => dismiss(item.id)}
+                  onClick={() => {
+                    if (item.requestId) setDismissed(item.requestId);
+                    dismiss(item.id);
+                  }}
                 >
                   Dismiss
                 </Button>

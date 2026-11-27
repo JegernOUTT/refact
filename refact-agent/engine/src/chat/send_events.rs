@@ -12,29 +12,12 @@ const SUBMISSION_CAPACITY: usize = 64;
 const SEND_DIGEST_CAPACITY: usize = 256;
 
 /// Small authoritative projection of Send/settings outcomes for one live incarnation.
+#[derive(Default)]
 pub(crate) struct SendLedger {
     seq: u64,
     submissions: VecDeque<SubmissionProjection>,
     receipts: HashMap<String, SnapshotSendReceipt>,
     digest_order: VecDeque<String>,
-    epoch: uuid::Uuid,
-    window: uuid::Uuid,
-    admissions: usize,
-}
-
-impl Default for SendLedger {
-    fn default() -> Self {
-        static EPOCH: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
-        Self {
-            seq: 0,
-            submissions: VecDeque::new(),
-            receipts: HashMap::new(),
-            digest_order: VecDeque::new(),
-            epoch: *EPOCH.get_or_init(uuid::Uuid::new_v4),
-            window: uuid::Uuid::new_v4(),
-            admissions: 0,
-        }
-    }
 }
 
 impl SendLedger {
@@ -138,57 +121,14 @@ impl SendLedger {
         Some((digest, receipt.accepted_revision))
     }
 
-    pub(crate) fn admission_window(&self) -> String {
-        format!("{}.{}", self.epoch.simple(), self.window.simple())
-    }
-
-    pub(crate) fn contains_fresh_request(&self, request_id: &str) -> bool {
-        let mut parts = request_id.split('.');
-        let (Some(epoch), Some(window), Some(nonce), None) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            return false;
-        };
-        uuid::Uuid::parse_str(epoch).is_ok_and(|value| value == self.epoch)
-            && uuid::Uuid::parse_str(window).is_ok_and(|value| value == self.window)
-            && !nonce.is_empty()
-            && nonce.len() <= 128
-    }
-
     pub(crate) fn receipt(&self, request_id: &str) -> Option<&SnapshotSendReceipt> {
         self.receipts.get(request_id)
-    }
-
-    pub(crate) fn snapshot(&self) -> Vec<SnapshotSendReceipt> {
-        self.digest_order
-            .iter()
-            .filter_map(|id| self.receipts.get(id).cloned())
-            .collect()
-    }
-
-    pub(crate) fn restore(&mut self, rows: Vec<SnapshotSendReceipt>) {
-        for mut row in rows {
-            if self.receipts.contains_key(&row.request_id) {
-                continue;
-            }
-            if !Self::terminal(&row.disposition) {
-                row.disposition = SendReceiptDisposition::OutcomeUnknown;
-            }
-            self.digest_order.push_back(row.request_id.clone());
-            self.receipts.insert(row.request_id.clone(), row);
-        }
-        self.trim_terminal();
     }
 
     fn terminal(disposition: &SendReceiptDisposition) -> bool {
         matches!(
             disposition,
-            SendReceiptDisposition::Completed
-                | SendReceiptDisposition::Rejected
-                | SendReceiptDisposition::OutcomeUnknown
+            SendReceiptDisposition::Completed | SendReceiptDisposition::Rejected
         )
     }
 
@@ -236,15 +176,6 @@ impl SendLedger {
                 disposition: SendReceiptDisposition::Accepted,
             },
         );
-        self.admissions += 1;
-        if self.admissions == SEND_DIGEST_CAPACITY {
-            self.rotate_window();
-        }
-    }
-
-    pub(super) fn rotate_window(&mut self) {
-        self.window = uuid::Uuid::new_v4();
-        self.admissions = 0;
     }
 
     fn trim_terminal(&mut self) {
@@ -266,10 +197,6 @@ impl SendLedger {
 }
 
 impl ChatSession {
-    pub(crate) fn send_admission_window(&self) -> String {
-        self.settings.lock().unwrap().sends.admission_window()
-    }
-
     /// Assigns the event order under the chat lock; delivery never awaits a consumer.
     pub(crate) fn publish_send_event(&mut self, event: SendEvent) {
         let (incarnation, send_seq, dirty) = {
@@ -393,36 +320,27 @@ mod tests {
     }
 
     #[test]
-    fn old_windows_do_not_become_fresh_when_an_exact_row_is_evicted() {
+    fn digest_eviction_retains_active_receipts() {
         let mut ledger = SendLedger::default();
         let revision = SettingsRevision::initial(
             refact_chat_api::versioned_settings::SettingsIncarnation::fresh(),
         );
-        let old_window = ledger.admission_window();
-        let first_terminal = format!("{old_window}.0");
-        let active = format!("{old_window}.active");
+        let first_terminal = "r0";
+        let active = "active";
         for i in 0..SEND_DIGEST_CAPACITY - 1 {
-            let request = format!("{old_window}.{i}");
-            assert!(ledger.contains_fresh_request(&request));
+            let request = format!("r{i}");
             ledger.remember_digest(&request, [0; 32], revision, None);
             ledger.finish(&request, SendReceiptDisposition::Completed);
         }
-        ledger.remember_digest(&active, [1; 32], revision, Some("optimistic".into()));
-        assert_ne!(ledger.admission_window(), old_window);
-        assert!(ledger.receipt(&first_terminal).is_some());
-        for i in 0..2 {
-            let request = format!("{}.{i}", ledger.admission_window());
+        ledger.remember_digest(active, [1; 32], revision, Some("optimistic".into()));
+        assert!(ledger.receipt(first_terminal).is_some());
+        for i in SEND_DIGEST_CAPACITY - 1..=SEND_DIGEST_CAPACITY {
+            let request = format!("r{i}");
             ledger.remember_digest(&request, [0; 32], revision, None);
             ledger.finish(&request, SendReceiptDisposition::Completed);
         }
-        assert!(ledger.receipt(&first_terminal).is_none());
-        assert!(!ledger.contains_fresh_request(&first_terminal));
-        assert!(ledger.receipt(&active).is_some());
-        let mut restarted = SendLedger::default();
-        restarted.restore(ledger.snapshot());
-        assert!(!restarted.contains_fresh_request(&active));
-        assert_eq!(restarted.receipt(&active).unwrap().disposition, SendReceiptDisposition::OutcomeUnknown);
-        assert_eq!(restarted.snapshot().len(), SEND_DIGEST_CAPACITY);
+        assert!(ledger.receipt(first_terminal).is_none());
+        assert!(ledger.receipt(active).is_some());
     }
 
     #[test]

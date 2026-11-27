@@ -434,12 +434,6 @@ async function sendRawChatCommand(
   return clientRequestId;
 }
 
-export function isAdmissionWindow(value: unknown): value is string {
-  return (
-    typeof value === "string" && /^[0-9a-f]{32}\.[0-9a-f]{32}$/.test(value)
-  );
-}
-
 export function isSettingsRevision(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -495,7 +489,6 @@ export async function openChatSession(
 ): Promise<{
   status: "created" | "existing";
   revision: string;
-  admissionWindow: string;
 }> {
   const id = uuidv4();
   const response = await postChatCommand(
@@ -515,14 +508,12 @@ export async function openChatSession(
     !isSettingsRevision(payload.settings_revision) ||
     typeof payload.incarnation !== "string" ||
     !/^[0-9a-f]{32}$/.test(payload.incarnation) ||
-    !payload.settings_revision.startsWith(`${payload.incarnation}.`) ||
-    !isAdmissionWindow(payload.admission_window)
+    !payload.settings_revision.startsWith(`${payload.incarnation}.`)
   )
     throw new Error("The engine did not confirm the open chat revision.");
   return {
     status: payload.status,
     revision: payload.settings_revision,
-    admissionWindow: payload.admission_window,
   };
 }
 

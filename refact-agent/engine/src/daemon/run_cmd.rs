@@ -458,7 +458,7 @@ async fn drive_chat(
     deadline: tokio::time::Instant,
     io: &mut dyn RunIo,
 ) -> Result<RunJsonSummary, RunFailure> {
-    let (settings_revision, admission_window) =
+    let settings_revision =
         with_setup_deadline(deadline, options.timeout_secs, "open chat", async {
             client.open_chat(&chat_id).await.map_err(map_client_error)
         })
@@ -471,7 +471,7 @@ async fn drive_chat(
         client
             .send_user_message(
                 &chat_id,
-                format!("{admission_window}.{}", request_id("user-message")),
+                request_id("user-message"),
                 &options.prompt,
                 settings_revision,
                 Some(settings_patch(options)),

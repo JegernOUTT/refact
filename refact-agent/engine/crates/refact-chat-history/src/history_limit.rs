@@ -432,6 +432,14 @@ pub fn compress_duplicate_context_files(
         }
     }
 
+    if messages.first().is_some_and(|message| message.role == "cd_instruction") {
+        let instruction = messages.remove(0);
+        let anchor = messages
+            .iter()
+            .position(|message| matches!(message.role.as_str(), "system" | "user" | "event" | "plan" | "goal"))
+            .map_or(0, |index| index + 1);
+        messages.insert(anchor, instruction);
+    }
     Ok((compressed_count, preserve_messages))
 }
 

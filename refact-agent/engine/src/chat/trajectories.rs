@@ -846,7 +846,6 @@ impl LoadedTrajectory {
         if let Some(metadata) = &self.persistence {
             session.trajectory_version = metadata.version;
             session.trajectory_committed_version = metadata.version;
-            session.settings.get_mut().unwrap().sends.restore(metadata.send_receipts.clone());
         }
         session.merge_dropped_deliveries(self.dropped_deliveries.clone());
         for delivery in &self.pending_deliveries {
@@ -6028,7 +6027,6 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
                 snapshot.persistence = Some(refact_chat_history::trajectory_snapshot::SnapshotPersistence {
                     generation,
                     version: session.trajectory_version,
-                    send_receipts: session.settings.lock().unwrap().sends.snapshot(),
                     interrupted_draft: session.draft_message.as_ref().and_then(interrupted_draft_view),
                 });
                 (snapshot, session.persistence_history.clone())
@@ -6563,7 +6561,6 @@ fn apply_loaded_external_update_to_session(
     session.persistence_binding = Some((loaded.source_path.clone(), loaded.source_pin));
     session.messages = loaded.messages;
     if let Some(metadata) = loaded.persistence {
-        session.settings.lock().unwrap().sends.restore(metadata.send_receipts);
         if let Some(draft) = metadata.interrupted_draft.as_ref().and_then(interrupted_draft_view) {
             session.messages.push(draft);
         }
@@ -6740,6 +6737,19 @@ async fn apply_loaded_external_update_with_repair(
 ) -> bool {
     let app = AppState::from_gcx(gcx.clone()).await;
     let loaded_source = TrajectorySourceIdentity::from_session_parts(&loaded.thread);
+    if expected_pending.is_none() {
+        let mut session = session_arc.lock().await;
+        if ignore_own_trajectory_update(&mut session, &loaded_source, loaded.source_pin, None) {
+            return false;
+        }
+    }
+    // The index refresh can outlive several own publishes. A hash that is no longer
+    // owned is not an external edit unless that same image is still on disk.
+    let path = loaded.source_path.clone();
+    let current_pin = tokio::task::spawn_blocking(move || super::persistence::file_pin(&path)).await;
+    if !matches!(current_pin, Ok(Ok(pin)) if pin == loaded.source_pin) {
+        return false;
+    }
     let Some((transition, before, version)) = external_reload_transition(
         &session_arc,
         expected_pending.as_ref(),
@@ -6792,9 +6802,6 @@ async fn apply_loaded_external_update_with_repair(
                 pending_if_not_reloadable.or_else(|| session.external_reload_pending.clone())
             {
                 session.external_reload_pending = Some(pending);
-            }
-            if let Some(source) = &session.persistence_source {
-                source.report_conflict();
             }
             return false;
         } else {
@@ -7489,18 +7496,6 @@ async fn process_trajectory_change_for_source(
                 &format!("Reloading trajectory for {} from external change", chat_id),
             )
             .await;
-        } else {
-            let mut session = session_arc.lock().await;
-            let pending_source = changed_source
-                .clone()
-                .unwrap_or_else(|| TrajectorySourceIdentity::Normal);
-            if !pending_source.matches_session(&session) {
-                return;
-            }
-            if !can_apply_external_reload(&session) {
-                session.external_reload_pending =
-                    Some(ExternalReloadPending::update(pending_source));
-            }
         }
         return;
     }
@@ -7817,6 +7812,8 @@ async fn process_trajectory_watcher_change(
     {
         return;
     }
+    // Some watchers report removal of the old file during an atomic replacement.
+    let is_remove = is_remove && !is_real_file(&path).await;
     process_trajectory_change_for_source(gcx, &chat_id, is_remove, Some(source)).await;
 }
 

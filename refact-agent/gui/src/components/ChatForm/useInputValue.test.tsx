@@ -15,9 +15,6 @@ import { useAttachedFiles, useCheckboxes } from "./useCheckBoxes";
 import { ideAttachFileToChat } from "../../hooks/useEventBusForApp";
 import { server } from "../../utils/mockServer";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 function InputProbe({ label }: { label: string }) {
   const [value] = useInputValue(() => undefined);
   return <div data-testid={label}>{value}</div>;
@@ -44,7 +41,6 @@ describe("useInputValue", () => {
     const currentId = chat.current_thread_id;
     const runtime = chat.threads[currentId];
     runtime.settings_revision = "buddy-fixture-revision";
-    runtime.admission_window = WINDOW;
     chat.threads.buddy = {
       ...runtime,
       thread: {

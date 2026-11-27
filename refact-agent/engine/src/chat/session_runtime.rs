@@ -1136,7 +1136,6 @@ async fn get_or_create_session_under_transition(
         if let Some(persistence) = persistence {
             session.trajectory_version = persistence.version;
             session.trajectory_committed_version = persistence.version;
-            session.settings.get_mut().unwrap().sends.restore(persistence.send_receipts);
         }
         session.work_project_root = work_project_root;
         session.restored_planner_path = restored_planner_path;

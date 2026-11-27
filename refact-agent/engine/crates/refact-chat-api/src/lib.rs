@@ -1152,8 +1152,6 @@ pub enum ChatEvent {
         thread: ThreadParams,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settings_revision: Option<versioned_settings::SettingsRevision>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_window: Option<String>,
         runtime: RuntimeState,
         messages: Vec<ChatMessage>,
         background_agents: Vec<BackgroundAgentSummary>,

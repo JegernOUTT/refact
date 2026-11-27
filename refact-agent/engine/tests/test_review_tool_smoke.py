@@ -87,7 +87,7 @@ def run(server, options):
         settings = server.call("POST", path, settings_command(revision, {"model": options.model, "mode": "review"}))
         assert settings["status"] == "applied", settings
         revision = settings["settings"]["current_revision"]
-    receipt = server.call("POST", path, send_command(revision, initial["admission_window"], options.prompt))
+    receipt = server.call("POST", path, send_command(revision, options.prompt))
     assert receipt["status"] == "queued" and receipt["settings_revision"] == revision, receipt
     started, settled, outcome, current = time.time(), 0, "timeout", {}
     while time.time() - started < options.limit:

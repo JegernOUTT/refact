@@ -219,7 +219,10 @@ export const Chat: React.FC<ChatProps> = ({
                       />
                     </div>
                   )}
-                  <ChatPersistenceWarning key={chatId} chatId={chatId} />
+                  <ChatPersistenceWarning
+                    key={`persistence:${chatId}`}
+                    chatId={chatId}
+                  />
                   {!isCompanionChat && (
                     <>
                       <PendingSubmissionList chatId={chatId} />

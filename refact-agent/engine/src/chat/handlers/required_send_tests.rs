@@ -15,7 +15,6 @@ struct Fixture {
     _workspace: tempfile::TempDir,
     app: AppState,
     chat_id: String,
-    window: String,
     session: Arc<Mutex<ChatSession>>,
     events: broadcast::Receiver<Arc<String>>,
     revision: refact_chat_api::versioned_settings::SettingsRevision,
@@ -34,7 +33,6 @@ impl Fixture {
         let chat_id = Uuid::new_v4().to_string();
         let live = ChatSession::new(chat_id.clone());
         let revision = live.settings_revision();
-        let window = live.send_admission_window();
         // Observe admission without running the queued turn or reading a stale trajectory.
         live.queue_processor_running.store(true, Ordering::SeqCst);
         let events = live.event_tx.subscribe();
@@ -48,7 +46,6 @@ impl Fixture {
             _workspace: workspace,
             app,
             chat_id,
-            window,
             session,
             events,
             revision,
@@ -100,23 +97,19 @@ impl Fixture {
         app_context::release(&self.chat_id, "probe");
     }
 
-    fn id(&self, nonce: &str) -> String {
-        format!("{}.{nonce}", self.window)
-    }
-
     fn user_message(&self, id: &str, ids: &[String]) -> Value {
         json!({
-            "type":"user_message_versioned", "client_request_id":self.id(id), "content":"hello",
+            "type":"user_message_versioned", "client_request_id":id, "content":"hello",
             "app_context_ids":ids, "settings":{"revision":self.revision},
         })
     }
 
     fn queued(&self) -> Value {
-        json!({"status":"queued", "client_request_id":self.id(SEND_ID), "settings_revision":self.revision, "admission_window":self.window})
+        json!({"status":"queued", "client_request_id":SEND_ID, "settings_revision":self.revision})
     }
 
     fn duplicate(&self) -> Value {
-        json!({"status":"duplicate", "disposition":"accepted", "client_request_id":self.id(SEND_ID), "settings_revision":self.revision, "admission_window":self.window})
+        json!({"status":"duplicate", "disposition":"accepted", "client_request_id":SEND_ID, "settings_revision":self.revision})
     }
 
     fn acks(&mut self) -> Vec<(String, bool, Option<Value>)> {
@@ -178,12 +171,12 @@ async fn no_registration_accepts_then_deduplicates_identical_input_only() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(conflict["code"], "request_id_conflict");
     let live = fixture.session.clone().try_lock_owned().unwrap();
-    assert_one_admission(&live, &fixture.id(SEND_ID));
+    assert_one_admission(&live, SEND_ID);
     assert_eq!(
         fixture.acks(),
         [
-            (fixture.id(SEND_ID), true, Some(fixture.queued())),
-            (fixture.id(SEND_ID), true, Some(json!({"duplicate":true}))),
+            (SEND_ID.to_owned(), true, Some(fixture.queued())),
+            (SEND_ID.to_owned(), true, Some(json!({"duplicate":true}))),
         ]
     );
 }
@@ -201,7 +194,7 @@ async fn invalid_guard_content_full_and_duplicate_have_no_admission_side_effects
     {
         let mut live = fixture.session.clone().lock_owned().await;
         live.test_queue_capacity = Some(0);
-        live.remember_accepted_request(&fixture.id("duplicate"));
+        live.remember_accepted_request(&"duplicate".to_owned());
     }
 
     let mut guarded = fixture.user_message("guarded", &ids);
@@ -218,10 +211,10 @@ async fn invalid_guard_content_full_and_duplicate_have_no_admission_side_effects
         fixture.send(invalid).await,
         (
             StatusCode::BAD_REQUEST,
-            json!({"status":"invalid_content", "code":"invalid_content", "client_request_id":fixture.id("invalid"), "error":content_error})
+            json!({"status":"invalid_content", "code":"invalid_content", "client_request_id":"invalid".to_owned(), "error":content_error})
         )
     );
-    let full = json!({"status":"queue_full", "code":"queue_full", "error":"queue full", "client_request_id":fixture.id("full")});
+    let full = json!({"status":"queue_full", "code":"queue_full", "error":"queue full", "client_request_id":"full".to_owned()});
     assert_eq!(
         fixture.send(fixture.user_message("full", &ids)).await,
         (StatusCode::TOO_MANY_REQUESTS, full.clone())
@@ -229,14 +222,14 @@ async fn invalid_guard_content_full_and_duplicate_have_no_admission_side_effects
     let (status, conflict) = fixture.send(fixture.user_message("duplicate", &ids)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(conflict["code"], "request_id_conflict");
-    assert_eq!(conflict["client_request_id"], fixture.id("duplicate"));
+    assert_eq!(conflict["client_request_id"], "duplicate".to_owned());
 
-    assert_eq!(fixture.acks(), [(fixture.id("full"), false, Some(full))]);
+    assert_eq!(fixture.acks(), [("full".to_owned(), false, Some(full))]);
     let live = fixture.session.clone().try_lock_owned().unwrap();
     assert_pending_admission(&live);
     for request_id in ["guarded", "invalid", "full"] {
         assert!(
-            !live.has_seen_request(&fixture.id(request_id)),
+            !live.has_seen_request(request_id),
             "rejected request {request_id} must not enter dedup"
         );
     }

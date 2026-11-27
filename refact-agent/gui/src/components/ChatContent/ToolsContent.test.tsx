@@ -181,8 +181,6 @@ function renderToolContent(
   runtime.streaming = options.busy === true;
   runtime.waiting_for_response = false;
   runtime.settings_revision = "r0";
-  runtime.admission_window =
-    "12345678123442348223123456789abc.12345678123442348223123456789abc";
   runtime.background_agents = options.backgroundAgents ?? {};
   runtime.thread.pending_questions = options.pendingQuestions;
   const message = makeToolMessage(

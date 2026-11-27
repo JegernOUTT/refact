@@ -50,13 +50,17 @@ struct Incarnation {
     id: String,
     key: SourceKey,
     relative_path: PathBuf,
-    publishing: Mutex<FilePin>,
     capture: Capture,
-    pin: Mutex<FilePin>,
+    backing: Mutex<Backing>,
     state: Mutex<DirtyState>,
     revoked: AtomicBool,
     ready: Arc<Notify>,
     status: watch::Sender<Status>,
+}
+
+struct Backing {
+    pin: FilePin,
+    publishing: FilePin,
 }
 
 struct DirtyState {
@@ -125,12 +129,8 @@ impl Source {
     }
 
     pub(super) fn matches_backing(&self, pin: FilePin) -> bool {
-        pin.is_some() && (*self.0.publishing.lock().unwrap() == pin || *self.0.pin.lock().unwrap() == pin)
-    }
-
-    pub(super) fn report_conflict(&self) {
-        self.0.state.lock().unwrap().failure = Some(Failure::SourceConflict);
-        self.0.ready.notify_one();
+        let backing = self.0.backing.lock().unwrap();
+        pin.is_some() && (backing.publishing == pin || backing.pin == pin)
     }
 
     pub(super) fn revoke(&self) {
@@ -210,9 +210,8 @@ impl Registry {
             id,
             key: key.clone(),
             relative_path,
-            publishing: Mutex::new(None),
             capture: Box::new(capture),
-            pin: Mutex::new(pin),
+            backing: Mutex::new(Backing { pin, publishing: None }),
             state: Mutex::new(state),
             revoked: AtomicBool::new(false),
             ready: slot.ready.clone(),
@@ -363,20 +362,19 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
                     .name("chat-storage".into())
                     .spawn(move || {
                         let _permit = permit;
-                        let mut pin = *source.0.pin.lock().unwrap();
+                        let mut pin = source.0.backing.lock().unwrap().pin;
                         let result = publish_snapshot(
                             &root,
                             &source.0.relative_path,
                             &mut pin,
                             view.encode,
                             |next_pin| {
-                                *source.0.publishing.lock().unwrap() = next_pin;
-                                !source.is_revoked() && source.0.state.lock().unwrap().failure != Some(Failure::SourceConflict)
+                                source.0.backing.lock().unwrap().publishing = next_pin;
+                                !source.is_revoked()
                             },
                             sync_directory,
                         );
-                        *source.0.pin.lock().unwrap() = pin;
-                        *source.0.publishing.lock().unwrap() = None;
+                        *source.0.backing.lock().unwrap() = Backing { pin, publishing: None };
                         let _ = tx.send(result);
                     });
                 let result = if started.is_ok() {
@@ -404,7 +402,6 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
         {
             let mut state = source.0.state.lock().unwrap();
             match result {
-                _ if state.failure == Some(Failure::SourceConflict) => {},
                 Ok(()) => {
                     state.saved = Some(version);
                     state.live = state.live.max(version);
@@ -435,7 +432,7 @@ pub(super) fn pin_for_bytes(bytes: &[u8]) -> FilePin {
     Some(Sha256::digest(bytes).into())
 }
 
-fn file_pin(path: &Path) -> io::Result<FilePin> {
+pub(super) fn file_pin(path: &Path) -> io::Result<FilePin> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

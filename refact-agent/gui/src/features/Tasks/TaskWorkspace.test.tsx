@@ -70,9 +70,6 @@ import { selectContentRoute } from "../../utils/contentRoutes";
 import { collectTabIds } from "../ChatPanes/panesTree";
 import { worktreeDiffDescriptorFromSurfaceKey } from "../Workspace/surfaceKey";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 const TASK_ID = "task-1";
 
 type TestTopic = Topic | "task-meta" | "planners" | "workers";
@@ -314,7 +311,7 @@ const makeRuntime = (
   },
   snapshot_received: true,
   settings_revision: "task-revision",
-  admission_window: WINDOW,
+
   task_widget_expanded: false,
   memory_enrichment_user_touched: false,
   manual_preview_items: [],
@@ -905,7 +902,7 @@ describe("TaskWorkspace owner workflow requests", () => {
             status: "existing",
             client_request_id: body.client_request_id,
             incarnation,
-            admission_window: WINDOW,
+
             settings_revision: `${incarnation}.0000000000000000`,
           });
         }

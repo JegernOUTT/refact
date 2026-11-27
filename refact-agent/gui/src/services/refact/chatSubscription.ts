@@ -467,7 +467,6 @@ export type EventEnvelope =
       messages: ChatMessage[];
       background_agents: BackgroundAgentSummary[];
       settings_revision?: string;
-      admission_window?: string;
       versioned_send_supported?: boolean;
       engine_instance_id?: string;
       snapshot_chunked?: boolean;
@@ -520,7 +519,6 @@ export type EventEnvelope =
       seq: string;
       type: "thread_updated";
       settings_revision?: string;
-      admission_window?: string;
       code_mode_enabled?: boolean | null;
       worktree?: WorktreeMeta | null;
       [key: string]: unknown;

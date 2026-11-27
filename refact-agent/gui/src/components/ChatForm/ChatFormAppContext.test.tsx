@@ -10,9 +10,6 @@ import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { screen } from "@testing-library/react";
 
-const WINDOW =
-  "12345678123442348223123456789abc.12345678123442348223123456789abc";
-
 import {
   render,
   waitFor,
@@ -99,7 +96,6 @@ function chatState() {
   const chat = createDefaultChatState();
   const id = chat.current_thread_id;
   chat.threads[id].settings_revision = "r0";
-  chat.threads[id].admission_window = WINDOW;
   chat.threads[id].thread = {
     ...chat.threads[id].thread,
     model: "openai/gpt-4o",

@@ -1924,7 +1924,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
     rt.settings_profile = "versioned";
     rt.settings_baseline = "complete";
     rt.settings_revision = payload.revision;
-    if (payload.admissionWindow) rt.admission_window = payload.admissionWindow;
     rt.settings_last_observed_revision = payload.revision;
     reconcileSettingsObservation(rt, true);
     Object.assign(rt.thread, authoritativeSnapshotSettings(payload.thread));
@@ -2244,7 +2243,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
           settings_baseline:
             trustedVersionedSettings && revision ? "complete" : undefined,
           settings_revision: revision,
-          admission_window: event.admission_window,
           settings_last_observed_revision:
             existingRuntime?.settings_last_observed_revision,
           settings_intent: existingRuntime?.settings_intent,
@@ -2407,8 +2405,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
-        const { type: _, admission_window, ...params } = event;
-        if (admission_window) rt.admission_window = admission_window;
+        const { type: _, ...params } = event;
         const boostReasoning = params.boost_reasoning;
         const hasReasoningUpdate =
           boostReasoning === null || typeof boostReasoning === "boolean";
@@ -2887,6 +2884,27 @@ export const chatReducer = createReducer(initialState, (builder) => {
           accepted: event.accepted,
           result: event.result,
         };
+        const result = event.result;
+        if (
+          !event.accepted &&
+          result &&
+          typeof result === "object" &&
+          "code" in result &&
+          result.code === "settings_conflict" &&
+          "phase" in result &&
+          (result.phase === "preparation" ||
+            result.phase === "before_context" ||
+            result.phase === "before_append" ||
+            result.phase === "not_dispatched") &&
+          "reason" in result &&
+          typeof result.reason === "string"
+        ) {
+          applySubmissionReceipt(rt, {
+            requestId: event.client_request_id,
+            state: "rejected",
+            reason: result.reason,
+          });
+        }
         rt.last_applied_seq = event.seq;
         break;
       }

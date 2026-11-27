@@ -76,17 +76,7 @@ fn fixture_session(chat_id: &str) -> ChatSession {
     session
 }
 
-async fn command(app: &AppState, chat_id: &str, mut body: Value) -> Response<Body> {
-    if body["type"] == "user_message_versioned" {
-        let owner = app.chat.sessions.read().await.get(chat_id).cloned();
-        if let (Some(owner), Some(nonce)) = (owner, body["client_request_id"].as_str()) {
-            if !nonce.contains('.') {
-                let window = owner.lock().await.send_admission_window();
-                body["client_request_id"] = json!(format!("{window}.{nonce}"));
-            }
-        }
-    }
-
+async fn command(app: &AppState, chat_id: &str, body: Value) -> Response<Body> {
     handle_v1_chat_command(
         State(app.clone()),
         Path(chat_id.into()),
@@ -751,7 +741,7 @@ async fn guarded_managed_cloud_refusal_has_no_send_or_settings_side_effects() {
     .enumerate()
     {
         let chat_id = format!("guarded-cloud-refusal-{i}");
-        install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
+        let model = install_fixture_caps_with_transport(&app, "http://127.0.0.1:1".into(), Some(raw)).await;
         let session = insert(&app, fixture_session(&chat_id)).await;
         let (revision, mut rx) = {
             let session = session.lock().await;
@@ -760,9 +750,8 @@ async fn guarded_managed_cloud_refusal_has_no_send_or_settings_side_effects() {
                 .store(true, Ordering::Release);
             (session.settings_revision(), session.subscribe())
         };
-        let request = format!("{}.refused-cloud-send", session.lock().await.send_admission_window());
-        let id = request.as_str();
-        let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
+        let id = "refused-cloud-send";
+        let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75,"model":model}));
         let response = enabled_send_with_app_context(
             &app,
             &chat_id,
@@ -834,12 +823,14 @@ async fn guarded_managed_cloud_allows_literal_bedrock_and_foundry_credentials() 
             session.queue_processor_running.store(true, Ordering::Release);
             (session.settings_revision(), session.subscribe())
         };
-        let request = format!("{}.allowed-cloud-send", session.lock().await.send_admission_window());
-        let id = request.as_str();
-        let response = enabled_send(&app, &chat_id, id, json!("queued"), json!({"revision":revision})).await;
+        let id = "allowed-cloud-send";
+        let response = enabled_send(&app, &chat_id, id, json!("queued"), json!({
+            "pending_patch":mutation(revision, uuid::Uuid::new_v4(), json!({"model":model_id})),
+        })).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        assert_eq!(event(&mut rx).await["type"], "queue_updated");
+        event_matching(&mut rx, |event| event["type"] == "queue_updated").await;
         let ack = event(&mut rx).await;
+        assert_eq!(ack["type"], "ack");
         assert_eq!(ack["client_request_id"], id);
         assert_eq!(ack["accepted"], true);
         let session = session.lock().await;
@@ -907,9 +898,9 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
     initial.add_message(ChatMessage::new("system".into(), "Local fixture".into()));
     let session = insert(&app, initial).await;
     let (blocked, path) = crate::chat::trajectories::hold_live_writer_for_test(&app, chat_id).await;
-    let (revision, window, mut rx) = {
+    let (revision, mut rx) = {
         let session = session.lock().await;
-        (session.settings_revision(), session.send_admission_window(), session.subscribe())
+        (session.settings_revision(), session.subscribe())
     };
     let edit = mutation(revision, uuid::Uuid::new_v4(), json!({"temperature":0.75}));
     let response = enabled_send(
@@ -937,7 +928,7 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
         let settings = session.settings.lock().unwrap();
         assert!(settings.dispatched);
         assert!(settings.preparing.is_none());
-        assert!(!settings.queued.contains_key(&format!("{window}.send-loopback")));
+        assert!(!settings.queued.contains_key("send-loopback"));
         drop(settings);
         session.settings_revision()
     };
@@ -957,7 +948,7 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
     {
         let session = session.lock().await;
         assert_eq!(session.command_queue.len(), 1);
-        assert!(session.has_queued_settings_pin(&format!("{window}.send-after-dispatch")));
+        assert!(session.has_queued_settings_pin("send-after-dispatch"));
         assert!(!session
             .messages
             .iter()
@@ -989,7 +980,7 @@ async fn scoped_compound_send_uses_accepted_revision_at_a_real_provider_boundary
 
 #[tokio::test]
 #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-async fn queued_send_runs_with_its_admitted_settings_after_a_later_change() {
+async fn queued_send_uses_current_settings_when_preparation_starts() {
     let (_workspace, app) = app().await;
     *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let chat_id = "versioned-send-pinned-queue";
@@ -1044,14 +1035,14 @@ async fn queued_send_runs_with_its_admitted_settings_after_a_later_change() {
     ));
     let body = timeout(DEADLINE, received.recv()).await.unwrap().unwrap();
     assert_eq!(
-        body["temperature"], 0.25,
-        "a queued Send keeps the settings it was admitted with"
+        body["temperature"], 0.75,
+        "a queued Send uses settings current when preparation starts"
     );
     assert!(body["messages"].to_string().contains("admitted at 0.25"));
     assert_eq!(
         session.lock().await.thread.temperature,
         Some(0.75),
-        "later changes apply to future Sends"
+        "preparing this Send does not change the current preference"
     );
 }
 
@@ -1282,7 +1273,6 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
     let mut initial = fixture_session(chat_id);
     initial.thread.browser_meta = Some(Default::default());
     let session = insert(&app, initial).await;
-    let window = session.lock().await.send_admission_window();
     let (revision, mut rx, running) = {
         let session = session.lock().await;
         session
@@ -1320,11 +1310,11 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
     {
         let session = session.lock().await;
         assert!(session.command_queue.is_empty());
-        assert!(!session.has_queued_settings_pin(&format!("{window}.guarded")));
+        assert!(!session.has_queued_settings_pin("guarded"));
         let settings = session.settings.lock().unwrap();
         assert_eq!(
-            settings.preparing_pin(&format!("{window}.guarded")).unwrap().request_id,
-            format!("{window}.guarded")
+            settings.preparing_pin("guarded").unwrap().request_id,
+            "guarded"
         );
     }
     let queued = enabled_send(
@@ -1339,7 +1329,7 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
     assert!(session
         .lock()
         .await
-        .has_queued_settings_pin(&format!("{window}.queued-during-user-prep")));
+        .has_queued_settings_pin("queued-during-user-prep"));
     resume.notify_one();
     let parked = event_matching(&mut rx, |evt| evt["type"] == "browser_context_oversize").await;
     let descriptor = &parked["pending_message_id"];
@@ -1348,7 +1338,7 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
         let settings = session.settings.lock().unwrap();
         let (id, pin) = settings.browser.as_ref().unwrap();
         assert_eq!(descriptor.as_str().unwrap(), id);
-        assert_eq!(pin.request_id, format!("{window}.guarded"));
+        assert_eq!(pin.request_id, "guarded");
         assert!(settings.preparing.is_none());
     }
 
@@ -1363,7 +1353,7 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
         assert!(settings.browser.is_none());
         assert_eq!(
             settings.preparing_pin("decision").unwrap().request_id,
-            format!("{window}.guarded")
+            "guarded"
         );
     }
     let queued = enabled_send(
@@ -1385,7 +1375,7 @@ async fn guarded_browser_pin_reserves_during_both_off_lock_preparations_and_keep
     let appended = event_matching(&mut rx, |evt| {
         assert!(
             !(evt["type"] == "ack"
-                && evt["client_request_id"] == format!("{window}.guarded")
+                && evt["client_request_id"] == "guarded"
                 && evt["accepted"] == false),
             "a later settings change must not refuse an admitted Send: {evt}"
         );
@@ -1417,7 +1407,6 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let mut initial = fixture_session(chat_id);
     initial.thread.browser_meta = Some(Default::default());
     let session = insert(&app, initial).await;
-    let window = session.lock().await.send_admission_window();
     let (revision, mut rx, running) = {
         let session = session.lock().await;
         session
@@ -1458,7 +1447,7 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let mut old_settlements = Vec::new();
     let replacement = event_matching(&mut rx, |evt| {
         if evt["type"] == "ack"
-            && evt["client_request_id"] == format!("{window}.old-guarded")
+            && evt["client_request_id"] == "old-guarded"
             && evt["accepted"] == false
         {
             old_settlements.push(evt.clone());
@@ -1479,7 +1468,7 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let refused = event_matching(&mut rx, |evt| {
         assert!(
             !(evt["type"] == "ack"
-                && evt["client_request_id"] == format!("{window}.old-guarded")
+                && evt["client_request_id"] == "old-guarded"
                 && evt["accepted"] == false)
         );
         evt["type"] == "ack" && evt["client_request_id"] == "stale" && evt["accepted"] == false
@@ -1498,7 +1487,7 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
         let settings = session.settings.lock().unwrap();
         let (parked, pin) = settings.browser.as_ref().unwrap();
         assert_eq!(parked, new.as_str().unwrap());
-        assert_eq!(pin.request_id, format!("{window}.priority"));
+        assert_eq!(pin.request_id, "priority");
         drop(settings);
         assert!(session
             .messages
@@ -1509,7 +1498,7 @@ async fn legacy_priority_replaces_exact_guarded_browser_descriptor_and_stale_dec
     let appended = event_matching(&mut rx, |evt| {
         assert!(
             !(evt["type"] == "ack"
-                && evt["client_request_id"] == format!("{window}.old-guarded")
+                && evt["client_request_id"] == "old-guarded"
                 && evt["accepted"] == false)
         );
         evt["type"] == "message_added" && evt["message"]["role"] == "user"
@@ -1619,13 +1608,13 @@ async fn chat_persistence_crash_child() {
     let root = std::path::PathBuf::from(root);
     let app = crash_test_app(&root, std::env::var(CRASH_PROVIDER).unwrap()).await;
     let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();
-    let (revision, window) = {
+    let revision = {
         let live = owner.lock().await;
-        (live.settings_revision(), live.send_admission_window())
+        live.settings_revision()
     };
-    let request = format!("{window}.before-crash");
+    let request = "before-crash";
     tokio::fs::write(root.join("old-request.json"), serde_json::to_vec(&json!({"id": request, "revision": revision})).unwrap()).await.unwrap();
-    let response = enabled_send(&app, CRASH_CHAT, &request, json!("first provider effect"), json!({"revision":revision})).await;
+    let response = enabled_send(&app, CRASH_CHAT, request, json!("first provider effect"), json!({"revision":revision})).await;
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     std::future::pending::<()>().await;
 }
@@ -1667,28 +1656,28 @@ async fn chat_persistence_crash_does_not_replay_and_explicit_resend_dispatches_o
     let submitted: Value = serde_json::from_slice(&tokio::fs::read(root.path().join("old-request.json")).await.unwrap()).unwrap();
     let app = crash_test_app(root.path(), endpoint).await;
     let owner = crate::chat::session_runtime::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, CRASH_CHAT).await.unwrap();
-    let (revision, window) = {
+    let revision = {
         let live = owner.lock().await;
         assert!(live.command_queue.is_empty());
-        (live.settings_revision(), live.send_admission_window())
+        live.settings_revision()
     };
     let id = submitted["id"].as_str().unwrap();
     let response = enabled_send(&app, CRASH_CHAT, id, json!("first provider effect"), json!({"revision": submitted["revision"]})).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let unknown: Value = serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap();
-    assert_eq!(unknown["code"], "outcome_unknown");
+    assert_eq!(unknown["reason"], "wrong_incarnation");
     assert!(owner.lock().await.command_queue.is_empty());
     assert!(seen.try_recv().is_err());
-    let retry = format!("{window}.explicit-retry");
+    let retry = "explicit-retry";
     let settings = json!({"revision":revision});
-    let result = enabled_send(&app, CRASH_CHAT, &retry, json!("explicit retry effect"), settings.clone()).await;
+    let result = enabled_send(&app, CRASH_CHAT, retry, json!("explicit retry effect"), settings.clone()).await;
     assert_eq!(result.status(), StatusCode::ACCEPTED);
     let body = timeout(DEADLINE, seen.recv()).await.unwrap().unwrap();
     assert!(body["messages"].to_string().contains("explicit retry effect"));
     assert!(!body["messages"].to_string().contains("first provider effect"));
-    let duplicate = enabled_send(&app, CRASH_CHAT, &retry, json!("explicit retry effect"), settings.clone()).await;
+    let duplicate = enabled_send(&app, CRASH_CHAT, retry, json!("explicit retry effect"), settings.clone()).await;
     assert_eq!(response_json(duplicate).await["status"], "duplicate");
-    let changed = enabled_send(&app, CRASH_CHAT, &retry, json!("changed retry"), settings).await;
+    let changed = enabled_send(&app, CRASH_CHAT, retry, json!("changed retry"), settings).await;
     assert_eq!(changed.status(), StatusCode::CONFLICT);
     crate::chat::trajectories::wait_live_writer_for_test(&app, &owner).await;
     assert!(seen.try_recv().is_err());

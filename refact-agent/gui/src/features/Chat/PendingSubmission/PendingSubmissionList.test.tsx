@@ -37,7 +37,6 @@ const act = rtlAct as unknown as {
 };
 
 const INCARNATION = "12345678123442348223123456789abc";
-const WINDOW = `${INCARNATION}.${INCARNATION}`;
 const R0 = `${INCARNATION}.0000000000000000`;
 const R1 = `${INCARNATION}.0000000000000001`;
 const R2 = `${INCARNATION}.0000000000000002`;
@@ -57,7 +56,6 @@ function setup(options: { image?: boolean; noHeader?: boolean } = {}) {
   const chat = createDefaultChatState();
   const chatId = chat.current_thread_id;
   const runtime = chat.threads[chatId];
-  if (!options.noHeader) runtime.admission_window = WINDOW;
   const image = "data:image/png;base64,YQ==";
   if (options.image) {
     runtime.attached_images = [
@@ -221,7 +219,7 @@ afterEach(() => {
 });
 
 describe("ordinary composer Send", () => {
-  test("shows immediately, preserves attachments, and only retires on a same-ID canonical user message", async () => {
+  test("shows immediately, preserves attachments, and hands off on HTTP acceptance", async () => {
     const chat = setup({ image: true });
     chat.send();
     expect(screen.getByText(TEXT)).toBeVisible();
@@ -231,7 +229,7 @@ describe("ordinary composer Send", () => {
     const id = chat.id();
     expect(id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
     expect(chat.requestId()).toMatch(
-      new RegExp(`^${WINDOW.replace(".", "\\.")}\\.[0-9a-f-]{36}$`),
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
     );
     expect(chat.userCommand()).toMatchObject({
       client_request_id: chat.requestId(),
@@ -242,14 +240,16 @@ describe("ordinary composer Send", () => {
       ],
     });
     await chat.accept();
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
     expect(selectThreadImagesById(chat.store.getState(), chat.chatId)).toEqual(
       [],
     );
     expect(selectMessagesById(chat.store.getState(), chat.chatId)).toEqual([]);
 
     chat.addUserMessage("1", "different-client-id");
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     chat.addUserMessage("2", id, "Canonical enriched text");
     expect(
       screen.queryByRole("list", { name: "Pending message submissions" }),
@@ -317,7 +317,9 @@ describe("ordinary composer Send", () => {
         ),
       );
     });
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
     chat.event({
       type: "thread_updated",
       chat_id: chat.chatId,
@@ -367,7 +369,9 @@ describe("ordinary composer Send", () => {
     expect(runtime?.settings_revision).toBe(R0);
     expect(runtime?.settings_intent?.receipt?.revision).toBe(R1);
     expect(chat.commands).toHaveLength(2);
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
   });
 
   test("a valid inline Send receipt reconciles after the standalone response was already lost", async () => {
@@ -410,7 +414,9 @@ describe("ordinary composer Send", () => {
     expect(runtime()?.settings_revision).toBe(R0);
     expect(runtime()?.settings_intent?.receipt?.revision).toBe(R1);
     expect(chat.commands).toHaveLength(2);
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
   });
 
   test("settling an ambiguous sampling mutation never drops a newer buffered model", async () => {
@@ -636,7 +642,6 @@ describe("ordinary composer Send", () => {
           client_request_id: chat.commands[0].client_request_id,
           settings_revision: R0,
           incarnation: INCARNATION,
-          admission_window: WINDOW,
         }),
       );
       await Promise.resolve();
@@ -662,7 +667,7 @@ describe("ordinary composer Send", () => {
         observeChatSettingsHeader({
           chatId: chat.chatId,
           revision: R0,
-          admissionWindow: WINDOW,
+
           supported: true,
           thread: {
             id: chat.chatId,
@@ -690,7 +695,7 @@ describe("ordinary composer Send", () => {
     expect(chat.commands).toHaveLength(1);
   });
 
-  test("a same-endpoint readiness bounce does not allow downgrade, even after an old-style snapshot", () => {
+  test("a same-endpoint readiness bounce refreshes authority without downgrading Send", async () => {
     const chat = setup();
     act(() => {
       chat.store.dispatch(updateConfig({ backendReady: false }));
@@ -701,9 +706,24 @@ describe("ordinary composer Send", () => {
       chat.store.getState().chat.threads[chat.chatId]?.settings_profile,
     ).toBe("versioned");
     chat.send();
-    expect(chat.commands).toHaveLength(0);
+    expect(chat.commands.map(({ type }) => type)).toEqual(["open_chat"]);
     expect(chat.userCommand()).toBeUndefined();
-    expect(screen.getByText(/settings are still loading/)).toBeVisible();
+    await act(async () => {
+      chat.open.resolve(
+        Response.json({
+          status: "existing",
+          client_request_id: chat.commands[0].client_request_id,
+          settings_revision: R1,
+          incarnation: INCARNATION,
+        }),
+      );
+    });
+    expect(chat.commands.map(({ type }) => type)).toEqual([
+      "open_chat",
+      "user_message_versioned",
+    ]);
+    expect(chat.userCommand()?.settings).toEqual({ revision: R1 });
+    await chat.accept();
   });
 
   test("a typed settings conflict is a definite rejection and never triggers legacy fallback", async () => {
@@ -769,7 +789,7 @@ describe("ordinary composer Send", () => {
         seq: "0",
         engine_instance_id: engineInstanceId,
         settings_revision: R0,
-        admission_window: WINDOW,
+
         versioned_send_supported: true,
         thread: {
           id: chat.chatId,
@@ -876,7 +896,9 @@ describe("ordinary composer Send", () => {
       selectThreadImagesById(chat.store.getState(), chat.chatId),
     ).toHaveLength(1);
     await chat.accept();
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
     expect(chat.commands).toHaveLength(2);
   });
 
@@ -901,7 +923,7 @@ describe("ordinary composer Send", () => {
     expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
   });
 
-  test("reports a correlated asynchronous engine rejection even after HTTP admission", async () => {
+  test("shows an authoritative rejection even after HTTP admission", async () => {
     const chat = setup();
     await act(async () => {
       await Promise.resolve();
@@ -914,24 +936,43 @@ describe("ordinary composer Send", () => {
       seq: "1",
       accepted: false,
       client_request_id: chat.requestId(),
-      result: { error: "User prompt hook denied this send." },
+      result: {
+        code: "settings_conflict",
+        phase: "before_append",
+        reason: "scope_changed",
+      },
     });
-    expect(screen.getByText("Message not sent")).toBeVisible();
+    expect(screen.getByText("scope_changed")).toBeVisible();
+    act(() =>
+      chat.store.dispatch(
+        observeSubmissionReceipt({
+          chatId: chat.chatId,
+          incarnation: INCARNATION,
+          sequence: 1,
+          receipt: {
+            requestId: chat.requestId(),
+            state: "rejected",
+            reason: "scope_changed",
+          },
+        }),
+      ),
+    );
     expect(
-      screen.getByText("User prompt hook denied this send."),
+      screen.getByText("The engine rejected this submission."),
     ).toBeVisible();
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(screen.getByText("scope_changed")).toBeVisible();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
   });
 
-  test("hands off to the authoritative queue and does not treat a different-ID merge as delivery", async () => {
+  test("hands off to the authoritative queue and never restarts the pending timer", async () => {
     vi.useFakeTimers();
     const chat = setup();
     await act(async () => {
       await Promise.resolve();
       chat.send();
     });
-    await chat.accept();
     chat.addUserMessage("1", "older-client-id", "Older prompt");
+    expect(screen.getByText(TEXT)).toBeVisible();
     chat.event({
       type: "queue_updated",
       chat_id: chat.chatId,
@@ -957,7 +998,9 @@ describe("ordinary composer Send", () => {
       queue_size: 0,
       queued_items: [],
     });
-    expect(screen.getByText(/Queued — not yet saved/)).toBeVisible();
+    expect(
+      screen.queryByRole("list", { name: "Pending message submissions" }),
+    ).not.toBeInTheDocument();
     const merged = {
       message_id: "server-message-1",
       client_message_id: "older-client-id",
@@ -974,8 +1017,10 @@ describe("ordinary composer Send", () => {
     act(() => {
       vi.advanceTimersByTime(CONFIRMATION_WAIT_MS);
     });
-    expect(screen.getByText(/Delivery not confirmed/)).toBeVisible();
-    expect(screen.getByText(TEXT)).toBeVisible();
+    expect(
+      screen.queryByText(/Delivery not confirmed/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
     expect(
       chat.commands.filter(
         (command) => command.type === "user_message_versioned",

@@ -154,16 +154,14 @@ impl ProxyChatClient {
     pub(crate) async fn open_chat(
         &self,
         chat_id: &str,
-    ) -> Result<(serde_json::Value, String), ChatClientError> {
+    ) -> Result<serde_json::Value, ChatClientError> {
         let response = self.send_command_json(
             chat_id,
             json!({"type": "open_chat", "client_request_id": uuid::Uuid::new_v4().to_string()}),
         ).await?;
         let revision = response.get("settings_revision").filter(|revision| !revision.is_null()).cloned()
             .ok_or_else(|| ChatClientError::Json("open_chat response has no settings_revision".into()))?;
-        let window = response.get("admission_window").and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ChatClientError::Json("open_chat response has no admission_window".into()))?;
-        Ok((revision, window.to_owned()))
+        Ok(revision)
     }
 
     pub async fn subscribe(&self, chat_id: &str) -> Result<ChatEventStream, ChatClientError> {
@@ -715,8 +713,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let revision =
             serde_json::to_value(SettingsRevision::initial(SettingsIncarnation::fresh())).unwrap();
-        let window = "12345678123442348223123456789abc.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let opened = json!({"status": "existing", "settings_revision": revision, "admission_window": window}).to_string();
+        let opened = json!({"status": "existing", "settings_revision": revision}).to_string();
         let server = tokio::spawn(async move {
             let open = capture_command(&listener, &opened).await;
             let send = capture_command(&listener, r#"{"status":"queued"}"#).await;
@@ -725,14 +722,14 @@ mod tests {
         let client =
             ProxyChatClient::new(format!("http://127.0.0.1:{port}"), "p".to_string(), None)
                 .unwrap();
-        let (current, admission_window) = client.open_chat("chat").await.unwrap();
-        assert_eq!(admission_window, window);
+        let current = client.open_chat("chat").await.unwrap();
         assert_eq!(current, revision);
         let patch = json!({"mode": "agent", "tool_use": "agent"});
+        let send_id = uuid::Uuid::new_v4().to_string();
         client
             .send_user_message(
                 "chat",
-                format!("{admission_window}.run-send"),
+                send_id.clone(),
                 "hello",
                 current,
                 Some(patch.clone()),
@@ -745,7 +742,7 @@ mod tests {
         let refact_chat_api::VersionedCommand::UserMessageVersioned(send) = command else {
             panic!("the CLI must send user_message_versioned");
         };
-        assert_eq!(send.client_request_id, format!("{window}.run-send"));
+        assert_eq!(send.client_request_id, send_id);
         assert_eq!(send.content, json!("hello"));
         let refact_chat_api::SendSettings::Pending(pending) = send.settings else {
             panic!("the CLI settings patch must travel with the Send");

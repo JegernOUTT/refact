@@ -195,6 +195,7 @@ pub(crate) fn validate_project_key(key: &TopicKey, expected: &str) -> Result<(),
         | ChatThread
         | ChatSettings
         | ChatSubmission
+        | ChatPersistence
         | ChatSkills
         | HistoryList
         | ChatActivity

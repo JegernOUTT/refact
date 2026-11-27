@@ -2109,7 +2109,7 @@ async fn handle_browser_context_decision(
             );
             return QueueCommandOutcome::Continue;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, true).await;
         if let Err(reason) = verified {
             session.settings.get_mut().unwrap().take_preparing(request_id);
             pin.reject(&mut session, reason, "before_append");
@@ -2179,7 +2179,7 @@ async fn handle_browser_context_decision(
             );
             return QueueCommandOutcome::Continue;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, true).await;
         if let Err(reason) = verified {
             pin.reject(&mut session, reason, "before_append");
             reject_guard(
@@ -2349,9 +2349,12 @@ async fn handle_user_message(
             );
             return QueueCommandOutcome::Continue;
         };
-        pin.settings.compression_cap = session.compression_cap_fence();
+        let is_companion = crate::buddy::companion::is_companion(&session.thread);
+        if is_companion {
+            pin.settings.compression_cap = session.compression_cap_fence();
+        }
         let (mut session, verified) =
-            verify_session_locked(&context.app, &context.session_arc, session, &pin).await;
+            verify_session_locked(&context.app, &context.session_arc, session, &pin, is_companion).await;
         if let Err(reason) = verified {
             crate::chat::app_context::release(&session.chat_id, &context.request_id);
             pin.reject(&mut session, reason, "before_append");
@@ -2362,7 +2365,7 @@ async fn handle_user_message(
             .get_mut()
             .unwrap()
             .begin_preparation(&context.request_id, pin);
-        crate::buddy::companion::is_companion(&session.thread)
+        is_companion
     };
     let chat_id = context.session_arc.lock().await.chat_id.clone();
     if is_companion {
@@ -2424,7 +2427,7 @@ async fn handle_user_message(
                 reject_guard(&mut session, &context.request_id, "Send was not admitted by the engine".into());
                 return QueueCommandOutcome::Continue;
             };
-            let (mut session, verified) = verify_session_locked(&context.app, &context.session_arc, session, &pin).await;
+            let (mut session, verified) = verify_session_locked(&context.app, &context.session_arc, session, &pin, true).await;
             if !companion_unchanged(&session) {
                 reject_guard(&mut session, &context.request_id, "Companion changed while preparing the question; retry".into());
                 return QueueCommandOutcome::Continue;
@@ -2514,6 +2517,23 @@ async fn prepare_user_message(
 ) -> Option<(PreparedUserMessage, Option<BrowserPreparation>)> {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
+    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0).await;
+    let caps = match caps {
+        Ok(caps) => {
+            let cache = app.gcx.caps_state.read().await;
+            let stamp = app.gcx.caps_config_probe.lock().unwrap();
+            match (&cache.caps, &*stamp) {
+                (Some(current), Some(stamp)) if Arc::ptr_eq(current, &caps) => {
+                    Ok((caps, stamp.generation))
+                }
+                _ => Err(crate::custom_error::ScratchError::new(
+                    hyper::StatusCode::SERVICE_UNAVAILABLE,
+                    "Model configuration changed while resolving capabilities; retry shortly".into(),
+                )),
+            }
+        }
+        Err(error) => Err(error),
+    };
     let (pin, project, worktree, execution, trajectory_version) = {
         let mut session = session_arc.lock().await;
         let Some(pin) = session
@@ -2525,6 +2545,16 @@ async fn prepare_user_message(
         else {
             return None;
         };
+        let (mut session, verified) =
+            verify_session_locked(&app, &session_arc, session, &pin, false).await;
+        if let Err(reason) = verified {
+            pin.reject(&mut session, reason, "before_context");
+            return None;
+        }
+        let settings = session.settings.get_mut().unwrap();
+        let mut pin = settings.take_preparing(&context.request_id)?;
+        pin.refresh_before_preparation(&session, caps);
+        session.settings.get_mut().unwrap().begin_preparation(&context.request_id, pin.clone());
         (
             pin,
             session.work_project_root.clone(),
@@ -2624,10 +2654,9 @@ async fn prepare_user_message(
             {
                 return Err(PromptHookCheck::Stale);
             }
-            pin.verify_settings(app, &current).map_err(|reason| match reason {
-                SETTINGS_BUSY => PromptHookCheck::Busy,
-                reason => PromptHookCheck::Settings(reason),
-            })?;
+            if !crate::chat::handlers::instant_settings::admission_scope_open(&current) {
+                return Err(PromptHookCheck::Stale);
+            }
             Ok((current, sessions))
         },
     )
@@ -2686,7 +2715,7 @@ async fn prepare_user_message(
 
     {
         let session = session_arc.lock().await;
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
         if let Err(reason) = verified {
             pin.reject(&mut session, reason, "before_context");
             return None;
@@ -2944,7 +2973,7 @@ async fn park_browser_decision(
                 .preparing_pin(request_id)
                 .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
     };
-    let (mut session, verified) = verify_session_locked(app, session_arc, session, pin).await;
+    let (mut session, verified) = verify_session_locked(app, session_arc, session, pin, true).await;
     let verify = owns_preparation(&session).then_some(verified);
     let live = app.chat.sessions.try_read().ok();
     let still_owns = live.as_ref().is_some_and(|live| {
@@ -3046,7 +3075,7 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             );
             return false;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
         if let Err(reason) = verified {
             session
                 .settings
@@ -3102,7 +3131,8 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             .settings
             .get_mut()
             .unwrap()
-            .take_preparing(request_id)
+            .preparing_pin(request_id)
+            .cloned()
         else {
             crate::chat::app_context::release(&session.chat_id, request_id);
             reject_guard(
@@ -3112,12 +3142,16 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             );
             return false;
         };
-        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin, false).await;
         if let Err(reason) = verified {
             crate::chat::app_context::release(&session.chat_id, request_id);
             pin.reject(&mut session, reason, "before_append");
             return false;
         }
+        let Some(pin) = session.settings.get_mut().unwrap().take_preparing(request_id) else {
+            crate::chat::app_context::release(&session.chat_id, request_id);
+            return false;
+        };
         attention_questions = pending_attention_questions(&app, &session);
         session.cancel_pending_questions();
         if session.runtime.recovery.is_some() {
@@ -3138,12 +3172,15 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             thread: session.thread.clone(),
             content: parsed_content.clone(),
         });
+        let model_available = pin.caps_error.is_none();
         session.attach_send_dispatch(pin);
         crate::chat::app_context::commit(&session.chat_id, request_id);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
         if session.messages.iter().filter(|m| m.role == "user").count() == 1 {
-            trajectories::start_live_title(&app, &session_arc, &session);
+            if model_available {
+                trajectories::start_live_title(&app, &session_arc, &session);
+            }
             let chat_id = session.chat_id.clone();
             let first_user_text_preview = parsed_content
                 .content_text_only()
