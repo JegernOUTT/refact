@@ -5,7 +5,6 @@ import type {
 import styles from "./TurnProgress.module.css";
 
 const terminalLabels: Partial<Record<TurnProgressStage, string>> = {
-  failed: "The request failed.",
   cancelled: "The request was cancelled.",
   blocked: "The request was blocked.",
 };
