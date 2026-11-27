@@ -6406,6 +6406,7 @@ async fn external_reload_transition(
     session_arc: &Arc<AMutex<ChatSession>>,
     expected_pending: Option<&ExternalReloadPending>,
     pending: Option<ExternalReloadPending>,
+    loaded_backing: Option<(&TrajectorySourceIdentity, super::persistence::FilePin)>,
 ) -> Option<(
     super::worktree_lifecycle::AttachmentTransitionGuard,
     ThreadParams,
@@ -6416,6 +6417,12 @@ async fn external_reload_transition(
     if expected_pending
         .is_some_and(|expected| session.external_reload_pending.as_ref() != Some(expected))
     {
+        return None;
+    }
+    if loaded_backing.is_some_and(|(source, pin)| {
+        let clear_pending = if transition.is_ok() { expected_pending } else { None };
+        ignore_own_trajectory_update(&mut session, source, pin, clear_pending)
+    }) {
         return None;
     }
     match transition {
@@ -6434,6 +6441,28 @@ async fn external_reload_transition(
             None
         }
     }
+}
+
+fn ignore_own_trajectory_update(
+    session: &mut ChatSession,
+    loaded_source: &TrajectorySourceIdentity,
+    pin: super::persistence::FilePin,
+    expected_pending: Option<&ExternalReloadPending>,
+) -> bool {
+    if !loaded_source.matches_session(session)
+        || !session
+            .persistence_source
+            .as_ref()
+            .is_some_and(|writer| writer.matches_backing(pin))
+    {
+        return false;
+    }
+    if matches!(expected_pending, Some(ExternalReloadPending::Update { source }) if source == loaded_source)
+        && session.external_reload_pending.as_ref() == expected_pending
+    {
+        session.external_reload_pending = None;
+    }
+    true
 }
 
 fn external_reload_preserves_attachment(
@@ -6629,6 +6658,7 @@ pub async fn refresh_session_from_trajectory_if_stale(
         &session_arc,
         None,
         Some(ExternalReloadPending::update(pending_source)),
+        None,
     )
     .await
     else {
@@ -6716,6 +6746,7 @@ async fn apply_loaded_external_update_with_repair(
         pending_if_not_reloadable
             .clone()
             .or_else(|| expected_pending.clone()),
+        Some((&loaded_source, loaded.source_pin)),
     )
     .await
     else {
@@ -6734,8 +6765,8 @@ async fn apply_loaded_external_update_with_repair(
     let mut skipped_source_mismatch = false;
     let repaired_version = {
         let mut session = session_arc.lock().await;
-        if let Some(expected) = expected_pending {
-            if session.external_reload_pending != Some(expected) {
+        if let Some(expected) = expected_pending.as_ref() {
+            if session.external_reload_pending.as_ref() != Some(expected) {
                 return false;
             }
         }
@@ -6745,7 +6776,12 @@ async fn apply_loaded_external_update_with_repair(
         } else if is_active_buddy_session(&session) {
             skipped_active_buddy = true;
             None
-        } else if session.persistence_source.as_ref().is_some_and(|source| source.matches_backing(loaded.source_pin)) {
+        } else if ignore_own_trajectory_update(
+            &mut session,
+            &loaded_source,
+            loaded.source_pin,
+            expected_pending.as_ref(),
+        ) {
             return false;
         } else if !can_apply_external_reload(&session)
             || super::worktree_lifecycle::check_unchanged_attachment(&session, &before).is_err()
@@ -7023,6 +7059,7 @@ async fn apply_external_delete_with_revalidation(
         &session_arc,
         expected_pending.as_ref(),
         Some(ExternalReloadPending::delete(pending_source)),
+        None,
     )
     .await
     else {
@@ -7085,6 +7122,21 @@ pub async fn check_external_reload_pending(
     gcx: Arc<GlobalContext>,
     session_arc: Arc<AMutex<ChatSession>>,
 ) {
+    drain_external_reload_pending(gcx, session_arc, false).await;
+}
+
+pub(super) async fn reconcile_own_pending_update(
+    gcx: Arc<GlobalContext>,
+    session_arc: Arc<AMutex<ChatSession>>,
+) {
+    drain_external_reload_pending(gcx, session_arc, true).await;
+}
+
+async fn drain_external_reload_pending(
+    gcx: Arc<GlobalContext>,
+    session_arc: Arc<AMutex<ChatSession>>,
+    own_update_only: bool,
+) {
     let (chat_id, pending) = {
         let mut session = session_arc.lock().await;
         if is_active_buddy_session(&session) {
@@ -7095,6 +7147,13 @@ pub async fn check_external_reload_pending(
         } else {
             None
         };
+        if own_update_only
+            && (session.closed
+                || session.persistence_source.is_none()
+                || !matches!(pending.as_ref(), Some(ExternalReloadPending::Update { source }) if source.matches_session(&session)))
+        {
+            return;
+        }
         if let Some(pending) = pending.as_ref() {
             if !pending_reload_source_matches_session(pending, &session) {
                 warn!(
@@ -7129,6 +7188,22 @@ pub async fn check_external_reload_pending(
                 load_generic_trajectory_for_chat_matching_source(gcx.clone(), &chat_id, &source)
                     .await
             {
+                if own_update_only {
+                    let Ok(_transition) = super::worktree_lifecycle::try_transition_lock(&session_arc)
+                    else {
+                        return;
+                    };
+                    let mut session = session_arc.lock().await;
+                    if !session.closed && can_apply_external_reload(&session) {
+                        ignore_own_trajectory_update(
+                            &mut session,
+                            &TrajectorySourceIdentity::from_session_parts(&loaded.thread),
+                            loaded.source_pin,
+                            Some(&expected_pending),
+                        );
+                    }
+                    return;
+                }
                 apply_loaded_external_update_with_repair(
                     gcx.clone(),
                     session_arc.clone(),
@@ -7139,7 +7214,7 @@ pub async fn check_external_reload_pending(
                     &format!("Applying pending external reload for {}", chat_id),
                 )
                 .await;
-            } else {
+            } else if !own_update_only {
                 let mut session = session_arc.lock().await;
                 if can_apply_external_reload(&session)
                     && session.external_reload_pending == Some(expected_pending)

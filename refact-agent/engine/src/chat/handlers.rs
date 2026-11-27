@@ -1938,10 +1938,16 @@ async fn admit_send(
     let session_arc =
         get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
     use super::session_runtime::SessionOpenError;
-    let owner_scope = {
+    let (owner_scope, reconcile_pending) = {
         let session = session_arc.lock().await;
-        send_owner_scope(&session)
+        let reconcile_pending = session.external_reload_pending.is_some()
+            && repeated_send(&session, &request_id, &digest).is_none();
+        (send_owner_scope(&session), reconcile_pending)
     };
+    if reconcile_pending {
+        super::trajectories::reconcile_own_pending_update(app.gcx.clone(), session_arc.clone())
+            .await;
+    }
     let send_settings = match (&send.settings, mutation.as_ref()) {
         (refact_chat_api::SendSettings::Revision(revision), _) => {
             SendSettings::Revision(revision.revision)
