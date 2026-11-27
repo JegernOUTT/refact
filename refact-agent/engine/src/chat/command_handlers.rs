@@ -3361,12 +3361,31 @@ mod legacy_planner_use_tests {
     }
 
     #[tokio::test]
-    async fn actual_planner_send_without_eligible_saved_record_keeps_refusal() {
+    async fn ownerless_planner_send_can_chat_but_cannot_mutate_or_pursue_task_goal() {
+        use crate::tasks::goal::{
+            hydrate_session_task_goal, hydrate_session_task_goal_for_mutation,
+            hydrate_session_task_goal_for_pursuit,
+        };
+
         let (_temp, app, task, dir) = fixture().await;
         let opener = uuid::Uuid::new_v4().to_string();
         store(&dir, &task, &opener, "not-a-persisted-date", json!({})).await;
         let context = open(&app, &opener).await;
         send(&context).await;
+        hydrate_session_task_goal(app.gcx.clone(), &context.session_arc)
+            .await
+            .expect("normal chat generation should not require ownership");
+        assert!(
+            !hydrate_session_task_goal_for_pursuit(app.gcx.clone(), &context.session_arc)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            hydrate_session_task_goal_for_mutation(app.gcx.clone(), &context.session_arc)
+                .await
+                .unwrap_err(),
+            "task board has no owner; claim ownership first"
+        );
         let board = storage::load_board(app.gcx.clone(), &task).await.unwrap();
         assert_eq!(board.owner_chat_id, None);
         assert!(board

@@ -597,16 +597,14 @@ async fn hydrate_session_task_goal_once(
     let task_id = &epoch.task_meta.task_id;
     let (_, guard) = super::storage::locked_task_dir(gcx.clone(), task_id).await?;
     let board = super::storage::load_board_locked(gcx.clone(), task_id, &guard).await?;
-    if board
-        .owner_chat_id
-        .as_deref()
-        .is_some_and(|owner| owner != epoch.chat_id)
-    {
-        return Ok(Hydration::ReadOnly(planner_owner_error(
-            board.owner_chat_id.as_deref().unwrap(),
-        )));
+    if let Err(error) = board.require_owner(&epoch.chat_id) {
+        let error = board
+            .owner_chat_id
+            .as_deref()
+            .map(planner_owner_error)
+            .unwrap_or(error);
+        return Ok(Hydration::ReadOnly(error));
     }
-    board.require_owner(&epoch.chat_id)?;
     epoch.validate_task_domain(&gcx, &guard).await?;
     if epoch.partial_write.is_some() {
         return Ok(Hydration::Persist);
