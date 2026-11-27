@@ -91,6 +91,7 @@ import {
   selectIsWaitingById,
   selectThreadImagesById,
   selectThreadModeById,
+  selectTurnProgressById,
   selectManualPreviewItemsById,
   removeManualPreviewItem,
   setThreadMode,
@@ -100,6 +101,7 @@ import {
   useThreadId,
   selectIsInterruptedById,
 } from "../../features/Chat/Thread";
+import type { TurnProgressStage } from "../../services/refact/chatSubscription";
 import { useReportErrorMutation } from "../../services/refact/buddy";
 
 import { useUsageCounter } from "../UsageCounter/useUsageCounter";
@@ -129,6 +131,16 @@ const ComposerHelp: React.FC<ComposerHelpProps> = ({ children }) => (
 );
 
 export type SendPolicy = "immediate" | "after_flow";
+
+const busyLabels: Partial<Record<TurnProgressStage, string>> = {
+  queued: "Message accepted — waiting to start…",
+  preparing: "Preparing the request…",
+  explicit_context: "Gathering requested context…",
+  automatic_enrichment: "Looking up related context…",
+  privacy: "Checking privacy settings…",
+  hooks: "Running pre-request checks…",
+  provider: "Waiting for the model to respond…",
+};
 
 export type ChatFormProps = {
   onSubmit: (str: string, sendPolicy?: SendPolicy) => void;
@@ -191,6 +203,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const isCompanionChat = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
   );
+  const busyLabel = useAppSelector((state) => {
+    if (isCompanionChat || activity !== "working") return undefined;
+    const progress = selectTurnProgressById(state, chatId);
+    return progress ? busyLabels[progress.stage] : undefined;
+  });
   const discoveryIncomplete =
     !isCompanionChat && caps.currentModelDiscoveryPending;
   const { preselectModel, setCapModel } = caps;
@@ -759,7 +776,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       : commands.completions.length > 0
         ? ""
         : activity === "working"
-          ? "Agent is working… type to queue a message"
+          ? `${busyLabel ?? "Agent is working…"} type to queue a message`
           : "Type @ or / for commands";
   const placeholderOverlay =
     !isVoiceActive &&

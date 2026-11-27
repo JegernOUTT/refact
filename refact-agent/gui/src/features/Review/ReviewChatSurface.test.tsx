@@ -29,7 +29,10 @@ import {
   type BusFrame,
   type TopicKey,
 } from "../../services/refact/eventBus/protocol";
-import { startEventBus } from "../../services/refact/eventBus/store";
+import {
+  requestBusTopicReset,
+  startEventBus,
+} from "../../services/refact/eventBus/store";
 import { updateConfig } from "../Config/configSlice";
 import { ReviewChatSurface } from "./ReviewChatSurface";
 import { groupReviewFiles, reviewFiles } from "./model";
@@ -77,6 +80,24 @@ function ChatProbe() {
 }
 
 type Activity = Record<string, unknown>;
+
+const chatReviewTopic = (variant: "chat" | "stack") => ({
+  topic: "review.status" as const,
+  resource_id: "chat-1",
+  variant,
+});
+
+const chatReviewKey = (variant: "chat" | "stack") => {
+  const { topic, ...selectors } = chatReviewTopic(variant);
+  return topicKeyId({
+    topic,
+    scope: {
+      kind: "project",
+      project_id: "project-review-fixture",
+      ...selectors,
+    },
+  });
+};
 
 function serveReview(state: {
   review: Review | null;
@@ -1117,16 +1138,22 @@ describe("ReviewChatSurface", () => {
       "chat-1",
       ({ scope }) => scope.kind === "project" && scope.variant === "stack",
     );
-    const retryStack = await screen.findByRole("button", {
-      name: "Retry stack",
+    await waitFor(() => {
+      expect(
+        store.getState().eventBus.byKey[chatReviewKey("stack")]?.error?.code,
+      ).toBe("revoked");
+      expect(
+        screen.queryByRole("region", { name: "Review canvas" }),
+      ).not.toBeInTheDocument();
     });
-    expect(
-      screen.queryByRole("region", { name: "Review canvas" }),
-    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("combobox", { name: "Browse stack branch" }),
     ).not.toBeInTheDocument();
-    fireEvent.click(retryStack);
+    expect(screen.queryByText(/Stack unavailable.*revoked/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry stack" })).toBeNull();
+    act(() => {
+      store.dispatch(requestBusTopicReset(chatReviewTopic("stack")));
+    });
     await waitFor(() => {
       expect(canvas()).toHaveAttribute("data-read-only", "false");
       expect(refresh()).toBeEnabled();
@@ -1136,7 +1163,13 @@ describe("ReviewChatSurface", () => {
       "chat-1",
       ({ scope }) => scope.kind === "project" && scope.variant === "chat",
     );
-    await screen.findByText(/Review unavailable.*revoked/);
+    await waitFor(() =>
+      expect(
+        store.getState().eventBus.byKey[chatReviewKey("chat")]?.error?.code,
+      ).toBe("revoked"),
+    );
+    expect(screen.queryByText(/Review unavailable.*revoked/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(canvas()).toBe(branchCanvas);
     expect(canvas()).toHaveAttribute("data-read-only", "false");
     expect(
@@ -1236,9 +1269,12 @@ describe("ReviewChatSurface", () => {
             "chat-1",
             ({ scope }) => scope.kind === "project" && scope.variant === "chat",
           );
-          const retry = await screen.findByRole("button", { name: "Retry" });
-          expect(screen.queryByLabelText(/^Head/)).not.toBeInTheDocument();
-          await user.click(retry);
+          await waitFor(() =>
+            expect(screen.queryByLabelText(/^Head/)).not.toBeInTheDocument(),
+          );
+          act(() => {
+            store.dispatch(requestBusTopicReset(chatReviewTopic("chat")));
+          });
         } else {
           feed.disconnect();
           await waitFor(() =>
@@ -1307,18 +1343,8 @@ describe("ReviewChatSurface", () => {
           <ChatProbe />
         </ReviewChatSurface>,
       );
-      const key = (variant: "chat" | "stack") =>
-        topicKeyId({
-          topic: "review.status",
-          scope: {
-            kind: "project",
-            project_id: "project-review-fixture",
-            resource_id: "chat-1",
-            variant,
-          },
-        });
-      const chatKey = key("chat");
-      const stackKey = key("stack");
+      const chatKey = chatReviewKey("chat");
+      const stackKey = chatReviewKey("stack");
       try {
         await user.click(
           await screen.findByRole("radio", { name: /^Changes/ }),
@@ -1370,13 +1396,14 @@ describe("ReviewChatSurface", () => {
             ({ scope }) =>
               scope.kind === "project" && scope.variant === "stack",
           );
-          await screen.findByRole("button", { name: "Retry stack" });
-          expect(store.getState().eventBus.byKey[stackKey]?.error?.code).toBe(
-            "revoked",
-          );
-          expect(
-            screen.queryByRole("region", { name: "Review canvas" }),
-          ).toBeNull();
+          await waitFor(() => {
+            expect(store.getState().eventBus.byKey[stackKey]?.error?.code).toBe(
+              "revoked",
+            );
+            expect(
+              screen.queryByRole("region", { name: "Review canvas" }),
+            ).toBeNull();
+          });
           releaseFresh();
           await waitFor(() =>
             expect(

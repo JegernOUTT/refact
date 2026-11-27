@@ -111,8 +111,16 @@ export function ReviewChatSurface({
     stackQuery.isFetching ||
     (stack === null && stackQuery.data !== null);
   const hasWorkspace = !targetBlocked && (review !== null || stack !== null);
+  const reviewError = reviewQuery.error;
+  const stackError = stackQuery.error;
+  const showReviewError =
+    reviewError !== undefined &&
+    !("code" in reviewError && reviewError.code === "revoked");
+  const showStackError =
+    stackError !== undefined &&
+    !("code" in stackError && stackError.code === "revoked");
   const hasError =
-    targetBlocked || (ready && (reviewQuery.isError || stackQuery.isError));
+    targetBlocked || (ready && (showReviewError || showStackError));
   const refreshingWorkspace =
     stackQuery.isFetching || (stack === null && reviewQuery.isFetching);
   const narrow = containerWidth > 0 && containerWidth <= 680;
@@ -210,10 +218,10 @@ export function ReviewChatSurface({
                 chat view to establish a new connection.
               </p>
             )}
-            {!targetBlocked && reviewQuery.error && (
+            {!targetBlocked && showReviewError && (
               <div className={styles.notice} role="alert">
                 <span className={styles.grow}>
-                  Review unavailable: {reviewErrorMessage(reviewQuery.error)}.
+                  Review unavailable: {reviewErrorMessage(reviewError)}.
                 </span>
                 <Button
                   type="button"
@@ -226,10 +234,10 @@ export function ReviewChatSurface({
                 </Button>
               </div>
             )}
-            {!targetBlocked && stackQuery.error && (
+            {!targetBlocked && showStackError && (
               <div className={styles.notice} role="alert">
                 <span className={styles.grow}>
-                  Stack unavailable: {reviewErrorMessage(stackQuery.error)}.
+                  Stack unavailable: {reviewErrorMessage(stackError)}.
                 </span>
                 <Button
                   type="button"
