@@ -14,6 +14,7 @@ import { encodeVariant } from "../../../../services/refact/eventBus/variant";
 import {
   variantParams,
   workspaceBusFixture,
+  workspaceBusUnavailable,
 } from "../../FilesPanel/workspaceBusFixture";
 import { selectGitDiffViewerPrefs } from "../gitPanelSlice";
 import { GitDiffViewer } from "./GitDiffViewer";
@@ -46,12 +47,14 @@ function serveFiles(
     GitFileResponse | { status: number; body: Record<string, string> }
   >,
   calls: string[] = [],
+  beforeRead?: (key: FileKey) => Promise<void> | undefined,
 ) {
   server.use(
-    http.get("*/v1/git/file", ({ request }) => {
+    http.get("*/v1/git/file", async ({ request }) => {
       const params = new URL(request.url).searchParams;
       const key = `${params.get("rev")}@${params.get("path")}` as FileKey;
       calls.push(key);
+      await beforeRead?.(key);
       const entry = files[key] as
         | GitFileResponse
         | { status: number; body: Record<string, string> }
@@ -80,6 +83,13 @@ const modified: GitDiffDescriptor = {
   kind: "working",
 };
 
+const diffVariant = encodeVariant("diff", {
+  root: modified.root,
+  paths: [modified.path],
+  staged: false,
+  against_head: false,
+});
+
 function diffSnapshot(
   root: string,
   path: string,
@@ -98,11 +108,14 @@ function diffSnapshot(
 }
 
 let bus: ReturnType<typeof workspaceBusFixture>;
+let publishDiffSnapshot: boolean;
 
 beforeEach(() => {
+  publishDiffSnapshot = true;
   bus = workspaceBusFixture(({ topic, scope }) => {
     const { kind, params } = variantParams(scope.variant);
-    if (topic !== "workspace.git" || kind !== "diff") return undefined;
+    if (!publishDiffSnapshot || topic !== "workspace.git" || kind !== "diff")
+      return undefined;
     const root = params.get("root");
     const paths = params.getAll("paths");
     if (root && paths.length === 1) return diffSnapshot(root, paths[0]);
@@ -144,6 +157,47 @@ afterEach(() => {
 });
 
 describe("GitDiffViewer", () => {
+  test("opens both revisions without waiting for the Git diff projection", async () => {
+    publishDiffSnapshot = false;
+    const calls = serveFiles({
+      "HEAD@src/app.ts": file("HEAD", "src/app.ts", "before();\n"),
+      "WORKTREE@src/app.ts": file("WORKTREE", "src/app.ts", "after();\n"),
+    });
+    const { user } = render(<GitDiffViewer descriptor={modified} />);
+
+    expect(
+      await screen.findByRole("textbox", {
+        name: "HEAD version of src/app.ts",
+      }),
+    ).toHaveTextContent("before();");
+    expect(
+      screen.getByRole("textbox", {
+        name: "Working tree version of src/app.ts",
+      }),
+    ).toHaveTextContent("after();");
+    expect([...calls].sort()).toEqual([
+      "HEAD@src/app.ts",
+      "WORKTREE@src/app.ts",
+    ]);
+
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect([...calls].sort()).toEqual([
+        "HEAD@src/app.ts",
+        "HEAD@src/app.ts",
+        "WORKTREE@src/app.ts",
+        "WORKTREE@src/app.ts",
+      ]),
+    );
+    await user.click(screen.getByRole("radio", { name: "Unified" }));
+    expect(
+      screen.getByRole("textbox", {
+        name: "Working tree version of src/app.ts",
+      }),
+    ).toHaveTextContent("after();");
+    expect(screen.getByText("1 difference")).toBeInTheDocument();
+  });
+
   test("renders a side-by-side diff with labelled panes and a difference count", async () => {
     serveFiles({
       "HEAD@src/app.ts": file("HEAD", "src/app.ts", "const a = 1;\nkeep();\n"),
@@ -291,6 +345,28 @@ describe("GitDiffViewer", () => {
     );
   });
 
+  test("keeps the diff visible and explains when live updates fail", async () => {
+    publishDiffSnapshot = false;
+    serveFiles({
+      "HEAD@src/app.ts": file("HEAD", "src/app.ts", "before();\n"),
+      "WORKTREE@src/app.ts": file("WORKTREE", "src/app.ts", "after();\n"),
+    });
+    render(<GitDiffViewer descriptor={modified} />);
+    await waitFor(() => {
+      expect(
+        bus.controls.flatMap(({ replace }) => replace ?? []),
+      ).toContainEqual(expect.objectContaining({ topic: "workspace.git" }));
+    });
+    act(() => bus.push("workspace.git", diffVariant, workspaceBusUnavailable));
+
+    expect(
+      await screen.findByText(/Live updates unavailable/),
+    ).toHaveTextContent("Use Refresh to reload the diff.");
+    expect(
+      screen.getByRole("textbox", { name: "HEAD version of src/app.ts" }),
+    ).toHaveTextContent("before();");
+  });
+
   test("labels commit sides with short oids and renames", async () => {
     const commit = { oid: "c0ffee1234567890", short_oid: "c0ffee1" };
     serveFiles({
@@ -322,28 +398,32 @@ describe("GitDiffViewer", () => {
   });
 
   test("refetches only the side whose file identity changed outside the app", async () => {
-    const calls = serveFiles({
+    publishDiffSnapshot = false;
+    let releaseFirstRefresh: (() => void) | undefined;
+    const firstRefresh = new Promise<void>((resolve) => {
+      releaseFirstRefresh = () => resolve();
+    });
+    const files = {
       "HEAD@src/app.ts": file("HEAD", "src/app.ts", "old\n"),
       "WORKTREE@src/app.ts": file("WORKTREE", "src/app.ts", "new\n"),
-    });
+    };
+    let holdReads = false;
+    const calls = serveFiles(files, [], () =>
+      holdReads ? firstRefresh : undefined,
+    );
+    const textbox = { name: "HEAD version of src/app.ts" };
     render(<GitDiffViewer descriptor={modified} />);
-    await screen.findByRole("textbox", { name: "HEAD version of src/app.ts" });
+    const originalPane = await screen.findByRole("textbox", textbox);
     const fetches = (side: string) =>
       calls.filter((key) => key === `${side}@src/app.ts`).length;
     expect(fetches("HEAD")).toBe(1);
     expect(fetches("WORKTREE")).toBe(1);
 
-    const variant = encodeVariant("diff", {
-      root: modified.root,
-      paths: [modified.path],
-      staged: false,
-      against_head: false,
-    });
     const update = async (head: string, worktree: string) => {
       await act(() => {
         bus.push(
           "workspace.git",
-          variant,
+          diffVariant,
           diffSnapshot(modified.root, modified.path, {
             head,
             index: "index-1",
@@ -354,16 +434,35 @@ describe("GitDiffViewer", () => {
       });
     };
 
+    holdReads = true;
+    files["HEAD@src/app.ts"] = file("HEAD", "src/app.ts", "updated-head\n");
+    try {
+      await update("head-1", "worktree-1");
+      await waitFor(() => {
+        expect(fetches("HEAD")).toBe(2);
+        expect(fetches("WORKTREE")).toBe(2);
+      });
+      expect(screen.getByRole("textbox", textbox)).toBe(originalPane);
+      expect(originalPane).toHaveTextContent("old");
+    } finally {
+      releaseFirstRefresh?.();
+    }
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", textbox)).toHaveTextContent(
+        "updated-head",
+      ),
+    );
+
     await update("head-1", "worktree-1");
-    expect(fetches("HEAD")).toBe(1);
-    expect(fetches("WORKTREE")).toBe(1);
+    expect(fetches("HEAD")).toBe(2);
+    expect(fetches("WORKTREE")).toBe(2);
 
     await update("head-2", "worktree-1");
-    await waitFor(() => expect(fetches("HEAD")).toBe(2));
-    expect(fetches("WORKTREE")).toBe(1);
+    await waitFor(() => expect(fetches("HEAD")).toBe(3));
+    expect(fetches("WORKTREE")).toBe(2);
 
     await update("head-2", "worktree-2");
-    await waitFor(() => expect(fetches("WORKTREE")).toBe(2));
-    expect(fetches("HEAD")).toBe(2);
+    await waitFor(() => expect(fetches("WORKTREE")).toBe(3));
+    expect(fetches("HEAD")).toBe(3);
   });
 });

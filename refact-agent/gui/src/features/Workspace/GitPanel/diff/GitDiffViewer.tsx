@@ -312,6 +312,7 @@ export function GitDiffViewer({ descriptor }: GitDiffViewerProps) {
         leftLabel={leftLabel}
         rightLabel={rightLabel}
         onController={setController}
+        liveUpdateError={left.liveUpdateError ?? right.liveUpdateError}
       />
     </div>
   );
@@ -336,6 +337,7 @@ type DiffBodyProps = {
   leftLabel: string;
   rightLabel: string;
   onController: (controller: DiffEditorsController | null) => void;
+  liveUpdateError: string | undefined;
 };
 
 function DiffBody({
@@ -346,6 +348,7 @@ function DiffBody({
   leftLabel,
   rightLabel,
   onController,
+  liveUpdateError,
 }: DiffBodyProps) {
   if (content.state === "loading") {
     return (
@@ -382,6 +385,15 @@ function DiffBody({
 
   return (
     <div className={styles.body}>
+      {liveUpdateError ? (
+        <div
+          className={classNames(styles.banner, styles.bannerWarning)}
+          role="status"
+        >
+          Live updates unavailable. Use Refresh to reload the diff. (
+          {liveUpdateError})
+        </div>
+      ) : null}
       {content.leftMissing ? (
         <div
           className={classNames(styles.banner, styles.bannerInserted)}

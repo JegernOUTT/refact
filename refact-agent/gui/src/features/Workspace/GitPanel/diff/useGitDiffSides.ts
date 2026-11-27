@@ -1,5 +1,5 @@
 import { skipToken } from "@reduxjs/toolkit/query";
-import { useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import {
   useGetGitDiffQuery,
@@ -11,10 +11,12 @@ import type { GitDiffDescriptor, GitDiffSide } from "./gitDiffDescriptor";
 type SideQuery = {
   data: GitFileResponse | undefined;
   error: unknown;
-  isLoading: boolean;
+  liveUpdateError: string | undefined;
   isFetching: boolean;
   refetch: () => void;
 };
+
+const FILE_IDENTITY_WAIT_MS = 300;
 
 function identitySide(rev: string) {
   switch (rev) {
@@ -39,27 +41,56 @@ function useSideQuery(root: string, side: GitDiffSide | null): SideQuery {
       ? projection.data?.roots.find((item) => item.root === root)
           ?.file_identities?.[side.path]?.[source]
       : undefined;
-  const waiting = Boolean(source) && identity === undefined;
+  const pendingKey =
+    side && source && projection.isLoading
+      ? JSON.stringify([root, side.path, side.rev])
+      : undefined;
+  const [fallbackKey, setFallbackKey] = useState<string>();
+  const waiting = pendingKey !== undefined && pendingKey !== fallbackKey;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(
+      () => setFallbackKey(pendingKey),
+      FILE_IDENTITY_WAIT_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [pendingKey, waiting]);
+
   const query = useGetGitFileQuery(
     side && !waiting
       ? { root, path: side.path, rev: side.rev, fileIdentity: identity }
       : skipToken,
+    { refetchOnMountOrArgChange: Boolean(source) && identity === undefined },
   );
   const { refetch: refetchProjection } = projection;
   const { refetch: refetchFile } = query;
   const refetch = useCallback(() => {
-    if (waiting) refetchProjection();
+    if (waiting) setFallbackKey(pendingKey);
     else if (side) void refetchFile();
-  }, [refetchProjection, refetchFile, side, waiting]);
+    if (source && identity === undefined) refetchProjection();
+  }, [
+    identity,
+    pendingKey,
+    refetchProjection,
+    refetchFile,
+    side,
+    source,
+    waiting,
+  ]);
+  const previous = query.isFetching ? query.data : undefined;
+  const data =
+    query.currentData ??
+    (side &&
+    previous?.root === root &&
+    previous.path === side.path &&
+    previous.rev === side.rev
+      ? previous
+      : undefined);
   return {
-    data: side ? query.currentData : undefined,
-    error: side ? projection.error ?? query.error : undefined,
-    isLoading:
-      Boolean(side) &&
-      (waiting
-        ? projection.isLoading
-        : query.isLoading || (query.isFetching && !query.currentData)),
-    isFetching: Boolean(side) && (projection.isFetching || query.isFetching),
+    data,
+    error: side ? query.error : undefined,
+    liveUpdateError: side ? projection.error?.message : undefined,
+    isFetching: Boolean(side) && query.isFetching,
     refetch,
   };
 }
