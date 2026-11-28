@@ -35,14 +35,8 @@ export const ArtifactLinkCard: React.FC<ArtifactLinkCardProps> = ({
 }) => {
   const [element, setElement] = useState<HTMLDivElement | null>(null);
   const visible = useSeenOnce(element);
-  const {
-    currentData,
-    isError,
-    isLoading,
-    isFetching,
-    refetch,
-    publicationLabel,
-  } = useResolvedArtifact(link, visible);
+  const { currentData, isError, isLoading, isFetching, refetch } =
+    useResolvedArtifact(link, visible);
   const { canOpen, openFile } = useOpenFileInApp();
   const copy = useCopyToClipboard();
   const fileName = artifactFileName(link.relPath);
@@ -94,9 +88,7 @@ export const ArtifactLinkCard: React.FC<ArtifactLinkCardProps> = ({
     );
   } else if (unavailable) {
     statusLine = (
-      <span className={styles.meta}>
-        {publicationLabel ?? "Artifact unavailable"} · {link.relPath}
-      </span>
+      <span className={styles.meta}>Artifact unavailable · {link.relPath}</span>
     );
   }
 

@@ -129,7 +129,7 @@ pub async fn workspace_view(app: &AppState, chat_id: &str) -> Result<WorkspaceVi
             quota,
             status,
             &active,
-            true,
+            WorkspaceAudience::Agent,
         );
         apply_live_counts(&mut view, &live_counts);
         view.session.reset_reason = reset_reason;
@@ -234,7 +234,7 @@ pub(crate) async fn bus_view(
             quota,
             status,
             &active,
-            false,
+            WorkspaceAudience::User,
         );
         apply_live_counts(&mut view, &live_counts);
         view.session.reset_reason = reset.then(|| "Session reset".into());
@@ -417,9 +417,14 @@ fn collect(
         quota,
         status,
         active,
-        true,
+        WorkspaceAudience::Agent,
     )
 }
+enum WorkspaceAudience {
+    Agent,
+    User,
+}
+
 /// Every read, listing and walk goes through `storage`, the base checked once.
 fn collect_in(
     storage: Option<Storage>,
@@ -428,7 +433,7 @@ fn collect_in(
     quota: u64,
     status: SessionStatus,
     active: &[String],
-    include_displays: bool,
+    audience: WorkspaceAudience,
 ) -> WorkspaceView {
     use cap_fs_ext::DirExt;
     let dir = storage
@@ -487,7 +492,8 @@ fn collect_in(
         }
     }
     let artifacts = workspace.artifacts_dir();
-    let privacy_pending = super::workspace::run_privacy_pending(workspace.dir());
+    let for_agent = matches!(audience, WorkspaceAudience::Agent);
+    let privacy_pending = for_agent && super::workspace::run_privacy_pending(workspace.dir());
     let mut pending = children(&dir)
         .into_iter()
         .map(|name| (workspace.dir().join(name), 1usize))
@@ -525,7 +531,9 @@ fn collect_in(
         } else if regular_file(&meta) {
             view.disk.workspace_bytes = view.disk.workspace_bytes.saturating_add(meta.len());
             if let Ok(rel) = path.strip_prefix(&artifacts) {
-                if privacy_pending { continue; }
+                if privacy_pending {
+                    continue;
+                }
                 view.artifacts.push(ArtifactView {
                     path: path.to_string_lossy().into(),
                     rel_path: rel.to_string_lossy().replace('\\', "/"),
@@ -626,7 +634,7 @@ fn collect_in(
     });
     view.runs_truncated |= view.runs.len() > 500;
     view.runs.truncate(500);
-    if include_displays {
+    if for_agent {
         collect_displays(workspace, &storage, &mut view);
     }
     view

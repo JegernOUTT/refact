@@ -6,9 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
-use crate::python_tool::workspace::{
-    artifact_path_checked, run_privacy_publication, PythonWorkspace, RunPrivacyPublication,
-};
+use crate::python_tool::workspace::{artifact_path_checked, PythonWorkspace};
 
 #[derive(Deserialize)]
 pub struct ArtifactQuery {
@@ -71,25 +69,6 @@ pub async fn handle_v1_artifacts_resolve(
                 "Chat has no resolvable artifacts location".into(),
             )
         })?;
-    let storage = workspace.dir().to_owned();
-    match tokio::task::spawn_blocking(move || run_privacy_publication(&storage))
-        .await
-        .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    {
-        RunPrivacyPublication::Published => {}
-        RunPrivacyPublication::Pending => {
-            return Err(ScratchError::new(
-                StatusCode::CONFLICT,
-                "Python artifacts are awaiting privacy publication".into(),
-            ));
-        }
-        RunPrivacyPublication::Failed => {
-            return Err(ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Python artifact privacy publication failed".into(),
-            ));
-        }
-    }
     let root = workspace.artifacts_dir();
     let path = root.join(&query.path);
     artifact_path_checked(&root, &path).await.map_err(bad)?;
@@ -229,32 +208,18 @@ mod tests {
         let active = crate::python_tool::workspace::ActiveRunPath::new(run.clone());
         assert_eq!(
             get(router.clone(), uri).await,
-            (
-                StatusCode::CONFLICT,
-                serde_json::json!({"detail": "Python artifacts are awaiting privacy publication"})
-            ),
+            (StatusCode::OK, value.clone())
         );
         tokio::fs::create_dir_all(&run).await.unwrap();
         let marker = run.join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
         tokio::fs::write(&marker, "pending\n").await.unwrap();
-        assert_eq!(get(router.clone(), uri).await.0, StatusCode::CONFLICT);
-        tokio::fs::remove_file(&marker).await.unwrap();
-        drop(active);
-        assert_eq!(get(router.clone(), uri).await, (StatusCode::OK, value));
-
-        tokio::fs::write(&marker, "pending\n").await.unwrap();
-        let other_run =
-            crate::python_tool::workspace::ActiveRunPath::new(workspace.run_dir("other"));
         assert_eq!(
             get(router.clone(), uri).await,
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                serde_json::json!({"detail": "Python artifact privacy publication failed"})
-            ),
+            (StatusCode::OK, value.clone())
         );
+        drop(active);
+        assert_eq!(get(router.clone(), uri).await, (StatusCode::OK, value));
         assert!(marker.is_file());
-        drop(other_run);
-        tokio::fs::remove_file(&marker).await.unwrap();
         assert_eq!(
             get(
                 router.clone(),

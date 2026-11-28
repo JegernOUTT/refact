@@ -468,7 +468,7 @@ fn the_artifact_walk_runs_and_displays_go_through_the_checked_storage_base() {
         1000,
         SessionStatus::default(),
         &[],
-        true,
+        WorkspaceAudience::Agent,
     );
     let artifacts: Vec<_> = v.artifacts.iter().map(|a| a.rel_path.as_str()).collect();
     assert_eq!(artifacts, ["a.txt"]);
@@ -536,6 +536,36 @@ fn write_bus_fixture(
     )
     .unwrap();
     ws
+}
+
+#[tokio::test]
+async fn local_artifact_listing_ignores_unpublished_runs_without_changing_agent_view() {
+    let (_temp, app, project, _) = bus_fixture().await;
+    let id = "artifact-listing";
+    let mut chat = ChatSession::new(id.into());
+    chat.work_project_root = Some(project.clone());
+    let binding = publish_bus_chat(&app, chat).await;
+    let workspace = write_bus_fixture(
+        &project.join(".refact/trajectories").join(id),
+        id,
+        "report.txt",
+        None,
+    );
+    let run = workspace.run_dir("report.txt");
+    let marker = run.join(super::super::workspace::RUN_PRIVACY_PENDING);
+    std::fs::write(&marker, "pending\n").unwrap();
+    let active = super::super::workspace::ActiveRunPath::new(run);
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert_eq!(view.artifacts[0].rel_path, "report.txt");
+    drop(active);
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert_eq!(view.artifacts.len(), 1);
+    assert_eq!(view.artifacts[0].rel_path, "report.txt");
+    assert_eq!(view.artifacts[0].bytes, 7);
+    let agent_view = workspace_view(&app, id).await.unwrap();
+    assert_eq!(agent_view.workspace_dir, view.workspace_dir);
+    assert!(agent_view.artifacts.is_empty());
+    assert!(marker.is_file());
 }
 
 #[tokio::test]
