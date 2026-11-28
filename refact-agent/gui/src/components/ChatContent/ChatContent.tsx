@@ -72,7 +72,7 @@ import { revealProcessOutput } from "./revealProcessOutput";
 import { selectSseStatusForChat } from "../../features/Connection";
 import { LogoAnimation } from "../LogoAnimation/LogoAnimation.tsx";
 import { ChatLoading } from "./ChatLoading";
-import { LoadChatHistory } from "./LoadChatHistory";
+import { useChatHistoryWindow, type ArchivedChatRow } from "./LoadChatHistory";
 import { DeferredHistoryMessage } from "./DeferredHistoryMessage";
 import { ChatShield } from "../../features/Privacy/ChatShield";
 import {
@@ -113,6 +113,12 @@ import type {
   CompressionPhase,
   CompressionReason,
 } from "../../services/refact/chatSubscription";
+
+function estimateChatListRowHeight(
+  row: TranscriptDisplayItem | ArchivedChatRow,
+) {
+  return row.type === "archived" ? row.height : estimateDisplayItemHeight(row);
+}
 
 const COMPRESSION_MIN_VISIBLE_MS = 500;
 const ESTIMATED_LINE_HEIGHT_PX = 22;
@@ -495,9 +501,21 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     return items;
   }, [displayItems, renderChatId]);
 
-  const initialScrollIndex = useMemo(() => {
-    return transcriptItems.length > 0 ? transcriptItems.length - 1 : undefined;
-  }, [transcriptItems]);
+  const historyWindow = useChatHistoryWindow(
+    renderChatId,
+    messages,
+    estimateDisplayItemHeight,
+  );
+  const { archivedRows } = historyWindow;
+  const chatListItems = useMemo(
+    () =>
+      archivedRows.length > 0
+        ? [...archivedRows, ...transcriptItems]
+        : transcriptItems,
+    [archivedRows, transcriptItems],
+  );
+  const initialScrollIndex =
+    chatListItems.length > 0 ? chatListItems.length - 1 : undefined;
 
   const liveRecovery =
     recovery && recovery.state !== "succeeded" ? recovery : null;
@@ -575,7 +593,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         <ContextRebuildBanner chatId={renderChatId} />
         <ChatShield threadId={renderChatId} />
         <PlanBanner threadId={renderChatId} />
-        <LoadChatHistory key={renderChatId} chatId={renderChatId} />
       </Flex>
     ),
     [renderChatId],
@@ -647,7 +664,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   );
 
   const renderDisplayItem = useCallback(
-    (item: DisplayItem): React.ReactNode => {
+    (item: DisplayItem, historyOffset?: number): React.ReactNode => {
       switch (item.type) {
         case "deferred":
           return (
@@ -655,7 +672,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               key={item.key}
               chatId={renderChatId}
               message={item.message}
-              messageIndex={item.messageIndex}
+              messageIndex={item.messageIndex + (historyOffset ?? 0)}
               render={renderDisplayItem}
             />
           );
@@ -675,13 +692,18 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                 statusHosts={statusHosts}
                 liveRunId={liveRecovery?.run_id}
                 onRetryGeneration={
+                  historyOffset === undefined &&
                   item.messageIndex === retryErrorIndex
                     ? onRetryGeneration
                     : undefined
                 }
               />
             ) : null;
-          if (!liveRecovery || item.messageIndex !== liveHostIndex)
+          if (
+            historyOffset !== undefined ||
+            !liveRecovery ||
+            item.messageIndex !== liveHostIndex
+          )
             return staticCard(item.errors);
           const position = item.errors.indexOf(
             episodeErrors[episodeErrors.length - 1],
@@ -894,16 +916,27 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   );
 
   const renderTranscriptItem = useCallback(
-    (item: TranscriptDisplayItem): React.ReactNode =>
-      item.type === "tool_run" ? (
+    (row: TranscriptDisplayItem | ArchivedChatRow): React.ReactNode => {
+      const item = row.type === "archived" ? row.item : row;
+      if (!item && row.type === "archived") {
+        return <div aria-hidden="true" style={{ height: row.height }} />;
+      }
+      if (!item) return null;
+      const render =
+        row.type === "archived"
+          ? (member: DisplayItem) =>
+              renderDisplayItem(member, row.messageOffset)
+          : renderDisplayItem;
+      return item.type === "tool_run" ? (
         <ToolRunGroup
           group={item}
           threadId={renderChatId}
-          renderMember={renderDisplayItem}
+          renderMember={render}
         />
       ) : (
-        renderDisplayItem(item)
-      ),
+        render(item)
+      );
+    },
     [renderChatId, renderDisplayItem],
   );
 
@@ -983,9 +1016,13 @@ export const ChatContent: React.FC<ChatContentProps> = ({
           <Box className={styles.transcriptScrollRegion}>
             <VirtualizedChatList
               key={renderChatId}
-              items={transcriptItems}
+              items={chatListItems}
+              firstItemIndex={historyWindow.firstItemIndex}
+              onRangeChanged={historyWindow.onRangeChanged}
+              onStartReached={historyWindow.onStartReached}
+              onItemMeasured={historyWindow.onItemMeasured}
               renderItem={renderTranscriptItem}
-              estimateItemHeight={estimateDisplayItemHeight}
+              estimateItemHeight={estimateChatListRowHeight}
               initialScrollIndex={initialScrollIndex}
               footer={virtuosoFooter}
               header={virtuosoHeader}

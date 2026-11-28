@@ -11,6 +11,8 @@ import {
 import { ToolJobResultsContext } from "./ToolJobResultsContext";
 import { ToolJobResult } from "./ToolJobResult";
 import { ToolContent } from "../ToolsContent";
+import { ToolRunExpandedProvider } from "../useDeferredChatMessages";
+import { fetchChatMessageDetail } from "../../../services/refact/chatMessageDetail";
 import { CollapsibleStoreProvider } from "../useStoredOpen";
 import {
   ChatCommandHttpError,
@@ -106,6 +108,9 @@ vi.mock("../../../services/refact/chatCommands", async (original) => ({
   ...(await original<typeof import("../../../services/refact/chatCommands")>()),
   sendPythonRunControl: vi.fn().mockResolvedValue(undefined),
 }));
+vi.mock("../../../services/refact/chatMessageDetail", () => ({
+  fetchChatMessageDetail: vi.fn(),
+}));
 const openFile = vi.fn();
 const call: ToolCall = {
   id: "t",
@@ -159,6 +164,72 @@ describe("PythonTool", () => {
       ...call.function,
       arguments: JSON.stringify(description ? { code, description } : { code }),
     },
+  });
+
+  it("hydrates a deferred run only from its normal spoiler, not from the tool group", async () => {
+    live.status = undefined;
+    const fetchDetail = vi.mocked(fetchChatMessageDetail);
+    fetchDetail.mockReset().mockResolvedValue({
+      role: "tool",
+      message_id: "result-1",
+      ...done({ result_preview: "hydrated Python answer" }),
+    });
+    const compact = {
+      ...done({
+        description: "Archived Python run",
+        calls: [],
+        stdout_preview: "",
+        result_preview: "",
+        files_written: [],
+        artifacts: [],
+      }),
+      message_id: "result-1",
+      deferred_output: true,
+    };
+    const groupedCard = (open: boolean) => (
+      <ToolRunExpandedProvider value={open}>
+        <PythonTool toolCall={call} result={compact} />
+      </ToolRunExpandedProvider>
+    );
+    const { rerender } = render(groupedCard(false));
+    rerender(groupedCard(true));
+    expect(card()).toHaveAccessibleName("Script: Archived Python run");
+    expect(screen.getByTestId("transcript-meta")).toHaveTextContent("1 call");
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByRole("button", { name: /(?:un)?load .*output/i }),
+    ).toBeNull();
+    expect(fetchDetail).not.toHaveBeenCalled();
+
+    openCard();
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByText(/loading .*output/i)).toBeNull();
+    expect(
+      await screen.findByText("hydrated Python answer"),
+    ).toBeInTheDocument();
+    expect(fetchDetail).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      "chat",
+      "result-1",
+      expect.any(AbortSignal),
+    );
+    expect(screen.getAllByTestId("script-card")).toHaveLength(1);
+  });
+
+  it("opens an already complete run without requesting history detail", () => {
+    live.status = undefined;
+    const fetchDetail = vi.mocked(fetchChatMessageDetail);
+    fetchDetail.mockReset();
+    render(
+      <PythonTool
+        toolCall={call}
+        result={{ ...done({}), message_id: "live-result" }}
+      />,
+    );
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    openCard();
+    expect(screen.getByText("answer")).toBeInTheDocument();
+    expect(fetchDetail).not.toHaveBeenCalled();
   });
 
   it("shows only the description in the row title", () => {

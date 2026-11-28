@@ -2,6 +2,13 @@ import { Code, Copy, FileText, Rows3, Square } from "lucide-react";
 import React, { useEffect, useMemo, useState } from "react";
 
 import { useToolCallActivity } from "./useToolCallActivity";
+import { useStoredOpen } from "../useStoredOpen";
+import { useDeferredToolOutput } from "../useDeferredChatMessages";
+import { PrivacyToolResult } from "../../../features/Privacy/PrivacyToolResult";
+import {
+  extractPrivacyShellMetadata,
+  isPrivacyRefusalContent,
+} from "../../../services/refact/privacy";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import type { ToolCall } from "../../../services/refact/types";
@@ -61,7 +68,23 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
   toolName,
 }) => {
   const copyToClipboard = useCopyToClipboard();
-  const { result, isRunning, threadId } = useToolCallActivity(toolCall.id);
+  const {
+    result: compact,
+    isRunning,
+    threadId,
+  } = useToolCallActivity(toolCall.id);
+  const [open, , setOpen] = useStoredOpen(
+    toolCall.id ? `tc:${toolCall.id}` : undefined,
+    false,
+  );
+  const deferred = useDeferredToolOutput(threadId, compact, open);
+  const privateResult =
+    deferred.result &&
+    (extractPrivacyShellMetadata(deferred.result.extra) !== null ||
+      isPrivacyRefusalContent(deferred.result.content))
+      ? deferred.result
+      : undefined;
+  const result = privateResult ? compact : deferred.result ?? compact;
   const content = typeof result?.content === "string" ? result.content : null;
   const args = useMemo(
     () => parseProcessArgs(toolCall.function.arguments),
@@ -343,11 +366,29 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
         )
       }
       meta={meta}
-      onOpenChange={(open) => {
-        if (!open) actions.closeTranscript();
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        if (!nextOpen) actions.closeTranscript();
       }}
-      openKey={toolCall.id ? `tc:${toolCall.id}` : undefined}
-      output={output}
+      output={
+        privateResult && toolCall.id ? (
+          <PrivacyToolResult
+            threadId={threadId}
+            toolCallId={toolCall.id}
+            result={privateResult}
+          />
+        ) : deferred.enabled && !deferred.result ? (
+          deferred.error ? (
+            <>
+              <p role="alert">{deferred.error}</p>
+              <Button onClick={deferred.retry}>Retry</Button>
+            </>
+          ) : null
+        ) : (
+          output
+        )
+      }
       quickAction={stopButton}
       raw={[
         { label: "Arguments", value: toolCall.function.arguments },

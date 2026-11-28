@@ -6,7 +6,12 @@ import React, {
   useMemo,
   useLayoutEffect,
 } from "react";
-import { Virtuoso, VirtuosoHandle, type ListItem } from "react-virtuoso";
+import {
+  Virtuoso,
+  VirtuosoHandle,
+  type ListItem,
+  type ListRange,
+} from "react-virtuoso";
 import { Flex, Container, Box } from "@radix-ui/themes";
 import classNames from "classnames";
 import { ScrollToBottomButton } from "../ScrollArea/ScrollToBottomButton";
@@ -82,6 +87,10 @@ export type VirtualizedChatListProps<T extends { key: string }> = {
   renderItem: (item: T) => React.ReactNode;
   estimateItemHeight?: (item: T) => number;
   initialScrollIndex?: number;
+  firstItemIndex?: number;
+  onRangeChanged?: (range: ListRange) => void;
+  onStartReached?: () => void;
+  onItemMeasured?: (key: string, height: number) => void;
   footer?: React.ReactNode;
   header?: React.ReactNode;
   isStreaming?: boolean;
@@ -92,6 +101,10 @@ export function VirtualizedChatList<T extends { key: string }>({
   renderItem,
   estimateItemHeight,
   initialScrollIndex,
+  firstItemIndex = 0,
+  onRangeChanged,
+  onStartReached,
+  onItemMeasured,
   footer,
   header,
   isStreaming = false,
@@ -595,8 +608,13 @@ export function VirtualizedChatList<T extends { key: string }>({
   const handleItemsRendered = useCallback(
     (rendered: ListItem<T>[]) => {
       if (rendered.length > 0) markFirstPaint();
+      if (onItemMeasured) {
+        for (const { data, size } of rendered) {
+          if (data) onItemMeasured(data.key, size);
+        }
+      }
     },
-    [markFirstPaint],
+    [markFirstPaint, onItemMeasured],
   );
 
   useLayoutEffect(() => {
@@ -636,11 +654,18 @@ export function VirtualizedChatList<T extends { key: string }>({
           <Virtuoso<T, ChatListSlots>
             ref={virtuosoRef}
             data={items}
+            firstItemIndex={firstItemIndex}
+            rangeChanged={onRangeChanged}
+            startReached={onStartReached}
             computeItemKey={computeItemKey}
             itemContent={itemContent}
             components={components}
             context={slots}
-            itemsRendered={firstPaintDone ? undefined : handleItemsRendered}
+            itemsRendered={
+              firstPaintDone && !onItemMeasured
+                ? undefined
+                : handleItemsRendered
+            }
             heightEstimates={heightEstimates}
             atBottomStateChange={handleAtBottomChange}
             totalListHeightChanged={handleTotalListHeightChanged}

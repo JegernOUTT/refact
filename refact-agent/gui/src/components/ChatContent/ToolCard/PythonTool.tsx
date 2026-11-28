@@ -53,6 +53,12 @@ import {
 } from "../../../services/refact/chatCommands";
 import { formatBytes } from "../../../features/Performance/performanceFormatters";
 import { Button, IconButton } from "../../ui";
+import { PrivacyToolResult } from "../../../features/Privacy/PrivacyToolResult";
+import {
+  extractPrivacyShellMetadata,
+  isPrivacyRefusalContent,
+} from "../../../services/refact/privacy";
+import { useDeferredToolOutput } from "../useDeferredChatMessages";
 import {
   TranscriptFacts,
   TranscriptItem,
@@ -145,7 +151,20 @@ export function PythonTool({
   const apiKey = useAppSelector(selectApiKey);
   const jobs = useContext(ToolJobResultsContext);
   const unrecorded = useUnrecordedResultState(toolCall.id, chatId);
-  const result = suppliedResult ?? activity.result;
+  const [open, , setOpen] = useStoredOpen(
+    toolCall.id ? `tc:${toolCall.id}` : undefined,
+    false,
+  );
+  const compact = suppliedResult ?? activity.result;
+  const deferred = useDeferredToolOutput(chatId, compact, open);
+  const privateResult =
+    deferred.result &&
+    (extractPrivacyShellMetadata(deferred.result.extra) !== null ||
+      isPrivacyRefusalContent(deferred.result.content))
+      ? deferred.result
+      : undefined;
+  const result = privateResult ? compact : deferred.result ?? compact;
+  const pendingDetail = deferred.enabled && !deferred.result;
   const { extra, rawContent } = useMemo(
     () => pythonRunResult(jobs, toolCallId, result),
     [jobs, toolCallId, result],
@@ -198,10 +217,6 @@ export function PythonTool({
   const sawLive = useRef(false);
   if (busy || receiptPending || waiting) sawLive.current = true;
 
-  const [open, , setOpen] = useStoredOpen(
-    toolCall.id ? `tc:${toolCall.id}` : undefined,
-    false,
-  );
   const [stopping, setStopping] = useState(false);
   const lock = useRef(false);
   const [stopError, setStopError] = useState<string>();
@@ -399,6 +414,7 @@ export function PythonTool({
         ) : null
       }
       open={open}
+      expandable={compact?.deferred_output === true || undefined}
       onOpenChange={setOpen}
       preview={
         calls.length > 0 ||
@@ -417,32 +433,47 @@ export function PythonTool({
       }
       sectionLabels={HIDDEN_LABELS}
       output={
-        <ScriptBody
-          id={bodyId}
-          code={code}
-          codeCut={codeCut}
-          announce={sawLive.current}
-          extra={extra}
-          rawContent={rawContent}
-          liveStdout={run?.stdout ?? ""}
-          calls={calls}
-          waitingCallIds={waitingCallIds}
-          toolNames={toolNames}
-          waiting={waiting}
-          receipt={receipt !== null}
-          receiptPending={receiptPending}
-          busy={busy}
-          backgroundLive={busy && run.status === "background"}
-          stopError={stopError}
-          changes={plainChanges}
-          artifactsDir={artifactsDir}
-          roots={roots}
-          expanded={expanded}
-          onToggleExpanded={toggleExpanded}
-        />
+        privateResult ? (
+          <PrivacyToolResult
+            threadId={chatId}
+            toolCallId={toolCallId}
+            result={privateResult}
+          />
+        ) : pendingDetail ? (
+          deferred.error ? (
+            <>
+              <div role="alert">{deferred.error}</div>
+              <Button onClick={deferred.retry}>Retry</Button>
+            </>
+          ) : null
+        ) : (
+          <ScriptBody
+            id={bodyId}
+            code={code}
+            codeCut={codeCut}
+            announce={sawLive.current}
+            extra={extra}
+            rawContent={rawContent}
+            liveStdout={run?.stdout ?? ""}
+            calls={calls}
+            waitingCallIds={waitingCallIds}
+            toolNames={toolNames}
+            waiting={waiting}
+            receipt={receipt !== null}
+            receiptPending={receiptPending}
+            busy={busy}
+            backgroundLive={busy && run.status === "background"}
+            stopError={stopError}
+            changes={plainChanges}
+            artifactsDir={artifactsDir}
+            roots={roots}
+            expanded={expanded}
+            onToggleExpanded={toggleExpanded}
+          />
+        )
       }
       actions={
-        expanded ? (
+        expanded && !pendingDetail && !privateResult ? (
           <ScriptActions
             code={code}
             codeCut={codeCut}
@@ -452,7 +483,7 @@ export function PythonTool({
         ) : null
       }
       raw={
-        expanded
+        expanded && !pendingDetail && !privateResult
           ? rawBlocks(toolCall.function.arguments, rawContent)
           : undefined
       }

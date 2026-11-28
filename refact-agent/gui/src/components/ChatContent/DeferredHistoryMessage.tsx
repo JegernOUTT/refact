@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Flex, Text } from "@radix-ui/themes";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
@@ -29,19 +29,13 @@ export function DeferredHistoryMessage({
   const revision = history?.revision;
   const index = (history?.start ?? 0) + messageIndex;
   const positional = message.deferred_history_row === true;
-  const target = positional
-    ? revision
-      ? { index, revision }
-      : undefined
-    : message.message_id;
-  const controller = useRef<AbortController>();
   const [detail, setDetail] = useState<{
     row: ChatMessage;
     revision: string | undefined;
     value: ChatMessage;
   }>();
   const [error, setError] = useState<string>();
-  const [loading, setLoading] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const loaded =
     detail?.row === message && detail.revision === revision
       ? detail.value
@@ -49,19 +43,16 @@ export function DeferredHistoryMessage({
   useEffect(() => {
     setDetail(undefined);
     setError(undefined);
-    setLoading(false);
-    return () => {
-      controller.current?.abort();
-      controller.current = undefined;
-    };
-  }, [chatId, message, revision, index]);
-
-  const load = async () => {
-    if (!target || controller.current) return;
-    setError(undefined);
-    setLoading(true);
+    const target = positional
+      ? revision
+        ? { index, revision }
+        : undefined
+      : message.message_id;
+    if (!target) {
+      setError("Message details are unavailable.");
+      return;
+    }
     const request = new AbortController();
-    controller.current = request;
     const initialState = store.getState();
     const current = () => {
       const latest = store.getState();
@@ -71,52 +62,37 @@ export function DeferredHistoryMessage({
         selectChatHistoryById(latest, chatId)?.revision === revision
       );
     };
-    try {
-      const value = await fetchChatMessageDetail(
-        initialState,
-        chatId,
-        target,
-        request.signal,
-      );
-      if (!current()) return;
-      if (
-        value.deferred_output === true ||
-        value.deferred_history_row === true ||
-        (!positional && value.role !== message.role)
-      )
-        throw new Error("The engine returned the wrong message details.");
-      setDetail({
-        row: message,
-        revision,
-        value: normalizeMessage(value),
+    void fetchChatMessageDetail(initialState, chatId, target, request.signal)
+      .then((value) => {
+        if (!current()) return;
+        if (
+          value.deferred_output === true ||
+          value.deferred_history_row === true ||
+          (!positional && value.role !== message.role)
+        )
+          throw new Error("The engine returned the wrong message details.");
+        setDetail({
+          row: message,
+          revision,
+          value: normalizeMessage(value),
+        });
+      })
+      .catch((cause: unknown) => {
+        if (current())
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : "Could not load message details.",
+          );
       });
-    } catch (cause) {
-      if (current())
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Could not load message details.",
-        );
-    } finally {
-      if (controller.current === request) {
-        controller.current = undefined;
-        setLoading(false);
-      }
-    }
-  };
+    return () => request.abort();
+  }, [attempt, chatId, index, message, positional, revision, store]);
+  if (!loaded && !error) return null;
   const items = loaded ? buildDisplayItems([loaded], false) : [];
   return (
     <Flex direction="column" gap="2" align="start">
-      {error && (
-        <Text role="alert" size="2">
-          {error}
-        </Text>
-      )}
       {loaded ? (
         <>
-          <Button variant="soft" onClick={() => setDetail(undefined)}>
-            Unload message details
-          </Button>
           {items.length > 0 ? (
             items.map((item) => <div key={item.key}>{render(item)}</div>)
           ) : (
@@ -127,18 +103,19 @@ export function DeferredHistoryMessage({
             </pre>
           )}
         </>
-      ) : (
-        <Button
-          variant="soft"
-          loading={loading}
-          disabled={!target}
-          onClick={() => void load()}
-        >
-          {positional
-            ? "Load original message"
-            : `Load large ${message.role.replace(/_/g, " ")} message`}
-        </Button>
-      )}
+      ) : error ? (
+        <>
+          <Text role="alert" size="2">
+            {error}
+          </Text>
+          <Button
+            variant="soft"
+            onClick={() => setAttempt((count) => count + 1)}
+          >
+            Retry
+          </Button>
+        </>
+      ) : null}
     </Flex>
   );
 }

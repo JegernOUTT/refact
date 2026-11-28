@@ -20,11 +20,14 @@ use crate::http::routers::v1::work::authorize;
 
 use super::types::ChatSession;
 
-const PAGE_ROWS: usize = 100;
-const TOOL_ROW_BYTES: usize = 16 * 1024;
-const OTHER_ROW_BYTES: usize = 128 * 1024;
-const WINDOW_BYTES: usize = 192 * 1024;
+const WINDOW_ROWS: usize = 256;
+const LARGE_HISTORY_BYTES: usize = 1024 * 1024;
+const RECENT_HISTORY_ROWS: usize = 32;
+const OLD_TOOL_ROW_BYTES: usize = 16 * 1024;
+const PAGE_BYTES: usize = LIVE_PAYLOAD_BYTES;
 const SUMMARY_FIELD_BYTES: usize = 1024;
+const PYTHON_SUMMARY_BYTES: usize = 10 * 1024;
+const PYTHON_PREVIEW_BYTES: usize = 256;
 const MESSAGE_ID_BYTES: usize = 1024;
 const LIVE_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 2048;
 
@@ -49,16 +52,111 @@ fn wire_size(value: &impl Serialize, limit: usize) -> Option<usize> {
     Some(limit - budget.0)
 }
 
-fn bounded_message(message: &ChatMessage) -> (usize, ChatMessage) {
+fn bounded_message(message: &ChatMessage, limit: usize) -> (usize, ChatMessage) {
+    if message.message_id.len() <= MESSAGE_ID_BYTES {
+        if let Some(size) = wire_size(message, limit) {
+            return (size, message.clone());
+        }
+    }
+    summarize_message(message)
+}
+
+fn short_python_preview(value: &Value) -> Value {
+    let text = value.as_str().unwrap_or_default();
+    let mut end = text.len().min(PYTHON_PREVIEW_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    while wire_size(&&text[..end], PYTHON_PREVIEW_BYTES + 2).is_none() {
+        end -= 1;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    Value::String(text[..end].to_owned())
+}
+
+fn python_call_summary(value: &Value) -> Option<Value> {
+    let mut summary = serde_json::Map::new();
+    for field in ["seq", "call_id", "tool", "status", "started_at_ms", "duration_ms", "approval"] {
+        let value = value.get(field)?;
+        wire_size(value, 128)?;
+        summary.insert(field.into(), value.clone());
+    }
+    for field in ["line", "col", "model", "tokens_in", "tokens_out"] {
+        if let Some(value) = value.get(field).filter(|value| wire_size(value, 128).is_some()) {
+            summary.insert(field.into(), value.clone());
+        }
+    }
+    summary.insert("args_preview".into(), Value::String(String::new()));
+    summary.insert("summary".into(), Value::String(String::new()));
+    summary.insert("diffs".into(), Value::Array(Vec::new()));
+    let summary = Value::Object(summary);
+    wire_size(&summary, 512)?;
+    Some(summary)
+}
+
+fn python_run_summary(python: &Value) -> Option<Value> {
+    let source = python.as_object()?;
+    if source.get("schema")?.as_u64()? != 1 {
+        return None;
+    }
+    let mut summary = serde_json::Map::new();
+    for field in [
+        "schema", "status", "background", "started_at_ms", "finished_at_ms",
+        "calls_total", "stdout_bytes", "result_bytes", "read_only", "result_truncated",
+    ] {
+        if let Some(value) = source.get(field).filter(|value| wire_size(value, 64).is_some()) {
+            summary.insert(field.into(), value.clone());
+        }
+    }
+    for field in ["run_id", "run_dir", "workspace_dir", "description", "code_preview"] {
+        if let Some(value) = source.get(field).filter(|value| wire_size(value, SUMMARY_FIELD_BYTES).is_some()) {
+            summary.insert(field.into(), value.clone());
+        }
+    }
+    for field in ["stdout_preview", "result_preview"] {
+        summary.insert(field.into(), short_python_preview(source.get(field)?));
+    }
+    let calls: Vec<_> = source.get("calls")?.as_array()?.iter().take(3).filter_map(python_call_summary).collect();
+    summary.insert("calls_truncated".into(), json!(
+        source.get("calls_truncated").and_then(Value::as_bool).unwrap_or(false)
+            || source.get("calls_total").and_then(Value::as_u64).unwrap_or(0) > calls.len() as u64
+    ));
+    summary.insert("calls".into(), Value::Array(calls));
+    for field in ["files_read", "files_written", "artifacts"] {
+        summary.insert(field.into(), Value::Array(Vec::new()));
+    }
+    let state = source.get("state")?.as_object()?;
+    summary.insert("state".into(), json!({
+        "restored": state.get("restored")?.as_bool()?,
+        "persisted": state.get("persisted")?.as_bool()?,
+        "bytes": state.get("bytes")?.as_u64()?,
+        "reset_reason": state.get("reset_reason").and_then(Value::as_str)
+            .map(|text| crate::python_tool::render::cut(text, 128)),
+    }));
+    let error = source.get("error")?;
+    let error = if error.is_null() {
+        Value::Null
+    } else {
+        json!({
+            "type": crate::python_tool::render::cut(error.get("type")?.as_str()?, 32),
+            "message": crate::python_tool::render::cut(error.get("message")?.as_str()?, 128),
+            "traceback": "",
+        })
+    };
+    summary.insert("error".into(), error);
+    let summary = Value::Object(summary);
+    wire_size(&summary, PYTHON_SUMMARY_BYTES)?;
+    Some(summary)
+}
+
+fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
     if message.message_id.len() > MESSAGE_ID_BYTES
-        || message.role.len() > WINDOW_BYTES
-        || message.tool_call_id.len() > WINDOW_BYTES
+        || message.role.len() > PAGE_BYTES
+        || message.tool_call_id.len() > PAGE_BYTES
     {
         return deferred_history_row();
-    }
-    let threshold = if message.role == "tool" { TOOL_ROW_BYTES } else { OTHER_ROW_BYTES };
-    if let Some(size) = wire_size(message, threshold) {
-        return (size, message.clone());
     }
     let mut summary = ChatMessage {
         message_id: message.message_id.clone(),
@@ -77,6 +175,11 @@ fn bounded_message(message: &ChatMessage) -> (usize, ChatMessage) {
             }
         }
     }
+    if message.role == "tool" {
+        if let Some(python) = message.extra.get("python").and_then(python_run_summary) {
+            summary.extra.insert("python".into(), python);
+        }
+    }
     if let Some(calls) = &message.tool_calls {
         summary.tool_calls = Some(calls.iter().take(32).map(|call| {
             refact_core::chat_types::ChatToolCall {
@@ -92,11 +195,11 @@ fn bounded_message(message: &ChatMessage) -> (usize, ChatMessage) {
                 completed_at_ms: call.completed_at_ms,
             }
         }).collect());
-        if wire_size(&summary, TOOL_ROW_BYTES).is_none() {
+        if wire_size(&summary, PAGE_BYTES).is_none() {
             summary.tool_calls = None;
         }
     }
-    match wire_size(&summary, WINDOW_BYTES) {
+    match wire_size(&summary, PAGE_BYTES) {
         Some(size) => (size, summary),
         None => deferred_history_row(),
     }
@@ -105,25 +208,91 @@ fn bounded_message(message: &ChatMessage) -> (usize, ChatMessage) {
 fn deferred_history_row() -> (usize, ChatMessage) {
     let mut row = ChatMessage::new("plain_text".into(), String::new());
     row.extra.insert("deferred_history_row".into(), Value::Bool(true));
-    (wire_size(&row, WINDOW_BYTES).expect("placeholder fits history window"), row)
+    (wire_size(&row, PAGE_BYTES).expect("placeholder fits history window"), row)
 }
 
-fn collect_window<'a>(
+fn old_history_end(messages: &[ChatMessage]) -> usize {
+    if messages.len() > WINDOW_ROWS || wire_size(&messages, LARGE_HISTORY_BYTES).is_none() {
+        messages.len().saturating_sub(RECENT_HISTORY_ROWS)
+    } else {
+        0
+    }
+}
+
+fn collect_window(
     end: usize,
-    rows: impl Iterator<Item = &'a ChatMessage>,
+    messages: &[ChatMessage],
+    draft: Option<&ChatMessage>,
+    limit: usize,
+    old_end: usize,
 ) -> (usize, Vec<ChatMessage>) {
-    let mut bytes = 0;
-    let mut messages = Vec::new();
-    for message in rows.take(PAGE_ROWS) {
-        let (size, projected) = bounded_message(message);
-        if !messages.is_empty() && bytes + size + 1 > WINDOW_BYTES {
+    let row = |index: usize| if index == messages.len() { draft.unwrap() } else { &messages[index] };
+    let mut remaining = limit;
+    let mut window = Vec::new();
+    let mut start = end;
+    while start > 0 && window.len() < WINDOW_ROWS {
+        let mut first = start - 1;
+        if row(first).role == "tool" {
+            while first > 0 && row(first - 1).role == "tool" {
+                first -= 1;
+            }
+            if first > 0 && row(first - 1).role == "assistant" && row(first - 1).tool_calls.is_some() {
+                first -= 1;
+            }
+        }
+        if !window.is_empty() && window.len() + start - first > WINDOW_ROWS {
             break;
         }
-        bytes += size + 1;
-        messages.push(projected);
+        let collect_group = |compact: bool| {
+            let mut budget = remaining;
+            let mut group = Vec::new();
+            for index in (first..start).rev() {
+                let message = row(index);
+                let row_limit = if index < old_end && message.role == "tool" { limit.min(OLD_TOOL_ROW_BYTES + 1) } else { limit };
+                let (size, projected) = if compact {
+                    summarize_message(message)
+                } else {
+                    bounded_message(message, row_limit.saturating_sub(1))
+                };
+                let Some(next) = budget.checked_sub(size + 1) else {
+                    return (budget, group, false);
+                };
+                budget = next;
+                group.push(projected);
+            }
+            (budget, group, true)
+        };
+        let (budget, mut group, complete) = collect_group(false);
+        if complete {
+            remaining = budget;
+            window.append(&mut group);
+        } else if window.is_empty() {
+            let (mut budget, mut compact_group, complete) = collect_group(true);
+            for (index, summary) in (first..start).rev().zip(compact_group.iter_mut()) {
+                let message = row(index);
+                if message.message_id.len() > MESSAGE_ID_BYTES || (index < old_end && message.role == "tool") {
+                    continue;
+                }
+                let summary_size = wire_size(summary, limit).expect("summary fits history window");
+                if let Some(size) = wire_size(message, budget + summary_size) {
+                    *summary = message.clone();
+                    budget = budget + summary_size - size;
+                } else {
+                    break;
+                }
+            }
+            remaining = budget;
+            window.append(&mut compact_group);
+            if !complete {
+                break;
+            }
+        } else {
+            break;
+        }
+        start = first;
     }
-    messages.reverse();
-    (end - messages.len(), messages)
+    window.reverse();
+    (end - window.len(), window)
 }
 
 #[derive(Serialize)]
@@ -217,7 +386,7 @@ pub(super) fn event_payload(
     let mut payload = match source {
         ChatEvent::Snapshot { .. } => return project_checkpoint(session, seq, source),
         ChatEvent::MessageAdded { message, index } => {
-            let (_, message) = bounded_message(message);
+            let (_, message) = bounded_message(message, LIVE_PAYLOAD_BYTES - SUMMARY_FIELD_BYTES);
             if message.extra.get("deferred_history_row") == Some(&Value::Bool(true)) {
                 return checkpoint(session, seq);
             }
@@ -227,7 +396,7 @@ pub(super) fn event_payload(
             })?
         }
         ChatEvent::MessageUpdated { message_id, message } => {
-            let (_, message) = bounded_message(message);
+            let (_, message) = bounded_message(message, LIVE_PAYLOAD_BYTES - 2 * MESSAGE_ID_BYTES);
             if message_id.len() > MESSAGE_ID_BYTES
                 || message.extra.get("deferred_history_row") == Some(&Value::Bool(true))
             {
@@ -276,21 +445,24 @@ pub(super) fn checkpoint(session: &ChatSession, seq: u64) -> serde_json::Result<
 
 fn project_checkpoint(session: &ChatSession, seq: u64, snapshot: &mut ChatEvent) -> serde_json::Result<Value> {
     let draft = session.visible_history_draft();
-    let (start, messages) = collect_window(
-        session.messages.len() + usize::from(draft.is_some()),
-        draft.into_iter().chain(session.messages.iter().rev()),
-    );
+    let end = session.messages.len() + usize::from(draft.is_some());
     let ChatEvent::Snapshot { messages: rows, .. } = snapshot else {
         unreachable!("checkpoint projection requires a snapshot event");
     };
-    let original = std::mem::replace(rows, messages);
+    let original = std::mem::take(rows);
     let projected = serialize_event(session, seq, snapshot);
     if let ChatEvent::Snapshot { messages: rows, .. } = snapshot {
         *rows = original;
     }
     let mut payload = projected?;
-    payload["history"] = json!(Cursor { start, revision: &session.ui_history_revision });
+    payload["history"] = json!(Cursor { start: end, revision: &session.ui_history_revision });
     payload["context_rebuild_reason"] = json!(context_rebuild_reason(&session.messages));
+    let Some(base_size) = wire_size(&payload, LIVE_PAYLOAD_BYTES) else {
+        return Err(serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, "chat checkpoint metadata exceeds wire budget")));
+    };
+    let (start, messages) = collect_window(end, &session.messages, draft, LIVE_PAYLOAD_BYTES - base_size, 0);
+    payload["history"] = json!(Cursor { start, revision: &session.ui_history_revision });
+    payload["messages"] = serde_json::to_value(messages)?;
     Ok(payload)
 }
 
@@ -339,7 +511,7 @@ pub(crate) async fn get_history(
     let Some(prefix) = live.messages.get(..query.before) else {
         return no_store(StatusCode::BAD_REQUEST.into_response());
     };
-    let (start, messages) = collect_window(query.before, prefix.iter().rev());
+    let (start, messages) = collect_window(query.before, prefix, None, PAGE_BYTES, old_history_end(&live.messages));
     let revision = live.ui_history_revision.clone();
     drop(live);
     no_store(Json(Page { start, revision, messages }).into_response())
@@ -429,7 +601,7 @@ mod tests {
         chat.work_project_root = Some(root_path.clone());
         let giant_user = "ordinary user content\n".repeat(20_000);
         let tool_output = "tool output\n".repeat(10_000);
-        for i in 0..205 {
+        for i in 0..(WINDOW_ROWS * 2 + 5) {
             let mut message = match i {
                 0 => ChatMessage::new("user".into(), giant_user.clone()),
                 1 => ChatMessage::new("tool".into(), tool_output.clone()),
@@ -446,7 +618,7 @@ mod tests {
         let snapshot = chat.ui_checkpoint().unwrap();
         let revision = snapshot["history"]["revision"].as_str().unwrap();
         let mut before = snapshot["history"]["start"].as_u64().unwrap() as usize;
-        assert_eq!(before, 105);
+        assert_eq!(before, WINDOW_ROWS + 5);
         let visible = Arc::new(Mutex::new(chat));
         let mut hidden = ChatSession::new("hidden".into());
         hidden.work_project_root = Some(outside.path().canonicalize().unwrap());
@@ -459,7 +631,7 @@ mod tests {
         }
         let page_url = |before, rev: &str| format!("/chats/chat/history?before={before}&revision={rev}");
         assert_eq!(get(&router, &page_url(before, revision), false).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(get(&router, &page_url(206, revision), true).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(get(&router, &page_url(WINDOW_ROWS * 2 + 6, revision), true).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(get(&router, "/chats/hidden/messages/row-1", true).await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&router, &format!("/chats/hidden/history?before=1&revision={hidden_revision}"), true).await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&router, "/chats/chat/messages/row-1", false).await.0, StatusCode::UNAUTHORIZED);
@@ -505,7 +677,8 @@ mod tests {
         assert_eq!(live.update_message("row-1", edited), Some(1));
         let update = stream.try_recv().unwrap();
         assert_eq!(update["type"], "message_updated");
-        assert_eq!(update["message"]["deferred_output"], true);
+        assert!(update["message"].get("deferred_output").is_none());
+        assert_eq!(update["message"]["content"], "changed ".repeat(10_000));
         assert_ne!(update["history_revision"], revision);
         assert_eq!(live.remove_message("row-1"), Some(1));
         let remove = stream.try_recv().unwrap();
@@ -616,12 +789,113 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_results_are_complete_live_in_checkpoints_and_in_small_chat_pages() {
+        let mut chat = ChatSession::new("chat".into());
+        let mut stream = chat.subscribe_ui_thread();
+        let output = "x".repeat(24 * 1024);
+        let mut tool_result = ChatMessage::new("tool".into(), output.clone());
+        tool_result.tool_call_id = "python-call".into();
+        chat.add_message(tool_result.clone());
+        let live = stream.try_recv().unwrap();
+        assert_eq!(live["type"], "message_added");
+        assert_eq!(live["message"]["content"], output);
+        assert!(live["message"].get("deferred_output").is_none());
+        let snapshot = chat.ui_checkpoint().unwrap();
+        assert_eq!(snapshot["history"]["start"], 0);
+        assert_eq!(snapshot["messages"][0]["content"], output);
+
+        for _ in 0..29 {
+            chat.messages.push(ChatMessage::new("user".into(), "run Python".into()));
+            chat.messages.push(tool_result.clone());
+        }
+        let snapshot = chat.ui_checkpoint().unwrap();
+        let before = snapshot["history"]["start"].as_u64().unwrap() as usize;
+        assert!(before > 0);
+        assert!(wire_size(&snapshot, LIVE_PAYLOAD_BYTES).is_some());
+        assert_eq!(old_history_end(&chat.messages), 0);
+        let (_, page) = collect_window(before, &chat.messages[..before], None, PAGE_BYTES, 0);
+        assert!(page.iter().any(|message| message.role == "tool"));
+        for message in page.iter().filter(|message| message.role == "tool") {
+            assert!(message.extra.get("deferred_output").is_none());
+            assert_eq!(serde_json::to_value(message).unwrap()["content"], output);
+        }
+    }
+
+    #[test]
+    fn old_large_chat_python_rows_keep_card_metadata_and_pair_with_the_invocation() {
+        let mut chat = ChatSession::new("chat".into());
+        let mut invocation = ChatMessage::new("assistant".into(), String::new());
+        invocation.tool_calls = Some(serde_json::from_value(json!([{
+            "id": "python-call", "type": "function", "function": {"name": "python", "arguments": "{}"},
+        }])).unwrap());
+        let mut result = ChatMessage::new("tool".into(), "x".repeat(32 * 1024));
+        result.tool_call_id = "python-call".into();
+        result.tool_failed = Some(false);
+        result.extra.insert("python".into(), json!({
+            "schema": 1, "run_id": "run-1", "status": "completed", "background": false,
+            "started_at_ms": 1, "finished_at_ms": 2, "workspace_dir": "/project",
+            "run_dir": "/project/run-1", "description": "Build a report",
+            "calls": [{"seq": 1, "call_id": "nested", "tool": "fixture", "status": "ok",
+                "started_at_ms": 1, "duration_ms": 1, "approval": "not_needed",
+                "args_preview": "inner args", "summary": "inner details", "diffs": [{"fixture": true}]}],
+            "calls_total": 1, "calls_truncated": false,
+            "stdout_preview": "x".repeat(32 * 1024), "stdout_bytes": 32 * 1024,
+            "result_preview": "", "result_bytes": 0, "error": null,
+            "files_read": [], "files_written": [], "artifacts": [],
+            "state": {"restored": false, "persisted": true, "bytes": 0, "reset_reason": null},
+        }));
+        chat.messages.push(invocation);
+        chat.messages.push(result);
+        chat.messages.extend((0..WINDOW_ROWS - 1).map(|_| ChatMessage::new("user".into(), "later".into())));
+        let snapshot = chat.ui_checkpoint().unwrap();
+        assert_eq!(snapshot["history"]["start"], 2);
+        let old_end = old_history_end(&chat.messages);
+        assert!(old_end > 1);
+        let (start, page) = collect_window(2, &chat.messages[..2], None, PAGE_BYTES, old_end);
+        assert_eq!(start, 0);
+        assert_eq!(page[0].tool_calls.as_ref().unwrap()[0].id, page[1].tool_call_id);
+        let extras = &page[1].extra;
+        assert_eq!(extras["deferred_output"], true);
+        let python = &extras["python"];
+        assert_eq!(python["run_id"], "run-1");
+        assert_eq!(python["status"], "completed");
+        assert_eq!(python["description"], "Build a report");
+        assert_eq!(python["stdout_bytes"], 32 * 1024);
+        assert_eq!(python["stdout_preview"].as_str().unwrap().len(), PYTHON_PREVIEW_BYTES);
+        assert_eq!(python["calls"][0]["tool"], "fixture");
+        assert_eq!(python["calls"][0]["summary"], "");
+        assert_eq!(python["calls"][0]["diffs"], json!([]));
+        assert!(wire_size(python, PYTHON_SUMMARY_BYTES).is_some());
+        assert_eq!(chat.messages[1].extra["python"]["stdout_preview"].as_str().unwrap().len(), 32 * 1024);
+    }
+
+    #[test]
+    fn hard_limit_defers_unsendable_live_and_newest_output() {
+        let mut chat = ChatSession::new("chat".into());
+        let mut stream = chat.subscribe_ui_thread();
+        let output = "\n".repeat(LIVE_PAYLOAD_BYTES);
+        let mut result = ChatMessage::new("tool".into(), output);
+        result.tool_call_id = "python-call".into();
+        chat.add_message(result);
+        let live = stream.try_recv().unwrap();
+        assert_eq!(live["message"]["deferred_output"], true);
+        assert_eq!(live["message"]["tool_call_id"], "python-call");
+        assert!(wire_size(&live, LIVE_PAYLOAD_BYTES).is_some());
+        let checkpoint = chat.ui_checkpoint().unwrap();
+        assert_eq!(checkpoint["history"]["start"], 0);
+        assert_eq!(checkpoint["messages"][0]["deferred_output"], true);
+        assert_eq!(checkpoint["messages"][0]["tool_call_id"], "python-call");
+        assert!(wire_size(&checkpoint, LIVE_PAYLOAD_BYTES).is_some());
+        assert!(wire_size(&chat.messages[0], LIVE_PAYLOAD_BYTES).is_none());
+    }
+
+    #[test]
     fn old_rebuild_blocker_is_visible_after_windowing_and_drafts_keep_revision() {
         let mut chat = ChatSession::new("chat".into());
         let mut summary = ChatMessage::new("assistant".into(), "Legacy context".into());
         summary.summarized_range = Some((0, 1));
         chat.messages.push(summary);
-        for _ in 0..100 {
+        for _ in 0..WINDOW_ROWS {
             chat.add_message(ChatMessage::new("user".into(), "later".into()));
         }
         let snapshot = chat.ui_checkpoint().unwrap();

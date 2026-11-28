@@ -168,7 +168,7 @@ afterEach(() => {
 });
 
 describe("ToolRunGroup", () => {
-  it("keeps the collapsed summary, fetches full output on open, and fetches again after unload", async () => {
+  it("hydrates shell output in its native spoiler, not when the group opens", async () => {
     const chat = createDefaultChatState();
     const threadId = chat.current_thread_id;
     const first = call("large-run", "shell", { command: "ls" });
@@ -229,8 +229,20 @@ describe("ToolRunGroup", () => {
     expect(toggle).toHaveTextContent("Ran 2 commands");
     expect(requested).not.toHaveBeenCalled();
     await user.click(toggle);
-    const raw = await screen.findByText("shell full output");
-    expect(raw.parentElement?.querySelector("pre")?.textContent).toBe(text);
+    const shell = screen.getAllByTestId("exec-tool-card")[0];
+    expect(shell).toHaveTextContent("ls");
+    expect(requested).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: /(?:un)?load .*output/i }),
+    ).toBeNull();
+    const shellToggle = within(shell).getAllByTestId("transcript-toggle")[0];
+    await user.click(shellToggle);
+    await within(shell).findByTestId("exec-truncation-notice");
+    await user.click(
+      within(shell).getByRole("button", { name: "Copy output" }),
+    );
+    expect(await navigator.clipboard.readText()).toBe(text);
+    expect(within(shell).queryByText("shell full output")).toBeNull();
     expect(requested).toHaveBeenCalledExactlyOnceWith({
       chatId: threadId,
       messageId: "large-output",
@@ -239,9 +251,11 @@ describe("ToolRunGroup", () => {
       store.getState().chat.threads[threadId]?.thread.messages[2]?.content,
     ).toBe("");
     await user.click(toggle);
-    expect(screen.queryByText("shell full output")).not.toBeInTheDocument();
+    expect(
+      within(shell).queryByTestId("exec-output-view"),
+    ).not.toBeInTheDocument();
     await user.click(toggle);
-    await screen.findByText("shell full output");
+    await within(shell).findByTestId("exec-truncation-notice");
     expect(requested).toHaveBeenCalledTimes(2);
   });
 

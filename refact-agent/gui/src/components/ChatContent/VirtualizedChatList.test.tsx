@@ -20,6 +20,10 @@ type VirtuosoCall = {
   overscan?: { main: number; reverse: number };
   heightEstimates?: number[];
   itemsRendered?: (items: unknown[]) => void;
+  firstItemIndex?: number;
+  initialTopMostItemIndex?: { index: number; align: string };
+  rangeChanged?: (range: { startIndex: number; endIndex: number }) => void;
+  startReached?: (index: number) => void;
   skipAnimationFrameInResizeObserver?: boolean;
 };
 
@@ -65,6 +69,42 @@ describe("VirtualizedChatList", () => {
     vi.restoreAllMocks();
     setElementHeight(768);
     vi.useRealTimers();
+  });
+
+  test("reports absolute history ranges while initializing at a relative row index", () => {
+    const onRangeChanged = vi.fn();
+    const onStartReached = vi.fn();
+    const { rerender } = render(
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => item.text}
+        firstItemIndex={100}
+        initialScrollIndex={3}
+        onRangeChanged={onRangeChanged}
+        onStartReached={onStartReached}
+      />,
+    );
+    expect(getVirtuosoCalls().at(-1)).toMatchObject({
+      firstItemIndex: 100,
+      initialTopMostItemIndex: { index: 3, align: "end" },
+    });
+    rerender(
+      <VirtualizedChatList
+        items={[{ key: "old", text: "older" }, ...items]}
+        renderItem={(item) => item.text}
+        firstItemIndex={99}
+        initialScrollIndex={4}
+        onRangeChanged={onRangeChanged}
+        onStartReached={onStartReached}
+      />,
+    );
+    const props = getVirtuosoCalls().at(-1);
+    expect(props).toMatchObject({ firstItemIndex: 99 });
+    const range = { startIndex: 100, endIndex: 103 };
+    props?.rangeChanged?.(range);
+    props?.startReached?.(99);
+    expect(onRangeChanged).toHaveBeenCalledWith(range);
+    expect(onStartReached).toHaveBeenCalledOnce();
   });
 
   test("updates header and footer content without losing local state", async () => {

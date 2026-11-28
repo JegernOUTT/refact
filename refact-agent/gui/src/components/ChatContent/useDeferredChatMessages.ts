@@ -11,7 +11,11 @@ import type { ToolResult } from "../../services/refact";
 const ToolRunExpanded = createContext<boolean | null>(null);
 export const ToolRunExpandedProvider = ToolRunExpanded.Provider;
 
-export function useDeferredToolOutput(chatId: string, compact: ToolResult) {
+export function useDeferredToolOutput(
+  chatId: string,
+  compact: ToolResult | undefined,
+  open: boolean,
+) {
   const groupOpen = useContext(ToolRunExpanded);
   const store = useStore.withTypes<AppStore>()();
   const revision = useAppSelector(
@@ -19,9 +23,9 @@ export function useDeferredToolOutput(chatId: string, compact: ToolResult) {
   );
   const scope = useAppSelector((state) => state.config);
   const project = useAppSelector((state) => state.current_project);
-  const [requested, setRequested] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const enabled = groupOpen ?? requested;
+  const enabled =
+    groupOpen !== false && open && compact?.deferred_output === true;
   const [detail, setDetail] = useState<{
     row: ToolResult;
     revision: typeof revision;
@@ -86,10 +90,8 @@ export function useDeferredToolOutput(chatId: string, compact: ToolResult) {
       : undefined;
   return {
     enabled,
-    canToggle: groupOpen === null,
     result: visible?.value,
     error: visible?.error,
-    toggle: () => setRequested((value) => !value),
     retry: () => setAttempt((n) => n + 1),
   };
 }

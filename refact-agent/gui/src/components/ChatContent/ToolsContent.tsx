@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import {
   ChatContextFile,
   DiffChunk,
@@ -76,7 +76,8 @@ import {
 import { useDeferredToolOutput } from "./useDeferredChatMessages";
 import { LoadedToolResult } from "./ToolCard/useToolCallActivity";
 import { Button } from "../ui";
-import { Flex, Text } from "@radix-ui/themes";
+import { Text } from "@radix-ui/themes";
+import { TranscriptItem } from "./TranscriptItem";
 
 const EXEC_TOOL_NAMES = new Set([
   "process_start",
@@ -470,54 +471,44 @@ function DeferredToolOutput({
   compact: ToolResult;
   renderCard: (result: ToolResult) => React.ReactNode;
 }) {
-  const { enabled, canToggle, result, error, toggle, retry } =
-    useDeferredToolOutput(chatId, compact);
+  const [open, setOpen] = useState(false);
+  const { enabled, result, error, retry } = useDeferredToolOutput(
+    chatId,
+    compact,
+    open,
+  );
   const name = call.function.name;
   return (
-    <Flex direction="column" align="start" gap="2">
-      {canToggle && (
-        <Button variant="soft" onClick={toggle}>
-          {enabled ? `Unload ${name} output` : `Load ${name} output`}
-        </Button>
-      )}
-      {enabled &&
-        !result &&
-        (error ? (
+    <TranscriptItem
+      verb={name}
+      status={compact.tool_failed ? "failed" : "done"}
+      open={open}
+      expandable
+      onOpenChange={setOpen}
+      output={
+        enabled &&
+        (result ? (
+          call.id &&
+          (extractPrivacyShellMetadata(result.extra) !== null ||
+            isPrivacyRefusalContent(result.content)) ? (
+            <PrivacyToolResult
+              threadId={chatId}
+              toolCallId={call.id}
+              result={result}
+            />
+          ) : (
+            <LoadedToolResult.Provider value={result}>
+              {renderCard(result)}
+            </LoadedToolResult.Provider>
+          )
+        ) : error ? (
           <>
             <Text role="alert">{error}</Text>
             <Button onClick={retry}>Retry</Button>
           </>
-        ) : (
-          <Text role="status">Loading {name} output…</Text>
-        ))}
-      {enabled &&
-        result &&
-        (call.id &&
-        (extractPrivacyShellMetadata(result.extra) !== null ||
-          isPrivacyRefusalContent(result.content)) ? (
-          <PrivacyToolResult
-            threadId={chatId}
-            toolCallId={call.id}
-            result={result}
-          />
-        ) : (
-          <>
-            <LoadedToolResult.Provider value={result}>
-              {renderCard(result)}
-            </LoadedToolResult.Provider>
-            <details>
-              <summary>{name} full output</summary>
-              <Flex asChild width="100%" overflow="auto">
-                <pre>
-                  {typeof result.content === "string"
-                    ? result.content
-                    : JSON.stringify(result.content, null, 2)}
-                </pre>
-              </Flex>
-            </details>
-          </>
-        ))}
-    </Flex>
+        ) : null)
+      }
+    />
   );
 }
 
@@ -543,7 +534,16 @@ function processToolCalls(
   const contextFiles = head.id ? contextFilesByToolId[head.id] : undefined;
   const diffs = head.id ? diffsByToolId[head.id] : undefined;
   const isActiveTool = head.id === activeToolCallId;
-  if (result?.deferred_output === true && result.message_id && threadId) {
+  if (
+    headName !== "python" &&
+    headName !== "shell" &&
+    !isProcessToolName(headName) &&
+    result?.deferred_output === true &&
+    result.message_id &&
+    threadId &&
+    !extractPrivacyShellMetadata(result.extra) &&
+    !isPrivacyRefusalContent(result.content)
+  ) {
     const elem = (
       <DeferredToolOutput
         key={result.message_id}
