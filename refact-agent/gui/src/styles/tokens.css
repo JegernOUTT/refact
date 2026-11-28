@@ -231,7 +231,7 @@
   --rf-focus-ring-offset: var(--rf-hairline);
   --rf-focus-ring-offset-inset: calc(-1 * var(--rf-focus-ring-w));
   --rf-line: 1.5;
-  --rf-rail-w: 44px;
+  --rf-rail-w: 40px;
   --rf-nav-w: 220px;
   --rf-nav-w-min: 180px;
   --rf-content-max: 640px;

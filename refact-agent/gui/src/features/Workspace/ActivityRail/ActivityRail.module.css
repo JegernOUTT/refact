@@ -25,7 +25,9 @@
   position: absolute;
   top: var(--rf-space-1);
   bottom: var(--rf-space-1);
-  left: calc(-1 * var(--rf-space-2));
+  left: calc(
+    (var(--rf-control-h-icon-sm) + var(--rf-hairline) - var(--rf-rail-w)) / 2
+  );
   width: var(--rf-focus-ring-w);
   background: var(--rf-color-accent);
   border-radius: var(--rf-radius-pill);
@@ -41,6 +43,10 @@
 
 .bottomSlot {
   margin-top: auto;
+}
+
+.bottomSlot button:focus-visible {
+  outline-offset: var(--rf-focus-ring-offset-inset);
 }
 
 .daemonButton {
@@ -67,6 +73,10 @@
 
 .daemonCool {
   stop-color: var(--rf-color-success);
+}
+
+.button {
+  --rf-icon-sm: var(--rf-icon-lg);
 }
 
 .button .homeLogo {

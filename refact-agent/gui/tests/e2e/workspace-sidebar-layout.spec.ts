@@ -6,6 +6,28 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => localStorage.clear());
 });
 
+test("the compact rail keeps its workspace icons large", async ({ page }) => {
+  await page.goto("/tests/e2e/daemon-console.html?theme=dark&rail=true");
+  const rail = page.getByRole("navigation", { name: "Workspace sections" });
+  await expect(rail).toHaveCSS("width", "40px");
+
+  for (const name of [
+    "Home",
+    "Files",
+    "Git",
+    "Agents",
+    "Active chats",
+    "Python workspace",
+    "Apps",
+    "Browser",
+  ]) {
+    const icon = rail.getByRole("button", { name, exact: true }).locator("svg");
+    await expect(icon).toBeVisible();
+    await expect(icon).toHaveCSS("width", "18px");
+    await expect(icon).toHaveCSS("height", "18px");
+  }
+});
+
 test("rail and dock reach the shell top beside the content toolbar", async ({
   page,
 }) => {
