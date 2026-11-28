@@ -3396,7 +3396,8 @@ async fn prepare_owned_llm_stream_request(
 
     let mut adapter_extra_headers = params.model_rec.extra_headers.clone();
     adapter_extra_headers.remove(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER);
-    if is_litellm_model(&params.model_rec) {
+    let litellm = is_litellm_model(&params.model_rec);
+    if litellm {
         adapter_extra_headers.insert(
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.to_string(),
             "litellm".to_string(),
@@ -3423,6 +3424,23 @@ async fn prepare_owned_llm_stream_request(
     let chat_id = params.chat_id.clone();
     let gcx = app.gcx.clone();
     let model = params.model_rec.clone();
+    let previous_litellm_history = if request.append_only_history
+        && litellm
+        && wire_format == WireFormat::OpenaiChatCompletions
+    {
+        match filename_policy.as_ref().and_then(|(_, session)| session.upgrade()) {
+            Some(session) => tokio::select! {
+                biased;
+                _ = wait_for_abort_signal(params.abort_token.clone()) => {
+                    return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+                }
+                live = session.lock() => live.thread.sent_provider_history.clone(),
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
     let (mut http_parts, http_body, estimated_wire_size, adapter_settings, filename, sent_history) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -3453,7 +3471,7 @@ async fn prepare_owned_llm_stream_request(
                     &model_id, &model.name, wire_format, &http_parts.url,
                 );
                 let prepared = super::cache_diagnostics::prepare_sent_history(
-                    route, &http_parts.body, wire_format,
+                    route, &http_parts.body, wire_format, litellm, previous_litellm_history.as_ref(),
                     || check_wire_cancellation(cancellation).map_err(String::from),
                 )?;
                 Some(Arc::new(prepared))

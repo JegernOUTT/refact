@@ -140,7 +140,7 @@ impl LlmWireAdapter for OpenAiChatAdapter {
             && (!is_anthropic_family_model(settings) || litellm)
         {
             if litellm {
-                inject_cache_control_bounded(&mut messages, 4);
+                inject_litellm_cache_control(&mut messages);
             } else {
                 inject_cache_control(&mut messages);
             }
@@ -753,6 +753,10 @@ fn is_litellm(settings: &AdapterSettings) -> bool {
 /// Strategy: cache system message + 4 strategically positioned messages (quarter, middle, last2, last).
 fn inject_cache_control(messages: &mut [Value]) {
     inject_cache_control_bounded(messages, 5);
+}
+
+pub fn inject_litellm_cache_control(messages: &mut [Value]) {
+    inject_cache_control_bounded(messages, 4);
 }
 
 fn inject_cache_control_bounded(messages: &mut [Value], max_markers: usize) {

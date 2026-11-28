@@ -919,7 +919,7 @@ fn sanitize_value_with_parent(value: &Value, top_level: bool, parent_key: Option
     }
 }
 
-fn canonicalize_content_shape(value: Value, parent_key: Option<&str>) -> Value {
+pub(super) fn canonicalize_content_shape(value: Value, parent_key: Option<&str>) -> Value {
     if parent_key != Some("content") {
         return value;
     }
