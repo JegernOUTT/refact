@@ -274,6 +274,9 @@ async def owned_engine(request, tmp_path):
     try:
         await provider.start()
         write_fixture(workspace, config, cache, provider.port)
+        if request.module.__name__ == "test_chat_session_errors":
+            with (config / ".config" / "refact" / "privacy.yaml").open("a") as settings:
+                settings.write("hooks:\n  enabled: false\n")
         engine = Engine(copied, workspace, cache, config,
                         scheduler=request.module.__name__ == "test_scheduler_e2e")
         engine.start()

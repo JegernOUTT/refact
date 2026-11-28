@@ -3568,7 +3568,8 @@ mod tests {
             registry.open(project_root).await.unwrap()
         };
         state.sync_project_liveness(&entry).await;
-        let proxy_path = format!("/p/{}/v1/ping", entry.id);
+        let proxy_path = format!("/p/{}/v1/echo", entry.id);
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
 
         let mut trusted = Request::builder()
             .uri(&proxy_path)
@@ -3705,6 +3706,7 @@ mod tests {
         );
         let path = dir.path().join("daemon/projects.json");
         state.load_projects(path.clone()).await;
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         let mut entries = Vec::new();
         for name in ["a", "b"] {
             let root = dir.path().join(name);
@@ -3853,6 +3855,7 @@ mod tests {
         state
             .load_projects(dir.path().join("daemon/projects.json"))
             .await;
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         let root = dir.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
         let entry = state

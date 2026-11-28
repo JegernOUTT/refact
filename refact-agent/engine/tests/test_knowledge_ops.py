@@ -11,19 +11,17 @@ def write_memory(utility_engine, name, identifier, body="Original content here."
     return path
 
 
-async def graph_ids(client):
-    response = await client.get("/knowledge-graph")
-    assert response.status_code == 200, response.text
-    return {n["id"] for n in response.json()["nodes"] if n["node_type"].startswith("doc")}
+async def graph_ids(engine):
+    return {n["id"] for n in (await engine.graph())["nodes"] if n["node_type"].startswith("doc")}
 
 
-async def wait_indexed(client, identifier):
+async def wait_indexed(engine, identifier):
     await until(f"{identifier} visible in knowledge graph",
-                lambda: _contains(client, identifier))
+                lambda: _contains(engine, identifier))
 
 
-async def _contains(client, identifier):
-    return identifier in await graph_ids(client)
+async def _contains(engine, identifier):
+    return identifier in await graph_ids(engine)
 
 
 async def update(client, payload):
@@ -43,7 +41,9 @@ async def test_update_memory(utility_engine):
             "tags": ["test", "updated"], "kind": "decision", "filenames": ["src/main.rs"], "auto_link": False})
         assert response.status_code == 200, response.text
         assert response.json() == {"success": True}
-        graph = (await client.get("/knowledge-graph?include_content=1")).json()
+        graph = await utility_engine.graph()
+        read = await client.post("/knowledge/read-memory", json={"file_path": str(test_file)})
+        assert read.status_code == 200, read.text
     text = test_file.read_text()
     assert 'title: "Updated Title"' in text
     assert text.rstrip().endswith("Updated content here.")
@@ -54,7 +54,8 @@ async def test_update_memory(utility_engine):
     assert 'id: "test-123"' in text
     node = next(n for n in graph["nodes"] if n["id"] == "test-123")
     assert node["node_type"] == "doc_decision" and node["title"] == "Updated Title", node
-    assert node["content"].strip() == "Updated content here."
+    assert "content" not in node
+    assert read.json()["content"].strip() == "Updated content here."
 
 
 @pytest.mark.asyncio
@@ -81,11 +82,11 @@ async def test_update_rejects_invalid_status(utility_engine):
 async def test_delete_memory_permanent(utility_engine):
     test_file = write_memory(utility_engine, "test_delete.md", "test-delete")
     async with utility_engine.client() as client:
-        await wait_indexed(client, "test-delete")
+        await wait_indexed(utility_engine, "test-delete")
         response = await delete(client, {"file_path": str(test_file), "archive": False})
         assert response.status_code == 200, response.text
         assert response.json() == {"success": True}
-        ids = await graph_ids(client)
+        ids = await graph_ids(utility_engine)
     assert not test_file.exists()
     assert "test-delete" not in ids and {"kg-alpha", "kg-beta"} <= ids
 
@@ -94,11 +95,11 @@ async def test_delete_memory_permanent(utility_engine):
 async def test_delete_memory_archive(utility_engine):
     test_file = write_memory(utility_engine, "test_archive.md", "test-archive", "Content to archive.")
     async with utility_engine.client() as client:
-        await wait_indexed(client, "test-archive")
+        await wait_indexed(utility_engine, "test-archive")
         response = await delete(client, {"file_path": str(test_file), "archive": True})
         assert response.status_code == 200, response.text
         assert response.json() == {"success": True}
-        ids = await graph_ids(client)
+        ids = await graph_ids(utility_engine)
     assert test_file.exists()
     text = test_file.read_text()
     assert "status: archived" in text and "deprecated_at:" in text

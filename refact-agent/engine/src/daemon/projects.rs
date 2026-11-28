@@ -1102,10 +1102,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let project_root = dir.path().join("project");
         std::fs::create_dir_all(&project_root).unwrap();
-        let state = DaemonState::new(
+        let state = DaemonState::new_with_daemon_dir(
             DaemonConfig::default(),
             EventBus::new(dir.path().join("events.jsonl")),
             None,
+            dir.path().to_path_buf(),
+            0,
         );
         state.load_projects(dir.path().join("projects.json")).await;
         let entry = {
@@ -1113,9 +1115,9 @@ mod tests {
             registry.open(project_root).await.unwrap()
         };
         state.sync_project_liveness(&entry).await;
-        state.supervisor.ensure_worker(&entry).await.unwrap();
-        assert!(state.supervisor.worker_info(&entry.id).await.is_some());
-        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let (router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
+        let worker = state.supervisor.ensure_worker(&entry).await.unwrap();
+        assert_eq!(worker.state, crate::daemon::supervisor::WorkerState::Ready);
 
         let response = router
             .oneshot(

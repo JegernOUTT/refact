@@ -108,12 +108,6 @@ function trajectorySettings(): TrajectorySettingsResponse {
   };
 }
 
-function trajectorySettingsHandler() {
-  return http.get("*/v1/trajectory-settings", () =>
-    HttpResponse.json(trajectorySettings()),
-  );
-}
-
 const stores: AppStore[] = [];
 const telemetryFrame = (payload: PerformanceTelemetryResponse) => ({
   topic: "metrics.overview" as const,
@@ -122,8 +116,11 @@ const telemetryFrame = (payload: PerformanceTelemetryResponse) => ({
 });
 
 function setupTelemetry(payload: PerformanceTelemetryResponse) {
-  const bus = coreBusFixture([telemetryFrame(payload)]);
-  server.use(...bus.handlers, trajectorySettingsHandler());
+  const bus = coreBusFixture([
+    telemetryFrame(payload),
+    { topic: "settings.trajectory", payload: trajectorySettings() },
+  ]);
+  server.use(...bus.handlers);
   return bus;
 }
 
@@ -299,7 +296,14 @@ describe("PerformancePage", () => {
     expect(
       await screen.findByText("No telemetry samples yet"),
     ).toBeInTheDocument();
-    act(() => bus.topicError("metrics.overview", "unavailable", "telemetry"));
+    act(() =>
+      bus.push({
+        topic: "metrics.overview",
+        variant: "telemetry",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      }),
+    );
     const error = await screen.findByText("Performance telemetry unavailable");
     expect(error).toBeInTheDocument();
   });

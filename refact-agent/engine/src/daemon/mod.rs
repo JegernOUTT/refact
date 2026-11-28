@@ -36,6 +36,8 @@ pub mod runtime_coordinator;
 pub mod server;
 pub mod state;
 pub mod supervisor;
+#[cfg(test)]
+mod test_support;
 pub mod web;
 
 #[cfg(not(test))]

@@ -87,13 +87,17 @@
 }
 
 @container browser-toolbar (max-width: 359px) {
-  .toolbar {
-    gap: var(--rf-space-2xs);
-    padding-inline: var(--rf-space-2);
+  .followSlot {
+    display: none;
   }
 }
 
 @container browser-toolbar (max-width: 399px) {
+  .toolbar {
+    gap: var(--rf-space-2xs);
+    padding-inline: var(--rf-space-2);
+  }
+
   .secondary {
     display: none;
   }

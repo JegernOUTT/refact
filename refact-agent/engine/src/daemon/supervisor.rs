@@ -2879,16 +2879,31 @@ mod tests {
         }
     }
 
+    async fn supervisor_with_callbacks(
+        dir: &tempfile::TempDir,
+        events: EventBus,
+    ) -> (
+        Arc<Supervisor>,
+        tokio_util::task::AbortOnDropHandle<Result<(), hyper::Error>>,
+    ) {
+        let state = crate::daemon::state::DaemonState::new_with_daemon_dir(
+            crate::daemon::config::DaemonConfig::default(),
+            events,
+            None,
+            dir.path().join("daemon"),
+            0,
+        );
+        let (_, server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
+        (state.supervisor.clone(), server)
+    }
+
     #[tokio::test]
     #[serial_test::serial(daemon)]
     async fn auto_restart_keeps_readiness_pending_while_installation_is_fenced() {
         let _env = EnvGuard::fake_worker().expect("python is required for the restart regression");
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = Supervisor::new(
-            EventBus::new(dir.path().join("events.jsonl")),
-            dir.path().join("daemon"),
-            0,
-        );
+        let (supervisor, _server) =
+            supervisor_with_callbacks(&dir, EventBus::new(dir.path().join("events.jsonl"))).await;
         let entry = test_entry(dir.path().to_path_buf());
         let slot = supervisor.slot_for(&entry.id).await;
         supervisor
@@ -3054,11 +3069,8 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = Supervisor::new(
-            EventBus::new(dir.path().join("events.jsonl")),
-            dir.path().join("daemon"),
-            0,
-        );
+        let (supervisor, _server) =
+            supervisor_with_callbacks(&dir, EventBus::new(dir.path().join("events.jsonl"))).await;
         let entry = test_entry(dir.path().to_path_buf());
         let slot = supervisor.slot_for(&entry.id).await;
         {
@@ -3088,11 +3100,8 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let supervisor = Supervisor::new(
-            EventBus::new(dir.path().join("events.jsonl")),
-            dir.path().join("daemon"),
-            0,
-        );
+        let (supervisor, _server) =
+            supervisor_with_callbacks(&dir, EventBus::new(dir.path().join("events.jsonl"))).await;
         let entry = test_entry(dir.path().to_path_buf());
         let slot = supervisor.slot_for(&entry.id).await;
         {
@@ -3257,7 +3266,7 @@ mod tests {
             Ok::<_, Infallible>(service_fn(|_| async {
                 Ok::<_, Infallible>(
                     Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .status(StatusCode::FORBIDDEN)
                         .body(Body::from("Proxy key is incorrect"))
                         .unwrap(),
                 )
@@ -3291,7 +3300,7 @@ mod tests {
         for recover in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let events = EventBus::new(dir.path().join("events.jsonl"));
-            let supervisor = Supervisor::new(events.clone(), dir.path().join("daemon"), 0);
+            let (supervisor, _server) = supervisor_with_callbacks(&dir, events.clone()).await;
             let lsp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let ports = PortPair {
                 http_port: foreign_port,
@@ -3444,11 +3453,8 @@ mod tests {
         let _locks = EngineLocksDirGuard::set();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let supervisor = Supervisor::new(
-            EventBus::new(dir.path().join("events.jsonl")),
-            dir.path().join("daemon"),
-            8488,
-        );
+        let (supervisor, _server) =
+            supervisor_with_callbacks(&dir, EventBus::new(dir.path().join("events.jsonl"))).await;
         let entry = test_entry(root.clone());
 
         let ready = supervisor.ensure_worker(&entry).await.unwrap();
@@ -3529,11 +3535,8 @@ mod tests {
         let _locks = EngineLocksDirGuard::set();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let supervisor = Supervisor::new(
-            EventBus::new(dir.path().join("events.jsonl")),
-            dir.path().join("daemon"),
-            8488,
-        );
+        let (supervisor, _server) =
+            supervisor_with_callbacks(&dir, EventBus::new(dir.path().join("events.jsonl"))).await;
         let entry = test_entry(root.clone());
 
         let ready = supervisor.ensure_worker(&entry).await.unwrap();

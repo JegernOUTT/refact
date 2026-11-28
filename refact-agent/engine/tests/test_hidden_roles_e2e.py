@@ -130,7 +130,7 @@ def _goal_budget(**overrides) -> dict:
         "supervised": True,
         "explicit": True,
         "max_turns": 10,
-        "max_minutes": 15,
+        "max_minutes": None,
         "max_tokens": 200_000,
         "cooldown_ms": 1_500,
         "no_progress_token_threshold": 50,

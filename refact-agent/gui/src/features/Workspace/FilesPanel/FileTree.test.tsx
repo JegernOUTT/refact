@@ -72,6 +72,7 @@ const renderTree = (
 ) => {
   const paths: string[] = [];
   const bus = workspaceBusFixture(({ topic, scope }) => {
+    if (topic === "settings.privacy-policy") return privacyResponse;
     const { kind, params } = variantParams(scope.variant);
     if (topic !== "workspace.files" || kind !== "tree") return undefined;
     const path = params.get("path") ?? "";
@@ -93,10 +94,7 @@ const renderTree = (
       truncated: false,
     };
   });
-  server.use(
-    ...bus.handlers,
-    http.get("*/v1/privacy/policy", () => HttpResponse.json(privacyResponse)),
-  );
+  server.use(...bus.handlers);
   onTestFinished(() => bus.close());
   const view = render(<FilesPanel />, {
     preloadedState: {

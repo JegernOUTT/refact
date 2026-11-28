@@ -374,10 +374,12 @@ mod tests {
         let dir = crate::test_paths::tempdir();
         let project_root = dir.path().join("idle-project");
         std::fs::create_dir_all(&project_root).unwrap();
-        let state = DaemonState::new(
+        let state = DaemonState::new_with_daemon_dir(
             config(timeout_secs),
             EventBus::new(dir.path().join("events.jsonl")),
             None,
+            dir.path().to_path_buf(),
+            0,
         );
         state.load_projects(dir.path().join("projects.json")).await;
         let entry = {
@@ -419,6 +421,7 @@ mod tests {
             return;
         };
         let (_dir, state, entry) = harness(2).await;
+        let (router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         let worker = state.supervisor.ensure_worker(&entry).await.unwrap();
         assert_eq!(worker.state, WorkerState::Ready);
         store_idle_report_for_worker(&state, &entry.id).await;
@@ -427,7 +430,6 @@ mod tests {
         wait_for_stopped(&state, &entry.id).await;
         wait_for_idle_stopped_event(&state, &entry.id).await;
 
-        let router = crate::daemon::server::make_router(state.clone(), 8488);
         let response = router
             .oneshot(
                 Request::builder()
@@ -443,6 +445,7 @@ mod tests {
         assert_eq!(rewoken.state, WorkerState::Ready);
         assert_ne!(rewoken.pid, worker.pid);
         idle_task.abort();
+        let _ = idle_task.await;
         state.supervisor.stop_all().await;
     }
 
@@ -453,6 +456,8 @@ mod tests {
             return;
         };
         let (_dir, state, pinned_entry) = harness(1).await;
+        let (_router, _pinned_server) =
+            crate::daemon::test_support::serve_worker_callbacks(&state).await;
         let pinned_entry = {
             let mut registry = state.projects.write().await;
             registry
@@ -478,6 +483,7 @@ mod tests {
         state.supervisor.stop_all().await;
 
         let (_dir, state, entry) = harness(1).await;
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         state.supervisor.ensure_worker(&entry).await.unwrap();
         store_idle_report_for_worker(&state, &entry.id).await;
         state
@@ -499,6 +505,7 @@ mod tests {
             return;
         };
         let (_dir, state, entry) = harness(1).await;
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         state.supervisor.ensure_worker(&entry).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let old_activity = state

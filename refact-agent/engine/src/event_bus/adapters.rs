@@ -475,6 +475,7 @@ async fn forward_chat(
     let mut cuts = BTreeMap::new();
     let mut repair = BTreeSet::new();
     let mut unavailable = BTreeSet::new();
+    let mut pending_thread_cut = None;
     let Some(context) = gcx.upgrade() else {
         return ForwardExit::Shutdown;
     };
@@ -510,6 +511,7 @@ async fn forward_chat(
                 cuts.clear();
                 repair.clear();
                 unavailable.clear();
+                pending_thread_cut = None;
             }
             (snapshot, skills, locked.closed_flag.clone())
         };
@@ -525,8 +527,12 @@ async fn forward_chat(
             Topic::ChatSubmission,
         ] {
             let key = chat_key(&context, topic, id);
+            let repairing = repair.remove(&topic);
+            if topic == Topic::ChatThread && pending_thread_cut.is_some() {
+                continue;
+            }
             if !first
-                && !repair.remove(&topic)
+                && !repairing
                 && !context
                     .event_bus
                     .needs_checkpoint(&Partition::Project, &key)
@@ -534,6 +540,15 @@ async fn forward_chat(
                 continue;
             }
             let snapshot = project_chat_snapshot(topic, &payload);
+            if topic == Topic::ChatThread
+                && !first
+                && !repairing
+                && !unavailable.contains(&topic)
+                && expected_inner < snapshot_seq
+            {
+                pending_thread_cut = Some((snapshot_seq, snapshot));
+                continue;
+            }
             let result = if first {
                 context.event_bus.reset(Partition::Project, key, &snapshot)
             } else {
@@ -570,10 +585,28 @@ async fn forward_chat(
             let Some(context) = gcx.upgrade() else {
                 return ForwardExit::Shutdown;
             };
-            let refresh = CHAT_TOPICS.into_iter().any(|topic| {
-                context
+            if pending_thread_cut
+                .as_ref()
+                .is_some_and(|(seq, _)| *seq == expected_inner)
+            {
+                let (_, snapshot) = pending_thread_cut.take().unwrap();
+                let key = chat_key(&context, Topic::ChatThread, id);
+                if context
                     .event_bus
-                    .needs_checkpoint(&Partition::Project, &chat_key(&context, topic, id))
+                    .checkpoint(Partition::Project, key.clone(), &snapshot)
+                    .is_err()
+                {
+                    unavailable.insert(Topic::ChatThread);
+                    context
+                        .event_bus
+                        .checkpoint_unavailable(Partition::Project, key);
+                }
+            }
+            let refresh = CHAT_TOPICS.into_iter().any(|topic| {
+                (topic != Topic::ChatThread || pending_thread_cut.is_none())
+                    && context
+                        .event_bus
+                        .needs_checkpoint(&Partition::Project, &chat_key(&context, topic, id))
             });
             if refresh {
                 break;
@@ -655,8 +688,19 @@ async fn forward_chat(
                 };
                 if result.is_err() {
                     repair.insert(lane);
+                    if lane == Topic::ChatThread {
+                        pending_thread_cut = None;
+                    }
                 } else {
                     unavailable.remove(&lane);
+                    if lane == Topic::ChatThread
+                        && snapshot
+                        && pending_thread_cut
+                            .as_ref()
+                            .is_some_and(|(seq, _)| *seq == expected_inner)
+                    {
+                        pending_thread_cut = None;
+                    }
                 }
             }
             if !repair.is_empty() {
@@ -780,10 +824,15 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let key = chat_key(&gcx, Topic::ChatThread, &id);
         let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
-        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
         let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
         let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
-            Arc::downgrade(&gcx), id.clone(), session.clone(),
+            Arc::downgrade(&gcx),
+            id.clone(),
+            session.clone(),
         )));
         let initial = data(&mut conn).await;
         assert_eq!(initial.data_type, DataType::Snapshot);
@@ -815,6 +864,59 @@ mod tests {
             assert_eq!(delta.payload["seq"], offset.to_string());
             assert_eq!(delta.payload["type"], event_type);
         }
+    }
+
+    #[tokio::test]
+    async fn replay_rollover_forwards_queued_acks_before_checkpointing() {
+        use refact_runtime_api::event_bus::MAX_REPLAY_RECORDS;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = chat_key(&gcx, Topic::ChatThread, &id);
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
+        let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
+        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
+            Arc::downgrade(&gcx),
+            id.clone(),
+            session.clone(),
+        )));
+        let initial = data(&mut conn).await;
+        assert_eq!(initial.data_type, DataType::Snapshot);
+        let emit_ack = |session: &mut ChatSession, index: usize| {
+            session.emit(ChatEvent::Ack {
+                client_request_id: format!("ack-{index}"),
+                accepted: true,
+                result: None,
+            });
+        };
+        for index in 0..MAX_REPLAY_RECORDS {
+            emit_ack(&mut *session.lock().await, index);
+            let frame = data(&mut conn).await;
+            assert_eq!(frame.payload["client_request_id"], format!("ack-{index}"));
+        }
+        let end = MAX_REPLAY_RECORDS + 4;
+        {
+            let mut locked = session.lock().await;
+            for index in MAX_REPLAY_RECORDS..end {
+                emit_ack(&mut locked, index);
+            }
+        }
+        for index in MAX_REPLAY_RECORDS..end {
+            let frame = data(&mut conn).await;
+            assert_eq!(frame.epoch, initial.epoch);
+            assert_eq!(frame.data_type, DataType::Delta);
+            assert_eq!(frame.payload["client_request_id"], format!("ack-{index}"));
+            assert_eq!(frame.payload["seq"], (index + 1).to_string());
+            assert_eq!(frame.payload["accepted"], true);
+        }
+        let checkpoint = data(&mut conn).await;
+        assert_eq!(checkpoint.data_type, DataType::Snapshot);
+        assert_eq!(checkpoint.epoch, initial.epoch);
+        assert_eq!(checkpoint.payload["seq"], end.to_string());
     }
 
     fn assert_question(payload: &Value, seq: u64) {

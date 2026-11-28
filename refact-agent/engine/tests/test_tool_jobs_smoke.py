@@ -60,7 +60,10 @@ async def run(args):
                 await http.snapshot(chat)
                 permissions = await http.command(chat, "set_params", patch={"auto_approve_dangerous_commands": True})
                 assert permissions.get("status") == "applied", permissions
-                params = await http.command(chat, "set_params_versioned", patch={"model": MODEL, "mode": "agent"})
+                params = await http.command(
+                    chat, "set_params_versioned",
+                    patch={"model": MODEL, "mode": "agent", "code_mode_enabled": False},
+                )
                 assert params.get("status") == "applied", params
                 await http.command(chat, "user_message", content="Use cmdline_smoke exactly once and stop.")
                 await until("native command barrier entered", lambda: asyncio.to_thread((workspace / "started").exists))

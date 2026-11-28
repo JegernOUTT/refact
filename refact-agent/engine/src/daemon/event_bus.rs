@@ -818,7 +818,7 @@ async fn worker_connection(
         link.checkpoints_in_flight.retain(|key| next.contains(key));
         for key in &next {
             if !link.checkpoints_in_flight.contains(key)
-                && hub.needs_checkpoint(&Partition::Project, key)
+                && hub.needs_upstream_checkpoint(&Partition::Project, key)
                 && (link.applied.contains(key) || object_key(key))
             {
                 link.reset.insert(key.clone());
@@ -2353,6 +2353,51 @@ mod tests {
             !status.has_changed().unwrap(),
             "recovery must not reconnect the upstream feed"
         );
+    }
+
+    #[tokio::test]
+    async fn relay_preserves_chat_acks_across_replay_rollover() {
+        let fixture = broker().await;
+        let key = chat_thread("rollover");
+        let session = load_chat(&fixture.worker, "rollover").await;
+        let mut client = Client::open(&fixture.hub).await;
+        client.commit(&fixture.hub, Some(vec![key.clone()]), None);
+        let first = client.data(&key, DataType::Snapshot).await;
+        let emit = |session: &mut ChatSession, index: usize| {
+            session.emit(refact_chat_api::ChatEvent::Ack {
+                client_request_id: format!("receipt-{index}"),
+                accepted: true,
+                result: None,
+            });
+        };
+        for index in 0..MAX_REPLAY_RECORDS {
+            emit(&mut *session.lock().await, index);
+            let frame = client.data(&key, DataType::Delta).await;
+            assert_eq!(
+                frame.payload["client_request_id"],
+                format!("receipt-{index}")
+            );
+        }
+        let end = MAX_REPLAY_RECORDS + 4;
+        {
+            let mut locked = session.lock().await;
+            for index in MAX_REPLAY_RECORDS..end {
+                emit(&mut locked, index);
+            }
+        }
+        for index in MAX_REPLAY_RECORDS..end {
+            let frame = client.data(&key, DataType::Delta).await;
+            assert_eq!(frame.epoch, first.epoch);
+            assert_eq!(frame.seq.0, first.seq.0 + index as u64 + 1);
+            assert_eq!(
+                frame.payload["client_request_id"],
+                format!("receipt-{index}")
+            );
+        }
+        let cut = client.data(&key, DataType::Snapshot).await;
+        assert_eq!(cut.payload["seq"], end.to_string());
+        assert!(!client.seen.iter().any(|record| matches!(record,
+            WireRecord::Data(data) if data.data_type == DataType::Gap)));
     }
 
     #[tokio::test]

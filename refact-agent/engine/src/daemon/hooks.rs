@@ -371,10 +371,12 @@ mod tests {
             .enabled
             .then(|| config.auth.token.clone())
             .flatten();
-        let state = DaemonState::new(
+        let state = DaemonState::new_with_daemon_dir(
             config,
             EventBus::new(dir.path().join("events.jsonl")),
             auth_token,
+            dir.path().to_path_buf(),
+            0,
         );
         *state.projects.write().await = ProjectRegistry::empty(dir.path().join("projects.json"));
         state
@@ -564,7 +566,7 @@ mod tests {
         tokio::fs::create_dir_all(&project_root).await.unwrap();
         let state = test_state(hook_config(true), &dir).await;
         let entry = add_project(&state, project_root).await;
-        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let (router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
 
         let (status, value) = request_json(
             router,
@@ -614,7 +616,7 @@ mod tests {
         let state = test_state(config, &dir).await;
         let reopened = add_project(&state, project_root).await;
         assert_eq!(reopened.id, entry.id);
-        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let (router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
 
         let (status, value) = request_json(
             router,

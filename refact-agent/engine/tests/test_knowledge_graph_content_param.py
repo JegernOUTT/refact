@@ -1,16 +1,13 @@
+import json
+
+import aiohttp
 import pytest
+
+from event_bus_test_client import BusControlRejected, Interest, worker_bus
 
 from owned_utility_tests import ALPHA_BODY, ALPHA_FILE, BETA_BODY, BETA_FILE, utility_engine
 
 EXPECTED_DOCS = {"kg-alpha": "doc_code", "kg-beta": "doc_decision"}
-
-
-async def graph(client, query=""):
-    response = await client.get("/knowledge-graph" + query)
-    assert response.status_code == 200, f"Expected 200, got {response.status_code}: {response.text}"
-    data = response.json()
-    assert {"nodes", "edges", "stats"} <= set(data), data
-    return response, data
 
 
 def doc_nodes(data):
@@ -21,8 +18,7 @@ def doc_nodes(data):
 
 @pytest.mark.asyncio
 async def test_seeded_graph_structure(utility_engine):
-    async with utility_engine.client() as client:
-        _, data = await graph(client)
+    data = await utility_engine.graph()
     stats = data["stats"]
     assert stats["doc_count"] == 2 and stats["active_docs"] == 2, stats
     nodes = doc_nodes(data)
@@ -41,47 +37,44 @@ async def test_seeded_graph_structure(utility_engine):
 
 @pytest.mark.asyncio
 async def test_knowledge_graph_without_content(utility_engine):
-    async with utility_engine.client() as client:
-        _, data = await graph(client)
+    data = await utility_engine.graph()
     for node in doc_nodes(data).values():
         assert "content" not in node, f"Node {node['id']} should not have content by default"
 
 
 @pytest.mark.asyncio
-async def test_knowledge_graph_with_content_param_0(utility_engine):
+async def test_retired_graph_route_rejects_content_query(utility_engine):
     async with utility_engine.client() as client:
-        _, data = await graph(client, "?include_content=0")
-    for node in doc_nodes(data).values():
-        assert "content" not in node, f"Node {node['id']} should not have content with include_content=0"
+        for selector in ("0", "1", "yes"):
+            response = await client.get("/knowledge-graph", params={"include_content": selector})
+            assert response.status_code == 404, response.text
+            assert "KG_ALPHA_BODY_MARKER" not in response.text
 
 
 @pytest.mark.asyncio
-async def test_knowledge_graph_with_content_param_1(utility_engine):
+async def test_document_bodies_are_available_through_read_memory(utility_engine):
+    nodes = doc_nodes(await utility_engine.graph())
     async with utility_engine.client() as client:
-        _, data = await graph(client, "?include_content=1")
-    nodes = doc_nodes(data)
-    assert nodes["kg-alpha"]["content"].strip() == ALPHA_BODY
-    assert nodes["kg-beta"]["content"].strip() == BETA_BODY
-    assert all("content" not in n for n in data["nodes"] if not n["node_type"].startswith("doc"))
+        for identifier, expected in [("kg-alpha", ALPHA_BODY), ("kg-beta", BETA_BODY)]:
+            response = await client.post("/knowledge/read-memory", json={"file_path": nodes[identifier]["file_path"]})
+            assert response.status_code == 200, response.text
+            assert response.json()["content"].strip() == expected
 
 
 @pytest.mark.asyncio
-async def test_invalid_include_content_defaults_to_excluded(utility_engine):
-    async with utility_engine.client() as client:
-        _, data = await graph(client, "?include_content=yes")
-    for node in doc_nodes(data).values():
-        assert "content" not in node
+async def test_graph_subscription_rejects_an_inline_content_selector(utility_engine):
+    async with aiohttp.ClientSession() as session:
+        async with worker_bus(session, utility_engine.base_url) as bus:
+            with pytest.raises(BusControlRejected) as error:
+                await bus.subscribe(Interest("codeintel.status", variant="knowledge-graph-eyJpbmNsdWRlX2NvbnRlbnQiOnRydWV9"))
+    assert "invalid_scope" in str(error.value)
 
 
 @pytest.mark.asyncio
-async def test_knowledge_graph_response_size_difference(utility_engine):
-    async with utility_engine.client() as client:
-        without, data_without = await graph(client, "?include_content=0")
-        with_content, data_with = await graph(client, "?include_content=1")
-    assert data_without["stats"] == data_with["stats"]
-    expected_growth = sum(len(n["content"]) for n in doc_nodes(data_with).values())
-    assert expected_growth > 0
-    assert len(without.content) < len(with_content.content)
-    assert len(with_content.content) - len(without.content) >= expected_growth
-    assert b"KG_ALPHA_BODY_MARKER" in with_content.content
-    assert b"KG_ALPHA_BODY_MARKER" not in without.content
+async def test_metadata_snapshot_does_not_transfer_document_bodies(utility_engine):
+    graph = await utility_engine.graph()
+    nodes = doc_nodes(graph)
+    payload = json.dumps(graph)
+    assert all("content" not in node for node in graph["nodes"])
+    assert "KG_ALPHA_BODY_MARKER" not in payload and "KG_BETA_BODY_MARKER" not in payload
+    assert all(node["file_path"] for node in nodes.values())

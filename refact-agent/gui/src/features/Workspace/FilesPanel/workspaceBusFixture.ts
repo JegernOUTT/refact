@@ -5,7 +5,7 @@ export const workspaceBusUnavailable = Symbol("workspaceBusUnavailable");
 
 type WorkspaceKey = {
   topic: Topic;
-  scope: { variant?: string; project_id: string };
+  scope: { variant?: string; project_id: string; resource_id?: string };
 };
 
 export function variantParams(variant?: string) {
@@ -44,11 +44,12 @@ export function workspaceBusFixture(resolve: (key: WorkspaceKey) => unknown) {
     return payload === workspaceBusUnavailable
       ? {
           topic,
+          resource_id: scope.resource_id,
           variant,
           type: "unavailable",
           payload: { code: "unavailable" },
         }
-      : { topic, variant, payload };
+      : { topic, resource_id: scope.resource_id, variant, payload };
   });
   return {
     ...fixture,

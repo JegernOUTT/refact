@@ -23,7 +23,7 @@ TESTS = Path(__file__).resolve().parent
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
-from event_bus_test_client import worker_ready
+from event_bus_test_client import Interest, worker_bus, worker_ready
 from owned_engine import Engine, StubProvider, verified_copy, write_fixture
 
 LOGS = TESTS.parents[2] / ".refact/verification/owned-utility"
@@ -57,10 +57,10 @@ EXPECTED_NODEIDS = tuple(f"{module}::{name}" for module, names in (
     ("test_knowledge_graph_content_param.py", (
         "test_seeded_graph_structure",
         "test_knowledge_graph_without_content",
-        "test_knowledge_graph_with_content_param_0",
-        "test_knowledge_graph_with_content_param_1",
-        "test_invalid_include_content_defaults_to_excluded",
-        "test_knowledge_graph_response_size_difference")),
+        "test_retired_graph_route_rejects_content_query",
+        "test_document_bodies_are_available_through_read_memory",
+        "test_graph_subscription_rejects_an_inline_content_selector",
+        "test_metadata_snapshot_does_not_transfer_document_bodies")),
     ("test_knowledge_ops.py", (
         "test_update_memory",
         "test_update_memory_not_found",
@@ -163,6 +163,14 @@ class UtilityEngine:
     def client(self):
         return httpx.AsyncClient(base_url=self.base_url + "/v1", timeout=20, trust_env=False)
 
+    async def graph(self):
+        async with aiohttp.ClientSession() as session:
+            async with worker_bus(session, self.base_url) as bus:
+                await bus.subscribe(Interest("codeintel.status", variant="knowledge-graph-e30"))
+                graph = await bus.snapshot("codeintel.status")
+        assert {"nodes", "edges", "stats"} <= set(graph), graph
+        return graph
+
 
 def memory_text(identifier, title, tags, kind, filenames, links, body):
     quoted = lambda items: "[" + ", ".join(json.dumps(item) for item in items) + "]"
@@ -227,6 +235,11 @@ async def utility_engine(request, tmp_path):
     try:
         await provider.start()
         write_fixture(workspace, config, cache, provider.port)
+        privacy = config / ".config" / "refact" / "privacy.yaml"
+        source_pattern = json.dumps(str(workspace / "src" / "**"))
+        privacy.write_text(privacy.read_text().replace(
+            "patterns: ['*']", f"patterns: [{source_pattern}]", 1,
+        ))
         seed_workspace(workspace)
         engine = Engine(copied, workspace, cache, config)
         engine.start()

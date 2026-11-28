@@ -329,9 +329,13 @@ export type DeskActionBatchArgs = {
   endpoint_identity: string;
 };
 
-export type DeskActionExecuteArgs = OperatorDetailArgs & {
-  action_id: string;
+type DeskActionDetailArgs = OperatorDetailArgs & {
   project_id: string;
+  endpoint_identity: string;
+};
+
+export type DeskActionExecuteArgs = DeskActionDetailArgs & {
+  action_id: string;
   canonical_root: string;
   work_revision: number;
   artifact_id: string;
@@ -564,8 +568,15 @@ export const buddyOperatorWorkTag = (id: string) => ({
   id,
 });
 
+const deskActionDetailTag = (args: DeskActionDetailArgs) => ({
+  type: "BuddyDeskActionDetail" as const,
+  id: JSON.stringify([args.endpoint_identity, args.project_id, args.id]),
+});
+
 export const buddyOperatorApi = buddyApi
-  .enhanceEndpoints({ addTagTypes: ["BuddyOperatorWork"] })
+  .enhanceEndpoints({
+    addTagTypes: ["BuddyOperatorWork", "BuddyDeskActionDetail"],
+  })
   .injectEndpoints({
     endpoints: (builder) => ({
       recoverBuddyPublication: builder.mutation<
@@ -944,7 +955,7 @@ export const buddyOperatorApi = buddyApi
       }),
       getBuddyDeskActions: builder.query<
         OperatorPage<DeskAction[]>,
-        OperatorDetailArgs & { project_id: string }
+        DeskActionDetailArgs
       >({
         queryFn: async (args, api, _opts, baseQuery) => {
           const state = api.getState() as BuddyOperatorState;
@@ -986,6 +997,7 @@ export const buddyOperatorApi = buddyApi
         },
         providesTags: (_result, _error, args) => [
           buddyOperatorWorkTag(args.id),
+          deskActionDetailTag(args),
         ],
       }),
       getBuddyDeskActionsBatch: builder.query<
@@ -1083,10 +1095,7 @@ export const buddyOperatorApi = buddyApi
       >({
         queryFn: async (args, api, _opts, baseQuery) => {
           const state = api.getState() as BuddyOperatorState;
-          if (
-            args.endpoint_identity !== undefined &&
-            args.endpoint_identity !== buddyOperatorIdentity(state)
-          ) {
+          if (args.endpoint_identity !== buddyOperatorIdentity(state)) {
             return {
               error: {
                 status: "CUSTOM_ERROR",
@@ -1134,6 +1143,8 @@ export const buddyOperatorApi = buddyApi
             return invalidResponse(error);
           }
         },
+        invalidatesTags: (result, _error, args) =>
+          result ? [deskActionDetailTag(args)] : [],
       }),
       getBuddyOperatorWork: builder.query<
         OperatorPage<OperatorRecord<WorkItem>[]>,

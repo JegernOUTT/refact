@@ -137,7 +137,7 @@ CASES = {
     "abort": ["abort_while_streaming", "abort_idempotency", "abort_before_stream_starts"],
     "attachments": ["string_content_with_attachments", "multimodal_content_with_attachments", "attachments_exceed_image_limit", "attachment_missing_url", "attachment_invalid_data_url"],
     "editing": ["update_message", "remove_message", "retry_from_index", "snapshot_after_edit"],
-    "errors": ["invalid_model_error", "ack_correlation_invalid_content", "ack_correlation_duplicate", "uncapped_command_burst_drains"],
+    "errors": ["invalid_model_error", "http_correlation_invalid_content", "ack_correlation_duplicate", "uncapped_command_burst_drains"],
     "reliability": ["invalid_multimodal_content_rejected", "missing_type_field_rejected", "empty_content_array_accepted", "valid_text_content_accepted", "too_many_images_rejected", "trajectory_subscribe_receives_events"],
 }
 EXPECTED = {f"test_chat_session_{suite}.py::test_{name}" for suite, names in CASES.items() for name in names}

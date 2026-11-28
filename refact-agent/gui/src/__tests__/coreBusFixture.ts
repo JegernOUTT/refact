@@ -1,4 +1,6 @@
 import { http, HttpResponse } from "msw";
+import { MAX_RECORD_BYTES } from "../services/refact/eventBus/protocol";
+import { chunkSnapshot } from "./chatBusFixture";
 import type {
   ControlRequest,
   ErrorCode,
@@ -33,6 +35,7 @@ export function coreBusFixture(
       send: (data: unknown) => void;
       close: () => void;
       keys: Map<string, TopicKey>;
+      revoked: Set<string>;
       cursors: Map<string, number>;
     }
   >();
@@ -54,16 +57,22 @@ export function coreBusFixture(
     if (!scope) return;
     const seq = (session.cursors.get(key) ?? -1) + 1;
     session.cursors.set(key, seq);
-    session.send({
-      v: 1,
+    const meta = {
       topic,
-      type,
-      payload,
       scope,
       epoch,
       seq: String(seq),
       subscription_revision: session.revision,
-    });
+    };
+    const record = { v: 1, ...meta, type, payload };
+    if (
+      type === "snapshot" &&
+      encoder.encode(JSON.stringify(record)).byteLength > MAX_RECORD_BYTES
+    ) {
+      for (const chunk of chunkSnapshot(payload, meta)) session.send(chunk);
+    } else {
+      session.send(record);
+    }
   }
   const handlers = [
     http.get("*/v1/event-bus", ({ request }) => {
@@ -86,6 +95,7 @@ export function coreBusFixture(
             send,
             close,
             keys: new Map(),
+            revoked: new Set(),
             cursors: new Map(),
           });
           request.signal.addEventListener("abort", close, { once: true });
@@ -125,16 +135,23 @@ export function coreBusFixture(
           if (scope.kind !== "project" || scope.project_id !== project)
             continue;
           const key = idOf({ topic, ...scope });
-          next.set(key, { topic, scope });
-          if (!cursor) requested.set(key, { topic, scope });
-          if (cursor) session.cursors.set(key, Number(cursor.seq));
+          const revoked = session.revoked.delete(key);
+          const previous = revoked ? undefined : session.keys.get(key);
+          const interest = previous ?? { topic, scope };
+          next.set(key, interest);
+          if (!previous) {
+            if (cursor && !revoked)
+              session.cursors.set(key, Number(cursor.seq));
+            else requested.set(key, interest);
+          }
         }
         session.keys = next;
       }
       for (const { topic, scope } of control.reset ?? []) {
         if (scope.kind === "project" && scope.project_id === project) {
           const id = idOf({ topic, ...scope });
-          if (session.keys.has(id)) requested.set(id, { topic, scope });
+          const interest = session.keys.get(id);
+          if (interest) requested.set(id, interest);
         }
       }
       const ack = {
@@ -154,11 +171,7 @@ export function coreBusFixture(
         } else if (projectSnapshot) {
           const projection = projectSnapshot(key);
           const sendSnapshot = (value: Projection | undefined) => {
-            if (
-              value &&
-              idOf(value) === id &&
-              session.revision === ack.subscription_revision
-            )
+            if (value && idOf(value) === id && session.keys.get(id) === key)
               emit(session, value);
           };
           if (projection instanceof Promise) {
@@ -194,13 +207,15 @@ export function coreBusFixture(
       const id = idOf({ topic, variant, chatId });
       for (const session of sessions.values()) {
         const key = session.keys.get(id);
-        if (key)
+        if (key) {
+          if (code === "revoked") session.revoked.add(id);
           session.send({
             v: 1,
             topic: "_bus",
             type: "topic_error",
             payload: { ...key, code },
           });
+        }
       }
     },
     close: () => {

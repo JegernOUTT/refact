@@ -22,6 +22,7 @@ import type {
 } from "./operatorTypes";
 import {
   buddyOperatorApi,
+  buddyOperatorIdentity,
   type DeskAction,
 } from "../../services/refact/buddyOperator";
 import { useBuddyOperatorInvalidation } from "./bus/useBuddyOperatorInvalidation";
@@ -2898,6 +2899,7 @@ describe("BuddyDesk", () => {
       await store.dispatch(
         buddyOperatorApi.endpoints.executeBuddyDeskAction.initiate({
           id: item.id,
+          endpoint_identity: buddyOperatorIdentity(store.getState()),
           action_id: action.spec.action_id,
           project_id: project.project_id,
           canonical_root: project.canonical_root,

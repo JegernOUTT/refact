@@ -163,6 +163,7 @@ describe("Buddy operator read API", () => {
     const args = {
       id: "work-1",
       action_id: "action",
+      endpoint_identity: buddyOperatorIdentity(testStore.getState()),
       project_id: "project-1",
       canonical_root: "/repo",
       work_revision: 1,

@@ -116,7 +116,7 @@ export function BrowserShell({
               >
                 <DownloadsButton {...tab} />
               </div>
-              <div className={classNames(styles.slot, styles.secondary)}>
+              <div className={classNames(styles.slot, styles.followSlot)}>
                 <FollowAgentToggle {...tab} />
               </div>
               <div className={styles.slot}>

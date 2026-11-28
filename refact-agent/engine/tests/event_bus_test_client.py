@@ -19,7 +19,7 @@ ORDINARY_FIELDS = frozenset({
     "model", "mode", "tool_use", "parallel_tool_calls", "context_tokens_cap",
     "auto_compression_cap", "include_project_info", "auto_enrichment_enabled",
     "auto_compact_enabled", "boost_reasoning", "reasoning_effort", "thinking_budget",
-    "temperature", "frequency_penalty", "max_tokens",
+    "temperature", "frequency_penalty", "max_tokens", "code_mode_enabled",
 })
 
 

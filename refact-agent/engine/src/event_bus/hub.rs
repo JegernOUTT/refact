@@ -162,6 +162,7 @@ struct Replay {
     seq: Seq,
     kind: DataType,
     payload: Payload,
+    bytes: usize,
 }
 
 struct TopicState {
@@ -170,6 +171,7 @@ struct TopicState {
     snapshot_seq: Seq,
     replay: VecDeque<Replay>,
     replay_bytes: usize,
+    awaiting_remote_cut: bool,
     gap_reason: Option<GapReason>,
 }
 
@@ -181,6 +183,7 @@ impl TopicState {
             snapshot,
             replay: VecDeque::new(),
             replay_bytes: 0,
+            awaiting_remote_cut: false,
             gap_reason: None,
         }
     }
@@ -207,12 +210,24 @@ impl TopicState {
     }
 
     fn prune(&mut self) -> usize {
-        let len = self
-            .replay
-            .pop_front()
-            .map_or(0, |r| r.payload.len() + FRAME_OVERHEAD);
+        let len = self.replay.pop_front().map_or(0, |r| r.bytes);
         self.replay_bytes -= len;
         len
+    }
+
+    fn retire_snapshot(&mut self) -> usize {
+        let Some(record) = self
+            .replay
+            .iter_mut()
+            .rev()
+            .find(|record| record.seq == self.snapshot_seq && record.bytes == FRAME_OVERHEAD)
+        else {
+            return 0;
+        };
+        let added = record.payload.len();
+        record.bytes += added;
+        self.replay_bytes += added;
+        added
     }
 }
 
@@ -879,12 +894,21 @@ impl Hub {
     }
 
     pub(crate) fn needs_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
+        self.checkpoint_needed(partition, key, false)
+    }
+
+    pub(crate) fn needs_upstream_checkpoint(&self, partition: &Partition, key: &TopicKey) -> bool {
+        self.checkpoint_needed(partition, key, true)
+    }
+
+    fn checkpoint_needed(&self, partition: &Partition, key: &TopicKey, upstream: bool) -> bool {
         let lane = Lane(partition.clone(), key.clone());
         let state = self.state.lock();
-        state
-            .topics
-            .get(&lane)
-            .is_some_and(|topic| topic.snapshot.is_some() && !topic.anchored())
+        let topic = state.topics.get(&lane);
+        if upstream && topic.is_some_and(|topic| topic.awaiting_remote_cut) {
+            return false;
+        }
+        topic.is_some_and(|topic| topic.snapshot.is_some() && !topic.anchored())
             || state
                 .watched
                 .get(&lane)
@@ -1023,8 +1047,8 @@ impl Hub {
         let old = state.topics.get(&lane).ok_or(PublishError::Gap)?;
         let next = old.cursor.seq.0.checked_add(1).ok_or(PublishError::Gap)?;
         if old.snapshot.is_none()
-            || next.saturating_sub(old.snapshot_seq.0) > MAX_REPLAY_RECORDS as u64
-            || self_would_evict_anchor(old, blob.len() + FRAME_OVERHEAD)
+            || (lane.1.topic != Topic::ChatThread
+                && would_evict_anchor(old, next, blob.len() + FRAME_OVERHEAD))
         {
             return Err(PublishError::Gap);
         }
@@ -1164,17 +1188,21 @@ impl Hub {
                     return Err(PublishError::InvalidRemoteRecord);
                 }
                 let mut state = self.state.lock();
-                let old = state.topics.get(&lane).ok_or(PublishError::Gap)?;
+                let old = state.topics.get_mut(&lane).ok_or(PublishError::Gap)?;
                 if old.cursor.epoch == cursor.epoch && cursor.seq <= old.cursor.seq {
                     return Ok(());
                 }
                 if old.cursor.epoch != cursor.epoch
                     || old.cursor.seq.0.checked_add(1) != Some(cursor.seq.0)
                     || old.snapshot.is_none()
-                    || cursor.seq.0.saturating_sub(old.snapshot_seq.0) > MAX_REPLAY_RECORDS as u64
-                    || self_would_evict_anchor(old, blob.len() + FRAME_OVERHEAD)
                 {
                     return Err(PublishError::Gap);
+                }
+                if would_evict_anchor(old, cursor.seq.0, blob.len() + FRAME_OVERHEAD) {
+                    if lane.1.topic != Topic::ChatThread {
+                        return Err(PublishError::Gap);
+                    }
+                    old.awaiting_remote_cut = true;
                 }
                 state.append(lane, cursor, DataType::Delta, blob)
             }
@@ -1305,13 +1333,16 @@ impl Hub {
     }
 }
 
-fn self_would_evict_anchor(old: &TopicState, incoming: usize) -> bool {
+fn would_evict_anchor(old: &TopicState, seq: u64, incoming: usize) -> bool {
+    if seq.saturating_sub(old.snapshot_seq.0) > MAX_REPLAY_RECORDS as u64 {
+        return true;
+    }
     let since = old
         .replay
         .iter()
         .rev()
         .take_while(|r| r.seq > old.snapshot_seq)
-        .map(|r| r.payload.len() + FRAME_OVERHEAD)
+        .map(|r| r.bytes)
         .sum::<usize>();
     since + incoming > MAX_REPLAY_BYTES
 }
@@ -1670,10 +1701,16 @@ impl State {
             // re-anchor it when the retained replay still bridges the new anchor to the cursor.
             if cursor.seq > old.snapshot_seq && old.can_resume(&cursor) {
                 self.snapshot_bytes = self.snapshot_bytes - old_bytes + snapshot.len();
+                self.replay_bytes += old.retire_snapshot();
+                while old.replay_bytes > MAX_REPLAY_BYTES {
+                    self.replay_bytes -= old.prune();
+                }
                 old.snapshot = Some(snapshot);
                 old.snapshot_seq = cursor.seq;
+                old.awaiting_remote_cut = false;
                 old.gap_reason = None;
             }
+            self.trim_global_replay();
             return Ok(Update::Kept);
         }
         if self.topics.get(&lane).is_some_and(|s| {
@@ -1688,9 +1725,11 @@ impl State {
             .or_insert_with(|| TopicState::new(cursor.clone(), None));
         self.snapshot_bytes -= entry.snapshot.as_ref().map_or(0, |s| s.len());
         self.snapshot_bytes += snapshot.len();
+        self.replay_bytes += entry.retire_snapshot();
         entry.snapshot = Some(snapshot);
         entry.snapshot_seq = cursor.seq;
         entry.cursor = cursor;
+        entry.awaiting_remote_cut = false;
         entry.gap_reason = None;
         Ok(Update::Advanced)
     }
@@ -1698,13 +1737,16 @@ impl State {
     fn append(&mut self, lane: Lane, cursor: Cursor, kind: DataType, payload: Payload) -> bool {
         let State {
             topics,
-            watched,
             replay_bytes,
             order,
             ..
         } = self;
         let entry = topics.get_mut(&lane).expect("snapshot precedes replay");
-        if latest_only(&lane.1) || !payload.fits_record() {
+        let chunked_anchor = lane.1.topic == Topic::ChatThread
+            && kind == DataType::Snapshot
+            && entry.snapshot_seq == cursor.seq
+            && !payload.fits_record();
+        if latest_only(&lane.1) || (!chunked_anchor && !payload.fits_record()) {
             *replay_bytes -= entry.replay_bytes;
             entry.replay.clear();
             entry.replay_bytes = 0;
@@ -1719,7 +1761,7 @@ impl State {
             return false;
         }
         *order = order.wrapping_add(1);
-        let bytes = payload.len() + FRAME_OVERHEAD;
+        let bytes = FRAME_OVERHEAD + if chunked_anchor { 0 } else { payload.len() };
         *replay_bytes += bytes;
         entry.replay_bytes += bytes;
         entry.replay.push_back(Replay {
@@ -1727,14 +1769,20 @@ impl State {
             seq: cursor.seq,
             kind,
             payload,
+            bytes,
         });
         entry.cursor = cursor;
         while entry.replay.len() > MAX_REPLAY_RECORDS || entry.replay_bytes > MAX_REPLAY_BYTES {
             *replay_bytes -= entry.prune();
         }
+        self.trim_global_replay()
+    }
+
+    fn trim_global_replay(&mut self) -> bool {
         let mut broke = false;
-        while *replay_bytes > GLOBAL_REPLAY_BYTES {
-            let Some((lane, oldest)) = topics
+        while self.replay_bytes > GLOBAL_REPLAY_BYTES {
+            let Some((lane, oldest)) = self
+                .topics
                 .iter_mut()
                 .filter(|(_, topic)| !topic.replay.is_empty())
                 .min_by_key(|(_, topic)| topic.replay[0].order)
@@ -1742,8 +1790,11 @@ impl State {
                 break;
             };
             let anchored = oldest.anchored();
-            *replay_bytes -= oldest.prune();
-            broke |= anchored && !oldest.anchored() && watched.contains_key(lane);
+            self.replay_bytes -= oldest.prune();
+            if anchored && !oldest.anchored() {
+                oldest.awaiting_remote_cut |= lane.1.topic == Topic::ChatThread;
+                broke |= self.watched.contains_key(lane);
+            }
         }
         broke
     }
@@ -1939,19 +1990,23 @@ impl Subscription {
                         .is_some_and(|snapshot| !snapshot.fits_record())
             });
             if let Some(state) = state.filter(|s| !skip_to_latest && s.can_resume(cursor)) {
-                if cursor != current && self.chunk.is_none() {
+                if cursor != current {
                     let next = Seq(cursor.seq.0 + 1);
                     let index = state.replay.len() - (current.seq.0 - cursor.seq.0) as usize;
                     let record = state.replay.get(index)?;
                     if record.seq == next {
-                        if self.out_of_credit() {
-                            return None;
-                        }
-                        self.take_credit(next, now);
                         let cursor = Cursor {
                             epoch: current.epoch.clone(),
                             seq: next,
                         };
+                        if !record.payload.fits_record() {
+                            return self.next_chunk(&record.payload, cursor, revision, now);
+                        }
+                        self.drop_chunk();
+                        if self.out_of_credit() {
+                            return None;
+                        }
+                        self.take_credit(next, now);
                         self.cursor = Some(cursor.clone());
                         return Some(out(
                             cursor,
@@ -1962,7 +2017,7 @@ impl Subscription {
                 }
             } else if !skip_to_latest
                 && !next_is_chunked_cut
-                && self.chunk.is_none()
+                && (self.chunk.is_none() || self.lane.1.topic == Topic::ChatThread)
                 && self.gap_for.as_ref() != Some(current)
             {
                 let reason =
@@ -1975,6 +2030,7 @@ impl Subscription {
                         });
                 self.gap_for = Some(current.clone());
                 // Recovery follows automatically; the client may still explicitly reset this key.
+                self.drop_chunk();
                 self.cursor = None;
                 return Some(out(
                     current.clone(),
@@ -2035,6 +2091,24 @@ impl Subscription {
                 OutgoingPayload::Blob(snapshot.clone()),
             ));
         }
+        self.next_chunk(snapshot, anchor, revision, now)
+    }
+
+    fn next_chunk(
+        &mut self,
+        snapshot: &Payload,
+        anchor: Cursor,
+        revision: u64,
+        now: Instant,
+    ) -> Option<Outgoing> {
+        let key = self.lane.1.clone();
+        let out = |cursor, kind, payload| Outgoing {
+            key,
+            cursor,
+            kind,
+            revision,
+            payload,
+        };
         let count = snapshot.len().div_ceil(CHUNK_BYTES);
         match &mut self.chunk {
             Some(chunk) if chunk.cursor == anchor && chunk.next < count => {
@@ -2844,6 +2918,95 @@ mod tests {
             let chunk: SnapshotChunk = serde_json::from_value(frame.payload).unwrap();
             assert_eq!(chunk.index, index);
             index += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_chat_cut_replays_queued_acks_on_worker_and_relay() {
+        let worker = Arc::new(Hub::new());
+        let relay = Arc::new(Hub::new());
+        let topic = chat("project", Topic::ChatThread, "rollover");
+        let p = principal("viewer");
+        let (mut upstream, upstream_id) = open(&worker, &p).await;
+        worker
+            .commit(
+                &p,
+                req(&upstream_id, 1, vec![(topic.clone(), None)]),
+                |_| Ok(Partition::Project),
+            )
+            .unwrap();
+        ack(&mut upstream, 1).await;
+        worker
+            .checkpoint(Partition::Project, topic.clone(), &json!({"cut": 0}))
+            .unwrap();
+        let first = next(&mut upstream).await;
+        relay.ingest(Partition::Project, first.clone()).unwrap();
+        let (mut downstream, downstream_id) = open(&relay, &p).await;
+        relay
+            .commit(
+                &p,
+                req(&downstream_id, 1, vec![(topic.clone(), None)]),
+                |_| Ok(Partition::Project),
+            )
+            .unwrap();
+        ack(&mut downstream, 1).await;
+        assert_eq!(next(&mut downstream).await.data_type, DataType::Snapshot);
+
+        for n in 1..=3 {
+            worker
+                .publish_delta(Partition::Project, topic.clone(), &json!({"ack": n}))
+                .unwrap();
+        }
+        let snapshot = "x".repeat(MAX_REPLAY_BYTES + 1);
+        worker
+            .checkpoint(Partition::Project, topic.clone(), &snapshot)
+            .unwrap();
+        worker
+            .publish_delta(Partition::Project, topic.clone(), &json!({"after": true}))
+            .unwrap();
+        let check_ack = |record: &DataEnvelope, n| {
+            assert_eq!(record.data_type, DataType::Delta);
+            assert_eq!(record.epoch, first.epoch);
+            assert_eq!(record.seq, Seq(n));
+            assert_eq!(record.payload, json!({"ack": n}));
+        };
+        for n in 1..=3 {
+            let record = next(&mut upstream).await;
+            check_ack(&record, n);
+            relay.ingest(Partition::Project, record).unwrap();
+        }
+        let begin = next(&mut upstream).await;
+        assert_eq!(begin.data_type, DataType::SnapshotBegin);
+        assert_eq!(begin.seq, Seq(4));
+        relay.ingest(Partition::Project, begin).unwrap();
+        loop {
+            let record = next(&mut upstream).await;
+            let done = record.data_type == DataType::SnapshotEnd;
+            relay.ingest(Partition::Project, record).unwrap();
+            if done {
+                break;
+            }
+        }
+        let after = next(&mut upstream).await;
+        assert_eq!(after.payload, json!({"after": true}));
+        relay.ingest(Partition::Project, after).unwrap();
+
+        for n in 1..=3 {
+            check_ack(&next(&mut downstream).await, n);
+        }
+        let begin = next(&mut downstream).await;
+        assert_eq!(begin.data_type, DataType::SnapshotBegin);
+        assert_eq!(begin.seq, Seq(4));
+        assert_eq!(
+            drain_chunks(&mut downstream, &begin, 0).await,
+            (snapshot.len() + 2).div_ceil(CHUNK_BYTES)
+        );
+        let after = next(&mut downstream).await;
+        assert_eq!(after.seq, Seq(5));
+        assert_eq!(after.payload, json!({"after": true}));
+        for hub in [worker, relay] {
+            hub.forget(Partition::Project, &topic);
+            assert_eq!(hub.state.lock().replay_bytes, 0);
         }
     }
 

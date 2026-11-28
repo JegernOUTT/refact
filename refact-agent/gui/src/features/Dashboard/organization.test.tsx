@@ -78,18 +78,19 @@ describe("organization API snapshots", () => {
         scope: expect.objectContaining({ variant: next }) as unknown,
       }),
     );
-    await act(async () => {
+    act(() => {
       bus.push({
         topic: "workspace.organization",
         variant: first,
         payload: { revision: 2, items: [taxon("new")], next_cursor: null },
       });
-      await Promise.resolve();
     });
-    expect(result.current.currentData?.items.map((item) => item.id)).toEqual([
-      "new",
-    ]);
-    expect(result.current.currentData?.revision).toBe(2);
+    await waitFor(() => {
+      expect(result.current.currentData?.items.map((item) => item.id)).toEqual([
+        "new",
+      ]);
+      expect(result.current.currentData?.revision).toBe(2);
+    });
   });
 
   it("rejects a repeated taxonomy cursor instead of continuing indefinitely", async () => {

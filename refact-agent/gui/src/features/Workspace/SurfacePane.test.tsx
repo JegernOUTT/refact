@@ -1,11 +1,18 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
+import { coreBusFixture } from "../../__tests__/coreBusFixture";
+import * as busTransport from "../../services/refact/eventBus/transport";
 import * as ChatModule from "../Chat/Chat";
 import * as DesignModule from "../Design";
+import {
+  installWorktreeBus,
+  renderOnWorktreeBus,
+} from "../Worktrees/worktreeBusTestFixture";
 import { SurfacePane } from "./SurfacePane";
+import { activityTestConfig } from "./activitySse.fixture";
 import {
   makeSurfaceKey,
   makeWorktreeDiffSurfaceKey,
@@ -46,9 +53,6 @@ describe("SurfacePane", () => {
         });
       }),
     );
-    server.use(
-      http.get("*/v1/git/status", () => HttpResponse.json({ roots: [] })),
-    );
   });
 
   it("renders an empty placeholder when no surface is selected", () => {
@@ -63,25 +67,30 @@ describe("SurfacePane", () => {
   it.each(["vscode", "jetbrains", "ide"] as const)(
     "renders dedicated worktree reviews on %s without Git panel capability",
     async (host) => {
-      server.use(
-        http.get("*/v1/worktrees/:id/diff", () =>
-          HttpResponse.json({
-            id: "review-wt",
-            status: {},
-            files: [],
-            stats: {
-              files_changed: 0,
-              committed_files: 0,
-              staged_files: 0,
-              unstaged_files: 0,
-              untracked_files: 0,
-            },
-            patch: "",
-            patch_truncated: false,
-          }),
-        ),
+      const transport = vi.spyOn(busTransport, "ideBusTransport");
+      transport.mockImplementation(() =>
+        busTransport.fetchBusTransport("http://127.0.0.1:8001/v1/event-bus"),
       );
-      render(
+      onTestFinished(() => transport.mockRestore());
+      installWorktreeBus(({ topic }) =>
+        topic === "workspace.worktrees"
+          ? {
+              id: "review-wt",
+              status: {},
+              files: [],
+              stats: {
+                files_changed: 0,
+                committed_files: 0,
+                staged_files: 0,
+                unstaged_files: 0,
+                untracked_files: 0,
+              },
+              patch: "",
+              patch_truncated: false,
+            }
+          : undefined,
+      );
+      renderOnWorktreeBus(
         <SurfacePane
           surfaceKey={makeWorktreeDiffSurfaceKey({
             worktreeId: "review-wt",
@@ -157,11 +166,20 @@ describe("SurfacePane", () => {
   });
 
   it("renders the main Git surface directly", async () => {
-    render(<SurfacePane surfaceKey={makeSurfaceKey("git", "main")} />);
+    const bus = coreBusFixture([
+      { topic: "workspace.git", payload: { roots: [] } },
+    ]);
+    server.use(...bus.handlers);
+    renderOnWorktreeBus(
+      <SurfacePane surfaceKey={makeSurfaceKey("git", "main")} />,
+      { preloadedState: { config: activityTestConfig } },
+    );
 
     expect(await screen.findByTestId("git-main-panel")).toBeInTheDocument();
     expect(
-      screen.getByText("Open a folder inside a Git repository to see its log."),
+      await screen.findByText(
+        "Open a folder inside a Git repository to see its log.",
+      ),
     ).toBeInTheDocument();
   });
 

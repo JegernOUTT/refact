@@ -14,7 +14,11 @@ import type {
   WorktreeRecordView,
   WorktreeSyncResponse,
 } from "../../services/refact";
-import type { TaskBoard, TaskMeta } from "../../services/refact/tasks";
+import type {
+  TaskBoard,
+  TaskDetailProjection,
+  TaskMeta,
+} from "../../services/refact/tasks";
 import { WorktreeDiffSurface } from "./WorktreeDiffSurface";
 import { WorktreeDiffPanel } from "./WorktreeDiffPanel";
 import { MergeWorktreeModal } from "./MergeWorktreeModal";
@@ -186,6 +190,9 @@ function makeChatState(chatId: string, worktree?: WorktreeMeta | null): Chat {
 
 let records: WorktreeRecordView[];
 let bus: ReturnType<typeof installWorktreeBus>;
+let taskProjection:
+  | { detail: TaskDetailProjection; board: TaskBoard }
+  | undefined;
 
 function syncStatus(id: string, targetBranch: string): WorktreeSyncResponse {
   return {
@@ -252,15 +259,16 @@ function taskHandlers(record: WorktreeRecordView) {
       },
     ],
   };
+  taskProjection = {
+    detail: {
+      meta: task,
+      board_summary: null,
+      planner_trajectories: [],
+      agent_trajectories: [],
+    },
+    board,
+  };
   return [
-    http.get("*/v1/tasks/task-1", () => HttpResponse.json({ meta: task })),
-    http.get("*/v1/tasks/task-1/board", () => HttpResponse.json(board)),
-    http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-      HttpResponse.json([]),
-    ),
-    http.get("*/v1/tasks/task-1/trajectories/agents", () =>
-      HttpResponse.json([]),
-    ),
     http.get("*/v1/task/task-1/memories", () =>
       HttpResponse.json({
         task_id: "task-1",
@@ -281,7 +289,12 @@ function taskHandlers(record: WorktreeRecordView) {
 
 beforeEach(() => {
   records = [];
+  taskProjection = undefined;
   bus = installWorktreeBus(({ topic, scope }) => {
+    if (scope.resource_id === "task-1") {
+      if (topic === "task.detail") return taskProjection?.detail;
+      if (topic === "task.board") return taskProjection?.board;
+    }
     const { kind, params } = variantParams(scope.variant);
     if (topic === "workspace.git" && kind === "diff") {
       const root = params.get("root");
@@ -393,7 +406,7 @@ describe("Worktree lifecycle GUI", () => {
     ).toBe(true);
   });
 
-  test("merge modal success path invalidates task queries and shows summary", async () => {
+  test("merge modal reports completion and keeps cleanup warnings visible", async () => {
     const record = makeRecord();
     const mergeCalls: JsonObject[] = [];
     const onOpenChange = vi.fn();
@@ -422,7 +435,7 @@ describe("Worktree lifecycle GUI", () => {
       ),
     );
     const store = setUpStore({ config: configState() });
-    const dispatchSpy = vi.spyOn(store, "dispatch");
+    const onMerged = vi.fn();
 
     const { user } = render(
       <MergeWorktreeModal
@@ -431,6 +444,7 @@ describe("Worktree lifecycle GUI", () => {
         record={record}
         taskId="task-1"
         onOpenChange={onOpenChange}
+        onMerged={onMerged}
       />,
       { store },
     );
@@ -452,8 +466,8 @@ describe("Worktree lifecycle GUI", () => {
       delete_after_merge: true,
       include_uncommitted: true,
     });
-    expect(dispatchSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "tasksApi/invalidateTags" }),
+    expect(onMerged).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: record.meta.id, status: "merged" }),
     );
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });

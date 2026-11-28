@@ -881,6 +881,30 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    fn assert_project_cookie(headers: &HeaderMap, project_id: &str) {
+        let cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        let cookie_pair = cookie.split(';').next().unwrap();
+        assert!(!cookie_pair.contains("secret-token"));
+        assert!(cookie.contains(&format!("Path=/p/{project_id}/")));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::COOKIE, HeaderValue::from_str(cookie_pair).unwrap());
+        assert!(crate::daemon::auth::project_cookie_from_headers(
+            &request_headers,
+            project_id,
+            "secret-token",
+        )
+        .is_some());
+        assert!(crate::daemon::auth::project_cookie_from_headers(
+            &request_headers,
+            "different-project",
+            "secret-token",
+        )
+        .is_none());
+    }
+
     #[tokio::test]
     async fn tokenized_project_gui_sets_cookie_and_redirects() {
         let test = test_state_with_auth(Some("secret-token")).await;
@@ -906,23 +930,7 @@ mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             &format!("/p/{}/", entry.id)
         );
-        assert!(response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains(&format!(
-                "refact_daemon_auth=project:{}:secret-token",
-                entry.id
-            )));
-        assert!(response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains(&format!("Path=/p/{}/", entry.id)));
+        assert_project_cookie(response.headers(), &entry.id);
     }
 
     #[tokio::test]
@@ -947,17 +955,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert!(cookie.contains(&format!(
-            "refact_daemon_auth=project:{}:secret-token",
-            entry.id
-        )));
-        assert!(cookie.contains(&format!("Path=/p/{}/", entry.id)));
+        assert_project_cookie(response.headers(), &entry.id);
     }
 
     #[tokio::test]

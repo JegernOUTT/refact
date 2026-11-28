@@ -522,9 +522,10 @@ describe("ActivityRail", () => {
   });
 
   it("badges unique changed git paths when the git panel is available", async () => {
-    server.use(
-      http.get("*/v1/git/status", () =>
-        HttpResponse.json({
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.git",
+        payload: {
           roots: [
             {
               root: "/repo",
@@ -554,12 +555,14 @@ describe("ActivityRail", () => {
               untracked_included: true,
             },
           ],
-        }),
-      ),
-    );
+        },
+      },
+    ]);
+    server.use(...bus.handlers);
     const store = createRailStore();
     store.dispatch(setPanelsForced(true));
     renderRail(store);
+    start(store);
 
     const gitSlot = screen.getByRole("button", { name: "Git" }).closest("div");
     if (!gitSlot) throw new Error("missing git rail slot");
@@ -569,9 +572,10 @@ describe("ActivityRail", () => {
   });
 
   it("badges changes, untracked and conflicted files from the extended status", async () => {
-    server.use(
-      http.get("*/v1/git/status", () =>
-        HttpResponse.json({
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.git",
+        payload: {
           roots: [
             {
               root: "/repo",
@@ -604,12 +608,14 @@ describe("ActivityRail", () => {
               ],
             },
           ],
-        }),
-      ),
-    );
+        },
+      },
+    ]);
+    server.use(...bus.handlers);
     const store = createRailStore();
     store.dispatch(setPanelsForced(true));
     renderRail(store);
+    start(store);
 
     const gitSlot = screen.getByRole("button", { name: "Git" }).closest("div");
     if (!gitSlot) throw new Error("missing git rail slot");
@@ -619,9 +625,10 @@ describe("ActivityRail", () => {
   });
 
   it("caps huge git badges while exposing the exact count accessibly and in the tooltip", async () => {
-    server.use(
-      http.get("*/v1/git/status", () =>
-        HttpResponse.json({
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.git",
+        payload: {
           roots: [
             {
               root: "/repo",
@@ -639,12 +646,14 @@ describe("ActivityRail", () => {
               })),
             },
           ],
-        }),
-      ),
-    );
+        },
+      },
+    ]);
+    server.use(...bus.handlers);
     const store = createRailStore();
     store.dispatch(setPanelsForced(true));
     const view = renderRail(store);
+    start(store);
     const button = screen.getByRole("button", { name: "Git" });
     await waitFor(() =>
       expect(button).toHaveAccessibleDescription("10000 changed files"),

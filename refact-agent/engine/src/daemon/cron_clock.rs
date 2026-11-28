@@ -1096,7 +1096,14 @@ mod tests {
         due.auto_expire_after_ms = 0;
         let original_content = write_tasks(&root, &[due]).await;
         let events = EventBus::new(dir.path().join("events.jsonl"));
-        let state = DaemonState::new(DaemonConfig::default(), events.clone(), None);
+        let state = DaemonState::new_with_daemon_dir(
+            DaemonConfig::default(),
+            events.clone(),
+            None,
+            dir.path().to_path_buf(),
+            0,
+        );
+        let (_router, _server) = crate::daemon::test_support::serve_worker_callbacks(&state).await;
         state.load_projects(dir.path().join("projects.json")).await;
         {
             let mut registry = state.projects.write().await;
