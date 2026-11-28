@@ -3550,7 +3550,6 @@ async fn run_llm_generation_with_progress(
             stream_prepare_started_at,
             expected_board_execution,
             progress,
-            prepared.filename_policy,
         ),
     )
     .await
@@ -3834,7 +3833,6 @@ async fn run_stream_attempt(
     chat_id: &str,
     expected_board_execution: Option<&Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
-    prepared_filename_policy: Option<&Arc<refact_privacy::PrivacyPolicy>>,
 ) -> StreamAttemptOutcome {
     #[cfg(test)]
     let forced = FORCE_FENCE_HELD.try_with(|_| ()).is_ok();
@@ -3889,35 +3887,24 @@ async fn run_stream_attempt(
         );
         return StreamAttemptOutcome::Paused;
     }
-    let (recovery_budget, filename_policy, has_sent_history) = {
+    let (recovery_budget, has_sent_history) = {
         let mut session = session_arc.lock().await;
         if let Some(progress) = &progress {
             progress.advance_locked(&mut session, TurnProgressStage::Privacy);
         }
         super::request_timing::mark(super::request_timing::Stage::PrivacyStart);
-        let history = crate::privacy::filename_filter::check_history(
-            &app.gcx, &mut session, &model_rec.base.id,
-        ).and_then(|policy| {
-            if prepared_filename_policy.is_none_or(|old| !Arc::ptr_eq(old, &policy) && **old != *policy) {
-                crate::privacy::filename_filter::check_messages_with_policy(
-                    &app.gcx, &policy, &llm_request.messages, &model_rec.base.id,
-                )?;
-            }
-            Ok(policy)
-        });
+        let clearance = crate::privacy::filename_filter::check_messages(
+            &app.gcx, &llm_request.messages, &model_rec.base.id,
+        );
         super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
-        let filename_policy = match history {
-            Ok(policy) => policy,
-            Err(message) => {
-                session.discard_draft_for_pause();
-                session.append_error_message(make_ui_only_error_message(&message));
-                session.set_runtime_state(SessionState::Paused, Some(message));
-                return StreamAttemptOutcome::Paused;
-            }
-        };
+        if let Err(message) = clearance {
+            session.discard_draft_for_pause();
+            session.append_error_message(make_ui_only_error_message(&message));
+            session.set_runtime_state(SessionState::Paused, Some(message));
+            return StreamAttemptOutcome::Paused;
+        }
         (
             session.recovery_budget.clone(),
-            filename_policy,
             session.thread.sent_provider_history.is_some(),
         )
     };
@@ -3963,7 +3950,6 @@ async fn run_stream_attempt(
             Some(chat_id.to_string()),
             count_permission,
             abort_flag.clone(),
-            Some((filename_policy.clone(), Arc::downgrade(session_arc))),
         )
         .map(tokio_util::task::AbortOnDropHandle::new)
     } else {
@@ -4011,7 +3997,7 @@ async fn run_stream_attempt(
             &mut collector,
             stream_prepare_started_at,
             progress,
-            Some((filename_policy, Arc::downgrade(session_arc))),
+            Some(Arc::downgrade(session_arc)),
         )),
     )
     .await;
@@ -4573,7 +4559,6 @@ async fn run_streaming_generation(
     stream_prepare_started_at: Option<Instant>,
     expected_board_execution: Option<Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
-    prepared_filename_policy: Arc<refact_privacy::PrivacyPolicy>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -4627,7 +4612,6 @@ async fn run_streaming_generation(
             &chat_id,
             expected_board_execution.as_ref(),
             progress.clone(),
-            Some(&prepared_filename_policy),
         )
         .await;
         let StreamAttemptOutcome::Completed(attempt_result) = attempt_result else {
@@ -5026,7 +5010,6 @@ mod tests {
             project_root: Some(root.into()),
             settings: refact_work_core::coordination_settings(),
             llm: None,
-            run_privacy: Default::default(),
             nested: NestedCalls {
                 used: 1,
                 limit: 1,
@@ -6344,7 +6327,6 @@ mod tests {
                         &notify,
                         None,
                         &chat_id,
-                        None,
                         None,
                         None,
                     ),

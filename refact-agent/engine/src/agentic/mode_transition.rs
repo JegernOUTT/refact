@@ -96,15 +96,6 @@ fn check_cancelled(request: &ReconstructionRequest<'_>) -> Result<(), String> {
     }
 }
 
-struct MessageAudit<'a>(&'a [ChatMessage]);
-impl refact_privacy::PrivacyAudited for MessageAudit<'_> {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(self.0)
-    }
-}
-
 const ANALYSIS_PREVIEW_CAP: usize = 16000;
 const ANALYSIS_PREVIEW_FLOOR: usize = 250;
 
@@ -548,15 +539,7 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         let prompt = fit_analysis_prompt(&mut steps, input_limit, attempt.render, |prompt| {
             analysis_prompt_tokens(tokenizer.clone(), attempt.bytes_per_token, prompt)
         })?;
-        let mut analysis = ChatMessage::new("user".into(), prompt);
-        crate::privacy::records::carry_records_into(&mut analysis, request.messages)
-            .map_err(|e| e.to_string())?;
-        crate::privacy::destinations::clear_for_model(
-            &gcx,
-            MessageAudit(std::slice::from_ref(&analysis)),
-            &model_rec.base,
-        )
-        .map_err(|e| e.to_string())?;
+        let analysis = ChatMessage::new("user".into(), prompt);
         check_cancelled(request)?;
         match run_subchat(gcx.clone(), vec![analysis], config.clone()).await {
             Ok(result) => break result,
@@ -647,7 +630,6 @@ async fn reconstruct_context_inner(
         .await
         .map_err(|e| e.to_string())?;
     let model_rec = crate::caps::resolve_chat_model(caps, &model)?;
-    let mut reread_records = std::collections::HashMap::new();
     let mut preloaded = std::collections::HashMap::new();
     // Only canonical, conversation-allowlisted, runtime-cleared paths may be read by assembly.
     for paths in [
@@ -686,15 +668,7 @@ async fn reconstruct_context_inner(
                 &canonical,
             )
             .await?;
-            let record = crate::privacy::records::declared_file_record(&gcx, &canonical)?;
-            let mut audit = ChatMessage::default();
-            crate::privacy::records::attach_record(&mut audit, record.clone());
-            crate::privacy::destinations::clear_for_model(
-                &gcx,
-                MessageAudit(std::slice::from_ref(&audit)),
-                &model_rec.base,
-            )
-            .map_err(|e| e.to_string())?;
+            crate::privacy::filename_filter::check_path(&gcx, &model_rec.base.id, &canonical)?;
             // Read the same canonical path that was cleared, once; pure assembly must
             // never resolve the original alias again after the privacy check.
             if tokio::fs::metadata(&canonical)
@@ -709,7 +683,6 @@ async fn reconstruct_context_inner(
                 .await
                 .map_err(|e| e.to_string())?;
             preloaded.insert(path.clone(), content);
-            reread_records.insert(path.clone(), record);
             safe.push(path.clone());
         }
         *paths = safe;
@@ -733,9 +706,7 @@ async fn reconstruct_context_inner(
         })
         .flatten()
         .collect();
-    let carried =
-        crate::privacy::records::records_to_carry(request.messages).map_err(|e| e.to_string())?;
-    attach_reconstruction_records(&mut messages, &carried, &reread_records);
+    mark_reconstructed_messages(&mut messages);
     if let Some(summary) = messages
         .iter_mut()
         .find(|message| message.extra.contains_key("reconstruction_summary"))
@@ -757,36 +728,23 @@ async fn reconstruct_context_inner(
     })
 }
 
-/// Fresh derived `user` messages carry the source provenance union; fresh context files
-/// carry the records of their own re-read files; cloned control messages keep their own.
-fn attach_reconstruction_records(
-    messages: &mut [ChatMessage],
-    carried: &[refact_privacy::FileRecord],
-    reread_records: &std::collections::HashMap<String, refact_privacy::FileRecord>,
-) {
-    let mut carried_once = false;
+fn mark_reconstructed_messages(messages: &mut [ChatMessage]) {
+    let mut marked_summary = false;
     for message in messages.iter_mut() {
         if !message.message_id.is_empty() {
             continue;
         }
         message.message_id = uuid::Uuid::new_v4().to_string();
-        let records = match &message.content {
-            ChatContent::ContextFiles(files) => files
-                .iter()
-                .filter_map(|file| reread_records.get(&file.file_name).cloned())
-                .collect::<Vec<_>>(),
-            _ if message.role == "user" && !carried_once => {
-                carried_once = true;
-                message
-                    .extra
-                    .insert("reconstruction_summary".into(), serde_json::json!({}));
-                carried.to_vec()
-            }
-            _ => Vec::new(),
-        };
-        crate::privacy::records::merge_records(message, records);
+        if message.role == "user"
+            && !marked_summary
+            && !matches!(&message.content, ChatContent::ContextFiles(_))
+        {
+            marked_summary = true;
+            message
+                .extra
+                .insert("reconstruction_summary".into(), serde_json::json!({}));
+        }
     }
-    crate::privacy::records::compact_reconstruction_privacy(messages);
 }
 
 pub async fn analyze_mode_transition(
@@ -853,7 +811,7 @@ mod tests {
         assert!(text.contains("question"));
     }
 
-    use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
+    use crate::call_validation::{ChatContent, ChatMessage};
 
     #[test]
     fn reconstruction_cancellation_is_checked_before_work() {
@@ -1109,154 +1067,6 @@ mod tests {
         assert!(
             kept[0] >= kept[1],
             "calibrated density never keeps less: {kept:?}"
-        );
-    }
-
-    fn guarded_record(path: &str, zone: &str) -> refact_privacy::FileRecord {
-        refact_privacy::FileRecord {
-            path: path.to_string(),
-            zone: zone.to_string(),
-            attribution: refact_privacy::Attribution::Declared,
-        }
-    }
-
-    fn message_records(message: &ChatMessage) -> Vec<refact_privacy::FileRecord> {
-        message
-            .extra
-            .get("privacy")
-            .map(|value| {
-                serde_json::from_value::<refact_privacy::PrivacyRecord>(value.clone())
-                    .unwrap()
-                    .files
-            })
-            .unwrap_or_default()
-    }
-
-    fn context_file_message(file_name: &str) -> ChatMessage {
-        ChatMessage {
-            role: "context_file".to_string(),
-            content: ChatContent::ContextFiles(vec![ContextFile {
-                file_name: file_name.to_string(),
-                file_content: "fn main() {}\n".to_string(),
-                line1: 1,
-                line2: 1,
-                ..Default::default()
-            }]),
-            ..Default::default()
-        }
-    }
-
-    fn cloned_control(
-        id: &str,
-        role: &str,
-        records: Vec<refact_privacy::FileRecord>,
-    ) -> ChatMessage {
-        let mut message = ChatMessage {
-            message_id: id.to_string(),
-            role: role.to_string(),
-            content: ChatContent::SimpleText(format!("{role} body")),
-            ..Default::default()
-        };
-        crate::privacy::records::merge_records(&mut message, records);
-        message
-    }
-
-    #[test]
-    fn attach_reconstruction_records_stamps_union_once_per_reconstruction() {
-        let secret = guarded_record("secret.rs", "secrets");
-        let another = guarded_record("another.rs", "secrets");
-        let other = guarded_record("other.rs", "secrets");
-        let reread = guarded_record("src/a.rs", "secrets");
-        let carried = vec![secret.clone(), another.clone()];
-        let reread_records =
-            std::collections::HashMap::from([("src/a.rs".to_string(), reread.clone())]);
-        let mut messages = vec![
-            context_file_message("src/a.rs"),
-            ChatMessage::new("user".to_string(), "narrative".to_string()),
-            ChatMessage::new("user".to_string(), "continuation".to_string()),
-            cloned_control("evt-1", "event", vec![secret.clone()]),
-            cloned_control("plan-1", "plan", vec![other.clone()]),
-        ];
-
-        attach_reconstruction_records(&mut messages, &carried, &reread_records);
-
-        assert_eq!(message_records(&messages[0]), vec![reread.clone()]);
-        assert_eq!(message_records(&messages[1]), carried);
-        assert!(message_records(&messages[2]).is_empty());
-        assert!(messages[3].extra.get("privacy").is_none());
-        assert_eq!(message_records(&messages[4]), vec![other.clone()]);
-        assert!(messages.iter().all(|m| !m.message_id.is_empty()));
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|m| message_records(m) == carried)
-                .count(),
-            1
-        );
-        let attached = refact_privacy::records_from_messages(&messages)
-            .unwrap()
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect::<std::collections::HashSet<_>>();
-        for record in [secret, another, reread, other] {
-            assert!(attached.contains(&record), "{record:?} must survive");
-        }
-    }
-
-    #[test]
-    fn reconstruction_guarded_record_still_refuses_untrusted_provider() {
-        let policy = refact_privacy::PrivacyPolicy {
-            blocked: Vec::new(),
-            zones: vec![
-                refact_privacy::Zone {
-                    name: "secrets".to_string(),
-                    patterns: vec!["secret.rs".to_string()],
-                    send_to: vec!["trusted".to_string()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                },
-                refact_privacy::Zone {
-                    name: "normal".to_string(),
-                    patterns: vec!["*".to_string()],
-                    send_to: vec!["*".to_string()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                },
-            ],
-            subagents: refact_privacy::SubagentPolicy::default(),
-            ..Default::default()
-        };
-        let compiled = policy.compile().unwrap();
-        let source = cloned_control(
-            "src-1",
-            "user",
-            vec![guarded_record("secret.rs", "secrets")],
-        );
-        let carried = crate::privacy::records::records_to_carry(&[source]).unwrap();
-        let mut messages = vec![
-            context_file_message("src/a.rs"),
-            ChatMessage::new("user".to_string(), "narrative".to_string()),
-            ChatMessage::new("user".to_string(), "continuation".to_string()),
-            cloned_control("evt-1", "event", carried.clone()),
-        ];
-
-        attach_reconstruction_records(&mut messages, &carried, &std::collections::HashMap::new());
-
-        let destination = |id: &str| refact_privacy::Destination {
-            id: refact_privacy::DestinationId(id.to_string()),
-            kind: refact_privacy::DestinationKind::Provider,
-            display_name: id.to_string(),
-        };
-        assert!(
-            refact_privacy::clear(
-                MessageAudit(&messages),
-                &destination("untrusted"),
-                &compiled
-            )
-            .is_err(),
-            "compaction must not hide guarded records from the gate"
-        );
-        assert!(
-            refact_privacy::clear(MessageAudit(&messages), &destination("trusted"), &compiled)
-                .is_ok()
         );
     }
 

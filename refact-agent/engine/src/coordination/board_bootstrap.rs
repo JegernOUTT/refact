@@ -265,12 +265,7 @@ async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>,
             .ok_or_else(|| board_source.failure(BoardIndexFailure::ProjectionLimit))?;
         row_count = row_count.saturating_add(rows.len());
         let bytes = super::bounds::serialized_size(
-            &(
-                &task_dir,
-                rows.iter()
-                    .map(|row| (row, &row.source_records))
-                    .collect::<Vec<_>>(),
-            ),
+            &(&task_dir, &rows),
             settings
                 .max_work_history_bytes
                 .saturating_sub(projection_bytes),

@@ -11,12 +11,6 @@ import { PythonTool } from "./PythonTool";
 import { AppTool } from "./AppTool";
 import { isAppToolName } from "./appToolModel";
 import { normalizeToolName } from "../../../utils/toolNameAliases";
-import { useThreadId } from "../../../features/Chat/Thread/ChatThreadContext";
-import { PrivacyToolResult } from "../../../features/Privacy/PrivacyToolResult";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../../services/refact/privacy";
 import styles from "./ToolJobResult.module.css";
 
 // Render the delivered native body directly: never create another tool call or
@@ -28,7 +22,6 @@ export function ToolJobResult({
   result: NativeToolJobResult;
   embedded?: boolean;
 }) {
-  const threadId = useThreadId();
   const [open, setOpen] = useState(false);
   const { message, toolName, toolCall } = result;
   const toolResult: ToolResult | undefined =
@@ -37,19 +30,6 @@ export function ToolJobResult({
       : typeof message.content === "string"
         ? { ...message, content: message.content }
         : { ...message, content: message.content };
-  if (
-    toolResult &&
-    (extractPrivacyShellMetadata(toolResult.extra) !== null ||
-      isPrivacyRefusalContent(toolResult.content))
-  ) {
-    return (
-      <PrivacyToolResult
-        threadId={threadId}
-        toolCallId={toolResult.tool_call_id}
-        result={toolResult}
-      />
-    );
-  }
   if (toolResult && toolCall && normalizeToolName(toolName) === "python") {
     return <PythonTool toolCall={toolCall} result={toolResult} />;
   }

@@ -2354,35 +2354,14 @@ async fn handle_user_message(
             );
             return QueueCommandOutcome::Continue;
         };
-        let (chat_id, thread, history, version) = {
+        let (thread, version) = {
             let session = context.session_arc.lock().await;
-            (
-                session.chat_id.clone(),
-                session.thread.clone(),
-                session.messages.clone(),
-                session.trajectory_version,
-            )
+            (session.thread.clone(), session.trajectory_version)
         };
-        let mut message = user_message_with_client_message_id(
+        let message = user_message_with_client_message_id(
             parse_content_with_attachments(&serde_json::json!(text), &[]),
             client_message_id,
         );
-        if let Err(error) = crate::buddy::companion::stamp_question_provenance(
-            context.app.gcx.clone(),
-            &chat_id,
-            &thread,
-            &history,
-            &mut message,
-        )
-        .await
-        {
-            reject_unappended_send(
-                &mut *context.session_arc.lock().await,
-                &context.request_id,
-                error,
-            );
-            return QueueCommandOutcome::Continue;
-        }
         let companion_unchanged = |session: &ChatSession| {
             !session.closed
                 && session.trajectory_version == version
@@ -2998,17 +2977,8 @@ fn user_context_batch(
     if let Some(files) = manual_context_files_message(context_files) {
         input.push(files);
     }
-    let mut user_message = user_message_with_client_message_id(content, client_message_id);
-    for message in app_context {
-        if let Ok(records) = refact_privacy::records_from_messages(std::slice::from_ref(&message)) {
-            crate::privacy::records::merge_records(
-                &mut user_message,
-                records.into_iter().map(|(_, record)| record),
-            );
-        }
-        input.push(message);
-    }
-    input.push(user_message);
+    input.extend(app_context);
+    input.push(user_message_with_client_message_id(content, client_message_id));
     input
 }
 

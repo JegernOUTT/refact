@@ -181,7 +181,6 @@ pub enum ExecStatusKind {
     Starting,
     Running,
     Exited,
-    SandboxLauncherFailed,
     Failed,
     Killed,
     TimedOut,
@@ -192,7 +191,6 @@ pub enum ExecStatus {
     Starting,
     Running,
     Exited { exit_code: Option<i32> },
-    SandboxLauncherFailed { exit_code: i32 },
     Failed { message: String },
     Killed,
     TimedOut,
@@ -206,9 +204,6 @@ impl ExecStatus {
             ExecStatus::Exited {
                 ..
             } => ExecStatusKind::Exited,
-            ExecStatus::SandboxLauncherFailed {
-                ..
-            } => ExecStatusKind::SandboxLauncherFailed,
             ExecStatus::Failed {
                 ..
             } => ExecStatusKind::Failed,
@@ -221,7 +216,6 @@ impl ExecStatus {
         matches!(
             self,
             ExecStatus::Exited { .. }
-                | ExecStatus::SandboxLauncherFailed { .. }
                 | ExecStatus::Failed { .. }
                 | ExecStatus::Killed
                 | ExecStatus::TimedOut
@@ -265,21 +259,6 @@ pub struct ExecReadinessProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExecSandboxMode {
-    ReadOnly,
-    WorkspaceWrite,
-    FullAccess,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExecSandboxSpec {
-    pub mode: ExecSandboxMode,
-    pub ro_paths: Vec<PathBuf>,
-    pub rw_paths: Vec<PathBuf>,
-    pub allow_network: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEnvPolicy {
     Inherit,
     Scrubbed { passthrough: Vec<String> },
@@ -292,7 +271,7 @@ pub struct ExecAuditMeta {
     pub justification: Option<String>,
 }
 
-/// Settled only by the execution monitor after effect and observation quiescence.
+/// Settled only by the execution monitor after process and output quiescence.
 pub trait ExecLifecycleGuard: Send + Sync + std::fmt::Debug {
     fn settle(&self);
 }
@@ -303,10 +282,8 @@ pub struct ExecSpawnRequest {
     pub argv: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
     pub env: HashMap<String, String>,
-    pub sandbox: Option<ExecSandboxSpec>,
     pub env_policy: ExecEnvPolicy,
     pub audit: Option<ExecAuditMeta>,
-    pub observe: bool,
     pub mode: ExecMode,
     pub tty: bool,
     pub rows: u16,
@@ -344,12 +321,10 @@ impl ExecSpawnRequest {
             argv: None,
             cwd: None,
             env: HashMap::new(),
-            sandbox: None,
             env_policy: ExecEnvPolicy::Scrubbed {
                 passthrough: Vec::new(),
             },
             audit: None,
-            observe: false,
             mode,
             tty: false,
             rows: 24,
@@ -410,11 +385,6 @@ impl ExecSpawnRequest {
         self
     }
 
-    pub fn with_sandbox(mut self, sandbox: ExecSandboxSpec) -> Self {
-        self.sandbox = Some(sandbox);
-        self
-    }
-
     pub fn with_env_policy(mut self, env_policy: ExecEnvPolicy) -> Self {
         self.env_policy = env_policy;
         self
@@ -422,11 +392,6 @@ impl ExecSpawnRequest {
 
     pub fn with_audit(mut self, audit: ExecAuditMeta) -> Self {
         self.audit = Some(audit);
-        self
-    }
-
-    pub fn with_observe(mut self, observe: bool) -> Self {
-        self.observe = observe;
         self
     }
 
@@ -829,7 +794,6 @@ mod tests {
     fn test_spawn_request_confinement_metadata_defaults() {
         let request = ExecSpawnRequest::foreground("echo hello");
 
-        assert_eq!(request.sandbox, None);
         assert_eq!(
             request.env_policy,
             ExecEnvPolicy::Scrubbed {
@@ -837,7 +801,6 @@ mod tests {
             }
         );
         assert_eq!(request.audit, None);
-        assert!(!request.observe);
     }
 
     #[test]
@@ -910,13 +873,6 @@ mod tests {
             ExecStatusKind::Exited
         );
         assert_eq!(
-            ExecStatus::SandboxLauncherFailed {
-                exit_code: 125
-            }
-            .kind(),
-            ExecStatusKind::SandboxLauncherFailed
-        );
-        assert_eq!(
             ExecStatus::Failed {
                 message: "nope".to_string()
             }
@@ -929,10 +885,6 @@ mod tests {
         assert!(!ExecStatus::Running.is_terminal());
         assert!(ExecStatus::Exited {
             exit_code: Some(0)
-        }
-        .is_terminal());
-        assert!(ExecStatus::SandboxLauncherFailed {
-            exit_code: 125
         }
         .is_terminal());
         assert!(ExecStatus::Failed {

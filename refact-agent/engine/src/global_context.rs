@@ -29,7 +29,7 @@ use crate::exec::ExecRegistry;
 use crate::files_in_workspace::DocumentsState;
 use crate::integrations::browser_runtime::BrowserRuntime;
 use crate::integrations::sessions::IntegrationSession;
-use crate::privacy::{PrivacyObservationRuntimeState, PrivacySettings};
+use crate::privacy::PrivacySettings;
 use crate::ext::hooks_runner::HooksConfig;
 use crate::scheduler::SchedulerConfig;
 use crate::voice::SharedVoiceService;
@@ -273,21 +273,8 @@ struct EngineGlobalConfig {
     terminal_security: TerminalSecurityConfig,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalSecurityMode {
-    Off,
-    Audit,
-    #[default]
-    ApprovalOnly,
-    SandboxPreferred,
-    SandboxRequired,
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TerminalSecurityConfig {
-    #[serde(default)]
-    pub mode: TerminalSecurityMode,
     #[serde(default)]
     pub env_passthrough: Vec<String>,
 }
@@ -420,13 +407,10 @@ pub struct GlobalContext {
     pub privacy_settings: Arc<StdRwLock<Arc<PrivacySettings>>>,
     pub privacy_policy_load: Arc<StdRwLock<refact_privacy::PolicyLoad>>,
     pub(crate) privacy_policy_io: AMutex<()>,
-    pub(crate) python_write_revocations:
-        StdMutex<Vec<std::sync::Weak<refact_python_kernel::write_revocation::WriteRevocation>>>,
     pub privacy_classification: crate::privacy::classification_cache::ClassificationCache,
     pub(crate) filename_privacy: crate::privacy::filename_filter::FilenameCache,
     pub file_index: Arc<crate::file_index::FileIndex>,
     pub privacy_match_counts: Arc<StdRwLock<crate::privacy::PrivacyMatchCounts>>,
-    pub privacy_observation_runtime: Arc<StdRwLock<PrivacyObservationRuntimeState>>,
     pub indexing_everywhere: Arc<StdRwLock<Arc<crate::files_blocklist::IndexingEverywhere>>>,
     pub integration_sessions:
         Arc<AMutex<HashMap<String, Arc<AMutex<Box<dyn IntegrationSession>>>>>>,
@@ -1280,14 +1264,10 @@ pub async fn create_global_context(
         privacy_settings: Arc::new(StdRwLock::new(Arc::new(PrivacySettings::default()))),
         privacy_policy_load: Arc::new(StdRwLock::new(refact_privacy::PolicyLoad::default())),
         privacy_policy_io: AMutex::new(()),
-        python_write_revocations: StdMutex::new(Vec::new()),
         privacy_classification: Default::default(),
         filename_privacy: Default::default(),
         file_index: Arc::new(crate::file_index::FileIndex::default()),
         privacy_match_counts: Arc::new(StdRwLock::new(Default::default())),
-        privacy_observation_runtime: Arc::new(StdRwLock::new(
-            PrivacyObservationRuntimeState::default(),
-        )),
         indexing_everywhere: Arc::new(StdRwLock::new(Arc::new(
             crate::files_blocklist::IndexingEverywhere::default(),
         ))),
@@ -1350,7 +1330,6 @@ pub async fn create_global_context(
         workspace_leases: Arc::new(StdMutex::new(Default::default())),
     };
     let gcx = Arc::new(cx);
-    crate::privacy::classification_cache::start_warming(&gcx);
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
     crate::ext::hooks_runner::start_prompt_hook_warming(&gcx);
     crate::tokens::start_selection_warming(&gcx);
@@ -1501,16 +1480,6 @@ pub mod tests {
         assert_eq!(
             std::fs::read(config.join("indexing.yaml")).unwrap(),
             b"blocklist: []\n"
-        );
-    }
-
-    #[test]
-    fn terminal_security_defaults_to_approval_only() {
-        let cfg: EngineGlobalConfig = serde_yaml::from_str("{}").unwrap();
-
-        assert_eq!(
-            cfg.terminal_security.mode,
-            TerminalSecurityMode::ApprovalOnly
         );
     }
 
@@ -1884,14 +1853,10 @@ pub mod tests {
             privacy_settings: Arc::new(StdRwLock::new(Arc::new(PrivacySettings::default()))),
             privacy_policy_load: Arc::new(StdRwLock::new(refact_privacy::PolicyLoad::default())),
             privacy_policy_io: AMutex::new(()),
-            python_write_revocations: StdMutex::new(Vec::new()),
             privacy_classification: Default::default(),
             filename_privacy: Default::default(),
             file_index: Arc::new(crate::file_index::FileIndex::default()),
             privacy_match_counts: Arc::new(StdRwLock::new(Default::default())),
-            privacy_observation_runtime: Arc::new(StdRwLock::new(
-                PrivacyObservationRuntimeState::default(),
-            )),
             indexing_everywhere: Arc::new(StdRwLock::new(Arc::new(
                 crate::files_blocklist::IndexingEverywhere::default(),
             ))),

@@ -76,7 +76,6 @@ pub async fn move_file(
             }
         }
     }
-    let moved = crate::python_tool::run_output::moved_source(&gcx, source, destination).await?;
     tokio::fs::rename(source, destination)
         .await
         .map_err(|error| error.to_string())?;
@@ -84,15 +83,6 @@ pub async fn move_file(
     source_guard.commit(WriteKind::Deleted, None);
     remove_memory_document_for_path(gcx.clone(), &source.to_path_buf()).await;
     remove_memory_document_for_path(gcx.clone(), &destination.to_path_buf()).await;
-    Box::pin(
-        crate::python_tool::run_output::reconcile_native_artifact_move(
-            &gcx,
-            Some(&moved),
-            destination,
-        ),
-    )
-    .await
-    .map_err(|e| format!("File was moved, but artifact privacy reconciliation failed: {e}"))?;
     Ok((
         source_text.unwrap_or_default().into(),
         current_destination

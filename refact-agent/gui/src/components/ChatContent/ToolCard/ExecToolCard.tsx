@@ -4,11 +4,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useToolCallActivity } from "./useToolCallActivity";
 import { useStoredOpen } from "../useStoredOpen";
 import { useDeferredToolOutput } from "../useDeferredChatMessages";
-import { PrivacyToolResult } from "../../../features/Privacy/PrivacyToolResult";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../../services/refact/privacy";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import type { ToolCall } from "../../../services/refact/types";
@@ -78,13 +73,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
     false,
   );
   const deferred = useDeferredToolOutput(threadId, compact, open);
-  const privateResult =
-    deferred.result &&
-    (extractPrivacyShellMetadata(deferred.result.extra) !== null ||
-      isPrivacyRefusalContent(deferred.result.content))
-      ? deferred.result
-      : undefined;
-  const result = privateResult ? compact : deferred.result ?? compact;
+  const result = deferred.result ?? compact;
   const content = typeof result?.content === "string" ? result.content : null;
   const args = useMemo(
     () => parseProcessArgs(toolCall.function.arguments),
@@ -372,13 +361,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
         if (!nextOpen) actions.closeTranscript();
       }}
       output={
-        privateResult && toolCall.id ? (
-          <PrivacyToolResult
-            threadId={threadId}
-            toolCallId={toolCall.id}
-            result={privateResult}
-          />
-        ) : deferred.enabled && !deferred.result ? (
+        deferred.enabled && !deferred.result ? (
           deferred.error ? (
             <>
               <p role="alert">{deferred.error}</p>

@@ -176,8 +176,6 @@ impl MCPTransportInitializer for IntegrationMCPStdio {
             Err(e) => tracing::error!("Failed to create stderr file for {debug_name}: {e}"),
         }
 
-        #[cfg(target_os = "linux")]
-        let observation_setup = refact_exec::ObservationSetup::prepare(&mut command);
         let transport = match rmcp::transport::TokioChildProcess::new(command) {
             Ok(t) => t,
             Err(e) => {
@@ -198,13 +196,11 @@ impl MCPTransportInitializer for IntegrationMCPStdio {
         #[cfg(target_os = "linux")]
         {
             let process_id = transport.id();
-            let observation = observation_setup.start_with_external_reaper(process_id);
             let mut session_locked = session_arc_clone.lock().await;
             if let Some(session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
                 if let Some(process_id) = process_id {
                     session.metrics.lock().await.set_pid(process_id);
                 }
-                session.observation = Some(observation.reader());
             }
         }
 

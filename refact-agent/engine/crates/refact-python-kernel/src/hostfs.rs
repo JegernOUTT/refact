@@ -112,7 +112,6 @@ pub struct HostFs {
     clock: Instant,
     filename_filter: Option<Result<FilenameFilter, refact_privacy::PolicyError>>,
     write_privacy: Option<Result<refact_privacy::CompiledPolicy, refact_privacy::PolicyError>>,
-    privacy_revocation: Option<crate::write_revocation::WorkerWriteRevocation>,
 }
 
 pub struct FilenameFilter {
@@ -278,18 +277,11 @@ impl HostFs {
             .and_then(|scope| scope.privacy.as_ref())
             .map(refact_privacy::PrivacyPolicy::compile);
         let filename_filter = config.filename_filter.as_ref().map(FilenameFilter::new);
-        let privacy_revocation = config
-            .deny_write
-            .write_scope
-            .as_ref()
-            .and_then(|scope| scope.privacy_revocation.as_deref())
-            .and_then(|path| crate::write_revocation::WorkerWriteRevocation::open(path).ok());
         Self {
             config,
             worktree_scope,
             filename_filter,
             write_privacy,
-            privacy_revocation,
             events: vec![],
             captured: HashSet::new(),
             capture_bytes: 0,
@@ -331,20 +323,6 @@ impl HostFs {
     pub fn may_read(&self, p: &Path) -> bool {
         self.check(p, Access::Read).is_ok()
     }
-    fn pending_run_path(&self, path: &Path) -> bool {
-        let Some(run) = crate::protocol::python_run_directory(path) else {
-            return false;
-        };
-        if self.config.capture_dir.as_deref().and_then(Path::parent)
-            .and_then(|current| resolved_path(current).ok()).as_deref() == Some(run)
-        {
-            return false;
-        }
-        match fs::symlink_metadata(run.join(crate::protocol::RUN_PRIVACY_PENDING)) {
-            Ok(_) => true,
-            Err(error) => !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
-        }
-    }
     /// `Some(checked path)` when an allow prefix authorized the write.
     fn check(&self, p: &Path, access: Access) -> io::Result<Option<PathBuf>> {
         let write = access != Access::Read;
@@ -353,12 +331,11 @@ impl HostFs {
             if access != Access::Remove {
                 reject_dangling_symlinks(p)?;
             }
-        } else if self.pending_run_path(&resolved_path(p)?) {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Python run output is not published"));
         }
         let checked = self.judge(&self.rules(write), p, access)?;
-        if !write {
-            self.guard_filename(p)?;
+        self.guard_filename(p)?;
+        if write {
+            self.guard_filename(&resolved_path(p)?)?;
         }
         if access == Access::Content
             && self.config.deny_write.write_policy.is_some()
@@ -483,15 +460,6 @@ impl HostFs {
             .as_ref()
             .and_then(|result| result.as_ref().ok())
             .ok_or_else(|| deny("the native file-edit privacy policy is unavailable"))?;
-        let revocation = self
-            .privacy_revocation
-            .as_ref()
-            .ok_or_else(|| deny("could not prepare the direct-write privacy authorization"))?;
-        if !revocation.allows_writes() {
-            return Err(deny(
-                "the privacy policy changed during this run; run the script again",
-            ));
-        }
         if ![normalize(&entry), normalize(&target)]
             .into_iter()
             .all(|path| refact_privacy::allows_native_file_write(policy, &path))
@@ -1289,11 +1257,6 @@ impl HostFs {
     }
 }
 impl OsBackend for HostFs {
-    fn pending_run_output(&self, call: &OsFunctionCall) -> Option<PathBuf> {
-        let path = resolved_path(&self.resolve(call.fs_primary_path()?)).ok()?;
-        self.pending_run_path(&path).then_some(path)
-    }
-
     fn configure(
         &mut self,
         project_root: PathBuf,
@@ -1315,7 +1278,6 @@ impl OsBackend for HostFs {
         *self = Self::new(config);
     }
     fn run_finished(&mut self) {
-        self.privacy_revocation = None;
     }
     fn cwd(&self) -> Option<String> {
         Some(virtual_path(&self.config.project_root, platform()))

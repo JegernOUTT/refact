@@ -1002,12 +1002,6 @@ fn native_request(
     ExecSpawnRequest::argv(ExecMode::Background, argv)
         .with_cwd(scratch)
         .with_tty(false)
-        .with_sandbox(crate::exec::types::ExecSandboxSpec {
-            mode: crate::exec::types::ExecSandboxMode::WorkspaceWrite,
-            ro_paths: vec![root.into()],
-            rw_paths: vec![scratch.into(), root.into()],
-            allow_network: false,
-        })
         .with_timeout(Duration::from_secs(u64::from(command.timeout_seconds)))
         .with_transcript_limit(limit)
         .with_abort_flag(cancel)
@@ -1025,13 +1019,7 @@ impl Executor for NativeExecutor {
         limit: usize,
         cancel: Arc<AtomicBool>,
     ) -> Result<CommandResult, String> {
-        let status = tokio::task::spawn_blocking(refact_sandbox::sandbox_status)
-            .await
-            .map_err(|e| e.to_string())?;
-        if status.provider != "bwrap"
-            || status.enforcement != refact_sandbox::Enforcement::Full
-            || !Path::new("/usr/bin/bwrap").is_file()
-        {
+        if !Path::new("/usr/bin/bwrap").is_file() {
             return Err("required whole-process bwrap confinement unavailable; no fallback".into());
         }
         let mut request = native_request(command, root, scratch, limit, cancel.clone());

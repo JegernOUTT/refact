@@ -1,5 +1,5 @@
 mod handoff;
-mod privacy;
+mod legacy;
 mod reconcile;
 pub mod rich_blocks;
 mod snapshot;

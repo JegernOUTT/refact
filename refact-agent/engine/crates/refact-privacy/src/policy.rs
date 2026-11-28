@@ -11,7 +11,6 @@ pub struct PrivacyPolicy {
     pub enabled: Option<bool>,
     pub blocked: Vec<String>,
     pub zones: Vec<Zone>,
-    pub subagents: SubagentPolicy,
     pub tool_access: ToolAccess,
 }
 
@@ -25,7 +24,6 @@ impl PrivacyPolicy {
                     if zone.name == "normal" {
                         // Normal is also the fallback, even when it has no patterns.
                         !zone.send_to.iter().any(|destination| destination == "*")
-                            || zone.on_shell_read != ShellBehavior::Withhold
                             || zone.patterns.iter().any(|pattern| {
                                 !pattern.trim().is_empty()
                                     && !matches!(pattern.as_str(), "*" | "**")
@@ -78,42 +76,6 @@ pub struct Zone {
     pub name: String,
     pub patterns: Vec<String>,
     pub send_to: Vec<String>,
-    pub on_shell_read: ShellBehavior,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellBehavior {
-    #[default]
-    Withhold,
-    Ask,
-    Deny,
-}
-
-impl ShellBehavior {
-    fn restrict_with(self, project: Self) -> Self {
-        use ShellBehavior::{Ask, Deny, Withhold};
-
-        match (self, project) {
-            (Deny, _) | (_, Deny) => Deny,
-            (Withhold, _) | (_, Withhold) => Withhold,
-            (Ask, Ask) => Ask,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct SubagentPolicy {
-    pub report_declassifies: bool,
-}
-
-impl Default for SubagentPolicy {
-    fn default() -> Self {
-        Self {
-            report_declassifies: true,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +119,6 @@ struct PolicyConfig {
     enabled: Option<bool>,
     blocked: Vec<String>,
     zones: Vec<Zone>,
-    subagents: SubagentPolicy,
     tool_access: ToolAccess,
     #[serde(rename = "only_send_to_servers_I_control")]
     only_send_to_servers_i_control: Option<Vec<String>>,
@@ -168,7 +129,6 @@ fn default_normal_zone() -> Zone {
         name: "normal".to_string(),
         patterns: vec!["*".to_string()],
         send_to: vec!["*".to_string()],
-        on_shell_read: ShellBehavior::Withhold,
     }
 }
 
@@ -179,7 +139,6 @@ pub fn migrate_legacy(legacy: LegacyPrivacyPolicy) -> PrivacyPolicy {
             name: "only_send_to_servers_i_control".to_string(),
             patterns: legacy.only_send_to_servers_i_control,
             send_to: Vec::new(),
-            on_shell_read: ShellBehavior::Withhold,
         });
     }
     zones.push(default_normal_zone());
@@ -187,14 +146,12 @@ pub fn migrate_legacy(legacy: LegacyPrivacyPolicy) -> PrivacyPolicy {
         enabled: None,
         blocked: legacy.blocked,
         zones,
-        subagents: SubagentPolicy::default(),
         tool_access: ToolAccess::default(),
     }
 }
 
 pub fn merge_project(global: &PrivacyPolicy, project: &PrivacyPolicy) -> PrivacyPolicy {
     let mut merged = global.clone();
-    merged.subagents.report_declassifies &= project.subagents.report_declassifies;
 
     for (provider, project_access) in &project.tool_access.providers {
         let merged_access = merged
@@ -224,15 +181,11 @@ pub fn merge_project(global: &PrivacyPolicy, project: &PrivacyPolicy) -> Privacy
             union_patterns(&mut global_zone.patterns, &project_zone.patterns);
             global_zone.send_to =
                 intersect_destinations(&global_zone.send_to, &project_zone.send_to);
-            global_zone.on_shell_read = global_zone
-                .on_shell_read
-                .restrict_with(project_zone.on_shell_read);
             continue;
         }
 
         let mut new_zone = project_zone.clone();
         new_zone.send_to.clear();
-        new_zone.on_shell_read = ShellBehavior::Withhold.restrict_with(new_zone.on_shell_read);
         let insert_at = merged
             .zones
             .iter()
@@ -266,7 +219,6 @@ pub fn parse_policy_yaml(content: &str) -> Result<PrivacyPolicy, String> {
                 .unwrap_or_default(),
         });
         migrated.enabled = config.enabled;
-        migrated.subagents = config.subagents;
         migrated.tool_access = config.tool_access;
         return Ok(migrated);
     }
@@ -275,7 +227,6 @@ pub fn parse_policy_yaml(content: &str) -> Result<PrivacyPolicy, String> {
         enabled: config.enabled,
         blocked: config.blocked,
         zones: config.zones,
-        subagents: config.subagents,
         tool_access: config.tool_access,
     };
     if let Some(patterns) = config.only_send_to_servers_i_control {
@@ -299,7 +250,6 @@ pub fn parse_policy_yaml(content: &str) -> Result<PrivacyPolicy, String> {
             {
                 union_patterns(&mut existing.patterns, &zone.patterns);
                 existing.send_to.clear();
-                existing.on_shell_read = existing.on_shell_read.restrict_with(zone.on_shell_read);
             } else {
                 let insert_at = policy
                     .zones
@@ -425,12 +375,11 @@ fn deduplicate(values: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn zone(name: &str, patterns: &[&str], send_to: &[&str], on_shell_read: ShellBehavior) -> Zone {
+    fn zone(name: &str, patterns: &[&str], send_to: &[&str]) -> Zone {
         Zone {
             name: name.to_string(),
             patterns: patterns.iter().map(|value| (*value).to_string()).collect(),
             send_to: send_to.iter().map(|value| (*value).to_string()).collect(),
-            on_shell_read,
         }
     }
 
@@ -440,10 +389,9 @@ mod tests {
             enabled: None,
             blocked: vec!["global.key".to_string()],
             zones: vec![
-                zone("secrets", &[".env"], &["a", "b"], ShellBehavior::Ask),
-                zone("normal", &["*"], &["*"], ShellBehavior::Withhold),
+                zone("secrets", &[".env"], &["a", "b"]),
+                zone("normal", &["*"], &["*"]),
             ],
-            subagents: SubagentPolicy::default(),
             tool_access: ToolAccess::default(),
         };
         let project = PrivacyPolicy {
@@ -453,9 +401,7 @@ mod tests {
                 "secrets",
                 &["*.pem"],
                 &["b", "c"],
-                ShellBehavior::Withhold,
             )],
-            subagents: SubagentPolicy::default(),
             tool_access: ToolAccess::default(),
         };
 
@@ -464,7 +410,6 @@ mod tests {
         assert_eq!(merged.blocked, vec!["global.key", "project.key"]);
         assert_eq!(merged.zones[0].patterns, vec![".env", "*.pem"]);
         assert_eq!(merged.zones[0].send_to, vec!["b"]);
-        assert_eq!(merged.zones[0].on_shell_read, ShellBehavior::Withhold);
         assert!(merged.filename_filter_enabled());
 
         let disabled = PrivacyPolicy {
@@ -482,18 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn project_cannot_add_destination_delete_zone_or_relax_shell_read() {
+    fn project_cannot_add_destination_or_delete_zone() {
         let global = PrivacyPolicy {
             enabled: None,
             blocked: Vec::new(),
             zones: vec![
-                zone("secrets", &[".env"], &["trusted"], ShellBehavior::Withhold),
-                zone("internal", &["internal/**"], &[], ShellBehavior::Deny),
-                zone("normal", &["*"], &["*"], ShellBehavior::Withhold),
+                zone("secrets", &[".env"], &["trusted"]),
+                zone("internal", &["internal/**"], &[]),
+                zone("normal", &["*"], &["*"]),
             ],
-            subagents: SubagentPolicy {
-                report_declassifies: false,
-            },
+
             tool_access: ToolAccess::default(),
         };
         let project = PrivacyPolicy {
@@ -504,16 +447,13 @@ mod tests {
                     "secrets",
                     &["*.key"],
                     &["trusted", "untrusted"],
-                    ShellBehavior::Ask,
                 ),
                 zone(
                     "project_only",
                     &["project/**"],
                     &["untrusted"],
-                    ShellBehavior::Ask,
                 ),
             ],
-            subagents: SubagentPolicy::default(),
             tool_access: ToolAccess::default(),
         };
 
@@ -526,15 +466,12 @@ mod tests {
             .find(|zone| zone.name == "secrets")
             .unwrap();
         assert_eq!(secrets.send_to, vec!["trusted"]);
-        assert_eq!(secrets.on_shell_read, ShellBehavior::Withhold);
         let project_only = merged
             .zones
             .iter()
             .find(|zone| zone.name == "project_only")
             .unwrap();
         assert!(project_only.send_to.is_empty());
-        assert_eq!(project_only.on_shell_read, ShellBehavior::Withhold);
-        assert!(!merged.subagents.report_declassifies);
     }
 
     #[test]
@@ -632,7 +569,6 @@ mod tests {
 
         assert!(policy.zones.iter().any(|zone| zone.name == "normal"));
         assert!(!policy.filename_filter_enabled());
-        assert!(!policy.subagents.report_declassifies);
         assert!(policy.tool_access.mcp_allowed("openai_codex", "github"));
         assert!(!policy.tool_access.mcp_allowed("openai_codex", "postgres"));
     }

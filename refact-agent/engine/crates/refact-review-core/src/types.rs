@@ -80,8 +80,6 @@ pub struct HandoffSnapshot {
 pub const SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Review {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub privacy: Vec<refact_privacy::FileRecord>,
     pub schema_version: u32,
     pub id: String,
     pub owner_chat_id: String,
@@ -367,7 +365,6 @@ pub struct ContributionContext {
     pub candidate_id: Option<String>,
     pub run_id: Option<String>,
     pub applicability: Applicability,
-    pub privacy: Vec<refact_privacy::FileRecord>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Thread {
@@ -394,12 +391,25 @@ pub struct Material {
     pub agent_id: Option<String>,
     pub description: String,
     pub content_digest: String,
+    #[serde(deserialize_with = "deserialize_input_digests")]
     pub input_digests: std::collections::BTreeMap<String, String>,
     pub environment: Option<String>,
     pub worktree_id: Option<String>,
     pub worktree_root: Option<String>,
     pub artifacts: Vec<BlobRef>,
 }
+
+fn deserialize_input_digests<'de, D>(
+    deserializer: D,
+) -> std::result::Result<std::collections::BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut inputs = serde_json::Map::deserialize(deserializer)?;
+    inputs.remove("derived_origin_labels");
+    serde_json::from_value(serde_json::Value::Object(inputs)).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvidenceSource {

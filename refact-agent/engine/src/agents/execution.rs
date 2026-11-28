@@ -486,7 +486,6 @@ pub struct ExecutionRegistry {
     configs: Mutex<HashMap<String, crate::subchat::SubchatConfig>>,
     scopes: Mutex<HashMap<String, std::path::PathBuf>>,
     path_scopes: Mutex<HashMap<String, crate::agents::path_scope::PathScope>>,
-    launch_provenance: Mutex<HashMap<String, (Vec<refact_privacy::FileRecord>, bool)>>,
     launch_intents: Mutex<HashMap<String, LaunchIntentSlot>>,
     resume_intents: Mutex<std::collections::HashSet<String>>,
     pub(crate) board_admission_closed: std::sync::atomic::AtomicBool,
@@ -577,64 +576,6 @@ impl ExecutionRegistry {
             registry: self.clone(),
             agent_id: agent_id.into(),
         })
-    }
-
-    pub fn remember_launch_provenance(
-        &self,
-        agent_id: &str,
-        provenance: (Vec<refact_privacy::FileRecord>, bool),
-    ) {
-        let settings = crate::file_activity::settings();
-        let mut provenance = provenance;
-        let mut seen = std::collections::HashSet::new();
-        provenance.0.retain(|record| seen.insert(record.clone()));
-        if !provenance.1
-            || provenance.0.len() > settings.max_work_provenance_records
-            || provenance.0.iter().fold(0usize, |bytes, record| {
-                bytes
-                    .saturating_add(record.path.len())
-                    .saturating_add(record.zone.len())
-            }) > settings.max_work_provenance_bytes
-        {
-            provenance = (vec![], false);
-        }
-        let mut records = self
-            .launch_provenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        records.insert(agent_id.into(), provenance);
-    }
-
-    pub fn launch_provenance(
-        &self,
-        agent_id: &str,
-    ) -> Option<(Vec<refact_privacy::FileRecord>, bool)> {
-        let settings = crate::file_activity::settings();
-        let records = self
-            .launch_provenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        records.get(agent_id).map(|(records, complete)| {
-            if *complete
-                && records.len() <= settings.max_work_provenance_records
-                && records.iter().fold(0usize, |bytes, record| {
-                    bytes
-                        .saturating_add(record.path.len())
-                        .saturating_add(record.zone.len())
-                }) <= settings.max_work_provenance_bytes
-            {
-                (records.clone(), true)
-            } else {
-                (vec![], false)
-            }
-        })
-    }
-
-    pub fn forget_launch_provenance(&self, agent_id: &str) {
-        self.launch_provenance
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(agent_id);
     }
 
     pub fn remember_launch_intent(&self, agent_id: &str, slot: LaunchIntentSlot) {
@@ -915,10 +856,6 @@ impl ExecutionRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.path_scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.launch_provenance
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();

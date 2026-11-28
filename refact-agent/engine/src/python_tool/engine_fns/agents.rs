@@ -635,22 +635,12 @@ fn worktree_diff<'a>(
         let filter = PathFilter::new(ctx).await?;
         let allowed = |path: &str| filter.allows(&root.join(path).to_string_lossy());
         let (patch, files, withheld, unreadable) = filter_diff(&diff.patch, &diff.files, allowed);
-        let visible: Vec<std::path::PathBuf> = files.iter().map(|f| root.join(&f.path)).collect();
         let mut data = to_value(&diff)?;
         data["files"] = to_value(&files)?;
         data["unreadable_withheld"] = json!(unreadable);
         data["patch"] = json!(redact(&patch));
         data["withheld_files"] = json!(withheld);
         let mut output = EngineOutput::new(Value::Null, "");
-        if !visible.is_empty() {
-            let records = crate::privacy::records::declared_file_records(&ctx.app.gcx, visible)
-                .map_err(|e| {
-                    EngineError::Failed(format!(
-                        "privacy records of the diff could not be made: {e}"
-                    ))
-                })?;
-            output.privacy.push(json!({"files":to_value(records)?}));
-        }
         output.text = format!(
             "{} files changed (+{} -{})",
             diff.files.len(),
@@ -839,59 +829,6 @@ const CLEANUP_WARNING: &str =
     "Deleted worktrees and their uncommitted files cannot be restored by the engine.";
 const FORGET_WARNING: &str = "Recorded authorship of file changes is erased, so later reviews cannot tell which agent wrote these files.";
 
-/// The run's privacy records (this chat's carried records, the session taint and the run's reads)
-/// on `message`, so the text keeps them wherever it is delivered.
-async fn carry_run_records(
-    ctx: &EngineCtx,
-    message: &mut crate::call_validation::ChatMessage,
-) -> Result<(), EngineError> {
-    let mut carrier = crate::call_validation::ChatMessage::default();
-    let (history, derived) = {
-        let context = ctx.ccx.lock().await;
-        (
-            context.messages.clone(),
-            context.derived_privacy_zones.clone(),
-        )
-    };
-    crate::privacy::records::carry_records_into(&mut carrier, &history)
-        .map_err(|e| EngineError::Failed(e.to_string()))?;
-    let (taint, reads) = {
-        let run = ctx.run_privacy.lock().unwrap_or_else(|e| e.into_inner());
-        (run.taint.clone(), run.reads.clone())
-    };
-    crate::python_tool::run_output::merge_taint(&mut carrier, &taint)
-        .map_err(EngineError::Failed)?;
-    let direct = crate::privacy::records::observed_file_records_with_derived(
-        &ctx.app.gcx,
-        reads.iter().map(std::path::PathBuf::from),
-        &derived,
-    )
-    .map_err(EngineError::Failed)?;
-    crate::privacy::records::merge_records(&mut carrier, direct);
-    if let Some(privacy) = carrier.extra.get("privacy") {
-        let records: refact_privacy::PrivacyRecord =
-            serde_json::from_value(privacy.clone()).map_err(failed)?;
-        crate::privacy::records::merge_records(message, records.files);
-    }
-    Ok(())
-}
-
-/// The model task planners run on: the task planner slot, else the default chat model.
-async fn planner_model(ctx: &EngineCtx) -> Result<String, EngineError> {
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(ctx.app.gcx.clone(), 0)
-        .await
-        .map_err(|e| EngineError::Failed(format!("the planner's model is unknown: {e:?}")))?;
-    let model = [
-        caps.defaults.task_planner_agent_model.trim(),
-        caps.defaults.chat_default_model.trim(),
-    ]
-    .into_iter()
-    .find(|m| !m.is_empty())
-    .map(String::from);
-    model.ok_or_else(|| EngineError::Failed("no task planner model is configured".into()))
-}
-
-/// A running agent of another chat's tree; own-tree and finished agents are refused.
 async fn foreign_agent(
     ctx: &EngineCtx,
     agent_id: &str,
@@ -943,12 +880,6 @@ fn message_preview<'a>(
             )));
         }
         let record = foreign_agent(ctx, agent_id, "agent_message").await?;
-        super::knowledge::egress(
-            ctx,
-            crate::privacy::records::provider_destination(&record.model),
-            "the message",
-        )
-        .await?;
         let owner = record
             .parent_root_chat_id
             .clone()
@@ -1005,19 +936,12 @@ fn message<'a>(
             Some("when_idle") => PushMode::WhenIdle,
             _ => PushMode::Append,
         };
-        super::knowledge::egress(
-            ctx,
-            crate::privacy::records::provider_destination(&record.model),
-            "the message",
-        )
-        .await?;
-        let mut notice = crate::chat::internal_roles::event(
+        let notice = crate::chat::internal_roles::event(
             crate::chat::internal_roles::EventSubkind::SystemNotice,
             crate::agents::push::NOTICE_MESSAGE,
             json!({"from": "user"}),
             format!("[message from user]\n{text}"),
         );
-        carry_run_records(ctx, &mut notice).await?;
         let outcome = crate::agents::delivery::deliver_to_agent(
             ctx.app.clone(),
             agent_id,
@@ -1069,13 +993,6 @@ fn set_planner_instructions_preview<'a>(
                 plan: super::Plan::nothing(),
             });
         }
-        let model = planner_model(ctx).await?;
-        super::knowledge::egress(
-            ctx,
-            crate::privacy::records::provider_destination(&model),
-            "the planner instructions",
-        )
-        .await?;
         Ok(Preview {
             title: "replace planner instructions".into(),
             items: vec![
@@ -1087,7 +1004,7 @@ fn set_planner_instructions_preview<'a>(
                 item(
                     "read by",
                     None,
-                    Some(json!(format!("the task planner on {model}"))),
+                    Some(json!("the task planner")),
                 ),
             ],
             scope: Some(format!("task {}", meta.name)),
@@ -1119,12 +1036,6 @@ fn set_planner_instructions<'a>(
             "agents.set_planner_instructions",
             &json!({"instructions": super::digest(current.as_bytes())}),
         )?;
-        super::knowledge::egress(
-            ctx,
-            crate::privacy::records::provider_destination(&planner_model(ctx).await?),
-            "the planner instructions",
-        )
-        .await?;
         storage::save_planner_instructions(gcx, task_id, content)
             .await
             .map_err(EngineError::Failed)?;

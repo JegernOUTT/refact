@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex as AMutex;
 
 use crate::app_state::AppState;
-use crate::call_validation::{ChatContent, ChatMessage, ChatToolCall, ChatToolFunction};
+use crate::call_validation::{ChatMessage, ChatToolCall, ChatToolFunction};
 use crate::chat::permission_decision_hooks::apply_confirmation_permission_hooks;
 use crate::chat::types::{ChatSession, PauseReason, SessionState, ToolDecisionItem};
 use crate::ext::hooks_runner::clear_hook_cache_for_tests;
@@ -54,7 +54,6 @@ fn call(id: &str, name: &str, arguments: &str) -> ChatToolCall {
 async fn paused_session(
     chat_id: &str,
     tool_call: ChatToolCall,
-    shell_privacy: bool,
 ) -> Arc<AMutex<ChatSession>> {
     let mut session = ChatSession::new(chat_id.into());
     session.add_message(ChatMessage {
@@ -62,30 +61,11 @@ async fn paused_session(
         tool_calls: Some(vec![tool_call.clone()]),
         ..Default::default()
     });
-    if shell_privacy {
-        let mut output = ChatMessage {
-            role: "tool".into(),
-            tool_call_id: tool_call.id.clone(),
-            content: ChatContent::SimpleText(
-                "Output awaiting user approval — this command read guarded files.".into(),
-            ),
-            ..Default::default()
-        };
-        output.extra.insert(
-            "privacy_shell".into(),
-            serde_json::json!({"ask_pending": true, "local_only_output": "guarded output"}),
-        );
-        session.add_message(output);
-    }
     session.runtime.pause_reasons.push(PauseReason {
         reason_type: "confirmation".into(),
         tool_name: tool_call.function.name.clone(),
         command: tool_call.function.name.clone(),
-        rule: if shell_privacy {
-            crate::chat::tools::SHELL_PRIVACY_APPROVAL_RULE.into()
-        } else {
-            "ask".into()
-        },
+        rule: "ask".into(),
         tool_call_id: tool_call.id,
         integr_config_path: None,
     });
@@ -126,7 +106,6 @@ async fn approved_confirmation_denied_by_hook_is_not_executed_and_the_model_sees
             "shell",
             &serde_json::json!({"command": format!("touch {}", shell_quote(&tool_marker.display().to_string()))}).to_string(),
         ),
-        false,
     )
     .await;
     session
@@ -165,58 +144,6 @@ async fn approved_confirmation_denied_by_hook_is_not_executed_and_the_model_sees
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(permission_decision_hooks)]
-async fn approved_shell_privacy_output_denied_by_hook_stays_withheld() {
-    let (dir, app, _) = fixture(true).await;
-    let count = dir.path().join("privacy-hook-count");
-    install_hook(
-        &app.paths.config_dir,
-        &format!(
-            "echo invoked >> {}; echo policy-block >&2; exit 2",
-            shell_quote(&count.display().to_string())
-        ),
-    );
-    let session = paused_session(
-        "privacy-denied",
-        call("privacy-call", "shell", r#"{"command":"cat secret"}"#),
-        true,
-    )
-    .await;
-    session
-        .lock()
-        .await
-        .user_interrupt_flag
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-
-    crate::chat::handle_tool_decisions_guarded(
-        app,
-        session.clone(),
-        &[ToolDecisionItem {
-            tool_call_id: "privacy-call".into(),
-            accepted: true,
-        }],
-        None,
-        "test",
-    )
-    .await;
-
-    let session = session.lock().await;
-    let output = session
-        .messages
-        .iter()
-        .find(|message| message.role == "tool" && message.tool_call_id == "privacy-call")
-        .unwrap();
-    assert_eq!(
-        output.content.content_text_only(),
-        crate::privacy::records::SHELL_WITHHELD_MESSAGE
-    );
-    assert_eq!(output.extra["privacy_shell"]["ask_pending"], false);
-    assert_eq!(output.extra["privacy_shell"]["approved"], false);
-    assert_eq!(invocation_count(&count), 1);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial(permission_decision_hooks)]
 async fn agent_approval_wrapper_confirmation_emits_nothing_at_the_queue_site() {
     let (dir, app, _) = fixture(true).await;
     let count = dir.path().join("wrapper-hook-count");
@@ -230,7 +157,6 @@ async fn agent_approval_wrapper_confirmation_emits_nothing_at_the_queue_site() {
     let session = paused_session(
         "wrapper-confirmation",
         call("wrapper-call", "agent_approval", r#"{"action":"reject"}"#),
-        false,
     )
     .await;
 
@@ -265,7 +191,6 @@ async fn rejected_confirmation_with_allow_hook_stays_rejected_with_the_user_word
     let session = paused_session(
         "confirmation-rejected",
         call("call-reject", "shell", r#"{"command":"echo not-run"}"#),
-        false,
     )
     .await;
 
@@ -309,7 +234,6 @@ async fn hooks_disabled_changes_nothing() {
     let session = paused_session(
         "confirmation-hooks-disabled",
         call("call-disabled", "shell", r#"{"command":"echo no"}"#),
-        false,
     )
     .await;
     let decisions = [ToolDecisionItem {

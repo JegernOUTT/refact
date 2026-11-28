@@ -199,12 +199,11 @@ pub struct NestedCalls {
     pub parallel_limit: usize,
 }
 
-/// Typed output of a function; `privacy` holds privacy records (`{"files": [...]}`) of chat or file content it returns.
+/// Typed output of a function.
 #[derive(Clone, Debug, Default)]
 pub struct EngineOutput {
     pub data: Value,
     pub text: String,
-    pub privacy: Vec<Value>,
     /// A change that stopped part of the way: the result is ok false with its data.
     pub stopped: Option<Stopped>,
 }
@@ -222,7 +221,6 @@ impl EngineOutput {
         Self {
             data,
             text: text.into(),
-            privacy: Vec::new(),
             stopped: None,
         }
     }
@@ -250,8 +248,6 @@ pub struct EngineCtx {
     pub settings: refact_work_core::CoordinationSettings,
     /// The run's `llm()` budget; `None` when the helper is switched off.
     pub llm: Option<Arc<crate::python_tool::llm::LlmBudget>>,
-    /// The run's privacy records (session taint, nested results, direct reads).
-    pub run_privacy: Arc<std::sync::Mutex<crate::python_tool::llm::RunPrivacy>>,
     pub nested: NestedCalls,
     /// The approved plan, handed over by the pipeline after the person allowed the change.
     pub plan: std::sync::Mutex<Option<Plan>>,
@@ -296,47 +292,7 @@ impl EngineCtx {
             })
     }
 
-    /// Runs the privacy egress check for `destination` over this chat's records, the session
-    /// taint and the run's records, with the decision function `llm()` uses.
-    pub async fn clear_for(&self, destination: &refact_privacy::Destination) -> Result<(), String> {
-        let (taint, reads) = {
-            let run = self.run_privacy.lock().unwrap_or_else(|e| e.into_inner());
-            (run.taint.clone(), run.reads.clone())
-        };
-        let (history, derived) = {
-            let context = self.ccx.lock().await;
-            (
-                context.messages.clone(),
-                context.derived_privacy_zones.clone(),
-            )
-        };
-        let mut carrier = crate::call_validation::ChatMessage::default();
-        crate::privacy::records::carry_records_into(&mut carrier, &history)
-            .map_err(|e| e.to_string())?;
-        crate::python_tool::run_output::merge_taint(&mut carrier, &taint)?;
-        let direct = crate::privacy::records::observed_file_records_with_derived(
-            &self.app.gcx,
-            reads.iter().map(PathBuf::from),
-            &derived,
-        )?;
-        crate::privacy::records::merge_records(&mut carrier, direct);
-        struct Carrier<'a>(&'a [crate::call_validation::ChatMessage]);
-        impl refact_privacy::PrivacyAudited for Carrier<'_> {
-            fn privacy_records(
-                &self,
-            ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError>
-            {
-                refact_privacy::records_from_messages(self.0)
-            }
-        }
-        crate::privacy::destinations::clear_current(
-            &self.app.gcx,
-            Carrier(std::slice::from_ref(&carrier)),
-            destination,
-        )
-        .map(|_| ())
-        .map_err(|refusal| refusal.model_facing())
-    }
+
 }
 
 /// Names what moved between two plan states without quoting any value: the differing top-level

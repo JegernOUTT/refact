@@ -83,6 +83,22 @@ async fn install_endpoint(app: &AppState, model: &BaseModelRecord, endpoint: Str
     registry.instance_revisions()[provider]
 }
 
+pub(super) fn guarded_context_file() -> crate::call_validation::ChatMessage {
+    use crate::call_validation::{ChatContent, ChatMessage, ContextFile};
+
+    ChatMessage {
+        role: "context_file".into(),
+        content: ChatContent::ContextFiles(vec![ContextFile {
+            file_name: ".env".into(),
+            file_content: "guarded".into(),
+            line1: 1,
+            line2: 1,
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }
+}
+
 pub(super) async fn http_fixture(
     listener: &TcpListener,
     provider: &str,
@@ -101,7 +117,7 @@ pub(super) async fn http_fixture(
     install_endpoint(&app, &model, model.endpoint.clone()).await;
     let mut params = tests::controlled_params(&model, None, None);
     if restricted {
-        params.llm_request.messages = tests::request_with_secret().messages;
+        params.llm_request.messages.insert(0, guarded_context_file());
     }
     params.llm_request.stream = true;
     let (scope, count) = scoped_chat(&app, &mut params).await;
@@ -1011,7 +1027,6 @@ fn spawn_scoped_count(
             handoff: handoff.clone(),
         }),
         params.abort_flag.clone().unwrap(),
-        None,
     )
     .expect("fixture selects the external counter")
 }

@@ -1559,17 +1559,12 @@ impl Tool for ToolAgentResult {
         let (app, _, record) = get_owned_agent(&ccx, &agent_id).await?;
         let content = format_agent_result(&record, include_details).await?;
         let mut result = tool_message(tool_call_id, content);
-        let model = ccx.lock().await.current_model.clone();
-        if let Some(partial) =
-            crate::agents::push::saved_budget_partial(&app, &record, &model).await
-        {
+        if let Some(partial) = crate::agents::push::saved_budget_partial(&app, &record).await {
             if let Some(ContextEnum::ChatMessage(message)) = result.1.first_mut() {
                 if let ChatContent::SimpleText(text) = &mut message.content {
                     text.push_str("\n\n");
                     text.push_str(&partial.content.content_text_only());
                 }
-                crate::privacy::records::carry_records_into(message, &[partial])
-                    .map_err(|_| "partial findings provenance unavailable")?;
             }
         }
         Ok(result)
@@ -1763,7 +1758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capped_result_returns_saved_partial_and_withholds_blocked_destination() {
+    async fn capped_result_returns_saved_partial() {
         let (temp, app, ccx) = test_context(PARENT).await;
         *app.gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![temp.path().canonicalize().unwrap()];
@@ -1784,46 +1779,11 @@ mod tests {
             .mark_failed(&record.agent_id, stop.as_error().unwrap())
             .await
             .unwrap();
-        let mut caps = crate::caps::CodeAssistantCaps::default();
-        for provider in ["trusted", "blocked"] {
-            let id = format!("{provider}/model");
-            caps.chat_models.insert(
-                id.clone(),
-                Arc::new(crate::caps::ChatModelRecord {
-                    base: crate::caps::BaseModelRecord {
-                        id,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
-        }
-        {
-            crate::global_context::tests::install_stamped_caps(
-                &app.gcx,
-                Arc::new(caps),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            )
-            .await;
-        }
         let mut session = ChatSession::new("subchat-partial".into());
         session.thread.parent_id = Some(PARENT.into());
-        let mut source = ChatMessage::new("context_file".into(), "source evidence".into());
-        crate::privacy::records::merge_records(
-            &mut source,
-            [refact_privacy::FileRecord {
-                path: "src/private.rs".into(),
-                zone: "private".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }],
-        );
         let partial_text = format!("Observed parser finding: {}", "é".repeat(5000));
         assert_eq!(partial_text.chars().count(), 5025);
         let messages = vec![
-            source,
             ChatMessage::new("assistant".into(), partial_text.clone()),
         ];
         crate::chat::trajectories::save_trajectory_as(
@@ -1841,20 +1801,9 @@ mod tests {
             saved.messages.last().unwrap().content.content_text_only(),
             partial_text
         );
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            Arc::new(refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "private".into(),
-                    patterns: vec!["**/private.rs".into()],
-                    send_to: vec!["trusted".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            });
         let mut tool = ToolAgentResult {
             config_path: String::new(),
         };
-        ccx.lock().await.current_model = "trusted/model".into();
         let allowed = tool
             .tool_execute(
                 ccx.clone(),
@@ -1876,50 +1825,29 @@ mod tests {
         assert!(text.contains("[truncated, 5025 chars]"));
         assert!(!text.contains(&partial_text));
         assert!(text.contains("cannot widen"));
-        assert_eq!(
-            crate::privacy::records::records_to_carry(&[message.clone()])
-                .unwrap()
-                .len(),
-            1
-        );
         let saved_record = app.agents.get_any(&record.agent_id).await.unwrap();
         let mut non_cap = saved_record.clone();
         non_cap.error = Some("provider crash".into());
         assert!(
-            crate::agents::push::saved_budget_partial(&app, &non_cap, "trusted/model")
+            crate::agents::push::saved_budget_partial(&app, &non_cap)
                 .await
                 .is_none()
         );
         let mut wrong_parent = saved_record.clone();
         wrong_parent.parent_chat_id = "foreign-parent".into();
         assert!(
-            crate::agents::push::saved_budget_partial(&app, &wrong_parent, "trusted/model")
+            crate::agents::push::saved_budget_partial(&app, &wrong_parent)
                 .await
                 .is_none()
         );
         let mut absent = saved_record.clone();
         absent.child_chat_id = Some("subchat-missing".into());
         assert!(
-            crate::agents::push::saved_budget_partial(&app, &absent, "trusted/model")
+            crate::agents::push::saved_budget_partial(&app, &absent)
                 .await
                 .is_none()
         );
-        ccx.lock().await.current_model = "blocked/model".into();
-        let denied = output_text(
-            tool.tool_execute(
-                ccx,
-                &"denied".into(),
-                &args(&[("agent_id", json!(record.agent_id))]),
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!denied.contains("Observed parser finding:"));
-        assert!(!denied.contains("Saved partial findings"));
-        assert_eq!(
-            app.agents.get_any(&record.agent_id).await.unwrap().status,
-            BgAgentStatus::Failed
-        );
+
     }
 
     #[tokio::test]

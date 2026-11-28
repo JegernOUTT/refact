@@ -1777,7 +1777,7 @@ async fn validate_locked_task_dir(
         {
             return Err("Accepted task metadata identity changed".into());
         }
-        let (board, provenance) = read_board_with_provenance(&gcx, canonical).await?;
+        let board = read_board_from_dir(&gcx, canonical).await?;
         access.binding.require_owner(&board)?;
         if !access.reconciliation {
             if access
@@ -1793,18 +1793,13 @@ async fn validate_locked_task_dir(
             {
                 let policy = crate::coordination::privacy_guard::policy_key(&gcx, &proof.model)
                     .map_err(|error| error.to_string())?;
-                let mut records = crate::privacy::records::declared_file_records(
-                    &gcx,
-                    [canonical.join("board.yaml"), canonical.join("meta.yaml")],
-                )?;
-                records.extend(provenance.records);
                 let model = proof.validate(&gcx, task_id, canonical).await?;
-                crate::privacy::destinations::clear_for_model(
-                    &gcx,
-                    DiscoveryAudit(records),
-                    &model,
-                )
-                .map_err(|error| error.to_string())?;
+                let destination = crate::privacy::records::provider_destination(&model.id);
+                let board_path = canonical.join("board.yaml");
+                let meta_path = canonical.join("meta.yaml");
+                crate::privacy::filename_filter::check_paths(
+                    &gcx, &destination, [board_path.as_path(), meta_path.as_path()],
+                ).map_err(|error| error.to_string())?;
                 if crate::coordination::privacy_guard::policy_key(&gcx, &model)
                     .map_err(|error| error.to_string())?
                     != policy
@@ -2236,7 +2231,6 @@ pub async fn create_board(
     task_id: &str,
     board: &TaskBoard,
 ) -> Result<(), BoardSaveError> {
-    let source = board_rows::actor_provenance(&gcx).await?;
     let (task_dir, guard) = locked_task_dir(gcx.clone(), task_id).await?;
     let settings = board_coordination_at(&task_dir).await?;
     validate_board(board, &settings)?;
@@ -2253,7 +2247,7 @@ pub async fn create_board(
     advance_card_attempt_generations(&existing, &mut board)?;
     validate_board(&board, &settings)?;
     let withdrawals = record_board_withdrawals(&gcx, task_id, &existing, &mut board);
-    let provenance = board_rows::write_provenance(&board, None, source);
+    let provenance = board_rows::write_provenance(&board, None);
     commit_board(
         &gcx,
         guard,
@@ -2289,7 +2283,6 @@ pub async fn save_board_checked(
     expected_rev: u64,
     board: &TaskBoard,
 ) -> Result<(), BoardSaveError> {
-    let source = board_rows::actor_provenance(&gcx).await?;
     let (task_dir, guard) = locked_task_dir(gcx.clone(), task_id).await?;
     let settings = board_coordination_at(&task_dir).await?;
     validate_board(board, &settings)?;
@@ -2306,7 +2299,7 @@ pub async fn save_board_checked(
     advance_card_attempt_generations(&existing, &mut board)?;
     validate_board(&board, &settings)?;
     let withdrawals = record_board_withdrawals(&gcx, task_id, &existing, &mut board);
-    let provenance = board_rows::write_provenance(&board, Some((&existing, &previous)), source);
+    let provenance = board_rows::write_provenance(&board, Some((&existing, &previous)));
     commit_board(
         &gcx,
         guard,
@@ -2542,11 +2535,6 @@ where
     let reconciling = BOUND_TASK
         .try_with(|access| access.reconciliation)
         .unwrap_or(false);
-    let source = if reconciling {
-        None
-    } else {
-        board_rows::actor_provenance(&gcx).await?
-    };
     let (task_dir, guard) = locked_task_dir(gcx.clone(), task_id).await?;
     let settings = board_coordination_at(&task_dir).await?;
 
@@ -2656,7 +2644,7 @@ where
         .collect::<Vec<_>>();
     board.rev += 1;
     let withdrawals = record_board_withdrawals(&gcx, task_id, &existing, &mut board);
-    let provenance = board_rows::write_provenance(&board, Some((&existing, &previous)), source);
+    let provenance = board_rows::write_provenance(&board, Some((&existing, &previous)));
     commit_board(
         &gcx,
         guard,
@@ -2844,50 +2832,29 @@ pub(crate) struct ModelBoardAuthority {
     pub dependency_overrides: std::collections::BTreeMap<String, DiscoveredOverride>,
 }
 
-struct DiscoveryAudit(Vec<refact_privacy::FileRecord>);
-
-impl refact_privacy::PrivacyAudited for DiscoveryAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        Ok(self.0.iter().cloned().enumerate().collect())
-    }
-}
-
 pub(crate) async fn discover_model_cards(
     gcx: &Arc<GlobalContext>,
     caller: &crate::coordination::scope::WorkCaller,
-) -> Result<(Vec<DiscoveredCard>, Vec<refact_privacy::FileRecord>, bool), WorkError> {
+) -> Result<(Vec<DiscoveredCard>, bool), WorkError> {
     let model = caller
         .model
         .as_ref()
         .ok_or_else(WorkError::policy_unavailable)?;
     let before = crate::coordination::privacy_guard::policy_key(gcx, model)?;
-    let (mut rows, unavailable) = gcx.work_boards.rows(&caller.source_root).await;
-    for row in &mut rows {
-        let task_id = row
-            .metadata
-            .task_id
-            .as_deref()
-            .ok_or_else(WorkError::not_visible)?;
-        validate_task_id(task_id).map_err(|_| WorkError::not_visible())?;
-        row.declared_files.push(
-            caller
-                .source_root
-                .join(".refact/tasks")
-                .join(task_id)
-                .join("board.yaml")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        row.declared_files
-            .extend(row.source_records.iter().map(|record| record.path.clone()));
-    }
-    let rows = crate::coordination::privacy_guard::clear_rows(gcx, rows, model)?;
-    let mut records = Vec::new();
+    let (rows, unavailable) = gcx.work_boards.rows(&caller.source_root).await;
+    let destination = crate::privacy::records::provider_destination(&model.id);
     let mut cards = Vec::new();
     for row in rows {
-        records.extend(row.source_records);
+        let task_id = row.metadata.task_id.as_deref().ok_or_else(WorkError::not_visible)?;
+        validate_task_id(task_id).map_err(|_| WorkError::not_visible())?;
+        let path = caller.source_root.join(".refact/tasks").join(task_id).join("board.yaml");
+        match crate::privacy::filename_filter::check_paths(gcx, &destination, [path.as_path()]) {
+            Ok(()) => {}
+            Err(crate::privacy::filename_filter::PathCheckError::Denied(_)) => continue,
+            Err(crate::privacy::filename_filter::PathCheckError::Unavailable(_)) => {
+                return Err(WorkError::policy_unavailable());
+            }
+        }
         if let (Some(task_id), Some(card_id)) = (row.metadata.task_id, row.metadata.card_id) {
             cards.push(DiscoveredCard {
                 task_id,
@@ -2907,14 +2874,14 @@ pub(crate) async fn discover_model_cards(
     if crate::coordination::privacy_guard::policy_key(gcx, model)? != before {
         return Err(WorkError::policy_unavailable());
     }
-    Ok((cards, records, unavailable))
+    Ok((cards, unavailable))
 }
 
 pub(crate) async fn discover_model_authority(
     gcx: &Arc<GlobalContext>,
     caller: &crate::coordination::scope::WorkCaller,
     task_id: &str,
-) -> Result<(ModelBoardAuthority, Vec<refact_privacy::FileRecord>), WorkError> {
+) -> Result<ModelBoardAuthority, WorkError> {
     validate_task_id(task_id).map_err(|_| WorkError::not_visible())?;
     let model = caller
         .model
@@ -2937,6 +2904,9 @@ pub(crate) async fn discover_model_authority(
             return Err(WorkError::not_visible());
         }
     }
+    let destination = crate::privacy::records::provider_destination(&model.id);
+    crate::privacy::filename_filter::check_paths(gcx, &destination, [path.as_path()])
+        .map_err(|_| WorkError::not_visible())?;
     let body = crate::coordination::board_bootstrap::read_bounded(
         &path,
         &caller.source_root,
@@ -2959,59 +2929,43 @@ pub(crate) async fn discover_model_authority(
     {
         return Err(WorkError::not_visible());
     }
-    let mut records = crate::privacy::records::declared_file_records(
-        gcx,
-        std::iter::once(path).chain(
-            provenance
-                .records
-                .iter()
-                .map(|record| PathBuf::from(&record.path)),
-        ),
-    )
-    .map_err(|_| WorkError::policy_unavailable())?;
-    records.extend(provenance.records);
-    crate::privacy::destinations::clear_for_model(gcx, DiscoveryAudit(records.clone()), model)
-        .map_err(|_| WorkError::not_visible())?;
     if crate::coordination::privacy_guard::policy_key(gcx, model)? != before {
         return Err(WorkError::policy_unavailable());
     }
-    Ok((
-        ModelBoardAuthority {
-            task_id: task_id.to_string(),
-            rev: board.rev,
-            owner_chat_id: board.owner_chat_id,
-            reviewer_chat_ids: board.reviewer_chat_ids,
-            review_policy: board.review_policy,
-            claims: board
-                .card_claims
-                .into_iter()
-                .map(|(id, claim)| {
-                    (
-                        id,
-                        DiscoveredClaim {
-                            claimant_chat_id: claim.claimant_chat_id,
-                            claimed_at: claim.claimed_at,
-                        },
-                    )
-                })
-                .collect(),
-            dependency_overrides: board
-                .dependency_overrides
-                .into_iter()
-                .map(|(id, value)| {
-                    (
-                        id,
-                        DiscoveredOverride {
-                            overridden_by: value.overridden_by,
-                            overridden_at: value.overridden_at,
-                            unsatisfied: value.unsatisfied,
-                        },
-                    )
-                })
-                .collect(),
-        },
-        records,
-    ))
+    Ok(ModelBoardAuthority {
+        task_id: task_id.to_string(),
+        rev: board.rev,
+        owner_chat_id: board.owner_chat_id,
+        reviewer_chat_ids: board.reviewer_chat_ids,
+        review_policy: board.review_policy,
+        claims: board
+            .card_claims
+            .into_iter()
+            .map(|(id, claim)| {
+                (
+                    id,
+                    DiscoveredClaim {
+                        claimant_chat_id: claim.claimant_chat_id,
+                        claimed_at: claim.claimed_at,
+                    },
+                )
+            })
+            .collect(),
+        dependency_overrides: board
+            .dependency_overrides
+            .into_iter()
+            .map(|(id, value)| {
+                (
+                    id,
+                    DiscoveredOverride {
+                        overridden_by: value.overridden_by,
+                        overridden_at: value.overridden_at,
+                        unsatisfied: value.unsatisfied,
+                    },
+                )
+            })
+            .collect(),
+    })
 }
 
 pub async fn board_allows_self_review(

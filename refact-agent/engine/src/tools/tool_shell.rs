@@ -15,8 +15,8 @@ use crate::at_commands::at_file::return_one_candidate_or_a_good_error;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::exec::types::normalize_workspace_path;
 use crate::exec::command_policy::{
-    build_exec_request, chat_mode_for_exec, escalation_from_args, queue_sandbox_audit, CommandKind,
-    prepare_managed_cache, CommandPolicyInput, ExecEscalation, ExecSource, ManagedCacheDecision,
+    build_exec_request, prepare_managed_cache, CommandKind, CommandPolicyInput, ExecSource,
+    ManagedCacheDecision,
 };
 use crate::exec::{
     sanitize_short_description, ExecOutputChunk, ExecOutputStream, ExecOwnerMeta,
@@ -68,7 +68,6 @@ struct ShellOutput {
     stderr: String,
     process_id: Option<String>,
     duration_ms: u64,
-    output_withheld: bool,
 }
 
 fn attach_shell_output(
@@ -94,19 +93,10 @@ fn attach_shell_output(
         exit_code: exec["exit_code"]
             .as_i64()
             .and_then(|v| i32::try_from(v).ok()),
-        stdout: if detached {
-            String::new()
-        } else {
-            stdout.into()
-        },
-        stderr: if detached {
-            String::new()
-        } else {
-            stderr.into()
-        },
+        stdout: stdout.into(),
+        stderr: stderr.into(),
         process_id: exec["process_id"].as_str().map(str::to_owned),
         duration_ms: duration.as_millis() as u64,
-        output_withheld: detached,
     };
     crate::tools::tool_process::attach_output(&mut message.extra, output);
 }
@@ -150,7 +140,6 @@ struct ParsedShellArgs {
     tty: Option<bool>,
     run_in_background: bool,
     scope_warnings: Vec<String>,
-    escalation: Option<ExecEscalation>,
     push: PushMode,
 }
 
@@ -194,12 +183,11 @@ pub(crate) async fn approval_request_without_cache(
     ),
     String,
 > {
-    let (gcx, scope, chat_id) = {
+    let (gcx, scope) = {
         let context = ccx.lock().await;
         (
             context.app.gcx.clone(),
             context.execution_scope.clone(),
-            context.chat_id.clone(),
         )
     };
     let policy = shell_gate::load_policy(gcx.clone()).await;
@@ -223,7 +211,6 @@ pub(crate) async fn approval_request_without_cache(
         &mut errors,
     )
     .await;
-    let chat_mode = chat_mode_for_exec(gcx.clone(), &chat_id).await;
     let policy = build_exec_request(
         gcx,
         CommandPolicyInput {
@@ -231,8 +218,6 @@ pub(crate) async fn approval_request_without_cache(
             command: CommandKind::Shell(&parsed.command),
             cwd,
             env,
-            chat_mode,
-            escalation: parsed.escalation,
         },
     )
     .await
@@ -279,7 +264,6 @@ impl Tool for ToolShell {
             execution_scope,
             chat_id,
             current_model,
-            derived_privacy_zones,
         ) = {
             let ccx_lock = ccx.lock().await;
             (
@@ -290,11 +274,8 @@ impl Tool for ToolShell {
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
                 ccx_lock.current_model.clone(),
-                ccx_lock.derived_privacy_zones.clone(),
             )
         };
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let destination = crate::privacy::records::provider_destination(&current_model);
         let shell_policy = shell_gate::load_policy(gcx.clone()).await;
         let mut default_filter = self.cfg.output_filter.clone();
         default_filter.limit_lines = shell_policy.execution.output_limit_lines;
@@ -383,7 +364,6 @@ impl Tool for ToolShell {
                 ))),
             )
         };
-        let chat_mode = chat_mode_for_exec(gcx.clone(), &chat_id).await;
         let policy = match build_exec_request(
             gcx.clone(),
             CommandPolicyInput {
@@ -391,26 +371,16 @@ impl Tool for ToolShell {
                 command: CommandKind::Shell(&parsed.command),
                 cwd,
                 env: env_variables,
-                chat_mode,
-                escalation: parsed.escalation.clone(),
             },
         )
         .await
         {
             Ok(policy) => policy,
             Err(error) => {
-                if let Some(audit) = error.audit {
-                    queue_sandbox_audit(gcx.clone(), &chat_id, audit).await;
-                }
                 prepare_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
                 return Err(error.message);
             }
         };
-        if let Some(audit) = policy.audit.clone() {
-            queue_sandbox_audit(gcx.clone(), &chat_id, audit).await;
-        }
-        let sandbox_active = policy.request.sandbox.is_some();
-        let sandbox_warning = policy.warning;
         let mut request = policy.request;
         request.mode = if parsed.run_in_background {
             crate::exec::ExecMode::Background
@@ -635,9 +605,6 @@ impl Tool for ToolShell {
             .await;
         if parsed.run_in_background {
             let mut out = background_started_output(&result.snapshot);
-            if let Some(warning) = sandbox_warning.as_ref() {
-                out = format!("{warning}\n{out}");
-            }
             if !parsed.scope_warnings.is_empty() {
                 out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
             }
@@ -654,16 +621,6 @@ impl Tool for ToolShell {
             if let Some(cache) = &cache {
                 cache.attach_report(&mut message.extra);
             }
-            attach_exec_path_references(
-                &mut message.extra,
-                gcx.clone(),
-                &destination,
-                &derived_privacy_zones,
-                &result.snapshot,
-                &parsed.command,
-                &collect_combined(&read.chunks),
-            )
-            .await;
             attach_shell_output(&mut message, "", "", duration, true);
             postprocess_span.finish_tool(PerfOutcome::Success, 1, 1, None);
             return Ok((false, vec![ContextEnum::ChatMessage(message)]));
@@ -677,9 +634,6 @@ impl Tool for ToolShell {
 
         let mut out =
             crate::integrations::integr_cmdline::format_output(&filtered_stdout, &filtered_stderr);
-        if let Some(warning) = sandbox_warning.as_ref() {
-            out = format!("{warning}\n{out}");
-        }
         if !parsed.scope_warnings.is_empty() {
             out = format!("{}\n{}", parsed.scope_warnings.join("\n"), out);
         }
@@ -708,7 +662,6 @@ impl Tool for ToolShell {
             duration,
             timeout.unwrap_or(0),
         );
-        append_sandbox_denial_hint(&mut out, &result.snapshot.status, sandbox_active);
 
         let mut message = ChatMessage {
             role: "tool".to_string(),
@@ -723,16 +676,6 @@ impl Tool for ToolShell {
         if let Some(cache) = &cache {
             cache.attach_report(&mut message.extra);
         }
-        attach_exec_path_references(
-            &mut message.extra,
-            gcx.clone(),
-            &destination,
-            &derived_privacy_zones,
-            &result.snapshot,
-            &parsed.command,
-            &format!("{stdout}\n{stderr}"),
-        )
-        .await;
         attach_shell_output(
             &mut message,
             &filtered_stdout,
@@ -758,7 +701,7 @@ impl Tool for ToolShell {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Execute a single command, using the \"sh\" on unix-like systems and \"powershell.exe\" on windows. Use it for one-time tasks like dependencies installation. Don't call this unless you have to. Not suitable for regular work because it requires a confirmation at each step. Output is compressed by default - use output_filter and output_limit parameters to see specific parts if needed. Set run_in_background=true for long-running commands you will inspect later with process_read or wait with a process target. Foreground commands default to pipe streams, while background commands default to a pseudo-terminal (PTY) with interactive stdin and a combined stdout/stderr stream, except on Windows, which uses pipes for both; explicit tty overrides either default. The timeout parameter only applies to foreground commands (run_in_background=false); supplying timeout with run_in_background=true is an error — use wait with a process target or process_kill instead. In worktree-scoped chats, the default cwd and explicit workdir are enforced to the active worktree or privacy-permitted outside paths; OS confinement follows the terminal security mode. Note: sudo commands cannot be run - if you need elevated privileges, ask the user to run them directly.".to_string(),
+            description: "Execute a single command, using the \"sh\" on unix-like systems and \"powershell.exe\" on windows. Use it for one-time tasks like dependencies installation. Don't call this unless you have to. Not suitable for regular work because it requires a confirmation at each step. Output is compressed by default - use output_filter and output_limit parameters to see specific parts if needed. Set run_in_background=true for long-running commands you will inspect later with process_read or wait with a process target. Foreground commands default to pipe streams, while background commands default to a pseudo-terminal (PTY) with interactive stdin and a combined stdout/stderr stream, except on Windows, which uses pipes for both; explicit tty overrides either default. The timeout parameter only applies to foreground commands (run_in_background=false); supplying timeout with run_in_background=true is an error — use wait with a process target or process_kill instead. In worktree-scoped chats, the default cwd and explicit workdir are enforced to the active worktree or privacy-permitted outside paths. Note: sudo commands cannot be run - if you need elevated privileges, ask the user to run them directly.".to_string(),
             input_schema: shell_input_schema(),
             output_schema: Some(refact_tool_api::tool_output::output_schema_for::<ShellOutput>()),
             annotations: None,
@@ -870,16 +813,6 @@ fn shell_input_schema() -> Value {
         "default": false,
         "description": RUN_IN_BACKGROUND_DESCRIPTION,
     });
-    schema["properties"]["escalate"] = json!({
-        "type": "object",
-        "properties": {
-            "mode": {"type": "string", "enum": ["workspace_write", "full_access"]},
-            "justification": {"type": "string"}
-        },
-        "required": ["mode", "justification"],
-        "additionalProperties": false,
-        "description": "Request a per-call sandbox escalation. Only has an effect when a sandbox is actually enforced; must explain why the wider access is needed."
-    });
     // Foreground output comes back as this call's tool result, which is not an
     // injection; `push` only picks when the asynchronous completion notice of a
     // run_in_background=true command lands in the chat.
@@ -980,13 +913,6 @@ fn collect_exec_output(read: &ExecReadResult) -> (String, String) {
     (stdout, stderr)
 }
 
-fn collect_combined(chunks: &[ExecOutputChunk]) -> String {
-    chunks
-        .iter()
-        .map(|chunk| chunk.text.as_str())
-        .collect::<String>()
-}
-
 fn collect_foreground_output(
     read: &ExecReadResult,
     raw_output: Option<&ExecRawOutput>,
@@ -1003,9 +929,6 @@ pub(crate) fn exec_status_label(status: &ExecStatus) -> &'static str {
         ExecStatus::Exited {
             ..
         } => "exited",
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => "sandbox_launcher_failed",
         ExecStatus::Failed {
             ..
         } => "failed",
@@ -1019,9 +942,6 @@ fn exec_exit_code(status: &ExecStatus) -> Option<i32> {
         ExecStatus::Exited {
             exit_code,
         } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
         ExecStatus::Starting
         | ExecStatus::Running
         | ExecStatus::Failed {
@@ -1044,9 +964,6 @@ fn append_status_line(
             duration.as_secs_f64(),
             exit_code.map(|code| code.to_string()).unwrap_or_else(|| "unknown".into())
         )),
-        ExecStatus::SandboxLauncherFailed { exit_code } => out.push_str(&format!(
-            "⚠️ The sandbox launcher failed before the command ran (exit code {exit_code}).\n"
-        )),
         ExecStatus::Killed => out.push_str(&format!(
             "⚠️ The command was interrupted by user after {:.3}s (process killed). Output above may be incomplete.\n",
             duration.as_secs_f64()
@@ -1068,25 +985,6 @@ fn append_status_line(
     }
 }
 
-fn append_sandbox_denial_hint(out: &mut String, status: &ExecStatus, sandbox_active: bool) {
-    if !sandbox_active {
-        return;
-    }
-    if matches!(status, ExecStatus::SandboxLauncherFailed { .. }) {
-        out.push_str("Sandbox confinement could not start; the command did not run.\n");
-        return;
-    }
-    let lower = out.to_ascii_lowercase();
-    // Command output cannot prove a sandbox denial; this only supplements the typed launcher status.
-    if lower.contains("permission denied")
-        || lower.contains("operation not permitted")
-        || lower.contains("eacces")
-        || lower.contains("eperm")
-    {
-        out.push_str("Command output may indicate a sandbox denial. Retry with escalate:{mode, justification} if wider access is necessary.\n");
-    }
-}
-
 fn background_started_output(snapshot: &ExecProcessSnapshot) -> String {
     format!(
         "Process started in background\nprocess_id: {}\nshort_description: {}\nstatus: {}\nmode: {}\nUse process_read or wait with a process target to retrieve output later.\n",
@@ -1099,10 +997,7 @@ fn background_started_output(snapshot: &ExecProcessSnapshot) -> String {
 
 fn tool_failed_for_status(status: &ExecStatus) -> Option<bool> {
     match status {
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        }
-        | ExecStatus::Failed {
+        ExecStatus::Failed {
             ..
         }
         | ExecStatus::Killed
@@ -1166,42 +1061,6 @@ fn exec_extra(
     }
     extra.insert("exec".to_string(), exec);
     extra
-}
-
-async fn attach_exec_path_references(
-    extra: &mut serde_json::Map<String, Value>,
-    gcx: Arc<GlobalContext>,
-    destination: &refact_privacy::Destination,
-    derived_privacy_zones: &crate::privacy::records::DerivedPrivacyZones,
-    snapshot: &ExecProcessSnapshot,
-    command: &str,
-    output: &str,
-) {
-    let cwd = snapshot
-        .meta
-        .cwd
-        .as_deref()
-        .or(snapshot.meta.owner.workspace.as_deref())
-        .unwrap_or_else(|| Path::new("."));
-    let workspace = snapshot.meta.owner.workspace.as_deref().unwrap_or(cwd);
-    let collected = crate::exec::path_enrichment::collect_async(
-        command,
-        cwd,
-        &[workspace.to_path_buf()],
-        output,
-    )
-    .await;
-    let enrichment = crate::privacy::records::filter_path_enrichment_for_model_context(
-        gcx,
-        destination,
-        derived_privacy_zones,
-        collected,
-    )
-    .await;
-    refact_chat_api::attach_tool_enrichment_to_extra(
-        extra,
-        crate::privacy::records::tool_enrichment_from_path_references(enrichment),
-    );
 }
 
 async fn parse_args_with_filter(
@@ -1294,7 +1153,6 @@ async fn parse_args_with_filter(
             .ok_or_else(|| format!("argument `run_in_background` is not a boolean: {value:?}"))?,
         None => false,
     };
-    let escalation = escalation_from_args(args)?;
     let push = PushMode::from_args(args)?;
 
     if run_in_background && timeout.is_some() {
@@ -1313,7 +1171,6 @@ async fn parse_args_with_filter(
         tty,
         run_in_background,
         scope_warnings,
-        escalation,
         push,
     })
 }
@@ -2196,36 +2053,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_denial_result_suggests_escalation() {
-        let mut output = "sh: cannot create /root/file: Permission denied\n".to_string();
-
-        append_sandbox_denial_hint(
-            &mut output,
-            &ExecStatus::Exited {
-                exit_code: Some(1),
-            },
-            true,
-        );
-
-        assert!(output.contains("Retry with escalate"));
-    }
-
-    #[test]
-    fn ordinary_eacces_without_sandbox_is_not_reported_as_sandbox_denial() {
-        let mut output = "sh: cannot open file: EACCES\n".to_string();
-
-        append_sandbox_denial_hint(
-            &mut output,
-            &ExecStatus::Exited {
-                exit_code: Some(1),
-            },
-            false,
-        );
-
-        assert!(!output.contains("sandbox denial"));
-    }
-
-    #[test]
     fn unknown_exit_is_failed_without_claiming_exit_zero() {
         let status = ExecStatus::Exited {
             exit_code: None,
@@ -2238,22 +2065,6 @@ mod tests {
             output,
             "retained output\nThe command was running 1.000s, finished with exit code unknown\n"
         );
-    }
-
-    #[test]
-    fn typed_launcher_failure_is_primary_sandbox_signal() {
-        let mut output = String::new();
-
-        append_sandbox_denial_hint(
-            &mut output,
-            &ExecStatus::SandboxLauncherFailed {
-                exit_code: 125,
-            },
-            true,
-        );
-
-        assert!(output.contains("confinement could not start"));
-        assert!(!output.contains("Retry with escalate"));
     }
 
     #[tokio::test]
@@ -2696,7 +2507,6 @@ mod tests {
         assert_eq!(terminal.meta.process_id, id);
         assert_eq!(terminal.status, ExecStatus::Killed);
         assert_eq!(tool_failed_for_status(&terminal.status), Some(true));
-        assert!(gcx.exec_registry.observation_reader(&id).await.is_none());
         let mut read = crate::tools::tool_process::ToolProcessRead {
             config_path: String::new(),
         };
@@ -2791,31 +2601,5 @@ mod tests {
             err,
             "description is required and must be a non-empty single concise sentence"
         );
-    }
-}
-
-#[cfg(test)]
-mod structured_output_tests {
-    use super::*;
-
-    #[test]
-    fn shell_output_omits_detached_streams_without_changing_text() {
-        let mut message = ChatMessage::new("tool".into(), "unchanged".into());
-        message.extra.insert(
-            "exec".into(),
-            json!({"status":"running", "process_id":"exec_test"}),
-        );
-        attach_shell_output(
-            &mut message,
-            "stdout",
-            "stderr",
-            Duration::from_millis(3),
-            true,
-        );
-        let output = &message.extra[refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY];
-        assert_eq!(output["stdout"], "");
-        assert_eq!(output["stderr"], "");
-        assert_eq!(output["output_withheld"], true);
-        assert_eq!(message.content.content_text_only(), "unchanged");
     }
 }

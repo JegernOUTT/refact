@@ -256,7 +256,6 @@ pub struct PreparedChat {
     pub llm_request: LlmRequest,
     pub limited_messages: Vec<ChatMessage>,
     pub rag_results: Vec<serde_json::Value>,
-    pub(crate) filename_policy: Arc<refact_privacy::PrivacyPolicy>,
 }
 
 pub enum PrepareOutcome {
@@ -469,7 +468,9 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     };
     let tools = if companion { vec![] } else { tools };
     let messages = if companion {
-        crate::buddy::companion::prepare_context(gcx.clone(), &meta.chat_id, thread, messages)
+        crate::buddy::companion::prepare_context(
+            gcx.clone(), &meta.chat_id, thread, messages, &model_record.base.id,
+        )
             .await?
     } else {
         messages
@@ -489,7 +490,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         .unwrap_or(&tools);
     let tool_names: HashSet<String> = execution_tools.iter().map(|x| x.name.clone()).collect();
 
-    let filename_policy = crate::privacy::filename_filter::policy(&gcx)?;
 
     let effective_n_ctx =
         effective_context_window(model_record.base.n_ctx, meta.context_tokens_cap);
@@ -586,15 +586,14 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         let at_results = has_rag_results.in_json[first_at_result..]
             .iter()
             .filter(|result| {
-                result.get("privacy").is_some()
-                    || result.get("role").and_then(Value::as_str) == Some("context_file")
+                result.get("role").and_then(Value::as_str) == Some("context_file")
             })
             .cloned()
             .map(serde_json::from_value::<ChatMessage>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("Could not prepare @-command context: {error}"))?;
-        crate::privacy::filename_filter::check_messages_with_policy(
-            &gcx, &filename_policy, &at_results, &model_record.base.id,
+        crate::privacy::filename_filter::check_messages(
+            &gcx, &at_results, &model_record.base.id,
         )?;
         if let Some(mut base) = append_base {
             let results = &mut has_rag_results.in_json;
@@ -634,8 +633,8 @@ pub(super) async fn prepare_chat_passthrough_with_model(
                 super::tools::ExecuteToolsOptions::default(),
             )
             .await;
-            crate::privacy::filename_filter::check_messages_with_policy(
-                &gcx, &filename_policy, &tool_results, &model_record.base.id,
+            crate::privacy::filename_filter::check_messages(
+                &gcx, &tool_results, &model_record.base.id,
             )?;
             messages.extend(tool_results);
         }
@@ -819,7 +818,6 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         llm_request,
         limited_messages: limited_adapted_msgs,
         rag_results: has_rag_results.in_json,
-        filename_policy,
     }))
 }
 

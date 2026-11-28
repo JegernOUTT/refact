@@ -105,7 +105,7 @@ async fn modes_skills_lists_skills_and_the_trigger_setting() {
 }
 
 #[tokio::test]
-async fn modes_project_info_lists_blocks_and_carries_records_with_content() {
+async fn modes_project_info_lists_blocks_with_content() {
     let (dir, app, _) = fixture().await;
     std::fs::write(
         project(&dir).join("AGENTS.md"),
@@ -143,21 +143,6 @@ async fn modes_project_info_lists_blocks_and_carries_records_with_content() {
         "{out}"
     );
     assert!(!out.to_string().contains("abcdefghijklmnopqrst"));
-    let files = full
-        .extra
-        .get("privacy")
-        .map(|p| p["files"].clone())
-        .unwrap_or_default()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        files
-            .iter()
-            .any(|f| f["path"].as_str().is_some_and(|p| p.ends_with("AGENTS.md"))),
-        "{:?}",
-        full.extra
-    );
 }
 
 #[tokio::test]
@@ -316,7 +301,6 @@ async fn zone_policy(app: &AppState) {
         name: "zone_a".into(),
         patterns: vec!["zone_a.txt".into()],
         send_to: vec!["zone".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
@@ -332,46 +316,10 @@ async fn privacy_status_policy_and_check() {
     std::fs::write(project(&dir).join("zone_a.txt"), "x").unwrap();
     let out = result(&run(&app, "[(await engine('privacy.status'))['data'], (await engine('privacy.policy'))['data'], (await engine('privacy.check', paths=['zone_secrets/a.txt', 'zone_a.txt'], destination='zone/model-a'))['data'], (await engine('privacy.check', paths=['zone_a.txt'], destination='other/model'))['data']]").await);
     assert!(out[0]["config_error"].is_null(), "{out}");
-    assert!(out[0]["observation"].is_object());
     assert_eq!(out[1]["policy"]["zones"][0]["name"], "zone_a");
     assert_eq!(out[2]["paths"][0]["zone"], "blocked");
     assert_eq!(out[2]["paths"][0]["sendable"], false);
     assert_eq!(out[2]["paths"][1]["zone"], "zone_a");
     assert_eq!(out[2]["paths"][1]["sendable"], true);
     assert_eq!(out[3]["paths"][0]["sendable"], false);
-}
-
-#[tokio::test]
-async fn privacy_chat_lists_records_and_clears_destinations() {
-    let (dir, app, _) = fixture().await;
-    zone_policy(&app).await;
-    {
-        let session = session(&app).await;
-        let mut s = session.lock().await;
-        let mut tool = ChatMessage::new("tool".into(), "zone text".into());
-        crate::privacy::records::attach_record(
-            &mut tool,
-            refact_privacy::FileRecord {
-                path: project(&dir)
-                    .join("zone_a.txt")
-                    .to_string_lossy()
-                    .into_owned(),
-                zone: "zone_a".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            },
-        );
-        s.messages.push(tool);
-    }
-    let out = result(&run(&app, "[(await engine('privacy.chat', destination='zone/model-a'))['data'], (await engine('privacy.chat', destination='other/model'))['data']]").await);
-    assert_eq!(out[0]["records"][0]["zone"], "zone_a", "{out}");
-    assert_eq!(out[0]["sendable"], true);
-    assert_eq!(out[1]["sendable"], false);
-    assert_eq!(out[1]["blocked"][0]["zone"], "zone_a");
-    assert!(out[1].get("messages").is_none() && out[1].get("would_send").is_none());
-    let other = run(
-        &app,
-        "await engine('privacy.chat', chat_id='zone-not-loaded')",
-    )
-    .await;
-    assert_eq!(other.extra["python"]["error"]["type"], "PermissionError");
 }

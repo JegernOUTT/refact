@@ -44,7 +44,6 @@ pub struct AtCommandsContext {
     native_edit_scope: Option<crate::buddy::supervision_authority::NativeEditScope>,
     native_edit_required: bool,
     pub(crate) native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
-    pub derived_privacy_zones: crate::privacy::records::DerivedPrivacyZones,
     pub subchat_depth: usize,
     pub tool_access_bypass: bool,
     pub background_agent_id: Option<String>,
@@ -169,21 +168,16 @@ impl AtCommandsContext {
         let global_context = app.gcx.clone();
         let session = app.chat.sessions.read().await.get(&chat_id).cloned();
         let abort_flag = abort_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let (derived_privacy_zones, execution_abort, session_cancellation) = match session {
+        let (execution_abort, session_cancellation) = match session {
             Some(session) => {
                 let session = session.lock().await;
-                let (execution_abort, cancellation) = if Arc::ptr_eq(&abort_flag, &session.abort_flag) {
+                if Arc::ptr_eq(&abort_flag, &session.abort_flag) {
                     (session.execution_abort.clone(), Some(session.execution_cancellation.clone()))
                 } else {
                     (abort_flag.clone(), None)
-                };
-                (session.derived_privacy_zones.clone(), execution_abort, cancellation)
+                }
             }
-            None => (
-                crate::privacy::records::new_derived_privacy_zones(),
-                abort_flag.clone(),
-                None,
-            ),
+            None => (abort_flag.clone(), None),
         };
         let background_agent_id = if !chat_id.starts_with("subchat-") {
             None
@@ -234,7 +228,6 @@ impl AtCommandsContext {
             current_model,
             task_meta,
             execution_scope,
-            derived_privacy_zones,
             subchat_depth: 0,
             tool_access_bypass: false,
             background_agent_id,
@@ -263,11 +256,6 @@ impl AtCommandsContext {
         if self.tool_access_bypass {
             return Err("application-only tool authority cannot be backgrounded".into());
         }
-        let derived = self
-            .derived_privacy_zones
-            .read()
-            .map_err(|_| "derived privacy state unavailable")?
-            .clone();
         let (tx, rx) = mpsc::unbounded_channel();
         let mut approved_executions = HashMap::new();
         if let Some(approval) = self.approved_executions.remove(tool_call_id) {
@@ -291,7 +279,6 @@ impl AtCommandsContext {
             native_edit_scope: self.native_edit_scope.clone(),
             native_edit_required: self.native_edit_required,
             native_job_fence: self.native_job_fence.clone(),
-            derived_privacy_zones: Arc::new(std::sync::RwLock::new(derived)),
             subchat_depth: self.subchat_depth,
             tool_access_bypass: false,
             background_agent_id: self.background_agent_id.clone(),

@@ -46,11 +46,6 @@ pub fn descriptor(request: &ExecSpawnRequest, reason: &str) -> Result<ExecutionA
             ]
         }
     });
-    let privilege = request
-        .sandbox
-        .as_ref()
-        .map(|sandbox| format!("{:?}", sandbox.mode))
-        .unwrap_or_else(|| "unconfined".into());
     let cwd = request
         .cwd
         .as_ref()
@@ -59,7 +54,7 @@ pub fn descriptor(request: &ExecSpawnRequest, reason: &str) -> Result<ExecutionA
         .into_owned();
     let binding = serde_json::to_string(&serde_json::json!({
         "command":request.command, "argv":argv, "cwd":cwd, "env":env,
-        "sandbox":format!("{:?}", request.sandbox), "env_policy":format!("{:?}", request.env_policy),
+        "env_policy":format!("{:?}", request.env_policy),
     })).map_err(|error| error.to_string())?;
     Ok(ExecutionApproval {
         command: request.command.clone(),
@@ -67,7 +62,7 @@ pub fn descriptor(request: &ExecSpawnRequest, reason: &str) -> Result<ExecutionA
         cwd,
         environment_keys: env.keys().map(|key| (*key).clone()).collect(),
         fingerprint: crate::file_activity::digest_of(&binding),
-        privilege,
+        privilege: "unconfined".into(),
         reason: reason.into(),
     })
 }
@@ -337,7 +332,6 @@ pub(crate) async fn enforce(
 mod tests {
     use super::*;
     use crate::exec::ExecMode;
-    use crate::exec::types::{ExecSandboxSpec, ExecSandboxMode};
 
     #[test]
     fn exact_descriptor_binds_all_execution_inputs_without_disclosing_environment_values() {
@@ -352,22 +346,14 @@ mod tests {
         let serialized = serde_json::to_string(&accepted).unwrap();
         assert!(!serialized.contains("never-print-this"));
         assert!(serialized.contains("TEST_SECRET"));
-        for change in 0..4 {
+        for change in 0..3 {
             let mut changed = request.clone();
             match change {
                 0 => changed.command = "echo different".into(),
                 1 => {
                     changed.env.insert("TEST_SECRET".into(), "new-value".into());
                 }
-                2 => changed.cwd = Some(dir.path().join("different")),
-                _ => {
-                    changed.sandbox = Some(ExecSandboxSpec {
-                        mode: ExecSandboxMode::ReadOnly,
-                        ro_paths: vec![],
-                        rw_paths: vec![],
-                        allow_network: false,
-                    })
-                }
+                _ => changed.cwd = Some(dir.path().join("different")),
             }
             assert_ne!(accepted, descriptor(&changed, "required by child").unwrap());
         }

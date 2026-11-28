@@ -14,7 +14,6 @@ use crate::global_context::GlobalContext;
 pub mod classification_cache;
 pub mod destinations;
 pub(crate) mod filename_filter;
-pub mod heuristic;
 pub mod records;
 
 pub use refact_core::privacy_types::{FilePrivacyLevel, FilePrivacySettings, PrivacySettings};
@@ -28,39 +27,6 @@ pub struct PrivacyMatchCounts {
     pub fingerprint: u64,
     pub computed_at: Option<std::time::Instant>,
     pub computing: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PrivacyObservationRuntimeState {
-    pub runtime_available: bool,
-    pub last_error: Option<String>,
-}
-
-pub fn record_observation_status(gcx: &GlobalContext, status: &refact_exec::ObservationStatus) {
-    let state = match status {
-        refact_exec::ObservationStatus::Unavailable(reason) => PrivacyObservationRuntimeState {
-            runtime_available: false,
-            last_error: Some(reason.clone()),
-        },
-        refact_exec::ObservationStatus::Observed(_)
-        | refact_exec::ObservationStatus::Pending(_)
-        | refact_exec::ObservationStatus::Incomplete(_) => PrivacyObservationRuntimeState {
-            runtime_available: true,
-            last_error: None,
-        },
-    };
-    {
-        let mut current = gcx.privacy_observation_runtime.write().unwrap();
-        if *current == state {
-            return;
-        }
-        *current = state;
-    }
-    crate::event_bus::metadata::changed(gcx);
-}
-
-pub async fn warn_observation_degraded_once(gcx: Arc<GlobalContext>, reason: &str) {
-    crate::buddy::observers::privacy_degraded::warn_once(gcx, reason).await;
 }
 
 fn legacy_settings(policy: &PrivacyPolicy, loaded_ts: u64) -> PrivacySettings {
@@ -152,24 +118,12 @@ fn install_policy_load(
     current_time: u64,
 ) -> Arc<PrivacySettings> {
     let mut current = gcx.privacy_policy_load.write().unwrap();
-    if current.error != loaded.error || (loaded.error.is_none() && current.policy != loaded.policy)
-    {
-        for run in gcx.python_write_revocations.lock().unwrap().drain(..) {
-            if let Some(run) = run.upgrade() {
-                if let Err(error) = run.revoke() {
-                    run.request_worker_termination();
-                    tracing::error!(%error, "Could not deliver Python write privacy revocation");
-                }
-            }
-        }
-    }
     if loaded.error.is_some() {
         loaded.policy = current.policy.clone();
         *current = loaded;
         return gcx.privacy_settings.read().unwrap().clone();
     }
     let policy_changed = current.policy != loaded.policy;
-    let recovered = current.error.is_some();
     if !policy_changed {
         loaded.policy = current.policy.clone();
     }
@@ -180,103 +134,7 @@ fn install_policy_load(
     if policy_changed {
         gcx.tool_catalog_generations.advance_privacy();
     }
-    if policy_changed || recovered {
-        classification_cache::request_warm(gcx);
-    }
     new_privacy_settings
-}
-
-type WriteRevocation = refact_python_kernel::write_revocation::WriteRevocation;
-
-pub(crate) async fn watch_python_write_privacy(
-    gcx: &Arc<GlobalContext>,
-) -> Result<tokio_util::task::AbortOnDropHandle<()>, String> {
-    let mut paths = project_privacy_paths(get_project_dirs(gcx.clone()).await);
-    paths.push(global_privacy_path(gcx));
-    let (mut watcher, changed) = tokio::task::spawn_blocking(move || {
-        use notify::{Event, EventKind, RecursiveMode, Watcher};
-        let mut sources: Vec<_> = paths.into_iter().flat_map(|path| {
-            let canonical = canonical_path(path.to_string_lossy().into_owned());
-            [path, canonical]
-        }).collect();
-        sources.sort_unstable();
-        sources.dedup();
-        let watched_paths = sources.clone();
-        let changed = Arc::new(tokio::sync::Notify::new());
-        let wake = changed.clone();
-        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-            if event.map_or(true, |event| {
-                event.need_rescan() || (!matches!(event.kind, EventKind::Access(_))
-                    && event.paths.iter().any(|path| {
-                        watched_paths.iter().any(|source| source.starts_with(path))
-                    }))
-            }) {
-                wake.notify_one();
-            }
-        }).map_err(|error| error.to_string())?;
-        let mut dirs: Vec<_> = sources.iter().flat_map(|path| {
-            path.ancestors().skip(1).filter(|parent| parent.is_dir()).take(2)
-        }).collect();
-        dirs.sort_unstable();
-        dirs.dedup();
-        for dir in dirs {
-            watcher.watch(dir, RecursiveMode::NonRecursive).map_err(|error| error.to_string())?;
-        }
-        Ok::<_, String>(((watcher, sources), changed))
-    }).await.map_err(|error| error.to_string())??;
-    reload_privacy(gcx.clone(), true).await;
-    let gcx = gcx.clone();
-    Ok(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = gcx.shutdown.cancelled() => break,
-                _ = changed.notified() => {
-                    use notify::{RecursiveMode, Watcher};
-                    for source in &watcher.1 {
-                        if let Some(dir) = source.parent().filter(|dir| dir.is_dir()) {
-                            if let Err(error) = watcher.0.watch(dir, RecursiveMode::NonRecursive) {
-                                tracing::warn!(%error, "Could not reattach the Python privacy watcher");
-                            }
-                        }
-                    }
-                    reload_privacy(gcx.clone(), true).await;
-                }
-            }
-        }
-    })))
-}
-
-#[cfg(test)]
-tokio::task_local! { pub(crate) static PYTHON_REVOCATION_MARKER_FACTORY: fn(&Path) -> std::io::Result<WriteRevocation>; }
-
-pub(crate) fn python_write_privacy(
-    gcx: &GlobalContext,
-    run_dir: &Path,
-    worker_kill: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-) -> (Option<PrivacyPolicy>, Option<Arc<WriteRevocation>>) {
-    let create_marker = WriteRevocation::new;
-    #[cfg(test)]
-    let create_marker = PYTHON_REVOCATION_MARKER_FACTORY
-        .try_with(|factory| *factory)
-        .unwrap_or(create_marker);
-    let marker = create_marker(run_dir);
-    let installed = gcx.privacy_policy_load.read().unwrap();
-    if installed.error.is_some() {
-        return (None, None);
-    }
-    let settings = gcx.privacy_settings.read().unwrap().clone();
-    let policy = Some(refact_privacy::legacy_path_policy(&settings));
-    let capability = match marker {
-        Ok(capability) => Arc::new(capability.with_worker_kill(worker_kill)),
-        Err(error) => {
-            tracing::warn!(%error, "Could not prepare Python direct-write privacy revocation");
-            return (policy, None);
-        }
-    };
-    let mut runs = gcx.python_write_revocations.lock().unwrap();
-    runs.retain(|run| run.strong_count() != 0);
-    runs.push(Arc::downgrade(&capability));
-    (policy, Some(capability))
 }
 
 pub async fn save_privacy_policy(
@@ -516,33 +374,6 @@ pub(crate) fn check_file_privacy_for_read_preparation(
 mod tests {
     use super::*;
     use std::{path::PathBuf, sync::Arc};
-
-    #[tokio::test]
-    async fn policy_install_requests_worker_termination_before_returning() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (kill, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let (_, run) = PYTHON_REVOCATION_MARKER_FACTORY
-            .scope(WriteRevocation::new_read_only_for_test, async {
-                python_write_privacy(&gcx, dir.path(), Some(kill))
-            })
-            .await;
-        let run = run.unwrap();
-        assert!(run.begin_feed());
-        install_policy_load(
-            &gcx,
-            PolicyLoad {
-                policy: Arc::new(PrivacyPolicy {
-                    blocked: vec!["private.txt".into()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            10,
-        );
-        assert!(run.delivery_failed());
-        assert_eq!(requests.try_recv(), Ok(()));
-    }
 
     #[tokio::test]
     async fn equal_refresh_and_save_preserve_installed_policy_identity() {

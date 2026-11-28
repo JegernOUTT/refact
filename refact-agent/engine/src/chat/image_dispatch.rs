@@ -4,7 +4,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use refact_core::chat_types::ChatMessage;
 use refact_core::llm_types::WireFormat;
 use reqwest::header::{HeaderMap, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -259,7 +258,6 @@ pub(super) async fn project<F, Fut>(
     chat_id: &str,
     wire: WireFormat,
     http: &mut HttpParts,
-    messages: &[ChatMessage],
     start: usize,
     previous_len: usize,
     direct_transport: bool,
@@ -305,7 +303,7 @@ where
                 Some(path) => path.clone(),
                 None => {
                     let path =
-                        super::image_artifacts::save(app, chat_id, mime, &bytes, messages).await?;
+                        super::image_artifacts::save(app, chat_id, mime, &bytes).await?;
                     paths.insert(key, path.clone());
                     path
                 }
@@ -396,7 +394,6 @@ mod tests {
             &id,
             WireFormat::OpenaiChatCompletions,
             &mut http,
-            &[],
             1,
             1,
             true,

@@ -48,17 +48,12 @@ impl Tool for ToolOrganization {
         {
             return Err(Error::invalid("unknown argument or request exceeds 128 KiB").to_string());
         }
-        let (app, chat_id, model, context_records) = {
+        let (app, chat_id, model) = {
             let c = ccx.lock().await;
             (
                 c.app.clone(),
                 c.chat_id.clone(),
                 c.current_model.clone(),
-                refact_privacy::records_from_messages(&c.messages)
-                    .map_err(|_| "organization context provenance unavailable")?
-                    .into_iter()
-                    .map(|(_, record)| record)
-                    .collect::<Vec<_>>(),
             )
         };
         let caller = scope::model_caller(&app, &chat_id, &model)
@@ -67,9 +62,7 @@ impl Tool for ToolOrganization {
         let caller = service::project_caller(&app, &caller)
             .await
             .map_err(|e| e.to_string())?;
-        let mut records = service::clear_store(&app, &caller)
-            .await
-            .map_err(|e| e.to_string())?;
+        service::check_store(&app, &caller).map_err(|e| e.to_string())?;
         let result: Result<Value, Error> = async {
             match self.name.as_str() {
                 "organization_list" => match args.get("action").and_then(Value::as_str) {
@@ -104,7 +97,6 @@ impl Tool for ToolOrganization {
                             },
                         )
                         .await?;
-                        records.extend(response.source_records.clone());
                         serde_json::to_value(response).map_err(Into::into)
                     }
                     _ => Err(Error::invalid("action must be taxonomy or lookup")),
@@ -116,9 +108,6 @@ impl Tool for ToolOrganization {
                         args.get("limit").and_then(Value::as_u64).unwrap_or(12) as usize,
                     )
                     .await?;
-                    for c in &page.candidates {
-                        records.extend(c.source_records.clone());
-                    }
                     serde_json::to_value(page).map_err(Into::into)
                 }
                 "organization_apply" => {
@@ -138,12 +127,11 @@ impl Tool for ToolOrganization {
                         )
                         .map_err(Into::into),
                         Some("review") => serde_json::to_value(
-                            crate::organization::candidates::commit_review_with_context(
+                            crate::organization::candidates::commit_review(
                                 &app,
                                 &caller,
                                 serde_json::from_value(request)
                                     .map_err(|_| Error::invalid("invalid review request"))?,
-                                context_records,
                             )
                             .await?,
                         )
@@ -165,12 +153,8 @@ impl Tool for ToolOrganization {
             }
         }
         .await;
-        records.extend(
-            service::clear_store(&app, &caller)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-        let mut message = ChatMessage {
+        service::check_store(&app, &caller).map_err(|e| e.to_string())?;
+        let message = ChatMessage {
             role: "tool".into(),
             tool_call_id: tool_call_id.clone(),
             content: ChatContent::SimpleText(
@@ -179,7 +163,6 @@ impl Tool for ToolOrganization {
             ),
             ..Default::default()
         };
-        crate::privacy::records::merge_records(&mut message, records);
         Ok((false, vec![ContextEnum::ChatMessage(message)]))
     }
     fn tool_depends_on(&self) -> Vec<String> {

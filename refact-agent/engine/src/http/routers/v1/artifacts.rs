@@ -203,23 +203,6 @@ mod tests {
             root.join("report.html").to_string_lossy().as_ref()
         );
 
-        let uri = "/v1/artifacts/resolve?chat_id=artifact-chat&path=report.html";
-        let run = workspace.run_dir("publication");
-        let active = crate::python_tool::workspace::ActiveRunPath::new(run.clone());
-        assert_eq!(
-            get(router.clone(), uri).await,
-            (StatusCode::OK, value.clone())
-        );
-        tokio::fs::create_dir_all(&run).await.unwrap();
-        let marker = run.join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
-        tokio::fs::write(&marker, "pending\n").await.unwrap();
-        assert_eq!(
-            get(router.clone(), uri).await,
-            (StatusCode::OK, value.clone())
-        );
-        drop(active);
-        assert_eq!(get(router.clone(), uri).await, (StatusCode::OK, value));
-        assert!(marker.is_file());
         assert_eq!(
             get(
                 router.clone(),

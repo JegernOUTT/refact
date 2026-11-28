@@ -9,7 +9,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import type {
   PrivacyPolicy,
   PrivacyPolicyResponse,
-  PrivacyStatusResponse,
 } from "../../services/refact/privacy";
 import { server } from "../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../utils/test-utils";
@@ -22,16 +21,13 @@ const policy: PrivacyPolicy = {
       name: "secrets",
       patterns: [".env*"],
       send_to: ["trusted"],
-      on_shell_read: "withhold",
     },
     {
       name: "normal",
       patterns: ["*"],
       send_to: ["*"],
-      on_shell_read: "ask",
     },
   ],
-  subagents: { report_declassifies: true },
   tool_access: { providers: {} },
 };
 
@@ -53,16 +49,6 @@ const response: PrivacyPolicyResponse = {
   error: null,
   source_paths: ["/home/user/.config/refact/privacy.yaml"],
   has_project_overrides: false,
-};
-
-const status: PrivacyStatusResponse = {
-  platform: "linux",
-  observation: {
-    platform_supported: true,
-    runtime_available: true,
-    last_error: null,
-  },
-  config_error: null,
 };
 
 function mockPolicyEndpoints(
@@ -92,13 +78,9 @@ function mockPolicyEndpoints(
 let stopBus: (() => void) | undefined;
 afterEach(() => stopBus?.());
 
-function privacyBus(
-  policy: PrivacyPolicyResponse = response,
-  summary: PrivacyStatusResponse = status,
-) {
+function privacyBus(policy: PrivacyPolicyResponse = response) {
   return catalogEventBus({
     "settings.privacy-policy": policy,
-    "settings.privacy-status": summary,
   });
 }
 
@@ -234,7 +216,6 @@ describe("PrivacySettingsSection", () => {
       name: "new_zone",
       patterns: [],
       send_to: [],
-      on_shell_read: "withhold",
     });
   });
 
@@ -321,7 +302,6 @@ describe("PrivacySettingsSection", () => {
           name: "new_zone",
           patterns: [],
           send_to: [],
-          on_shell_read: "withhold",
         },
         ...policy.zones,
       ],
@@ -346,23 +326,8 @@ describe("PrivacySettingsSection", () => {
     expect(within(matrix).getAllByRole("columnheader")).toHaveLength(3);
   });
 
-  it("shows configuration errors without exposing shell observation controls", async () => {
-    privacyBus(
-      {
-        ...response,
-        error: "privacy.yaml: malformed glob",
-      },
-      {
-        platform: "linux",
-        observation: {
-          platform_supported: true,
-          runtime_available: false,
-          last_error: "PTRACE_TRACEME is unavailable",
-        },
-        config_error: "privacy.yaml: malformed glob",
-      },
-    );
-
+  it("shows configuration errors", async () => {
+    privacyBus({ ...response, error: "privacy.yaml: malformed glob" });
     mount();
 
     expect(
@@ -370,8 +335,6 @@ describe("PrivacySettingsSection", () => {
         name: /Privacy configuration error/i,
       }),
     ).toHaveTextContent("privacy.yaml: malformed glob");
-    expect(screen.queryByText("PTRACE_TRACEME is unavailable")).toBeNull();
-    expect(screen.queryByLabelText(/Shell read behavior/)).toBeNull();
   });
 
   it("shows the global default off and discloses active project file rules", async () => {
@@ -476,7 +439,6 @@ describe("PrivacySettingsSection", () => {
           name: "internal",
           patterns: ["docs/"],
           send_to: [],
-          on_shell_read: "withhold",
         },
         policy.zones[1],
       ],

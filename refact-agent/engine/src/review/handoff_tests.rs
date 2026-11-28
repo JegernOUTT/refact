@@ -104,7 +104,6 @@ async fn current_policy_blocks_referenced_rich_sources_in_all_snapshot_locations
                         name: "private".into(),
                         patterns: vec!["*".into()],
                         send_to: vec![],
-                        on_shell_read: refact_privacy::ShellBehavior::Withhold,
                     }],
                     ..Default::default()
                 });
@@ -141,86 +140,6 @@ fn thread(body: &str, zone: &str) -> Thread {
         "contributions":[{"id":"reply","thread_id":"thread","actor":{"kind":"agent","id":"agent"},"body":body,
         "created_at_ms":42,"chat_message_id":null,"context":{"candidate_id":"old-candidate","run_id":"run","applicability":"historical",
         "privacy":[{"path":"/never/export/guard","zone":zone,"attribution":"declared"}]}}]})).unwrap()
-}
-
-#[tokio::test]
-async fn source_records_gate_current_and_historical_handoff_without_exporting_privacy_records() {
-    let temp = tempfile::tempdir().unwrap();
-    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-        temp.path().join("cache"),
-        temp.path().join("config"),
-    )
-    .await;
-    let app = crate::app_state::AppState::from_gcx(gcx).await;
-    let source = temp.path().join("intent.md");
-    let record: refact_privacy::FileRecord = serde_json::from_value(json!({
-        "path":source,"zone":"normal","attribution":"declared"
-    }))
-    .unwrap();
-    for historical in [false, true] {
-        let mut case = snapshot();
-        if historical {
-            let mut old = thread("Historical source-derived reply", "normal");
-            old.contributions[0].context.as_mut().unwrap().privacy = vec![record.clone()];
-            case.object_history.push(ObjectRevision {
-                review_id: case.review.id.clone(),
-                revision: 1,
-                actor: Actor {
-                    kind: ActorKind::Agent,
-                    id: "owner".into(),
-                },
-                at_ms: 1,
-                object: HistoricalObject::Thread(old),
-            });
-        } else {
-            case.review.privacy = vec![record.clone()];
-        }
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy::default());
-        check_current_source_privacy(&app, &case).unwrap();
-        let exported = format_snapshot(&case).unwrap().markdown;
-        if historical {
-            assert!(exported.contains("Historical source-derived reply"));
-        }
-        assert!(!exported.contains(source.to_str().unwrap()));
-        assert!(!exported.contains("\"privacy\""));
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                blocked: vec![source.to_string_lossy().into_owned()],
-                ..Default::default()
-            });
-        assert!(check_current_source_privacy(&app, &case).is_err());
-    }
-}
-
-#[test]
-fn retained_review_privacy_withholds_current_and_historical_authored_content() {
-    let mut case = snapshot();
-    case.review
-        .threads
-        .push(thread("Restricted current narrative", "normal"));
-    case.object_history.push(ObjectRevision {
-        review_id: case.review.id.clone(),
-        revision: 1,
-        actor: Actor {
-            kind: ActorKind::Agent,
-            id: "owner".into(),
-        },
-        at_ms: 1,
-        object: HistoricalObject::Thread(thread("Restricted historical narrative", "normal")),
-    });
-    let allowed = format_snapshot(&case).unwrap().markdown;
-    assert!(allowed.contains("Restricted current narrative"));
-    assert!(allowed.contains("Restricted historical narrative"));
-    case.review.privacy = serde_json::from_value(json!([
-        {"path":"/private/source","zone":"blocked","attribution":"declared"}
-    ]))
-    .unwrap();
-    let withheld = format_snapshot(&case).unwrap().markdown;
-    assert!(!withheld.contains("Restricted current narrative"));
-    assert!(!withheld.contains("Restricted historical narrative"));
-    assert!(!withheld.contains("/private/source"));
-    assert!(withheld.contains("[withheld:"));
 }
 
 #[test]
@@ -272,61 +191,6 @@ fn complete_sections_and_member_histories_keep_distinct_identity() {
     }
     assert!(!export.markdown.contains("/never/export/guard"));
     assert_eq!(export.revision, 12);
-}
-
-#[test]
-fn blocked_rich_contributions_withhold_html_and_markdown_in_all_histories() {
-    let mut s = snapshot();
-    let mut t = thread("blocked fallback", "blocked");
-    t.contributions[0].blocks = serde_json::from_value(json!([
-        {"id":"html","revision":1,"content":{"kind":"html","html":"blocked-rich-secret"}},
-        {"id":"md","revision":1,"content":{"kind":"markdown","body":"blocked-rich-markdown"}}
-    ]))
-    .unwrap();
-    s.review.threads.push(t.clone());
-    s.object_history.push(ObjectRevision {
-        review_id: "review-1".into(),
-        revision: 1,
-        actor: Actor {
-            kind: ActorKind::Agent,
-            id: "agent".into(),
-        },
-        at_ms: 1,
-        object: HistoricalObject::Thread(t),
-    });
-    let text = format_snapshot(&s).unwrap().markdown;
-    assert!(!text.contains("blocked-rich-secret"));
-    assert!(!text.contains("blocked-rich-markdown"));
-    assert!(text.contains("withheld"));
-}
-
-#[test]
-fn privacy_boundary_applies_to_current_and_every_historical_payload() {
-    let mut s = snapshot();
-    s.review
-        .threads
-        .push(thread("blocked-current-payload", "blocked"));
-    s.object_history.push(ObjectRevision {
-        review_id: "review-1".into(),
-        revision: 2,
-        actor: Actor {
-            kind: ActorKind::User,
-            id: "u".into(),
-        },
-        at_ms: 1,
-        object: HistoricalObject::Thread(thread("blocked-historical-payload", "blocked")),
-    });
-    let text = format_snapshot(&s).unwrap().markdown;
-    assert!(text.contains("[withheld:"));
-    for forbidden in [
-        "blocked-current-payload",
-        "blocked-historical-payload",
-        "/never/export/guard",
-        "\"privacy\"",
-    ] {
-        assert!(!text.contains(forbidden));
-    }
-    assert!(text.contains("\"withheld_text_payloads\": 2"));
 }
 
 #[test]

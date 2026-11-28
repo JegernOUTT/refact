@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use refact_core::active_context::{is_boundary_candidate, parse_reconstruction_report};
 use refact_core::chat_types::{ChatContent, ChatMessage};
 use refact_privacy::{CompiledPolicy, Destination, DestinationId, PrivacyPolicy};
 
@@ -28,7 +27,7 @@ struct Decisions {
 
 #[derive(PartialEq, Eq, Hash)]
 struct DecisionKey {
-    provider: DestinationId,
+    destination: DestinationId,
     candidates: Vec<OsString>,
 }
 
@@ -59,23 +58,6 @@ impl MatchingInputs {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HistoryCheck {
-    policy: Option<Arc<PrivacyPolicy>>,
-    inputs: Option<MatchingInputs>,
-    model: String,
-    checked: usize,
-    denial: Option<String>,
-}
-
-impl HistoryCheck {
-    pub(crate) fn invalidate_from(&mut self, index: usize) {
-        if index < self.checked {
-            *self = Self::default();
-        }
-    }
-}
-
 pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
     let load = gcx
         .privacy_policy_load
@@ -91,22 +73,69 @@ pub(crate) fn is_enabled(gcx: &GlobalContext) -> bool {
     policy(gcx).map_or(true, |policy| policy.filename_filter_enabled())
 }
 
+#[derive(Debug)]
+pub(crate) enum PathCheckError {
+    Denied(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for PathCheckError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(message) | Self::Unavailable(message) => formatter.write_str(message),
+        }
+    }
+}
+
+pub(crate) fn check_paths<'a>(
+    gcx: &SharedGlobalContext,
+    destination: &Destination,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<(), PathCheckError> {
+    let mut paths = paths.into_iter().peekable();
+    if paths.peek().is_none() {
+        return Ok(());
+    }
+    let stamp = super::classification_cache::ClearanceStamp::capture(gcx)
+        .map_err(PathCheckError::Unavailable)?;
+    let policy = policy(gcx).map_err(PathCheckError::Unavailable)?;
+    let inputs = policy
+        .filename_filter_enabled()
+        .then(|| MatchingInputs::snapshot(gcx))
+        .transpose()
+        .map_err(PathCheckError::Unavailable)?;
+    let result = paths.try_for_each(|path| {
+        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(PathCheckError::Denied("An explicit filename is invalid.".into()));
+        }
+        super::check_builtin_read_privacy(gcx, path).map_err(PathCheckError::Denied)?;
+        if let Some(inputs) = &inputs {
+            check(gcx, &policy, inputs, destination, path)?;
+        }
+        Ok(())
+    });
+    stamp.finish_audit(gcx).map_err(PathCheckError::Unavailable)?;
+    result
+}
+
+pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
+    messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            ChatContent::ContextFiles(files) => Some(files),
+            _ => None,
+        })
+        .flatten()
+        .map(|file| Path::new(&file.file_name))
+}
+
 pub(crate) fn check_path(
     gcx: &SharedGlobalContext,
     model: &str,
     path: &Path,
 ) -> Result<(), String> {
-    let policy = policy(gcx)?;
-    if !policy.filename_filter_enabled() {
-        return super::check_builtin_read_privacy(gcx, path);
-    }
-    check(
-        gcx,
-        &policy,
-        &MatchingInputs::snapshot(gcx)?,
-        &super::records::provider_destination(model),
-        path,
-    )
+    check_paths(gcx, &super::records::provider_destination(model), [path])
+        .map_err(|error| error.to_string())
 }
 
 fn check(
@@ -115,8 +144,7 @@ fn check(
     inputs: &MatchingInputs,
     destination: &Destination,
     path: &Path,
-) -> Result<(), String> {
-    super::check_builtin_read_privacy(gcx, path)?;
+) -> Result<(), PathCheckError> {
     let candidates = super::records::record_path_candidates_with_workspaces(
         gcx,
         path,
@@ -124,7 +152,7 @@ fn check(
         &inputs.workspaces,
     );
     let key = DecisionKey {
-        provider: destination.id.clone(),
+        destination: destination.id.clone(),
         candidates: candidates
             .into_iter()
             .map(PathBuf::into_os_string)
@@ -134,14 +162,16 @@ fn check(
         .filename_privacy
         .0
         .lock()
-        .map_err(|_| POLICY_UNAVAILABLE)?;
+        .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?;
     if cache
         .as_ref()
         .is_none_or(|cache| !Arc::ptr_eq(&cache.policy, policy))
     {
         *cache = Some(Decisions {
             policy: policy.clone(),
-            compiled: policy.compile().map_err(|_| POLICY_UNAVAILABLE)?,
+            compiled: policy
+                .compile()
+                .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?,
             inputs: inputs.clone(),
             paths: HashMap::new(),
         });
@@ -160,7 +190,7 @@ fn check(
         );
         let allowed = destination.matches_send_to(&zone.send_to);
         let key_bytes =
-            key.provider.0.len() + key.candidates.iter().map(|path| path.len()).sum::<usize>();
+            key.destination.0.len() + key.candidates.iter().map(|path| path.len()).sum::<usize>();
         if key_bytes <= MAX_CACHED_PATH_BYTES {
             if cache.paths.len() >= MAX_DECISIONS {
                 cache.paths.clear();
@@ -172,62 +202,12 @@ fn check(
     if allowed {
         Ok(())
     } else {
-        Err(format!(
+        Err(PathCheckError::Denied(format!(
             "Filename privacy rules do not allow {} to receive '{}'.",
             destination.display_name,
             path.display()
-        ))
+        )))
     }
-}
-
-pub(crate) fn check_messages_with_policy(
-    gcx: &SharedGlobalContext,
-    policy: &Arc<PrivacyPolicy>,
-    messages: &[ChatMessage],
-    model: &str,
-) -> Result<(), String> {
-    if !policy.filename_filter_enabled() {
-        return Ok(());
-    }
-    check_messages_with_inputs(
-        gcx,
-        policy,
-        &MatchingInputs::snapshot(gcx)?,
-        messages,
-        model,
-    )
-}
-
-fn check_messages_with_inputs(
-    gcx: &SharedGlobalContext,
-    policy: &Arc<PrivacyPolicy>,
-    inputs: &MatchingInputs,
-    messages: &[ChatMessage],
-    model: &str,
-) -> Result<(), String> {
-    let destination = super::records::provider_destination(model);
-    let records = refact_privacy::records_from_messages(messages)
-        .map_err(|_| "Recorded filenames could not be read. No context was sent.".to_owned())?;
-    for (_, record) in records {
-        if record.path.is_empty() || record.path.contains('\0') {
-            return Err("A recorded filename is invalid. No context was sent.".into());
-        }
-        check(gcx, policy, inputs, &destination, Path::new(&record.path))?;
-    }
-    for message in messages {
-        if let ChatContent::ContextFiles(files) = &message.content {
-            for file in files {
-                check(
-                    gcx,
-                    policy,
-                    inputs,
-                    &destination,
-                    Path::new(&file.file_name),
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn check_messages(
@@ -235,74 +215,6 @@ pub(crate) fn check_messages(
     messages: &[ChatMessage],
     model: &str,
 ) -> Result<(), String> {
-    let policy = policy(gcx)?;
-    if !policy.filename_filter_enabled() {
-        return Ok(());
-    }
-    check_messages_with_policy(gcx, &policy, messages, model)
-}
-
-pub(crate) fn check_history(
-    gcx: &SharedGlobalContext,
-    session: &mut ChatSession,
-    model: &str,
-) -> Result<Arc<PrivacyPolicy>, String> {
-    let policy = policy(gcx)?;
-    check_history_with_policy(gcx, session, model, policy)
-}
-
-pub(crate) fn check_history_with_policy(
-    gcx: &SharedGlobalContext,
-    session: &mut ChatSession,
-    model: &str,
-    policy: Arc<PrivacyPolicy>,
-) -> Result<Arc<PrivacyPolicy>, String> {
-    let history = &mut session.filename_history;
-    if !policy.filename_filter_enabled() {
-        *history = HistoryCheck::default();
-        return Ok(policy);
-    }
-    let inputs = MatchingInputs::snapshot(gcx)?;
-    let messages = &session.messages;
-    // An unchanged prefix is recorded provenance, not a set of live files to rescan.
-    let append_from = if history.model == model
-        && history.inputs.as_ref() == Some(&inputs)
-        && history
-            .policy
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, &policy) || **old == *policy)
-        && history.checked <= messages.len()
-        && !messages[history.checked..]
-            .iter()
-            .any(is_boundary_candidate)
-    {
-        if let Some(denial) = &history.denial {
-            return Err(denial.clone());
-        }
-        history.checked
-    } else {
-        *history = HistoryCheck {
-            policy: Some(policy.clone()),
-            inputs: Some(inputs.clone()),
-            model: model.to_owned(),
-            ..Default::default()
-        };
-        0
-    };
-    let result = (|| {
-        let mut start = append_from;
-        if start == 0 {
-            if let Some(index) = messages.iter().rposition(is_boundary_candidate) {
-                let report = parse_reconstruction_report(&messages[index]).map_err(|_| {
-                    "Could not read reconstructed filenames. No context was sent.".to_owned()
-                })?;
-                check_messages_with_inputs(gcx, &policy, &inputs, &report.payload.messages, model)?;
-                start = index + 1;
-            }
-        }
-        check_messages_with_inputs(gcx, &policy, &inputs, &messages[start..], model)
-    })();
-    history.checked = messages.len();
-    history.denial = result.as_ref().err().cloned();
-    result.map(|()| policy)
+    check_paths(gcx, &super::records::provider_destination(model), context_file_paths(messages))
+        .map_err(|error| error.to_string())
 }

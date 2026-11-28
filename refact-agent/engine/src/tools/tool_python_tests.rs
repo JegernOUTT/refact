@@ -88,9 +88,9 @@ async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> 
         assert_eq!(app.python_tool.registry.wait_for_state_publication(&chat).await, "saved");
     }
     if let Some(dir) = message.extra["python"]["run_dir"].as_str() {
-        let marker = std::path::Path::new(dir).join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
+        let summary = std::path::Path::new(dir).join(crate::python_tool::workspace::RUN_SUMMARY_FILE);
         tokio::time::timeout(Duration::from_secs(10), async {
-            while marker.exists() {
+            while !summary.exists() {
                 match events.recv().await {
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
                     Err(error) => panic!("{error}"),
@@ -458,7 +458,7 @@ pub(crate) async fn execute(
     for message in &messages {
         if let Some(run_dir) = message.extra.get("python").and_then(|python| python["run_dir"].as_str()) {
             let path = std::path::Path::new(run_dir).join("result.json");
-            crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+tokio::time::timeout(Duration::from_secs(10), async { while !path.exists() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap();
         }
     }
     messages
@@ -814,32 +814,6 @@ async fn child_chat_gets_parent_artifacts_dir() {
     parent.ensure_dirs().await.unwrap();
     let artifact = parent.artifacts_dir().join("derived.txt");
     std::fs::write(&artifact, "parent secret").unwrap();
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones.insert(
-        0,
-        refact_privacy::Zone {
-            name: "parent-restricted".into(),
-            patterns: vec!["source-only.txt".into()],
-            send_to: vec!["trusted".into()],
-            ..Default::default()
-        },
-    );
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    std::fs::write(
-        parent.dir().join("privacy_ledger.json"),
-        serde_json::to_vec(&vec![(
-            artifact.clone(),
-            crate::privacy::records::DerivedZone {
-                zone: "parent-restricted".into(),
-                origin: Some("source-only.txt".into()),
-            },
-        )])
-        .unwrap(),
-    )
-    .unwrap();
-    ccx.lock().await.derived_privacy_zones = crate::privacy::records::new_derived_privacy_zones();
     let message = run(
         ccx.clone(),
         "open(PARENT_ARTIFACTS_DIR + '/derived.txt').read()",
@@ -847,18 +821,7 @@ async fn child_chat_gets_parent_artifacts_dir() {
     )
     .await;
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
-    assert!(message.extra["privacy"]["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|record| record["zone"] == "parent-restricted"));
-    let derived = ccx.lock().await.derived_privacy_zones.clone();
-    assert_eq!(
-        crate::privacy::records::derived_zone_for_path(&app.gcx, &artifact, &derived)
-            .unwrap()
-            .zone,
-        "parent-restricted"
-    );
+
 }
 
 #[tokio::test]
@@ -1145,28 +1108,7 @@ async fn restricted_python_input(dir: &tempfile::TempDir, app: &AppState) -> std
 }
 
 #[tokio::test]
-async fn outer_message_merges_nested_and_direct_read_provenance() {
-    let (dir, app, ccx) = fixture().await;
-    let file = restricted_python_input(&dir, &app).await;
-    let app = with_tools(app);
-    ccx.lock().await.app = app.clone();
-    let message = run(
-        ccx,
-        "from pathlib import Path\nx = Path('secret.txt').read_text()\nr = await fixture(privacy={'files':[{'path':'nested.txt','zone':'blocked','attribution':'observed'}]})\nx",
-        false,
-    )
-    .await;
-    assert_eq!(message.tool_failed, Some(false), "{message:?}");
-    let files = message.extra["privacy"]["files"].as_array().unwrap();
-    assert!(files.iter().any(|f| f["path"] == "nested.txt"));
-    let expected = dunce::canonicalize(&file).unwrap();
-    assert!(files.iter().any(|f| f["path"]
-        .as_str()
-        .is_some_and(|p| dunce::canonicalize(p).ok().as_ref() == Some(&expected))));
-}
-
-#[tokio::test]
-async fn session_taint_survives_restart_via_state_json() {
+async fn saved_variable_survives_kernel_recreation() {
     let (dir, app, ccx) = fixture().await;
     restricted_python_input(&dir, &app).await;
     let initial = run(
@@ -1179,11 +1121,11 @@ async fn session_taint_survives_restart_via_state_json() {
     app.python_tool.registry.drop_chat("python-test").await;
     let message = run(ccx, "x", false).await;
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
-    assert_eq!(message.extra["privacy"]["files"][0]["zone"], "restricted-test-input");
+    assert_eq!(saved_result(&message.extra["python"]), json!("secret"));
 }
 
 #[tokio::test]
-async fn direct_writes_register_derived_privacy_zones() {
+async fn large_direct_write_publishes_capture_and_diff() {
     let (dir, app, ccx) = writable_fixture().await;
     restricted_python_input(&dir, &app).await;
     let initial = run(
@@ -1195,21 +1137,9 @@ async fn direct_writes_register_derived_privacy_zones() {
     assert_eq!(initial.tool_failed, Some(false), "{initial:?}");
     let write = run(ccx.clone(), "Path('derived.txt').write_text(x)", false).await;
     assert_eq!(write.tool_failed, Some(false), "{write:?}");
-    let derived = ccx.lock().await.derived_privacy_zones.clone();
-    assert_eq!(
-        crate::privacy::records::derived_zone_for_path(
-            &app.gcx,
-            &dir.path().join("project/derived.txt"),
-            &derived
-        )
-        .unwrap()
-        .zone,
-        "restricted-test-input"
-    );
     let workspace = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();
-    assert!(workspace.dir().join("privacy_ledger.json").exists());
     let message = run(ccx, "Path('derived.txt').write_text(x * 50000)", false).await;
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
     let run_dir = workspace.run_dir(message.extra["python"]["run_id"].as_str().unwrap());
@@ -1224,24 +1154,6 @@ async fn direct_writes_register_derived_privacy_zones() {
         .unwrap()
         .to_string_lossy()
         .starts_with("diff-")));
-    let ledger: Vec<(std::path::PathBuf, crate::privacy::records::DerivedZone)> =
-        serde_json::from_slice(
-            &std::fs::read(workspace.dir().join("privacy_ledger.json")).unwrap(),
-        )
-        .unwrap();
-    for path in files {
-        assert_eq!(
-            ledger
-                .iter()
-                .find(|(entry, _)| entry == &path)
-                .unwrap()
-                .1
-                .zone,
-            "restricted-test-input",
-            "{}",
-            path.display()
-        );
-    }
 }
 
 #[tokio::test]
@@ -1431,7 +1343,6 @@ async fn engine_state_protected_but_artifacts_and_project_writes_open() {
         dir.path().join("project/.refact/shell_policy.yaml"),
         dir.path().join("project/.refact/modes/x.yaml"),
         ws.dir().join("state.json"),
-        ws.dir().join("privacy_ledger.json"),
         ws.runs_dir().join("old/run.json"),
     ];
     for path in paths {
@@ -1497,82 +1408,7 @@ async fn engine_secret_reads_denied_but_runs_readable() {
     assert!(m.content.content_text_only().contains("allowed"));
 }
 
-#[tokio::test]
-async fn late_privacy_enumeration_failure_leaves_failed_metadata_without_summary() {
-    let temp = tempfile::tempdir().unwrap();
-    let run = temp.path().join("runs/late-privacy-failure");
-    std::fs::create_dir_all(&run).unwrap();
-    let guard = crate::python_tool::workspace::FailedRunGuard::new(
-        run.clone(),
-        "late-privacy-failure".into(),
-        1,
-        false,
-    );
-    crate::python_tool::workspace::write_running_run_json(
-        &run,
-        "late-privacy-failure",
-        1,
-        false,
-        &Value::Null,
-    )
-    .await
-    .unwrap();
-    let metadata = || -> Value {
-        serde_json::from_slice(&std::fs::read(run.join("run.json")).unwrap()).unwrap()
-    };
-    assert_eq!(metadata()["status"], "running");
-    std::fs::create_dir_all(run.join("too/deep/for/a/scan")).unwrap();
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let error = crate::python_tool::run_output::persist_run_privacy(
-        &gcx,
-        temp.path(),
-        &run,
-        &[],
-        vec![],
-        &crate::privacy::records::new_derived_privacy_zones(),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.contains("enumeration limit exceeded"), "{error}");
-    assert_eq!(metadata()["status"], "running");
-    drop(guard);
-    assert_eq!(metadata()["status"], "failed");
-    assert_eq!(metadata()["error"]["type"], "RunAbandoned");
-    assert!(!run
-        .join(crate::python_tool::workspace::RUN_SUMMARY_FILE)
-        .exists());
-    assert!(!temp.path().join("privacy_ledger.json").exists());
-}
 
-#[tokio::test]
-async fn corrupt_privacy_ledger_fails_closed_without_erasing_provenance() {
-    let (_dir, app, ccx) = fixture().await;
-    run(ccx.clone(), "x = 42", false).await;
-    let ws = PythonWorkspace::for_chat(&app, "python-test")
-        .await
-        .unwrap();
-    std::fs::write(ws.dir().join("privacy_ledger.json"), "not json").unwrap();
-    let before = std::fs::read(ws.dir().join("state.json")).unwrap();
-    let artifact = ws.artifacts_dir().join("not-created");
-    let error = ToolPython::default()
-        .tool_execute(
-            ccx,
-            &"corrupt-ledger".into(),
-            &HashMap::from([(
-                "code".into(),
-                json!(format!("open({}, 'w').write('bad')", json!(artifact))),
-            )]),
-        )
-        .await
-        .unwrap_err();
-    assert!(error.contains("privacy ledger"), "{error}");
-    assert_eq!(
-        std::fs::read(ws.dir().join("privacy_ledger.json")).unwrap(),
-        b"not json"
-    );
-    assert_eq!(std::fs::read(ws.dir().join("state.json")).unwrap(), before);
-    assert!(!artifact.exists());
-}
 
 #[tokio::test]
 async fn python_scope_change_waits_and_nested_call_does_not_deadlock() {
@@ -1740,21 +1576,6 @@ async fn workspace_view_uses_registry_reset_reason() {
 }
 
 #[tokio::test]
-async fn python_does_not_inherit_unread_history_privacy() {
-    let (_dir, _app, ccx) = fixture().await;
-    let mut history = ChatMessage::default();
-    history.extra.insert(
-        "privacy".into(),
-        json!({"files":[{"path":"unread-secret","zone":"blocked","attribution":"observed"}]}),
-    );
-    ccx.lock().await.messages.push(history);
-    let result = run(ccx, "42", false).await;
-    assert!(!result
-        .extra
-        .get("privacy")
-        .is_some_and(|p| p.to_string().contains("unread-secret")));
-}
-#[tokio::test]
 async fn sync_helpers_accept_keyword_arguments() {
     let (_dir, _app, ccx) = fixture().await;
     let m = run(
@@ -1888,7 +1709,6 @@ fn python_input_schema_and_description_contract_are_pinned() {
     let validate = |value: Value| refact_tool_api::schema_validate::validate(schema, &value);
     assert!(validate(json!({"code":"1","restart":true})).is_ok());
     assert!(validate(json!({"action":"hard_restart"})).is_ok());
-    assert!(validate(json!({"action":"recover_workspace"})).is_ok());
     assert!(validate(json!({})).is_err());
     assert!(validate(json!({"action":"hard_restart","code":"1"})).is_err());
     assert!(validate(json!({"action":"unknown"})).is_err());
@@ -1920,26 +1740,6 @@ async fn python_action(
     ).await
 }
 
-#[tokio::test]
-async fn python_recovery_hard_restart_replaces_worker_even_when_the_ledger_is_unreadable() {
-    let (_dir, app, ccx) = fixture().await;
-    run(ccx.clone(), "previous = 41", false).await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
-    let ledger = workspace.dir().join("privacy_ledger.json");
-    let artifact = workspace.artifacts_dir().join("kept.txt");
-    tokio::fs::write(&artifact, b"kept").await.unwrap();
-    tokio::fs::write(&ledger, b"").await.unwrap();
-    let error = python_action(ccx.clone(), "hard_restart").await.err().unwrap();
-    assert!(error.contains("worker restarted"), "{error}");
-    assert!(error.contains("execution remains blocked"), "{error}");
-    assert!(app.python_tool.registry.session_status("python-test").live);
-    assert!(tokio::fs::read(&ledger).await.unwrap().is_empty());
-    assert_eq!(tokio::fs::read(&artifact).await.unwrap(), b"kept");
-    python_action(ccx.clone(), "recover_workspace").await.unwrap();
-    let message = run(ccx, "previous", false).await;
-    assert_eq!(message.extra["python"]["error"]["type"], "NameError");
-    assert_eq!(tokio::fs::read(&artifact).await.unwrap(), b"kept");
-}
 
 #[tokio::test]
 async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
@@ -1948,7 +1748,7 @@ async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
     let other = app.python_tool.register_run("other-chat", "same-id", "unrelated");
     let other_cancel = other.cancellation_token();
     let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
-    let before_feed = crate::python_tool::workspace::arm_pause(&root, "before_privacy_feed");
+    let before_feed = crate::python_tool::workspace::arm_pause(&root, "before_feed");
     let active = tokio::spawn({
         let ccx = ccx.clone();
         async move {
@@ -1970,7 +1770,6 @@ async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
     assert_eq!(message.extra["python"]["status"], "cancelled");
     restart.await.unwrap().unwrap();
     assert!(!other_cancel.is_cancelled());
-    assert!(!workspace.run_dir(&active_run[0]).join(crate::python_tool::workspace::RUN_PRIVACY_PENDING).exists());
 }
 
 #[tokio::test]
@@ -1983,7 +1782,7 @@ async fn python_recovery_requires_human_approval_even_in_auto_mode() {
         auto_approve_dangerous_commands: true,
         ..Default::default()
     };
-    let calls = ["hard_restart", "recover_workspace"].map(|action| {
+    let calls = ["hard_restart"].map(|action| {
         serde_json::from_value(json!({
             "type": "function", "id": action,
             "function": {"name":"python", "arguments":json!({"action":action}).to_string()}
@@ -1993,7 +1792,7 @@ async fn python_recovery_requires_human_approval_even_in_auto_mode() {
         app, &calls, &[], &thread, None, "agent", None, &["python".into()], "",
     ).await;
     assert!(denials.is_empty(), "{denials:?}");
-    assert_eq!(asks.len(), 2);
+    assert_eq!(asks.len(), 1);
     assert!(asks.iter().all(|ask| crate::chat::tools::requires_actual_human_approval(&ask.rule)));
 }
 
@@ -2485,35 +2284,6 @@ async fn restart_reasons_clear_on_normal_runs() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn observation_markers_stay_on_the_run_that_produced_them() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let (_dir, app, _) = fixture().await;
-        let app = with_tools(app);
-        let first = execute(
-            app.clone(),
-            &[call(
-                "observed",
-                "r = await fixture(observation={'status':'incomplete'})\n1",
-                false,
-            )],
-        )
-        .await;
-        assert_eq!(
-            first[0].extra["privacy_observation"]["status"], "incomplete",
-            "{:?}",
-            first[0].extra
-        );
-        let second = execute(app.clone(), &[call("plain", "2", false)]).await;
-        assert!(!second[0].extra.contains_key("privacy_observation"));
-        app.python_tool.registry.drop_chat("python-test").await;
-        let restored = execute(app, &[call("restored", "3", false)]).await;
-        assert_eq!(restored[0].extra["python"]["state"]["restored"], true);
-        assert!(!restored[0].extra.contains_key("privacy_observation"));
-    })
-    .await
-    .unwrap();
-}
 
 #[tokio::test]
 async fn running_run_json_is_written_when_a_run_starts() {
@@ -2819,14 +2589,12 @@ async fn module_imports_go_through_the_read_guard_and_are_recorded() {
         name: "zone_a".into(),
         patterns: vec!["zone_mod.py".into()],
         send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
         .unwrap();
     let m = run(ccx.clone(), "import zone_mod\nzone_mod.VALUE", false).await;
     assert_eq!(m.tool_failed, Some(false), "{:?}", m.content);
-    let module = root.join("zone_mod.py");
     let read: Vec<String> = m.extra["python"]["files_read"]
         .as_array()
         .unwrap()
@@ -2834,15 +2602,6 @@ async fn module_imports_go_through_the_read_guard_and_are_recorded() {
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
     assert!(read.iter().any(|p| p.ends_with("zone_mod.py")), "{read:?}");
-    let privacy = m
-        .extra
-        .get("privacy")
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    assert!(
-        privacy.contains("zone_mod.py") && privacy.contains("zone_a"),
-        "{privacy} / {module:?}"
-    );
     let guarded = app.paths.config_dir.join("zone_dir");
     std::fs::create_dir_all(&guarded).unwrap();
     std::fs::write(guarded.join("zone_b.py"), "VALUE = 8\n").unwrap();
@@ -3349,25 +3108,19 @@ async fn large_context_file_reaches_the_script_cut_only_with_the_flag() {
 }
 
 #[tokio::test]
-async fn code_mode_keeps_running_while_snapshot_and_privacy_publication_are_held() {
+async fn code_mode_keeps_running_while_snapshot_is_held() {
     let (_dir, app, ccx) = fixture().await;
     run(ccx.clone(), "x = 1", false).await;
     let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
     let old = std::fs::read(workspace.dir().join("state.json")).unwrap();
     let snapshot = crate::python_tool::workspace::arm_pause(workspace.dir(), "state_publication");
-    let privacy = crate::python_tool::workspace::arm_pause(workspace.dir(), "run_privacy_publication");
     let first = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x = 2\nx", false)).await.unwrap();
     snapshot.reached().await;
-    privacy.reached().await;
     assert_eq!(first.extra["python"]["state"]["pending"], true);
     let third = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x += 1\nx", false)).await.unwrap();
     assert!(third.content.content_text_only().contains("Result:\n3"));
     assert_eq!(std::fs::read(workspace.dir().join("state.json")).unwrap(), old);
-    let first_dir = std::path::Path::new(first.extra["python"]["run_dir"].as_str().unwrap());
-    assert!(!first_dir.join("result.json").exists());
-    assert!(crate::python_tool::workspace::run_privacy_pending(workspace.dir()));
     snapshot.release();
-    privacy.release();
     assert_eq!(app.python_tool.registry.wait_for_state_publication("python-test").await, "saved");
     assert_eq!(workspace.read_state_meta().await.unwrap().last_run_id, third.extra["python"]["run_id"].as_str().unwrap());
     crate::python_tool::workspace::arm_save_fault(workspace.dir(), "install");
@@ -3377,99 +3130,8 @@ async fn code_mode_keeps_running_while_snapshot_and_privacy_publication_are_held
     assert!(fourth.content.content_text_only().contains("Result:\n4"));
 }
 
-#[tokio::test]
-async fn later_python_run_reads_complete_output_after_publication() {
-    let (_dir, app, ccx) = fixture().await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
-    let publication = crate::python_tool::workspace::arm_pause(workspace.dir(), "run_privacy_publication");
-    let first = run_live(ccx.clone(), "314159", false).await;
-    publication.reached().await;
-    let id = first.extra["python"]["run_id"].as_str().unwrap().to_owned();
-    assert!(!workspace.run_dir(&id).join("result.json").exists());
-    let reader = crate::python_tool::workspace::arm_pause(workspace.dir(), "prior_run_output_read");
-    let replay = tokio::spawn(async move {
-        run_live(ccx, &format!("from pathlib import Path\n(Path(RUNS_DIR) / '{id}' / 'result.json').read_text()"), false).await
-    });
-    reader.reached().await;
-    assert!(!replay.is_finished());
-    reader.release();
-    publication.release();
-    let read = tokio::time::timeout(Duration::from_secs(10), replay).await.unwrap().unwrap();
-    assert_eq!(read.tool_failed, Some(false));
-    assert!(read.content.content_text_only().contains("314159"));
-}
 
-#[tokio::test]
-async fn artifact_privacy_publication_capacity_is_reserved_before_writes() {
-    let (_dir, app, ccx) = fixture().await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test")
-        .await
-        .unwrap();
-    let permits: Vec<_> =
-        std::iter::from_fn(|| app.python_tool.registry.run_publication_permit()).collect();
-    assert!(!permits.is_empty());
-    let script =
-        "from pathlib import Path\n(Path(ARTIFACTS_DIR) / 'report.txt').write_text('published')";
 
-    let error = ToolPython::default()
-        .tool_execute(
-            ccx.clone(),
-            &"storage-busy".into(),
-            &HashMap::from([("code".into(), json!(script))]),
-        )
-        .await
-        .err()
-        .expect("a run without a publication permit must not start");
-    assert_eq!(
-        error,
-        "Python run storage is busy; try again after current runs publish"
-    );
-    assert!(!workspace.artifacts_dir().join("report.txt").exists());
-    assert!(!crate::python_tool::workspace::run_privacy_pending(
-        workspace.dir()
-    ));
-
-    drop(permits);
-    let accepted = run(ccx, script, false).await;
-    assert_eq!(accepted.extra["python"]["status"], "completed");
-    assert_eq!(
-        std::fs::read_to_string(workspace.artifacts_dir().join("report.txt")).unwrap(),
-        "published"
-    );
-}
-
-#[tokio::test]
-async fn artifact_privacy_publication_retries_with_fresh_clearance() {
-    use crate::python_tool::workspace::{await_run_output, arm_pause, RUN_PRIVACY_PENDING};
-
-    let (_dir, app, ccx) = fixture().await;
-    let workspace = PythonWorkspace::for_chat(&app, "python-test")
-        .await
-        .unwrap();
-    let ready_to_commit = arm_pause(workspace.dir(), "run_privacy_before_commit");
-    let message = run_live(ccx, "314159", false).await;
-    tokio::time::timeout(Duration::from_secs(10), ready_to_commit.reached())
-        .await
-        .unwrap();
-    let id = message.extra["python"]["run_id"].as_str().unwrap();
-    let dir = workspace.run_dir(id);
-    let result = dir.join("result.json");
-    assert!(dir.join(RUN_PRIVACY_PENDING).is_file());
-    let retry_ready = arm_pause(workspace.dir(), "run_privacy_before_commit");
-    crate::privacy::classification_cache::invalidate(&app.gcx);
-    ready_to_commit.release();
-
-    tokio::time::timeout(Duration::from_secs(10), retry_ready.reached())
-        .await
-        .unwrap();
-    assert!(dir.join(RUN_PRIVACY_PENDING).is_file());
-    retry_ready.release();
-    await_run_output(&app.python_tool.registry, &result)
-        .await
-        .unwrap();
-    assert!(!dir.join(RUN_PRIVACY_PENDING).exists());
-    assert_eq!(std::fs::read_to_string(result).unwrap(), "314159");
-}
 
 #[tokio::test]
 async fn a_save_without_an_answer_retires_the_worker_and_says_where_variables_come_from() {
@@ -3994,7 +3656,6 @@ fn script_worker_configuration_never_defaults_to_unrestricted_writes() {
         workspace_folders: vec![],
         worktree: None,
         privacy: Some(Default::default()),
-        privacy_revocation: None,
     };
     configure_script_writes(&mut rules, ScriptWritePolicy::default(), scope());
     assert!(rules.write_policy.as_ref().is_some_and(script_read_only));
@@ -4346,7 +4007,7 @@ async fn audited_scenario_interpreter_hints_and_stringio_round_trip() {
 }
 
 #[tokio::test]
-async fn grep_leaves_out_ignored_and_blocked_files_and_records_a_derived_zone_it_matched() {
+async fn grep_leaves_out_ignored_and_blocked_files() {
     let (dir, app, ccx) = fixture().await;
     let project = dir.path().join("project/src");
     std::fs::create_dir_all(dir.path().join("config")).unwrap();
@@ -4362,23 +4023,9 @@ async fn grep_leaves_out_ignored_and_blocked_files_and_records_a_derived_zone_it
     std::fs::write(project.join("derived.txt"), "needle derived\n").unwrap();
     let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
     policy.blocked = vec![project.join("blocked.txt").to_string_lossy().into_owned()];
-    policy.zones = vec![refact_privacy::Zone {
-        name: "restricted".into(),
-        patterns: vec!["no-file-is-named-like-this".into()],
-        send_to: vec!["model".into()],
-        ..Default::default()
-    }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
         .unwrap();
-    let derived = ccx.lock().await.derived_privacy_zones.clone();
-    derived.write().unwrap().insert(
-        project.join("derived.txt"),
-        crate::privacy::records::DerivedZone {
-            zone: "restricted".into(),
-            origin: Some("source.txt".into()),
-        },
-    );
     let m = run(ccx, "grep('needle', 'src', data=True)", false).await;
     let python = &m.extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
@@ -4396,14 +4043,7 @@ async fn grep_leaves_out_ignored_and_blocked_files_and_records_a_derived_zone_it
         !text.contains("needle blocked") && !text.contains("needle ignored"),
         "{text}"
     );
-    let records = m.extra["privacy"]["files"].as_array().unwrap();
-    assert!(
-        records.iter().any(
-            |record| record["path"].as_str().unwrap().ends_with("derived.txt")
-                && record["zone"] == "restricted"
-        ),
-        "{records:?}"
-    );
+
 }
 
 #[tokio::test]
@@ -4517,10 +4157,6 @@ async fn grep_blocks_project_relative_paths_before_reading() {
     assert!(
         std::path::Path::new(read).ends_with("src/allowed.txt"),
         "{reads:?}"
-    );
-    assert_eq!(
-        directory.extra["privacy"]["files"],
-        json!([{"path": read.replace('\\', "/"), "zone": "allowed-fixture", "attribution": "observed"}])
     );
 }
 

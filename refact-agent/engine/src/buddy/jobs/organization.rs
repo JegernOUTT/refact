@@ -121,47 +121,6 @@ async fn configuration(app: &AppState) -> Result<(SubchatConfig, WorkCaller), St
     Ok((config, caller))
 }
 
-struct MessageAudit<'a>(&'a [ChatMessage]);
-impl refact_privacy::PrivacyAudited for MessageAudit<'_> {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(self.0)
-    }
-}
-
-fn clear_prompt(
-    app: &AppState,
-    messages: &mut [ChatMessage],
-    model: &crate::caps::BaseModelRecord,
-) -> Result<(), String> {
-    let records = refact_privacy::records_from_messages(messages).map_err(|e| e.to_string())?;
-    let refreshed = crate::privacy::records::declared_file_records(
-        &app.gcx,
-        records
-            .iter()
-            .map(|(_, record)| std::path::PathBuf::from(&record.path)),
-    )?;
-    if let Some(message) = messages.last_mut() {
-        crate::privacy::records::merge_records(message, refreshed);
-    }
-    crate::privacy::destinations::clear_for_model(&app.gcx, MessageAudit(messages), model)
-        .map_err(|_| "organization prompt privacy clearance denied".to_string())?;
-    Ok(())
-}
-
-fn audited_message(
-    payload: &serde_json::Value,
-    records: Vec<refact_privacy::FileRecord>,
-) -> Result<ChatMessage, String> {
-    let mut message = ChatMessage::new(
-        "user".into(),
-        serde_json::to_string(payload).map_err(|e| e.to_string())?,
-    );
-    crate::privacy::records::merge_records(&mut message, records);
-    Ok(message)
-}
-
 async fn review(
     app: &AppState,
     config: SubchatConfig,
@@ -197,14 +156,6 @@ async fn review(
         .messages
         .system_prompt
         .ok_or("organization system prompt unavailable")?;
-    let mut records = service::clear_store(app, caller)
-        .await
-        .map_err(|e| e.to_string())?;
-    records.extend(
-        page.candidates
-            .iter()
-            .flat_map(|c| c.source_records.iter().cloned()),
-    );
     let payload = serde_json::json!({
         "candidates": page.candidates,
         "partial_scope": page.partial,
@@ -215,18 +166,13 @@ async fn review(
             "instruction": "Loaded labels are a bounded sample, not the complete taxonomy. Reuse semantic names when known; the server resolves normalized names across the complete taxonomy."
         }
     });
-    let mut messages = vec![
+    let messages = vec![
         ChatMessage::new("system".into(), system),
-        audited_message(&payload, records)?,
+        ChatMessage::new("user".into(), serde_json::to_string(&payload).map_err(|e| e.to_string())?),
     ];
     if !live_allowed(app).await {
         return Err("organization review cancelled".into());
     }
-    clear_prompt(
-        app,
-        &mut messages,
-        caller.model.as_ref().ok_or("missing organization model")?,
-    )?;
     let result = crate::subchat::run_subchat(app.gcx.clone(), messages, config).await?;
     let (calls, tokens_in, tokens_out) = super::autonomous_chats::sum_llm_usage(&result.messages);
     {
@@ -244,11 +190,6 @@ async fn review(
     if result.aborted || !live_allowed(app).await {
         return Err("organization review cancelled".into());
     }
-    let context_records = refact_privacy::records_from_messages(&result.messages)
-        .map_err(|_| "organization result provenance unavailable")?
-        .into_iter()
-        .map(|(_, record)| record)
-        .collect();
     let text = result
         .messages
         .iter()
@@ -269,7 +210,7 @@ async fn review(
         })
         .ok_or("organization model returned no JSON proposal")?;
     let request = admit_proposal(text, &page)?;
-    candidates::commit_review_with_context(app, caller, request, context_records)
+    candidates::commit_review(app, caller, request)
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -368,7 +309,6 @@ mod tests {
                     summary: None,
                     user_excerpts: vec!["Synthetic evidence".into()],
                     partial: true,
-                    source_records: vec![],
                 })
                 .collect(),
         }
@@ -472,42 +412,6 @@ mod tests {
             .is_empty());
     }
 
-    #[tokio::test]
-    async fn attached_provenance_is_rechecked_after_policy_change() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx.clone()).await;
-        let record = refact_privacy::FileRecord {
-            path: "/synthetic/private.txt".into(),
-            zone: "normal".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        };
-        let mut messages = vec![audited_message(
-            &serde_json::json!({"title":"Synthetic private title"}),
-            vec![record],
-        )
-        .unwrap()];
-        let model = crate::caps::BaseModelRecord {
-            id: "fixture/model".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            refact_privacy::records_from_messages(&messages)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(crate::privacy::destinations::clear_for_model(
-            &gcx,
-            MessageAudit(&messages),
-            &model
-        )
-        .is_ok());
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            blocked: vec!["**/private.txt".into()],
-            ..Default::default()
-        });
-        assert!(clear_prompt(&app, &mut messages, &model).is_err());
-    }
     #[tokio::test]
     async fn timeout_and_shutdown_drop_owned_work_without_detached_commit() {
         struct Dropped(Arc<AtomicBool>);

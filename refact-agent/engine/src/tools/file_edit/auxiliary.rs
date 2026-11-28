@@ -793,11 +793,6 @@ pub async fn write_file_with_intent(
             },
             Some(file_text),
         );
-        Box::pin(crate::python_tool::run_output::reconcile_native_artifact_write(&gcx, path))
-            .await
-            .map_err(|e| {
-                format!("File was written, but artifact privacy reconciliation failed: {e}")
-            })?;
     }
 
     Ok((before_text, file_text.to_string()))

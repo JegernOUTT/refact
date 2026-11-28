@@ -102,14 +102,9 @@ async fn flush_with_wake(
                     .map_err(|e| e.to_string())?;
             paths.extend(super::service::rich_paths(&root, &review, &version.blocks));
         }
-        let records = crate::privacy::records::declared_file_records(&app.gcx, paths)?;
-        crate::privacy::records::merge_records(&mut message, records);
-        crate::privacy::records::merge_records(
-            &mut message,
-            super::service::guarded_records(&review),
-        );
-        if let Some(context) = &contribution.context {
-            crate::privacy::records::merge_records(&mut message, context.privacy.clone());
+        if !paths.is_empty() {
+            let model = super::service::chat_model(app, &review.owner_chat_id).await?;
+            super::context::check_paths(app, &model, paths.iter().map(PathBuf::as_path))?;
         }
         let mut messages = Vec::new();
         let inspected = contribution
@@ -128,14 +123,12 @@ async fn flush_with_wake(
             }
         });
         let payload = json!({"review_id":review.id,"thread_id":thread.id,"contribution_id":contribution.id,"candidate_id":inspected,"run_id":contribution.context.as_ref().and_then(|c| c.run_id.as_deref()),"applicability":effective_applicability,"target":thread.target,"blocks":contribution.blocks,"anchors":anchors});
-        let mut context = crate::chat::internal_roles::event(
+        let context = crate::chat::internal_roles::event(
             crate::chat::internal_roles::EventSubkind::SystemNotice,
             "review.comment",
             payload.clone(),
             format!("Review contribution context: {payload}"),
         );
-        crate::privacy::records::merge_message_records(&mut context, &[message.clone()])
-            .map_err(|e| e.to_string())?;
         messages.push(context);
         messages.push(message);
         let user = contribution.actor.kind == ActorKind::User;
@@ -326,7 +319,7 @@ pub async fn context_for_chat(
         selection.as_ref(),
     );
     let summary = context_summary(&payload);
-    let mut message = crate::chat::internal_roles::event(
+    let message = crate::chat::internal_roles::event(
         crate::chat::internal_roles::EventSubkind::SystemNotice,
         "review.context",
         payload,
@@ -345,11 +338,10 @@ pub async fn context_for_chat(
             }
         }
     }
-    crate::privacy::records::merge_records(
-        &mut message,
-        crate::privacy::records::declared_file_records(&app.gcx, paths)?,
-    );
-    crate::privacy::records::merge_records(&mut message, super::service::guarded_records(&review));
+    if !paths.is_empty() {
+        let model = super::service::chat_model(app, chat_id).await?;
+        super::context::check_paths(app, &model, paths.iter().map(PathBuf::as_path))?;
+    }
     Ok(Some(message))
 }
 

@@ -61,8 +61,6 @@ pub struct NestedDispatchConfig {
     pub sink: Arc<dyn CallSink>,
     /// `llm()` budget of this run; `None` when the helper is disabled.
     pub llm: Option<Arc<super::llm::LlmBudget>>,
-    /// Session taint, nested results' and direct reads' privacy collected so far in this run.
-    pub run_privacy: Arc<std::sync::Mutex<super::llm::RunPrivacy>>,
     /// `engine()` state of this run; `None` when engine reads are switched off.
     pub engine: Option<Arc<super::engine_fns::EngineRunState>>,
     /// PROJECT_ROOT of the run; `git()` reads the repository that holds it.
@@ -71,8 +69,7 @@ pub struct NestedDispatchConfig {
     pub workspace_folders: Vec<PathBuf>,
     /// The read rules of the run's file access, which `git()` applies to every file it shows.
     pub deny_read: refact_python_kernel::protocol::PathDenyRules,
-    /// The chat's Python workspace, whose privacy ledger labels `run()` logs.
-    pub workspace_dir: PathBuf,
+    pub filename_filter: Option<refact_python_kernel::protocol::FilenameFilterSnapshot>,
 }
 
 pub struct NestedDispatcher {
@@ -93,7 +90,6 @@ pub struct NestedDispatcher {
 pub struct NestedOutcome {
     pub result: HostResult,
     pub record: PythonCallRecord,
-    pub privacy: Vec<Value>,
     pub images: Vec<MultimodalElement>,
     pub stop_run: bool,
 }
@@ -224,7 +220,6 @@ impl NestedDispatcher {
                         message,
                     },
                     Vec::new(),
-                    Vec::new(),
                     false,
                 )
                 .await
@@ -345,8 +340,6 @@ impl NestedDispatcher {
         };
         let outcome = match (outcome, projection) {
             (Ok((messages, false)), Some(projection)) => {
-                let built =
-                    build_envelope(&messages, self.config.max_nested_result_bytes, &self.images);
                 match self
                     .project_run(seq, &record.call_id, &messages, projection.tail)
                     .await
@@ -358,16 +351,12 @@ impl NestedDispatcher {
                             PythonCallStatus::Failed
                         };
                         record.summary = summary;
-                        Ok((HostResult::Ok(value), built.privacy, Vec::new(), false))
+                        Ok((HostResult::Ok(value), Vec::new(), false))
                     }
                     Err(error) => Err(error),
                 }
             }
             (Ok((messages, stopped)), _) => {
-                if record.tool == refact_python_catalog::RUN_TOOL {
-                    self.note_unobserved_output(&record.call_id, &messages)
-                        .await;
-                }
                 let built =
                     build_envelope(&messages, self.config.max_nested_result_bytes, &self.images);
                 record.status = if built.envelope["ok"] == true {
@@ -399,14 +388,13 @@ impl NestedDispatcher {
                 }
                 Ok((
                     HostResult::Ok(built.envelope),
-                    built.privacy,
                     built.images,
                     stopped,
                 ))
             }
             (Err(error), _) => Err(error),
         };
-        let (result, privacy, images, stop_run) = match outcome {
+        let (result, images, stop_run) = match outcome {
             Ok(done) => done,
             Err((exc_type, message, stopped)) => {
                 record.status = if stopped {
@@ -423,7 +411,6 @@ impl NestedDispatcher {
                         message,
                     },
                     Vec::new(),
-                    Vec::new(),
                     stopped,
                 )
             }
@@ -435,44 +422,13 @@ impl NestedDispatcher {
             &kwargs,
             projection.map(|projection| &projection.kwargs),
             result,
-            privacy,
             images,
             stop_run,
         )
         .await
     }
 
-    /// Marks the run when the script receives output of this call's shell process that the exec
-    /// layer did not observe.
-    async fn note_unobserved_output(&self, call_id: &str, messages: &[ChatMessage]) {
-        let Some(process_id) = messages
-            .iter()
-            .find(|m| m.role == "tool" && m.tool_call_id == call_id)
-            .filter(|message| {
-                message
-                    .extra
-                    .get(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY)
-                    .is_some_and(|output| output["output_withheld"] == false)
-            })
-            .and_then(|message| message.extra.get("exec")?["process_id"].as_str())
-        else {
-            return;
-        };
-        let process_id = crate::exec::ExecProcessId(process_id.to_string());
-        if self
-            .config
-            .app
-            .runtime
-            .exec_registry
-            .observation_reader(&process_id)
-            .await
-            .is_none()
-        {
-            self.config.run_privacy.lock().unwrap().unobserved_output = true;
-        }
-    }
-
-    /// Records the call's privacy, writes `calls/<seq>_<tool>.json` and reports it finished.
+    /// Writes `calls/<seq>_<tool>.json` and reports it finished.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn finish_call(
         &self,
@@ -482,18 +438,9 @@ impl NestedDispatcher {
         kwargs: &Value,
         run_kwargs: Option<&Value>,
         result: HostResult,
-        privacy: Vec<Value>,
         images: Vec<MultimodalElement>,
         stop_run: bool,
     ) -> NestedOutcome {
-        if !privacy.is_empty() {
-            self.config
-                .run_privacy
-                .lock()
-                .unwrap()
-                .taint
-                .extend(privacy.iter().cloned());
-        }
         record.duration_ms = Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
         let envelope = match &result {
             HostResult::Ok(value) => value.clone(),
@@ -535,16 +482,11 @@ impl NestedDispatcher {
         NestedOutcome {
             result,
             record,
-            privacy,
             images,
             stop_run,
         }
     }
 
-    /// The `RunResult` of a finished shell call. Output comes only from a shell result that
-    /// cleared it for the script, of this call's own ended process; what the exec layer kept of
-    /// it becomes a log that is labeled in the privacy ledger before it holds anything. Anything
-    /// less gives the withheld result and no log, and Stop leaves no log.
     async fn project_run(
         &self,
         seq: u32,
@@ -568,17 +510,6 @@ impl NestedDispatcher {
         let exec = message.extra.get("exec").cloned().unwrap_or(Value::Null);
         let exit_code = exec["exit_code"].as_i64();
         let duration_ms = exec["duration_ms"].as_u64().unwrap_or(0);
-        if message
-            .extra
-            .get("privacy_shell")
-            .is_some_and(|shell| shell["withheld"] != false || shell["ask_pending"] != false)
-        {
-            return Ok(withheld(
-                exit_code,
-                duration_ms,
-                "output withheld by the privacy policy",
-            ));
-        }
         let Some(process_id) = exec["process_id"].as_str() else {
             let started = !c
                 .app
@@ -619,28 +550,6 @@ impl NestedDispatcher {
                 "the shell detached the command before it ended, so there is no output and no log",
             ));
         }
-        if message
-            .extra
-            .get(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY)
-            .is_none_or(|output| output["output_withheld"] != false)
-        {
-            return Ok(withheld(
-                exit_code,
-                duration_ms,
-                "output withheld: the shell did not clear it for the script",
-            ));
-        }
-        if message
-            .extra
-            .get("privacy_observation")
-            .is_some_and(|observation| observation["incomplete"] != false)
-        {
-            return Ok(withheld(
-                exit_code,
-                duration_ms,
-                "output withheld: the privacy observation of the command did not complete",
-            ));
-        }
         let registry = &c.app.runtime.exec_registry;
         let process_id = crate::exec::ExecProcessId(process_id.to_string());
         let Some(snapshot) = registry.get(&process_id).await.filter(|snapshot| {
@@ -663,13 +572,6 @@ impl NestedDispatcher {
             crate::exec::ExecStatus::Failed {
                 message,
             } => ("failed", None, Some(message.clone())),
-            crate::exec::ExecStatus::SandboxLauncherFailed {
-                exit_code,
-            } => (
-                "failed",
-                None,
-                Some(format!("the sandbox launcher exited with code {exit_code}")),
-            ),
             crate::exec::ExecStatus::Starting | crate::exec::ExecStatus::Running => {
                 ("failed", None, None)
             }
@@ -712,8 +614,7 @@ impl NestedDispatcher {
             use refact_python_kernel::convert::{fits_result, json_size, result_nodes_for};
             fits_result(&json_size(value), result_nodes_for(max), max)
         });
-        let observed = registry.observation_reader(&process_id).await.is_some();
-        let staged = self.stage_run_log(&path, message, &output, observed).await;
+        let staged = self.stage_run_log(&path, &output).await;
         let published = match staged {
             Ok(staging) if !c.cancel.is_cancelled() => {
                 let renamed = tokio::fs::rename(&staging, &path)
@@ -745,36 +646,14 @@ impl NestedDispatcher {
                 false,
             )
         })?;
-        if !observed {
-            c.run_privacy.lock().unwrap().unobserved_output = true;
-        }
         Ok(projected)
     }
 
-    /// Creates the log empty and a file under a temporary name next to it, gives both the
-    /// strictest zone of the shell result's privacy records, saves the log's label in the
-    /// workspace ledger and syncs the ledger's folder, and only then writes the output into the
-    /// temporary file, which the caller renames over the log. A process the exec layer did not
-    /// observe (no zone kept the output from this provider) has no records, so its log gets every
-    /// zone of the policy. On any failure both files are removed.
     async fn stage_run_log(
         &self,
         path: &std::path::Path,
-        message: &ChatMessage,
         output: &str,
-        observed: bool,
     ) -> Result<PathBuf, String> {
-        let c = &self.config;
-        let mut reads = match message.extra.get("privacy") {
-            Some(value) => {
-                serde_json::from_value::<refact_privacy::PrivacyRecord>(value.clone())
-                    .map_err(|error| {
-                        format!("the shell's privacy records are unreadable: {error}")
-                    })?
-                    .files
-            }
-            None => Vec::new(),
-        };
         let folder = path.parent().ok_or("log path has no folder")?;
         tokio::fs::create_dir_all(folder)
             .await
@@ -784,45 +663,12 @@ impl NestedDispatcher {
             path.file_name().unwrap_or_default().to_string_lossy(),
             uuid::Uuid::new_v4().simple()
         ));
-        let staged = async {
-            for file in [path, staging.as_path()] {
-                tokio::fs::write(file, b"")
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            let derived = c.ccx.lock().await.derived_privacy_zones.clone();
-            let policy = c.app.gcx.privacy_policy_load.read().unwrap().policy.clone();
-            if !observed {
-                reads.extend(super::llm::unobserved_output_records(&policy));
-            }
-            crate::privacy::records::inherit_observed_write_zones(
-                &c.app.gcx,
-                &policy,
-                &reads,
-                [path.to_path_buf(), staging.clone()],
-                &derived,
-            )?;
-            super::run_output::save_ledger(
-                &c.workspace_dir,
-                [path.to_path_buf()],
-                &c.app.gcx,
-                &derived,
-            )
-            .await?;
-            super::workspace::sync_dir(&c.workspace_dir)
-                .await
-                .map_err(|error| format!("the privacy ledger is not durable: {error}"))?;
-            tokio::fs::write(&staging, output.as_bytes())
-                .await
-                .map_err(|error| error.to_string())
-        }
-        .await;
-        match staged {
+        match tokio::fs::write(&staging, output.as_bytes()).await {
             Ok(()) => Ok(staging),
             Err(error) => {
                 let _ = tokio::fs::remove_file(&staging).await;
                 let _ = tokio::fs::remove_file(path).await;
-                Err(error)
+                Err(error.to_string())
             }
         }
     }

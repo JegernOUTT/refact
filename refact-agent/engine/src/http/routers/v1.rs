@@ -476,16 +476,6 @@ fn privacy_routes() -> Router<AppState> {
             "/privacy/policy",
             post(privacy::handle_v1_privacy_policy_post),
         )
-        .route("/privacy/inspect", post(privacy::handle_v1_privacy_inspect))
-        .route("/privacy/derived", post(privacy::handle_v1_privacy_derived))
-        .route(
-            "/privacy/derived/clear",
-            post(privacy::handle_v1_privacy_derived_clear),
-        )
-        .route(
-            "/privacy/records/clear",
-            post(privacy::handle_v1_privacy_records_clear),
-        )
 }
 
 fn worktrees_routes() -> Router<AppState> {

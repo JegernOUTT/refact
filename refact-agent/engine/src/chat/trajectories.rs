@@ -899,7 +899,7 @@ pub use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
 
 pub(super) fn interrupted_draft_view(draft: &ChatMessage) -> Option<ChatMessage> {
     let refact_core::chat_types::ChatContent::SimpleText(text) = &draft.content else { return None };
-    if text.is_empty() || draft.extra.contains_key("privacy") || draft.extra.contains_key("privacy_observation") {
+    if text.is_empty() {
         return None;
     }
     let mut end = text.len().min(64 * 1024);
@@ -8501,11 +8501,7 @@ pub(super) fn start_live_title(
     let Some(first) = users.next() else {
         return;
     };
-    if users.next().is_some()
-        || ["privacy", "privacy_observation", "privacy_shell", "_ui_only"]
-            .iter()
-            .any(|key| first.extra.contains_key(*key))
-    {
+    if users.next().is_some() || first.extra.contains_key("_ui_only") {
         return;
     }
     let limit = 500;
@@ -19156,7 +19152,6 @@ mod tests {
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
             wait_interrupt_token: tokio_util::sync::CancellationToken::new(),
-            derived_privacy_zones: crate::privacy::records::new_derived_privacy_zones(),
             thread: ThreadParams {
                 recovery_policy: None,
                 generation_baseline: None,
@@ -19230,7 +19225,6 @@ mod tests {
             ui_history_revision: uuid::Uuid::new_v4().to_string(),
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
-            filename_history: Default::default(),
             persistence_history: Default::default(),
             persistence_source: None,
             persistence_binding: None,
@@ -19373,7 +19367,6 @@ mod tests {
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
             wait_interrupt_token: tokio_util::sync::CancellationToken::new(),
-            derived_privacy_zones: crate::privacy::records::new_derived_privacy_zones(),
             thread: ThreadParams {
                 recovery_policy: None,
                 id: "skill-test".to_string(),
@@ -19411,7 +19404,6 @@ mod tests {
             ui_history_revision: uuid::Uuid::new_v4().to_string(),
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
-            filename_history: Default::default(),
             persistence_history: Default::default(),
             persistence_source: None,
             persistence_binding: None,

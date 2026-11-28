@@ -12,7 +12,6 @@ use super::types::{Disclosure, Freshness, WorkKindTag, WorkMetadata, WorkRow, Wo
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkIndexMetadata {
-    pub records: Vec<refact_privacy::FileRecord>,
     pub provenance_complete: bool,
     pub source_revision: u64,
     pub measured_tokens: Option<u64>,
@@ -20,21 +19,17 @@ pub struct WorkIndexMetadata {
 
 impl WorkIndexMetadata {
     pub fn from_values(messages: &[serde_json::Value], source_revision: u64) -> Self {
-        let settings = crate::file_activity::settings();
-        let mut provenance = super::provenance::WorkProvenance::default();
         let mut measured_tokens: Option<u64> = None;
         for value in messages {
             let Ok(message) =
                 serde_json::from_value::<crate::call_validation::ChatMessage>(value.clone())
             else {
                 return Self {
-                    records: vec![],
                     provenance_complete: false,
                     source_revision,
                     measured_tokens: None,
                 };
             };
-            provenance.observe(&message, messages.len(), &settings);
             if let Some(usage) = message.usage {
                 measured_tokens = Some(
                     measured_tokens
@@ -43,32 +38,10 @@ impl WorkIndexMetadata {
                 );
             }
         }
-        let (records, provenance_complete) = provenance.snapshot(messages.len(), &settings);
         Self {
-            records,
-            provenance_complete,
+            provenance_complete: true,
             source_revision,
             measured_tokens,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn from_messages(
-        messages: &[crate::call_validation::ChatMessage],
-        source_revision: u64,
-    ) -> Self {
-        let settings = crate::file_activity::settings();
-        let provenance = super::provenance::WorkProvenance::from_messages(messages, &settings);
-        let (records, provenance_complete) = provenance.snapshot(messages.len(), &settings);
-        Self {
-            records,
-            provenance_complete,
-            source_revision,
-            measured_tokens: messages
-                .iter()
-                .filter_map(|message| message.usage.as_ref())
-                .map(|usage| usage.total_tokens as u64)
-                .reduce(u64::saturating_add),
         }
     }
 }
@@ -178,7 +151,6 @@ fn row_from_entry_at(
         updated_at_ms,
         stale: true,
         disclosure: Disclosure::Full,
-        source_records: vec![],
         provenance_complete,
     }
 }
@@ -283,21 +255,7 @@ async fn rows_from_entries(
         ));
     }
     let mut ordered = resolved.chain(stream::iter(suffix));
-    let mut evidence_bytes = 0usize;
-    while let Some(mut row) = ordered.next().await {
-        evidence_bytes = evidence_bytes.saturating_add(row.source_records.iter().fold(
-            0usize,
-            |bytes, record| {
-                bytes
-                    .saturating_add(record.path.len())
-                    .saturating_add(record.zone.len())
-                    .saturating_add(std::mem::size_of::<refact_privacy::FileRecord>())
-            },
-        ));
-        if evidence_bytes > CACHE_BYTES {
-            row.source_records.clear();
-            row.provenance_complete = false;
-        }
+    while let Some(row) = ordered.next().await {
         rows.push(row);
     }
     rows
@@ -522,12 +480,7 @@ async fn resolve_entry_with_clock(
             }
             let size = serde_json::to_vec(&(&fresh, &work))
                 .ok()?
-                .len()
-                .saturating_add(
-                    work.records
-                        .len()
-                        .saturating_mul(std::mem::size_of::<refact_privacy::FileRecord>()),
-                );
+                .len();
             if let Some(cached_at) = clock.now_ns().filter(|_| size <= CACHE_BYTES) {
                 let mut cache = evidence_cache();
                 while cache
@@ -563,7 +516,6 @@ async fn resolve_entry_with_clock(
     if row.root.project != roots.project {
         return None;
     }
-    row.source_records = work.records;
     row.provenance_complete = work.provenance_complete;
     row.metadata.source_revision = work.source_revision;
     row.metadata.measured_tokens = work.measured_tokens;
@@ -574,7 +526,6 @@ async fn resolve_entry_with_clock(
 mod tests {
     use super::*;
 
-    use crate::coordination::privacy_guard;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -715,21 +666,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lazy_guarded_evidence_is_exact_and_hash_fenced_even_after_cache_hit() {
-        let record = json!({"path":"/guarded/file", "zone":"guarded", "attribution":"observed"});
-        let (dir, gcx, roots, entry) = fixture(vec![
-            json!({"role":"tool", "content":"private", "privacy":{"files":[record.clone()]}}),
-        ])
-        .await;
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["/guarded/**".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
+    async fn lazy_evidence_is_hash_fenced_even_after_cache_hit() {
+        let (dir, _gcx, roots, entry) = fixture(vec![json!({"role":"tool", "content":"private"})]).await;
         #[derive(Clone)]
         struct FixtureClock {
             now: i128,
@@ -755,28 +693,7 @@ mod tests {
         let row = resolve_entry_with_clock(dir.path(), &entry, &roots, clock.clone())
             .await
             .unwrap();
-        assert_eq!(
-            serde_json::to_value(&row.source_records).unwrap(),
-            json!([record])
-        );
         assert_eq!(row.title.as_deref(), Some("Private original"));
-        let trusted = crate::caps::BaseModelRecord {
-            id: "trusted/model".into(),
-            ..Default::default()
-        };
-        let other = crate::caps::BaseModelRecord {
-            id: "other/model".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            privacy_guard::clear_rows(&gcx, vec![row.clone()], &trusted)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(privacy_guard::clear_rows(&gcx, vec![row], &other)
-            .unwrap()
-            .is_empty());
         let path = dir.path().join("lazy.json");
         let canonical = dunce::canonicalize(&path).unwrap();
         let original = std::fs::read(&path).unwrap();
@@ -829,18 +746,13 @@ mod tests {
         let (dir, _, roots, entry) = fixture(vec![]).await;
         let row = resolve_entry(dir.path(), &entry, &roots).await.unwrap();
         assert!(row.provenance_complete);
-        assert!(row.source_records.is_empty());
         std::fs::remove_file(dir.path().join("lazy.json")).unwrap();
         assert!(resolve_entry(dir.path(), &entry, &roots).await.is_none());
     }
 
     #[tokio::test]
-    async fn ordered_resolution_matches_sequential_fallback_limit_and_clearance() {
-        let record = json!({"path":"/guarded/file", "zone":"guarded", "attribution":"observed"});
-        let (dir, gcx, roots, _) = fixture(vec![
-            json!({"role":"tool", "content":"private", "privacy":{"files":[record]}}),
-        ])
-        .await;
+    async fn ordered_resolution_matches_sequential_fallback_limit() {
+        let (dir, _gcx, roots, _) = fixture(vec![json!({"role":"tool", "content":"private"})]).await;
         let original: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("lazy.json")).unwrap()).unwrap();
         let mut entries = Vec::new();
@@ -882,7 +794,6 @@ mod tests {
         assert_eq!(rows.len(), MAX_RESOLVED_ROWS + 1);
         for (position, row) in rows.iter().enumerate() {
             assert_eq!(row.chat_id.as_deref(), Some(entries[position].id.as_str()));
-            assert_eq!(row.source_records, expected[position].source_records);
             assert_eq!(
                 row.provenance_complete,
                 expected[position].provenance_complete
@@ -899,45 +810,6 @@ mod tests {
         );
         let suffix = dunce::canonicalize(dir.path().join("ordered-32.json")).unwrap();
         assert!(!SOURCE_READS.lock().unwrap().contains_key(&suffix));
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["/guarded/**".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
-        let trusted = crate::caps::BaseModelRecord {
-            id: "trusted/model".into(),
-            ..Default::default()
-        };
-        let other = crate::caps::BaseModelRecord {
-            id: "other/model".into(),
-            ..Default::default()
-        };
-        let cleared = privacy_guard::clear_rows(&gcx, rows.clone(), &trusted).unwrap();
-        let expected_ids: Vec<_> = entries[..MAX_RESOLVED_ROWS]
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| *position != 5)
-            .map(|(_, entry)| Some(entry.id.clone()))
-            .collect();
-        assert_eq!(
-            cleared
-                .iter()
-                .map(|row| row.chat_id.clone())
-                .collect::<Vec<_>>(),
-            expected_ids
-        );
-        assert!(privacy_guard::clear_rows(&gcx, rows, &other)
-            .unwrap()
-            .is_empty());
-        let unresolved =
-            rows_from_entries(dir.path(), entries.iter().collect(), &roots, false).await;
-        assert!(privacy_guard::clear_rows(&gcx, unresolved, &trusted)
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
@@ -985,56 +857,8 @@ mod tests {
         ];
         let work = WorkIndexMetadata::from_values(&values, 9);
         assert!(!work.provenance_complete);
-        assert!(work.records.is_empty());
         assert_eq!(work.measured_tokens, None);
         assert_eq!(work.source_revision, 9);
     }
 
-    #[tokio::test]
-    async fn legacy_or_denied_history_never_discloses_to_a_model() {
-        let project = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let roots = roots::load_project_roots(gcx.clone(), project.path().into()).await;
-        let mut entry: TrajectoryIndexEntry = serde_json::from_value(json!({
-            "id":"legacy", "file_name":"legacy.json", "created_at":"2026-01-01T00:00:00Z",
-            "updated_at":"2026-01-02T00:00:00Z", "title":"Legacy private title", "model":"trusted/model",
-            "mode":"AGENT", "message_count":1
-        })).unwrap();
-        let model = crate::caps::BaseModelRecord {
-            id: "other/model".into(),
-            ..Default::default()
-        };
-        assert!(
-            privacy_guard::clear_rows(&gcx, vec![row_from_entry(&entry, &roots)], &model)
-                .unwrap()
-                .is_empty()
-        );
-        let mut message = crate::call_validation::ChatMessage::new("tool".into(), "private".into());
-        message.extra.insert(
-            "privacy".into(),
-            json!({"files":[{
-                "path":"/guarded/file", "zone":"guarded", "attribution":"declared"
-            }]}),
-        );
-        entry.work = Some(
-            serde_json::from_value(
-                serde_json::to_value(WorkIndexMetadata::from_messages(&[message], 1)).unwrap(),
-            )
-            .unwrap(),
-        );
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["/guarded/**".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
-        assert!(
-            privacy_guard::clear_rows(&gcx, vec![row_from_entry(&entry, &roots)], &model)
-                .unwrap()
-                .is_empty()
-        );
-    }
 }

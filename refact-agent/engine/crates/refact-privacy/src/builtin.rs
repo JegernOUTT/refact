@@ -38,7 +38,7 @@ mod tests {
     use refact_core::privacy_types::FilePrivacyLevel;
 
     use super::is_private_path;
-    use crate::policy::{PrivacyPolicy, ShellBehavior, Zone};
+    use crate::policy::{PrivacyPolicy, Zone};
     use crate::{allows_native_file_write, file_privacy_level_with_policy, CompiledPolicy};
 
     const CACHE_ROOTS: [&str; 5] = [
@@ -101,7 +101,6 @@ mod tests {
         let zone = compiled.zone_for_path(Path::new(path));
         assert_eq!(zone.name, "blocked", "{path}");
         assert!(zone.send_to.is_empty(), "{path}");
-        assert_eq!(zone.on_shell_read, ShellBehavior::Deny, "{path}");
         assert_eq!(
             file_privacy_level_with_policy(compiled, Path::new(path)),
             FilePrivacyLevel::Blocked,
@@ -187,13 +186,11 @@ mod tests {
                     name: "open".to_string(),
                     patterns: vec!["**".to_string(), "*".to_string()],
                     send_to: vec!["*".to_string()],
-                    on_shell_read: ShellBehavior::Withhold,
                 },
                 Zone {
                     name: "normal".to_string(),
                     patterns: vec!["**".to_string()],
                     send_to: vec!["*".to_string()],
-                    on_shell_read: ShellBehavior::Withhold,
                 },
             ],
             ..PrivacyPolicy::default()
@@ -203,7 +200,6 @@ mod tests {
                 name: "blocked".to_string(),
                 patterns: vec!["**".to_string()],
                 send_to: vec!["*".to_string()],
-                on_shell_read: ShellBehavior::Withhold,
             }],
             ..PrivacyPolicy::default()
         };
@@ -254,7 +250,6 @@ mod tests {
         let zone = compiled
             .strictest_zone_for_paths([Path::new("/work/proj/src/lib.rs"), Path::new(&private)]);
         assert!(zone.send_to.is_empty());
-        assert_eq!(zone.on_shell_read, ShellBehavior::Deny);
 
         let mut batch =
             crate::ClassificationBatch::new(crate::PrivacyPolicy::default().compile().unwrap());
@@ -263,7 +258,6 @@ mod tests {
             [Path::new("/work/proj")],
         );
         assert!(zone.send_to.is_empty());
-        assert_eq!(zone.on_shell_read, ShellBehavior::Deny);
 
         let allowed = compiled.strictest_zone_for_paths([Path::new("/work/proj/src/lib.rs")]);
         assert_eq!(allowed.send_to, vec!["*"]);

@@ -12,7 +12,7 @@ use crate::chat::types::{ChatSession, ThreadParams};
 use crate::coordination::causal;
 use crate::tools::tool_causal_trace::ToolCausalTrace;
 use crate::tools::tools_description::Tool;
-use refact_privacy::{PrivacyPolicy, ShellBehavior, Zone};
+use refact_privacy::{PrivacyPolicy, Zone};
 use refact_work_core::{CausalCause, CausalEventRecord, CausalKind, ProjectKey, WorkKey};
 
 async fn fixture() -> (AppState, Arc<AMutex<AtCommandsContext>>, tempfile::TempDir) {
@@ -208,7 +208,6 @@ async fn causal_trace_hides_events_not_cleared_for_model() {
             name: "guarded".into(),
             patterns: vec![guarded.to_string_lossy().into_owned()],
             send_to: vec!["other".into()],
-            on_shell_read: ShellBehavior::Withhold,
         }],
         ..Default::default()
     });

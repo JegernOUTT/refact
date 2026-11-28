@@ -29,7 +29,6 @@ use crate::ext::hooks_runner::{
 };
 use refact_runtime_api::{ToolCatalogSnapshot, TurnToolPool};
 use refact_tool_api::MatchConfirmDenyResult;
-use crate::exec::command_policy::escalation_from_args;
 
 fn make_runtime_event(
     signal_type: &str,
@@ -141,9 +140,6 @@ pub(crate) fn workspace_scope_keys(
     Ok(keys)
 }
 
-pub(crate) const SHELL_PRIVACY_APPROVAL_RULE: &str =
-    "Privacy approval required: command read guarded files";
-
 /// Every rule that forces a person's answer: no auto-approve flag, mode rule or permit covers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForcedAsk {
@@ -196,33 +192,6 @@ impl ForcedAsk {
 /// "Needs a person": one predicate over every forced-ask rule.
 pub(crate) fn requires_actual_human_approval(reason: &str) -> bool {
     ForcedAsk::ALL.iter().any(|forced| forced.rule() == reason)
-}
-
-pub(crate) fn is_shell_privacy_approval(reason: &PauseReason) -> bool {
-    reason.rule == SHELL_PRIVACY_APPROVAL_RULE
-}
-
-pub(crate) fn shell_privacy_approval_reasons(
-    tool_calls: &[ChatToolCall],
-    tool_results: &[ChatMessage],
-) -> Vec<PauseReason> {
-    tool_results
-        .iter()
-        .filter(|message| crate::privacy::records::shell_ask_pending(message))
-        .filter_map(|message| {
-            let tool_call = tool_calls
-                .iter()
-                .find(|tool_call| tool_call.id == message.tool_call_id)?;
-            Some(PauseReason {
-                reason_type: "confirmation".to_string(),
-                tool_name: tool_call.function.name.clone(),
-                command: tool_call.function.name.clone(),
-                rule: SHELL_PRIVACY_APPROVAL_RULE.to_string(),
-                tool_call_id: tool_call.id.clone(),
-                integr_config_path: None,
-            })
-        })
-        .collect()
 }
 
 pub enum ToolStepOutcome {
@@ -2922,34 +2891,6 @@ mod tests {
         assert_eq!(selected_raw[0].content.content_text_only(), "raw");
     }
 
-    #[test]
-    fn shell_privacy_pending_result_uses_confirmation_pause() {
-        let tool_call = ChatToolCall {
-            id: "tc-shell".to_string(),
-            index: None,
-            function: crate::call_validation::ChatToolFunction {
-                name: "shell".to_string(),
-                arguments: "{}".to_string(),
-            },
-            tool_type: "function".to_string(),
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        };
-        let mut result = ChatMessage::new("tool".to_string(), "pending".to_string());
-        result.tool_call_id = tool_call.id.clone();
-        result.extra.insert(
-            "privacy_shell".to_string(),
-            serde_json::json!({"ask_pending": true}),
-        );
-
-        let reasons = shell_privacy_approval_reasons(&[tool_call], &[result]);
-
-        assert_eq!(reasons.len(), 1);
-        assert!(is_shell_privacy_approval(&reasons[0]));
-        assert_eq!(reasons[0].tool_call_id, "tc-shell");
-    }
-
     #[serial(trajectory_perf)]
     #[tokio::test]
     async fn test_resolve_tool_call_aliases_handles_mixed_cc_batch_per_call() {
@@ -3392,66 +3333,6 @@ mod tests {
 
         assert!(!should_auto_approve_confirmation(&thread, "apply_patch"));
         assert!(!should_auto_approve_confirmation(&thread, "mv"));
-    }
-
-    #[serial(trajectory_perf)]
-    #[tokio::test]
-    async fn invalid_escalation_argument_is_still_denied() {
-        let _lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK.lock().unwrap();
-
-        let (_guard, sink) = install_perf_recorder();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let thread = ThreadParams {
-            id: "escalation-invalid".to_string(),
-            auto_approve_dangerous_commands: true,
-            model: "model".to_string(),
-            ..Default::default()
-        };
-        let mut session = ChatSession::new(thread.id.clone());
-        session.thread = thread.clone();
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert(thread.id.clone(), Arc::new(AMutex::new(session)));
-        let tool_call = ChatToolCall {
-            id: "tc-escalate-invalid".to_string(),
-            index: None,
-            function: crate::call_validation::ChatToolFunction {
-                name: "shell".to_string(),
-                arguments: serde_json::json!({
-                    "command": "printf ok",
-                    "description": "Print ok",
-                    "escalate": {"mode": "full_access", "justification": "   "}
-                })
-                .to_string(),
-            },
-            tool_type: "function".to_string(),
-            extra_content: None,
-            started_at_ms: None,
-            completed_at_ms: None,
-        };
-
-        let (confirmations, denials) = check_tools_confirmation(
-            app.clone(),
-            &[tool_call],
-            &[],
-            &thread,
-            None,
-            "agent",
-            None,
-            &[],
-            "",
-        )
-        .await;
-
-        assert!(confirmations.is_empty());
-        assert_eq!(denials.len(), 1);
-        assert!(denials[0].rule.contains("justification"));
-        let components: Vec<_> = sink.events().iter().map(|event| event.component).collect();
-        assert!(components.contains(&PerfComponent::ToolConfirmationPreflight.as_str()));
-        assert!(components.contains(&PerfComponent::ToolPolicyLookup.as_str()));
     }
 
     #[test]
@@ -4135,28 +4016,6 @@ pub async fn process_tool_calls_once(
     }
     execution_wait_span.finish_tool(PerfOutcome::Success, 1, tools_to_execute.len() as u64, None);
 
-    let privacy_approvals = shell_privacy_approval_reasons(&tools_to_execute, &tool_results);
-    if !privacy_approvals.is_empty() {
-        let session_merge_span =
-            perf_diagnostics::span(PerfComponent::ToolSessionMergeEvents, None, None);
-        let mut session = session_arc.lock().await;
-        if execution_abort.load(Ordering::Acquire) {
-            return ToolStepOutcome::Stop;
-        }
-        for result_msg in tool_results {
-            session.add_message(result_msg);
-        }
-        session.drain_post_tool_side_effects();
-        session.set_paused_with_reasons_and_auto_approved(privacy_approvals, Vec::new(), None);
-        session_merge_span.finish_tool(
-            PerfOutcome::Success,
-            1,
-            tools_to_execute.len() as u64,
-            None,
-        );
-        return ToolStepOutcome::Paused;
-    }
-
     // Determine tool-requested final state before checking abort, since ask_questions
     // and agent_finish set abort_flag=true as part of their normal operation to prevent
     // further LLM generation — but they still need their state transition applied.
@@ -4603,17 +4462,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 });
                 continue;
             }
-            if let Err(error) = escalation_from_args(&args.clone().into_iter().collect()) {
-                denials.push(PauseReason {
-                    reason_type: "invalid_arguments".to_string(),
-                    tool_name: tool_call.function.name.clone(),
-                    command: tool_call.function.name.clone(),
-                    rule: error,
-                    tool_call_id: tool_call.id.clone(),
-                    integr_config_path: None,
-                });
-                continue;
-            }
+
         }
 
         let Some(tool_result) = (match catalog {
@@ -5130,7 +4979,6 @@ fn tool_job_foreground_reason(name: &str) -> Option<&'static str> {
     match name {
         "ask_questions" => Some("interactive_turn_control"),
         "wait" | "tool_job" => Some("interruptible_job_control"),
-        "shell" | "shell_service" | "process_start" => Some("shell_privacy_confirmation"),
         "set_goal" | "update_goal" | "get_goal" | "validate_goal" => Some("goal_control"),
         "pause" | "resume" | "agent_cancel" | "agent_lifecycle" | "agent_approval"
         | "agent_peer_grant" | "team_role_grant" => Some("authority_writer"),

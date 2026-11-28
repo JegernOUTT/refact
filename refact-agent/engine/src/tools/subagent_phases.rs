@@ -192,13 +192,12 @@ fn cap_seed_text(text: &str, max_chars: usize) -> String {
 /// are replaced with placeholders.
 pub fn build_gather_seed_messages(external_messages: &[ChatMessage]) -> Vec<ChatMessage> {
     struct SeedItem {
-        idx: usize,
         role: &'static str,
         text: String,
     }
 
     let mut items: Vec<SeedItem> = Vec::new();
-    for (idx, msg) in external_messages.iter().enumerate() {
+    for msg in external_messages {
         let text = msg.content.to_text_with_image_placeholders();
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -206,17 +205,14 @@ pub fn build_gather_seed_messages(external_messages: &[ChatMessage]) -> Vec<Chat
         }
         let item = match msg.role.as_str() {
             "user" => SeedItem {
-                idx,
                 role: "user",
                 text: cap_seed_text(trimmed, MAX_GATHER_SEED_USER_MSG_CHARS),
             },
             "assistant" => SeedItem {
-                idx,
                 role: "assistant",
                 text: cap_seed_text(trimmed, MAX_GATHER_SEED_ASSISTANT_MSG_CHARS),
             },
             "tool" => SeedItem {
-                idx,
                 role: "assistant",
                 text: format!(
                     "Tool result:\n{}",
@@ -263,16 +259,11 @@ pub fn build_gather_seed_messages(external_messages: &[ChatMessage]) -> Vec<Chat
         if !included[pos] {
             continue;
         }
-        let mut message = ChatMessage {
+        let message = ChatMessage {
             role: item.role.to_string(),
             content: ChatContent::SimpleText(item.text.clone()),
             ..Default::default()
         };
-        crate::privacy::records::carry_records_into(
-            &mut message,
-            std::slice::from_ref(&external_messages[item.idx]),
-        )
-        .expect("stored gather seed sources must have valid privacy metadata");
         out.push(message);
     }
     out
@@ -657,20 +648,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gather_seed_carries_source_privacy_records() {
-        let mut source = msg("tool", "guarded output");
-        let record = refact_privacy::FileRecord {
-            path: ".env".to_string(),
-            zone: "secrets".to_string(),
-            attribution: refact_privacy::Attribution::Declared,
-        };
-        crate::privacy::records::merge_records(&mut source, [record.clone()]);
-
-        let seed = build_gather_seed_messages(&[source]);
-        let privacy: refact_privacy::PrivacyRecord =
-            serde_json::from_value(seed[0].extra["privacy"].clone()).unwrap();
-
-        assert_eq!(privacy.files, vec![record]);
-    }
 }

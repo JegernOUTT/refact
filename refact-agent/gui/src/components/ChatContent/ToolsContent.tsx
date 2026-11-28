@@ -68,11 +68,6 @@ import { renderDedicatedToolCard } from "./renderDedicatedToolCard";
 import { LaunchPreviewTool } from "../Tools/AgenticTool/LaunchPreviewTool";
 import { parseAgenticArgs } from "../Tools/AgenticTool/agenticToolModel";
 import { expandTruncatedAgentTitle } from "../../utils/displayNames";
-import { PrivacyToolResult } from "../../features/Privacy/PrivacyToolResult";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../services/refact/privacy";
 import { useDeferredToolOutput } from "./useDeferredChatMessages";
 import { LoadedToolResult } from "./ToolCard/useToolCallActivity";
 import { Button } from "../ui";
@@ -441,9 +436,7 @@ const _ToolContent: React.FC<ToolContentProps> = ({
             job?.status === "accepted" &&
             job.chat_id === toolThreadId &&
             job.tool_call_id === callId &&
-            job.tool_name === call.function.name &&
-            extractPrivacyShellMetadata(result?.extra) === null &&
-            !isPrivacyRefusalContent(result?.content);
+            job.tool_name === call.function.name;
           return (results ?? [])
             .filter(() => normalizeToolName(call?.function.name) !== "python")
             .filter(
@@ -488,19 +481,9 @@ function DeferredToolOutput({
       output={
         enabled &&
         (result ? (
-          call.id &&
-          (extractPrivacyShellMetadata(result.extra) !== null ||
-            isPrivacyRefusalContent(result.content)) ? (
-            <PrivacyToolResult
-              threadId={chatId}
-              toolCallId={call.id}
-              result={result}
-            />
-          ) : (
-            <LoadedToolResult.Provider value={result}>
-              {renderCard(result)}
-            </LoadedToolResult.Provider>
-          )
+          <LoadedToolResult.Provider value={result}>
+            {renderCard(result)}
+          </LoadedToolResult.Provider>
         ) : error ? (
           <>
             <Text role="alert">{error}</Text>
@@ -540,9 +523,7 @@ function processToolCalls(
     !isProcessToolName(headName) &&
     result?.deferred_output === true &&
     result.message_id &&
-    threadId &&
-    !extractPrivacyShellMetadata(result.extra) &&
-    !isPrivacyRefusalContent(result.content)
+    threadId
   ) {
     const elem = (
       <DeferredToolOutput
@@ -563,33 +544,6 @@ function processToolCalls(
             threadId,
           )
         }
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-  if (
-    result &&
-    head.id &&
-    threadId &&
-    (extractPrivacyShellMetadata(result.extra) !== null ||
-      isPrivacyRefusalContent(result.content))
-  ) {
-    const elem = (
-      <PrivacyToolResult
-        key={`privacy-tool-result-${head.id}`}
-        threadId={threadId}
-        toolCallId={head.id}
-        result={result}
       />
     );
     return processToolCalls(
@@ -650,7 +604,6 @@ function processToolCalls(
     );
   }
 
-  // Privacy must win before family routing, including multimodal App captures.
   if (isAppToolName(headName)) {
     const elem = (
       <AppTool

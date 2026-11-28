@@ -20,8 +20,8 @@ pub use refact_chat_api::{
     GoalAttempt, GoalBudget, GoalCriterion, GoalEvent, GoalLedgerEntry, GoalLedgerOp, GoalProgress,
     GoalSnapshot, GoalStatus, GoalWait, GoalWaitResume, GoalWaitSubject, PauseReason,
     PendingDelivery, PendingQuestion, PendingQuestionSet, PendingQuestionStatus, PushMode,
-    QuestionAnswer, QueuedItem, RuntimeState, SessionState, TaskMeta, ThreadParams, TimelineEntry,
-    ToolDecisionItem, VerdictSource, WindowBounds, WorktreeMeta, CLIENT_MESSAGE_ID_EXTRA_KEY,
+    QuestionAnswer, QueuedItem, RuntimeState, SessionState, TaskMeta, ThreadParams,
+    TimelineEntry, ToolDecisionItem, VerdictSource, WindowBounds, WorktreeMeta, CLIENT_MESSAGE_ID_EXTRA_KEY,
     DELIVERY_COMMAND_TYPE, DELIVERY_EXTRA_KEY,
 };
 
@@ -316,10 +316,8 @@ pub struct ChatSession {
     pub recovery_notify: Arc<Notify>,
     pub recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
     pub chat_id: String,
-    pub derived_privacy_zones: crate::privacy::records::DerivedPrivacyZones,
     pub thread: ThreadParams,
     pub messages: Vec<ChatMessage>,
-    pub(crate) filename_history: crate::privacy::filename_filter::HistoryCheck,
     pub(super) persistence_history: super::persistence::history::History,
     pub(super) persistence_source: Option<super::persistence::Source>,
     pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,

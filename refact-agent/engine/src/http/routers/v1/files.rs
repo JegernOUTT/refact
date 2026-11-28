@@ -50,7 +50,6 @@ pub struct TreeEntry {
 pub struct ResolvedPrivacyZone {
     pub(super) name: String,
     send_to: Vec<String>,
-    on_shell_read: refact_privacy::ShellBehavior,
 }
 
 impl From<refact_privacy::Zone> for ResolvedPrivacyZone {
@@ -58,7 +57,6 @@ impl From<refact_privacy::Zone> for ResolvedPrivacyZone {
         Self {
             name: zone.name,
             send_to: zone.send_to,
-            on_shell_read: zone.on_shell_read,
         }
     }
 }
@@ -785,9 +783,7 @@ pub async fn handle_v1_files_read(
     let requested = PathBuf::from(&query.path);
     check_if_its_inside_a_workspace_worktree_or_config(app.gcx.clone(), &requested)
         .await.map_err(|error| ScratchError::new(StatusCode::FORBIDDEN, error))?;
-    await_python_output(&app, &requested).await?;
     let path = validated_existing_path(app.gcx.clone(), &requested).await?;
-    await_python_output(&app, &path).await?;
     privacy_checked_path(app.gcx.clone(), &requested).await?;
     privacy_checked_path(app.gcx, &path).await?;
     Ok(Json(
@@ -854,22 +850,13 @@ pub async fn handle_v1_files_open(
     Json(request): Json<OpenRequest>,
 ) -> Result<Json<ReadResponse>, ScratchError> {
     let requested = PathBuf::from(&request.path);
-    if requested.is_absolute() {
-        await_python_output(&app, &requested).await?;
-    }
     let canonical = explicit_browse_path(app.gcx.clone(), &requested).await?;
-    await_python_output(&app, &canonical).await?;
     let can_edit = validated_existing_path(app.gcx.clone(), &requested)
         .await
         .is_ok_and(|validated| validated == canonical);
     Ok(Json(
         read_file_core(&canonical, None, None, can_edit).await?,
     ))
-}
-
-async fn await_python_output(app: &AppState, path: &Path) -> Result<(), ScratchError> {
-    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, path)
-        .await.map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))
 }
 
 pub async fn handle_v1_files_write(
@@ -989,7 +976,7 @@ mod tests {
     use hyper::StatusCode;
     use serde_json::Value;
     use tower::ServiceExt;
-    use refact_privacy::{PrivacyPolicy, ShellBehavior, SubagentPolicy, Zone};
+    use refact_privacy::{PrivacyPolicy, Zone};
 
     use super::{clamped_tree_limit, MAX_CONTENT_BYTES, MAX_ENTRIES};
     use crate::app_state::AppState;
@@ -1071,16 +1058,13 @@ mod tests {
                         name: "secrets".to_string(),
                         patterns: vec![".env*".to_string()],
                         send_to: Vec::new(),
-                        on_shell_read: ShellBehavior::Withhold,
                     },
                     Zone {
                         name: "normal".to_string(),
                         patterns: vec!["**".to_string()],
                         send_to: vec!["*".to_string()],
-                        on_shell_read: ShellBehavior::Withhold,
                     },
                 ],
-                subagents: SubagentPolicy::default(),
                 ..Default::default()
             },
         )

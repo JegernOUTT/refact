@@ -75,46 +75,6 @@ impl LlmBudget {
     }
 }
 
-/// Privacy records the outer message would carry if the run ended now.
-#[derive(Default)]
-pub struct RunPrivacy {
-    pub taint: Vec<Value>,
-    pub reads: BTreeSet<String>,
-    /// The script received output of a shell command the exec layer did not observe, so the
-    /// run may hold data of any zone; kept in the session taint as `UNOBSERVED_OUTPUT_MARK`.
-    pub unobserved_output: bool,
-}
-
-/// Key of the session taint entry that marks unobserved command output; entries without
-/// `files` never become privacy records.
-pub const UNOBSERVED_OUTPUT_MARK: &str = "unobserved_output";
-
-pub fn unobserved_output_mark() -> Value {
-    json!({ UNOBSERVED_OUTPUT_MARK: true })
-}
-
-pub fn has_unobserved_output_mark(taint: &[Value]) -> bool {
-    taint
-        .iter()
-        .any(|entry| entry[UNOBSERVED_OUTPUT_MARK] == true)
-}
-
-/// Records that make output of a shell command without privacy observation count as data of
-/// every zone of the policy.
-pub fn unobserved_output_records(
-    policy: &refact_privacy::PrivacyPolicy,
-) -> Vec<refact_privacy::FileRecord> {
-    policy
-        .zones
-        .iter()
-        .map(|zone| refact_privacy::FileRecord {
-            path: "output of a shell command that ran without privacy observation".into(),
-            zone: zone.name.clone(),
-            attribution: refact_privacy::Attribution::Heuristic,
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmArgs {
     pub prompt: String,
@@ -269,16 +229,12 @@ pub fn type_error(message: impl Into<String>) -> HostResult {
     }
 }
 
-pub fn user_message(text: &str, privacy: &ChatMessage) -> ChatMessage {
-    let mut message = ChatMessage {
+pub fn user_message(text: &str) -> ChatMessage {
+    ChatMessage {
         role: "user".into(),
         content: ChatContent::SimpleText(text.into()),
         ..Default::default()
-    };
-    if let Some(records) = privacy.extra.get("privacy") {
-        message.extra.insert("privacy".into(), records.clone());
     }
-    message
 }
 
 pub fn abort_flag() -> Arc<AtomicBool> {
@@ -484,7 +440,6 @@ impl super::dispatcher::NestedDispatcher {
         super::dispatcher::NestedOutcome {
             result,
             record,
-            privacy: Vec::new(),
             images: Vec::new(),
             stop_run,
         }
@@ -534,7 +489,7 @@ impl super::dispatcher::NestedDispatcher {
                 false,
             ));
         }
-        let (model, carrier) = self.llm_model_and_clearance(args.model.as_deref()).await?;
+        let model = self.llm_model(args.model.as_deref()).await?;
         if budget
             .started
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -585,7 +540,6 @@ impl super::dispatcher::NestedDispatcher {
                     &model,
                     system.as_deref(),
                     &prompt,
-                    &carrier,
                     output_tokens(args.max_tokens, &model),
                     effort.clone(),
                     inflight,
@@ -688,11 +642,11 @@ impl super::dispatcher::NestedDispatcher {
         Ok(value)
     }
 
-    /// Resolves the model and clears the run's privacy records for its provider.
-    async fn llm_model_and_clearance(
+    /// Resolves the selected model.
+    async fn llm_model(
         &self,
         requested: Option<&str>,
-    ) -> Result<(Arc<crate::caps::ChatModelRecord>, ChatMessage), Failure> {
+    ) -> Result<Arc<crate::caps::ChatModelRecord>, Failure> {
         let c = &self.config;
         let caps =
             crate::global_context::try_load_caps_quickly_if_not_present(c.app.gcx.clone(), 0)
@@ -718,85 +672,10 @@ impl super::dispatcher::NestedDispatcher {
                 id.clone()
             }
         };
-        let mut candidates = vec![slot(requested.unwrap_or("light"))];
-        if requested.is_none() && candidates[0] != chat_model {
-            candidates.push(chat_model.clone());
-        }
-        let carrier = self.llm_privacy_carrier().await?;
-        let unobserved = c.run_privacy.lock().unwrap().unobserved_output;
-        let mut refusal = None;
-        for id in candidates {
-            let model = crate::caps::resolve_chat_model(caps.clone(), &id).map_err(|e| {
-                Failure::Raise(
-                    "RuntimeError",
-                    format!("llm(): model `{id}` is not available: {e}"),
-                    false,
-                )
-            })?;
-            match crate::privacy::destinations::clear_for_model(
-                &c.app.gcx,
-                CarrierAudit(std::slice::from_ref(&carrier)),
-                &model.base,
-            ) {
-                Ok(_) => return Ok((model, carrier)),
-                Err(denied) => refusal = Some(denied.model_facing()),
-            }
-        }
-        Err(Failure::Raise(
-            "PermissionError",
-            format!(
-                "llm(): {}{}",
-                refusal.unwrap_or_default(),
-                if unobserved {
-                    "\nThis run read unchecked command output (a shell command ran without privacy observation), so llm() treats it as data of every zone of the privacy policy."
-                } else {
-                    ""
-                }
-            ),
-            false,
-        ))
-    }
-
-    async fn llm_privacy_carrier(&self) -> Result<ChatMessage, Failure> {
-        let c = &self.config;
-        let (taint, reads, unobserved) = {
-            let run = c.run_privacy.lock().unwrap();
-            (run.taint.clone(), run.reads.clone(), run.unobserved_output)
-        };
-        let refuse = |e: String| {
-            Failure::Raise(
-                "PermissionError",
-                format!("llm(): privacy records of this run could not be verified: {e}"),
-                false,
-            )
-        };
-        let mut carrier = ChatMessage::default();
-        let (history, derived) = {
-            let context = c.ccx.lock().await;
-            (
-                context.messages.clone(),
-                context.derived_privacy_zones.clone(),
-            )
-        };
-        // The script is written by the chat model, so it can carry anything the chat has seen.
-        crate::privacy::records::carry_records_into(&mut carrier, &history)
-            .map_err(|e| refuse(e.to_string()))?;
-        super::run_output::merge_taint(&mut carrier, &taint).map_err(refuse)?;
-        let direct = crate::privacy::records::observed_file_records_with_derived(
-            &c.app.gcx,
-            reads.iter().map(std::path::PathBuf::from),
-            &derived,
-        )
-        .map_err(refuse)?;
-        crate::privacy::records::merge_records(&mut carrier, direct);
-        if unobserved {
-            let policy = c.app.gcx.privacy_policy_load.read().unwrap().policy.clone();
-            crate::privacy::records::merge_records(
-                &mut carrier,
-                unobserved_output_records(&policy),
-            );
-        }
-        Ok(carrier)
+        let id = slot(requested.unwrap_or("light"));
+        crate::caps::resolve_chat_model(caps, &id).map_err(|e| {
+            Failure::Raise("RuntimeError", format!("llm(): model `{id}` is not available: {e}"), false)
+        })
     }
 
     async fn llm_request(
@@ -805,7 +684,6 @@ impl super::dispatcher::NestedDispatcher {
         model: &crate::caps::ChatModelRecord,
         system: Option<&str>,
         prompt: &str,
-        carrier: &ChatMessage,
         max_tokens: usize,
         effort: Option<ReasoningEffort>,
         inflight: &UsageSink,
@@ -852,7 +730,7 @@ impl super::dispatcher::NestedDispatcher {
         if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
             messages.push(ChatMessage::new("system".into(), system.into()));
         }
-        messages.push(user_message(prompt, carrier));
+        messages.push(user_message(prompt));
         let call = crate::subchat::subchat_stream(
             ccx,
             &model.base.id,
@@ -909,13 +787,4 @@ impl super::dispatcher::NestedDispatcher {
 /// Internal stream id of one `llm()` call: no chat session or trajectory has it.
 pub fn llm_stream_id(chat_id: &str, run_id: &str, seq: u32) -> String {
     format!("{chat_id}-pyllm-{run_id}-{seq}")
-}
-
-struct CarrierAudit<'a>(&'a [ChatMessage]);
-impl refact_privacy::PrivacyAudited for CarrierAudit<'_> {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(self.0)
-    }
 }

@@ -333,35 +333,6 @@ async fn approval_flags_a_system_prompt_and_an_autonomous_start_make_it_risky() 
     assert_eq!(system.new, Some(json!("zone be brief")));
 }
 
-#[tokio::test]
-async fn create_carries_run_records_and_checks_egress_for_the_new_chat_model() {
-    let (dir, app, _) = fixture().await;
-    install(&app).await;
-    let mut policy = guarded_policy(&app);
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy.clone())
-        .await
-        .unwrap();
-    std::fs::write(dir.path().join("project/zone_a.txt"), "guarded").unwrap();
-    let code = "x = open('zone_a.txt').read()\nawait engine('chats.create', model='zone/model-a', messages=[{'role':'user','text':'zone ' + x}])";
-    let sessions = app.chat.sessions.read().await.len();
-    assert_eq!(refused(&app, code).await, "PermissionError");
-    assert_eq!(sessions, app.chat.sessions.read().await.len());
-    policy.zones[0].send_to = vec!["*".into()];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    let (_, out) = approve(&app, code).await;
-    assert_eq!(out["ok"], true, "{out}");
-    let session = new_session(&app, &out).await;
-    let s = session.lock().await;
-    assert!(
-        s.messages[0].extra["privacy"]
-            .to_string()
-            .contains("zone_a"),
-        "{:?}",
-        s.messages[0].extra
-    );
-}
 
 #[tokio::test]
 async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failure() {

@@ -335,8 +335,6 @@ pub struct WorkRow {
     pub stale: bool,
     pub disclosure: Disclosure,
     #[serde(skip)]
-    pub(crate) source_records: Vec<refact_privacy::FileRecord>,
-    #[serde(skip)]
     pub(crate) provenance_complete: bool,
 }
 
@@ -381,7 +379,6 @@ impl WorkRow {
             updated_at_ms: self.updated_at_ms,
             stale: self.stale,
             disclosure: Disclosure::Withheld,
-            source_records: self.source_records.clone(),
             provenance_complete: self.provenance_complete,
         }
     }
@@ -527,18 +524,6 @@ pub struct WorkOverview {
     /// Non-fatal problems (locked sessions, unresolvable roots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub provenance_truncated: bool,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted_provenance_records: usize,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub omitted_provenance_bytes: usize,
-    #[serde(skip)]
-    pub(crate) source_records: Vec<refact_privacy::FileRecord>,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
 }
 
 /// Tagged selector for `work_inspect`.
@@ -630,7 +615,6 @@ mod tests {
             updated_at_ms,
             stale: false,
             disclosure: Disclosure::Full,
-            source_records: Vec::new(),
             provenance_complete: true,
         }
     }

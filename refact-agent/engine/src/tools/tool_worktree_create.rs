@@ -119,20 +119,6 @@ impl Tool for ToolWorktreeCreate {
             let created = service.create_chat_worktree(&chat_id).await?;
             (created.worktree.meta, false, false)
         };
-        let records = crate::privacy::records::declared_file_records(
-            &app.gcx,
-            [
-                worktree.root.clone(),
-                worktree.source_workspace_root.clone(),
-                worktree.repo_root.clone(),
-            ],
-        )
-        .map_err(|error| {
-            format!(
-                "{error}; registered worktree {} was retained for recovery",
-                worktree.id
-            )
-        })?;
         let update = if reattached {
             crate::chat::queue::resolve_recovered_worktree_setparams_update(
                 app.clone(),
@@ -183,19 +169,17 @@ impl Tool for ToolWorktreeCreate {
                 session.emit(ChatEvent::ThreadUpdated {
                     params: json!({"worktree":worktree}),
                 });
-                let mut activation = crate::chat::queue::worktree_activation_message(&worktree);
-                crate::privacy::records::merge_records(&mut activation, records.clone());
+                let activation = crate::chat::queue::worktree_activation_message(&worktree);
                 session.add_message(activation);
                 session.increment_version();
                 session.touch();
             }
         }
-        let mut message = ChatMessage {
+        let message = ChatMessage {
             role: "tool".into(), tool_call_id: tool_call_id.clone(),
             content: ChatContent::SimpleText(json!({"status":if reused {"already_attached"} else if reattached {"reattached"} else {"attached"},"worktree":worktree}).to_string()),
             ..Default::default()
         };
-        crate::privacy::records::merge_records(&mut message, records);
         Ok((false, vec![ContextEnum::ChatMessage(message)]))
     }
 }
@@ -399,7 +383,6 @@ mod tests {
         let activation = session_guard.messages.last().unwrap();
         assert_eq!(session_guard.messages.len(), before_messages + 1);
         assert_eq!(activation.tool_call_id, "worktree_enabled");
-        assert!(activation.extra.get("privacy").is_some());
         drop(session_guard);
         let mut recovered_event = false;
         while let Ok(event) = recovery_events.try_recv() {
@@ -571,61 +554,5 @@ mod tests {
             service.load_registry().await.unwrap().records.is_empty(),
             "refused child must not register a checkout"
         );
-    }
-
-    #[tokio::test]
-    async fn worktree_create_privacy_failure_leaves_attachment_unchanged() {
-        let (_temp, context, session, service) = fixture().await;
-        let gcx = context.lock().await.app.gcx.clone();
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "normal".into(),
-                patterns: vec!["[".into()],
-                send_to: vec!["*".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
-        let expected_error = gcx
-            .privacy_policy_load
-            .read()
-            .unwrap()
-            .policy
-            .compile()
-            .err()
-            .expect("the fixture must contain an invalid policy")
-            .to_string();
-        let before_version = session.lock().await.trajectory_version;
-        let mut events = session.lock().await.event_tx.subscribe();
-        let error = ToolWorktreeCreate
-            .tool_execute(context.clone(), &"privacy".into(), &HashMap::new())
-            .await
-            .unwrap_err();
-        assert!(
-            error.starts_with(&format!(
-                "privacy policy failed to compile: {expected_error}"
-            )),
-            "wrong failure: {error}"
-        );
-        let registry = service.load_registry().await.unwrap();
-        assert_eq!(
-            registry.records.len(),
-            1,
-            "the privacy check must run after creation"
-        );
-        let id = &registry.records[0].meta.id;
-        assert!(
-            error.contains(id),
-            "the retained checkout must be recoverable: {error}"
-        );
-        assert!(context.lock().await.execution_scope.is_none());
-        let session = session.lock().await;
-        assert!(session.thread.worktree.is_none());
-        assert!(session.messages.is_empty());
-        assert_eq!(session.trajectory_version, before_version);
-        assert!(matches!(
-            events.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
     }
 }

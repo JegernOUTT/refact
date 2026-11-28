@@ -14,7 +14,6 @@ use crate::call_validation::{
 };
 use crate::chat::tools::{execute_tools, ExecuteToolsOptions};
 use crate::chat::types::ThreadParams;
-use crate::exec::command_policy::escalation_from_args;
 use crate::indexing_utils::wait_for_indexing_if_needed;
 use crate::tools::tools_description::{
     set_tool_config, MatchConfirmDenyResult, ToolConfig, ToolDesc, ToolGroupCategory, ToolSource,
@@ -260,19 +259,6 @@ pub async fn handle_v1_tools_check_if_confirmation_needed(
         };
         let desc = tool.tool_description();
         refact_tool_api::coerce_hashmap_to_schema(&mut args, &desc.input_schema);
-
-        if matches!(tool_call.function.name.as_str(), "shell" | "process_start") {
-            if let Err(error) = escalation_from_args(&args) {
-                result_messages.push(PauseReason {
-                    reason_type: PauseReasonType::Denial,
-                    command: tool_call.function.name.clone(),
-                    rule: error,
-                    tool_call_id: tool_call.id.clone(),
-                    integr_config_path: tool.has_config_path(),
-                });
-                continue;
-            }
-        }
 
         let should_confirm = match tool.match_against_confirm_deny(ccx.clone(), &args).await {
             Ok(should_confirm) => should_confirm,

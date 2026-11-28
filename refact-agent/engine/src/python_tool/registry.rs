@@ -71,7 +71,6 @@ struct Session {
     workspace: Option<PythonWorkspace>,
     max_state_bytes: u64,
     last_run_id: String,
-    taint: Vec<Value>,
     reset_reason: Option<String>,
     project_root: PathBuf,
     last_bytes: Option<u64>,
@@ -89,7 +88,6 @@ struct Session {
 impl Session {
     /// The fields that belong to the generation the worker was loaded from.
     fn forget_generation(&mut self) {
-        self.taint.clear();
         self.last_run_id.clear();
         self.last_bytes = None;
         self.oversize_capture = None;
@@ -431,7 +429,6 @@ impl KernelRegistry {
                         workspace: None,
                         max_state_bytes: 0,
                         last_run_id: String::new(),
-                        taint: vec![],
                         reset_reason: None,
                         project_root: PathBuf::new(),
                         last_bytes: None,
@@ -719,9 +716,6 @@ impl SessionLease {
     pub fn note(&mut self, note: String) {
         self.session.as_mut().unwrap().notes.push(note);
     }
-    pub fn taint(&self) -> Vec<Value> {
-        self.session.as_ref().unwrap().taint.clone()
-    }
     pub fn mark_background(&self, job_id: &str) {
         let mut q = self.slot.queue.lock().unwrap();
         let busy = PythonBusy {
@@ -852,21 +846,18 @@ impl SessionLease {
         &mut self,
         _app: &AppState,
         run_id: &str,
-        taint: Vec<Value>,
     ) -> Result<PersistOutcome, String> {
         let s = self.session.as_mut().unwrap();
         s.last_run_id = run_id.into();
-        s.taint = taint;
         persist_session(s, &self.slot).await
     }
-    pub(crate) async fn capture_state(&mut self, run_id: &str, taint: Vec<Value>) -> Result<PersistOutcome, String> {
+    pub(crate) async fn capture_state(&mut self, run_id: &str) -> Result<PersistOutcome, String> {
         let session = self.session.as_mut().unwrap();
         if session.keep_saved {
             retire(session, &self.slot).await;
             return Ok(PersistOutcome::default());
         }
         session.last_run_id = run_id.into();
-        session.taint = taint;
         let epoch = self.slot.state_epoch.load(Ordering::Acquire);
         let captured = capture_state(session, self.id, epoch).await;
         let (state, outcome) = match captured {
@@ -1139,7 +1130,7 @@ fn snapshot_timeout(bytes: Option<u64>) -> Duration {
             .clamp(Duration::from_secs(10), Duration::from_secs(120))
     })
 }
-/// Waits for a new worker and loads the published state into it, so its taint and run belong
+/// Waits for a new worker and loads the published state into it, so its state and run belong
 /// to exactly the bytes that were loaded. Returns whether the state was restored and, when it
 /// could not be read, the note that it is kept for the next run.
 async fn start_worker(
@@ -1176,7 +1167,6 @@ async fn start_worker(
         let client = s.client.as_mut().ok_or("Python worker not initialized")?;
         match load(client, &pinned, s.max_state_bytes).await {
             Load::Loaded => {
-                s.taint = pinned.meta.taint;
                 s.last_run_id = pinned.meta.last_run_id;
                 s.last_bytes = Some(pinned.meta.bytes);
                 return Ok((true, None));
@@ -1403,7 +1393,6 @@ async fn save(
                 sha256,
                 bytes,
                 last_run_id: s.last_run_id.clone(),
-                taint: s.taint.clone(),
                 variables,
                 variables_truncated,
                 variables_total,
@@ -1488,7 +1477,7 @@ async fn capture_state(
         generation, epoch, data,
         state: NewState {
             generation: workspace.new_generation_path(), sha256: digest, bytes,
-            last_run_id: s.last_run_id.clone(), taint: s.taint.clone(), variables: items,
+            last_run_id: s.last_run_id.clone(), variables: items,
             variables_truncated: truncated, variables_total: total, variables_unknown: unknown,
         },
         workspace,

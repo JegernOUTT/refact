@@ -21,10 +21,6 @@ import { capsInterest, readCapsSnapshot } from "../../services/refact/caps";
 import { readMetadataSection } from "../../services/refact/clientState";
 import { requestBusTopicReset } from "../../services/refact/eventBus/store";
 import { submitChatMessage } from "../Chat/Thread/actions";
-import {
-  privacyApi,
-  privacyDestinationForModel,
-} from "../../services/refact/privacy";
 import { trajectoriesApi } from "../../services/refact/trajectories";
 import type { ToolGroup } from "../../services/refact/tools";
 import {
@@ -390,29 +386,6 @@ function CardWorkflowRequestsInstance({
       )
         throw new Error(
           "Current tool contract is unavailable or incompatible; request blocked.",
-        );
-      const inspection = await store
-        .dispatch(
-          privacyApi.endpoints.inspectPrivacy.initiate(
-            {
-              chat_id: destination.id,
-              destination: privacyDestinationForModel(destination.model),
-              records: [],
-            },
-            options,
-          ),
-        )
-        .unwrap();
-      if (!checkSource()) return;
-      if (
-        inspection.chat_id !== destination.id ||
-        inspection.destination.id !==
-          privacyDestinationForModel(destination.model).id ||
-        (inspection.sendable as unknown) !== true
-      )
-        throw new Error(
-          inspection.refusal ??
-            "Owner model permission is unavailable; request blocked.",
         );
       const finalBoard = await waitForTaskBoard(store, taskId, {
         refresh: true,

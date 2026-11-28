@@ -148,9 +148,7 @@ pub(crate) async fn build_attention(app: &AppState, root: &str) -> AttentionSnap
                     });
                     continue;
                 }
-                let effect = if crate::chat::tools::is_shell_privacy_approval(reason) {
-                    "share_guarded_output"
-                } else if crate::chat::cache_guard::is_cache_guard_pause_reason(reason) {
+                let effect = if crate::chat::cache_guard::is_cache_guard_pause_reason(reason) {
                     "cache_extra_cost"
                 } else {
                     "execute_pending_tool"
@@ -165,7 +163,6 @@ pub(crate) async fn build_attention(app: &AppState, root: &str) -> AttentionSnap
                     chat_id: chat_id.clone(),
                     reason: match (actionable, effect) {
                         (false, _) => "Chat paused; open the chat",
-                        (true, "share_guarded_output") => "Guarded output needs approval",
                         (true, "cache_extra_cost") => "Additional cache cost needs approval",
                         (true, _) => "Tool needs approval",
                     },

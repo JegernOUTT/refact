@@ -6,7 +6,6 @@ import { newChatAction, applyChatEvent } from "./actions";
 import type { ChatMessages } from "../../../services/refact/types";
 import {
   buildDisplayItems,
-  nativeToolJobResult,
   tryIncrementalDisplayItemsUpdate,
 } from "../../../components/ChatContent/ChatContentDisplayItems";
 
@@ -81,18 +80,15 @@ describe("event content wire normalization", () => {
     const messages = add(
       wireCompletion({
         tool_failed: true,
-        privacy_shell: { visibility: "local_only" },
       }),
       "2",
     );
     const stored = messages[1] as unknown as Record<string, unknown>;
     expect(stored.tool_job_result).toBeUndefined();
     expect(stored.delivery).toBeUndefined();
-    expect(stored.privacy_shell).toBeUndefined();
     expect(stored.extra).toMatchObject({
       tool_job_result: { job_id: "job-1" },
       delivery: { id: "tool_job:job-1:1" },
-      privacy_shell: { visibility: "local_only" },
     });
     expect(stored.content).toEqual(wireCompletion().content);
 
@@ -110,24 +106,6 @@ describe("event content wire normalization", () => {
           content: wireCompletion().content,
         },
       },
-    });
-  });
-
-  test("direct flattened wire keeps privacy metadata on the native view", () => {
-    const wire = wireCompletion({
-      privacy_shell: { visibility: "local_only" },
-      extra: { privacy_shell: { visibility: "nested" } },
-    }) as unknown as ChatMessages[number];
-    const result = nativeToolJobResult(wire);
-    expect(result?.message.extra).toMatchObject({
-      privacy_shell: { visibility: "nested" },
-      tool_job_result: { job_id: "job-1" },
-    });
-    const flatOnly = wireCompletion({
-      privacy_shell: { visibility: "local_only" },
-    }) as unknown as ChatMessages[number];
-    expect(nativeToolJobResult(flatOnly)?.message.extra).toMatchObject({
-      privacy_shell: { visibility: "local_only" },
     });
   });
 
@@ -159,12 +137,11 @@ describe("event content wire normalization", () => {
   test("existing extra metadata wins over flattened duplicates", () => {
     const messages = add(
       wireCompletion({
-        privacy_shell: { visibility: "wire" },
-        extra: { privacy_shell: { visibility: "extra" } },
+        extra: { delivery: { id: "nested" } },
       }),
       "1",
     );
-    expect(messages[0].extra?.privacy_shell).toEqual({ visibility: "extra" });
+    expect(messages[0].extra?.delivery).toEqual({ id: "nested" });
   });
 
   test("does not attach a mismatched original tool call", () => {

@@ -1,17 +1,10 @@
 use crate::call_validation::ChatMessage;
-#[cfg(test)]
-use crate::call_validation::ChatContent;
 use crate::global_context::GlobalContext;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressedTrajectory {
     pub text: String,
-    pub records: Vec<refact_privacy::FileRecord>,
-}
-
-fn source_records(messages: &[ChatMessage]) -> Result<Vec<refact_privacy::FileRecord>, String> {
-    crate::privacy::records::records_to_carry(messages).map_err(|error| error.to_string())
 }
 
 pub async fn compress_trajectory(
@@ -57,60 +50,5 @@ pub async fn compress_trajectory(
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    Ok(CompressedTrajectory {
-        text,
-        records: source_records(&input)?,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use refact_privacy::{Attribution, PrivacyRecord};
-    fn message(role: &str, text: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.into(),
-            content: ChatContent::SimpleText(text.into()),
-            ..Default::default()
-        }
-    }
-    #[test]
-    fn source_records_unions_and_deduplicates_privacy_metadata() {
-        let secret = refact_privacy::FileRecord {
-            path: ".env".to_string(),
-            zone: "secrets".to_string(),
-            attribution: Attribution::Declared,
-        };
-        let internal = refact_privacy::FileRecord {
-            path: "src/lib.rs".to_string(),
-            zone: "internal".to_string(),
-            attribution: Attribution::Observed,
-        };
-        let inert = refact_privacy::FileRecord {
-            path: "src/main.rs".to_string(),
-            zone: "normal".to_string(),
-            attribution: Attribution::Observed,
-        };
-        let mut first = message("user", "first");
-        first.extra.insert(
-            "privacy".to_string(),
-            serde_json::to_value(PrivacyRecord {
-                files: vec![secret.clone(), internal.clone(), inert],
-            })
-            .unwrap(),
-        );
-        let mut second = message("assistant", "second");
-        second.extra.insert(
-            "privacy".to_string(),
-            serde_json::to_value(PrivacyRecord {
-                files: vec![secret.clone()],
-            })
-            .unwrap(),
-        );
-
-        assert_eq!(
-            source_records(&[first, second]).unwrap(),
-            vec![secret, internal]
-        );
-    }
+    Ok(CompressedTrajectory { text })
 }

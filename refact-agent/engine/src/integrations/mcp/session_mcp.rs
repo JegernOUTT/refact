@@ -956,8 +956,6 @@ pub struct SessionMCP {
     pub connection_status: MCPConnectionStatus,
     pub last_successful_connection: Option<Instant>,
     pub metrics: SharedMetrics,
-    #[cfg(target_os = "linux")]
-    pub observation: Option<refact_exec::ObservationReader>,
     pub(super) auth_manager: Option<Arc<NativeOAuthTokenProvider>>,
     pub auth_status: MCPAuthStatus,
     auth_status_observation: u64,
@@ -1668,8 +1666,6 @@ impl SessionMCP {
             connection_status: MCPConnectionStatus::Disconnected,
             last_successful_connection: None,
             metrics: super::mcp_metrics::new_shared_metrics(),
-            #[cfg(target_os = "linux")]
-            observation: None,
             auth_manager: None,
             auth_status: MCPAuthStatus::NotApplicable,
             auth_status_observation: 0,

@@ -239,19 +239,6 @@ impl WorkBoardIndex {
                 .entries
                 .values()
                 .flat_map(|entry| entry.rows.clone())
-                .map(|mut row| {
-                    if row.source_records.len() > settings.max_work_provenance_records
-                        || row.source_records.iter().fold(0usize, |bytes, record| {
-                            bytes
-                                .saturating_add(record.path.len())
-                                .saturating_add(record.zone.len())
-                        }) > settings.max_work_provenance_bytes
-                    {
-                        row.source_records.clear();
-                        row.provenance_complete = false;
-                    }
-                    row
-                })
                 .collect(),
             health,
         }
@@ -382,16 +369,8 @@ impl State {
             self.unavailable = true;
             return;
         }
-        let bytes = super::bounds::serialized_size(
-            &(
-                &path,
-                rows.iter()
-                    .map(|row| (row, &row.source_records))
-                    .collect::<Vec<_>>(),
-            ),
-            settings.max_work_history_bytes,
-        )
-        .unwrap_or(usize::MAX);
+        let bytes = super::bounds::serialized_size(&(&path, &rows), settings.max_work_history_bytes)
+            .unwrap_or(usize::MAX);
         self.entries.insert(
             path.clone(),
             Entry {

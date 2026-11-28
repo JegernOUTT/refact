@@ -395,6 +395,7 @@ pub async fn target_of(app: &AppState, root: PathBuf, review: Review) -> Target 
     Target {
         app: app.clone(),
         chat: review.owner_chat_id.clone(),
+        model: String::new(),
         root,
         review,
         stack,
@@ -557,6 +558,7 @@ pub async fn pull_all(target: &Target) -> Value {
         let mut member = Target {
             app: target.app.clone(),
             chat: target.chat.clone(),
+            model: target.model.clone(),
             root: target.root.clone(),
             review,
             stack: target.stack.clone(),

@@ -1572,16 +1572,6 @@ describe("App family routing", () => {
       }
     }
   });
-  it("keeps withheld privacy responses ahead of App presentation", () => {
-    renderToolContent(
-      "app",
-      "Output withheld by user privacy policy: DO_NOT_SHOW",
-      { args: { action: "read_file", password: "ARG_SECRET" } },
-    );
-    expect(screen.queryByTestId("app-tool")).toBeNull();
-    expect(screen.queryByTestId("generic-tool")).toBeNull();
-    expect(screen.queryByText("DO_NOT_SHOW")).toBeNull();
-  });
   it("keeps App multimodal capture in its specialized card and missing results neutral", () => {
     const id = "app-png";
     const chat = createDefaultChatState();

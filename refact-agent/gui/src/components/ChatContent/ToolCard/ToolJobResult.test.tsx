@@ -291,42 +291,4 @@ describe("native tool job result", () => {
     fireEvent.click(screen.getByRole("button", { name: "Raw JSON" }));
     expect(screen.getByText(/Error: app not published/)).toBeInTheDocument();
   });
-
-  it("keeps withheld App completion output behind the privacy reveal action", () => {
-    const result = appCompletion(
-      "app",
-      { action: "read_file" },
-      "Output withheld by user privacy policy",
-    );
-    result.message.extra = {
-      ...result.message.extra,
-      privacy_shell: { withheld: true, local_only_output: "LOCAL_PRIVATE" },
-    };
-    render(<ToolJobResult result={result} />);
-    expect(
-      screen.getByTestId("privacy-withheld-output-card"),
-    ).toBeInTheDocument();
-    expect(screen.queryByTestId("app-tool")).toBeNull();
-    expect(screen.queryByText("LOCAL_PRIVATE")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Raw JSON" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show me" }));
-    expect(screen.getByTestId("privacy-local-output")).toHaveTextContent(
-      "LOCAL_PRIVATE",
-    );
-  });
-
-  it("does not send a privacy refusal through the normal App response preview", () => {
-    render(
-      <ToolJobResult
-        result={appCompletion(
-          "app_screenshot",
-          { action: "capture" },
-          "Output withheld by user privacy policy: guarded screenshot",
-        )}
-      />,
-    );
-    expect(screen.queryByTestId("app-tool")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Raw JSON" })).toBeNull();
-    expect(document.querySelector("img")).toBeNull();
-  });
 });

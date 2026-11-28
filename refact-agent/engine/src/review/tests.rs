@@ -78,11 +78,6 @@ async fn canonical_comment_survives_retry_and_rejects_wrong_owner() {
             .any(|m| m.role == "event"
                 && m.content.content_text_only().contains(&first.threads[0].id))
     );
-    let privacy = refact_privacy::FileRecord {
-        path: "/private/secret.rs".into(),
-        zone: "secret".into(),
-        attribution: refact_privacy::Attribution::Declared,
-    };
     let reply_request = CommentRequest {
         target: None,
         blocks: vec![],
@@ -100,7 +95,6 @@ async fn canonical_comment_survives_retry_and_rejects_wrong_owner() {
         review.id.clone(),
         "review-owner".into(),
         reply_request.clone(),
-        vec![privacy.clone()],
     )
     .await
     .unwrap();
@@ -111,28 +105,16 @@ async fn canonical_comment_survives_retry_and_rejects_wrong_owner() {
         review.id.clone(),
         "review-owner".into(),
         reply_request,
-        vec![],
     )
     .await
     .unwrap();
     assert_eq!(replied, replay);
-    let loaded = service::load_owned(root.clone(), "review-owner".into(), review.id.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        loaded.threads[0].contributions[1]
-            .context
-            .as_ref()
-            .unwrap()
-            .privacy,
-        vec![privacy]
-    );
     let session_messages = session.lock().await.messages.clone();
-    let reply = session_messages
+    let _reply = session_messages
         .iter()
         .find(|m| m.role == "assistant" && m.content.content_text_only() == "reply")
         .unwrap();
-    assert_eq!(reply.extra["privacy"]["files"][0]["zone"], "secret");
+
     let mut changed = request;
     changed.body = "different".into();
     assert!(matches!(
@@ -244,7 +226,7 @@ async fn review_comments_wait_for_boundary_and_precede_routine_fifo() {
 }
 
 #[tokio::test]
-async fn late_reply_keeps_inspected_candidate_and_privacy() {
+async fn late_reply_keeps_inspected_candidate() {
     use refact_review_core::*;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -377,11 +359,6 @@ async fn late_reply_keeps_inspected_candidate_and_privacy() {
         },
     );
     assert_eq!(review.threads[0].anchors[0].position.candidate_id, b.id);
-    let privacy = refact_privacy::FileRecord {
-        path: "/private/secret.rs".into(),
-        zone: "secret".into(),
-        attribution: refact_privacy::Attribution::Declared,
-    };
     let updated = service::reply(
         app,
         root.clone(),
@@ -398,7 +375,6 @@ async fn late_reply_keeps_inspected_candidate_and_privacy() {
             anchor: None,
             body: "old finding".into(),
         },
-        vec![privacy.clone()],
     )
     .await
     .unwrap();
@@ -412,7 +388,6 @@ async fn late_reply_keeps_inspected_candidate_and_privacy() {
     assert_eq!(stored.candidate_id.as_deref(), Some(a.id.as_str()));
     assert_eq!(stored.run_id.as_deref(), Some("run-a"));
     assert_eq!(stored.applicability, Applicability::Historical);
-    assert_eq!(stored.privacy, vec![privacy]);
     let messages = session.lock().await.messages.clone();
     let event = messages
         .iter()
@@ -423,15 +398,6 @@ async fn late_reply_keeps_inspected_candidate_and_privacy() {
     assert!(body.contains(&a.id));
     assert!(body.contains("historical"));
     assert!(!body.contains(&b.id));
-    assert_eq!(
-        event.extra["privacy"]["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|v| v["zone"] == "secret")
-            .count(),
-        1
-    );
 }
 
 #[tokio::test]

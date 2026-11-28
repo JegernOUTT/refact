@@ -306,7 +306,7 @@ impl Tool for ToolCat {
 
         // Append related memories (short form) based on involved file paths.
         // This is fast: uses in-memory KnowledgeIndex only.
-        let (related_section, related_paths) = {
+        let related_section = {
             let gcx = ccx.lock().await.app.gcx.clone();
             let idx_arc = { gcx.knowledge_index.clone() };
             let idx_guard = idx_arc.lock().await;
@@ -317,8 +317,7 @@ impl Tool for ToolCat {
             cards.retain(|card| crate::tools::tool_task_memory::memory_tags_visible_to_reader(&card.tags, &memory_reader));
             filter_filename_candidates(&mut cards, &gcx, &current_model, |card| card.file_path.as_path());
             cards.truncate(5);
-            let related_paths = cards.iter().map(|card| card.file_path.clone()).collect::<Vec<_>>();
-            (format_related_memories_section(&cards, &memory_reader), related_paths)
+            format_related_memories_section(&cards, &memory_reader)
         };
 
         let chat_content = if multimodal.is_empty() {
@@ -357,12 +356,6 @@ impl Tool for ToolCat {
             tool_call_id: tool_call_id.clone(),
             ..Default::default()
         };
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let records = crate::privacy::records::declared_file_records(
-            &gcx,
-            filenames_present.iter().map(PathBuf::from).chain(related_paths),
-        )?;
-        crate::privacy::records::merge_records(&mut tool_message, records);
         output
             .errors
             .extend(not_found_messages.iter().map(|error| CatErrorOutput {
@@ -1407,52 +1400,5 @@ mod tests {
         let output_a = tool_text(&run_cat(ccx_a, file.to_string_lossy().to_string()).await);
         assert!(output_a.contains("Agent Secret"), "{output_a}");
         assert!(output_a.contains("private.md"), "{output_a}");
-    }
-
-    #[tokio::test]
-    async fn tool_cat_attaches_declared_secrets_record() {
-        let temp = tempfile::Builder::new()
-            .prefix("refact-tool-cat-")
-            .tempdir()
-            .unwrap();
-        let file = temp.path().join(".env");
-        write_lines(&file, 2);
-        let ccx = ccx_for_root(temp.path()).await;
-        let gcx = ccx.lock().await.app.gcx.clone();
-        let policy = refact_privacy::PrivacyPolicy {
-            blocked: Vec::new(),
-            zones: vec![
-                refact_privacy::Zone {
-                    name: "secrets".to_string(),
-                    patterns: vec![file.to_string_lossy().to_string()],
-                    send_to: vec!["*".to_string()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                },
-                refact_privacy::Zone {
-                    name: "normal".to_string(),
-                    patterns: vec!["*".to_string()],
-                    send_to: vec!["*".to_string()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                },
-            ],
-            subagents: refact_privacy::SubagentPolicy::default(),
-            ..Default::default()
-        };
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(policy);
-
-        let results = run_cat(ccx, file.to_string_lossy().to_string()).await;
-        let message = results
-            .iter()
-            .find_map(|result| match result {
-                ContextEnum::ChatMessage(message) if message.role == "tool" => Some(message),
-                _ => None,
-            })
-            .expect("cat should emit a tool message");
-
-        assert_eq!(message.extra["privacy"]["files"][0]["zone"], "secrets");
-        assert_eq!(
-            message.extra["privacy"]["files"][0]["attribution"],
-            "declared"
-        );
     }
 }

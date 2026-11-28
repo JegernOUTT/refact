@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
@@ -40,7 +40,6 @@ pub struct ContextReceipt {
     pub investigation_material_id: String,
     pub execution_commit: String,
     pub worktree: WorktreeMeta,
-    pub origin_records: Vec<refact_privacy::FileRecord>,
 }
 fn check_caller(
     context: &AtCommandsContext,
@@ -65,143 +64,29 @@ fn check_caller(
     Ok(())
 }
 
-pub(crate) async fn install_origin_labels(
+pub(super) fn check_candidate_paths(
     app: &crate::app_state::AppState,
-    session: &Arc<Mutex<ChatSession>>,
+    model: &str,
     candidate: &Candidate,
-    worktree: &WorktreeMeta,
+    worktree: Option<&WorktreeMeta>,
 ) -> std::result::Result<(), String> {
-    let labels = derive_origin_labels(app, candidate, worktree).await?;
-    let derived = session.lock().await.derived_privacy_zones.clone();
-    let mut installed = derived.write().map_err(|_| "Privacy label lock poisoned")?;
-    installed.extend(labels);
-    Ok(())
+    let repository = std::path::Path::new(&candidate.repository);
+    let paths = candidate.files.iter().flat_map(|file| {
+        std::iter::once(repository.join(&file.path)).chain(worktree.map(|w| w.root.join(&file.path)))
+    }).collect::<Vec<_>>();
+    check_paths(app, model, paths.iter().map(PathBuf::as_path))
 }
 
-/// Construct a complete label batch without changing the live session. The
-/// batch is provenance, not permission to publish or use Review context.
-pub(crate) async fn derive_origin_labels(
+pub(super) fn check_paths<'a>(
     app: &crate::app_state::AppState,
-    candidate: &Candidate,
-    worktree: &WorktreeMeta,
-) -> std::result::Result<Vec<(PathBuf, crate::privacy::records::DerivedZone)>, String> {
-    let started = std::time::Instant::now();
-    let origins = candidate
-        .files
-        .iter()
-        .map(|f| PathBuf::from(&candidate.repository).join(&f.path))
-        .collect::<Vec<_>>();
-    let workers = std::thread::available_parallelism()
-        .map(|workers| workers.get())
-        .unwrap_or(1)
-        .min(8);
-    derive_origin_labels_with_workers(app, candidate, worktree, origins, workers, started).await
-}
-
-async fn finish_origin_checks(
-    jobs: Vec<tokio::task::JoinHandle<std::result::Result<(), String>>>,
+    model: &str,
+    paths: impl IntoIterator<Item = &'a std::path::Path>,
 ) -> std::result::Result<(), String> {
-    let mut failure = None;
-    for job in jobs {
-        if let Err(error) = job
-            .await
-            .map_err(|error| format!("Review privacy preparation task failed: {error}"))
-            .and_then(|result| result)
-        {
-            if failure.is_none() {
-                failure = Some(error);
-            }
-        }
-    }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-async fn derive_origin_labels_with_workers(
-    app: &crate::app_state::AppState,
-    candidate: &Candidate,
-    worktree: &WorktreeMeta,
-    origins: Vec<PathBuf>,
-    workers: usize,
-    started: std::time::Instant,
-) -> std::result::Result<Vec<(PathBuf, crate::privacy::records::DerivedZone)>, String> {
-    let chunk_size = origins.len().div_ceil(workers.clamp(1, 8)).max(1);
-    let inputs =
-        Arc::new(crate::files_in_workspace::prepare_file_read_context(app.gcx.clone()).await);
-    tracing::debug!(
-        phase = "read_context",
-        files = origins.len(),
-        elapsed_us = started.elapsed().as_micros() as u64,
-        "Review origin preparation"
-    );
-    let checked = std::time::Instant::now();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let _cancel_on_drop = cancel.clone().drop_guard();
-    let mut jobs = Vec::new();
-    for chunk in origins.chunks(chunk_size) {
-        let paths = chunk.to_vec();
-        let inputs = inputs.clone();
-        let cancel = cancel.clone();
-        jobs.push(tokio::task::spawn_blocking(move || {
-            for path in &paths {
-                if cancel.is_cancelled() {
-                    return Err("Review privacy preparation cancelled".into());
-                }
-                crate::files_in_workspace::check_file_privacy_for_read_preparation_with_context(
-                    &inputs, path,
-                )?;
-            }
-            Ok::<_, String>(())
-        }));
-    }
-    finish_origin_checks(jobs).await?;
-    tracing::debug!(
-        phase = "origin_checks",
-        files = origins.len(),
-        elapsed_us = checked.elapsed().as_micros() as u64,
-        "Review origin preparation"
-    );
-    let recorded = std::time::Instant::now();
-    let gcx = app.gcx.clone();
-    let records = tokio::task::spawn_blocking(move || {
-        crate::privacy::records::parallel_declared_file_records(&gcx, origins, workers, &cancel)
-    })
-    .await
-    .map_err(|error| format!("Review privacy preparation task failed: {error}"))??;
-    tracing::debug!(
-        phase = "origin_records",
-        files = records.len(),
-        elapsed_us = recorded.elapsed().as_micros() as u64,
-        "Review origin preparation"
-    );
-    let mut records_by_path = HashMap::with_capacity(records.len());
-    for record in &records {
-        records_by_path
-            .entry(PathBuf::from(&record.path))
-            .or_insert(record);
-    }
-    let mut labels = Vec::with_capacity(candidate.files.len());
-    for file in &candidate.files {
-        let origin = PathBuf::from(&candidate.repository).join(&file.path);
-        if let Some(record) = records_by_path.get(&origin) {
-            labels.push((
-                worktree.root.join(&file.path),
-                crate::privacy::records::DerivedZone {
-                    zone: record.zone.clone(),
-                    origin: Some(record.path.clone()),
-                },
-            ));
-        }
-    }
-    tracing::debug!(
-        phase = "complete",
-        files = candidate.files.len(),
-        elapsed_us = started.elapsed().as_micros() as u64,
-        "Review origin preparation"
-    );
-    Ok(labels)
+    crate::privacy::filename_filter::check_paths(
+        &app.gcx,
+        &crate::privacy::records::provider_destination(model),
+        paths,
+    ).map_err(|error| error.to_string())
 }
 
 /// Private binding intent. Resolving and validating this value has no session effects.
@@ -318,21 +203,19 @@ pub(crate) async fn resolve_binding(
 }
 
 /// Publish the complete batch and optional recovery attachment in one session critical section.
-/// The caller holds the lifecycle lease and must validate turn and policy immediately before this call.
+/// The caller holds the lifecycle lease and must validate turn immediately before this call.
 pub(crate) async fn publish_binding(
     app: &crate::app_state::AppState,
     chat_id: &str,
     binding: &PreparedBinding,
-    labels: Vec<(PathBuf, crate::privacy::records::DerivedZone)>,
 ) -> std::result::Result<(), String> {
-    publish_binding_checked(app, chat_id, binding, labels, None).await
+    publish_binding_checked(app, chat_id, binding, None).await
 }
 
 pub(crate) async fn publish_binding_checked(
     app: &crate::app_state::AppState,
     chat_id: &str,
     binding: &PreparedBinding,
-    labels: Vec<(PathBuf, crate::privacy::records::DerivedZone)>,
     identity: Option<&super::readiness::AdmissionIdentity>,
 ) -> std::result::Result<(), String> {
     let session = app
@@ -343,7 +226,7 @@ pub(crate) async fn publish_binding_checked(
         .get(chat_id)
         .cloned()
         .ok_or("Chat unavailable")?;
-    let recovered = {
+    {
         let mut s = session.lock().await;
         #[cfg(not(test))]
         if identity.is_some_and(|identity| !identity.matches(&s))
@@ -386,10 +269,6 @@ pub(crate) async fn publish_binding_checked(
                 ));
             }
         }
-        let derived = s.derived_privacy_zones.clone();
-        // Obtain the only fallible publication lock before changing either labels or attachment.
-        let mut installed = derived.write().map_err(|_| "Privacy label lock poisoned")?;
-        installed.extend(labels);
         let recovered = s.thread.worktree.as_ref() != Some(&binding.worktree);
         if recovered {
             s.thread.worktree = Some(binding.worktree.clone());
@@ -400,8 +279,7 @@ pub(crate) async fn publish_binding_checked(
             s.increment_version();
             s.touch();
         }
-        recovered
-    };
+    }
     Ok(())
 }
 
@@ -413,31 +291,15 @@ pub async fn verify_binding_for_chat(
     let Some(binding) = resolve_binding(app, chat_id).await? else {
         return Ok(());
     };
-    let labels = derive_origin_labels(app, &binding.candidate, &binding.worktree).await?;
+    let model = super::service::chat_model(app, chat_id).await?;
+    check_candidate_paths(app, &model, &binding.candidate, Some(&binding.worktree))?;
     let current = resolve_binding(app, chat_id)
         .await?
         .ok_or("Review binding disappeared")?;
     if !binding.same_identity(&current) {
         return Err("Review binding changed during preparation".into());
     }
-    publish_binding(app, chat_id, &binding, labels).await
-}
-
-/// Carry actual runtime source provenance, never model-supplied privacy claims.
-pub(crate) async fn chat_source_privacy(
-    app: &crate::app_state::AppState,
-    chat_id: &str,
-) -> std::result::Result<Vec<refact_privacy::FileRecord>, String> {
-    let session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(chat_id)
-        .cloned()
-        .ok_or("Owning chat unavailable")?;
-    let session = session.lock().await;
-    crate::privacy::records::records_to_carry(&session.messages).map_err(|e| e.to_string())
+    publish_binding(app, chat_id, &binding).await
 }
 
 pub async fn set_context(
@@ -451,9 +313,9 @@ pub async fn set_context(
     {
         return Err("Invalid review capture request".into());
     }
-    let (app, chat_id, root_chat_id) = {
+    let (app, chat_id, root_chat_id, model) = {
         let c = ccx.lock().await;
-        (c.app.clone(), c.chat_id.clone(), c.root_chat_id.clone())
+        (c.app.clone(), c.chat_id.clone(), c.root_chat_id.clone(), c.current_model.clone())
     };
     let session = app
         .chat
@@ -527,14 +389,7 @@ pub async fn set_context(
                 {
                     return Err("Activation intent checkout mismatch".into());
                 }
-                install_origin_labels(&app, &session, candidate, &worktree).await?;
-                let origin_records = crate::privacy::records::declared_file_records(
-                    &app.gcx,
-                    candidate
-                        .files
-                        .iter()
-                        .map(|f| PathBuf::from(&candidate.repository).join(&f.path)),
-                )?;
+                check_candidate_paths(&app, &model, candidate, Some(&worktree))?;
                 {
                     let mut c = ccx.lock().await;
                     let mut s = session.lock().await;
@@ -571,7 +426,7 @@ pub async fn set_context(
                     investigation_material_id,
                     execution_commit,
                     worktree,
-                    origin_records,
+
                 });
             }
         }
@@ -631,12 +486,9 @@ pub async fn set_context(
         verify_binding_for_chat(&app, &chat_id).await?;
     }
     let repository = dunce::canonicalize(&request.repository).map_err(|e| e.to_string())?;
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &repository)
-        .await?;
     let owner = chat_id.clone();
     let req = request.clone();
     let capture_repository = repository.clone();
-    let privacy = chat_source_privacy(&app, &chat_id).await?;
     let mut expected_active = super::service::get_for_chat(source.clone(), chat_id.clone())
         .await
         .map_err(|e| e.to_string())?
@@ -673,7 +525,7 @@ pub async fn set_context(
                 if req.review_id.is_some() || req.expected_revision.is_some_and(|r| r != 0) {
                     return Err(Error::NotFound);
                 }
-                store.create_with_privacy(&owner, &req.title, Origin::Imported, &req.request_key, privacy)?
+                store.create(&owner, &req.title, Origin::Imported, &req.request_key)?
             }
         };
         let repo = git2::Repository::open(&capture_repository)?;
@@ -717,14 +569,7 @@ pub async fn set_context(
     if created_singleton && expected_active.is_none() {
         expected_active = Some(review.id.clone());
     }
-    let mut origins = vec![repository.clone()];
-    for file in &candidate.files {
-        let path = repository.join(&file.path);
-        crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &path)
-            .await?;
-        origins.push(path);
-    }
-    let origin_records = crate::privacy::records::declared_file_records(&app.gcx, origins)?;
+    check_candidate_paths(&app, &model, &candidate, None)?;
     let service = WorktreeService::new_async(app.gcx.cache_dir.clone(), source.clone()).await?;
     {
         let c = ccx.lock().await;
@@ -785,7 +630,7 @@ pub async fn set_context(
                 investigation_material_id,
                 execution_commit,
                 worktree,
-                origin_records,
+
             });
         }
     }
@@ -794,7 +639,7 @@ pub async fn set_context(
         .await?
         .worktree
         .meta;
-    install_origin_labels(&app, &session, &candidate, &worktree).await?;
+    check_candidate_paths(&app, &model, &candidate, Some(&worktree))?;
     let execution_commit = worktree
         .base_commit
         .clone()
@@ -842,8 +687,6 @@ pub async fn set_context(
         check_caller(&c, &s)?;
         check_unchanged_attachment(&s, &before)?;
     }
-    let mut privacy = chat_source_privacy(&app, &chat_id).await?;
-    privacy.extend(origin_records.clone());
     review = super::service::activate_owned(
         source.clone(),
         chat_id.clone(),
@@ -864,7 +707,6 @@ pub async fn set_context(
                 target_reference: request.target_reference,
             },
         },
-        privacy,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -886,15 +728,7 @@ pub async fn set_context(
         s.emit(ChatEvent::ThreadUpdated {
             params: serde_json::json!({"worktree":worktree}),
         });
-        let mut message = crate::chat::queue::worktree_activation_message(&worktree);
-        crate::privacy::records::merge_records(
-            &mut message,
-            origin_records
-                .iter()
-                .filter(|record| record.zone != "normal")
-                .cloned(),
-        );
-        s.add_message(message);
+        s.add_message(crate::chat::queue::worktree_activation_message(&worktree));
         s.increment_version();
         s.touch();
     }
@@ -906,149 +740,13 @@ pub async fn set_context(
         investigation_material_id,
         execution_commit,
         worktree,
-        origin_records,
+
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    #[tokio::test]
-    async fn origin_check_errors_follow_candidate_order_not_completion_order() {
-        let (release, wait) = tokio::sync::oneshot::channel();
-        let first = tokio::spawn(async move {
-            wait.await.unwrap();
-            Err("first blocked path".into())
-        });
-        let later = tokio::spawn(async move {
-            release.send(()).unwrap();
-            Err("later blocked path".into())
-        });
-        assert_eq!(
-            finish_origin_checks(vec![first, later]).await.unwrap_err(),
-            "first blocked path"
-        );
-    }
-
-    #[tokio::test]
-    async fn parallel_origin_labels_match_sequential_restrictive_records() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("repo");
-        std::fs::create_dir(&source).unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            temp.path().join("cache"),
-            temp.path().join("config"),
-        )
-        .await;
-        let policy = crate::privacy::PrivacyPolicy {
-            blocked: vec!["secrets.yaml".into()],
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["file-1*.rs".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Ask,
-            }],
-            ..Default::default()
-        };
-        crate::privacy::save_privacy_policy(gcx.clone(), policy)
-            .await
-            .unwrap();
-        let candidate = Candidate {
-            id: "parallel".into(),
-            base_oid: String::new(),
-            head_oid: String::new(),
-            content_digest: String::new(),
-            snapshot_scope: String::new(),
-            created_at_ms: 0,
-            repository: source.to_string_lossy().into_owned(),
-            origin: Origin::Imported,
-            policy: CapturePolicy::default(),
-            files: (0..257)
-                .map(|i| CandidateFile {
-                    path: format!("file-{i}.rs"),
-                    base: None,
-                    head: None,
-                    base_mode: None,
-                    head_mode: None,
-                })
-                .collect(),
-        };
-        let worktree: WorktreeMeta = serde_json::from_value(serde_json::json!({
-            "id":"parallel", "kind":"review", "root":temp.path().join("checkout"), "source_workspace_root":source, "repo_root":source,
-            "branch":"review", "base_branch":null, "base_commit":"", "enforce":true
-        })).unwrap();
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let expected = crate::privacy::records::declared_file_records(
-            &gcx,
-            candidate.files.iter().map(|f| source.join(&f.path)),
-        )
-        .unwrap();
-        let actual = derive_origin_labels_with_workers(
-            &app,
-            &candidate,
-            &worktree,
-            candidate
-                .files
-                .iter()
-                .map(|file| source.join(&file.path))
-                .collect(),
-            4,
-            std::time::Instant::now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for ((path, label), record) in actual.iter().zip(&expected) {
-            assert_eq!(
-                path,
-                &worktree.root.join(
-                    std::path::Path::new(&record.path)
-                        .strip_prefix(&source)
-                        .unwrap()
-                )
-            );
-            assert!(matches!(label.zone.as_str(), "guarded" | "normal"));
-            assert_eq!(label.zone, record.zone);
-            assert_eq!(label.origin.as_deref(), Some(record.path.as_str()));
-        }
-        assert!(actual.iter().any(|(_, label)| label.zone == "normal"));
-        assert!(actual.iter().any(|(_, label)| label.zone == "guarded"));
-        let mut denied = candidate.clone();
-        denied.files[0].path = "secrets.yaml".into();
-        denied.files.last_mut().unwrap().path = "secrets.yaml".into();
-        gcx.privacy_policy_load.write().unwrap().error = Some("modern unavailable".into());
-        let error = derive_origin_labels_with_workers(
-            &app,
-            &denied,
-            &worktree,
-            denied
-                .files
-                .iter()
-                .map(|file| source.join(&file.path))
-                .collect(),
-            4,
-            std::time::Instant::now(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "privacy level Blocked");
-        let error = derive_origin_labels_with_workers(
-            &app,
-            &candidate,
-            &worktree,
-            candidate
-                .files
-                .iter()
-                .map(|file| source.join(&file.path))
-                .collect(),
-            4,
-            std::time::Instant::now(),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "privacy policy unavailable");
-    }
-
     pub(crate) async fn review_bound_test_session() -> (
         tempfile::TempDir,
         crate::app_state::AppState,
@@ -1138,122 +836,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn origin_labels_match_records_and_recheck_changed_policy_and_aliases() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("repo");
-        std::fs::create_dir(&source).unwrap();
-        let repo = git2::Repository::init(&source).unwrap();
-        let tree_oid = repo.treebuilder(None).unwrap().write().unwrap();
-        let signature = git2::Signature::now("Test", "test@localhost").unwrap();
-        repo.commit(
-            Some("HEAD"),
-            &signature,
-            &signature,
-            "initial",
-            &repo.find_tree(tree_oid).unwrap(),
-            &[],
-        )
-        .unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            temp.path().join("cache"),
-            temp.path().join("config"),
-        )
-        .await;
-        let source = dunce::canonicalize(source).unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-        let service = WorktreeService::new_async(gcx.cache_dir.clone(), source.clone())
-            .await
-            .unwrap();
-        let worktree = service
-            .create_review_snapshot("labels-root", "labels-review", vec![])
-            .await
-            .unwrap()
-            .worktree
-            .meta;
-        let candidate = Candidate {
-            id: "labels-candidate".into(),
-            base_oid: String::new(),
-            head_oid: String::new(),
-            content_digest: String::new(),
-            snapshot_scope: String::new(),
-            created_at_ms: 0,
-            repository: source.to_string_lossy().into_owned(),
-            origin: Origin::Imported,
-            policy: CapturePolicy::default(),
-            files: (0..64)
-                .map(|index| CandidateFile {
-                    path: format!("file-{index}.rs"),
-                    base: None,
-                    head: None,
-                    base_mode: None,
-                    head_mode: None,
-                })
-                .collect(),
-        };
-        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let session = Arc::new(Mutex::new(ChatSession::new("labels-root".into())));
-        let derived = session.lock().await.derived_privacy_zones.clone();
-        let batch = derive_origin_labels(&app, &candidate, &worktree)
-            .await
-            .unwrap();
-        assert_eq!(batch.len(), candidate.files.len());
-        assert!(
-            derived.read().unwrap().is_empty(),
-            "derivation must not publish labels"
-        );
-        install_origin_labels(&app, &session, &candidate, &worktree)
-            .await
-            .unwrap();
-        let expected = crate::privacy::records::declared_file_records(
-            &gcx,
-            candidate.files.iter().map(|file| source.join(&file.path)),
-        )
-        .unwrap();
-        let derived = session.lock().await.derived_privacy_zones.clone();
-        {
-            let labels = derived.read().unwrap();
-            assert_eq!(labels.len(), candidate.files.len());
-            for file in &candidate.files {
-                let origin = source.join(&file.path);
-                let record = expected
-                    .iter()
-                    .find(|r| PathBuf::from(&r.path) == origin)
-                    .unwrap();
-                let label = labels.get(&worktree.root.join(&file.path)).unwrap();
-                assert_eq!(label.zone, record.zone);
-                assert_eq!(label.origin.as_deref(), Some(record.path.as_str()));
-            }
-        }
-        for blocked in [source.join("file-63.rs"), worktree.root.join("file-63.rs")] {
-            let current = gcx.privacy_settings.read().unwrap().clone();
-            let settings = refact_core::privacy_types::PrivacySettings {
-                loaded_ts: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                privacy_rules: refact_core::privacy_types::FilePrivacySettings {
-                    only_send_to_servers_I_control: current
-                        .privacy_rules
-                        .only_send_to_servers_I_control
-                        .clone(),
-                    blocked: vec![blocked.to_string_lossy().into_owned()],
-                },
-            };
-            *gcx.privacy_settings.write().unwrap() = Arc::new(settings);
-            let before = serde_json::to_value(&*derived.read().unwrap()).unwrap();
-            let error = install_origin_labels(&app, &session, &candidate, &worktree)
-                .await
-                .unwrap_err();
-            assert!(error.contains("Blocked"), "{error}");
-            assert_eq!(
-                serde_json::to_value(&*derived.read().unwrap()).unwrap(),
-                before,
-                "a denied batch must not partially install labels"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn context_activation_update_preserves_old_edits_and_recovers_exact_request() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("repo");
@@ -1331,21 +913,7 @@ pub(crate) mod tests {
             "cancelled caller must have no durable capture side effect"
         );
         abort.store(false, Ordering::Relaxed);
-        let mut source_message = crate::call_validation::ChatMessage::new(
-            "tool".into(),
-            "Actually retrieved source context".into(),
-        );
-        let source_record: refact_privacy::FileRecord = serde_json::from_value(serde_json::json!({
-            "path":source.join("design.md"), "zone":"normal", "attribution":"declared"
-        }))
-        .unwrap();
-        crate::privacy::records::merge_records(&mut source_message, vec![source_record.clone()]);
-        session.lock().await.add_message(source_message);
         let first = set_context(ccx.clone(), request.clone()).await.unwrap();
-        assert!(
-            first.review.privacy.contains(&source_record),
-            "direct capture must retain actual chat source provenance"
-        );
         assert_eq!(
             std::fs::read(first.worktree.root.join("tracked")).unwrap(),
             b"original\n"
@@ -1404,39 +972,20 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let saved_settings = app.gcx.privacy_settings.read().unwrap().clone();
-        let mut blocked = saved_settings.privacy_rules.blocked.clone();
-        blocked.push(source.join("tracked").to_string_lossy().into_owned());
-        *app.gcx.privacy_settings.write().unwrap() =
-            Arc::new(refact_core::privacy_types::PrivacySettings {
-                loaded_ts: saved_settings.loaded_ts,
-                privacy_rules: refact_core::privacy_types::FilePrivacySettings {
-                    blocked,
-                    only_send_to_servers_I_control: saved_settings
-                        .privacy_rules
-                        .only_send_to_servers_I_control
-                        .clone(),
-                },
-            });
-        // A completed old-policy batch is discarded and rebuilt, not admitted.
-        let replacement = super::super::readiness::prepare_readiness(
+        crate::privacy::save_privacy_policy(app.gcx.clone(), crate::privacy::PrivacyPolicy {
+            blocked: vec!["tracked".into()],
+            ..Default::default()
+        }).await.unwrap();
+        // A completed preflight does not authorize admission under old rules.
+        let error = super::super::readiness::prepare_readiness(
             &app,
             "review-context-root",
             "drift-attempt",
         )
         .await
-        .unwrap()
-        .expect("policy drift must redo preflight");
-        assert_ne!(replacement.job_id, receipt.job_id);
-        assert!(super::super::readiness::wait_for_readiness(
-            &app,
-            "review-context-root",
-            &replacement,
-            "drift-attempt"
-        )
-        .await
-        .is_err());
-        *app.gcx.privacy_settings.write().unwrap() = saved_settings;
+        .expect_err("changed filename policy must deny admission");
+        assert!(error.contains("Filename privacy rules"), "{error}");
+        crate::privacy::save_privacy_policy(app.gcx.clone(), crate::privacy::PrivacyPolicy::default()).await.unwrap();
         std::fs::write(
             first.worktree.root.join("tracked"),
             "old investigation edit\n",
@@ -1504,10 +1053,6 @@ pub(crate) mod tests {
             b"updated\n"
         );
         assert_eq!(second.review.candidates.len(), 2);
-        assert!(
-            second.review.privacy.contains(&source_record),
-            "refresh must not erase earlier source provenance"
-        );
         verify_binding_for_chat(&app, "review-context-root")
             .await
             .unwrap();

@@ -98,7 +98,7 @@ fn side(value: Option<&Value>) -> Side {
     parsed(value).unwrap_or(Side::Head)
 }
 
-/// Declares only what this result quotes, plus the review's guarded provenance.
+/// Check only the structured paths this result quotes.
 fn done(target: Option<&Target>, call_id: &str, value: Value, quoted: &[String]) -> Done {
     let mut message = ChatMessage {
         role: "tool".into(),
@@ -122,13 +122,7 @@ fn attach(
         "review".into(),
         json!({"id":review.id,"revision":review.revision,"candidate_id":review.current_candidate_id}),
     );
-    let mut records = crate::privacy::records::declared_file_records(
-        &target.app.gcx,
-        authoring::origin_paths(target, quoted),
-    )?;
-    records.extend(crate::review::service::guarded_records(review));
-    crate::privacy::records::merge_records(message, records);
-    Ok(())
+    authoring::check_paths(target, quoted)
 }
 
 fn saved(target: &Target, review: Review, call_id: &str, value: Value, quoted: &[String]) -> Done {
@@ -342,7 +336,6 @@ impl Tool for ToolReview {
                     })
                     .collect();
                 let (review, value, quoted) = write::tour_page(
-                    &ccx,
                     &target,
                     write::PageInput {
                         id: text(args, "id").unwrap_or_default(),
@@ -359,7 +352,6 @@ impl Tool for ToolReview {
             ReviewToolKind::Finding => {
                 let target = authoring::require(&ccx, member.as_deref()).await?;
                 let (review, value, quoted) = write::finding(
-                    &ccx,
                     &target,
                     write::FindingInput {
                         id: text(args, "id"),
@@ -383,7 +375,6 @@ impl Tool for ToolReview {
             ReviewToolKind::Source => {
                 let target = authoring::require(&ccx, member.as_deref()).await?;
                 let (review, value, quoted) = write::source(
-                    &ccx,
                     &target,
                     write::SourceInput {
                         id: text(args, "id"),
@@ -404,7 +395,6 @@ impl Tool for ToolReview {
                     None => authoring::thread_home(&ccx, &thread).await?,
                 };
                 let (review, value) = write::reply(
-                    &ccx,
                     &target,
                     &thread,
                     text(args, "body").unwrap_or_default(),

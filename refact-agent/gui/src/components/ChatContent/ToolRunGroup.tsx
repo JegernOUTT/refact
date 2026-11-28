@@ -12,10 +12,6 @@ import {
 } from "../../features/Chat/Thread/selectors";
 import type { EventMessage, ToolResult } from "../../services/refact";
 import { normalizeToolName } from "../../utils/toolNameAliases";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../services/refact/privacy";
 import { agentTranscriptStatus } from "../BackgroundAgentCard/backgroundAgentPresentation";
 import { useStoredOpen } from "./useStoredOpen";
 import {
@@ -194,11 +190,6 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
           if (normalizeToolName(call.function.name) === "python") {
             const id = call.id ?? "";
             const result = resultsById.get(id);
-            if (
-              extractPrivacyShellMetadata(result?.extra) !== null ||
-              isPrivacyRefusalContent(result?.content)
-            )
-              return [];
             const { extra } = pythonRunResult(
               owner.jobResultsByToolId,
               id,

@@ -281,7 +281,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             | Command::EventSchema {}
             | Command::SourceControl { .. }
     );
-    let _privacy_records = if metadata_only {
+    if metadata_only {
         super::privacy::preflight_metadata(app, &runtime, &caller).await?
     } else {
         super::privacy::preflight(app, &runtime, &caller).await?
@@ -326,9 +326,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                 .into_iter()
                 .filter(|event| event.data["app_id"].as_str() == Some(&app_id.to_string()))
                 .collect::<Vec<_>>();
-            let mut result = super::protocol::diagnostics(record, sources, views, serial(events)?);
-            result["source_records"] = serial(&_privacy_records)?;
-            return Ok(result);
+            return Ok(super::protocol::diagnostics(record, sources, views, serial(events)?));
         }
         Command::ContextStage {
             view_id,
@@ -766,7 +764,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             runtime.events.emit("view_request",json!({"view_id":view_id,"request_id":request_id,"method":"capture","generation":view.generation,"revision":view.revision}));
             let result = tokio::time::timeout(std::time::Duration::from_secs(20), rx).await;
             runtime.views.lock().await.cancel(request_id);
-            let mut result = result
+            let result = result
                 .map_err(|_| "capture timed out")?
                 .map_err(|_| "capture view disconnected")?;
             if result["status"] == "error" {
@@ -774,9 +772,6 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                     "capture failed: {}",
                     result["error"].as_str().unwrap_or("app error")
                 ));
-            }
-            if let Some(object) = result.as_object_mut() {
-                object.insert("source_records".into(), serial(_privacy_records)?);
             }
             return Ok(result);
         }

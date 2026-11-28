@@ -46,9 +46,24 @@ fn check_current_source_privacy(app: &AppState, snapshot: &HandoffSnapshot) -> R
     for member in &snapshot.stack_member_reviews {
         collect_review_sources(&member.review, &member.object_history, &mut paths)?;
     }
-    let records = crate::privacy::records::declared_file_records(&app.gcx, paths)?;
-    if records.iter().any(|record| record.zone == "blocked") {
-        return Err("Review handoff refused: stored current or historical content references a source blocked by current privacy policy; nothing was exported".into());
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let gcx = &app.gcx;
+    let policy = crate::privacy::filename_filter::policy(gcx)?;
+    let workspaces = gcx.documents_state.workspace_folders.lock()
+        .map_err(|_| "Filename privacy rules could not be loaded")?.clone();
+    let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
+    let roots = crate::privacy::records::privacy_roots_with_workspaces(&workspaces, &mappings);
+    let compiled = policy.compile().map_err(|error| error.to_string())?;
+    for path in paths {
+        crate::privacy::check_builtin_read_privacy(gcx, &path)?;
+        if policy.filename_filter_enabled() {
+            let aliases = crate::privacy::records::record_path_candidates_with_workspaces(gcx, &path, &mappings, &workspaces);
+            if compiled.strictest_zone_for_paths_with_roots(&aliases, &roots).name == "blocked" {
+                return Err("Review handoff refused: a stored source is blocked by current privacy policy; nothing was exported".into());
+            }
+        }
     }
     Ok(())
 }
@@ -126,9 +141,6 @@ fn collect_review_sources(
             HistoricalObject::Thread(t) => {
                 anchors(review, &t.anchors, paths)?;
                 for contribution in &t.contributions {
-                    if let Some(context) = &contribution.context {
-                        paths.extend(context.privacy.iter().map(|r| r.path.clone().into()));
-                    }
                     blocks(review, &contribution.blocks, paths)?;
                 }
                 Ok(())
@@ -142,12 +154,6 @@ fn collect_review_sources(
             }
         }
     }
-    paths.extend(
-        review
-            .privacy
-            .iter()
-            .map(|record| record.path.clone().into()),
-    );
     for step in &review.tour {
         object(review, &HistoricalObject::TourStep(step.clone()), paths)?;
     }
@@ -177,8 +183,6 @@ fn collect_review_sources(
 
 #[derive(Default)]
 struct Redactions {
-    restricted: bool,
-    withheld_bodies: usize,
     private_fields: usize,
     secrets: usize,
 }
@@ -189,52 +193,6 @@ struct Redactions {
 fn sanitize(value: &mut Value, counts: &mut Redactions) {
     match value {
         Value::Object(map) => {
-            let private_contribution = map
-                .get("context")
-                .and_then(|c| c.get("privacy"))
-                .and_then(Value::as_array)
-                .is_some_and(|p| {
-                    p.iter()
-                        .any(|r| r.get("zone").and_then(Value::as_str) == Some("blocked"))
-                });
-            let private_material = map
-                .get("input_digests")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("derived_origin_labels"))
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .is_some_and(|labels| {
-                    labels.as_object().is_some_and(|m| {
-                        m.values()
-                            .any(|v| v.get("zone").and_then(Value::as_str) == Some("blocked"))
-                    })
-                });
-            if counts.restricted {
-                for key in ["body", "html", "title", "summary", "purpose", "description"] {
-                    if map.contains_key(key) {
-                        map.insert(
-                            key.into(),
-                            Value::String("[withheld: retained privacy provenance]".into()),
-                        );
-                        counts.withheld_bodies += 1;
-                    }
-                }
-                if map.remove("blocks").is_some() {
-                    counts.withheld_bodies += 1;
-                }
-            }
-            if private_contribution {
-                map.remove("blocks");
-                map.insert("body".into(), Value::String("[withheld: retained privacy provenance; no destination authorization asserted]".into()));
-                counts.withheld_bodies += 1;
-            }
-            if private_material {
-                map.insert(
-                    "description".into(),
-                    Value::String("[withheld: retained private material provenance]".into()),
-                );
-                counts.withheld_bodies += 1;
-            }
             for key in ["privacy", "environment", "context_before", "context_after"] {
                 if map.remove(key).is_some() {
                     counts.private_fields += 1;
@@ -400,7 +358,6 @@ fn review_sections(
     review: &Review,
     counts: &mut Redactions,
 ) -> Result<(), String> {
-    counts.restricted = review.privacy.iter().any(|r| r.zone == "blocked");
     // Explicit projection: adding an unreviewed field to Review cannot silently
     // expose that field. Nested typed payloads pass through the boundary above.
     section(
@@ -513,7 +470,6 @@ pub fn format_snapshot(snapshot: &HandoffSnapshot) -> Result<HandoffExport, Stri
         &mut out,
         "Disclosure accounting",
         &serde_json::json!({
-            "withheld_text_payloads": counts.withheld_bodies,
             "excluded_private_or_non_digest_metadata_fields": counts.private_fields,
             "strings_with_known_secret_shapes_redacted": counts.secrets,
             "note":"Counts include repeated current/historical occurrences. Withheld text retains identity and context. No silent truncation."

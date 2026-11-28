@@ -32,7 +32,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use refact_privacy::{FileRecord, PrivacyAuditError, PrivacyAudited};
 use refact_work_core::{
     default_store_path, CausalCause, CausalEventRecord, CausalKind, CoordinationStore,
     ProjectAccess, ProjectKey, StoreError, WorkKey,
@@ -439,50 +438,15 @@ pub async fn record_question(app: &AppState, asker_chat_id: &str, question_id: &
     record(app, event).await;
 }
 
-struct CausalAudit {
-    records: Vec<(usize, FileRecord)>,
-}
-
-impl PrivacyAudited for CausalAudit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        Ok(self.records.clone())
-    }
-}
-
 /// Destination-model filtering, applied before any trace row reaches a model.
 /// An event naming a path the policy will not send to this model is dropped
-/// whole, and an unusable policy or an unknown model clears nothing.
+/// whole, and an unusable policy cannot clear named paths.
 pub fn clear_for_model(
     gcx: &Arc<GlobalContext>,
     model: Option<&BaseModelRecord>,
     events: Vec<CausalEventRecord>,
 ) -> Result<Vec<CausalEventRecord>, WorkError> {
-    let Some(model) = model.filter(|model| !model.id.trim().is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let before = super::privacy_guard::policy_key(gcx, model)?;
-    let visible: Vec<CausalEventRecord> = events
-        .into_iter()
-        .filter(|event| {
-            let paths = event.paths.iter().map(PathBuf::from);
-            let Ok(file_records) = crate::privacy::records::declared_file_records(gcx, paths)
-            else {
-                return false;
-            };
-            crate::privacy::destinations::clear_for_model(
-                gcx,
-                CausalAudit {
-                    records: file_records.into_iter().enumerate().collect(),
-                },
-                model,
-            )
-            .is_ok()
-        })
-        .collect();
-    if super::privacy_guard::policy_key(gcx, model)? != before {
-        return Err(WorkError::policy_unavailable());
-    }
-    Ok(visible)
+    super::privacy_guard::filter_paths(gcx, model, events, |event| event.paths.iter().map(PathBuf::from).collect::<Vec<_>>())
 }
 
 /// The trace of one event, filtered for the model that is about to read it.
@@ -500,7 +464,7 @@ pub fn trace_for_model(
 mod tests {
     use super::*;
 
-    use refact_privacy::{PrivacyPolicy, ShellBehavior, Zone};
+    use refact_privacy::{PrivacyPolicy, Zone};
 
     fn project() -> ProjectKey {
         ProjectKey::new("project")
@@ -644,7 +608,6 @@ mod tests {
                 name: "guarded".into(),
                 patterns: vec![guarded.to_string_lossy().into_owned()],
                 send_to: vec!["trusted".into()],
-                on_shell_read: ShellBehavior::Withhold,
             }],
             ..Default::default()
         });
@@ -681,8 +644,8 @@ mod tests {
         );
         assert_eq!(trace.gaps, vec!["evidence:secret".to_string()]);
         assert!(
-            clear_for_model(&gcx, None, events).unwrap().is_empty(),
-            "an unknown destination clears nothing"
+            clear_for_model(&gcx, None, events).unwrap().len() == 1,
+            "pathless events do not require a known destination"
         );
     }
 }

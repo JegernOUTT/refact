@@ -53,11 +53,6 @@ import {
 } from "../../../services/refact/chatCommands";
 import { formatBytes } from "../../../features/Performance/performanceFormatters";
 import { Button, IconButton } from "../../ui";
-import { PrivacyToolResult } from "../../../features/Privacy/PrivacyToolResult";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../../services/refact/privacy";
 import { useDeferredToolOutput } from "../useDeferredChatMessages";
 import {
   TranscriptFacts,
@@ -157,13 +152,7 @@ export function PythonTool({
   );
   const compact = suppliedResult ?? activity.result;
   const deferred = useDeferredToolOutput(chatId, compact, open);
-  const privateResult =
-    deferred.result &&
-    (extractPrivacyShellMetadata(deferred.result.extra) !== null ||
-      isPrivacyRefusalContent(deferred.result.content))
-      ? deferred.result
-      : undefined;
-  const result = privateResult ? compact : deferred.result ?? compact;
+  const result = deferred.result ?? compact;
   const pendingDetail = deferred.enabled && !deferred.result;
   const { extra, rawContent } = useMemo(
     () => pythonRunResult(jobs, toolCallId, result),
@@ -433,13 +422,7 @@ export function PythonTool({
       }
       sectionLabels={HIDDEN_LABELS}
       output={
-        privateResult ? (
-          <PrivacyToolResult
-            threadId={chatId}
-            toolCallId={toolCallId}
-            result={privateResult}
-          />
-        ) : pendingDetail ? (
+        pendingDetail ? (
           deferred.error ? (
             <>
               <div role="alert">{deferred.error}</div>
@@ -473,7 +456,7 @@ export function PythonTool({
         )
       }
       actions={
-        expanded && !pendingDetail && !privateResult ? (
+        expanded && !pendingDetail ? (
           <ScriptActions
             code={code}
             codeCut={codeCut}
@@ -483,7 +466,7 @@ export function PythonTool({
         ) : null
       }
       raw={
-        expanded && !pendingDetail && !privateResult
+        expanded && !pendingDetail
           ? rawBlocks(toolCall.function.arguments, rawContent)
           : undefined
       }

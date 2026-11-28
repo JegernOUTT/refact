@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use refact_privacy::{FileRecord, PrivacyAuditError, PrivacyAudited};
 use refact_work_core::store::records::{AccessKind, ActivityObservationRecord};
 use refact_work_core::{CoordinationStore, ProjectAccess, ProjectKey, RuntimeKind, StoreError, WorkKey};
 
@@ -405,49 +404,16 @@ pub async fn entries_for_files(file_keys: &[String]) -> Vec<ProvenanceEntry> {
     entries
 }
 
-struct ProvenanceAudit {
-    records: Vec<(usize, FileRecord)>,
-}
-
-impl PrivacyAudited for ProvenanceAudit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        Ok(self.records.clone())
-    }
-}
-
 /// Destination-model filtering, applied before provenance reaches a model.
 /// An entry whose path the policy will not send to this model is dropped, and
-/// an unusable policy or an unknown model clears nothing.
+/// an unusable policy cannot clear named paths.
 pub fn clear_for_model(
     gcx: &Arc<GlobalContext>,
     model: Option<&BaseModelRecord>,
     entries: Vec<ProvenanceEntry>,
 ) -> Result<Vec<ProvenanceEntry>, WorkError> {
-    let Some(model) = model.filter(|model| !model.id.trim().is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let before = super::privacy_guard::policy_key(gcx, model)?;
-    let visible: Vec<ProvenanceEntry> = entries
-        .into_iter()
-        .filter(|entry| {
-            let paths = std::iter::once(PathBuf::from(&entry.path));
-            let Ok(records) = crate::privacy::records::declared_file_records(gcx, paths) else {
-                return false;
-            };
-            crate::privacy::destinations::clear_for_model(
-                gcx,
-                ProvenanceAudit {
-                    records: records.into_iter().enumerate().collect(),
-                },
-                model,
-            )
-            .is_ok()
-        })
-        .collect();
-    if super::privacy_guard::policy_key(gcx, model)? != before {
-        return Err(WorkError::policy_unavailable());
-    }
-    Ok(visible)
+    let Some(model) = model else { return Ok(Vec::new()) };
+    super::privacy_guard::filter_paths(gcx, Some(model), entries, |entry| std::iter::once(PathBuf::from(&entry.path)))
 }
 
 async fn wait_for_shutdown(shutdown: Arc<AtomicBool>) {
@@ -636,7 +602,6 @@ mod tests {
                 name: "guarded".into(),
                 patterns: vec![guarded.to_string_lossy().into_owned()],
                 send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
             }],
             ..Default::default()
         });

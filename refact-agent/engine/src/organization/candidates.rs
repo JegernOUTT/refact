@@ -49,8 +49,25 @@ pub struct ReviewRequest {
 fn schema(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS organization_scan(principal TEXT PRIMARY KEY, after_key TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS organization_reviewed(item TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS organization_issued(principal TEXT NOT NULL,item TEXT NOT NULL,fingerprint TEXT NOT NULL,source TEXT NOT NULL,records TEXT NOT NULL,policy TEXT NOT NULL,PRIMARY KEY(principal,item));
+        CREATE TABLE IF NOT EXISTS organization_issued(principal TEXT NOT NULL,item TEXT NOT NULL,fingerprint TEXT NOT NULL,source TEXT NOT NULL,policy TEXT NOT NULL,PRIMARY KEY(principal,item));
         CREATE TABLE IF NOT EXISTS organization_review_requests(id TEXT PRIMARY KEY,payload TEXT NOT NULL,response TEXT NOT NULL);")?;
+    let legacy_column: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('organization_issued') WHERE name='records')",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_column {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let legacy_column: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('organization_issued') WHERE name='records')",
+            [],
+            |row| row.get(0),
+        )?;
+        if legacy_column {
+            tx.execute_batch("ALTER TABLE organization_issued DROP COLUMN records")?;
+        }
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -144,7 +161,7 @@ pub async fn list_candidates(
             reviewed.insert(candidate.item.key());
             continue;
         }
-        tx.execute("INSERT INTO organization_issued VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(principal,item) DO UPDATE SET fingerprint=excluded.fingerprint,source=excluded.source,records=excluded.records,policy=excluded.policy", params![write_principal,candidate.item.key(),candidate.fingerprint,serde_json::to_string(&source)?,serde_json::to_string(&candidate.source_records)?,policy])?;
+        tx.execute("INSERT INTO organization_issued VALUES(?1,?2,?3,?4,?5) ON CONFLICT(principal,item) DO UPDATE SET fingerprint=excluded.fingerprint,source=excluded.source,policy=excluded.policy", params![write_principal,candidate.item.key(),candidate.fingerprint,serde_json::to_string(&source)?,policy])?;
     }
     if let Some(next) = &write_next {
         // This is an attempted-key checkpoint, never a reviewed/coverage mark.
@@ -163,31 +180,6 @@ pub async fn list_candidates(
         next_cursor: next,
         partial: true,
     })
-}
-
-fn bounded_records(records: &mut Vec<refact_privacy::FileRecord>) -> Result<(), Error> {
-    let mut seen = HashSet::new();
-    records.retain(|record| seen.insert(record.clone()));
-    records.sort_by_key(|record| {
-        (
-            record.path.clone(),
-            record.zone.clone(),
-            format!("{:?}", record.attribution),
-        )
-    });
-    let bytes = records
-        .iter()
-        .try_fold(0usize, |total, record| {
-            total
-                .checked_add(record.path.len())
-                .and_then(|value| value.checked_add(record.zone.len()))
-                .and_then(|value| value.checked_add(64))
-        })
-        .ok_or_else(Error::denied)?;
-    if bytes > 128 * 1024 || serde_json::to_vec(records)?.len() > 128 * 1024 {
-        return Err(Error::denied());
-    }
-    Ok(())
 }
 
 fn validate_request(request: &ReviewRequest) -> Result<(), Error> {
@@ -228,24 +220,14 @@ pub async fn commit_review(
     caller: &WorkCaller,
     request: ReviewRequest,
 ) -> Result<ApplyResponse, Error> {
-    commit_review_with_context(app, caller, request, Vec::new()).await
-}
-
-pub(crate) async fn commit_review_with_context(
-    app: &AppState,
-    caller: &WorkCaller,
-    request: ReviewRequest,
-    mut context_records: Vec<refact_privacy::FileRecord>,
-) -> Result<ApplyResponse, Error> {
     let normalized = super::service::project_caller(app, caller).await?;
     let caller = &normalized;
     validate_request(&request)?;
-    bounded_records(&mut context_records)?;
     let model = caller.model.clone().ok_or_else(Error::denied)?;
     let policy = crate::coordination::privacy_guard::policy_key(&app.gcx, &model)
         .map_err(|_| Error::denied())?;
     let payload =
-        serde_json::to_string(&(&caller.principal, &model.id, &request, &context_records))?;
+        serde_json::to_string(&(&caller.principal, &model.id, &request))?;
     let read_root = caller.source_root.clone();
     let read_principal = caller.principal.clone();
     let read_request = request.clone();
@@ -279,7 +261,6 @@ pub(crate) async fn commit_review_with_context(
     if let Some(response) = replayed {
         return Ok(response);
     }
-    let mut records = context_records;
     let root = caller.source_root.clone();
     let principal = caller.principal.clone();
     let gcx = app.gcx.clone();
@@ -296,26 +277,8 @@ pub(crate) async fn commit_review_with_context(
             let stamp = sources::source_stamp(source)?;
             let fresh = sources::project(&gcx, &root, source, &model)?;
             if fresh.fingerprint != outcome.fingerprint || !sources::source_unchanged(source, &stamp) { return Err(Error::conflict("source changed before review commit")); }
-            records.extend(fresh.source_records);
             stamps.insert(outcome.item.key(), stamp);
         }
-        bounded_records(&mut records)?;
-        let paths = records.iter().map(|record| {
-            let path = std::path::PathBuf::from(&record.path);
-            if path.is_absolute() { path } else { root.join(path) }
-        });
-        let refreshed = crate::privacy::records::declared_file_records(&gcx, paths)
-            .map_err(|_| Error::denied())?;
-        records.extend(refreshed);
-        bounded_records(&mut records)?;
-        struct Audit(Vec<refact_privacy::FileRecord>);
-        impl refact_privacy::PrivacyAudited for Audit {
-            fn privacy_records(&self) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-                Ok(self.0.iter().cloned().enumerate().collect())
-            }
-        }
-        crate::privacy::destinations::clear_for_model(&gcx, Audit(records.clone()), &model)
-            .map_err(|_| Error::denied())?;
         ensure_active(&cancellation, &gcx.shutdown_flag)?;
         let tx = store.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(response) = replay(&tx, &request.request_id, &payload)? { return Ok(response); }
@@ -340,7 +303,6 @@ pub(crate) async fn commit_review_with_context(
                 tx.execute("INSERT INTO organization_reviewed VALUES(?1,?2) ON CONFLICT(item) DO UPDATE SET fingerprint=excluded.fingerprint", params![outcome.item.key(),outcome.fingerprint])?;
             }
         }
-        store::merge_provenance(&tx, &records)?;
         let revision = request.expected_revision.checked_add(1).filter(|v| *v <= i64::MAX as u64).ok_or_else(|| Error::conflict("revision exhausted"))?;
         let response = ApplyResponse { revision, results };
         tx.execute("UPDATE meta SET revision=?1 WHERE id=1", [revision])?;
@@ -372,8 +334,16 @@ fn replay(conn: &Connection, id: &str, payload: &str) -> Result<Option<ApplyResp
         )
         .optional()?;
     match saved {
-        Some((old, response)) if old == payload => Ok(Some(serde_json::from_str(&response)?)),
-        Some(_) => Err(Error::conflict("review request id reused")),
+        Some((old, response)) => {
+            if old != payload {
+                let old_fields: Vec<serde_json::Value> = serde_json::from_str(&old)?;
+                let request_fields: Vec<serde_json::Value> = serde_json::from_str(payload)?;
+                if old_fields.len() != 4 || old_fields[..3] != request_fields {
+                    return Err(Error::conflict("review request id reused"));
+                }
+            }
+            Ok(Some(serde_json::from_str(&response)?))
+        }
         None => Ok(None),
     }
 }
@@ -544,48 +514,9 @@ mod tests {
         assert!(a.topic_id.is_some());
         assert_eq!(a.tag_ids.len(), 1);
         assert_eq!(reviewed(dir.path()), 1);
-        assert!(!store::provenance(&store.conn).unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn derived_taxonomy_keeps_additional_model_context_provenance() {
-        let (dir, app, caller) = fixture(1).await;
-        let guarded = dir.path().join("private-context.txt");
-        std::fs::write(&guarded, "guarded context").unwrap();
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "guarded".into(),
-                    patterns: vec![guarded.to_string_lossy().into_owned()],
-                    send_to: vec!["trusted".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            });
-        let records = crate::privacy::records::declared_file_records(&app.gcx, [guarded]).unwrap();
-        let page = list_candidates(&app, &caller, 1).await.unwrap();
-        let mut assign = request(&page, ReviewDecision::Assign, "context-derived");
-        assign.outcomes[0].topic_name = Some("Derived from model context".into());
-        commit_review_with_context(&app, &caller, assign, records.clone())
-            .await
-            .unwrap();
-        assert!(store::provenance(&Store::open(dir.path()).unwrap().conn)
-            .unwrap()
-            .iter()
-            .any(|record| records.contains(record)));
-        let other = WorkCaller {
-            model: Some(BaseModelRecord {
-                id: "other/model".into(),
-                ..Default::default()
-            }),
-            ..caller
-        };
-        assert!(
-            super::super::service::taxonomy(&app, &other, TaxonomyKind::Topics, 200, None)
-                .await
-                .is_err()
-        );
-    }
+
 }
 
 pub fn status(caller: &WorkCaller) -> Result<serde_json::Value, Error> {

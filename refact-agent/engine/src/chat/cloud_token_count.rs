@@ -1,6 +1,6 @@
 use super::handlers::instant_settings::{ProviderScope, SETTINGS_DISPATCH_REFUSED};
 use super::perf_diagnostics;
-use super::stream_core::{published_provider, revalidate_filename_policy, CountHandoff, FilenameAudit, LlmStreamError, PublishedProvider, ABORT_ERROR_MESSAGE};
+use super::stream_core::{published_provider, CountHandoff, LlmStreamError, PublishedProvider, ABORT_ERROR_MESSAGE};
 use super::types::ChatSession;
 use std::sync::{
     Arc,
@@ -74,7 +74,6 @@ pub(super) fn spawn_input_token_count_task(
     chat_id: Option<String>,
     admission: Option<ScopedCount>,
     abort: Arc<AtomicBool>,
-    filename_policy: Option<FilenameAudit>,
 ) -> Option<JoinHandle<Option<CloudInputTokenCount>>> {
     let cloud_tokenizer_kind = cloud_tokenizer_kind(&model_rec.tokenizer)?;
     if admission.is_some()
@@ -101,7 +100,7 @@ pub(super) fn spawn_input_token_count_task(
         }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, filename_policy, published).await
+                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, published).await
             }
         };
         if let Some(started_at) = started_at {
@@ -364,7 +363,6 @@ async fn try_count_input_tokens(
     model_rec: &BaseModelRecord,
     scoped: Option<(ProviderScope, CountHandoff)>,
     abort: &AtomicBool,
-    filename_policy: Option<FilenameAudit>,
     published: Option<PublishedProvider>,
 ) -> Option<CloudInputTokenCount> {
     let provider = model_rec.id.split('/').next().unwrap_or_default();
@@ -420,8 +418,6 @@ async fn try_count_input_tokens(
         }
         if let (Some(handoff), Some(session)) = (&handoff, session) {
             handoff.verify(session, providers)?;
-        } else if let Some((mut audited_policy, _)) = filename_policy {
-            revalidate_filename_policy(gcx, &mut audited_policy, &req.messages, &model_rec.id, None)?;
         } else {
             filename_filter::check_messages(gcx, &req.messages, &model_rec.id)?;
         }
@@ -576,7 +572,6 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
-            None,
         )
         .unwrap();
 

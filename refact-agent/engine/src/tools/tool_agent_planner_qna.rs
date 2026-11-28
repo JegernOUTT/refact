@@ -256,9 +256,6 @@ fn validate_reply_envelope(
         "[Planner REPLY to {question_id}] {}",
         receipt.answer
     ));
-    let records = refact_privacy::records_from_messages(&envelope.messages)
-        .map_err(|_| "Reply privacy provenance invalid")?;
-    let settings = crate::file_activity::settings();
     let mut actual = envelope
         .messages
         .first()
@@ -307,14 +304,8 @@ fn validate_reply_envelope(
         || serde_json::to_value(actual).map_err(|error| error.to_string())?
             != serde_json::to_value(expected).map_err(|error| error.to_string())?
         || envelope_hash(envelope)? != receipt.envelope_hash
-        || records.len() > settings.max_work_provenance_records
-        || crate::coordination::bounds::serialized_size(
-            &records,
-            settings.max_work_provenance_bytes,
-        )
-        .is_none()
     {
-        return Err("Reply envelope/provenance does not match its canonical receipt; inspect instead of replaying".into());
+        return Err("Reply envelope does not match its canonical receipt; inspect instead of replaying".into());
     }
     Ok(())
 }
@@ -538,11 +529,11 @@ pub(crate) async fn accept_reply_delivery<T>(
 }
 
 pub(crate) fn validate_reply_session(
-    gcx: &Arc<GlobalContext>,
+    _gcx: &Arc<GlobalContext>,
     session: &crate::chat::types::ChatSession,
     attempt: &ReplyAttempt,
     planner_chat_id: &str,
-    delivery: &PendingDelivery,
+    _delivery: &PendingDelivery,
 ) -> Result<(), String> {
     let permit = REPLY_DISPATCH
         .try_with(Clone::clone)
@@ -557,22 +548,6 @@ pub(crate) fn validate_reply_session(
         })
     {
         return Err("Reply recipient session identity changed; nothing was accepted".into());
-    }
-    let model = crate::caps::BaseModelRecord {
-        id: session.thread.model.clone(),
-        ..Default::default()
-    };
-    let before = crate::coordination::privacy_guard::policy_key(gcx, &model)
-        .map_err(|_| "Reply privacy policy unavailable")?;
-    let records = refact_privacy::records_from_messages(&delivery.messages)
-        .map_err(|_| "Reply privacy provenance unavailable")?;
-    crate::privacy::destinations::clear_for_model(gcx, ReplyAudit(records), &model)
-        .map_err(|_| "Reply privacy refused; nothing was accepted")?;
-    if crate::coordination::privacy_guard::policy_key(gcx, &model)
-        .map_err(|_| "Reply privacy policy unavailable")?
-        != before
-    {
-        return Err("Reply privacy changed; nothing was accepted".into());
     }
     Ok(())
 }
@@ -609,18 +584,7 @@ fn validate_reply_question(
     }
 }
 
-struct ReplyAudit(Vec<(usize, refact_privacy::FileRecord)>);
-
-impl refact_privacy::PrivacyAudited for ReplyAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        Ok(self.0.clone())
-    }
-}
-
 async fn validate_reply_destination(
-    gcx: &Arc<GlobalContext>,
     facade: &Arc<dyn refact_runtime_api::ChatSessionFacade>,
     task_id: &str,
     card_id: &str,
@@ -643,22 +607,6 @@ async fn validate_reply_destination(
         || meta.agent_id != receipt.attempt.assignee
     {
         return Err("Reply recipient assignment changed; nothing was delivered".into());
-    }
-    let model = crate::caps::BaseModelRecord {
-        id: snapshot.thread.model,
-        ..Default::default()
-    };
-    let before = crate::coordination::privacy_guard::policy_key(gcx, &model)
-        .map_err(|_| "Reply privacy policy unavailable")?;
-    let records = refact_privacy::records_from_messages(&receipt.envelope.messages)
-        .map_err(|_| "Reply privacy provenance unavailable")?;
-    crate::privacy::destinations::clear_for_model(gcx, ReplyAudit(records), &model)
-        .map_err(|_| "Reply privacy refused; nothing was delivered")?;
-    if crate::coordination::privacy_guard::policy_key(gcx, &model)
-        .map_err(|_| "Reply privacy policy unavailable")?
-        != before
-    {
-        return Err("Reply privacy changed; retry after refreshing authority".into());
     }
     Ok(())
 }
@@ -1322,26 +1270,10 @@ impl Tool for ToolPlannerReply {
             "planner_reply",
             true,
         );
-        crate::privacy::records::merge_message_records(
-            &mut envelope.messages[0],
-            &ccx.lock().await.messages,
-        )
-        .map_err(|_| "Reply privacy provenance unavailable")?;
         envelope.ensure_ttl_secs(
             envelope.enqueued_at_ms,
             crate::file_activity::settings().delivery_default_ttl_secs,
         );
-        let settings = crate::file_activity::settings();
-        let records = refact_privacy::records_from_messages(&envelope.messages)
-            .map_err(|_| "Reply privacy provenance unavailable")?;
-        if records.len() > settings.max_work_provenance_records
-            || serde_json::to_vec(&records)
-                .map_err(|error| error.to_string())?
-                .len()
-                > settings.max_work_provenance_bytes
-        {
-            return Err("Reply privacy provenance exceeds the metadata limit".into());
-        }
         let reservation = Uuid::new_v4().to_string();
         let answer_input_hash = crate::file_activity::digest_of(&required_string(args, "answer")?);
         let (_, (recorded, canonical, mut receipt)) = storage::update_board_atomic_with_owner_guard(
@@ -1395,7 +1327,7 @@ impl Tool for ToolPlannerReply {
                     version: 1, task_id: task_id.clone(), card_id: card_id.clone(), question_id: question_id.clone(),
                     action_id: reservation.clone(), answered_at: Utc::now().to_rfc3339(), answer: answer.clone(),
                     envelope_hash: envelope_hash(&envelope)?, push: planner_delivery::push_mode_label(push).into(),
-                    ttl_secs: settings.delivery_default_ttl_secs,
+                    ttl_secs: crate::file_activity::settings().delivery_default_ttl_secs,
                     attempt: attempt.clone(), envelope: envelope.clone(), planner_chat_id: planner_chat_id.clone(),
                     answer_input_hash: answer_input_hash.clone(),
                     state: if attempt.chat_id.is_some() { ReplyDeliveryState::Unknown } else { ReplyDeliveryState::Recorded },
@@ -1465,7 +1397,7 @@ impl Tool for ToolPlannerReply {
                             receipt.envelope.clone(),
                             async {
                                 validate_reply_destination(
-                                    &gcx, &facade, &task_id, &card_id, &receipt,
+                                    &facade, &task_id, &card_id, &receipt,
                                 )
                                 .await?;
                                 storage::update_board_atomic_with_owner_guard(

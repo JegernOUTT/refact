@@ -241,7 +241,6 @@ async fn related_memory_references(
     gcx: Arc<crate::global_context::GlobalContext>,
     cards: Vec<KnowledgeCard>,
     model: &str,
-    record_paths: &mut BTreeSet<PathBuf>,
     roots: &[PathBuf],
     execution_scope: Option<&ExecutionScope>,
     abort_flag: &Arc<AtomicBool>,
@@ -287,7 +286,6 @@ async fn related_memory_references(
         reference.label = Some(card.title);
         reference.status = Some("related_memory".to_string());
         reference.source = Some("search_symbol_definition".to_string());
-        record_paths.extend([card.file_path, path.to_path_buf()]);
         references.push(reference);
     }
     references
@@ -311,7 +309,6 @@ async fn symbol_def_via_codegraph(
     let mut all_notices: Vec<String> = Vec::new();
     let roots = workspace_roots(&gcx, execution_scope);
     let mut references = NativeReferences::new();
-    let mut record_paths = BTreeSet::new();
 
     for symbol in symbols {
         if abort_flag.load(Ordering::SeqCst) {
@@ -327,10 +324,6 @@ async fn symbol_def_via_codegraph(
             output.not_found.push(symbol.clone());
             references.add_symbol(symbol, "not_found", "search_symbol_definition");
             corrections = true;
-            if crate::privacy::filename_filter::is_enabled(&gcx) {
-                all_messages.push(format!("For symbol `{symbol}`: no definitions found."));
-                continue;
-            }
             let fuzzy = service
                 .definition_paths_fuzzy(symbol, 20)
                 .await
@@ -392,7 +385,6 @@ async fn symbol_def_via_codegraph(
                     truncated = true;
                     break;
                 }
-                record_paths.extend([PathBuf::from(&res.cpath), path]);
                 visible_defs.push(res.clone());
                 output.definitions.push(SymbolDefinition {
                     symbol: symbol.clone(),
@@ -450,11 +442,7 @@ async fn symbol_def_via_codegraph(
             all_messages.push("⚠️ Aborted before type hierarchy was computed.".to_string());
             break;
         }
-        let hierarchy_sections = if crate::privacy::filename_filter::is_enabled(&gcx) {
-            Vec::new()
-        } else {
-            type_hierarchy_sections(&service, &visible_defs, &abort_flag).await?
-        };
+        let hierarchy_sections = type_hierarchy_sections(&service, &visible_defs, &abort_flag).await?;
         if !hierarchy_sections.is_empty() {
             tool_message.push_str("Inheritance:\n");
             tool_message.push_str(&hierarchy_sections.join("\n\n"));
@@ -490,7 +478,6 @@ async fn symbol_def_via_codegraph(
             gcx.clone(),
             related_memories,
             model,
-            &mut record_paths,
             &roots,
             execution_scope,
             &abort_flag,
@@ -521,8 +508,6 @@ async fn symbol_def_via_codegraph(
         serde_json::to_value(output).unwrap(),
     );
     references.attach(&mut tool_message);
-    let records = crate::privacy::records::declared_file_records(&gcx, record_paths)?;
-    crate::privacy::records::merge_records(&mut tool_message, records);
     all_context_files.push(ContextEnum::ChatMessage(tool_message));
 
     Ok((corrections, all_context_files))

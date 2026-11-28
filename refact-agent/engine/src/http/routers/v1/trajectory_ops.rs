@@ -1793,50 +1793,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mode_transition_keeps_the_new_chat_when_the_python_ledger_is_empty() {
-        use crate::python_tool::workspace::PythonWorkspace;
-
-        let dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            dir.path().join("config"),
-        )
-        .await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
-        let app = AppState::from_gcx(gcx.clone()).await;
-        let source = PythonWorkspace::for_chat(&app, "source-chat").await.unwrap();
-        source.ensure_dirs().await.unwrap();
-        tokio::fs::write(source.dir().join("privacy_ledger.json"), b"")
-            .await
-            .unwrap();
-        tokio::fs::write(source.artifacts_dir().join("source.txt"), b"do not copy")
-            .await
-            .unwrap();
-        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(
-            "source-chat".into(),
-        )));
-        let version = session.lock().await.trajectory_version;
-        let mut snapshot = transition_identity_snapshot("mode_transition");
-        snapshot.mode = "agent".into();
-        let new_chat_id = snapshot.chat_id.clone();
-        let transfer =
-            transfer_goal_ownership(&[], None, &[], "source-chat", &new_chat_id, "agent", 1);
-        let warning =
-            commit_transition_snapshot(gcx.clone(), session, version, snapshot, &transfer, None)
-                .await
-                .unwrap()
-                .expect("the workspace skip must not be silent");
-        assert!(warning.contains("privacy ledger"), "{warning}");
-        let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, &new_chat_id)
-            .await
-            .unwrap();
-        assert_eq!(saved.thread.parent_id.as_deref(), Some("source-chat"));
-        assert_eq!(saved.messages[0].content.content_text_only(), "hello");
-        let destination = PythonWorkspace::for_chat(&app, &new_chat_id).await.unwrap();
-        assert!(!destination.artifacts_dir().join("source.txt").exists());
-    }
-
-    #[tokio::test]
     async fn failed_destination_persistence_leaves_source_goal_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(

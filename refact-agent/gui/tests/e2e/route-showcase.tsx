@@ -100,14 +100,7 @@ import type {
 } from "../../src/services/refact";
 import type { ConfigItem } from "../../src/services/refact/customization";
 import type { ExtRegistryResponse } from "../../src/services/refact/extensions";
-import type {
-  PrivacyFileRecord,
-  PrivacyInspectResponse,
-  PrivacyPolicyResponse,
-  PrivacyStatusResponse,
-} from "../../src/services/refact/privacy";
-import { BlockCard } from "../../src/features/Privacy/BlockCard";
-import { WithheldOutputCard } from "../../src/features/Privacy/WithheldOutputCard";
+import type { PrivacyPolicyResponse } from "../../src/services/refact/privacy";
 import {
   selectedWorktree,
   worktreeFileContent,
@@ -2012,12 +2005,6 @@ const cronTasks = [
   },
 ];
 
-const privacyFile: PrivacyFileRecord = {
-  path: ".env",
-  zone: "secrets",
-  attribution: "observed",
-};
-
 const privacyPolicyResponse: PrivacyPolicyResponse = {
   policy: {
     blocked: ["*.blocked"],
@@ -2026,16 +2013,13 @@ const privacyPolicyResponse: PrivacyPolicyResponse = {
         name: "secrets",
         patterns: [".env*"],
         send_to: ["trusted"],
-        on_shell_read: "withhold",
       },
       {
         name: "normal",
         patterns: ["**"],
         send_to: ["*"],
-        on_shell_read: "ask",
       },
     ],
-    subagents: { report_declassifies: true },
     tool_access: { providers: {} },
   },
   destinations: [
@@ -2053,29 +2037,6 @@ const privacyPolicyResponse: PrivacyPolicyResponse = {
   match_counts: { secrets: 2, normal: 7 },
   error: null,
   source_paths: ["/workspace/refact/.refact/privacy.yaml"],
-};
-
-const privacyStatusResponse: PrivacyStatusResponse = {
-  platform: "linux",
-  observation: {
-    platform_supported: true,
-    runtime_available: false,
-    last_error: "PTRACE_TRACEME is unavailable",
-  },
-  config_error: null,
-};
-
-const privacyInspectResponse: PrivacyInspectResponse = {
-  chat_id: chatId,
-  destination: {
-    id: "untrusted",
-    kind: "provider",
-    display_name: "untrusted/model",
-  },
-  sendable: false,
-  records: [privacyFile],
-  blocked: [{ record_index: 0, record: privacyFile }],
-  refusal: "destination untrusted cannot receive message 0 path .env",
 };
 
 function jsonResponse(data: unknown) {
@@ -2402,7 +2363,10 @@ function publishShowcaseKey(key: TopicKey) {
       });
       return;
     case "settings.privacy-status":
-      sendShowcaseProjection(key, "snapshot", privacyStatusResponse);
+      sendShowcaseProjection(key, "snapshot", {
+        platform: "linux",
+        config_error: null,
+      });
       return;
     case "chat.activity":
       sendShowcaseProjection(key, "snapshot", {
@@ -2572,7 +2536,6 @@ function publishShowcaseKey(key: TopicKey) {
 const nativeFetch = window.fetch.bind(window);
 const showcaseCommandLog: unknown[] = [];
 const showcaseClipboardWrites: string[] = [];
-const showcasePrivacyActions: string[] = [];
 type ShowcaseRequest = {
   path: string;
   method: string;
@@ -2589,9 +2552,6 @@ let privacyPolicy = privacyPolicyResponse.policy;
 (
   window as unknown as { __routeShowcaseRequests: ShowcaseRequest[] }
 ).__routeShowcaseRequests = showcaseRequests;
-(
-  window as unknown as { __routeShowcasePrivacyActions: string[] }
-).__routeShowcasePrivacyActions = showcasePrivacyActions;
 Object.defineProperty(window.navigator, "clipboard", {
   configurable: true,
   value: {
@@ -3015,8 +2975,6 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       jsonResponse({ ...privacyPolicyResponse, policy: privacyPolicy }),
     );
   }
-  if (path === "/v1/privacy/inspect" && method === "POST")
-    return Promise.resolve(jsonResponse(privacyInspectResponse));
   if (rebuildRoute) return jsonResponse({});
   if (performanceRoute || worktreesRoute) {
     if (path.includes("subscribe")) {
@@ -4036,24 +3994,6 @@ const OverlayRegressionSurface = () => {
   );
 };
 
-const PrivacyWithheldSurface = () => (
-  <WithheldOutputCard
-    exitCode={0}
-    files={[privacyFile]}
-    localOnlyOutput="TOKEN=local-secret"
-  />
-);
-
-const PrivacyBlockSurface = () => (
-  <BlockCard
-    model="untrusted/model"
-    step={3}
-    blockedFiles={[privacyFile]}
-    onSwitchModel={() => showcasePrivacyActions.push("switch-model")}
-    onBranchCleanChat={() => showcasePrivacyActions.push("branch-clean-chat")}
-  />
-);
-
 const QueueDemoControls = () => {
   const [phase, setPhase] = React.useState(queueDemoPhase);
   const [finished, setFinished] = React.useState(false);
@@ -4102,14 +4042,6 @@ const ShowcaseSurface = () => {
 
   if (route === "overlay-regression") {
     return <OverlayRegressionSurface />;
-  }
-
-  if (route === "privacy-withheld") {
-    return <PrivacyWithheldSurface />;
-  }
-
-  if (route === "privacy-block") {
-    return <PrivacyBlockSurface />;
   }
 
   if (route === "badges") {

@@ -1,6 +1,7 @@
 //! One runtime-owned completion bridge. Results remain native messages, never parsed as JSON.
 use std::sync::Arc;
 
+use crate::privacy::filename_filter::{check_paths, context_file_paths, PathCheckError};
 use crate::app_state::AppState;
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::privacy::classification_cache::ClearanceStamp;
@@ -905,18 +906,13 @@ pub(crate) mod tests {
             session.lock().await.add_message(receipt_message(&receipt));
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let mut entered = Some(entered_tx);
-            let mut clearances = 0;
-            *app.gcx.privacy_classification.observer.lock().unwrap() =
-                Some(Box::new(move |_, event| {
-                    if event == "clearance" {
-                        clearances += 1;
-                        if clearances == 2 {
-                            entered.take().unwrap().send(()).unwrap();
-                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                        }
-                    }
+            let _reset = HookReset;
+            BEFORE_FINAL_AUDIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 }));
+            });
             let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
                 tokio::time::timeout(Duration::from_secs(10), entered_rx)
                     .await
@@ -961,7 +957,7 @@ pub(crate) mod tests {
                     locked.messages[2].content.content_text_only(),
                     "native race result"
                 );
-                assert!(locked.messages[3].extra.contains_key("privacy"));
+                assert!(matches!(&locked.messages[3].content, ChatContent::ContextFiles(files) if files.len() == 1));
                 assert!(locked.pending_deliveries.is_empty());
 
             } else {
@@ -990,6 +986,7 @@ pub(crate) mod tests {
             app.runtime.tool_jobs.shutdown().await;
         }
     }
+
 
     #[tokio::test(flavor = "current_thread")]
     async fn final_policy_guard_blocks_reload_through_real_append() {
@@ -1544,7 +1541,7 @@ pub(crate) async fn checked_snapshot(
     chat_id: &str,
     job_id: &str,
 ) -> Result<JobSnapshot, String> {
-    let mut snapshot = app
+    let snapshot = app
         .runtime
         .tool_jobs
         .get_result(chat_id, job_id)
@@ -1583,13 +1580,13 @@ pub(crate) async fn checked_snapshot(
     let audit_caps = caps.clone();
     let (checked, stamp) = tokio::task::spawn_blocking(move || {
         check_execution_scope(&thread, &snapshot.receipt.binding, &stamp)?;
-        if let Some(result) = snapshot.result.as_mut() {
+        if let Some(result) = snapshot.result.as_ref() {
             let model = crate::caps::resolve_chat_model(
                 audit_caps.ok_or("result destination unresolved")?,
                 &thread.model,
             )
             .map_err(|_| "result destination unresolved")?;
-            audit_native_result(&gcx, result, &model.base)?;
+            audit_native_result(&gcx, result, &model.base).map_err(|error| error.to_string())?;
         }
         stamp.finish_audit(&gcx)?;
         Ok::<_, String>((snapshot, stamp))
@@ -1682,18 +1679,27 @@ fn check_execution_scope(
 
 fn audit_native_result(
     gcx: &Arc<crate::global_context::GlobalContext>,
-    result: &mut crate::tool_jobs::JobResult,
+    result: &crate::tool_jobs::JobResult,
     model: &crate::caps::BaseModelRecord,
-) -> Result<(), String> {
-    crate::privacy::records::attach_declared_output_files(gcx, &mut result.messages)?;
-    let mut audit_messages = result.messages.clone();
-    if !result.context_files.is_empty() {
-        let mut files_message = ChatMessage::default();
-        files_message.role = "context_file".into();
-        files_message.content = ChatContent::ContextFiles(result.context_files.clone());
-        audit_messages.push(files_message);
-    }
-    clear_landing_messages(gcx, &mut audit_messages, model)
+) -> Result<(), PathCheckError> {
+    use std::path::{Path, PathBuf};
+
+    let diff_paths: Vec<_> = result.messages.iter().filter(|message| message.role == "diff")
+        .filter_map(|message| match &message.content {
+            ChatContent::SimpleText(text) => serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text).ok(),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|diff| std::iter::once(PathBuf::from(diff.file_name))
+            .chain(diff.file_name_rename.filter(|path| !path.is_empty()).map(PathBuf::from)))
+        .collect();
+    check_paths(
+        gcx,
+        &crate::privacy::records::provider_destination(&model.id),
+        context_file_paths(&result.messages)
+            .chain(result.context_files.iter().map(|file| Path::new(&file.file_name)))
+            .chain(diff_paths.iter().map(PathBuf::as_path)),
+    )
 }
 
 async fn capture_current_clearance(app: &AppState) -> Result<ClearanceStamp, String> {
@@ -1888,15 +1894,6 @@ pub(crate) fn ensure_bridge(app: &AppState) {
         });
 }
 
-fn clear_landing_messages(
-    gcx: &Arc<crate::global_context::GlobalContext>,
-    messages: &mut [ChatMessage],
-    model: &crate::caps::BaseModelRecord,
-) -> Result<(), String> {
-    crate::privacy::records::attach_declared_output_files(gcx, messages)?;
-    crate::agents::launch_spec::clear_current_context(gcx, messages, model)
-}
-
 struct DeliveryOwner {
     chat_id: String,
     thread: serde_json::Value,
@@ -1970,6 +1967,46 @@ fn receipt_ownership(
                 .then(|| (message.message_id.clone(), meta.clone()))
         })
         .collect()
+}
+
+fn format_landing_messages(
+    mut result: crate::tool_jobs::JobResult,
+    reference: &refact_core::chat_types::DeferredJobRef,
+) -> Vec<ChatMessage> {
+    if !result.context_files.is_empty() {
+        let mut message = ChatMessage::default();
+        message.role = "context_file".into();
+        message.content = ChatContent::ContextFiles(result.context_files);
+        result.messages.push(message);
+    }
+    for (index, message) in result.messages.iter_mut().enumerate() {
+        let original_role = message.role.clone();
+        let original_call = message.tool_call_id.clone();
+        message.message_id = format!(
+            "tool_job:{}:{}:{}",
+            reference.job_id, reference.revision, index
+        );
+        message.extra.insert(
+            "tool_job_result".into(),
+            serde_json::json!({
+                "job_id": reference.job_id, "revision": reference.revision,
+                "tool_call_id": original_call, "original_role": original_role,
+                "actor": "tool_completion", "tool_name": reference.tool_name,
+            }),
+        );
+        if message.role == "tool" {
+            message.role = "event".into();
+            message.tool_call_id.clear();
+            message.extra.insert(
+                "event".into(),
+                serde_json::json!({
+                    "subkind":"system_notice", "source":"tool_job.completed",
+                    "payload":{"actor":"tool_completion", "job_id":reference.job_id}
+                }),
+            );
+        }
+    }
+    result.messages
 }
 
 /// Resolve source-free references only at an open boundary. The session/map
@@ -2057,7 +2094,7 @@ pub(crate) async fn land_deferred_jobs(
             .runtime
             .tool_jobs
             .get(&reference.chat_id, &reference.job_id);
-        let (released, stranded, binding, mut result) = match snapshot {
+        let (released, stranded, binding, result) = match snapshot {
             Some(snapshot) => {
                 let binding = snapshot.receipt.binding;
                 if snapshot.receipt.job_id != reference.job_id
@@ -2095,68 +2132,31 @@ pub(crate) async fn land_deferred_jobs(
             }
         };
         let gcx = app.gcx.clone();
-        let audit_model = model.clone();
         let runtime_binding = binding.clone();
-        let Ok(Ok((audited, stamp))) = tokio::task::spawn_blocking(move || {
-            if let Some(binding) = runtime_binding {
-                check_execution_scope(&thread, &binding, &stamp)?;
-            }
-            if !released {
-                audit_native_result(&gcx, &mut result, &audit_model)?;
-            }
-            Ok::<_, String>((result, stamp))
-        })
-        .await
-        else {
-            continue;
-        };
-        result = audited;
-        if !result.context_files.is_empty() {
-            let mut message = ChatMessage::default();
-            message.role = "context_file".into();
-            message.content = ChatContent::ContextFiles(result.context_files);
-            result.messages.push(message);
-        }
-        for (index, message) in result.messages.iter_mut().enumerate() {
-            let original_role = message.role.clone();
-            let original_call = message.tool_call_id.clone();
-            message.message_id = format!(
-                "tool_job:{}:{}:{}",
-                reference.job_id, reference.revision, index
-            );
-            message.extra.insert(
-                "tool_job_result".into(),
-                serde_json::json!({
-                    "job_id": reference.job_id, "revision": reference.revision,
-                    "tool_call_id": original_call, "original_role": original_role,
-                    "actor": "tool_completion", "tool_name": reference.tool_name,
-                }),
-            );
-            if message.role == "tool" {
-                message.role = "event".into();
-                message.tool_call_id.clear();
-                message.extra.insert(
-                    "event".into(),
-                    serde_json::json!({
-                        "subkind":"system_notice", "source":"tool_job.completed",
-                        "payload":{"actor":"tool_completion", "job_id":reference.job_id}
-                    }),
-                );
-            }
-        }
-        if result.messages.is_empty() {
-            continue;
-        }
-        let gcx = app.gcx.clone();
-        let mut messages = result.messages;
+        let reference_for_audit = reference.clone();
         #[cfg(test)]
         let before_audit = tests::before_final_audit();
         let Ok(Ok((messages, stamp))) = tokio::task::spawn_blocking(move || {
+            if let Some(binding) = runtime_binding {
+                check_execution_scope(&thread, &binding, &stamp)?;
+            }
             #[cfg(test)]
             if let Some(before_audit) = before_audit {
                 before_audit();
             }
-            clear_landing_messages(&gcx, &mut messages, &model)?;
+            let result = if released {
+                result
+            } else {
+                match audit_native_result(&gcx, &result, &model) {
+                    Ok(()) => result,
+                    Err(PathCheckError::Denied(_)) => privacy_refusal_notice(&reference_for_audit),
+                    Err(error) => return Err(error.to_string()),
+                }
+            };
+            let messages = format_landing_messages(result, &reference_for_audit);
+            if messages.is_empty() {
+                return Err("job result empty".to_owned());
+            }
             stamp.finish_audit(&gcx)?;
             Ok::<_, String>((messages, stamp))
         })
@@ -2189,7 +2189,7 @@ pub(crate) async fn land_deferred_jobs(
         tests::landing_hook("before_guard", &session);
         // Preserve the existing Session -> configs lock order (custody rebind
         // and session_runtime). No await or session acquisition in this callback.
-        let append = |config: Option<&crate::subchat::SubchatConfig>| {
+        let apply_audit = |config: Option<&crate::subchat::SubchatConfig>| {
             if agent_id.is_some() && !config_allows(config, &reference.tool_name) {
                 return false;
             }
@@ -2260,8 +2260,8 @@ pub(crate) async fn land_deferred_jobs(
             true
         };
         let appended = match agent_id.as_deref() {
-            Some(id) => app.agent_executions.with_config_read_scope(id, append),
-            None => append(None),
+            Some(id) => app.agent_executions.with_config_read_scope(id, apply_audit),
+            None => apply_audit(None),
         };
         if !appended {
             continue;
@@ -2291,6 +2291,21 @@ pub(crate) async fn land_deferred_jobs(
         tokio::spawn(async move {
             let _ = runtime.ack_delivered(&reference.chat_id, &reference.job_id, reference.revision).await;
         });
+    }
+}
+
+fn privacy_refusal_notice(
+    reference: &refact_core::chat_types::DeferredJobRef,
+) -> crate::tool_jobs::JobResult {
+    let mut message = ChatMessage::new(
+        "tool".into(),
+        format!("Background tool `{}` finished, but its result was not delivered because an explicit filename is blocked by filename privacy rules. The call was not retried.", reference.tool_name),
+    );
+    message.tool_call_id = reference.tool_call_id.clone();
+    crate::tool_jobs::JobResult {
+        had_corrections: false,
+        messages: vec![message],
+        context_files: vec![],
     }
 }
 

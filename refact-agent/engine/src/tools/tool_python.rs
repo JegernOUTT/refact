@@ -24,14 +24,12 @@ pub struct ToolPython {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryAction {
     HardRestart,
-    RecoverWorkspace,
 }
 
 impl RecoveryAction {
     fn from_args(args: &HashMap<String, Value>) -> Option<Self> {
         match args.get("action").and_then(Value::as_str) {
             Some("hard_restart") => Some(Self::HardRestart),
-            Some("recover_workspace") => Some(Self::RecoverWorkspace),
             _ => None,
         }
     }
@@ -45,31 +43,11 @@ pub(crate) fn has_recovery_action(call: &crate::call_validation::ChatToolCall) -
     call.function.parse_args().ok().and_then(|args| RecoveryAction::from_args(&args)).is_some()
 }
 
-async fn restore_python_privacy(
-    app: &AppState,
-    chat: &str,
-    workspace: &PythonWorkspace,
-    derived: &crate::privacy::records::DerivedPrivacyZones,
-) -> Result<Option<std::path::PathBuf>, String> {
-    crate::python_tool::run_output::restore_ledger(workspace.dir(), &app.gcx, derived)
-        .await
-        .map_err(|reason| format!("Cannot restore Python privacy ledger: {reason}"))?;
-    let parent = crate::python_tool::workspace::parent_artifacts_dir(app, chat).await;
-    if let Some(parent) = &parent {
-        crate::python_tool::run_output::import_parent_ledger(parent, &app.gcx, derived)
-            .await
-            .map_err(|reason| format!("Cannot verify parent Python artifacts: {reason}"))?;
-    }
-    Ok(parent)
-}
-
 async fn recover_python(
     app: &AppState,
     chat: &str,
     id: &str,
-    action: RecoveryAction,
     root: std::path::PathBuf,
-    derived: &crate::privacy::records::DerivedPrivacyZones,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
     if engine_shutting_down(app) || cancel.is_cancelled() {
@@ -108,17 +86,10 @@ async fn recover_python(
         result = drained => result.map_err(|_| "Python output publication is still active; recovery did not run")??,
     }
     workspace.ensure_dirs().await?;
-    if action == RecoveryAction::RecoverWorkspace {
-        crate::python_tool::run_output::repair_ledger(workspace.dir(), workspace.signing_key_path())
-            .await?;
-    }
     lease.stop_worker_for_recovery().await?;
     lease.ensure_ready_at(app, true, root).await?;
     lease.remember_reset_reason(Some("hard restart requested".into()));
     lease.remember_restored(false);
-    restore_python_privacy(app, chat, &workspace, derived).await.map_err(|reason| {
-        format!("Python worker restarted, but script execution remains blocked: {reason}")
-    })?;
     Ok(())
 }
 #[derive(Clone)]
@@ -343,13 +314,9 @@ impl Tool for ToolPython {
                 "Python tool is disabled for this project (python_tool_enabled=false)".into(),
             );
         }
-        if let Some(action) = recovery {
-            let derived = ccx.lock().await.derived_privacy_zones.clone();
-            recover_python(&app, &chat, id, action, root, &derived, &execution_cancellation).await?;
-            let text = match action {
-                RecoveryAction::HardRestart => "Python worker restarted. Variables were cleared; artifacts and privacy records were kept.",
-                RecoveryAction::RecoverWorkspace => "Python workspace privacy ledger verified and worker restarted. Variables were cleared; artifacts were kept.",
-            };
+        if recovery.is_some() {
+            recover_python(&app, &chat, id, root, &execution_cancellation).await?;
+            let text = "Python worker restarted. Variables were cleared; artifacts were kept.";
             return Ok((false, vec![ContextEnum::ChatMessage(ChatMessage {
                 role: "tool".into(),
                 tool_call_id: id.clone(),
@@ -376,8 +343,7 @@ impl Tool for ToolPython {
         }
         let workspace = PythonWorkspace::for_chat(&app, &chat).await?;
         workspace.ensure_dirs().await?;
-        let derived = ccx.lock().await.derived_privacy_zones.clone();
-        let parent_artifacts = restore_python_privacy(&app, &chat, &workspace, &derived).await?;
+        let parent_artifacts = crate::python_tool::workspace::parent_artifacts_dir(&app, &chat).await;
         let permit = app
             .python_tool
             .registry
@@ -398,8 +364,6 @@ impl Tool for ToolPython {
         tokio::fs::create_dir_all(&run_dir)
             .await
             .map_err(|e| e.to_string())?;
-        let privacy_marker = run_dir.join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
-        crate::python_tool::workspace::atomic_write(&privacy_marker, b"pending\n").await?;
         let started = crate::agents::approval::now_ms();
         let requested_background = args.get("run_in_background") == Some(&Value::Bool(true));
         let foreground_only = INVOCATION.try_with(|i| i.foreground).unwrap_or(false);
@@ -474,27 +438,10 @@ impl Tool for ToolPython {
                 settings.python_max_llm_tokens,
             ))
         });
-        let run_privacy = Arc::new(Mutex::new(crate::python_tool::llm::RunPrivacy::default()));
         let write_policy = script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await;
         let read_only = script_read_only(&write_policy);
         let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace).await;
-        let (_privacy_watch, write_privacy, write_revocation) = if read_only {
-            crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-            (None, None, None)
-        } else {
-            match crate::privacy::watch_python_write_privacy(&app.gcx).await {
-                Ok(watcher) => {
-                    let (policy, revocation) = crate::privacy::python_write_privacy(
-                        &app.gcx, &run_dir, lease.client().kill_handle(),
-                    );
-                    (Some(watcher), policy, revocation)
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Direct Python writes disabled: cannot watch privacy policy");
-                    (None, None, None)
-                }
-            }
-        };
+        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
         let filename_policy = python_filename_policy(&app.gcx)?;
         let filename_filter =
             python_filename_filter(&app.gcx, &filename_policy, &model, scope.as_ref());
@@ -510,15 +457,9 @@ impl Tool for ToolPython {
             ScriptWriteScope {
                 workspace_folders: workspace_folders.clone(),
                 worktree: scope.as_ref().map(|scope| scope.worktree().clone()),
-                privacy: write_privacy,
-                privacy_revocation: write_revocation
-                    .as_ref()
-                    .map(|capability| capability.path().to_path_buf()),
+                privacy: Some((*filename_policy).clone()),
             },
         );
-        if let Some(capability) = &write_revocation {
-            deny_read.files.push(capability.path().to_path_buf());
-        }
         deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
         deny_read
             .allow_prefixes
@@ -581,12 +522,11 @@ impl Tool for ToolPython {
             cancel: cancel.clone(),
             sink: progress.clone(),
             llm: llm_budget.clone(),
-            run_privacy: run_privacy.clone(),
             engine: engine_state.clone(),
             project_root: root.clone(),
             workspace_folders,
             deny_read: deny_read.clone(),
-            workspace_dir: workspace.dir().to_path_buf(),
+            filename_filter: filename_filter.clone(),
         }));
         let mut globals: Vec<GlobalBinding> = catalog
             .functions
@@ -680,22 +620,8 @@ impl Tool for ToolPython {
         )
         .into_iter()
         .collect();
-        let mut privacy = ChatMessage::default();
         lease.remember_reset_reason(start.reset_reason.clone());
         lease.remember_restored(start.restored);
-        let session_taint: Vec<Value> = lease.taint();
-        run_privacy.lock().unwrap().unobserved_output =
-            crate::python_tool::llm::has_unobserved_output_mark(&session_taint);
-        let session_taint: Vec<Value> = session_taint
-            .into_iter()
-            .filter(|value| value.get("files").is_some())
-            .collect();
-        crate::python_tool::run_output::merge_taint(&mut privacy, &session_taint)?;
-        run_privacy
-            .lock()
-            .unwrap()
-            .taint
-            .extend(session_taint.iter().cloned());
         let configure = lease
             .client()
             .send(KernelCommand::Configure {
@@ -721,23 +647,9 @@ impl Tool for ToolPython {
             ..Default::default()
         };
         let value_limits = (limits.max_value_nodes, limits.max_value_bytes);
-        let revocation_failed = || {
-            write_revocation
-                .as_ref()
-                .is_some_and(|capability| capability.delivery_failed())
-        };
-        let finish_revocable_feed = || {
-            if let Some(capability) = &write_revocation {
-                capability.finish_feed();
-            }
-        };
         #[cfg(test)]
-        crate::python_tool::workspace::pause_point(&root, "before_privacy_feed").await;
-        let feed_attempted = configure.is_ok()
-            && !cancel.is_cancelled()
-            && write_revocation
-                .as_ref()
-                .is_none_or(|capability| capability.begin_feed());
+        crate::python_tool::workspace::pause_point(&root, "before_feed").await;
+        let feed_attempted = configure.is_ok() && !cancel.is_cancelled();
         let feed = if feed_attempted {
             lease.set_feed_active(true);
             lease
@@ -782,30 +694,20 @@ impl Tool for ToolPython {
             tokio::time::Instant::now() + Duration::from_millis(settings.python_max_run_ms);
         app.python_tool.set_run_deadline(&chat, id, deadline);
         let stop = || {
-            revocation_failed()
-                || cancel.is_cancelled()
+            cancel.is_cancelled()
                 || app.gcx.shutdown.is_cancelled()
                 || tokio::time::Instant::now() >= deadline
         };
-        let mut privacy_merge_failed = false;
         let run_outcome: Result<&str, String> = async {
             let mut grep_admission = None;
             let (nested_done, mut completed) = tokio::sync::mpsc::unbounded_channel();
             let mut ready = std::collections::HashSet::new();
             Ok(loop {
-            if feed.is_ok() && !feed_attempted && revocation_failed() {
-                error = privacy_revocation_error("No Python script ran. Run the script again.");
-                break "cancelled";
-            }
             if let Err(message) = &feed {
                 usable = false;
                 lease
                     .discard_worker("worker connection lost; session lost")
                     .await;
-                if revocation_failed() {
-                    error = privacy_revocation_error("The Python worker did not accept the script. Run the script again.");
-                    break "cancelled";
-                }
                 error = json!({"type":"WorkerExited","message":message,"traceback":""});
                 break "failed";
             }
@@ -827,15 +729,14 @@ impl Tool for ToolPython {
                     progress.update(PythonRunUpdate::Detached {}).await;
                 }
             }
-            let undelivered = revocation_failed();
             let stopped = cancel.is_cancelled() || app.gcx.shutdown.is_cancelled();
             let timed_out = tokio::time::Instant::now() >= deadline;
-            if undelivered || stopped || timed_out {
+            if stopped || timed_out {
                 cancel.cancel();
                 app.python_tool.approvals.cancel_run_requests(&chat, &run);
                 if !feed_attempted {
                     usable = feed.is_ok();
-                } else if !undelivered && suspended.is_some() {
+                } else if suspended.is_some() {
                     let _ = lease
                         .client()
                         .send(KernelCommand::Abort {
@@ -848,7 +749,6 @@ impl Tool for ToolPython {
                                 ClientEvent::Kernel(KernelEvent::Cancelled {
                                     run_id,
                                 }) if run_id == run => {
-                                    finish_revocable_feed();
                                     break true;
                                 }
                                 ClientEvent::Kernel(event)
@@ -865,23 +765,14 @@ impl Tool for ToolPython {
                 } else {
                     usable = false;
                 }
-                #[cfg(test)]
-                crate::python_tool::workspace::pause_point(&root, "privacy_abort_settled").await;
-                let undelivered_after_abort = revocation_failed();
                 if !usable {
                     lease
-                        .discard_worker(if undelivered_after_abort {
-                            "privacy revocation could not be delivered; session lost"
-                        } else if timed_out {
+                        .discard_worker(if timed_out {
                             "run timed out; session lost"
                         } else {
                             "run cancelled; session lost"
                         })
                         .await;
-                }
-                if undelivered_after_abort && !usable {
-                    error = privacy_revocation_error("The Python run was stopped. Direct writes after the policy change were not blocked and may be missing from the run's file list. Run the script again.");
-                    break if timed_out { "timed_out" } else { "cancelled" };
                 }
                 error = json!({"type":if timed_out {"TimeoutError"}else{"CancelledError"},"message":if timed_out {"Python run timed out"}else{"Python run cancelled"},"traceback":""});
                 break if timed_out { "timed_out" } else { "cancelled" };
@@ -902,11 +793,6 @@ impl Tool for ToolPython {
                         match handle.await {
                             Ok(o) => {
                                 stop |= o.stop_run;
-                                crate::python_tool::run_output::merge_taint(
-                                    &mut privacy,
-                                    &o.privacy,
-                                )
-                                .inspect_err(|_| privacy_merge_failed = true)?;
                                 if let HostResult::Ok(envelope) = &o.result {
                                     if let Some(refs) = envelope["images"].as_array() {
                                         for (reference, image) in refs.iter().zip(o.images) {
@@ -926,10 +812,6 @@ impl Tool for ToolPython {
                                 },
                             )),
                         }
-                    }
-                    if revocation_failed() {
-                        suspended = Some(vec![]);
-                        continue;
                     }
                     if stop {
                         cancel.cancel();
@@ -951,7 +833,6 @@ impl Tool for ToolPython {
                 _ = cancel.cancelled() => continue,
                 _ = tokio::time::sleep_until(deadline) => continue,
                 _ = app.gcx.shutdown.cancelled() => continue,
-                _ = async { write_revocation.as_ref().unwrap().wait_for_delivery_failure().await }, if write_revocation.is_some() => continue,
                 _ = detached_event.cancelled(), if !detached => continue,
                 Some(call_id) = completed.recv() => {
                     ready.insert(call_id);
@@ -966,23 +847,6 @@ impl Tool for ToolPython {
             if let ClientEvent::Kernel(ref event) = event {
                 if event_run_id(event).is_some_and(|id| id != run) {
                     continue;
-                }
-            }
-            if matches!(event, ClientEvent::Kernel(
-                KernelEvent::Completed { .. } | KernelEvent::Raised { .. }
-                | KernelEvent::LimitExceeded { .. } | KernelEvent::Cancelled { .. }
-            )) {
-                finish_revocable_feed();
-                #[cfg(test)]
-                crate::python_tool::workspace::pause_point(&root, "privacy_terminal_observed").await;
-                if revocation_failed() {
-                    error = privacy_revocation_error("The Python script finished. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
-                    if matches!(event, ClientEvent::Kernel(KernelEvent::LimitExceeded { .. })) {
-                        usable = false;
-                        limit_reason = Some(limit_rollback_reason(&workspace).await);
-                        lease.discard_worker_for_rollback(limit_reason.as_deref().unwrap()).await;
-                    }
-                    break "failed";
                 }
             }
             match event {
@@ -1129,21 +993,6 @@ impl Tool for ToolPython {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                ClientEvent::Kernel(KernelEvent::AwaitRunOutput { run_id, path }) => {
-                    #[cfg(test)]
-                    crate::python_tool::workspace::pause_point(workspace.dir(), "prior_run_output_read").await;
-                    let error = tokio::select! {
-                        result = async {
-                            crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await?;
-                            if path.starts_with(workspace.runs_dir()) {
-                                crate::python_tool::run_output::restore_ledger(workspace.dir(), &app.gcx, &derived).await?;
-                            }
-                            Ok::<(), String>(())
-                        } => result.err(),
-                        _ = cancel.cancelled() => Some("Python output read cancelled".to_string()),
-                    };
-                    lease.client().send(KernelCommand::RunOutputReady { run_id, error }).await.map_err(|error| error.to_string())?;
-                }
                 ClientEvent::Kernel(KernelEvent::GrepRevalidate {
                     run_id,
                     call_id,
@@ -1208,12 +1057,9 @@ impl Tool for ToolPython {
                     bytes,
                     ..
                 }) => {
-                    #[cfg(test)]
-                    crate::python_tool::workspace::pause_point(&root, "privacy_fs_event").await;
                     if is_write(&op) {
                         writes.insert(path, bytes);
                     } else {
-                        run_privacy.lock().unwrap().reads.insert(path.clone());
                         reads.insert(path);
                     }
                 }
@@ -1270,11 +1116,7 @@ impl Tool for ToolPython {
                     usable = false;
                     limit_reason = Some(limit_rollback_reason(&workspace).await);
                     lease.discard_worker_for_rollback(limit_reason.as_deref().unwrap()).await;
-                    error = if revocation_failed() {
-                        privacy_revocation_error(&format!("The Python worker exceeded its memory limit ({rss_bytes} bytes) and was stopped. Direct writes after the policy change were not blocked and may be missing from the run's file list."))
-                    } else {
-                        json!({"type":"MemoryError","message":format!("Worker memory limit exceeded ({rss_bytes} bytes)"),"traceback":""})
-                    };
+                    error = json!({"type":"MemoryError","message":format!("Worker memory limit exceeded ({rss_bytes} bytes)"),"traceback":""});
                     break "limit_exceeded";
                 }
                 ClientEvent::ProtocolError {
@@ -1285,10 +1127,6 @@ impl Tool for ToolPython {
                 }) => {
                     usable = false;
                     lease.discard_worker(&message).await;
-                    if revocation_failed() {
-                        error = privacy_revocation_error("The worker connection was lost. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
-                        break "cancelled";
-                    }
                     error = json!({"type":"ProtocolError","message":message,"traceback":""});
                     break "failed";
                 }
@@ -1298,10 +1136,6 @@ impl Tool for ToolPython {
                 } => {
                     usable = false;
                     lease.discard_worker("worker exited; session lost").await;
-                    if revocation_failed() {
-                        error = privacy_revocation_error("The Python worker exited. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
-                        break "cancelled";
-                    }
                     error = json!({"type":"WorkerExited","message":format!("Worker exited {code:?}: {stderr_tail}"),"traceback":""});
                     break "failed";
                 }
@@ -1309,7 +1143,6 @@ impl Tool for ToolPython {
             }
             })
         }.await;
-        finish_revocable_feed();
         cancel.cancel();
         app.python_tool.approvals.cancel_run_requests(&chat, &run);
         let warning = tokio::time::sleep(Duration::from_secs(5));
@@ -1338,58 +1171,16 @@ impl Tool for ToolPython {
                     Some(crate::agents::approval::now_ms().saturating_sub(call.started_at_ms));
             }
         }
-        let status = match run_outcome {
-            Err(_) if revocation_failed() && !privacy_merge_failed => {
-                usable = false;
-                lease
-                    .discard_worker("worker connection lost; session lost")
-                    .await;
-                error = privacy_revocation_error("The Python run was interrupted. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
-                "cancelled"
-            }
-            outcome => outcome?,
-        };
+        let status = run_outcome?;
         if let Some(reason) = limit_reason {
             start.reset_reason = Some(reason);
         }
-        let direct = crate::privacy::records::observed_file_records_with_derived(
-            &app.gcx,
-            reads.iter().map(std::path::PathBuf::from),
-            &derived,
-        )?;
-        crate::privacy::records::merge_records(&mut privacy, direct);
-        let carried: refact_privacy::PrivacyRecord = privacy
-            .extra
-            .get("privacy")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
         for path in captures.keys() {
             writes.entry(path.clone()).or_insert(0);
         }
-        let policy = app.gcx.privacy_policy_load.read().unwrap().policy.clone();
-        crate::privacy::records::inherit_observed_write_zones(
-            &app.gcx, &policy, &carried.files, writes.keys().map(std::path::PathBuf::from), &derived,
-        )?;
-        // Observation markers belong to this run's message only, never to the session.
-        let taint: Vec<Value> = privacy
-            .extra
-            .get("privacy")
-            .cloned()
-            .into_iter()
-            .chain(
-                run_privacy
-                    .lock()
-                    .unwrap()
-                    .unobserved_output
-                    .then(crate::python_tool::llm::unobserved_output_mark),
-            )
-            .collect();
         let mut not_saved = None;
         let persisted = if usable {
-            match lease.capture_state(&run, taint).await {
+            match lease.capture_state(&run).await {
                 Ok(outcome) => {
                     not_saved = outcome.not_saved.clone();
                     outcome
@@ -1414,10 +1205,6 @@ impl Tool for ToolPython {
         }
         let mut calls = progress.calls.lock().unwrap().clone();
         calls.sort_by_key(|call| call.seq);
-        let restricted_writes: std::collections::HashSet<_> =
-            crate::privacy::records::observed_file_records_with_derived(
-                &app.gcx, writes.keys().map(std::path::PathBuf::from), &derived,
-            )?.into_iter().filter(|record| record.zone != "normal").map(|record| record.path).collect();
         let (files, spilled_diffs) = crate::python_tool::run_output::collect_written_files(
             &writes,
             &captures,
@@ -1428,7 +1215,7 @@ impl Tool for ToolPython {
                     .map(|call| serde_json::to_vec(&call.diffs).map_or(0, |bytes| bytes.len()))
                     .sum(),
             ),
-            |path| !restricted_writes.contains(&refact_core::chat_types::normalize_file_name(path.clone())),
+            |_| true,
         )
         .await?;
         let mut artifacts = vec![];
@@ -1532,102 +1319,40 @@ impl Tool for ToolPython {
         for call in run_meta["calls"].as_array_mut().into_iter().flatten() {
             PythonCallRecord::strip_gui_only_fields(call);
         }
+        let publish: Result<(), String> = async {
+            for (name, bytes) in &spilled_diffs {
+                crate::python_tool::workspace::atomic_write(&run_dir.join(name), bytes).await?;
+            }
+            let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
+            crate::python_tool::workspace::atomic_write(&run_dir.join("stdout.txt"), stdout.as_bytes()).await?;
+            crate::python_tool::workspace::atomic_write(&run_dir.join("result.json"), &data).await?;
+            crate::python_tool::workspace::atomic_write(
+                &run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
+            ).await?;
+            failed_run.disarm();
+            let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
+            let written = match summary {
+                Ok(bytes) => crate::python_tool::workspace::atomic_write(
+                    &run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE), &bytes,
+                ).await,
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = written {
+                tracing::warn!(%error, run_id = %run, "Python run summary was not saved");
+            }
+            Ok(())
+        }.await;
+        if let Err(error) = publish {
+            tracing::warn!(%error, run_id = %run, "Python run files were not saved");
+        }
         let output_app = app.clone();
-        let output_run_dir = run_dir.clone();
         let output_workspace = workspace.clone();
         let output_chat = chat.clone();
-        let output_run = run.clone();
-        let output_stdout = stdout.clone();
-        let paths: Vec<_> = writes.keys().map(std::path::PathBuf::from).collect();
-        let read_paths: Vec<_> = reads.iter().map(std::path::PathBuf::from).collect();
         let quota = settings.python_disk_quota_bytes;
         tokio::spawn(async move {
             let _permit = permit;
-            let _active_path = active_path;
-            let _privacy_watch = _privacy_watch;
-            #[cfg(test)]
-            crate::python_tool::workspace::pause_point(
-                output_workspace.dir(),
-                "run_privacy_publication",
-            )
-            .await;
-            let mut sidecars_saved = false;
-            let mut delays = [10, 50, 200].into_iter();
-            let publish = loop {
-                let attempt = async {
-                    if _privacy_watch.is_some() {
-                        crate::privacy::reload_privacy(output_app.gcx.clone(), true).await;
-                    }
-                    if write_revocation.as_ref().is_some_and(|capability| capability.delivery_failed()) {
-                        return Err("Python write privacy revocation was not delivered".into());
-                    }
-                    let clearance = crate::privacy::classification_cache::ClearanceStamp::capture(&output_app.gcx)?;
-                    let mut publication_privacy = ChatMessage::default();
-                    crate::privacy::records::merge_records(&mut publication_privacy, carried.files.iter().cloned());
-                    crate::privacy::records::merge_records(
-                        &mut publication_privacy,
-                        crate::privacy::records::observed_file_records_with_derived(
-                            &output_app.gcx, read_paths.iter().chain(&paths).cloned(), &derived,
-                        )?,
-                    );
-                    let publication_privacy: refact_privacy::PrivacyRecord = publication_privacy.extra
-                        .remove("privacy").map(serde_json::from_value).transpose()
-                        .map_err(|error| error.to_string())?.unwrap_or_default();
-                    if !sidecars_saved {
-                        for (name, bytes) in &spilled_diffs {
-                            crate::python_tool::workspace::atomic_write(&output_run_dir.join(name), bytes).await?;
-                        }
-                        let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
-                        crate::python_tool::workspace::atomic_write(&output_run_dir.join("stdout.txt"), output_stdout.as_bytes()).await?;
-                        crate::python_tool::workspace::atomic_write(&output_run_dir.join("result.json"), &data).await?;
-                        crate::python_tool::workspace::atomic_write(
-                            &output_run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
-                        ).await?;
-                        failed_run.disarm();
-                        let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
-                        let written = match summary {
-                            Ok(bytes) => crate::python_tool::workspace::atomic_write(
-                                &output_run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE), &bytes,
-                            ).await,
-                            Err(error) => Err(error.to_string()),
-                        };
-                        if let Err(error) = written {
-                            tracing::warn!(%error, run_id = %output_run, "Python run summary was not saved");
-                        }
-                        sidecars_saved = true;
-                    }
-                    crate::python_tool::run_output::persist_run_privacy(
-                        &output_app.gcx, output_workspace.dir(), &output_run_dir, &publication_privacy.files, paths.clone(), &derived,
-                    ).await?;
-                    #[cfg(test)]
-                    crate::python_tool::workspace::pause_point(output_workspace.dir(), "run_privacy_before_commit").await;
-                    let _policy_io = output_app.gcx.privacy_policy_io.lock().await;
-                    let gcx = output_app.gcx.clone();
-                    let write_revocation = write_revocation.clone();
-                    let privacy_marker = privacy_marker.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _scope = clearance.try_commit_scope(&gcx).ok_or(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED)?;
-                        if write_revocation.as_ref().is_some_and(|capability| capability.delivery_failed()) {
-                            return Err("Python write privacy revocation was not delivered".to_string());
-                        }
-                        std::fs::remove_file(privacy_marker).map_err(|error| error.to_string())
-                    }).await.map_err(|error| error.to_string())?
-                }.await;
-                match (attempt, delays.next()) {
-                    (Err(error), Some(delay)) if error == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED => {
-                        tokio::select! {
-                            _ = output_app.gcx.shutdown.cancelled() => break Err(error),
-                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
-                        }
-                    }
-                    (result, _) => break result,
-                }
-            };
-            if let Err(error) = publish {
-                tracing::warn!(%error, run_id = %output_run, "Python run files were not published; artifact access remains blocked");
-            }
             let _ = output_workspace.enforce_quota(quota).await;
-            drop(_active_path);
+            drop(active_path);
             output_app
                 .python_tool
                 .registry
@@ -1693,7 +1418,6 @@ impl Tool for ToolPython {
             tool_failed: Some(status != "completed"),
             ..Default::default()
         };
-        message.extra.extend(privacy.extra);
         if !images.is_empty() {
             let mut parts = vec![crate::call_validation::MultimodalElement {
                 m_type: "text".into(),
@@ -1723,7 +1447,7 @@ impl Tool for ToolPython {
                 source_type: refact_tool_api::ToolSourceType::Builtin,
                 config_path: String::new(),
             },
-            input_schema: json!({"type":"object","additionalProperties":false,"oneOf":[{"required":["code"]},{"required":["action"]}],"properties":{"action":{"type":"string","enum":["hard_restart","recover_workspace"],"description":"Use without code, description, restart, or run_in_background. Both replace the current chat worker and clear variables. recover_workspace repairs the privacy ledger only from a verified copy. Neither action deletes artifacts."},"code":{"type":"string","minLength":1,"description":"Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
+            input_schema: json!({"type":"object","additionalProperties":false,"oneOf":[{"required":["code"]},{"required":["action"]}],"properties":{"action":{"type":"string","enum":["hard_restart"],"description":"Use without code, description, restart, or run_in_background. Replaces the current chat worker and clears variables. Artifacts are kept."},"code":{"type":"string","minLength":1,"description":"Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
             output_schema: None,
             annotations: None,
         }
@@ -1805,15 +1529,9 @@ fn event_run_id(event: &KernelEvent) -> Option<&str> {
         }
         | KernelEvent::WriteCapture {
             run_id, ..
-        }
-        | KernelEvent::AwaitRunOutput {
-            run_id, ..
         } => Some(run_id),
         _ => None,
     }
-}
-fn privacy_revocation_error(detail: &str) -> Value {
-    json!({"type":"PermissionError", "message":format!("The privacy policy changed during this run and revocation could not be delivered. {detail}"), "traceback":""})
 }
 fn unknown_call_result(id: u32) -> HostResult {
     HostResult::Err {
@@ -1926,7 +1644,7 @@ fn python_filename_filter(
         return None;
     }
     let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
-    let mut roots = crate::privacy::records::privacy_roots(gcx, &mappings);
+    let mut roots = crate::privacy::records::privacy_roots_with_workspaces(&gcx.documents_state.workspace_folders.lock().unwrap(), &mappings);
     let worktree = scope.map(|scope| {
         let effective = scope.effective_root().to_path_buf();
         let source = scope.source_workspace_root().to_path_buf();

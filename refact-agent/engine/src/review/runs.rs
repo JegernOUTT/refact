@@ -87,7 +87,7 @@ mod candidate_fence_tests {
     }
 
     #[tokio::test]
-    async fn registered_child_privacy_and_candidate_binding_survive_foreground_update() {
+    async fn registered_child_candidate_binding_survive_foreground_update() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
         let repo = git2::Repository::init(&root).unwrap();
@@ -160,8 +160,6 @@ mod candidate_fence_tests {
             .unwrap();
         app.agent_executions
             .remember_scope(&record.agent_id, root.clone());
-        let mut inputs = std::collections::BTreeMap::new();
-        inputs.insert("derived_origin_labels".into(), serde_json::json!({"private.txt":{"zone":"private","origin":"/retained/original/private.txt"}}).to_string());
         apply(
             root.clone(),
             &review.id,
@@ -173,7 +171,7 @@ mod candidate_fence_tests {
                     agent_id: Some(record.agent_id.clone()),
                     description: "Accepted child input".into(),
                     content_digest: candidate.content_digest.clone(),
-                    input_digests: inputs,
+                    input_digests: Default::default(),
                     environment: None,
                     worktree_id: Some(worktree.id.clone()),
                     worktree_root: Some(worktree.root.to_string_lossy().into()),
@@ -202,17 +200,6 @@ mod candidate_fence_tests {
             .await
             .insert("child".into(), child.clone());
         verify_child_binding(&app, "child").await.unwrap();
-        let derived = child.lock().await.derived_privacy_zones.clone();
-        assert_eq!(
-            derived
-                .read()
-                .unwrap()
-                .get(&worktree.root.join("private.txt"))
-                .unwrap()
-                .origin
-                .as_deref(),
-            Some("/retained/original/private.txt")
-        );
         let newer = store
             .capture(
                 &root,
@@ -487,57 +474,8 @@ pub async fn verify_child_binding(app: &AppState, chat: &str) -> std::result::Re
         .iter()
         .find(|c| c.id == run.candidate_id)
         .ok_or("Pinned candidate unavailable")?;
-    let origins = candidate
-        .files
-        .iter()
-        .map(|f| PathBuf::from(&candidate.repository).join(&f.path))
-        .collect::<Vec<_>>();
-    for path in &origins {
-        crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), path)
-            .await?;
-    }
-    let records = crate::privacy::records::declared_file_records(&app.gcx, origins)?;
-    let derived = session.lock().await.derived_privacy_zones.clone();
-    let mut labels = derived.write().map_err(|_| "Privacy labels unavailable")?;
-    if let Some(saved) = material.input_digests.get("derived_origin_labels") {
-        let saved: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(saved).map_err(|e| e.to_string())?;
-        for (relative, label) in saved {
-            if !std::path::Path::new(&relative)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err("Unsafe retained privacy path".into());
-            }
-            labels.insert(
-                scope.root.join(relative),
-                crate::privacy::records::DerivedZone {
-                    zone: label
-                        .get("zone")
-                        .and_then(|z| z.as_str())
-                        .ok_or("Missing privacy zone")?
-                        .into(),
-                    origin: label
-                        .get("origin")
-                        .and_then(|o| o.as_str())
-                        .map(str::to_string),
-                },
-            );
-        }
-    }
-    for file in &candidate.files {
-        let origin = PathBuf::from(&candidate.repository).join(&file.path);
-        if let Some(record) = records.iter().find(|r| PathBuf::from(&r.path) == origin) {
-            labels.insert(
-                scope.root.join(&file.path),
-                crate::privacy::records::DerivedZone {
-                    zone: record.zone.clone(),
-                    origin: Some(record.path.clone()),
-                },
-            );
-        }
-    }
-    Ok(())
+    let model = session.lock().await.thread.model.clone();
+    super::context::check_candidate_paths(app, &model, candidate, Some(&scope))
 }
 
 pub async fn inspected_candidate(
@@ -825,24 +763,14 @@ pub(crate) async fn apply(
     review_id: &str,
     operation: Operation,
 ) -> std::result::Result<Review, String> {
-    apply_with_privacy(root, review_id, operation, vec![]).await
-}
-
-pub(crate) async fn apply_with_privacy(
-    root: PathBuf,
-    review_id: &str,
-    operation: Operation,
-    privacy: Vec<refact_privacy::FileRecord>,
-) -> std::result::Result<Review, String> {
     // Runtime bookkeeping commutes with authoring; a concurrent writer is never a failure.
     let mut attempts = 0;
     loop {
         let id = review_id.to_owned();
         let operation = operation.clone();
-        let privacy = privacy.clone();
         let result = super::service::with_store(root.clone(), move |store| {
             let review = store.load(&id)?;
-            store.mutate_with_privacy(
+            store.mutate(
                 &id,
                 Mutation {
                     expected_revision: review.revision,
@@ -854,7 +782,6 @@ pub(crate) async fn apply_with_privacy(
                     at_ms: chrono::Utc::now().timestamp_millis(),
                     operation,
                 },
-                privacy,
             )
         })
         .await;

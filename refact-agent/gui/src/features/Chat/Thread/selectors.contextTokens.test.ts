@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { RootState } from "../../../app/store";
 import {
   selectLastAssistantMessageWithTokensById,
-  selectPrivacyFilesById,
   selectThreadTotalUsageById,
 } from "./selectors";
 
@@ -156,48 +155,5 @@ describe("selectThreadTotalUsageById", () => {
     ]);
 
     expect(selectThreadTotalUsageById(state, "thread-A")).toBeUndefined();
-  });
-});
-
-describe("selectPrivacyFilesById", () => {
-  it("keeps the same result for text-only changes, but not for a changed privacy record", () => {
-    const message = {
-      role: "assistant",
-      content: "before",
-      extra: {
-        privacy: {
-          files: [
-            { path: "notes.txt", zone: "internal", attribution: "observed" },
-          ],
-        },
-      },
-    };
-    const before = selectPrivacyFilesById(
-      stateWithMessages([message]),
-      "thread-A",
-    );
-    const after = selectPrivacyFilesById(
-      stateWithMessages([{ ...message, content: "after" }]),
-      "thread-A",
-    );
-    expect(after).toBe(before);
-    const updated = selectPrivacyFilesById(
-      stateWithMessages([
-        {
-          ...message,
-          extra: {
-            privacy: {
-              files: [
-                { path: "notes.txt", zone: "blocked", attribution: "declared" },
-              ],
-            },
-          },
-        },
-      ]),
-      "thread-A",
-    );
-    expect(updated).toEqual([
-      { path: "notes.txt", zone: "blocked", attribution: "declared" },
-    ]);
   });
 });

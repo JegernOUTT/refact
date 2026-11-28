@@ -45,7 +45,9 @@ use crate::memories::memo_record_visible_to_memory_reader;
 use crate::knowledge_graph::build_knowledge_graph;
 use crate::knowledge_index::format_related_memories_section;
 use crate::postprocessing::pp_command_output::OutputFilter;
+use crate::privacy::filename_filter::check_path;
 use crate::tools::native_enrichment::{workspace_roots, NativeReferences};
+use crate::tools::scope_utils::filter_filename_candidates;
 
 pub struct ToolGetKnowledge {
     pub config_path: String,
@@ -111,11 +113,12 @@ impl Tool for ToolGetKnowledge {
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         info!("knowledge search {:?}", args);
 
-        let (gcx, execution_scope, memory_reader) = {
+        let (gcx, execution_scope, model, memory_reader) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
+                cgcx.current_model.clone(),
                 crate::tools::tool_task_memory::related_memory_access_context(
                     cgcx.task_meta.as_ref(),
                 ),
@@ -128,12 +131,17 @@ impl Tool for ToolGetKnowledge {
             None => return Err("argument `search_key` is missing".to_string()),
         };
 
+        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let memories = memories_search(gcx.clone(), &search_key, 5, None).await?;
 
         let mut seen_memids = HashSet::new();
         let mut unique_memories = Vec::new();
         for memory in memories {
-            if seen_memids.insert(memory.memid.clone())
+            if memory
+                .file_path
+                .as_deref()
+                .is_none_or(|path| check_path(&gcx, &model, path).is_ok())
+                && seen_memids.insert(memory.memid.clone())
                 && memo_record_visible_to_memory_reader(&memory, &memory_reader).await
             {
                 unique_memories.push(memory);
@@ -156,6 +164,7 @@ impl Tool for ToolGetKnowledge {
                 if let Some(doc) = kg.get_doc_by_id(&id) {
                     if doc.frontmatter.is_active()
                         && !seen_memids.contains(&id)
+                        && check_path(&gcx, &model, &doc.path).is_ok()
                         && crate::tools::tool_task_memory::memory_tag_set_visible_to_reader(
                             doc.frontmatter.tags.iter().map(String::as_str),
                             doc.frontmatter
@@ -243,7 +252,8 @@ impl Tool for ToolGetKnowledge {
                     .collect();
                 tags.sort();
                 tags.dedup();
-                let cards = idx_guard.related_for_tags(&tags, 8);
+                let mut cards = idx_guard.related_for_tags(&tags, 8);
+                filter_filename_candidates(&mut cards, &gcx, &model, |card| card.file_path.as_path());
                 format_related_memories_section(&cards, &memory_reader)
             };
 
@@ -263,14 +273,6 @@ impl Tool for ToolGetKnowledge {
                     output_filter: Some(OutputFilter::no_limits()),
                     ..Default::default()
                 };
-                crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-                let records = crate::privacy::records::declared_file_records(
-                    &gcx,
-                    unique_memories
-                        .iter()
-                        .filter_map(|memory| memory.file_path.clone()),
-                )?;
-                crate::privacy::records::merge_records(&mut message, records);
                 message.extra.insert(
                     refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
                     serde_json::to_value(knowledge_output(&unique_memories)).unwrap(),

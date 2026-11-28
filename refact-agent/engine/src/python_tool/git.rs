@@ -105,8 +105,8 @@ impl NestedDispatcher {
         let outcome = self
             .git_inner(parsed, too_large.as_deref(), &mut record, &mut logged_args)
             .await;
-        let (result, privacy, stop_run) = match outcome {
-            Ok((value, privacy)) => {
+        let (result, stop_run) = match outcome {
+            Ok(value) => {
                 let ok = value["ok"] == true;
                 record.status = if ok {
                     PythonCallStatus::Ok
@@ -118,7 +118,7 @@ impl NestedDispatcher {
                         .as_str()
                         .unwrap_or(""),
                 );
-                (HostResult::Ok(value), privacy, false)
+                (HostResult::Ok(value), false)
             }
             Err((exc_type, message, stopped)) => {
                 record.status = if stopped {
@@ -134,7 +134,6 @@ impl NestedDispatcher {
                         exc_type: exc_type.into(),
                         message,
                     },
-                    Vec::new(),
                     stopped,
                 )
             }
@@ -146,7 +145,6 @@ impl NestedDispatcher {
             &logged_args,
             None,
             result,
-            privacy,
             Vec::new(),
             stop_run,
         )
@@ -159,7 +157,7 @@ impl NestedDispatcher {
         too_large: Option<&str>,
         record: &mut PythonCallRecord,
         logged_args: &mut Value,
-    ) -> Result<(Value, Vec<Value>), Raise> {
+    ) -> Result<Value, Raise> {
         let c = &self.config;
         if let Some(size) = too_large {
             return Err((
@@ -194,12 +192,12 @@ impl NestedDispatcher {
         let read_context = crate::files_in_workspace::prepare_file_read_context(gcx.clone()).await;
         let settings = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let privacy = crate::privacy::LegacyPrivacyMatcher::new(&settings);
-        let snapshot =
-            crate::privacy::classification_cache::snapshot(gcx).map_err(privacy_error)?;
+        let snapshot = Arc::new(crate::privacy::classification_cache::snapshot(gcx).map_err(privacy_error)?);
         let written = WrittenRules::new(&c.deny_read, &c.project_root);
         let hostfs =
             refact_python_kernel::hostfs::HostFs::new(refact_python_kernel::hostfs::HostFsConfig {
                 deny_read: c.deny_read.clone(),
+                filename_filter: c.filename_filter.clone(),
                 project_root: c.project_root.clone(),
                 ..Default::default()
             });
@@ -263,46 +261,18 @@ impl NestedDispatcher {
             Ok(Err(GitError::Cancelled)) => return Err(cancelled()),
             Ok(Err(GitError::Failed(message))) => {
                 snapshot.finish(gcx).map_err(privacy_error)?;
-                return Ok((failed_envelope(&message), Vec::new()));
+                return Ok(failed_envelope(&message));
             }
             Ok(Ok(output)) => output,
         };
-        #[cfg(test)]
-        crate::privacy::classification_cache::observe(gcx, "git-output");
         let value = fit_for_script(
             "git()",
             json!({"ok":true,"data":output.data,"text":output.summary,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":output.truncated}),
             c.max_nested_result_bytes,
             false,
         );
-        if value["ok"] != true || output.paths.is_empty() {
-            snapshot.finish(gcx).map_err(privacy_error)?;
-            return Ok((value, Vec::new()));
-        }
-        let derived = c.ccx.lock().await.derived_privacy_zones.clone();
-        let records = crate::privacy::records::observed_file_records_with_derived(
-            gcx,
-            output.paths,
-            &derived,
-        )
-        .map_err(|error| {
-            (
-                "PermissionError",
-                format!(
-                    "git(): privacy records of the files it read could not be verified: {error}"
-                ),
-                false,
-            )
-        })?;
-        let privacy = if records.is_empty() {
-            Vec::new()
-        } else {
-            vec![json!(refact_privacy::PrivacyRecord {
-                files: records
-            })]
-        };
         snapshot.finish(gcx).map_err(privacy_error)?;
-        Ok((value, privacy))
+        Ok(value)
     }
 
     /// `PreToolUse` with tool `git` and the checked arguments; a rewrite is checked again.

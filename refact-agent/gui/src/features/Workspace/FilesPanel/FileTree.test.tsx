@@ -26,16 +26,13 @@ const privacyResponse: PrivacyPolicyResponse = {
         name: "secrets",
         patterns: [".env*"],
         send_to: ["trusted"],
-        on_shell_read: "withhold",
       },
       {
         name: "normal",
         patterns: ["**"],
         send_to: ["*"],
-        on_shell_read: "withhold",
       },
     ],
-    subagents: { report_declassifies: true },
     tool_access: { providers: {} },
   },
   destinations: [
@@ -188,15 +185,8 @@ describe("FileTree privacy zones", () => {
     ]);
   });
 
-  it("keeps privacy requests bounded for a large directory", async () => {
-    let inspectRequests = 0;
+  it("keeps directory requests bounded for a large directory", async () => {
     const normal = privacyResponse.policy.zones[1];
-    server.use(
-      http.post("*/v1/privacy/inspect", () => {
-        inspectRequests += 1;
-        return HttpResponse.json({});
-      }),
-    );
     const { paths, user } = renderTree(() =>
       Array.from({ length: 500 }, (_, index) => ({
         name: `file-${index}.txt`,
@@ -212,7 +202,6 @@ describe("FileTree privacy zones", () => {
 
     expect(await screen.findByText("file-499.txt")).toBeVisible();
     expect(paths).toEqual(["", rootPath]);
-    expect(inspectRequests).toBe(0);
   });
 });
 

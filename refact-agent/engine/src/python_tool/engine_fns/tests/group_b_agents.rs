@@ -735,7 +735,7 @@ async fn agents_cancel_survives_steps_but_not_a_new_run() {
 }
 
 #[tokio::test]
-async fn agents_message_shows_the_full_text_and_delivery_and_carries_privacy_records() {
+async fn agents_message_shows_the_full_text_and_delivery() {
     let (dir, app, _) = fixture().await;
     let (foreign, _, _) = app
         .agents
@@ -748,7 +748,6 @@ async fn agents_message_shows_the_full_text_and_delivery_and_carries_privacy_rec
         name: "zone_note".into(),
         patterns: vec!["zone_note.txt".into()],
         send_to: vec!["*".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
@@ -779,46 +778,10 @@ async fn agents_message_shows_the_full_text_and_delivery_and_carries_privacy_rec
     assert_eq!(result(&finish(task).await), true);
     let record = app.agents.get_any(&foreign.agent_id).await.unwrap();
     let sent = &record.pending_deliveries[0].messages[0];
-    assert!(
-        sent.extra
-            .get("privacy")
-            .is_some_and(|p| p.to_string().contains("zone_note")),
-        "{:?}",
-        sent.extra
-    );
 }
 
 #[tokio::test]
-async fn agents_message_is_checked_against_the_agents_own_provider() {
-    let (dir, app, _) = fixture().await;
-    let mut request = agent_request("other-root", "other-root", "foreign");
-    request.model = "zone-provider/m".into();
-    let (foreign, _, _) = app.agents.create(request).await.unwrap();
-    std::fs::write(project(&dir).join("zone_a.txt"), "guarded").unwrap();
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones = vec![refact_privacy::Zone {
-        name: "zone_a".into(),
-        patterns: vec!["zone_a.txt".into()],
-        send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-    }];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    let m = run(
-        &app,
-        &format!("x = open('zone_a.txt').read()\ntry:\n    await engine('agents.message', agent_id={:?}, text='zone ' + x)\n    r = 'asked'\nexcept PermissionError as e:\n    r = str(e)\nr", foreign.agent_id),
-    )
-    .await;
-    assert!(
-        result(&m).as_str().unwrap().contains("was not sent"),
-        "{}",
-        result(&m)
-    );
-}
-
-#[tokio::test]
-async fn planner_instructions_are_checked_against_the_planner_model_and_shown_in_full() {
+async fn planner_instructions_are_shown_in_full() {
     let (dir, app, _) = fixture().await;
     planner_on(&app, &dir, "zone-planner/m").await;
     let task_id = crate::tasks::storage::create_task(app.gcx.clone(), "zone task")
@@ -826,50 +789,16 @@ async fn planner_instructions_are_checked_against_the_planner_model_and_shown_in
         .unwrap()
         .id;
     let long = format!("{}zone-hidden-tail", "p".repeat(400));
-    let (task, request) = ask(&app, &format!("await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?})")).await;
+    let (task, request) = ask(&app, &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?}))['ok']")).await;
     let engine = request.engine.clone().unwrap();
     assert_eq!(engine.items[0].new, Some(json!(long)));
-    assert_eq!(
-        engine.items[1].new,
-        Some(json!("the task planner on zone-planner/m"))
-    );
+    assert_eq!(engine.items[1].new, Some(json!("the task planner")));
     decide(&app, &request.request_id, Decision::Deny)
         .await
         .unwrap();
     finish(task).await;
 
-    std::fs::write(project(&dir).join("zone_a.txt"), "guarded").unwrap();
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones = vec![refact_privacy::Zone {
-        name: "zone_a".into(),
-        patterns: vec!["zone_a.txt".into()],
-        send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-    }];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    let m = run(
-        &app,
-        &format!("x = open('zone_a.txt').read()\ntry:\n    await engine('agents.set_planner_instructions', task_id={task_id:?}, content='zone ' + x)\n    r = 'asked'\nexcept PermissionError as e:\n    r = str(e)\nr"),
-    )
-    .await;
-    assert!(
-        result(&m).as_str().unwrap().contains("was not sent"),
-        "{}",
-        result(&m)
-    );
-
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones[0].send_to = vec!["model".into(), "zone-planner".into()];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    let (task, request) = ask(
-        &app,
-        &format!("x = open('zone_a.txt').read()\n(await engine('agents.set_planner_instructions', task_id={task_id:?}, content='zone ' + x))['ok']"),
-    )
-    .await;
+    let (task, request) = ask(&app, &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?}))['ok']")).await;
     decide(&app, &request.request_id, Decision::AllowOnce)
         .await
         .unwrap();

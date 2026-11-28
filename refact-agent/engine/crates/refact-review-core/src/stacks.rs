@@ -301,22 +301,6 @@ impl ReviewStore {
         request_key: &str,
         candidates: Vec<(String, Candidate)>,
     ) -> Result<StackManifest> {
-        self.publish_stack_refresh_with_privacy(
-            manifest,
-            expected_revision,
-            request_key,
-            candidates,
-            vec![],
-        )
-    }
-    pub fn publish_stack_refresh_with_privacy(
-        &self,
-        manifest: StackManifest,
-        expected_revision: u64,
-        request_key: &str,
-        candidates: Vec<(String, Candidate)>,
-        privacy: Vec<(String, Vec<refact_privacy::FileRecord>)>,
-    ) -> Result<StackManifest> {
         let mut c = self
             .connection
             .lock()
@@ -366,8 +350,6 @@ impl ReviewStore {
         ))?);
         let scope = format!("refresh-stack:{}:{}", manifest.owner_chat_id, manifest.id);
         if let Some(response) = replay(&tx, &scope, request_key, &fp)? {
-            retain_member_privacy(&tx, &response, &privacy)?;
-            Self::commit_change(tx)?;
             return Ok(response);
         }
         let manifest = update_in_transaction(&tx, manifest, expected_revision)?;
@@ -433,7 +415,6 @@ impl ReviewStore {
                 )?;
             }
         }
-        retain_member_privacy(&tx, &manifest, &privacy)?;
         remember(&tx, &scope, request_key, &fp, &manifest)?;
         Self::commit_change(tx)?;
         Ok(manifest)
@@ -453,7 +434,6 @@ impl ReviewStore {
             candidates,
             false,
             None,
-            vec![],
         )
     }
 
@@ -500,7 +480,6 @@ impl ReviewStore {
             candidates,
             true,
             None,
-            vec![],
         )
     }
 
@@ -519,47 +498,9 @@ impl ReviewStore {
             candidates,
             true,
             Some(acquisition_fingerprint),
-            vec![],
         )
     }
 
-    pub fn publish_stack_import_with_privacy(
-        &self,
-        manifest: StackManifest,
-        preparation: &str,
-        key: &str,
-        candidates: Vec<(String, Candidate)>,
-        privacy: Vec<(String, Vec<refact_privacy::FileRecord>)>,
-    ) -> Result<StackManifest> {
-        self.publish_stack_import_inner(
-            manifest,
-            preparation,
-            key,
-            candidates,
-            false,
-            None,
-            privacy,
-        )
-    }
-    pub fn publish_stack_entry_acquisition_with_privacy(
-        &self,
-        manifest: StackManifest,
-        token: &str,
-        key: &str,
-        candidates: Vec<(String, Candidate)>,
-        fingerprint: &str,
-        privacy: Vec<(String, Vec<refact_privacy::FileRecord>)>,
-    ) -> Result<StackManifest> {
-        self.publish_stack_import_inner(
-            manifest,
-            token,
-            key,
-            candidates,
-            true,
-            Some(fingerprint),
-            privacy,
-        )
-    }
     fn publish_stack_import_inner(
         &self,
         mut manifest: StackManifest,
@@ -568,7 +509,6 @@ impl ReviewStore {
         mut candidates: Vec<(String, Candidate)>,
         discovery_only: bool,
         acquisition_fingerprint: Option<&str>,
-        privacy: Vec<(String, Vec<refact_privacy::FileRecord>)>,
     ) -> Result<StackManifest> {
         validate_manifest(&manifest)?;
         check_revision(0, manifest.revision)?;
@@ -596,8 +536,6 @@ impl ReviewStore {
         let acquisition_scope = format!("entry-acquisition:{}:{}", manifest.owner_chat_id, token);
         if let Some(fp) = acquisition_fingerprint {
             if let Some(response) = replay(&tx, &acquisition_scope, request_key, fp)? {
-                retain_member_privacy(&tx, &response, &privacy)?;
-                Self::commit_change(tx)?;
                 return Ok(response);
             }
         }
@@ -681,8 +619,6 @@ impl ReviewStore {
         let fp = content_hash(&serde_json::to_vec(&semantic)?);
         let scope = format!("publish-stack:{}:{}", manifest.owner_chat_id, manifest.id);
         if let Some(response) = replay(&tx, &scope, request_key, &fp)? {
-            retain_member_privacy(&tx, &response, &privacy)?;
-            Self::commit_change(tx)?;
             return Ok(response);
         }
         let exists: bool = tx.query_row(
@@ -700,7 +636,6 @@ impl ReviewStore {
                 .find(|m| m.id == member_id)
                 .ok_or(Error::NotFound)?;
             let review = Review {
-                privacy: vec![],
                 schema_version: SCHEMA_VERSION,
                 id: uuid::Uuid::new_v4().to_string(),
                 owner_chat_id: manifest.owner_chat_id.clone(),
@@ -770,7 +705,6 @@ impl ReviewStore {
                 )?;
             }
         }
-        retain_member_privacy(&tx, &manifest, &privacy)?;
         save(&tx, &manifest)?;
         tx.execute("INSERT INTO stack_confirmations VALUES(?1,?2,?3) ON CONFLICT(chat) DO UPDATE SET stack_id=excluded.stack_id,fingerprint=excluded.fingerprint", params![manifest.owner_chat_id, manifest.id, expected_preparation])?;
         remember(&tx, &scope, request_key, &fp, &manifest)?;
@@ -961,8 +895,6 @@ impl ReviewStore {
             .map_err(|_| invalid("poisoned store"))?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fp)? {
-            let r = crate::privacy::retain(&tx, r, &[])?;
-            Self::commit_change(tx)?;
             return Ok(r);
         }
         let mut m = load_stack(&tx, stack_id)?;
@@ -990,7 +922,6 @@ impl ReviewStore {
         // singleton: staging stack candidates must not alter its execution context.
         let r = {
             let r = Review {
-                privacy: vec![],
                 schema_version: SCHEMA_VERSION,
                 id: uuid::Uuid::new_v4().to_string(),
                 owner_chat_id: m.owner_chat_id.clone(),
@@ -1045,8 +976,6 @@ impl ReviewStore {
             .map_err(|_| invalid("poisoned store"))?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fp)? {
-            let r = crate::privacy::retain(&tx, r, &[])?;
-            Self::commit_change(tx)?;
             return Ok(r);
         }
         let r = crate::store::load(&tx, review_id)?;
@@ -1055,37 +984,4 @@ impl ReviewStore {
         Self::commit_change(tx)?;
         Ok(r)
     }
-}
-
-fn retain_member_privacy(
-    c: &Connection,
-    manifest: &StackManifest,
-    privacy: &[(String, Vec<refact_privacy::FileRecord>)],
-) -> Result<()> {
-    let mut seen = HashSet::new();
-    for (id, records) in privacy {
-        let member = manifest
-            .members
-            .iter()
-            .find(|m| &m.id == id)
-            .ok_or_else(|| invalid("unknown privacy member"))?;
-        if !seen.insert(id)
-            || (manifest.scope_choice.scope != StackScope::Whole
-                && id != &manifest.scope_choice.selected_member_id)
-        {
-            return Err(invalid("privacy outside selected members"));
-        }
-        let review = crate::store::load(
-            c,
-            member
-                .review_id
-                .as_deref()
-                .ok_or_else(|| invalid("unbound privacy member"))?,
-        )?;
-        if review.owner_chat_id != manifest.owner_chat_id {
-            return Err(invalid("privacy member owner mismatch"));
-        }
-        crate::privacy::retain(c, review, records)?;
-    }
-    Ok(())
 }

@@ -22,6 +22,7 @@ type Build = Arc<dyn Fn(&ReviewStore, &Review) -> Outcome<Operation> + Send + Sy
 pub struct Target {
     pub app: AppState,
     pub chat: String,
+    pub model: String,
     pub root: PathBuf,
     pub review: Review,
     pub stack: Option<StackManifest>,
@@ -130,6 +131,7 @@ pub async fn target(ccx: &Ccx, member: Option<&str>) -> Outcome<Option<Target>> 
     Ok(Some(Target {
         app,
         chat,
+        model: ccx.lock().await.current_model.clone(),
         root,
         review,
         stack,
@@ -313,31 +315,9 @@ pub fn anchor_in(
         .map_err(describe)
 }
 
-/// Provenance carried by the chat so far plus the files this write quotes.
-pub async fn provenance(
-    ccx: &Ccx,
-    target: &Target,
-    paths: &[String],
-) -> Outcome<Vec<refact_privacy::FileRecord>> {
-    let mut sources = ccx.lock().await.messages.clone();
-    let live = target
-        .app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(&target.chat)
-        .cloned();
-    if let Some(live) = live {
-        sources.extend(live.lock().await.messages.iter().cloned());
-    }
-    let mut records = crate::privacy::records::records_to_carry(&sources)
-        .map_err(|error| format!("Review source provenance unavailable: {error}"))?;
-    records.extend(crate::privacy::records::declared_file_records(
-        &target.app.gcx,
-        origin_paths(target, paths),
-    )?);
-    Ok(records)
+pub fn check_paths(target: &Target, paths: &[String]) -> Outcome<()> {
+    let paths = origin_paths(target, paths);
+    super::context::check_paths(&target.app, &target.model, paths.iter().map(PathBuf::as_path))
 }
 
 pub fn origin_paths(target: &Target, paths: &[String]) -> Vec<PathBuf> {
@@ -357,7 +337,6 @@ pub fn origin_paths(target: &Target, paths: &[String]) -> Vec<PathBuf> {
 pub(super) async fn mutate(
     target: &Target,
     key: String,
-    privacy: Vec<refact_privacy::FileRecord>,
     build: Build,
 ) -> Outcome<Review> {
     for _ in 0..8 {
@@ -383,13 +362,12 @@ pub(super) async fn mutate(
             at_ms: service::now_ms(),
             operation: operation?,
         };
-        match service::model_mutate_with_privacy(
+        match service::model_mutate(
             target.root.clone(),
             target.chat.clone(),
             target.review.id.clone(),
             target.chat.clone(),
             mutation,
-            privacy.clone(),
         )
         .await
         {

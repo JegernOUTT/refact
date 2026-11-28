@@ -46,14 +46,6 @@ async fn other(
     let mut tool = ChatMessage::new("tool".into(), "zone file text".into());
     tool.message_id = format!("{id}-m2");
     tool.tool_call_id = "t1".into();
-    crate::privacy::records::attach_record(
-        &mut tool,
-        refact_privacy::FileRecord {
-            path: "/zone/secret.txt".into(),
-            zone: "zone_secret".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        },
-    );
     let mut last = ChatMessage::new("assistant".into(), "done".into());
     last.message_id = format!("{id}-m3");
     s.messages = vec![user, tool, last];
@@ -185,7 +177,7 @@ async fn set_title_renames_even_a_busy_chat_and_deny_leaves_it() {
 }
 
 #[tokio::test]
-async fn send_delivers_with_run_records_and_is_risky_for_autonomous_chats() {
+async fn send_delivers_and_is_risky_for_autonomous_chats() {
     let (dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-send", |s| {
@@ -199,7 +191,6 @@ async fn send_delivers_with_run_records_and_is_risky_for_autonomous_chats() {
         name: "zone_note".into(),
         patterns: vec!["run_secret.txt".into()],
         send_to: vec!["*".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
@@ -232,46 +223,8 @@ async fn send_delivers_with_run_records_and_is_risky_for_autonomous_chats() {
         .chain(s.pending_deliveries.iter().flat_map(|d| d.messages.iter()))
         .find(|m| m.content.content_text_only() == "zone hello")
         .unwrap();
-    assert!(
-        sent.extra
-            .get("privacy")
-            .is_some_and(|p| p.to_string().contains("zone_note")),
-        "{:?}",
-        sent.extra
-    );
 }
 
-#[tokio::test]
-async fn send_is_refused_when_the_run_data_may_not_reach_that_chats_model() {
-    let (dir, app, _) = fixture().await;
-    install(&app).await;
-    let target = other(&app, "zone-egress", |_| {}).await;
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones = vec![refact_privacy::Zone {
-        name: "zone_a".into(),
-        patterns: vec!["zone_a.txt".into()],
-        send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-    }];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    std::fs::write(dir.path().join("project/zone_a.txt"), "guarded").unwrap();
-    let m = run(&app, "x = open('zone_a.txt').read()\nawait engine('chats.send', chat_id='zone-egress', text='zone ' + x)").await;
-    assert_eq!(error_type(&m), "PermissionError", "{:?}", m.extra);
-    assert!(session(&app)
-        .await
-        .lock()
-        .await
-        .runtime
-        .python_approvals
-        .is_empty());
-    let s = target.lock().await;
-    assert!(
-        s.pending_deliveries.is_empty() && s.messages.len() == 3,
-        "something was sent"
-    );
-}
 
 #[tokio::test]
 async fn abort_stops_a_busy_chat_and_is_nothing_for_an_idle_one() {
@@ -308,7 +261,7 @@ async fn abort_stops_a_busy_chat_and_is_nothing_for_an_idle_one() {
 }
 
 #[tokio::test]
-async fn fork_copies_history_and_keeps_privacy_records() {
+async fn fork_copies_history() {
     let (_dir, app, _) = fixture().await;
     other(&app, "zone-fork", |_| {}).await;
     let missing = run(
@@ -325,11 +278,6 @@ async fn fork_copies_history_and_keeps_privacy_records() {
     let forked = app.chat.sessions.read().await[&new_id].clone();
     let s = forked.lock().await;
     assert_eq!(s.thread.parent_id.as_deref(), Some("zone-fork"));
-    let records = crate::privacy::records::records_to_carry(&s.messages).unwrap();
-    assert!(
-        records.iter().any(|r| r.zone == "zone_secret"),
-        "the fork dropped the source's records"
-    );
 }
 
 #[tokio::test]

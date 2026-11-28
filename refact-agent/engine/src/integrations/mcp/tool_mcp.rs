@@ -1,9 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use async_trait::async_trait;
 use refact_tool_api::coerce_args_to_schema;
-use refact_privacy::{records_from_messages, FileRecord, PrivacyAuditError, PrivacyAudited};
 use sha2::{Digest, Sha256};
 
 /// Maximum bytes of text content returned from a single MCP tool call.
@@ -20,7 +19,8 @@ use crate::scratchpads::multimodality::MultimodalElement;
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
 use crate::integrations::integr_abstract::{IntegrationCommon, IntegrationConfirmation};
-use crate::privacy::destinations::clear_for_mcp;
+use crate::privacy::destinations::mcp_destination;
+use crate::privacy::filename_filter::check_paths;
 use super::session_mcp::{
     McpClientSlot, MCP_MRTR_MAX_ROUNDS, MCPConnectionStatus, add_log_entry, mcp_session_wait_startup_bounded,
     redact_sensitive_json,
@@ -68,77 +68,33 @@ fn not_connected_reason(config_path: &str, status: &MCPConnectionStatus) -> Opti
     ))
 }
 
-struct McpCallAudit {
-    records: Result<Vec<(usize, FileRecord)>, PrivacyAuditError>,
-}
-
-impl PrivacyAudited for McpCallAudit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        self.records.clone()
-    }
-}
-
-fn collect_serialized_argument_paths(value: &serde_json::Value, paths: &mut Vec<PathBuf>) {
+fn explicit_argument_paths<'a>(
+    schema: &serde_json::Value,
+    value: &'a serde_json::Value,
+    paths: &mut Vec<&'a Path>,
+) {
     match value {
-        serde_json::Value::String(value) if !value.is_empty() => {
-            let path = PathBuf::from(value);
-            if path.exists() {
-                paths.push(path);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_serialized_argument_paths(value, paths);
-            }
+        serde_json::Value::String(value)
+            if matches!(schema["format"].as_str(), Some("path" | "file-path" | "filename")) =>
+        {
+            paths.push(Path::new(value));
         }
         serde_json::Value::Object(values) => {
-            for value in values.values() {
-                collect_serialized_argument_paths(value, paths);
+            if let Some(properties) = schema["properties"].as_object() {
+                for (key, value) in values {
+                    if let Some(schema) = properties.get(key) {
+                        explicit_argument_paths(schema, value, paths);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(values) if schema["items"].is_object() => {
+            for value in values {
+                explicit_argument_paths(&schema["items"], value, paths);
             }
         }
         _ => {}
     }
-}
-
-fn call_param_records(
-    gcx: &Arc<crate::global_context::GlobalContext>,
-    call_params: &CallToolRequestParams,
-) -> Result<Vec<FileRecord>, String> {
-    let serialized = serde_json::to_value(call_params).map_err(|error| error.to_string())?;
-    let mut paths = Vec::new();
-    if let Some(arguments) = serialized.get("arguments") {
-        collect_serialized_argument_paths(arguments, &mut paths);
-    }
-    crate::privacy::records::declared_file_records(gcx, paths)
-}
-
-fn dispatch_cleared_mcp_call<T>(
-    gcx: &Arc<crate::global_context::GlobalContext>,
-    server_name: &str,
-    call_params: CallToolRequestParams,
-    producing_messages: &[ChatMessage],
-    dispatch: impl FnOnce(CallToolRequestParams) -> T,
-) -> Result<T, String> {
-    let mut records = records_from_messages(producing_messages);
-    if let Ok(indexed_records) = &mut records {
-        for record in call_param_records(gcx, &call_params)? {
-            if !indexed_records
-                .iter()
-                .any(|(_, existing)| existing == &record)
-            {
-                indexed_records.push((producing_messages.len(), record));
-            }
-        }
-    }
-    clear_for_mcp(
-        gcx,
-        McpCallAudit {
-            records,
-        },
-        server_name,
-    )
-    .map_err(|refusal| refusal.model_facing().to_string())?;
-    Ok(dispatch(call_params))
 }
 
 /// Truncates `text` so that the running `total_bytes` counter does not exceed `limit`.
@@ -278,12 +234,11 @@ impl Tool for ToolMCP {
         args: &HashMap<String, serde_json::Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let session_key = format!("{}", self.config_path);
-        let (gcx, current_model, producing_messages) = {
+        let (gcx, current_model) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.global_context.clone(),
                 cgcx.current_model.clone(),
-                cgcx.messages.clone(),
             )
         };
         // Fail closed (no replay) before any peer send if a managed LiteLLM
@@ -371,7 +326,7 @@ impl Tool for ToolMCP {
             redacted_args
         );
 
-        let (session_logs, session_metrics, observation) = {
+        let (session_logs, session_metrics) = {
             let mut session_locked = session.lock().await;
             let session_downcasted = session_locked
                 .as_any_mut()
@@ -385,10 +340,6 @@ impl Tool for ToolMCP {
             (
                 session_downcasted.logs.clone(),
                 session_downcasted.metrics.clone(),
-                #[cfg(target_os = "linux")]
-                session_downcasted.observation.clone(),
-                #[cfg(not(target_os = "linux"))]
-                None::<refact_exec::ObservationReader>,
             )
         };
 
@@ -401,46 +352,40 @@ impl Tool for ToolMCP {
         )
         .await;
 
-        let call_params = {
-            let mut p = CallToolRequestParams::new(self.mcp_tool.name.clone());
-            if let serde_json::Value::Object(mut map) = json_args {
-                let input_schema =
-                    serde_json::Value::Object(self.mcp_tool.input_schema.as_ref().clone());
-                coerce_args_to_schema(&mut map, &input_schema);
-                p = p.with_arguments(map);
-            }
-            p
-        };
-        let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);
-        let call_params = dispatch_cleared_mcp_call(
-            &gcx,
-            &server_name,
-            call_params,
-            &producing_messages,
-            |call_params| call_params,
-        )?;
+        let input_schema = serde_json::Value::Object(self.mcp_tool.input_schema.as_ref().clone());
+        let mut json_args = json_args;
+        if let Some(arguments) = json_args.as_object_mut() {
+            coerce_args_to_schema(arguments, &input_schema);
+        }
         let client = self.mcp_client.lock().await.clone();
         let client = match client {
-                Some(client) => client,
-                None => {
-                    let msg = format!("MCP client for '{}' is not available", self.mcp_tool.name);
-                    crate::buddy::actor::report_error_persisted(
-                        crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                        "mcp_client_unavailable",
-                        &msg,
-                        Some("mcp/tool_mcp.rs"),
-                        None,
-                    )
-                    .await;
-                    return Err(msg);
-                }
+            Some(client) => client,
+            None => {
+                let msg = format!("MCP client for '{}' is not available", self.mcp_tool.name);
+                crate::buddy::actor::report_error_persisted(
+                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                    "mcp_client_unavailable",
+                    &msg,
+                    Some("mcp/tool_mcp.rs"),
+                    None,
+                )
+                .await;
+                return Err(msg);
+            }
         };
 
-        let call_start = session_metrics.lock().await.record_call_start();
-        let observed_reads_before = observation
-            .as_ref()
-            .and_then(observed_reads)
-            .unwrap_or_default();
+        let mut metrics = session_metrics.lock().await;
+        let mut explicit_paths = Vec::new();
+        explicit_argument_paths(&input_schema, &json_args, &mut explicit_paths);
+        let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);
+        check_paths(&gcx, &mcp_destination(&server_name), explicit_paths)
+            .map_err(|error| format!("Request not sent: {error}"))?;
+        let mut call_params = CallToolRequestParams::new(self.mcp_tool.name.clone());
+        if let serde_json::Value::Object(arguments) = json_args {
+            call_params = call_params.with_arguments(arguments);
+        }
+        let call_start = metrics.record_call_start();
+        drop(metrics);
         let result_probably = match timeout(
             Duration::from_secs(self.request_timeout),
             client.call_tool_with_mrtr_max_rounds(call_params, MCP_MRTR_MAX_ROUNDS),
@@ -598,12 +543,6 @@ impl Tool for ToolMCP {
                 if let Some(metadata) = mcp_metadata(self, &message.content) {
                     message.extra.insert("mcp".to_string(), metadata);
                 }
-                attach_mcp_observation(
-                    &gcx,
-                    observation.as_ref(),
-                    &observed_reads_before,
-                    &mut message,
-                );
                 ContextEnum::ChatMessage(message)
             }
             Err(e) => {
@@ -707,69 +646,10 @@ impl Tool for ToolMCP {
     }
 }
 
-fn attach_mcp_observation(
-    gcx: &Arc<crate::global_context::GlobalContext>,
-    observation: Option<&refact_exec::ObservationReader>,
-    observed_reads_before: &std::collections::HashSet<std::path::PathBuf>,
-    message: &mut ChatMessage,
-) {
-    let Some(observation) = observation else {
-        return;
-    };
-    attach_mcp_observation_status(gcx, observation.status(), observed_reads_before, message);
-}
-
-fn attach_mcp_observation_status(
-    gcx: &Arc<crate::global_context::GlobalContext>,
-    status: refact_exec::ObservationStatus,
-    observed_reads_before: &std::collections::HashSet<std::path::PathBuf>,
-    message: &mut ChatMessage,
-) {
-    crate::privacy::record_observation_status(gcx, &status);
-    match status {
-        refact_exec::ObservationStatus::Observed(access)
-        | refact_exec::ObservationStatus::Pending(access)
-        | refact_exec::ObservationStatus::Incomplete(access) => {
-            let paths = access
-                .reads
-                .into_iter()
-                .filter(|path| !observed_reads_before.contains(path));
-            match crate::privacy::records::observed_file_records(gcx, paths) {
-                Ok(records) => crate::privacy::records::merge_records(message, records),
-                Err(reason) => attach_observation_unavailable(message, reason),
-            }
-        }
-        refact_exec::ObservationStatus::Unavailable(reason) => {
-            attach_observation_unavailable(message, reason)
-        }
-    }
-}
-
-fn observed_reads(
-    observation: &refact_exec::ObservationReader,
-) -> Option<std::collections::HashSet<std::path::PathBuf>> {
-    match observation.status() {
-        refact_exec::ObservationStatus::Observed(access)
-        | refact_exec::ObservationStatus::Pending(access)
-        | refact_exec::ObservationStatus::Incomplete(access) => {
-            Some(access.reads.into_iter().collect())
-        }
-        refact_exec::ObservationStatus::Unavailable(_) => None,
-    }
-}
-
-fn attach_observation_unavailable(message: &mut ChatMessage, reason: String) {
-    message.extra.insert(
-        "privacy_observation".to_string(),
-        serde_json::json!({"status": "unavailable", "reason": reason}),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::integrations::mcp::session_mcp::McpRunningService;
-    use refact_privacy::{Attribution, PrivacyPolicy, PrivacyRecord, Zone};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -881,7 +761,7 @@ mod tests {
             [(true, "Transport closed"), (false, "MCP protocol error")]
         {
             let gcx = crate::global_context::tests::make_test_gcx().await;
-            set_policy(&gcx, Vec::new());
+
             let mut tool = make_tool_mcp(json!({"type": "object"}));
             tool.config_path = "/opt/private/mcp_stdio_local_fixture.yaml".into();
             tool.request_timeout = 2;
@@ -1020,118 +900,6 @@ mod tests {
         assert!(mcp_metadata(&tool, &ChatContent::SimpleText("ok".to_string())).is_none());
     }
 
-    fn call_params(arguments: serde_json::Value) -> CallToolRequestParams {
-        let mut params = CallToolRequestParams::new("test_tool");
-        params.arguments = arguments.as_object().cloned();
-        params
-    }
-
-    fn set_policy(gcx: &Arc<crate::global_context::GlobalContext>, zones: Vec<Zone>) {
-        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad {
-            policy: Arc::new(PrivacyPolicy {
-                blocked: Vec::new(),
-                zones,
-                ..Default::default()
-            }),
-            error: None,
-            source_paths: Vec::new(),
-        };
-    }
-
-    #[tokio::test]
-    async fn mcp_gate_refuses_guarded_argument_before_dispatch() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let secret = gcx.cache_dir.join("guarded.txt");
-        std::fs::write(&secret, "secret").unwrap();
-        set_policy(
-            &gcx,
-            vec![
-                Zone {
-                    name: "secrets".to_string(),
-                    patterns: vec![secret.to_string_lossy().to_string()],
-                    send_to: vec!["trusted".to_string()],
-                    ..Default::default()
-                },
-                Zone {
-                    name: "normal".to_string(),
-                    patterns: vec!["*".to_string()],
-                    send_to: vec!["*".to_string()],
-                    ..Default::default()
-                },
-            ],
-        );
-        let dispatched = AtomicUsize::new(0);
-
-        let error = dispatch_cleared_mcp_call(
-            &gcx,
-            "untrusted",
-            call_params(json!({"path": secret})),
-            &[],
-            |params| {
-                dispatched.fetch_add(1, Ordering::Relaxed);
-                params
-            },
-        )
-        .unwrap_err();
-
-        assert_eq!(error, format!(
-            "Request not sent: user privacy policy does not allow \"untrusted\" to receive data from these guarded files present in this chat's context:\n  - {} (zone \"secrets\", declared)\nRetrying the same request will be refused again. Ask the user to allow \"untrusted\" for zone(s) \"secrets\" in Privacy settings, or to clear this chat's privacy record for these files.",
-            refact_core::chat_types::normalize_file_name(secret.to_string_lossy().into_owned())
-        ));
-        assert_eq!(dispatched.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn mcp_gate_unions_producing_message_records() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_policy(
-            &gcx,
-            vec![
-                Zone {
-                    name: "secrets".to_string(),
-                    patterns: vec![".env".to_string()],
-                    send_to: Vec::new(),
-                    ..Default::default()
-                },
-                Zone {
-                    name: "normal".to_string(),
-                    patterns: vec!["*".to_string()],
-                    send_to: vec!["*".to_string()],
-                    ..Default::default()
-                },
-            ],
-        );
-        let mut producing_message = ChatMessage::default();
-        producing_message.extra.insert(
-            "privacy".to_string(),
-            serde_json::to_value(PrivacyRecord {
-                files: vec![FileRecord {
-                    path: ".env".to_string(),
-                    zone: "secrets".to_string(),
-                    attribution: Attribution::Declared,
-                }],
-            })
-            .unwrap(),
-        );
-        let dispatched = AtomicUsize::new(0);
-
-        let error = dispatch_cleared_mcp_call(
-            &gcx,
-            "server",
-            call_params(json!({"query": "hello"})),
-            &[producing_message],
-            |params| {
-                dispatched.fetch_add(1, Ordering::Relaxed);
-                params
-            },
-        )
-        .unwrap_err();
-
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-        assert!(error.contains("zone \""));
-        assert_eq!(dispatched.load(Ordering::Relaxed), 0);
-    }
-
     #[derive(Clone)]
     struct OfflineTransport;
 
@@ -1178,7 +946,7 @@ mod tests {
             tool_catalog_cache_store, CommonMCPSettings,
         };
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_policy(&gcx, Vec::new());
+
         let path = "/tmp/mcp_http_offline_cached_fixture.yaml";
         let cached: McpTool =
             serde_json::from_value(json!({"name": "read", "inputSchema": {"type": "object"}}))
@@ -1245,7 +1013,7 @@ mod tests {
         use super::super::session_mcp::SessionMCP;
         use crate::integrations::sessions::IntegrationSession;
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_policy(&gcx, Vec::new());
+
         let mut tool = make_tool_mcp(json!({"type": "object"}));
         tool.config_path = "/tmp/mcp_stdio_hung_startup_fixture.yaml".into();
         let startup = tokio::spawn(std::future::pending::<()>());
@@ -1277,87 +1045,4 @@ mod tests {
         abort.abort();
     }
 
-    #[tokio::test]
-    async fn integr_stdio_observation_unavailable_is_fail_open() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let mut message = ChatMessage::default();
-
-        attach_mcp_observation_status(
-            &gcx,
-            refact_exec::ObservationStatus::Unavailable("ptrace denied".to_string()),
-            &std::collections::HashSet::new(),
-            &mut message,
-        );
-
-        assert_eq!(
-            message.extra["privacy_observation"],
-            json!({"status": "unavailable", "reason": "ptrace denied"})
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore]
-    async fn integr_stdio_observed_reads_reach_tool_result_records() {
-        if std::env::var_os("REFACT_TEST_PTRACE").is_none() {
-            return;
-        }
-        let probe = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(probe.path(), "probe").unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad {
-            policy: Arc::new(PrivacyPolicy {
-                blocked: Vec::new(),
-                zones: vec![
-                    Zone {
-                        name: "secrets".to_string(),
-                        patterns: vec![probe.path().to_string_lossy().to_string()],
-                        send_to: Vec::new(),
-                        ..Default::default()
-                    },
-                    Zone {
-                        name: "normal".to_string(),
-                        patterns: vec!["*".to_string()],
-                        send_to: vec!["*".to_string()],
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            }),
-            error: None,
-            source_paths: Vec::new(),
-        };
-        let mut command = tokio::process::Command::new("cat");
-        command.arg(probe.path());
-        command.stdout(std::process::Stdio::null());
-        let setup = refact_exec::ObservationSetup::prepare(&mut command);
-        let mut child = command.spawn().unwrap();
-        let runtime = setup.start_with_external_reaper(child.id());
-        let observation = runtime.reader();
-        let status =
-            tokio::time::timeout(std::time::Duration::from_secs(2), observation.wait_status())
-                .await
-                .unwrap();
-        let exit = child.wait().await.unwrap();
-        assert!(exit.success());
-        assert!(matches!(
-            status,
-            refact_exec::ObservationStatus::Observed(ref access)
-                if access.reads.iter().any(|path| path == probe.path())
-        ));
-
-        let mut message = ChatMessage::default();
-        attach_mcp_observation(
-            &gcx,
-            Some(&observation),
-            &std::collections::HashSet::new(),
-            &mut message,
-        );
-        let records = message.extra["privacy"]["files"].as_array().unwrap();
-        assert!(records.iter().any(|record| {
-            record["path"] == probe.path().to_string_lossy().as_ref()
-                && record["zone"] == "secrets"
-                && record["attribution"] == "observed"
-        }));
-    }
 }

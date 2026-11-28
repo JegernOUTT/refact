@@ -342,7 +342,6 @@ export function PrivacySettingsSection() {
       name: nextZoneName(currentZones),
       patterns: [],
       send_to: [],
-      on_shell_read: "withhold",
     };
     setZoneDraft([zone, ...currentZones], [null, ...currentOrigins()]);
   }, [currentOrigins, currentZones, setZoneDraft]);
@@ -440,7 +439,7 @@ export function PrivacySettingsSection() {
       <SettingsGroup title="File privacy">
         <SettingItem
           title="Filter files by name or path"
-          description="Apply the filename and path rules below when Refact accesses files through supported tools. This does not scan pasted text or protect shell commands or their output. MCP and subagent access rules, sandboxing, and credential protections are separate."
+          description="Apply the filename and path rules below when Refact accesses files through supported tools. This does not scan pasted text or protect shell commands or their output. MCP tool access, isolation, and credential protections are separate."
           control={
             <Switch
               aria-label="Filter files by name or path"
@@ -545,26 +544,6 @@ export function PrivacySettingsSection() {
             refused at call time.
           </p>
         ) : null}
-      </SettingsGroup>
-
-      <SettingsGroup title="Subagents">
-        <SettingItem
-          title="Subagent reports declassify"
-          description="A subagent's summary may be sent onward even when it read restricted files. Turn off to re-check the parent's destination against everything the subagent read."
-          control={
-            <Switch
-              aria-label="Subagent reports declassify"
-              checked={currentPolicy?.subagents.report_declassifies ?? false}
-              disabled={updateState.isLoading}
-              onCheckedChange={(report_declassifies) =>
-                void save({
-                  ...(currentPolicy ?? data.policy),
-                  subagents: { report_declassifies },
-                })
-              }
-            />
-          }
-        />
       </SettingsGroup>
 
       <SettingsGroup

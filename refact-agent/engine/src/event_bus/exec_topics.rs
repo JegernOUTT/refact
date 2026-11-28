@@ -422,9 +422,6 @@ fn row(snapshot: &ExecProcessSnapshot) -> ExecProcessRow {
         ExecStatus::Exited {
             exit_code,
         } => (ExecProcessStatus::Exited, *exit_code),
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => (ExecProcessStatus::SandboxLauncherFailed, Some(*exit_code)),
         ExecStatus::Failed {
             ..
         } => (ExecProcessStatus::Failed, None),

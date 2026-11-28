@@ -603,9 +603,8 @@ pub(crate) async fn recover_run_config(
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
         .await
         .map_err(|_| "saved child model unavailable")?;
-    let model = crate::caps::resolve_chat_model(caps, &config.model)
+    crate::caps::resolve_chat_model(caps, &config.model)
         .map_err(|_| "saved child model unavailable")?;
-    super::launch_spec::clear_current_context(&app.gcx, &seed.messages, &model.base)?;
     Ok(RecoveredRun {
         config,
         root,
@@ -1102,31 +1101,6 @@ pub async fn spawn_background_agent(
     .await?;
     validate_launch_parent(&app, &req.parent_chat_id, &prepared).await?;
     let launch_digest = launch_digest(&launch_payload);
-    let parent_session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(&req.parent_chat_id)
-        .cloned();
-    let mut launch_provenance = if let Some(parent) = parent_session {
-        let parent = parent.lock().await;
-        parent
-            .work_provenance
-            .snapshot(parent.messages.len(), &crate::file_activity::settings())
-    } else {
-        (Vec::new(), false)
-    };
-    let context = crate::coordination::provenance::WorkProvenance::from_messages(
-        &req.initial_context_messages,
-        &crate::file_activity::settings(),
-    )
-    .snapshot(
-        req.initial_context_messages.len(),
-        &crate::file_activity::settings(),
-    );
-    launch_provenance.0.extend(context.0);
-    launch_provenance.1 &= context.1;
     let (send, receive) = oneshot::channel();
     let (start_send, start_receive) = oneshot::channel();
     let executions = app.agent_executions.clone();
@@ -1143,7 +1117,6 @@ pub async fn spawn_background_agent(
                 launch_payload,
                 launch_digest,
                 project_root,
-                launch_provenance,
                 child_uuid,
                 child_chat_id,
                 start_receive,
@@ -1176,7 +1149,6 @@ async fn accept_prepared_launch(
     launch_payload: refact_agents_core::storage::AcceptedLaunchPayload,
     launch_digest: String,
     project_root: PathBuf,
-    launch_provenance: (Vec<refact_privacy::FileRecord>, bool),
     child_uuid: Uuid,
     child_chat_id: String,
     start_receive: oneshot::Receiver<()>,
@@ -1259,8 +1231,6 @@ async fn accept_prepared_launch(
             .await?;
         return Err("launch cancelled during acceptance".into());
     }
-    app.agent_executions
-        .remember_launch_provenance(&agent_id, launch_provenance);
     let project_identity = crate::coordination::roots::project_identity(&project_root);
     app.agent_executions.remember_scope(&agent_id, project_root);
     let root = req
@@ -1286,7 +1256,6 @@ async fn accept_prepared_launch(
         Ok(ticket) => ticket,
         Err(error) => {
             launch_intent.settle().await;
-            app.agent_executions.forget_launch_provenance(&agent_id);
             let _ = app.agents.mark_failed(&agent_id, error.to_string()).await;
             return Err(error.to_string());
         }
@@ -1297,7 +1266,6 @@ async fn accept_prepared_launch(
         .await
     {
         launch_intent.settle().await;
-        app.agent_executions.forget_launch_provenance(&agent_id);
         let _ = app.agents.mark_failed(&agent_id, error.clone()).await;
         return Err(error);
     }
@@ -1312,7 +1280,6 @@ async fn accept_prepared_launch(
         Ok(record) => record,
         Err(error) => {
             launch_intent.settle().await;
-            app.agent_executions.forget_launch_provenance(&agent_id);
             let _ = app.agents.mark_failed(&agent_id, error.clone()).await;
             return Err(error);
         }
@@ -1356,7 +1323,6 @@ async fn accept_prepared_launch(
         async move {
             if !wait_for_acceptance(start_receive, &abort_flag, &cancel_notify).await {
                 drop(ticket);
-                app.agent_executions.forget_launch_provenance(&agent_id);
                 if let Ok(record) = app
                     .agents
                     .mark_cancelled(
@@ -1385,7 +1351,6 @@ async fn accept_prepared_launch(
                     _ = &mut cancelled => {}
                 }
             };
-            app.agent_executions.forget_launch_provenance(&agent_id);
             let permit = match admission {
                 Ok(permit) => permit,
                 Err(error) => {
@@ -1453,9 +1418,6 @@ async fn accept_prepared_launch(
         },
     );
     if let Err(error) = registration {
-        rejected_app
-            .agent_executions
-            .forget_launch_provenance(&rejected_agent);
         let _ = rejected_app
             .agents
             .mark_cancelled(&rejected_agent, Some(error.clone()))
@@ -1993,7 +1955,7 @@ async fn prepare_launch_for_parent_run(
             .await
             .map_err(|_| "launch model unavailable")?;
         let model = crate::caps::resolve_chat_model(caps, &config.model)?;
-        super::launch_spec::clear_current_context(&app.gcx, &messages, &model.base)?;
+        clear_launch_attachments(app, req, &model.base)?;
     }
     let prepared = PreparedLaunch {
         schema_version: 1,
@@ -2171,7 +2133,6 @@ mod accepted_launch_tests {
             payload,
             digest,
             root,
-            (Vec::new(), true),
             child_uuid,
             child.clone(),
             receive,
@@ -2281,7 +2242,6 @@ mod accepted_launch_tests {
             payload,
             digest,
             root.clone(),
-            (Vec::new(), true),
             child_uuid,
             child.clone(),
             receive,
@@ -2323,7 +2283,6 @@ mod accepted_launch_tests {
             late_payload,
             late_digest,
             root,
-            (Vec::new(), true),
             late_uuid,
             late_child.clone(),
             late_receive,
@@ -2337,10 +2296,6 @@ mod accepted_launch_tests {
         assert!(!app.chat.sessions.read().await.contains_key(&child));
         assert!(!app.chat.sessions.read().await.contains_key(&late_child));
         assert!(record.worktree_id.is_none());
-        assert!(app
-            .agent_executions
-            .launch_provenance(&record.agent_id)
-            .is_none());
         assert_eq!(
             app.agents
                 .list_for_parent("cancel-launcher", Default::default())
@@ -2424,7 +2379,6 @@ mod accepted_launch_tests {
             payload,
             digest,
             root,
-            (Vec::new(), true),
             child_uuid,
             child.clone(),
             receive,
@@ -2441,10 +2395,6 @@ mod accepted_launch_tests {
         );
         assert!(!app.chat.sessions.read().await.contains_key(&child));
         assert!(record.worktree_id.is_none());
-        assert!(app
-            .agent_executions
-            .launch_provenance(&record.agent_id)
-            .is_none());
         assert_eq!(app.work_scheduler.snapshot().active, 0);
         assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
     }
@@ -2525,7 +2475,6 @@ mod accepted_launch_tests {
             payload,
             digest,
             root.clone(),
-            (Vec::new(), true),
             child_uuid,
             child_id.clone(),
             accepted,
@@ -2692,15 +2641,7 @@ mod accepted_launch_tests {
             normal.messages[5].role,
             crate::chat::internal_roles::EVENT_ROLE
         );
-        assert!(crate::privacy::records::records_to_carry(&normal.messages)
-            .unwrap()
-            .is_empty());
-        let normal_prepared = crate::subchat::prepare_subchat_messages(
-            &app.gcx,
-            normal.messages.clone(),
-            &normal.config.model,
-        )
-        .unwrap();
+        let normal_prepared = crate::subchat::prepare_subchat_messages(normal.messages.clone()).unwrap();
         assert_eq!(
             serde_json::to_value(normal_prepared).unwrap(),
             serde_json::to_value(normal.messages).unwrap()
@@ -3006,7 +2947,30 @@ async fn revalidate_prepared_launch(
         .map_err(|_| "accepted launch model unavailable")?;
     let model = crate::caps::resolve_chat_model(caps, &prepared.config.model)
         .map_err(|_| "accepted launch model unavailable")?;
-    super::launch_spec::clear_current_context(&app.gcx, &prepared.messages, &model.base)?;
+    clear_launch_attachments(app, req, &model.base)?;
+    Ok(())
+}
+
+fn clear_launch_attachments(
+    app: &AppState,
+    req: &SpawnRequest,
+    model: &crate::caps::BaseModelRecord,
+) -> Result<(), String> {
+    for message in &req.initial_context_messages {
+        if matches!(
+            message
+                .extra
+                .get("launch_context_source")
+                .and_then(|source| source["type"].as_str()),
+            Some("file_range" | "task_doc" | "memory_ref")
+        ) {
+            super::launch_spec::clear_current_context(
+                &app.gcx,
+                std::slice::from_ref(message),
+                model,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -3286,10 +3250,9 @@ async fn resume_agent_for_parent_run(
         .map_err(|_| {
             "saved child model is unavailable; resume cannot silently change it".to_string()
         })?;
-    let model = crate::caps::resolve_chat_model(caps, &config.model).map_err(|_| {
+    crate::caps::resolve_chat_model(caps, &config.model).map_err(|_| {
         "saved child model is unavailable; resume cannot silently change it".to_string()
     })?;
-    super::launch_spec::clear_current_context(&app.gcx, &messages, &model.base)?;
     let generation = old
         .run_generation
         .checked_add(1)
@@ -3562,7 +3525,7 @@ async fn resume_agent_for_parent_run(
                     crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
                         .await
                         .map_err(|_| "saved child model unavailable")?;
-                let model = crate::caps::resolve_chat_model(caps, &config.model)
+                crate::caps::resolve_chat_model(caps, &config.model)
                     .map_err(|_| "saved child model unavailable")?;
                 let deliveries = super::delivery::drain_authorized(&app, &agent_id, true).await?;
                 let mut followup_messages = Vec::new();
@@ -3575,7 +3538,6 @@ async fn resume_agent_for_parent_run(
                     }
                 }
                 messages.splice(continuation_start..continuation_start, followup_messages);
-                super::launch_spec::clear_current_context(&app.gcx, &messages, &model.base)?;
                 let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
                 if resume_trajectory_revision(&current)? != trajectory_revision {
                     let mut changed = Vec::new();
@@ -3686,11 +3648,6 @@ async fn resume_agent_for_parent_run(
                             current.config.auto_approve_editing_tools;
                         config.auto_approve_dangerous_commands &=
                             current.config.auto_approve_dangerous_commands;
-                        super::launch_spec::clear_current_context(
-                            &app.gcx,
-                            &messages,
-                            &model.base,
-                        )?;
                         let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
                         if resume_trajectory_revision(&current)? != trajectory_revision {
                             return Err(
@@ -3759,11 +3716,6 @@ async fn resume_agent_for_parent_run(
                             current.config.auto_approve_editing_tools;
                         config.auto_approve_dangerous_commands &=
                             current.config.auto_approve_dangerous_commands;
-                        super::launch_spec::clear_current_context(
-                            &app.gcx,
-                            &messages,
-                            &model.base,
-                        )?;
                         install_resumed_session(
                             &app,
                             &trajectory,

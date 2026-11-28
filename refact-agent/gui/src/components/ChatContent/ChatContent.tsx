@@ -74,7 +74,6 @@ import { LogoAnimation } from "../LogoAnimation/LogoAnimation.tsx";
 import { ChatLoading } from "./ChatLoading";
 import { useChatHistoryWindow, type ArchivedChatRow } from "./LoadChatHistory";
 import { DeferredHistoryMessage } from "./DeferredHistoryMessage";
-import { ChatShield } from "../../features/Privacy/ChatShield";
 import {
   removeMessage,
   branchFromChat,
@@ -591,7 +590,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     () => (
       <Flex direction="column" gap="2">
         <ContextRebuildBanner chatId={renderChatId} />
-        <ChatShield threadId={renderChatId} />
         <PlanBanner threadId={renderChatId} />
       </Flex>
     ),

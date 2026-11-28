@@ -1,6 +1,6 @@
 use super::chats_risky::{
     approve, build, deny, guarded_policy, install, message, moved_then_allowed, other,
-    other_fingerprint, record, refused, save,
+    other_fingerprint, refused, save,
 };
 use super::*;
 use crate::chat::types::ChatSession;
@@ -50,12 +50,6 @@ async fn allowed_run(
     (request, finish(task).await)
 }
 
-fn zones(m: &ChatMessage) -> String {
-    m.extra
-        .get("privacy")
-        .map(|p| p.to_string())
-        .unwrap_or_default()
-}
 
 const EDIT_REMOVE_INSERT: &str = "[{'op':'edit','message_id':'zone-pa-m2','text':'zone edited question'},{'op':'remove','message_id':'zone-pa-m3'},{'op':'insert','after':'zone-pa-m4','role':'assistant','text':'zone inserted answer'}]";
 
@@ -206,14 +200,10 @@ async fn patch_inserts_closed_tool_calls_and_removes_calls_with_their_results() 
 }
 
 #[tokio::test]
-async fn patch_deny_changes_nothing_leaves_a_saved_chat_unopened_and_the_shown_records_travel() {
+async fn patch_deny_changes_nothing_leaves_a_saved_chat_unopened() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
     let mut chat = build("zone-pd", |_| {});
-    crate::privacy::records::attach_record(
-        &mut chat.messages[2],
-        record("/x/zone_secret.txt", "zone_secret"),
-    );
     save(&app, &chat).await;
     let before = file_bytes(&app, "zone-pd").await;
     let (request, m) = denied_run(
@@ -230,11 +220,6 @@ async fn patch_deny_changes_nothing_leaves_a_saved_chat_unopened_and_the_shown_r
         file_bytes(&app, "zone-pd").await,
         before,
         "deny wrote the file"
-    );
-    assert!(
-        zones(&m).contains("zone_secret"),
-        "the records of the text the card showed must reach this chat even on deny: {:?}",
-        m.extra
     );
     let calls = std::fs::read_dir(
         std::path::Path::new(m.extra["python"]["run_dir"].as_str().unwrap()).join("calls"),
@@ -556,32 +541,6 @@ async fn patch_refuses_a_chat_whose_processor_took_a_command_that_has_not_starte
     .await;
 }
 
-#[tokio::test]
-async fn patch_carries_run_records_into_new_text_and_checks_egress_first() {
-    let (dir, app, _) = fixture().await;
-    install(&app).await;
-    let target = other(&app, "zone-pe", |_| {}).await;
-    let mut policy = guarded_policy(&app);
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy.clone())
-        .await
-        .unwrap();
-    std::fs::write(dir.path().join("project/zone_a.txt"), "guarded").unwrap();
-    let code = "x = open('zone_a.txt').read()\nawait engine('chats.patch', chat_id='zone-pe', ops=[{'op':'insert','after':'end','role':'assistant','text':'zone ' + x}])";
-    assert_eq!(refused(&app, code).await, "PermissionError");
-    assert_eq!(target.lock().await.messages.len(), 5);
-    policy.zones[0].send_to = vec!["*".into()];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    approve(&app, code).await;
-    let s = target.lock().await;
-    assert_eq!(s.messages.len(), 6);
-    assert!(
-        zones(&s.messages[5]).contains("zone_a"),
-        "{:?}",
-        s.messages[5].extra
-    );
-}
 
 #[tokio::test]
 async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_state() {
@@ -750,58 +709,6 @@ async fn patch_warns_about_goals_and_keeps_text_off_the_call_summary() {
         .contains("#2 user: edit"));
 }
 
-/// D12 and P1: the records of the text a short form's card shows travel into this run. The retry
-/// card shows where it cuts but not that message's text, so nothing of that chat reaches this
-/// one and a retry stays possible from a script that read nothing guarded.
-#[tokio::test]
-async fn short_history_forms_carry_the_records_of_the_text_their_card_shows() {
-    for (function, code, shows_text) in [
-        (
-            "chats.edit_message",
-            "await engine('chats.edit_message', chat_id='zone-sf', message_id='zone-sf-m2', text='zone x')",
-            true,
-        ),
-        (
-            "chats.remove_message",
-            "await engine('chats.remove_message', chat_id='zone-sf', message_id='zone-sf-m2')",
-            true,
-        ),
-        (
-            "chats.retry_from",
-            "await engine('chats.retry_from', chat_id='zone-sf', index=2, text='zone x')",
-            false,
-        ),
-    ] {
-        let (_dir, app, _) = fixture().await;
-        install(&app).await;
-        other(&app, "zone-sf", |s| {
-            crate::privacy::records::attach_record(
-                &mut s.messages[2],
-                record("/x/zone_secret.txt", "zone_secret"),
-            )
-        })
-        .await;
-        let (request, m) = denied_run(
-            &app,
-            &format!("try:\n    {code}\nexcept PermissionError:\n    pass"),
-        )
-        .await;
-        let card = serde_json::to_string(&request.engine.unwrap()).unwrap();
-        assert_eq!(card.contains("zone second question"), shows_text, "{function}: {card}");
-        assert_eq!(
-            zones(&m).contains("zone_secret"),
-            shows_text,
-            "{function}: the records of the text the card showed travel, and only those: {:?}",
-            m.extra
-        );
-        assert!(
-            !serde_json::to_string(&m)
-                .unwrap()
-                .contains("zone second question"),
-            "{function}"
-        );
-    }
-}
 
 /// A1 and A5 for the short forms: their previews plan from the saved file without opening the
 /// chat, a form that starts a turn shows what that chat may do, and the handler opens the chat

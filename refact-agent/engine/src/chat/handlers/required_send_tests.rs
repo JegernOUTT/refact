@@ -79,7 +79,6 @@ impl Fixture {
                     label: "Fixture".into(),
                     text: "local test context".into(),
                     captured_at: "fixture".into(),
-                    records: vec![],
                 },
                 Instant::now(),
             )

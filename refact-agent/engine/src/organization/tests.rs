@@ -11,7 +11,7 @@ fn organization_setting_patch_preserves_other_background_permissions() {
 }
 
 #[tokio::test]
-async fn service_rejects_foreign_children_and_clears_derived_taxonomy_provenance() {
+async fn service_rejects_foreign_children_and_checks_taxonomy_database_filename() {
     use crate::{app_state::AppState, coordination::scope::WorkCaller, caps::BaseModelRecord};
     let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let foreign = tempfile::tempdir().unwrap();
@@ -54,15 +54,12 @@ async fn service_rejects_foreign_children_and_clears_derived_taxonomy_provenance
     assert!(super::service::items(&app, &caller, lookup("foreign"))
         .await
         .is_err());
-    let path = dir.path().join("guarded.rs");
-    std::fs::write(&path, "guarded").unwrap();
+    let path = Store::path(dir.path());
     app.gcx.privacy_policy_load.write().unwrap().policy =
         std::sync::Arc::new(refact_privacy::PrivacyPolicy {
             blocked: vec![path.to_string_lossy().to_string()],
             ..Default::default()
         });
-    let records = crate::privacy::records::declared_file_records(&app.gcx, [path]).unwrap();
-    merge_provenance(&Store::open(dir.path()).unwrap().conn, &records).unwrap();
     assert!(
         super::service::taxonomy(&app, &caller, TaxonomyKind::Topics, 200, None)
             .await
@@ -131,7 +128,7 @@ fn cancelled_apply_rolls_back_revision_request_and_taxonomy() {
         }],
     );
     assert!(store
-        .apply_guarded(&req, Authority::User, &[], || Err(Error::conflict(
+        .apply_guarded(&req, Authority::User, || Err(Error::conflict(
             "cancelled"
         )))
         .is_err());

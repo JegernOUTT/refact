@@ -328,7 +328,6 @@ window.fetch = async (input, init) => {
       policy: {
         blocked: [],
         zones: [],
-        subagents: { report_declassifies: true },
         tool_access: { providers: {} },
       },
       destinations: [],
@@ -336,15 +335,6 @@ window.fetch = async (input, init) => {
       error: null,
       source_paths: [],
       has_project_overrides: false,
-    });
-  if (path === "/v1/privacy/inspect")
-    return json({
-      chat_id: threadId,
-      destination: { id: model, kind: "provider", display_name: model },
-      sendable: true,
-      records: [],
-      blocked: [],
-      refusal: null,
     });
   return json({});
 };

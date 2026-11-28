@@ -85,30 +85,6 @@ const OVERWRITE_WARNING: &str =
 const DELETE_WARNING: &str =
     "The memory file is removed from disk and cannot be restored by the engine.";
 
-/// The run's privacy records and this chat's history must be allowed to reach `destination`.
-pub(super) async fn egress(
-    ctx: &EngineCtx,
-    destination: refact_privacy::Destination,
-    what: &str,
-) -> Result<(), EngineError> {
-    ctx.clear_for(&destination)
-        .await
-        .map_err(|refusal| EngineError::Permission(format!("{what} was not sent: {refusal}")))
-}
-
-/// A memory is read by every chat of the project, whatever model it uses.
-async fn shared_memory_egress(ctx: &EngineCtx, what: &str) -> Result<(), EngineError> {
-    egress(
-        ctx,
-        refact_privacy::Destination {
-            id: refact_privacy::DestinationId("project_knowledge".into()),
-            kind: refact_privacy::DestinationKind::Provider,
-            display_name: "project knowledge (read by every chat)".into(),
-        },
-        what,
-    )
-    .await
-}
 
 fn enrichment_preview<'a>(
     ctx: &'a EngineCtx,
@@ -141,12 +117,6 @@ fn enrichment_preview<'a>(
         let config = crate::knowledge::enrichment::enrichment_config(ctx.app.gcx.clone())
             .await
             .map_err(EngineError::Failed)?;
-        egress(
-            ctx,
-            crate::privacy::records::provider_destination(&config.model),
-            "the text",
-        )
-        .await?;
         budget
             .started
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -202,11 +172,6 @@ fn enrichment_preview<'a>(
             json!({"query_used":query,"rewritten_text":rewritten,"items":rows}),
             format!("{} memories would be attached", rows.len()),
         );
-        if !paths.is_empty() {
-            let records = crate::privacy::records::declared_file_records(&ctx.app.gcx, paths)
-                .map_err(failed)?;
-            output.privacy.push(json!({ "files": records }));
-        }
         Ok(output)
     })
 }
@@ -282,7 +247,6 @@ fn update_preview<'a>(
             .iter()
             .any(|f| *f != "status" && args.get(*f).is_some())
         {
-            shared_memory_egress(ctx, "the new memory text").await?;
         }
         let string = |key: &str| args.get(key).and_then(Value::as_str).map(String::from);
         let list = |key: &str| {
@@ -575,26 +539,12 @@ fn graph<'a>(
                     .all(|end| end.as_str().is_some_and(|id| kept.contains(id)))
             })
             .collect();
-        let mut doc_paths = Vec::new();
         for node in &mut nodes {
             if let Some(content) = node["content"].as_str() {
                 node["content"] = json!(redact(content));
             }
-            if let Some(path) = node["file_path"].as_str() {
-                doc_paths.push(std::path::PathBuf::from(path));
-            }
         }
         let mut output = EngineOutput::new(Value::Null, "");
-        if !doc_paths.is_empty() {
-            crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-            let records =
-                crate::privacy::records::declared_file_records(&gcx, doc_paths).map_err(|e| {
-                    EngineError::Failed(format!(
-                        "privacy records of the memories could not be made: {e}"
-                    ))
-                })?;
-            output.privacy.push(json!({"files":to_value(records)?}));
-        }
         let stats = &full["stats"];
         output.text = format!(
             "{} docs ({} active), {} tags, {} edges",

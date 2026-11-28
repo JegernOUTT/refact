@@ -1,11 +1,10 @@
 use std::io::Write;
 
-use refact_core::chat_types::{probe_image_dimensions, ChatMessage};
+use refact_core::chat_types::probe_image_dimensions;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
 use crate::app_state::AppState;
-use crate::privacy::records;
 use crate::python_tool::{
     run_output,
     workspace::{artifact_path_checked, PythonWorkspace},
@@ -32,41 +31,13 @@ pub(super) async fn save(
     chat_id: &str,
     mime: &str,
     bytes: &[u8],
-    messages: &[ChatMessage],
 ) -> Result<String, String> {
     let name = image_filename(mime, bytes)?;
-    let reads = refact_privacy::records_from_messages(messages)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(|(_, record)| record)
-        .collect::<Vec<_>>();
     let workspace = PythonWorkspace::for_chat(app, chat_id).await?;
     workspace.ensure_dirs().await?;
     let root = workspace.artifacts_dir();
     let path = root.join(&name);
     artifact_path_checked(&root, &path).await?;
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
-    let zones = match session {
-        Some(session) => session.lock().await.derived_privacy_zones.clone(),
-        None => records::new_derived_privacy_zones(),
-    };
-    records::merge_derived_zones(
-        &app.gcx,
-        &zones,
-        reads
-            .into_iter()
-            .filter(|record| record.zone != "normal")
-            .map(|record| {
-                (
-                    path.clone(),
-                    records::DerivedZone {
-                        zone: record.zone,
-                        origin: Some(record.path),
-                    },
-                )
-            }),
-    )?;
-    run_output::save_ledger(workspace.dir(), [path.clone()], &app.gcx, &zones).await?;
     match fs::symlink_metadata(&path).await {
         Ok(meta) if !meta.is_file() || run_output::is_reparse_point(&meta) => {
             return Err("Image artifact path is not a regular file".into());

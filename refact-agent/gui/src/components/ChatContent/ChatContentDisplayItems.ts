@@ -142,11 +142,7 @@ function parseNativeToolJobResult(
   return null;
 }
 
-const FLATTENED_WIRE_EXTRA_KEYS = [
-  "tool_job_result",
-  "delivery",
-  "privacy_shell",
-] as const;
+const FLATTENED_WIRE_EXTRA_KEYS = ["tool_job_result", "delivery"] as const;
 
 /** Only called for verified `tool_job_result` deliveries, which may carry `python`. */
 function flattenedWireExtra(

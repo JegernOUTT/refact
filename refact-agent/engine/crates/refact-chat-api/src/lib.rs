@@ -1432,9 +1432,6 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedPatch {
     pub ops: Vec<serde_json::Value>,
-    /// Privacy records of the run, carried into the messages the patch writes.
-    #[serde(default)]
-    pub records: Vec<serde_json::Value>,
     /// Digest of the history the patch was planned on: the messages before the assistant message
     /// of the turn that queued it.
     pub prefix: String,
@@ -1603,7 +1600,7 @@ pub enum ChatCommand {
     DeliverMessages {
         delivery: PendingDelivery,
     },
-    /// Reprioritize or cancel a still-pending delivery.
+    /// Reprioritize, cancel, or (with neither change) retry a pending delivery.
     UpdatePendingDelivery {
         delivery_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

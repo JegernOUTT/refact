@@ -75,7 +75,6 @@ pub struct StateMeta {
     pub sha256: String,
     pub last_run_id: String,
     pub hmac: String,
-    pub taint: Vec<Value>,
     pub variables: Vec<VariableSummary>,
     #[serde(default)]
     pub variables_truncated: bool,
@@ -116,7 +115,6 @@ pub struct NewState {
     pub sha256: String,
     pub bytes: u64,
     pub last_run_id: String,
-    pub taint: Vec<Value>,
     pub variables: Vec<VariableSummary>,
     pub variables_truncated: bool,
     pub variables_total: Option<u64>,
@@ -153,7 +151,7 @@ pub struct ForkOutcome {
     pub workspace_not_copied: Option<String>,
     /// Why the variables were not copied, when the source has saved state.
     pub variables_not_copied: Option<String>,
-    /// Artifacts a running script of the source changed before their privacy labels were saved.
+    /// Artifacts a running script of the source changed while the source was active.
     pub artifacts_skipped: usize,
 }
 impl ForkOutcome {
@@ -171,7 +169,7 @@ impl ForkOutcome {
         }
         if self.artifacts_skipped > 0 {
             notes.push(format!(
-                "{} artifacts were not copied from chat {src_chat_id}: a script there was still writing them and had not saved their privacy labels",
+                "{} artifacts were not copied from chat {src_chat_id}: a script there was still writing them",
                 self.artifacts_skipped
             ));
         }
@@ -566,11 +564,10 @@ impl PythonWorkspace {
             .key()
             .await
             .map_err(|e| Check::Unavailable(format!("its signing key is unavailable: {e}")))?;
-        if !snapshot::verify_with_taint(
+        if !snapshot::verify(
             &key,
             &meta.sha256,
             &self.chat_id,
-            &taint_digest(&meta.taint),
             &meta.hmac,
         ) {
             return Err(invalid("Python state authentication failed"));
@@ -726,11 +723,10 @@ impl PythonWorkspace {
                 .unwrap_or_default()
                 .as_millis() as u64,
             bytes: state.bytes,
-            hmac: snapshot::sign_with_taint(
+            hmac: snapshot::sign(
                 &key,
                 &state.sha256,
                 &self.chat_id,
-                &taint_digest(&state.taint),
             ),
             sha256: state.sha256,
             last_run_id: state.last_run_id,
@@ -738,7 +734,6 @@ impl PythonWorkspace {
             variables_truncated: state.variables_truncated,
             variables_total: state.variables_total,
             variables_unknown: state.variables_unknown,
-            taint: state.taint,
         };
         if !self.publish_manifest(&meta, current).await? { return Ok(PersistOutcome::default()); }
         if interrupted(&self.dir, "published") {
@@ -966,7 +961,7 @@ impl PythonWorkspace {
         app.python_tool.registry.workspace_changed(chat_id);
         Ok(())
     }
-    /// Copies the source's last published state, artifacts and their ledger into a new chat.
+    /// Copies the source's last published state, and artifacts into a new chat.
     /// The destination is held for the copy, so its first run waits for it and says what was
     /// not copied.
     pub async fn fork(
@@ -997,8 +992,7 @@ impl PythonWorkspace {
         app.python_tool.registry.workspace_changed(dst_chat_id);
         Ok(outcome)
     }
-    /// While a run of the source is active, its artifacts changed since it started and without
-    /// a ledger row yet are not copied, so no copy lacks the label its bytes need.
+    /// While a run of the source is active, skip artifacts it may still be writing.
     pub(crate) async fn fork_to(&self, dst: &Self) -> Result<ForkOutcome, String> {
         let mut outcome = ForkOutcome::default();
         if !fs::try_exists(&self.dir).await.map_err(|e| e.to_string())? {
@@ -1006,52 +1000,16 @@ impl PythonWorkspace {
         }
         let pinned = self.pinned_bytes().await;
         let busy_since = active_run_start(&self.runs_dir());
-        let privacy_pending = run_privacy_pending(&self.dir);
-        let artifacts = self.artifacts_dir();
-        let canonical = fs::canonicalize(&artifacts).await.ok();
-        let entries = match super::run_output::read_ledger(&self.dir).await {
-            Ok(entries) => entries,
-            Err(_) => {
-                outcome.workspace_not_copied =
-                    Some("the source privacy ledger is invalid or unreadable".into());
-                return Ok(outcome);
-            }
-        };
         dst.ensure_dirs().await?;
         if dst.has_manifest().await {
             outcome.variables_not_copied = Some("this chat already has saved Python state".into());
             return Ok(outcome);
         }
-        let mut labelled = std::collections::HashSet::new();
-        if let Some(mut entries) = entries {
-            for (path, _) in &mut entries {
-                let relative = path
-                    .strip_prefix(&artifacts)
-                    .ok()
-                    .or_else(|| {
-                        canonical
-                            .as_ref()
-                            .and_then(|root| path.strip_prefix(root).ok())
-                    })
-                    .map(Path::to_path_buf);
-                if let Some(relative) = relative {
-                    *path = dst.artifacts_dir().join(&relative);
-                    labelled.insert(relative);
-                }
-            }
-            super::run_output::write_fork_ledger(dst.dir(), entries, dst.signing_key_path())
-                .await?;
-        }
-        outcome.artifacts_skipped =
-            copy_tree(&artifacts, &dst.artifacts_dir(), |relative, meta| {
-                (privacy_pending && busy_since.is_none()) || busy_since.is_some_and(|since| {
-                    !labelled.contains(relative)
-                        && meta.modified().map_or(true, |modified| {
-                            modified + std::time::Duration::from_secs(2) >= since
-                        })
-                })
-            })
-            .await?;
+        outcome.artifacts_skipped = copy_tree(&self.artifacts_dir(), &dst.artifacts_dir(), |_, meta| {
+            busy_since.is_some_and(|since| meta.modified().map_or(true, |modified| {
+                modified + std::time::Duration::from_secs(2) >= since
+            }))
+        }).await?;
         match pinned {
             Ok(None) => {}
             Ok(Some((meta, data))) => {
@@ -1063,7 +1021,6 @@ impl PythonWorkspace {
                         sha256: meta.sha256,
                         bytes: meta.bytes,
                         last_run_id: meta.last_run_id,
-                        taint: meta.taint,
                         variables: meta.variables,
                         variables_truncated: meta.variables_truncated,
                         variables_total: meta.variables_total,
@@ -1101,22 +1058,6 @@ impl PythonWorkspace {
         }
         Err("its saved state changed while it was copied".into())
     }
-}
-
-fn taint_digest(taint: &[Value]) -> Vec<u8> {
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Object(map) => {
-                let ordered: std::collections::BTreeMap<_, _> =
-                    map.iter().map(|(k, v)| (k.clone(), canonical(v))).collect();
-                serde_json::to_value(ordered).expect("JSON object")
-            }
-            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
-            value => value.clone(),
-        }
-    }
-    Sha256::digest(serde_json::to_vec(&canonical(&serde_json::json!(taint))).expect("JSON taint"))
-        .to_vec()
 }
 
 /// The pinned generation's bytes, checked against the signed digest in one streaming pass.
@@ -1468,7 +1409,6 @@ pub async fn enforce_project_quota(
                 .map_err(|e| e.to_string())?;
             if meta.is_dir() {
                 // Keep the marker for abandoned output; pruning it would expose unlabelled files.
-                if fs::symlink_metadata(run.join(RUN_PRIVACY_PENDING)).await.is_ok() { continue; }
                 let data = match read_run_metadata(&run.join(RUN_SUMMARY_FILE)).await {
                     Some(summary) => Some(summary),
                     None => read_run_metadata(&run.join("run.json")).await,
@@ -2051,98 +1991,6 @@ mod artifacts_tests {
             root.join(".refact/trajectories/unsaved-root/python/unsaved-child")
         );
     }
-}
-
-pub(crate) use refact_python_kernel::protocol::RUN_PRIVACY_PENDING;
-
-pub(crate) async fn await_run_output(
-    registry: &crate::python_tool::registry::KernelRegistry,
-    path: &Path,
-) -> Result<(), String> {
-    let Some(dir) = refact_python_kernel::protocol::python_run_directory(path) else {
-        return Ok(());
-    };
-    let mut changes = registry.workspace_changes().0.subscribe();
-    let marker = dir.join(RUN_PRIVACY_PENDING);
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            match fs::symlink_metadata(&marker).await {
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
-                Err(_) => return Err("Python output publication is unavailable".into()),
-                Ok(_) => {}
-            }
-            if !ACTIVE_RUN_PATHS.get_or_init(Default::default).lock().unwrap().contains_key(dir) {
-                // Recheck after observing an inactive run: completion removes the marker first.
-                return match fs::symlink_metadata(&marker).await {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    _ => Err("Python output was not published".into()),
-                };
-            }
-            match changes.recv().await {
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
-                Err(_) => return Err("Python output publication closed".into()),
-            }
-        }
-    }).await.map_err(|_| "Python output publication is still pending".to_string())?
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RunPrivacyPublication {
-    Published,
-    Pending,
-    Failed,
-}
-
-pub(crate) fn run_privacy_publication(workspace: &Path) -> RunPrivacyPublication {
-    use RunPrivacyPublication::{Failed, Pending, Published};
-
-    let runs = workspace.join("runs");
-    let had_active_run = active_run_start(&runs).is_some();
-    let state = match std::fs::read_dir(&runs) {
-        Ok(entries) => {
-            let mut state = Published;
-            for (index, entry) in entries.take(10_001).enumerate() {
-                let Ok(entry) = entry else { return Failed };
-                if index == 10_000 {
-                    return Failed;
-                }
-                let dir = entry.path();
-                let marker = dir.join(RUN_PRIVACY_PENDING);
-                let marker_absent = || {
-                    std::fs::symlink_metadata(&marker).is_err_and(|error| {
-                        matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        )
-                    })
-                };
-                if marker_absent() {
-                    continue;
-                }
-                let active = ACTIVE_RUN_PATHS
-                    .get_or_init(Default::default)
-                    .lock()
-                    .unwrap()
-                    .contains_key(&dir);
-                if !active && !marker_absent() {
-                    return Failed;
-                }
-                state = Pending;
-            }
-            state
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Published,
-        Err(_) => Failed,
-    };
-    if state == Published && (had_active_run || active_run_start(&runs).is_some()) {
-        Pending
-    } else {
-        state
-    }
-}
-
-pub(crate) fn run_privacy_pending(workspace: &Path) -> bool {
-    run_privacy_publication(workspace) != RunPrivacyPublication::Published
 }
 
 pub struct ActiveRunPath(PathBuf);

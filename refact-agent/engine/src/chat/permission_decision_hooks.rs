@@ -74,11 +74,7 @@ pub(crate) async fn apply_confirmation_permission_hooks(
                     && !decisions.iter().any(|other| {
                         other.tool_call_id == decision.tool_call_id && !other.accepted
                     }),
-                source: if crate::chat::tools::is_shell_privacy_approval(reason) {
-                    "shell_privacy_approval".to_string()
-                } else {
-                    "user_confirmation".to_string()
-                },
+                source: "user_confirmation".to_string(),
                 reason_type: reason.reason_type.clone(),
             });
         }

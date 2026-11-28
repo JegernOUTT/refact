@@ -49,7 +49,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "modes.project_info",
-            summary: "Which project information blocks (instruction files, configs, memories, tree, git) new chats get and their sizes; content on request, with privacy records of the files.",
+            summary: "Which project information blocks (instruction files, configs, memories, tree, git) new chats get and their sizes; content on request.",
             class: EngineClass::Read,
             input: || json!({"type":"object","additionalProperties":false,"properties":{"content":{"type":"boolean","description":"Include block text; false by default (sizes and titles only)."}}}),
             output: || Some(json!({"type":"object","required":["enabled","blocks","warnings"],"properties":{"enabled":{"type":"boolean"},"blocks":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"section":{"type":"string"},"title":{"type":"string"},"path":{"type":"string"},"enabled":{"type":"boolean"},"truncated":{"type":"boolean"},"char_count":{"type":"integer"},"content":{"type":"string"},"withheld":{"type":"boolean"}}}},"warnings":{"type":"array"}}})),
@@ -306,26 +306,7 @@ fn project_info<'a>(
             }
         };
         let mut output = EngineOutput::new(Value::Null, "");
-        let mut zones = std::collections::HashMap::new();
-        if with_content {
-            let paths: Vec<PathBuf> = preview
-                .blocks
-                .iter()
-                .filter_map(|b| b.path.as_deref())
-                .map(absolute)
-                .filter(|p| p.is_file())
-                .collect();
-            if !paths.is_empty() {
-                crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-                let records = crate::privacy::records::declared_file_records(&gcx, paths.clone()).map_err(|e| {
-                    EngineError::Failed(format!("privacy records of the project information files could not be made ({e}); nothing was returned"))
-                })?;
-                for (path, record) in paths.iter().zip(&records) {
-                    zones.insert(path.clone(), record.zone.clone());
-                }
-                output.privacy.push(json!({"files":to_value(&records)?}));
-            }
-        }
+        let filter = super::common::PathFilter::new(ctx).await?;
         let mut chars = 0;
         let blocks: Vec<Value> = preview
             .blocks
@@ -337,7 +318,7 @@ fn project_info<'a>(
                     row["path"] = json!(path);
                 }
                 if with_content {
-                    let blocked = b.path.as_deref().map(absolute).and_then(|p| zones.get(&p)).is_some_and(|z| z == "blocked");
+                    let blocked = b.path.as_deref().map(absolute).is_some_and(|p| !filter.allows(&p.to_string_lossy()));
                     if blocked {
                         row["withheld"] = json!(true);
                     } else {
@@ -362,7 +343,7 @@ pub(super) fn change_functions() -> Vec<EngineFn> {
     vec![
         EngineFn {
             name: "modes.save",
-            summary: "Create or update a mode, subagent, toolbox command or code lens definition; updates are merged into the file and validated. Risky when it widens tools or approvals. Text that other models read passes the privacy egress check first.",
+            summary: "Create or update a mode, subagent, toolbox command or code lens definition; updates are merged into the file and validated. Risky when it widens tools or approvals.",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["kind","id","config"],"properties":{
                 "kind":{"enum":KINDS},
@@ -770,23 +751,6 @@ fn save_preview<'a>(
             }
         }
         widening |= !widened_bases.is_empty();
-        let mut destinations = vec![ctx.ccx.lock().await.current_model.clone()];
-        destinations.extend(pinned_models(&merged));
-        if let Ok(caps) =
-            crate::global_context::try_load_caps_quickly_if_not_present(ctx.app.gcx.clone(), 0)
-                .await
-        {
-            destinations.push(caps.defaults.chat_default_model.clone());
-        }
-        for model in destinations.iter().filter(|m| !m.is_empty()) {
-            ctx.clear_for(&crate::privacy::records::provider_destination(model))
-                .await
-                .map_err(|refusal| {
-                    EngineError::Permission(format!(
-                        "this text would reach models of other chats: {refusal}"
-                    ))
-                })?;
-        }
         let mut items = Vec::new();
         let keys: std::collections::BTreeSet<String> = merged
             .as_object()

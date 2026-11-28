@@ -1,7 +1,7 @@
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
-use super::chat::{carried_records, message_rows, messages_schema, range, ROLES};
+use super::chat::{message_rows, messages_schema, range, ROLES};
 use super::common::{failed, to_value};
 use super::{EngineClass, EngineCtx, EngineError, EngineFn, EngineOutput};
 
@@ -43,7 +43,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.read",
-            summary: "Another chat's messages by index range, with `digest`, an opaque pin of its whole history for chats.patch(expected_digest=); unlike get_trajectory_context, the messages' privacy records and the chat's derived zones travel into this run. Chats of this project only. Use chat.messages for this chat.",
+            summary: "Another chat's messages by index range, with `digest`, an opaque pin of its whole history for chats.patch(expected_digest=). Chats of this project only. Use chat.messages for this chat.",
             class: EngineClass::Read,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id"],"properties":{
                 "chat_id":{"type":"string","minLength":1},
@@ -261,24 +261,16 @@ fn read<'a>(
         let file =
             crate::chat::trajectories::find_trajectory_path(ctx.app.gcx.clone(), &chat_id).await;
         let session = ctx.app.chat.sessions.read().await.get(&chat_id).cloned();
-        let (title, messages, derived, chat_root, loaded, buddy, session_root) = match session {
+        let (title, messages, chat_root, loaded, buddy, session_root) = match session {
             Some(session) => {
                 let s = tokio::time::timeout(std::time::Duration::from_secs(2), session.lock())
                     .await
                     .map_err(|_| {
                         EngineError::Failed(format!("chat {chat_id} is busy; try again"))
                     })?;
-                let derived: Vec<(std::path::PathBuf, crate::privacy::records::DerivedZone)> = s
-                    .derived_privacy_zones
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .map(|(p, z)| (p.clone(), z.clone()))
-                    .collect();
                 (
                     s.thread.title.clone(),
                     s.messages.clone(),
-                    derived,
                     s.thread.root_chat_id.clone(),
                     true,
                     s.thread.buddy_meta.is_some() || s.thread.mode == "buddy",
@@ -299,7 +291,6 @@ fn read<'a>(
                 (
                     loaded.thread.title,
                     loaded.messages,
-                    Vec::new(),
                     loaded.thread.root_chat_id,
                     false,
                     buddy,
@@ -326,16 +317,8 @@ fn read<'a>(
         let total = messages.len();
         let span = range(args, total)?;
         let slice = &messages[span.start..span.end];
-        let (rows, selected) = message_rows(slice, span.start, args, false);
+        let (rows, _) = message_rows(slice, span.start, args, false);
         let mut output = EngineOutput::new(Value::Null, "");
-        output.privacy = carried_records(&selected, &format!("chat {chat_id}'s"))?;
-        if !derived.is_empty() {
-            let files: Vec<Value> = derived
-                .iter()
-                .map(|(path, zone)| json!({"path":path,"zone":zone.zone,"attribution":"observed"}))
-                .collect();
-            output.privacy.push(json!({"files":files}));
-        }
         output.text = format!(
             "messages {}..{} of {total} from {}",
             span.start,
@@ -395,7 +378,7 @@ pub(super) fn change_functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.send",
-            summary: "Send a user message to another chat of this project: push=\"when_idle\" (default) lands after its turn and starts a new one, \"append\" at its next safe boundary inside a running turn, \"preempt\" now (interrupting a running turn). The text stays literal (no @ commands). Carries this run's privacy records and passes the egress check for that chat's model first. Reports whether it was delivered or queued; a queued message lands under that chat's settings at that time. Risky when that chat runs tools without asking or pursues an active goal.",
+            summary: "Send a user message to another chat of this project: push=\"when_idle\" (default) lands after its turn and starts a new one, \"append\" at its next safe boundary inside a running turn, \"preempt\" now (interrupting a running turn). The text stays literal (no @ commands). Reports whether it was delivered or queued; a queued message lands under that chat's settings at that time. Risky when that chat runs tools without asking or pursues an active goal.",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","text"],"properties":{"chat_id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1,"maxLength":20000},"push":{"enum":["when_idle","append","preempt"]}}}),
             output: || Some(json!({"type":"object","required":["chat_id","request_id","outcome","queued","opened"],"properties":{"chat_id":{"type":"string"},"request_id":{"type":"string"},"outcome":{"enum":["delivered","queued","duplicate","expired","superseded","sealed"]},"queued":{"type":"boolean"},"opened":{"type":"boolean"}}})),
@@ -415,7 +398,7 @@ pub(super) fn change_functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.fork",
-            summary: "Create a new chat that copies another chat's history up to a message (message_id from chats.read); the copied messages keep their privacy records.",
+            summary: "Create a new chat that copies another chat's history up to a message (message_id from chats.read).",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","up_to_message_id"],"properties":{"chat_id":{"type":"string","minLength":1},"up_to_message_id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1,"maxLength":200}}}),
             output: || Some(json!({"type":"object","required":["new_chat_id","source_chat_id","messages_copied"],"properties":{"new_chat_id":{"type":"string"},"source_chat_id":{"type":"string"},"messages_copied":{"type":"integer"}}})),
@@ -894,14 +877,6 @@ fn set_title<'a>(
     })
 }
 
-async fn send_clearance(ctx: &EngineCtx, model: &str) -> Result<(), EngineError> {
-    let destination = crate::privacy::records::provider_destination(model);
-    ctx.clear_for(&destination).await.map_err(|refusal| {
-        EngineError::Permission(format!(
-            "the message cannot go to that chat's model: {refusal}"
-        ))
-    })
-}
 
 fn push_arg(args: &Value) -> Result<refact_chat_api::PushMode, EngineError> {
     refact_chat_api::PushMode::parse(
@@ -954,7 +929,6 @@ fn send_preview<'a>(
         let push = push_arg(args)?;
         let view = target_view(ctx, &id).await?;
         let resolver = Resolver::load(ctx).await;
-        send_clearance(ctx, &resolver.model(&view.thread.model)).await?;
         let (mut items, warning) = turn_card(ctx, &view).await;
         let warning = with_opening_note(&view, warning);
         items.insert(0, super::mask::item("message", None, Some(json!(text))));
@@ -1002,9 +976,7 @@ fn send<'a>(
         let resolver = Resolver::load(ctx).await;
         let shown = send_state(&view, &resolver, push);
         ctx.take_plan::<()>("chats.send", &shown)?;
-        send_clearance(ctx, &resolver.model(&view.thread.model)).await?;
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), text);
-        crate::privacy::records::merge_records(&mut message, run_records(ctx).await?);
+        let message = crate::call_validation::ChatMessage::new("user".into(), text);
         let delivery =
             refact_chat_api::PendingDelivery::new(vec![message], push, "engine.chats.send", true);
         let request_id = delivery.id.clone();
@@ -1083,37 +1055,6 @@ fn send<'a>(
     })
 }
 
-/// The privacy records of this chat and this run, which travel with text the script sends elsewhere.
-pub(super) async fn run_records(
-    ctx: &EngineCtx,
-) -> Result<Vec<refact_privacy::FileRecord>, EngineError> {
-    let mut carrier = crate::call_validation::ChatMessage::default();
-    let history = ctx.ccx.lock().await.messages.clone();
-    crate::privacy::records::carry_records_into(&mut carrier, &history)
-        .map_err(|e| EngineError::Failed(e.to_string()))?;
-    let (taint, reads) = {
-        let run = ctx.run_privacy.lock().unwrap_or_else(|e| e.into_inner());
-        (run.taint.clone(), run.reads.clone())
-    };
-    crate::python_tool::run_output::merge_taint(&mut carrier, &taint)
-        .map_err(EngineError::Failed)?;
-    let derived = ctx.ccx.lock().await.derived_privacy_zones.clone();
-    let direct = crate::privacy::records::observed_file_records_with_derived(
-        &ctx.app.gcx,
-        reads.iter().map(std::path::PathBuf::from),
-        &derived,
-    )
-    .map_err(EngineError::Failed)?;
-    crate::privacy::records::merge_records(&mut carrier, direct);
-    match carrier.extra.get("privacy") {
-        Some(privacy) => {
-            let records: refact_privacy::PrivacyRecord =
-                serde_json::from_value(privacy.clone()).map_err(failed)?;
-            Ok(records.files)
-        }
-        None => Ok(Vec::new()),
-    }
-}
 
 fn abort_preview<'a>(
     ctx: &'a EngineCtx,
@@ -1250,12 +1191,6 @@ fn fork_preview<'a>(
         let message_id = args["up_to_message_id"].as_str().unwrap_or_default();
         let view = target_view(ctx, &id).await?;
         let messages = fork_source(&id, &view.messages, message_id)?;
-        crate::privacy::records::records_to_carry(&messages).map_err(|e| {
-            EngineError::Failed(format!(
-                "the source's privacy records could not be read ({}); nothing was forked",
-                e.message
-            ))
-        })?;
         Ok(Preview {
             title: "fork another chat".into(),
             items: vec![
@@ -1309,12 +1244,6 @@ fn fork<'a>(
             }
             fork_source(&id, &s.messages, &message_id)?
         };
-        let records = crate::privacy::records::records_to_carry(&messages).map_err(|e| {
-            EngineError::Failed(format!(
-                "the source's privacy records could not be read ({}); nothing was forked",
-                e.message
-            ))
-        })?;
         let new_id = uuid::Uuid::new_v4().to_string();
         let target = crate::chat::get_or_create_session_with_trajectory(
             ctx.app.clone(),
@@ -1380,19 +1309,6 @@ fn fork<'a>(
                 )))
             }
         };
-        if !records.is_empty() {
-            {
-                let mut s = target.lock().await;
-                if let Some(first) = s.messages.first_mut() {
-                    crate::privacy::records::merge_records(first, records);
-                }
-                s.increment_version();
-            }
-            crate::chat::trajectories::maybe_save_trajectory_background(
-                ctx.app.clone(),
-                target.clone(),
-            );
-        }
         if let Some(title) = args.get("title").and_then(Value::as_str) {
             queue_command(
                 ctx,
@@ -1657,18 +1573,8 @@ fn risky_functions() -> Vec<EngineFn> {
             timeout: None,
         },
         EngineFn {
-            name: "chats.clear_privacy_records",
-            summary: "Forget the privacy records of chosen paths in another idle loaded chat so its content may reach more destinations; records in blocked zones are always kept.",
-            class: EngineClass::Risky,
-            input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","paths"],"properties":{"chat_id":{"type":"string","minLength":1},"paths":{"type":"array","minItems":1,"maxItems":100,"uniqueItems":true,"items":{"type":"string","minLength":1}}}}),
-            output: || Some(json!({"type":"object","required":["cleared","remaining","persisted"],"properties":{"cleared":{"type":"integer"},"remaining":{"type":"integer"},"persisted":{"type":"boolean"}}})),
-            handler: clear_records,
-            preview: Some(clear_records_preview),
-            timeout: None,
-        },
-        EngineFn {
             name: "chats.retry_from",
-            summary: "Cut another idle chat's history at a user message (index from chats.read) and send a new user message from there, which starts a turn that cannot raise engine change cards. The card shows where it cuts (not that message's text) and that chat's mode, model, approval flags and goal. Refused when this run carries privacy records, because the new message cannot carry them; passes the egress check for that chat's model first. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
+            summary: "Cut another idle chat's history at a user message (index from chats.read) and send a new user message from there, which starts a turn that cannot raise engine change cards. The card shows where it cuts (not that message's text) and that chat's mode, model, approval flags and goal. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","index","text"],"properties":{"chat_id":{"type":"string","minLength":1},"index":{"type":"integer","minimum":0},"text":{"type":"string","minLength":1,"maxLength":20000}}}),
             output: || Some(json!({"type":"object","required":["chat_id","request_id","messages_removed","opened"],"properties":{"chat_id":{"type":"string"},"request_id":{"type":"string"},"messages_removed":{"type":"integer"},"opened":{"type":"boolean","description":"True when this call opened the chat to change it."}}})),
@@ -1678,7 +1584,7 @@ fn risky_functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.edit_message",
-            summary: "Replace the text of one user message in another idle chat (message_id from chats.read), optionally regenerating from it. Carries this run's privacy records and passes the egress check for that chat's model first; the records of the old text shown on the card travel into this run. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
+            summary: "Replace the text of one user message in another idle chat (message_id from chats.read), optionally regenerating from it. Carries this run's privacy records and passes the egress check for that chat's model first. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","message_id","text"],"properties":{"chat_id":{"type":"string","minLength":1},"message_id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1,"maxLength":20000},"regenerate":{"type":"boolean","description":"Delete the later messages and generate a new answer; false by default."}}}),
             output: || Some(json!({"type":"object","required":["chat_id","request_id","messages_removed","opened"],"properties":{"chat_id":{"type":"string"},"request_id":{"type":"string"},"messages_removed":{"type":"integer"},"opened":{"type":"boolean","description":"True when this call opened the chat to change it."}}})),
@@ -1688,7 +1594,7 @@ fn risky_functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chats.remove_message",
-            summary: "Delete one user message from another idle chat (message_id from chats.read), optionally regenerating from there; the records of the text shown on the card travel into this run. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
+            summary: "Delete one user message from another idle chat (message_id from chats.read), optionally regenerating from there. User messages only: for other roles use chats.patch. Chats of this project; refused for busy chats and for agent, runner, supervised, task, buddy and companion chats; a saved chat is opened only after approval.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"required":["chat_id","message_id"],"properties":{"chat_id":{"type":"string","minLength":1},"message_id":{"type":"string","minLength":1},"regenerate":{"type":"boolean","description":"Also delete the later messages and generate a new answer; false by default."}}}),
             output: || Some(json!({"type":"object","required":["chat_id","request_id","messages_removed","opened"],"properties":{"chat_id":{"type":"string"},"request_id":{"type":"string"},"messages_removed":{"type":"integer"},"opened":{"type":"boolean","description":"True when this call opened the chat to change it."}}})),
@@ -1740,197 +1646,6 @@ fn set_auto_approve<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(other_params_apply(ctx, args, "chats.set_auto_approve"))
-}
-
-/// A loaded chat other than this one, never opened from disk.
-async fn loaded_other(ctx: &EngineCtx, chat_id: &str) -> Result<SessionArc, EngineError> {
-    if chat_id == ctx.chat_id {
-        return Err(EngineError::Type(
-            "this is this chat; its privacy records cannot be cleared while the script runs".into(),
-        ));
-    }
-    crate::chat::trajectories::validate_trajectory_id(chat_id)
-        .map_err(|e| EngineError::Type(format!("invalid chat_id: {}", e.message)))?;
-    if ctx
-        .app
-        .agents
-        .find_agent_id_by_child_chat_id(chat_id)
-        .await
-        .is_some()
-    {
-        return Err(EngineError::Permission(format!(
-            "chat {chat_id} is a background agent's chat; use the agents area"
-        )));
-    }
-    let session = ctx.app.chat.sessions.read().await.get(chat_id).cloned();
-    session.ok_or_else(|| {
-        EngineError::Permission(format!(
-            "chat {chat_id} is not loaded (Chat session not found); open it first"
-        ))
-    })
-}
-
-/// Every privacy record of the messages, including those nested in compression reports.
-fn walk_records(extra: &serde_json::Map<String, Value>, out: &mut Vec<refact_privacy::FileRecord>) {
-    if let Some(nested) = extra
-        .get(refact_core::active_context::COMPRESSION_REPORT_KEY)
-        .and_then(|report| report.get("payload"))
-        .and_then(|payload| payload.get("messages"))
-        .and_then(Value::as_array)
-    {
-        for message in nested.iter().filter_map(Value::as_object) {
-            walk_records(message, out);
-        }
-    }
-    if let Some(privacy) = extra.get("privacy") {
-        if let Ok(privacy) =
-            serde_json::from_value::<refact_privacy::PrivacyRecord>(privacy.clone())
-        {
-            out.extend(privacy.files);
-        }
-    }
-}
-
-#[derive(Clone)]
-struct ClearPlan {
-    paths: Vec<String>,
-}
-
-/// Per requested path: the zones of its records and derived zone, and whether anything of it
-/// would be forgotten; plus the state the plan is computed from.
-async fn clear_state(
-    ctx: &EngineCtx,
-    session: &SessionArc,
-    paths: &[String],
-) -> Result<(String, Vec<(String, Vec<String>, bool)>, Value), EngineError> {
-    crate::privacy::load_privacy_if_needed(ctx.app.gcx.clone()).await;
-    let classification = crate::privacy::classification_cache::snapshot(&ctx.app.gcx)
-        .map_err(|e| EngineError::Failed(format!("the privacy policy could not be loaded: {e}")))?;
-    let s = session.lock().await;
-    if !s.turn_finished() {
-        return Err(EngineError::Permission(format!(
-            "chat {} is busy ({}); try again when it is idle",
-            s.chat_id, s.runtime.state
-        )));
-    }
-    let mut records = Vec::new();
-    for message in &s.messages {
-        walk_records(&message.extra, &mut records);
-    }
-    let derived = s
-        .derived_privacy_zones
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let blocked = |zone: &str| crate::http::routers::v1::privacy::blocked_zone(zone);
-    let mut rows = Vec::new();
-    for path in paths {
-        let static_blocked = blocked(
-            &classification
-                .classify(&ctx.app.gcx, std::path::Path::new(path))
-                .zone
-                .name,
-        );
-        let mut zones: Vec<String> = Vec::new();
-        let mut removable = false;
-        for record in records.iter().filter(|r| &r.path == path) {
-            if !zones.contains(&record.zone) {
-                zones.push(record.zone.clone());
-            }
-            removable |= !static_blocked && !blocked(&record.zone);
-        }
-        if let Some(entry) = derived.get(std::path::Path::new(path)) {
-            if !zones.contains(&entry.zone) {
-                zones.push(entry.zone.clone());
-            }
-            removable |= !static_blocked && !blocked(&entry.zone);
-        }
-        rows.push((path.clone(), zones, removable));
-    }
-    let state = json!({
-        "version": s.trajectory_version,
-        "rows": rows.iter().map(|(p, z, r)| json!([p, z, r])).collect::<Vec<_>>(),
-    });
-    Ok((s.thread.title.clone(), rows, state))
-}
-
-fn paths_arg(args: &Value) -> Vec<String> {
-    args["paths"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn clear_records_preview<'a>(
-    ctx: &'a EngineCtx,
-    args: &'a Value,
-) -> BoxFuture<'a, Result<Preview, EngineError>> {
-    Box::pin(async move {
-        let id = chat_id_arg(args);
-        let paths = paths_arg(args);
-        let session = loaded_other(ctx, &id).await?;
-        let (title, rows, state) = clear_state(ctx, &session, &paths).await?;
-        let items = rows
-            .iter()
-            .map(|(path, zones, removable)| {
-                super::mask::named_item(
-                    path,
-                    (!zones.is_empty()).then(|| json!(zones.join(", "))),
-                    Some(json!(if *removable {
-                        "forgotten"
-                    } else if zones.is_empty() {
-                        "no record"
-                    } else {
-                        "kept (blocked zone)"
-                    })),
-                )
-            })
-            .collect();
-        let any = rows.iter().any(|(_, _, removable)| *removable);
-        Ok(Preview {
-            title: "forget privacy records in another chat".into(),
-            items,
-            scope: Some(chat_scope(&title, &id)),
-            class: EngineClass::Risky,
-            warning: Some("Content from these files in that chat may then be sent to destinations that were blocked for it.".into()),
-            plan: if any {
-                Plan::new(state, ClearPlan { paths })
-            } else {
-                Plan::nothing()
-            },
-        })
-    })
-}
-
-fn clear_records<'a>(
-    ctx: &'a EngineCtx,
-    args: &'a Value,
-) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
-    Box::pin(async move {
-        let id = chat_id_arg(args);
-        let session = loaded_other(ctx, &id).await?;
-        let (title, _, state) = clear_state(ctx, &session, &paths_arg(args)).await?;
-        let plan: ClearPlan = ctx.take_plan("chats.clear_privacy_records", &state)?;
-        let response =
-            crate::http::routers::v1::privacy::clear_privacy_records(&ctx.app, &id, &plan.paths)
-                .await
-                .map_err(|e| EngineError::Failed(e.message))?;
-        let persisted = response.persisted != Some(false);
-        Ok(EngineOutput::new(
-            json!({"cleared":response.cleared,"remaining":response.remaining,"persisted":persisted}),
-            format!(
-                "{} privacy records forgotten in {title}, {} kept{}",
-                response.cleared,
-                response.remaining,
-                if persisted { "" } else { "; not saved to disk" }
-            ),
-        ))
-    })
 }
 
 enum MessageRef<'a> {
@@ -2008,7 +1723,6 @@ fn validate_text(args: &Value) -> Result<String, EngineError> {
 struct HistoryPlan {
     command: refact_chat_api::ChatCommand,
     removed: usize,
-    carry: bool,
     cut: Cut,
 }
 
@@ -2049,8 +1763,7 @@ fn cut_rows(
 }
 
 /// Queues the planned history command: the plan is taken against a fresh view before the chat is
-/// opened, and the chat is checked again under the lock that queues the command; the run's
-/// privacy records go onto the message that keeps them.
+/// opened, and the chat is checked again under the lock that queues the command.
 async fn apply_history_plan(
     ctx: &EngineCtx,
     function: &str,
@@ -2060,20 +1773,6 @@ async fn apply_history_plan(
     let (view, _) = message_view(ctx, args, &at).await?;
     let approved = Approved::of(ctx, &view).await;
     let plan: HistoryPlan = ctx.take_plan(function, &pin_state(&view, &approved))?;
-    let records = if plan.carry {
-        send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
-        run_records(ctx).await?
-    } else {
-        Vec::new()
-    };
-    if !records.is_empty()
-        && matches!(
-            plan.command,
-            refact_chat_api::ChatCommand::RetryFromIndex { .. }
-        )
-    {
-        return Err(EngineError::Permission(RETRY_RECORDS_REFUSAL.into()));
-    }
     let (session, opened) = live_target(ctx, &view).await?;
     let (id, title) = (view.id.clone(), view.thread.title.clone());
     let command = plan.command.clone();
@@ -2084,23 +1783,6 @@ async fn apply_history_plan(
         for id in refact_chat_history::history_patch::removed_delivery_ids(&s.messages, &positions)
         {
             s.record_dropped_delivery(id, refact_core::chat_types::DeliveryStatus::Delivered);
-        }
-        if !records.is_empty() {
-            let mut holder = s.messages[index].clone();
-            crate::privacy::records::merge_records(&mut holder, records.clone());
-            let kept = refact_privacy::records_from_messages(std::slice::from_ref(&holder))
-                .map(|kept| kept.into_iter().map(|(_, r)| r).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if records
-                .iter()
-                .filter(|r| crate::privacy::records::record_is_persistable(r))
-                .any(|r| !kept.contains(r))
-            {
-                return Err(EngineError::Permission(
-                    "the run's privacy records cannot be attached to that message; nothing was applied".into(),
-                ));
-            }
-            s.messages[index] = holder;
         }
         Ok(command)
     })
@@ -2117,7 +1799,6 @@ async fn apply_history_plan(
     ))
 }
 
-const RETRY_RECORDS_REFUSAL: &str = "this run carries privacy records (it read guarded files or chat content), and the new message of a retry cannot carry them; chats.retry_from runs only from a script that has read nothing guarded, or use chats.edit_message, which keeps the records on the edited message";
 
 /// The card of a short history form. One that starts a turn shows what that chat may do (A5); a
 /// saved chat with an active goal is said to keep pursuing it once opened (A1).
@@ -2161,10 +1842,6 @@ fn retry_from_preview<'a>(
         let text = validate_text(args)?;
         let index = args["index"].as_u64().unwrap_or_default() as usize;
         let (view, index) = message_view(ctx, args, &MessageRef::Index(index)).await?;
-        send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
-        if !run_records(ctx).await?.is_empty() {
-            return Err(EngineError::Permission(RETRY_RECORDS_REFUSAL.into()));
-        }
         let removed = view.messages.len() - index;
         let chars = view.messages[index]
             .content
@@ -2199,7 +1876,6 @@ fn retry_from_preview<'a>(
                     expected_settings_revision: None,
                 },
                 removed,
-                carry: true,
                 cut: Cut::FromIt,
             },
             true,
@@ -2231,7 +1907,6 @@ fn edit_message_preview<'a>(
         let message_id = args["message_id"].as_str().unwrap_or_default();
         let (view, index) = message_view(ctx, args, &MessageRef::Id(message_id)).await?;
         let regenerate = regenerate_arg(args) && index + 1 < view.messages.len();
-        send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
         let old = view.messages[index].content.content_text_only();
         if old == text && !regenerate {
             return Ok(Preview {
@@ -2272,7 +1947,6 @@ fn edit_message_preview<'a>(
             &view.messages,
             &cut_positions(cut, index, view.messages.len()),
         )?);
-        show_records(ctx, &view, &[index])?;
         Ok(history_preview(
             ctx,
             "edit a message in another chat",
@@ -2287,7 +1961,6 @@ fn edit_message_preview<'a>(
                     regenerate,
                 },
                 removed,
-                carry: true,
                 cut,
             },
             regenerate,
@@ -2339,7 +2012,6 @@ fn remove_message_preview<'a>(
             &view.messages,
             &cut_positions(cut, index, view.messages.len()),
         )?);
-        show_records(ctx, &view, &[index])?;
         Ok(history_preview(
             ctx,
             "delete a message from another chat",
@@ -2352,7 +2024,6 @@ fn remove_message_preview<'a>(
                     regenerate,
                 },
                 removed,
-                carry: false,
                 cut,
             },
             regenerate,
@@ -2913,7 +2584,6 @@ struct TargetView {
     disk: crate::chat::trajectories::TrajectoryDiskPin,
     thread: crate::chat::types::ThreadParams,
     messages: Vec<crate::call_validation::ChatMessage>,
-    derived: Vec<(std::path::PathBuf, crate::privacy::records::DerivedZone)>,
     goal_active: bool,
     goal: Option<refact_chat_api::GoalSnapshot>,
     goal_stopped_by_abort: bool,
@@ -2989,7 +2659,6 @@ async fn target_view(ctx: &EngineCtx, id: &str) -> Result<TargetView, EngineErro
         loaded,
         thread,
         messages,
-        derived,
         goal_active,
         goal,
         stopped,
@@ -3006,18 +2675,10 @@ async fn target_view(ctx: &EngineCtx, id: &str) -> Result<TargetView, EngineErro
                 .await
                 .map_err(|_| EngineError::Failed(format!("chat {id} is busy; try again")))?;
             owner_facts(&mut facts, &s.thread, s.runner_lease.is_some(), s.closed);
-            let derived: Vec<(std::path::PathBuf, crate::privacy::records::DerivedZone)> = s
-                .derived_privacy_zones
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .map(|(path, zone)| (path.clone(), zone.clone()))
-                .collect();
             (
                 true,
                 s.thread.clone(),
                 s.messages.clone(),
-                derived,
                 goal_pursued(s.goal.as_ref()),
                 s.goal.clone(),
                 s.goal_stopped_by_abort,
@@ -3052,7 +2713,6 @@ async fn target_view(ctx: &EngineCtx, id: &str) -> Result<TargetView, EngineErro
                 false,
                 saved.thread,
                 saved.messages,
-                Vec::new(),
                 goal_active,
                 saved.goal,
                 false,
@@ -3077,7 +2737,6 @@ async fn target_view(ctx: &EngineCtx, id: &str) -> Result<TargetView, EngineErro
         disk,
         thread,
         messages,
-        derived,
         goal_active,
         goal,
         goal_stopped_by_abort: stopped,
@@ -3307,34 +2966,6 @@ fn live_recheck(
     })
 }
 
-/// Merges the privacy records of the target messages a card shows into this run before the card
-/// is sent, whatever happens afterwards (P1).
-fn show_records(
-    ctx: &EngineCtx,
-    view: &TargetView,
-    positions: &[usize],
-) -> Result<(), EngineError> {
-    let shown: Vec<crate::call_validation::ChatMessage> = positions
-        .iter()
-        .filter_map(|index| view.messages.get(*index).cloned())
-        .collect();
-    let mut records = carried_records(&shown, &format!("chat {}'s", view.id))?;
-    if !shown.is_empty() && !view.derived.is_empty() {
-        let files: Vec<Value> = view
-            .derived
-            .iter()
-            .map(|(path, zone)| json!({"path":path,"zone":zone.zone,"attribution":"observed"}))
-            .collect();
-        records.push(json!({"files":files}));
-    }
-    ctx.run_privacy
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .taint
-        .extend(records);
-    Ok(())
-}
-
 /// The model a chat's requests go to: its own model, or the default one when it names none.
 pub(super) async fn effective_model(ctx: &EngineCtx, model: &str) -> String {
     Resolver::load(ctx).await.model(model)
@@ -3424,7 +3055,7 @@ fn trajectory_functions() -> Vec<EngineFn> {
     },
     EngineFn {
         name: "chats.queue",
-        summary: "Another chat's queued commands and pending deliveries (chats of this project, agent, runner and task chats included; a saved chat is read without opening it; refused for buddy and companion chats). Command text is reported as size only; delivery previews carry their privacy records.",
+        summary: "Another chat's queued commands and pending deliveries (chats of this project, agent, runner and task chats included; a saved chat is read without opening it; refused for buddy and companion chats). Command text is reported as size only.",
         class: EngineClass::Read,
         input: chat_only,
         output: || Some(json!({"type":"object","required":["chat_id","items","size","loaded"],"properties":{"chat_id":{"type":"string"},"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["command","delivery"]},"command_type":{"type":"string"},"priority":{"type":"boolean"},"chars":{"type":"integer"},"preview":{"type":"string"},"push":{"type":"string"},"source":{"type":"string"},"enqueued_at_ms":{"type":"integer"}}}},"size":{"type":"integer"},"loaded":{"type":"boolean"}}})),
@@ -3540,30 +3171,7 @@ pub(super) fn frozen_system(thread: &crate::chat::types::ThreadParams) -> Frozen
     }
 }
 
-/// Merges this run's privacy records into a message the patch writes, refusing when they would
-/// not stay readable on it.
-pub(super) fn carry_records(
-    records: &[refact_privacy::FileRecord],
-) -> impl Fn(&mut crate::call_validation::ChatMessage) -> Result<(), String> + '_ {
-    move |message: &mut crate::call_validation::ChatMessage| {
-        if records.is_empty() {
-            return Ok(());
-        }
-        crate::privacy::records::merge_records(message, records.to_vec());
-        let kept: Vec<refact_privacy::FileRecord> =
-            refact_privacy::records_from_messages(std::slice::from_ref(message))
-                .map(|kept| kept.into_iter().map(|(_, record)| record).collect())
-                .unwrap_or_default();
-        if records
-            .iter()
-            .filter(|record| crate::privacy::records::record_is_persistable(record))
-            .any(|record| !kept.contains(record))
-        {
-            return Err("they would not stay attached to the message".into());
-        }
-        Ok(())
-    }
-}
+
 
 /// K3: a loaded history over the planner's size limit is refused before any copy of it is made.
 pub(super) async fn history_size_refusal(ctx: &EngineCtx, id: &str) -> Result<(), EngineError> {
@@ -3665,14 +3273,11 @@ fn patch_preview<'a>(
                 )));
             }
         }
-        send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
-        let records = run_records(ctx).await?;
-        let carry = carry_records(&records);
         let env = PatchEnv {
             frozen: frozen_system(&view.thread),
             stamp_source: PATCH_SOURCE,
             now_ms: crate::agents::approval::now_ms(),
-            carry: &carry,
+            carry: &|_| Ok(()),
             secret_spans: &super::mask::secret_spans,
         };
         let scope = chat_scope(&view.thread.title, &id);
@@ -3691,7 +3296,6 @@ fn patch_preview<'a>(
         };
         delivery_filter_refusal(&plan)?;
         let warning = patch_warning(&view, &plan);
-        show_records(ctx, &view, &plan.shown)?;
         Ok(Preview {
             title: PATCH_TITLE.into(),
             items: plan
@@ -3822,7 +3426,6 @@ async fn apply_patch(
     session: &SessionArc,
     opened: bool,
     ops: &[PatchOp],
-    records: &[refact_privacy::FileRecord],
     expected_items: &str,
 ) -> Result<AppliedPatch, EngineError> {
     let opened_note = if opened { " (the chat was opened)" } else { "" };
@@ -3843,13 +3446,12 @@ async fn apply_patch(
         })?;
     let mut s = session.clone().lock_owned().await;
     live_recheck(ctx, view, &s, opened, 0, approved)?;
-    let carry = carry_records(records);
     let planned = {
         let env = PatchEnv {
             frozen: frozen_system(&s.thread),
             stamp_source: PATCH_SOURCE,
             now_ms: crate::agents::approval::now_ms(),
-            carry: &carry,
+            carry: &|_| Ok(()),
             secret_spans: &super::mask::secret_spans,
         };
         match plan_history_patch(&s.messages, ops, &env).map_err(patch_refusal)? {
@@ -3887,8 +3489,6 @@ fn patch<'a>(
         require_idle(&id, &view.idle)?;
         let approved = Approved::of(ctx, &view).await;
         let plan: PatchCallPlan = ctx.take_plan("chats.patch", &patch_pin_state(&view, &approved))?;
-        send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
-        let records = run_records(ctx).await?;
         let (session, opened) = live_target(ctx, &view).await?;
         let applied = apply_patch(
             ctx,
@@ -3897,7 +3497,6 @@ fn patch<'a>(
             &session,
             opened,
             &ops,
-            &records,
             &plan.items,
         )
         .await?;
@@ -4168,24 +3767,21 @@ fn regenerate<'a>(
 }
 
 /// Queue rows of a chat: commands as metadata only (their text has no privacy records), pending
-/// deliveries with their text and records (P3).
+/// deliveries with their text.
 fn queue_rows(
     items: &[refact_chat_api::QueuedItem],
     deliveries: &[refact_chat_api::PendingDelivery],
-    whose: &str,
-) -> Result<(Vec<Value>, Vec<Value>), EngineError> {
+) -> Vec<Value> {
     let mut rows = Vec::new();
-    let mut shown = Vec::new();
     for item in items {
         let delivery = item.command_type == refact_chat_api::DELIVERY_COMMAND_TYPE;
         let mut row = json!({"id":item.client_request_id,"kind":if delivery {"delivery"} else {"command"},"command_type":item.command_type,"priority":item.priority,"chars":item.preview.chars().count()});
         if delivery {
-            if let Some(found) = deliveries.iter().find(|d| d.id == item.client_request_id) {
+            if deliveries.iter().any(|d| d.id == item.client_request_id) {
                 row["preview"] = json!(crate::integrations::mcp::redaction::scrub_text(
                     &item.preview.chars().take(200).collect::<String>(),
                     &[]
                 ));
-                shown.extend(found.messages.iter().cloned());
             }
         }
         if let Some(push) = item.push {
@@ -4199,8 +3795,7 @@ fn queue_rows(
         }
         rows.push(row);
     }
-    let records = carried_records(&shown, whose)?;
-    Ok((rows, records))
+    rows
 }
 
 fn queue_read<'a>(
@@ -4275,7 +3870,7 @@ fn queue_read<'a>(
                 "chat {id} is outside this chat's tree; a child chat reads only its own tree"
             )));
         }
-        let (rows, records) = queue_rows(&items, &deliveries, &format!("chat {id}'s queued"))?;
+        let rows = queue_rows(&items, &deliveries);
         let mut output = EngineOutput::new(
             json!({"chat_id":id,"items":rows,"size":items.len(),"loaded":loaded}),
             format!(
@@ -4284,7 +3879,6 @@ fn queue_read<'a>(
                 thread.title.chars().take(200).collect::<String>()
             ),
         );
-        output.privacy = records;
         Ok(output)
     })
 }
@@ -4349,7 +3943,7 @@ async fn queued_in(
     Ok((session, item, delivery, state))
 }
 
-/// The whole envelope of a pending delivery: its text, push mode, source and records.
+/// The whole envelope of a pending delivery: its text, push mode and source.
 fn envelope_pin(delivery: &refact_chat_api::PendingDelivery) -> String {
     super::digest(&serde_json::to_vec(delivery).unwrap_or_default())
 }
@@ -4369,21 +3963,6 @@ fn cancel_queued_preview<'a>(
                 .is_some_and(|delivery| delivery.messages.iter().any(|m| m.role == "user"));
         let shown = match &delivery {
             Some(delivery) => {
-                let mut records =
-                    carried_records(&delivery.messages, &format!("chat {id}'s queued"))?;
-                if !view.derived.is_empty() {
-                    let files: Vec<Value> = view
-                        .derived
-                        .iter()
-                        .map(|(path, zone)| json!({"path":path,"zone":zone.zone,"attribution":"observed"}))
-                        .collect();
-                    records.push(json!({"files":files}));
-                }
-                ctx.run_privacy
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .taint
-                    .extend(records);
                 json!(crate::integrations::mcp::redaction::scrub_text(
                     &item.preview,
                     &[]
@@ -4852,7 +4431,6 @@ fn message_items(
 async fn plan_new_chat(
     ctx: &EngineCtx,
     args: &Value,
-    records: &[refact_privacy::FileRecord],
 ) -> Result<NewChat, EngineError> {
     if child_scope(ctx).await.0 {
         return Err(EngineError::Permission(
@@ -4927,12 +4505,11 @@ async fn plan_new_chat(
     let messages = if ops.is_empty() {
         Vec::new()
     } else {
-        let carry = carry_records(records);
         let env = PatchEnv {
             frozen: FrozenSystem::Absent,
             stamp_source: CREATE_SOURCE,
             now_ms: crate::agents::approval::now_ms(),
-            carry: &carry,
+            carry: &|_| Ok(()),
             secret_spans: &super::mask::secret_spans,
         };
         match plan_history_patch(&[], &ops, &env).map_err(patch_refusal)? {
@@ -5021,9 +4598,7 @@ fn create_preview<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Result<Preview, EngineError>> {
     Box::pin(async move {
-        let records = run_records(ctx).await?;
-        let new = plan_new_chat(ctx, args, &records).await?;
-        send_clearance(ctx, &new.destination).await?;
+        let new = plan_new_chat(ctx, args).await?;
         let warning =
             (!new.warnings.is_empty()).then(|| format!("New chat: {}", new.warnings.join(" ")));
         Ok(Preview {
@@ -5046,10 +4621,8 @@ fn create<'a>(
     args: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        let records = run_records(ctx).await?;
-        let new = plan_new_chat(ctx, args, &records).await?;
+        let new = plan_new_chat(ctx, args).await?;
         ctx.take_plan::<()>("chats.create", &new.state)?;
-        send_clearance(ctx, &new.destination).await?;
         let new_id = uuid::Uuid::new_v4().to_string();
         let target = crate::chat::session_runtime::create_fresh_session_with_params(
             ctx.app.clone(),

@@ -47,8 +47,6 @@ pub(crate) struct ValidatedCommandCheckout {
     cwd: PathBuf,
     board_fingerprint: String,
     planner_identity: Value,
-    #[serde(skip)]
-    records: Vec<refact_privacy::FileRecord>,
 }
 
 impl ValidatedCommandCheckout {
@@ -265,35 +263,16 @@ pub(crate) async fn resolve_task_card(
         &crate::privacy::FilePrivacyLevel::AllowToSendAnywhere,
     )
     .map_err(|_| REFUSED)?;
-    candidate.records = crate::privacy::records::declared_file_records(
-        &app.gcx,
-        [
-            candidate.root.clone(),
-            candidate.cwd.clone(),
-            raw_cwd
-                .map(PathBuf::from)
-                .map(|path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        candidate.root.join(path)
-                    }
-                })
-                .unwrap_or_else(|| candidate.root.clone()),
-            authority
-                .source
-                .join(".refact/tasks")
-                .join(&expected_meta.task_id)
-                .join("board.yaml"),
-        ],
-    )
-    .map_err(|_| REFUSED)?;
-    crate::privacy::destinations::clear_for_model(
-        &app.gcx,
-        CheckoutAudit(candidate.records.clone()),
-        model_record,
-    )
-    .map_err(|_| REFUSED)?;
+    let requested = raw_cwd.map(PathBuf::from).map(|path| {
+        if path.is_absolute() { path } else { candidate.root.join(path) }
+    });
+    let board_path = authority.source.join(".refact/tasks").join(&expected_meta.task_id).join("board.yaml");
+    let destination = crate::privacy::records::provider_destination(&model_record.id);
+    crate::privacy::filename_filter::check_paths(
+        &app.gcx, &destination,
+        [candidate.root.as_path(), candidate.cwd.as_path(), board_path.as_path()]
+            .into_iter().chain(requested.as_deref()),
+    ).map_err(|_| REFUSED)?;
     if planner_identity(app, chat_id, expected_meta).await? != planner
         || crate::coordination::privacy_guard::policy_key(&app.gcx, model_record)
             .map_err(|_| REFUSED)?
@@ -582,7 +561,6 @@ pub(crate) async fn resolve_registered_task_card(
         cwd,
         board_fingerprint,
         planner_identity: Value::Null,
-        records: Vec::new(),
     })
 }
 
@@ -761,20 +739,10 @@ async fn contained_cwd(root: &Path, raw: Option<&str>) -> Result<PathBuf, String
     Ok(cwd)
 }
 
-struct CheckoutAudit(Vec<refact_privacy::FileRecord>);
-
-impl refact_privacy::PrivacyAudited for CheckoutAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        Ok(self.0.iter().cloned().enumerate().collect())
-    }
-}
-
 pub(crate) async fn inspection_receipt(
     ccx: &Arc<Mutex<AtCommandsContext>>,
     worktree_id: &str,
-) -> Option<(TaskCardCheckout, Vec<refact_privacy::FileRecord>)> {
+) -> Option<TaskCardCheckout> {
     let result = async {
         let (app, chat_id, model, task) = {
             let context = ccx.lock().await;
@@ -826,11 +794,11 @@ pub(crate) async fn inspection_receipt(
                 .into_owned(),
         };
         let args = HashMap::from([("checkout".into(), json!(selector))]);
-        let candidate = resolve(ccx, &args)
+        resolve(ccx, &args)
             .await
             .map_err(|_| REFUSED)?
             .ok_or(REFUSED)?;
-        Ok::<_, &str>((selector, candidate.records))
+        Ok::<_, &str>(selector)
     };
     result.await.ok()
 }

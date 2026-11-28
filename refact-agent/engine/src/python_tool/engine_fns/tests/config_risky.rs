@@ -1415,39 +1415,6 @@ async fn a2_mo_new_values_are_shown_in_full() {
     assert_eq!(item(&card, "prompt").new, Some(json!(long)));
 }
 
-#[tokio::test]
-async fn a2_mo_3_pinned_model_passes_the_egress_check() {
-    let (dir, app, _) = fixture().await;
-    local_mode(
-        &dir,
-        "zone_mode",
-        "schema_version: 1\nid: zone_mode\ntitle: Zone\ntools: [cat]\n",
-    );
-    std::fs::write(
-        app.gcx.config_dir.join("privacy.yaml"),
-        "privacy_rules:\n  zones:\n    - name: zone_guarded\n      patterns: ['**/zone_guarded/**']\n      send_to: ['model']\n",
-    )
-    .unwrap();
-    let guarded = project(&dir).join("zone_guarded");
-    std::fs::create_dir_all(&guarded).unwrap();
-    std::fs::write(guarded.join("a.txt"), "zone").unwrap();
-    let path = json!(refact_python_kernel::hostfs::virtual_path(
-        &guarded.join("a.txt"),
-        if cfg!(windows) {
-            refact_python_kernel::hostfs::Platform::Windows
-        } else {
-            refact_python_kernel::hostfs::Platform::Unix
-        },
-    ));
-    let task = spawn(&app, &format!("open({path}).read()\nawait engine('modes.save', kind='modes', id='zone_mode', config={{'title': 'Zone two'}})"));
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    let m = run(&app, &format!("open({path}).read()\nawait engine('modes.save', kind='modes', id='zone_mode', config={{'model_defaults': {{'default': {{'model': 'zoneother/m'}}}}}})")).await;
-    assert_eq!(error_type(&m), "PermissionError", "{:?}", m.extra);
-}
 
 #[tokio::test]
 async fn a2_pv_1_tighten_cannot_relax_through_zone_order() {

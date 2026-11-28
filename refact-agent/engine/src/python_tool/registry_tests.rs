@@ -165,7 +165,7 @@ async fn evicted_session_restores_from_snapshot() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    assert!(a.capture_state("one", vec![]).await.unwrap().pending);
+    assert!(a.capture_state("one").await.unwrap().pending);
     drop(a);
     assert_eq!(registry.wait_for_state_publication("a").await, "saved");
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
@@ -182,7 +182,7 @@ async fn tampered_snapshot_resets_session_with_reason() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     tokio::fs::write(generation_path(&app, "a").await, b"bad")
         .await
         .unwrap();
@@ -201,7 +201,7 @@ async fn restart_clears_variables() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     a.ensure_ready(&app, true).await.unwrap();
     assert_eq!(feed(&mut a, "'x' in locals()").await, false);
     let ws = PythonWorkspace::for_chat(&app, "a").await.unwrap();
@@ -214,7 +214,7 @@ async fn discarded_worker_restores_last_snapshot_on_next_run() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     feed(&mut a, "x = 99").await;
     a.discard_worker("cancelled").await;
     assert!(a.ensure_ready(&app, false).await.unwrap().restored);
@@ -267,18 +267,16 @@ async fn an_interrupted_save_leaves_the_old_or_the_new_whole_generation() {
         for first in [true, false] {
             let case = format!("{step}, first save: {first}");
             let (_dir, app, registry) = fixture(2).await;
-            let old = vec![serde_json::json!({"files":[{"path":"old"}]})];
-            let new = vec![serde_json::json!({"files":[{"path":"new"}]})];
             let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
             a.ensure_ready(&app, false).await.unwrap();
             if !first {
                 feed(&mut a, "x = 1").await;
-                a.persist(&app, "old", old.clone()).await.unwrap();
+                a.persist(&app, "old").await.unwrap();
             }
             feed(&mut a, "x = 2").await;
             let ws = PythonWorkspace::for_chat(&app, "a").await.unwrap();
             super::super::workspace::arm_save_fault(ws.dir(), step);
-            assert!(a.persist(&app, "new", new.clone()).await.is_err(), "{case}");
+            assert!(a.persist(&app, "new").await.is_err(), "{case}");
             drop(a);
             drop(registry);
             let (mut a, start) = restart_engine(&app, "a").await;
@@ -286,13 +284,13 @@ async fn an_interrupted_save_leaves_the_old_or_the_new_whole_generation() {
             let x = feed(&mut a, "x if 'x' in locals() else None").await;
             if step == "published" || first && step == "manifest_written" {
                 assert!(start.restored, "{case}");
-                assert_eq!((x, a.taint()), (serde_json::json!(2), new), "{case}");
+                assert_eq!(x, serde_json::json!(2), "{case}");
             } else if first {
                 assert!(!start.restored, "{case}");
-                assert_eq!((x, a.taint()), (Value::Null, vec![]), "{case}");
+                assert_eq!(x, Value::Null, "{case}");
             } else {
                 assert!(start.restored, "{case}");
-                assert_eq!((x, a.taint()), (serde_json::json!(1), old), "{case}");
+                assert_eq!(x, serde_json::json!(1), "{case}");
             }
         }
     }
@@ -301,15 +299,14 @@ async fn an_interrupted_save_leaves_the_old_or_the_new_whole_generation() {
 #[tokio::test]
 async fn a_manifest_replace_that_was_not_atomic_is_completed_on_the_next_start() {
     let (_dir, app, registry) = fixture(2).await;
-    let new = vec![serde_json::json!({"files":[{"path":"new"}]})];
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 1").await;
-    a.persist(&app, "old", vec![]).await.unwrap();
+    a.persist(&app, "old").await.unwrap();
     feed(&mut a, "x = 2").await;
     let ws = PythonWorkspace::for_chat(&app, "a").await.unwrap();
     super::super::workspace::arm_save_fault(ws.dir(), "manifest_written");
-    assert!(a.persist(&app, "new", new.clone()).await.is_err());
+    assert!(a.persist(&app, "new").await.is_err());
     tokio::fs::remove_file(ws.dir().join("state.json"))
         .await
         .unwrap();
@@ -318,7 +315,6 @@ async fn a_manifest_replace_that_was_not_atomic_is_completed_on_the_next_start()
     let (mut a, start) = restart_engine(&app, "a").await;
     assert_eq!((start.restored, start.reset_reason), (true, None));
     assert_eq!(feed(&mut a, "x").await, 2);
-    assert_eq!(a.taint(), new);
     assert!(ws.dir().join("state.json").exists());
 }
 
@@ -329,7 +325,7 @@ async fn a_missing_cut_or_tampered_generation_resets_with_its_reason() {
         let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
         a.ensure_ready(&app, false).await.unwrap();
         feed(&mut a, "x = 'x' * 1000").await;
-        a.persist(&app, "run", vec![]).await.unwrap();
+        a.persist(&app, "run").await.unwrap();
         let path = generation_path(&app, "a").await;
         let mut bytes = tokio::fs::read(&path).await.unwrap();
         match damage {
@@ -377,7 +373,7 @@ async fn each_save_is_a_new_generation_and_only_the_previous_one_is_kept() {
     let mut published = vec![];
     for i in 0..3 {
         feed(&mut a, &format!("x = {i}")).await;
-        a.persist(&app, "run", vec![]).await.unwrap();
+        a.persist(&app, "run").await.unwrap();
         published.push(generation_path(&app, "a").await);
     }
     let mut kept = published[1..].to_vec();
@@ -394,7 +390,7 @@ async fn a_session_saved_in_the_old_layout_loads_and_moves_to_generations() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 7").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     let legacy = ws.dir().join("state.monty");
     let generation = generation_path(&app, "a").await;
     if generation != legacy {
@@ -414,7 +410,7 @@ async fn a_session_saved_in_the_old_layout_loads_and_moves_to_generations() {
     assert_eq!(feed(&mut a, "x").await, 7);
     for i in 0..2 {
         feed(&mut a, &format!("x = {i}")).await;
-        a.persist(&app, "run", vec![]).await.unwrap();
+        a.persist(&app, "run").await.unwrap();
         assert_eq!(legacy.exists(), i == 0, "after save {i}");
     }
     assert_ne!(generation_path(&app, "a").await, legacy);
@@ -455,7 +451,7 @@ async fn a_fork_says_when_the_source_state_cannot_be_copied() {
     let mut a = chat_lease(&app, "a").await;
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 1").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     let path = generation_path(&app, "a").await;
     let mut bytes = tokio::fs::read(&path).await.unwrap();
     let at = bytes.len() / 2;
@@ -482,7 +478,7 @@ async fn a_fork_leaves_a_destination_that_has_its_own_session_alone() {
         let mut lease = chat_lease(&app, chat).await;
         lease.ensure_ready(&app, false).await.unwrap();
         feed(&mut lease, code).await;
-        lease.persist(&app, "run", vec![]).await.unwrap();
+        lease.persist(&app, "run").await.unwrap();
     }
     let before = generation_path(&app, "b").await;
     PythonWorkspace::fork(&app, "a", "b").await.unwrap();
@@ -500,11 +496,10 @@ async fn a_fork_leaves_a_destination_that_has_its_own_session_alone() {
 #[tokio::test]
 async fn a_fork_waits_for_a_destination_run_and_copies_the_last_saved_source_state() {
     let (_dir, app) = fork_fixture().await;
-    let taint = vec![serde_json::json!({"files":[{"path":"saved"}]})];
     let mut a = chat_lease(&app, "a").await;
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 1").await;
-    a.persist(&app, "run", taint.clone()).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     feed(&mut a, "x = 2").await;
     let b_run = chat_lease(&app, "b").await;
     let fork = tokio::spawn({
@@ -526,7 +521,6 @@ async fn a_fork_waits_for_a_destination_run_and_copies_the_last_saved_source_sta
     let start = b.ensure_ready(&app, false).await.unwrap();
     assert_eq!((start.restored, start.reset_reason), (true, None));
     assert_eq!(feed(&mut b, "x").await, 1);
-    assert_eq!(b.taint(), taint);
 }
 
 #[tokio::test]
@@ -535,7 +529,7 @@ async fn an_evicted_session_that_is_saved_is_not_saved_again() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     drop(a);
     let ws = PythonWorkspace::for_chat(&app, "a").await.unwrap();
     let before = tokio::fs::read(ws.dir().join("state.json")).await.unwrap();
@@ -561,7 +555,7 @@ async fn failed_idle_eviction_save_restores_last_snapshot_with_note() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 1").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     feed(&mut a, "x = 2").await;
     drop(a);
     let ws = PythonWorkspace::for_chat(&app, "a").await.unwrap();
@@ -601,7 +595,7 @@ async fn saved(app: &AppState, registry: &KernelRegistry, code: &str) -> (Sessio
     let mut lease = registry.reserve_turn("a", "1").acquire().await.unwrap();
     lease.ensure_ready(app, false).await.unwrap();
     feed(&mut lease, code).await;
-    lease.persist(app, "run", vec![]).await.unwrap();
+    lease.persist(app, "run").await.unwrap();
     let dir = PythonWorkspace::for_chat(app, "a")
         .await
         .unwrap()
@@ -663,11 +657,10 @@ async fn a_start_that_cannot_clear_an_invalid_state_still_reports_its_reset() {
 #[tokio::test]
 async fn an_unreadable_manifest_keeps_the_state_and_starts_empty_for_one_run() {
     let (_dir, app, registry) = fixture(2).await;
-    let taint = vec![serde_json::json!({"files":[{"path":"saved"}]})];
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", taint.clone()).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     a.discard_worker_for_rollback("test").await;
     let dir = PythonWorkspace::for_chat(&app, "a")
         .await
@@ -682,10 +675,9 @@ async fn an_unreadable_manifest_keeps_the_state_and_starts_empty_for_one_run() {
         start.notes,
         ["saved state could not be read (its metadata is unreadable: injected read failure); it is kept for the next run"]
     );
-    assert_eq!(a.taint(), Vec::<Value>::new());
     assert_eq!(feed(&mut a, "'x' in locals()").await, false);
     feed(&mut a, "y = 1").await;
-    assert!(!a.persist(&app, "empty", vec![]).await.unwrap().persisted);
+    assert!(!a.persist(&app, "empty").await.unwrap().persisted);
     assert!(!a.has_worker());
     assert_eq!(
         tokio::fs::read(dir.join("state.json")).await.unwrap(),
@@ -694,7 +686,6 @@ async fn an_unreadable_manifest_keeps_the_state_and_starts_empty_for_one_run() {
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored && start.notes.is_empty());
     assert_eq!(feed(&mut a, "x").await, 42);
-    assert_eq!(a.taint(), taint);
 }
 
 #[tokio::test]
@@ -752,7 +743,7 @@ async fn a_valid_pending_manifest_stands_in_for_a_current_one_whose_snapshot_is_
     let first = generation_path(&app, "a").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "manifest_written");
-    assert!(a.persist(&app, "new", vec![]).await.is_err());
+    assert!(a.persist(&app, "new").await.is_err());
     drop(a);
     drop(registry);
     let mut bytes = tokio::fs::read(&first).await.unwrap();
@@ -770,7 +761,7 @@ async fn an_adopted_pending_manifest_survives_a_failed_install_and_a_torn_next_s
     let (mut a, dir) = saved(&app, &registry, "x = 1").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "manifest_written");
-    assert!(a.persist(&app, "new", vec![]).await.is_err());
+    assert!(a.persist(&app, "new").await.is_err());
     drop(a);
     drop(registry);
     tokio::fs::remove_file(dir.join("state.json"))
@@ -783,7 +774,7 @@ async fn an_adopted_pending_manifest_survives_a_failed_install_and_a_torn_next_s
     assert!(!dir.join("state.json").exists());
     feed(&mut a, "x = 3").await;
     arm_save_fault(&dir, "manifest_write_cut");
-    assert!(a.persist(&app, "torn", vec![]).await.is_err());
+    assert!(a.persist(&app, "torn").await.is_err());
     drop(a);
     let (mut a, start) = restart_engine(&app, "a").await;
     assert_eq!((start.restored, start.reset_reason), (true, None));
@@ -797,7 +788,7 @@ async fn a_torn_pending_manifest_is_ignored_and_the_current_state_wins() {
     let first = generation_path(&app, "a").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "manifest_write_cut");
-    assert!(a.persist(&app, "torn", vec![]).await.is_err());
+    assert!(a.persist(&app, "torn").await.is_err());
     assert_eq!(pending_manifests(&dir).len(), 1);
     assert_eq!(generation_files(&dir), vec![first.clone()]);
     drop(a);
@@ -815,7 +806,7 @@ async fn a_failed_rename_leaves_the_old_state_and_nothing_of_the_attempt() {
     let first = generation_path(&app, "a").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "install");
-    assert!(a.persist(&app, "new", vec![]).await.is_err());
+    assert!(a.persist(&app, "new").await.is_err());
     assert_eq!(pending_manifests(&dir), Vec::<PathBuf>::new());
     assert_eq!(generation_files(&dir), vec![first]);
     drop(a);
@@ -832,7 +823,7 @@ async fn a_partly_written_generation_is_never_published() {
     let first = generation_path(&app, "a").await;
     feed(&mut a, "x = 'y' * 1000").await;
     arm_save_fault(&dir, "generation_cut");
-    let error = a.persist(&app, "cut", vec![]).await.unwrap_err();
+    let error = a.persist(&app, "cut").await.unwrap_err();
     assert!(error.contains("does not match"), "{error}");
     assert_eq!(generation_files(&dir), vec![first]);
     drop(a);
@@ -849,7 +840,7 @@ async fn a_failed_save_removes_its_generation_and_unknown_ones_stay_until_they_a
     let first = generation_path(&app, "a").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "snapshot_done");
-    assert!(a.persist(&app, "failed", vec![]).await.is_err());
+    assert!(a.persist(&app, "failed").await.is_err());
     assert_eq!(generation_files(&dir), vec![first]);
     a.ensure_ready(&app, false).await.unwrap();
     let young = dir.join(format!("state-{}.monty", "a".repeat(32)));
@@ -859,7 +850,7 @@ async fn a_failed_save_removes_its_generation_and_unknown_ones_stay_until_they_a
     }
     filetime::set_file_mtime(&old, filetime::FileTime::from_unix_time(1, 0)).unwrap();
     feed(&mut a, "x = 3").await;
-    assert!(a.persist(&app, "run", vec![]).await.unwrap().persisted);
+    assert!(a.persist(&app, "run").await.unwrap().persisted);
     assert!(young.exists());
     assert!(!old.exists());
 }
@@ -870,7 +861,7 @@ async fn a_late_save_reply_never_answers_the_next_command_of_the_same_registry()
     let (mut a, dir) = saved(&app, &registry, "x = 1").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "snapshot_timeout");
-    assert!(a.persist(&app, "late", vec![]).await.is_err());
+    assert!(a.persist(&app, "late").await.is_err());
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored);
     assert_eq!(feed(&mut a, "x").await, 1);
@@ -888,7 +879,7 @@ async fn an_oversized_state_is_refused_and_the_saved_one_stays() {
     let manifest = tokio::fs::read(ws.join("state.json")).await.unwrap();
     let first = generation_path(&app, "a").await;
     feed(&mut a, "big = 'b' * 2000000").await;
-    let outcome = a.persist(&app, "big", vec![]).await.unwrap();
+    let outcome = a.persist(&app, "big").await.unwrap();
     assert!(!outcome.persisted);
     assert_eq!(
         outcome.not_saved.as_deref(),
@@ -952,7 +943,7 @@ async fn a_fork_never_writes_over_a_destination_manifest_even_one_that_does_not_
         let mut lease = chat_lease(&app, chat).await;
         lease.ensure_ready(&app, false).await.unwrap();
         feed(&mut lease, code).await;
-        lease.persist(&app, "run", vec![]).await.unwrap();
+        lease.persist(&app, "run").await.unwrap();
         lease.discard_worker_for_rollback("test").await;
     }
     let manifest = PythonWorkspace::for_chat(&app, "b")
@@ -990,11 +981,10 @@ async fn a_fork_never_writes_over_a_destination_manifest_even_one_that_does_not_
 #[tokio::test]
 async fn a_fork_that_races_two_publishes_copies_one_whole_generation() {
     let (_dir, app) = fork_fixture().await;
-    let taint = |n: u32| vec![serde_json::json!({"files":[{"path":format!("v{n}")}]})];
     let mut a = chat_lease(&app, "a").await;
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 1").await;
-    a.persist(&app, "run", taint(1)).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     let dir = PythonWorkspace::for_chat(&app, "a")
         .await
         .unwrap()
@@ -1008,7 +998,7 @@ async fn a_fork_that_races_two_publishes_copies_one_whole_generation() {
     pause.reached().await;
     for n in [2, 3] {
         feed(&mut a, &format!("x = {n}")).await;
-        a.persist(&app, "run", taint(n)).await.unwrap();
+        a.persist(&app, "run").await.unwrap();
     }
     pause.release();
     assert_eq!(fork.await.unwrap().unwrap(), ForkOutcome::default());
@@ -1017,29 +1007,11 @@ async fn a_fork_that_races_two_publishes_copies_one_whole_generation() {
     let start = b.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored);
     assert_eq!(
-        (feed(&mut b, "x").await, b.taint()),
-        (serde_json::json!(3), taint(3))
+        feed(&mut b, "x").await,
+        serde_json::json!(3)
     );
 }
 
-#[tokio::test]
-async fn a_start_that_restores_nothing_forgets_the_taint_of_a_save_that_failed() {
-    let (_dir, app, registry) = fixture(2).await;
-    let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
-    a.ensure_ready(&app, false).await.unwrap();
-    feed(&mut a, "x = 1").await;
-    let dir = PythonWorkspace::for_chat(&app, "a")
-        .await
-        .unwrap()
-        .dir()
-        .to_path_buf();
-    arm_save_fault(&dir, "snapshot_timeout");
-    let taint = vec![serde_json::json!({"files":[{"path":"secret"}]})];
-    assert!(a.persist(&app, "run", taint).await.is_err());
-    let start = a.ensure_ready(&app, false).await.unwrap();
-    assert!(!start.restored);
-    assert_eq!(a.taint(), Vec::<Value>::new());
-}
 
 #[tokio::test]
 async fn a_slow_restore_does_not_hold_up_the_start_of_another_chat() {
@@ -1047,7 +1019,7 @@ async fn a_slow_restore_does_not_hold_up_the_start_of_another_chat() {
     let mut a = chat_lease(&app, "a").await;
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     a.discard_worker_for_rollback("test").await;
     let dir = PythonWorkspace::for_chat(&app, "a")
         .await
@@ -1084,10 +1056,10 @@ async fn a_folder_sync_the_filesystem_cannot_do_is_only_a_warning() {
     let (mut a, dir) = saved(&app, &registry, "x = 1").await;
     feed(&mut a, "x = 2").await;
     arm_save_fault(&dir, "dir_sync_einval");
-    assert!(a.persist(&app, "run", vec![]).await.unwrap().persisted);
+    assert!(a.persist(&app, "run").await.unwrap().persisted);
     feed(&mut a, "x = 3").await;
     arm_save_fault(&dir, "dir_sync_eio");
-    assert!(a.persist(&app, "run", vec![]).await.is_err());
+    assert!(a.persist(&app, "run").await.is_err());
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored);
     assert_eq!(feed(&mut a, "x").await, 2);
@@ -1099,7 +1071,7 @@ async fn the_large_state_note_is_due_again_after_a_restart_or_a_small_save() {
     let (mut a, _dir) = saved(&app, &registry, "x = 1").await;
     a.session.as_mut().unwrap().noted_bytes = Some(32 << 20);
     feed(&mut a, "x = 2").await;
-    a.persist(&app, "run", vec![]).await.unwrap();
+    a.persist(&app, "run").await.unwrap();
     assert_eq!(a.session.as_ref().unwrap().noted_bytes, None);
     a.session.as_mut().unwrap().noted_bytes = Some(32 << 20);
     a.ensure_ready(&app, true).await.unwrap();

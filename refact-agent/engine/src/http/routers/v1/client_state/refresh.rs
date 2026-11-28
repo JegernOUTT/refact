@@ -88,7 +88,6 @@ impl MetadataRefresh {
     }
 
     pub(crate) fn workspace_changed(&self, gcx: &GlobalContext) {
-        crate::privacy::classification_cache::request_warm(gcx);
         gcx.prompt_hook_metadata.changed();
         gcx.preamble_cache.invalidate_files();
         crate::event_bus::projections::workspace_membership_changed(gcx);

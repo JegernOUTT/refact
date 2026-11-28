@@ -2,16 +2,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use refact_exec::{ObservationStatus, ObservedAccess};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
-use crate::privacy::records::{
-    apply_shell_observation, new_derived_privacy_zones, provider_destination, ShellReadDecision,
-};
 use crate::tools::tools_description::Tool;
 use crate::worktrees::types::WorktreeMeta;
 
@@ -470,57 +465,6 @@ async fn edit_tools_cannot_read_change_create_or_remove_the_users_private_browse
         planted_control.is_file(),
         "the source of a refused move stays"
     );
-}
-
-#[tokio::test]
-async fn a_shell_read_of_a_private_file_is_denied_whatever_the_policy_says() {
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let cache = dunce::canonicalize(&gcx.cache_dir).unwrap();
-    let layout = layout_under(&cache);
-    let destination = provider_destination("model");
-    let derived = new_derived_privacy_zones();
-
-    for (private, marker) in private_files(&layout) {
-        let mut message = ChatMessage::new("tool".to_string(), marker.to_string());
-        let error = apply_shell_observation(
-            &gcx,
-            "cat private",
-            &layout.profile,
-            &destination,
-            ObservationStatus::Observed(ObservedAccess {
-                reads: vec![private.clone()],
-                writes: Vec::new(),
-            }),
-            &derived,
-            &mut message,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error.starts_with("Denied by user privacy policy"),
-            "{error}"
-        );
-        assert!(error.contains("zone \"blocked\""), "{error}");
-        assert!(!error.contains(marker), "{error}");
-    }
-
-    let mut message = ChatMessage::new("tool".to_string(), CONTROL_MARKER.to_string());
-    let decision = apply_shell_observation(
-        &gcx,
-        "cat control",
-        &layout.profile,
-        &destination,
-        ObservationStatus::Observed(ObservedAccess {
-            reads: vec![layout.control.clone()],
-            writes: Vec::new(),
-        }),
-        &derived,
-        &mut message,
-    )
-    .await
-    .unwrap();
-    assert_eq!(decision, ShellReadDecision::Pass);
-    assert_eq!(message.content.content_text_only(), CONTROL_MARKER);
 }
 
 #[tokio::test]

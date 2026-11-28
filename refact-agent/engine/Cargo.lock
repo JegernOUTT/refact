@@ -1937,26 +1937,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enumflags2"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
-dependencies = [
- "enumflags2_derive",
-]
-
-[[package]]
-name = "enumflags2_derive"
-version = "0.7.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "env_filter"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3555,17 +3535,6 @@ dependencies = [
  "arrayvec",
  "euclid",
  "smallvec",
-]
-
-[[package]]
-name = "landlock"
-version = "0.4.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cca98e95f35b29d469dade6724c6f96cec9236640f745a0e99b0334ec320ab1"
-dependencies = [
- "enumflags2",
- "libc",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -5567,7 +5536,6 @@ dependencies = [
  "portable-pty",
  "process-wrap 8.2.1",
  "refact-core",
- "refact-sandbox",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5686,7 +5654,6 @@ dependencies = [
  "rand 0.8.5",
  "refact-chat-api",
  "refact-core",
- "refact-privacy",
  "reqwest",
  "serde",
  "serde_json",
@@ -5785,7 +5752,6 @@ dependencies = [
  "refact-python-kernel",
  "refact-review-core",
  "refact-runtime-api",
- "refact-sandbox",
  "refact-scheduler-core",
  "refact-scope-utils",
  "refact-scratchpads",
@@ -5955,7 +5921,6 @@ dependencies = [
  "dunce",
  "git2",
  "libc",
- "refact-privacy",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5976,16 +5941,6 @@ dependencies = [
  "refact-tool-api",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "refact-sandbox"
-version = "0.1.0"
-dependencies = [
- "landlock",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

@@ -4,7 +4,6 @@ use refact_chat_api::handoff::{HandoffFinding, HandoffLimits, HandoffMetric, Han
 
 use crate::agents::types::BackgroundAgent;
 use crate::app_state::AppState;
-use crate::call_validation::ChatMessage;
 use crate::caps::BaseModelRecord;
 use crate::global_context::GlobalContext;
 
@@ -75,15 +74,11 @@ pub fn redact_metric(
 }
 
 fn path_permitted(gcx: &Arc<GlobalContext>, path: &str, model: &BaseModelRecord) -> bool {
-    let Ok(records) =
-        crate::privacy::records::declared_file_records(gcx, [std::path::PathBuf::from(path)])
-    else {
-        return false;
-    };
-    let mut probe = ChatMessage::default();
-    crate::privacy::records::merge_records(&mut probe, records);
-    crate::agents::launch_spec::clear_current_context(gcx, std::slice::from_ref(&probe), model)
-        .is_ok()
+    crate::privacy::filename_filter::check_paths(
+        gcx,
+        &crate::privacy::records::provider_destination(&model.id),
+        [std::path::Path::new(path)],
+    ).is_ok()
 }
 
 pub async fn parent_destination(app: &AppState, parent_chat_id: &str) -> Option<BaseModelRecord> {

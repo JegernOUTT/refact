@@ -818,16 +818,6 @@ impl Tool for ToolProgressReport {
     }
 }
 
-struct MailboxAudit(Vec<(usize, refact_privacy::FileRecord)>);
-
-impl refact_privacy::PrivacyAudited for MailboxAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        Ok(self.0.clone())
-    }
-}
-
 struct MailboxRow {
     id: String,
     status: refact_chat_api::DeliveryStatus,
@@ -875,21 +865,6 @@ impl MailboxRow {
             None => format!("- {} — {}", short_id(&self.id), status),
         }
     }
-}
-
-/// A row is shown only when every privacy record its payload carries is
-/// allowed to reach the model that is reading the mailbox. A refused row is
-/// omitted outright, and totals are counted after filtering, so neither the
-/// row nor its existence is disclosed.
-fn mailbox_row_permitted(
-    gcx: &std::sync::Arc<crate::global_context::GlobalContext>,
-    model: &crate::caps::BaseModelRecord,
-    delivery: &PendingDelivery,
-) -> bool {
-    let Ok(records) = refact_privacy::records_from_messages(&delivery.messages) else {
-        return false;
-    };
-    crate::privacy::destinations::clear_for_model(gcx, MailboxAudit(records), model).is_ok()
 }
 
 async fn mailbox_rows(app: &AppState, chat_id: &str, agent_id: Option<&str>) -> Vec<MailboxRow> {
@@ -1021,29 +996,7 @@ impl Tool for ToolAgentMailbox {
                 .ok_or_else(|| "argument `offset` must be a non-negative integer".to_string())?,
         };
         let (app, chat_id, _root_chat_id, agent_id) = context(&ccx).await;
-        // The destination is the model that will read this listing; an unknown
-        // or uncompilable policy is rejected by `policy_key` rather than
-        // defaulting to disclosure.
-        let model = crate::caps::BaseModelRecord {
-            id: ccx.lock().await.current_model.clone(),
-            ..Default::default()
-        };
-        let before = crate::coordination::privacy_guard::policy_key(&app.gcx, &model)
-            .map_err(|_| "mailbox privacy policy is unavailable".to_string())?;
-        let rows = mailbox_rows(&app, &chat_id, agent_id.as_deref())
-            .await
-            .into_iter()
-            .filter(|row| match &row.delivery {
-                Some(delivery) => mailbox_row_permitted(&app.gcx, &model, delivery),
-                None => true,
-            })
-            .collect::<Vec<_>>();
-        if crate::coordination::privacy_guard::policy_key(&app.gcx, &model)
-            .map_err(|_| "mailbox privacy policy is unavailable".to_string())?
-            != before
-        {
-            return Err("mailbox privacy policy is unavailable".to_string());
-        }
+        let rows = mailbox_rows(&app, &chat_id, agent_id.as_deref()).await;
         let total = rows.len();
         let page = rows.iter().skip(offset).take(limit).collect::<Vec<_>>();
         let mut text = format!(
@@ -1551,117 +1504,6 @@ mod tests {
         }
     }
 
-    /// A row the current model may not receive is omitted outright, and the
-    /// reported total counts only what was disclosed, so the hidden row leaks
-    /// neither content nor its own existence. Switching models re-evaluates it.
-    #[tokio::test]
-    async fn mailbox_rows_are_filtered_per_model_without_leaking_a_count() {
-        let (app, ccx) = test_context("root", "root", None).await;
-        let child = create(&app, "root", "child").await;
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "guarded".into(),
-                    patterns: vec!["**/secret/**".into()],
-                    send_to: vec!["trusted".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            });
-        ToolAgentMessage {
-            config_path: String::new(),
-        }
-        .tool_execute(
-            ccx,
-            &"plain".to_string(),
-            &args(&[("to", json!(child.agent_id)), ("text", json!("plain note"))]),
-        )
-        .await
-        .unwrap();
-
-        let mut guarded_message = ChatMessage::new("user".into(), "guarded note".into());
-        crate::privacy::records::merge_records(
-            &mut guarded_message,
-            [refact_privacy::FileRecord {
-                path: "/secret/a".into(),
-                zone: "guarded".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }],
-        );
-        crate::agents::delivery::deliver_to_agent(
-            app.clone(),
-            &child.agent_id,
-            PendingDelivery::with_id(
-                "guarded-delivery",
-                vec![guarded_message],
-                PushMode::Append,
-                crate::agents::push::NOTICE_MESSAGE.to_string(),
-                false,
-            ),
-        )
-        .await
-        .unwrap();
-
-        let mut mailbox = ToolAgentMailbox {
-            config_path: String::new(),
-        };
-        for status in ["pending", "followup_saved"] {
-            if status == "followup_saved" {
-                app.agents
-                    .mark_failed(&child.agent_id, "finished".into())
-                    .await
-                    .unwrap();
-                let saved = app.agents.get_any(&child.agent_id).await.unwrap();
-                assert!(saved.pending_deliveries.is_empty());
-                assert_eq!(saved.followups.len(), 2);
-            }
-            for (model, expected_total, expect_guarded) in
-                [("trusted/model", 2, true), ("other/model", 1, false)]
-            {
-                let caller =
-                    agent_ccx(&app, "child-chat", model, Some(child.agent_id.clone())).await;
-                let result = mailbox
-                    .tool_execute(caller, &model.to_string(), &HashMap::new())
-                    .await
-                    .unwrap();
-                let page = mailbox_of(&result);
-                assert_eq!(page["total"], expected_total, "{model}");
-                let rows = page["rows"].as_array().unwrap();
-                assert_eq!(rows.len(), expected_total, "{model}");
-                assert!(rows.iter().all(|row| row["status"] == status));
-                let rendered = text(result);
-                assert_eq!(
-                    rendered.contains("guarded-delivery") || rendered.contains("guarded note"),
-                    expect_guarded,
-                    "{model}"
-                );
-                assert!(!rendered.contains("hidden"), "{model}: {rendered}");
-            }
-        }
-
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "broken".into(),
-                    patterns: vec!["[".into()],
-                    send_to: vec!["*".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            });
-        let caller = agent_ccx(
-            &app,
-            "child-chat",
-            "trusted/model",
-            Some(child.agent_id.clone()),
-        )
-        .await;
-        assert!(mailbox
-            .tool_execute(caller, &"broken".to_string(), &HashMap::new())
-            .await
-            .unwrap_err()
-            .contains("privacy policy is unavailable"));
-    }
 
     #[tokio::test]
     async fn mailbox_retains_agent_lifecycle_receipts_without_inventing_payloads() {

@@ -1540,32 +1540,25 @@ impl Tool for ToolTaskBoardDiscover {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (result, records) = match task_id {
+        let result = match task_id {
             Some(task_id) => {
-                let (authority, records) =
-                    storage::discover_model_authority(&app.gcx, &caller, task_id)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                (
-                    serde_yaml::to_string(&authority)
-                        .map_err(|_| "Board discovery unavailable".to_string())?,
-                    records,
-                )
+                let authority = storage::discover_model_authority(&app.gcx, &caller, task_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                serde_yaml::to_string(&authority)
+                    .map_err(|_| "Board discovery unavailable".to_string())?
             }
             None => {
-                let (cards, records, projection_unavailable) =
+                let (cards, projection_unavailable) =
                     storage::discover_model_cards(&app.gcx, &caller)
                         .await
                         .map_err(|error| error.to_string())?;
-                (
-                    serde_yaml::to_string(&json!({
-                        "coverage": "partial",
-                        "projection_unavailable": projection_unavailable,
-                        "cards": cards,
-                    }))
-                    .map_err(|_| "Board discovery unavailable".to_string())?,
-                    records,
-                )
+                serde_yaml::to_string(&json!({
+                    "coverage": "partial",
+                    "projection_unavailable": projection_unavailable,
+                    "cards": cards,
+                }))
+                .map_err(|_| "Board discovery unavailable".to_string())?
             }
         };
 
@@ -1580,13 +1573,12 @@ impl Tool for ToolTaskBoardDiscover {
         {
             return Err(crate::coordination::error::WorkError::policy_unavailable().to_string());
         }
-        let mut message = ChatMessage {
+        let message = ChatMessage {
             role: "tool".to_string(),
             content: ChatContent::SimpleText(result),
             tool_call_id: tool_call_id.clone(),
             ..Default::default()
         };
-        crate::privacy::records::merge_records(&mut message, records);
         Ok((false, vec![ContextEnum::ChatMessage(message)]))
     }
 
@@ -2116,9 +2108,6 @@ mod tests {
             .await
             .unwrap();
 
-        let source_path =
-            crate::coordination::scope::canonical_candidate(&workspace_root.join("source.rs"))
-                .unwrap();
         let mut board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         board.owner_chat_id = Some("owner-chat".into());
         board.reviewer_chat_ids = vec!["reviewer-chat".into()];
@@ -2130,10 +2119,8 @@ mod tests {
                 "t0".into(),
             )
             .unwrap();
-        let records =
-            crate::privacy::records::declared_file_records(&gcx, [source_path.clone()]).unwrap();
         let provenance =
-            crate::coordination::board_rows::write_provenance(&board, None, Some((records, true)));
+            crate::coordination::board_rows::write_provenance(&board, None);
         let mut value = serde_yaml::to_value(&board).unwrap();
         value.as_mapping_mut().unwrap().insert(
             "work_provenance".into(),
@@ -2186,20 +2173,6 @@ mod tests {
             .await
             .unwrap()
             .1;
-        let message = match &contexts[0] {
-            ContextEnum::ChatMessage(message) => message,
-            _ => panic!("expected message"),
-        };
-        assert!(message.extra.get("privacy").is_some());
-        assert!(
-            refact_privacy::records_from_messages(std::slice::from_ref(message))
-                .unwrap()
-                .iter()
-                .any(|(_, record)| record.path
-                    == refact_core::chat_types::normalize_file_name(
-                        source_path.to_string_lossy().into_owned()
-                    ))
-        );
         let discovered = tool_text(contexts);
 
         assert!(discovered.contains("T-1"));
@@ -2222,9 +2195,8 @@ mod tests {
         gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
             zones: vec![refact_privacy::Zone {
                 name: "guarded".into(),
-                patterns: vec![source_path.to_string_lossy().into_owned()],
+                patterns: vec![board_path.to_string_lossy().into_owned()],
                 send_to: vec![],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
             }],
             ..Default::default()
         });
@@ -2246,7 +2218,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(hidden_authority.contains("not_found_or_not_visible"));
-        assert!(!hidden_authority.contains("source.rs"));
+        assert!(!hidden_authority.contains("board.yaml"));
         assert_eq!(
             storage::discover_board_authority(gcx.clone(), "task-1")
                 .await

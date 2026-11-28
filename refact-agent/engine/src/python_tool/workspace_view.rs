@@ -493,7 +493,6 @@ fn collect_in(
     }
     let artifacts = workspace.artifacts_dir();
     let for_agent = matches!(audience, WorkspaceAudience::Agent);
-    let privacy_pending = for_agent && super::workspace::run_privacy_pending(workspace.dir());
     let mut pending = children(&dir)
         .into_iter()
         .map(|name| (workspace.dir().join(name), 1usize))
@@ -531,9 +530,6 @@ fn collect_in(
         } else if regular_file(&meta) {
             view.disk.workspace_bytes = view.disk.workspace_bytes.saturating_add(meta.len());
             if let Ok(rel) = path.strip_prefix(&artifacts) {
-                if privacy_pending {
-                    continue;
-                }
                 view.artifacts.push(ArtifactView {
                     path: path.to_string_lossy().into(),
                     rel_path: rel.to_string_lossy().replace('\\', "/"),

@@ -17,7 +17,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use refact_privacy::{FileRecord, PrivacyAuditError, PrivacyAudited};
 use refact_work_core::store::records::DecompositionOutcomeRecord;
 use refact_work_core::{
     default_store_path, CoordinationStore, ProjectAccess, ProjectKey, StoreError, WorkKey,
@@ -383,51 +382,15 @@ pub async fn advise_for_model(
     }
 }
 
-struct OutcomeAudit {
-    records: Vec<(usize, FileRecord)>,
-}
-
-impl PrivacyAudited for OutcomeAudit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        Ok(self.records.clone())
-    }
-}
-
 /// Destination-model filtering, applied before any of this reaches a model. An
 /// outcome naming a path the policy will not send to this model is dropped
-/// whole — its numbers describe that path's work — and an unusable policy or an
-/// unknown model clears nothing.
+/// whole — its numbers describe that path's work.
 pub fn clear_for_model(
     gcx: &Arc<GlobalContext>,
     model: Option<&BaseModelRecord>,
     records: Vec<DecompositionOutcomeRecord>,
 ) -> Result<Vec<DecompositionOutcomeRecord>, WorkError> {
-    let Some(model) = model.filter(|model| !model.id.trim().is_empty()) else {
-        return Ok(Vec::new());
-    };
-    let before = super::privacy_guard::policy_key(gcx, model)?;
-    let visible: Vec<DecompositionOutcomeRecord> = records
-        .into_iter()
-        .filter(|record| {
-            let paths = record.paths.iter().map(PathBuf::from);
-            let Ok(file_records) = crate::privacy::records::declared_file_records(gcx, paths)
-            else {
-                return false;
-            };
-            crate::privacy::destinations::clear_for_model(
-                gcx,
-                OutcomeAudit {
-                    records: file_records.into_iter().enumerate().collect(),
-                },
-                model,
-            )
-            .is_ok()
-        })
-        .collect();
-    if super::privacy_guard::policy_key(gcx, model)? != before {
-        return Err(WorkError::policy_unavailable());
-    }
-    Ok(visible)
+    super::privacy_guard::filter_paths(gcx, model, records, |record| record.paths.iter().map(PathBuf::from).collect::<Vec<_>>())
 }
 
 fn run_window(record: &BackgroundAgent) -> (i64, i64) {
@@ -624,7 +587,6 @@ mod tests {
                 name: "guarded".into(),
                 patterns: vec![guarded.to_string_lossy().into_owned()],
                 send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
             }],
             ..Default::default()
         });
@@ -666,7 +628,10 @@ mod tests {
             "a model the zone does not send to must not see that run at all"
         );
         assert_eq!(other[0].record_id, "open-run");
-        assert!(unknown_model.is_empty());
+        assert!(
+            unknown_model.is_empty(),
+            "an unknown destination cannot receive path-bearing runs"
+        );
         assert!(matches!(
             aggregate(&other, "config:subagent", 1),
             Advice::InsufficientData { .. }

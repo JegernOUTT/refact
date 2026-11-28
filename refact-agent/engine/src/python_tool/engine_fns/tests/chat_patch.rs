@@ -80,7 +80,9 @@ async fn approve_call(
         .unwrap();
     let message = finish(task).await;
     let path = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
-    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(path).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.unwrap();
     (request, result(&message))
 }
 

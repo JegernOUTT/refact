@@ -254,15 +254,11 @@ async fn chat_send_lands_after_this_turn_as_literal_script_text() {
 }
 
 #[tokio::test]
-async fn queue_lists_commands_as_metadata_and_deliveries_with_their_records() {
+async fn queue_lists_commands_as_metadata_and_deliveries() {
     let (_dir, app, _) = fixture().await;
     let delivery = refact_chat_api::PendingDelivery::new(
         vec![{
             let mut m = ChatMessage::new("user".into(), "zone delivered text".into());
-            crate::privacy::records::attach_record(
-                &mut m,
-                super::chats_risky::record("/x/zone_secret.txt", "zone_secret"),
-            );
             m
         }],
         refact_chat_api::PushMode::WhenIdle,
@@ -293,13 +289,6 @@ async fn queue_lists_commands_as_metadata_and_deliveries_with_their_records() {
         .as_str()
         .unwrap()
         .contains("zone delivered text"));
-    assert!(
-        m.extra
-            .get("privacy")
-            .is_some_and(|p| p.to_string().contains("zone_secret")),
-        "{:?}",
-        m.extra
-    );
     assert!(!serde_json::to_string(&m)
         .unwrap()
         .contains("zone queued secret words"));
@@ -807,54 +796,6 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
     );
 }
 
-/// T12: the card of a cancelled delivery merges that chat's derived privacy labels into this run,
-/// whatever the answer.
-#[tokio::test]
-async fn the_cancel_card_carries_the_derived_labels_of_the_text_it_shows() {
-    let (dir, app, _) = fixture().await;
-    let delivery = refact_chat_api::PendingDelivery::new(
-        vec![ChatMessage::new("user".into(), "zone derived text".into())],
-        refact_chat_api::PushMode::WhenIdle,
-        "scheduler.cron",
-        true,
-    );
-    let id = delivery.id.clone();
-    let target = other(&app, "zone-cd", |s| {
-        hold_queue(s);
-        s.runtime.state = refact_chat_api::SessionState::Generating;
-        s.pending_deliveries.push_back(delivery);
-    })
-    .await;
-    target
-        .lock()
-        .await
-        .derived_privacy_zones
-        .write()
-        .unwrap()
-        .insert(
-            dir.path().join("project/derived.txt"),
-            crate::privacy::records::DerivedZone {
-                zone: "zone_derived".into(),
-                origin: None,
-            },
-        );
-    let task = spawn(
-        &app,
-        &format!("try:\n    await engine('chats.cancel_queued', chat_id='zone-cd', id='{id}')\nexcept PermissionError:\n    pass"),
-    );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    let m = finish(task).await;
-    assert!(
-        m.extra
-            .get("privacy")
-            .is_some_and(|p| p.to_string().contains("zone_derived")),
-        "{:?}",
-        m.extra
-    );
-}
 
 /// T13: a target title that looks like a secret is masked on the card instead of refusing it.
 #[tokio::test]
@@ -934,29 +875,6 @@ async fn chat_send_words_its_result_from_the_receipt() {
     );
 }
 
-/// T14: chat.send checks egress on the model its requests go to, not the name its thread keeps.
-#[tokio::test]
-async fn chat_send_checks_egress_on_the_resolved_model() {
-    let (dir, app, _) = fixture().await;
-    install(&app).await;
-    {
-        let s = session(&app).await;
-        let mut s = s.lock().await;
-        s.thread.model = String::new();
-        s.runtime.state = refact_chat_api::SessionState::ExecutingTools;
-        s.turn_depth = 1;
-    }
-    crate::privacy::save_privacy_policy(app.gcx.clone(), super::chats_risky::guarded_policy(&app))
-        .await
-        .unwrap();
-    std::fs::write(dir.path().join("project/zone_a.txt"), "guarded").unwrap();
-    let (_, out) = approve(
-        &app,
-        "x = open('zone_a.txt').read()\n(await engine('chat.send', text='zone ' + x))['data']",
-    )
-    .await;
-    assert_eq!(out["outcome"], "queued", "{out}");
-}
 
 /// T15: a fork keeps the delivery stamp of copied user messages, so text a script wrote stays
 /// literal in the copy.

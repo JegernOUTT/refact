@@ -13,6 +13,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::codegraph::code_intel_api::ToolJson;
 use crate::postprocessing::pp_command_output::OutputFilter;
+use crate::tools::scope_utils::filter_filename_candidates;
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 
 const DEFAULT_MAX_FINDINGS: usize = 100;
@@ -136,9 +137,13 @@ impl Tool for ToolDesignSystem {
         if args.max_findings == 0 || args.max_findings > MAX_FINDINGS {
             return Err(format!("max_findings must be between 1 and {MAX_FINDINGS}"));
         }
-        let (gcx, execution_scope) = {
+        let (gcx, execution_scope, model) = {
             let guard = ccx.lock().await;
-            (guard.app.gcx.clone(), guard.execution_scope.clone())
+            (
+                guard.app.gcx.clone(),
+                guard.execution_scope.clone(),
+                guard.current_model.clone(),
+            )
         };
         let workspace_root = match execution_scope {
             Some(scope) => {
@@ -154,18 +159,14 @@ impl Tool for ToolDesignSystem {
         let workspace_root = std::fs::canonicalize(&workspace_root)
             .map_err(|error| format!("failed to resolve workspace root: {error}"))?;
         let scope = resolve_scope(&workspace_root, args.scope.as_deref())?;
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
         let paths = collect_scan_paths(&scope);
-        let paths = crate::files_in_workspace::filter_privacy_allowed_files_for_model_context(
+        let mut paths = crate::files_in_workspace::filter_privacy_allowed_files_for_model_context(
             gcx.clone(),
             paths,
         )
         .await;
+        filter_filename_candidates(&mut paths, &gcx, &model, PathBuf::as_path);
         let (files, scanned_bytes, scan_truncated) = load_source_files(&workspace_root, paths);
-        let record_paths = files
-            .iter()
-            .map(|file| file.absolute.clone())
-            .collect::<Vec<_>>();
         let codegraph = gcx.codegraph.lock().await.clone();
         let graph = load_graph_facts(codegraph.as_ref()).await;
         let report = analyze_design_system(
@@ -191,7 +192,7 @@ impl Tool for ToolDesignSystem {
             )
         };
         let text = ToolJson::new("design_system", summary, report).to_text();
-        let mut messages = vec![ContextEnum::ChatMessage(ChatMessage {
+        let messages = vec![ContextEnum::ChatMessage(ChatMessage {
             role: "tool".to_string(),
             content: ChatContent::SimpleText(text),
             tool_calls: None,
@@ -199,10 +200,6 @@ impl Tool for ToolDesignSystem {
             output_filter: Some(design_system_output_filter()),
             ..Default::default()
         })];
-        let records = crate::privacy::records::declared_file_records(&gcx, record_paths)?;
-        if let Some(ContextEnum::ChatMessage(message)) = messages.first_mut() {
-            crate::privacy::records::merge_records(message, records);
-        }
         Ok((false, messages))
     }
 

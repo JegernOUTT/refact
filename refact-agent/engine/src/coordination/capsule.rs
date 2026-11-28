@@ -429,7 +429,6 @@ pub async fn prepare_work_context(
             serde_json::json!({"scope":"project", "coverage":"partial"}),
             rendered.body,
         );
-        crate::privacy::records::merge_records(&mut message, rendered.records);
         message.extra.insert(
             CAPSULE_MARKER_KEY.to_string(),
             serde_json::json!({
@@ -507,7 +506,6 @@ mod tests {
             updated_at_ms: 1,
             stale: false,
             disclosure: Disclosure::Full,
-            source_records: Vec::new(),
             provenance_complete: true,
         }
     }

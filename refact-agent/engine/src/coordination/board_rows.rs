@@ -8,7 +8,6 @@ use super::types::{Disclosure, Freshness, WorkKindTag, WorkMetadata, WorkRow, Wo
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct BoardProvenance {
     pub digest: String,
-    pub records: Vec<refact_privacy::FileRecord>,
     pub complete: bool,
     #[serde(default)]
     pub authority_version: u32,
@@ -19,14 +18,8 @@ impl BoardProvenance {
         self.authority_version == 1 && self.valid_for(board, settings)
     }
 
-    pub fn valid_for(&self, board: &TaskBoard, settings: &CoordinationSettings) -> bool {
-        self.complete
-            && self.records.len() <= settings.max_work_provenance_records
-            && self.records.iter().fold(0usize, |size, record| {
-                size.saturating_add(record.path.len())
-                    .saturating_add(record.zone.len())
-            }) <= settings.max_work_provenance_bytes
-            && board_digest(board).is_some_and(|digest| digest == self.digest)
+    pub fn valid_for(&self, board: &TaskBoard, _: &CoordinationSettings) -> bool {
+        self.complete && board_digest(board).is_some_and(|digest| digest == self.digest)
     }
 }
 
@@ -47,136 +40,13 @@ pub(crate) fn board_digest(board: &TaskBoard) -> Option<String> {
 pub(crate) fn write_provenance(
     board: &TaskBoard,
     previous: Option<(&TaskBoard, &BoardProvenance)>,
-    source: Option<(Vec<refact_privacy::FileRecord>, bool)>,
 ) -> BoardProvenance {
     let settings = crate::file_activity::settings();
-    let mut provenance = BoardProvenance {
+    BoardProvenance {
         digest: board_digest(board).unwrap_or_default(),
-        records: previous
-            .map(|(_, provenance)| provenance.records.clone())
-            .unwrap_or_default(),
         complete: previous.is_none_or(|(board, provenance)| provenance.valid_for(board, &settings)),
         authority_version: previous.map_or(1, |(_, provenance)| provenance.authority_version),
-    };
-    let old_disclosure = previous
-        .map(|(board, _)| disclosure_fingerprint(board))
-        .unwrap_or_else(|| disclosure_fingerprint(&TaskBoard::default()));
-    if old_disclosure != disclosure_fingerprint(board) {
-        match source {
-            Some((records, complete)) => {
-                provenance.records.extend(records);
-                provenance.complete &= complete;
-            }
-            None => provenance.complete = false,
-        }
     }
-    let mut seen = std::collections::HashSet::new();
-    provenance
-        .records
-        .retain(|record| seen.insert(record.clone()));
-    if provenance.records.len() > settings.max_work_provenance_records
-        || provenance.records.iter().fold(0usize, |size, record| {
-            size.saturating_add(record.path.len())
-                .saturating_add(record.zone.len())
-        }) > settings.max_work_provenance_bytes
-    {
-        provenance.complete = false;
-        provenance.records.clear();
-    }
-    provenance
-}
-
-pub(crate) async fn actor_provenance(
-    gcx: &crate::global_context::GlobalContext,
-) -> Result<Option<(Vec<refact_privacy::FileRecord>, bool)>, String> {
-    let Some(actor) = crate::file_activity::current_actor() else {
-        return Ok(None);
-    };
-    let settings = crate::file_activity::settings();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(settings.lock_timeout_secs),
-        async {
-            let session = gcx
-                .chat_sessions
-                .read()
-                .await
-                .get(&actor)
-                .cloned()
-                .ok_or("Board writer session unavailable")?;
-            let session = session.lock().await;
-            Ok(Some(
-                session
-                    .work_provenance
-                    .snapshot(session.messages.len(), &settings),
-            ))
-        },
-    )
-    .await
-    .map_err(|_| "Board writer provenance temporarily unavailable".to_string())?
-}
-
-fn disclosure_fingerprint(board: &TaskBoard) -> String {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    let mut field = |value: &str| {
-        digest.update((value.len() as u64).to_le_bytes());
-        digest.update(value.as_bytes());
-    };
-    field(
-        &serde_json::json!({
-            "owner_chat_id": board.owner_chat_id,
-            "reviewer_chat_ids": board.reviewer_chat_ids,
-            "review_policy": board.review_policy,
-            "claims": board.card_claims.iter().map(|(id, claim)| {
-                (id, &claim.claimant_chat_id, &claim.claimed_at)
-            }).collect::<Vec<_>>(),
-            "dependency_overrides": board.dependency_overrides.iter().map(|(id, value)| {
-                (id, &value.overridden_by, &value.overridden_at, &value.unsatisfied)
-            }).collect::<Vec<_>>(),
-        })
-        .to_string(),
-    );
-    for card in &board.cards {
-        for value in [&card.id, &card.title, &card.column, &card.created_at] {
-            field(value);
-        }
-        for value in card
-            .target_files
-            .iter()
-            .chain(card.agent_chat_id.iter())
-            .chain(card.started_at.iter())
-            .chain(card.completed_at.iter())
-            .chain(card.agent_worktree.iter())
-            .chain(card.agent_branch.iter())
-            .chain(card.assignee.iter())
-        {
-            field(value);
-        }
-        for member in &card.team_members {
-            if let Some(chat_id) = &member.agent_chat_id {
-                field(chat_id);
-            }
-        }
-        if let Some(variants) = &card.ab_variants {
-            for variant in [&variants.a, &variants.b] {
-                field(&variant.agent_id);
-                field(&variant.chat_id);
-                field(&variant.worktree);
-                for value in variant.model.iter().chain(variant.branch.iter()) {
-                    field(value);
-                }
-                if let Some(finish) = &variant.finish {
-                    field(if finish.success {
-                        "completed"
-                    } else {
-                        "failed"
-                    });
-                    field(&finish.completed_at);
-                }
-            }
-        }
-    }
-    hex::encode(digest.finalize())
 }
 
 fn row_count(board: &TaskBoard) -> usize {
@@ -255,9 +125,6 @@ pub(crate) fn rows_from_board(
     for row in &mut rows {
         row.metadata.source_revision = board.rev;
         row.provenance_complete = complete;
-        if complete {
-            row.source_records = provenance.records.clone();
-        }
     }
     Some(rows)
 }
@@ -340,7 +207,6 @@ fn row(
         updated_at_ms: timestamp.unwrap_or(0),
         stale: true,
         disclosure: Disclosure::Full,
-        source_records: vec![],
         provenance_complete: false,
     }
 }
@@ -359,7 +225,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn unknown_writers_and_modified_disclosure_never_inherit_clearance() {
+    fn board_authority_is_digest_bound_and_versioned() {
         let legacy_json = r#"{"schema_version":1,"rev":0,"columns":[],"cards":[],"owner_chat_id":"owner","review_policy":"owner_allowed"}"#;
         let legacy_board: TaskBoard = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(serde_json::to_string(&legacy_board).unwrap(), legacy_json);
@@ -380,7 +246,6 @@ pub(super) mod tests {
         assert_ne!(board_digest(&legacy_board), board_digest(&transferred));
         let legacy_provenance = BoardProvenance {
             digest: crate::file_activity::digest_of(legacy_json),
-            records: vec![],
             complete: true,
             authority_version: 1,
         };
@@ -388,26 +253,24 @@ pub(super) mod tests {
         assert!(!legacy_provenance.valid_for(&transferred, &CoordinationSettings::default()));
         let board = board();
         let settings = CoordinationSettings::default();
-        let source = write_provenance(&board, None, Some((vec![], true)));
+        let source = write_provenance(&board, None);
         assert!(source.valid_for(&board, &settings));
         let mut changed = board.clone();
         changed.rev += 1;
         changed.cards[0].title = "new private title".into();
         assert!(!source.valid_for(&changed, &settings));
-        assert!(!write_provenance(&changed, Some((&board, &source)), None).complete);
         changed.cards[0].title = board.cards[0].title.clone();
-        assert!(write_provenance(&changed, Some((&board, &source)), None).complete);
-        assert!(!write_provenance(&board, None, None).complete);
+        assert!(write_provenance(&changed, Some((&board, &source))).complete);
         let legacy = BoardProvenance::default();
         assert!(
-            !write_provenance(&changed, Some((&board, &legacy)), Some((vec![], true))).complete
+            !write_provenance(&changed, Some((&board, &legacy))).complete
         );
         let mut legacy = source.clone();
         legacy.authority_version = 0;
         assert!(legacy.valid_for(&board, &settings));
         assert!(!legacy.authority_valid_for(&board, &settings));
         assert!(
-            !write_provenance(&board, Some((&board, &legacy)), Some((vec![], true)))
+            !write_provenance(&board, Some((&board, &legacy)))
                 .authority_valid_for(&board, &settings)
         );
         assert!(source.authority_valid_for(&board, &settings));
@@ -432,16 +295,15 @@ pub(super) mod tests {
             };
             let changed: TaskBoard = serde_json::from_value(value).unwrap();
             assert!(
-                !write_provenance(&changed, Some((&board, &source)), None).complete,
+                !source.valid_for(&changed, &settings),
                 "{field}"
             );
         }
         let mut empty = TaskBoard::default();
-        let empty_source = write_provenance(&empty, None, None);
+        let empty_source = write_provenance(&empty, None);
         assert!(empty_source.complete);
-        let previous = empty.clone();
         empty.owner_chat_id = Some("private-owner".into());
-        assert!(!write_provenance(&empty, Some((&previous, &empty_source)), None).complete);
+        assert!(!empty_source.valid_for(&empty, &settings));
     }
 
     #[test]

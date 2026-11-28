@@ -331,9 +331,6 @@ impl Tool for ToolMv {
             if dst_true_path.exists() {
                 return Err("directory move destination exists; merge files explicitly without discarding either tree".into());
             }
-            let moved =
-                crate::python_tool::run_output::moved_source(&gcx, &src_true_path, &dst_true_path)
-                    .await?;
             fs::rename(&src_true_path, &dst_true_path)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -347,17 +344,6 @@ impl Tool for ToolMv {
                 .commit(crate::file_activity::WriteKind::Deleted, None);
             remove_memory_documents_under_path(gcx.clone(), &src_true_path).await;
             remove_memory_documents_under_path(gcx.clone(), &dst_true_path).await;
-            Box::pin(
-                crate::python_tool::run_output::reconcile_native_artifact_move(
-                    &gcx,
-                    Some(&moved),
-                    &dst_true_path,
-                ),
-            )
-            .await
-            .map_err(|e| {
-                format!("Directory was moved, but artifact privacy reconciliation failed: {e}")
-            })?;
             (String::new(), String::new())
         } else {
             let actor = ccx.lock().await.chat_id.clone();

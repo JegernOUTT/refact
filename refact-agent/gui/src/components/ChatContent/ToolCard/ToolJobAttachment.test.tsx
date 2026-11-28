@@ -339,36 +339,4 @@ describe("background results attached to original calls", () => {
       "data:image/png;base64,aGVsbG8=",
     );
   });
-
-  it("preserves failure status and privacy reveal instead of raw withheld output", () => {
-    const event = {
-      ...completion(),
-      tool_failed: true,
-    } as ChatMessages[number];
-    event.extra = {
-      ...event.extra,
-      privacy_shell: { withheld: true, local_only_output: "PRIVATE_LOCAL" },
-    };
-    const native = buildDisplayItems([...initial, event], false)[0];
-    if (native.type !== "assistant") throw new Error("Missing initial tool");
-    const { store } = view(initial);
-    render(
-      <ToolContent
-        threadId="chat"
-        toolCalls={[call]}
-        jobResultsByToolId={native.jobResultsByToolId}
-      />,
-      { store },
-    );
-    expect(screen.getByText("Failed")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("transcript-toggle"));
-    expect(
-      screen.getByTestId("privacy-withheld-output-card"),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("PRIVATE_LOCAL")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show me" }));
-    expect(screen.getByTestId("privacy-local-output")).toHaveTextContent(
-      "PRIVATE_LOCAL",
-    );
-  });
 });

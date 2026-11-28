@@ -593,16 +593,13 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         chat_id: "worktree-chat".into(),
         model: Some("test/model".into()),
     };
-    let records = preflight_tool_records(&app, &tool).await.unwrap();
-    assert!(records.iter().any(|record| record
-        .path
-        .starts_with(source.join(".refact/apps/shared").to_str().unwrap())));
+    preflight_tool_records(&app, &tool).await.unwrap();
     app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
         zones: vec![refact_privacy::Zone {
             name: "private-app".into(),
             patterns: vec![format!("{}/**", source.join(".refact/apps").display())],
             send_to: vec!["other".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
+            ..Default::default()
         }],
         ..Default::default()
     });

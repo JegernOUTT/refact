@@ -94,75 +94,16 @@ pub fn canonical_item(row: &WorkRow) -> Option<Item> {
         id: row.root_chat_id.as_ref().or(row.chat_id.as_ref())?.clone(),
     })
 }
-struct Audit(Vec<refact_privacy::FileRecord>);
-impl refact_privacy::PrivacyAudited for Audit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        Ok(self.0.iter().cloned().enumerate().collect())
-    }
-}
-fn clear(
-    app: &AppState,
-    caller: &WorkCaller,
-    records: &[refact_privacy::FileRecord],
-) -> Result<(), Error> {
+pub fn check_store(app: &AppState, caller: &WorkCaller) -> Result<(), Error> {
     if let Some(model) = &caller.model {
-        let mut records = records.to_vec();
-        let paths = records
-            .iter()
-            .map(|r| {
-                let path = std::path::PathBuf::from(&r.path);
-                if path.is_absolute() {
-                    path
-                } else {
-                    caller.source_root.join(path)
-                }
-            })
-            .collect::<Vec<_>>();
-        records.extend(
-            crate::privacy::records::declared_file_records(&app.gcx, paths)
-                .map_err(|_| Error::denied())?,
-        );
-        crate::privacy::destinations::clear_for_model(&app.gcx, Audit(records.to_vec()), model)
+        let destination = crate::privacy::records::provider_destination(&model.id);
+        let path = Store::path(&caller.source_root);
+        crate::privacy::filename_filter::check_paths(&app.gcx, &destination, [path.as_path()])
             .map_err(|_| Error::denied())?;
     }
     Ok(())
 }
-pub fn provenance(
-    app: &AppState,
-    caller: &WorkCaller,
-) -> Result<Vec<refact_privacy::FileRecord>, Error> {
-    crate::privacy::records::declared_file_records(&app.gcx, [Store::path(&caller.source_root)])
-        .map_err(|_| Error::denied())
-}
-pub async fn clear_store(
-    app: &AppState,
-    caller: &WorkCaller,
-) -> Result<Vec<refact_privacy::FileRecord>, Error> {
-    let normalized = project_caller(app, caller).await?;
-    let caller = &normalized;
-    let mut records = provenance(app, caller)?;
-    let root = caller.source_root.clone();
-    records.extend(blocking(move || store::provenance(&Store::open(&root)?.conn)).await?);
-    let paths = records
-        .iter()
-        .map(|r| {
-            let path = std::path::PathBuf::from(&r.path);
-            if path.is_absolute() {
-                path
-            } else {
-                caller.source_root.join(path)
-            }
-        })
-        .collect::<Vec<_>>();
-    records.extend(
-        crate::privacy::records::declared_file_records(&app.gcx, paths)
-            .map_err(|_| Error::denied())?,
-    );
-    clear(app, caller, &records)?;
-    Ok(records)
-}
+
 fn is_project_root_session(
     session: &crate::chat::types::ChatSession,
     id: &str,
@@ -183,9 +124,8 @@ async fn authorize(
     app: &AppState,
     caller: &WorkCaller,
     items: &[Item],
-) -> Result<Vec<refact_privacy::FileRecord>, Error> {
+) -> Result<(), Error> {
     let mut pending = Vec::new();
-    let mut records = Vec::new();
     for item in items {
         let live = if item.kind == ItemKind::Chat {
             app.chat.sessions.read().await.get(&item.id).cloned()
@@ -201,22 +141,14 @@ async fn authorize(
             ) {
                 return Err(Error::denied());
             }
-            let (provenance, complete) = session
-                .work_provenance
-                .snapshot(session.messages.len(), &crate::file_activity::settings());
-            if caller.model.is_some() && !complete {
-                return Err(Error::denied());
-            }
-            records.extend(provenance);
         } else {
             pending.push(item.clone());
         }
     }
     if !pending.is_empty() {
-        records.extend(super::sources::authorize(app, caller, &pending).await?);
+        super::sources::authorize(app, caller, &pending).await?;
     }
-    clear(app, caller, &records)?;
-    Ok(records)
+    Ok(())
 }
 pub async fn taxonomy(
     app: &AppState,
@@ -227,7 +159,7 @@ pub async fn taxonomy(
 ) -> Result<TaxonomyResponse, Error> {
     let normalized = project_caller(app, caller).await?;
     let caller = &normalized;
-    clear_store(app, caller).await?;
+    check_store(app, caller)?;
     let root = caller.source_root.clone();
     let cursor = cursor.map(str::to_owned);
     blocking(move || Store::open(&root)?.taxonomy(kind, limit, cursor.as_deref())).await
@@ -242,8 +174,8 @@ pub async fn items(
     }
     let normalized = project_caller(app, caller).await?;
     let caller = &normalized;
-    clear_store(app, caller).await?;
-    let source_records = authorize(app, caller, &request.items).await?;
+    check_store(app, caller)?;
+    authorize(app, caller, &request.items).await?;
     let root = caller.source_root.clone();
     blocking(move || {
         let store = Store::open(&root)?;
@@ -254,7 +186,6 @@ pub async fn items(
             .map(|item| store::assignment(&store.conn, item))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ItemsResponse {
-            source_records,
             revision: store.revision()?,
             assignments,
         })
@@ -280,9 +211,7 @@ pub(crate) async fn project_items(
         return Err(Error::denied());
     }
     let caller = project_caller(app, caller).await?;
-    clear_store(app, &caller).await?;
     let mut items = BTreeSet::new();
-    let mut paths = Vec::new();
     let mut truncated = false;
     let sessions = app.chat.sessions.read().await.clone();
     let project = crate::coordination::roots::project_identity(&caller.source_root);
@@ -309,11 +238,9 @@ pub(crate) async fn project_items(
                 truncated = true;
                 break;
             }
-            paths.push(source.path);
             items.insert(source.item);
         }
     }
-    crate::privacy::records::declared_file_records(&app.gcx, paths).map_err(|_| Error::denied())?;
     blocking(move || {
         let store = Store::open(&caller.source_root)?;
         let tx = store.conn.unchecked_transaction()?;
@@ -349,7 +276,7 @@ pub async fn apply(
 ) -> Result<ApplyResponse, Error> {
     let normalized = project_caller(app, caller).await?;
     let caller = &normalized;
-    clear_store(app, caller).await?;
+    check_store(app, caller)?;
     if caller.model.is_some()
         && request
             .operations
@@ -370,7 +297,7 @@ pub async fn apply(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let records = authorize(app, caller, &items).await?;
+    authorize(app, caller, &items).await?;
     let root = caller.source_root.clone();
     let gcx = app.gcx.clone();
     let authority = if caller.model.is_some() {
@@ -382,7 +309,7 @@ pub async fn apply(
     let guard = super::candidates::CancelReviewOnDrop(cancel.clone());
     let result = blocking(move || {
         super::candidates::ensure_active(&cancel, &gcx.shutdown_flag)?;
-        Store::open(&root)?.apply_guarded(&request, authority, &records, || {
+        Store::open(&root)?.apply_guarded(&request, authority, || {
             super::candidates::admit_commit(&cancel, &gcx.shutdown_flag)
         })
     })

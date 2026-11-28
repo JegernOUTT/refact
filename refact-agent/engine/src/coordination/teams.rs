@@ -1068,7 +1068,6 @@ mod tests {
             updated_at_ms: 1,
             stale: false,
             disclosure: Disclosure::Full,
-            source_records: vec![],
             provenance_complete: true,
         }
     }

@@ -368,13 +368,6 @@ async fn timeout_and_failure_return_ok_false_and_outputs_are_masked() {
     );
 }
 
-#[tokio::test]
-async fn privacy_records_of_a_read_reach_the_outer_message() {
-    let (_dir, app, _) = fixture().await;
-    let m = run(&app, "(await engine('testing.content'))['data']['content']").await;
-    let files = m.extra["privacy"]["files"].as_array().unwrap();
-    assert!(files.iter().any(|f| f["path"] == "zone_a.txt"), "{files:?}");
-}
 
 async fn set_mode_rule(app: &AppState, pattern: &str, action: &str) {
     let gcx = app.gcx.clone();
@@ -540,6 +533,13 @@ async fn help_levels_work_in_scripts_and_engine_is_not_a_variable() {
         "{out}"
     );
     assert_eq!(out[3], true);
+    assert_eq!(
+        app.python_tool
+            .registry
+            .wait_for_state_publication("python-test")
+            .await,
+        "saved"
+    );
     let view = crate::python_tool::workspace_view::workspace_view(&app, "python-test")
         .await
         .unwrap();

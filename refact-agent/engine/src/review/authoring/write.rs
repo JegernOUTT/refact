@@ -6,8 +6,8 @@ use refact_review_core::*;
 use serde_json::{json, Value};
 
 use super::{
-    anchor_in, candidate, inserts, mutate, parse_lines, provenance, resolve_path, short_id,
-    valid_id, Ccx, Outcome, Target,
+    anchor_in, candidate, check_paths, inserts, mutate, parse_lines, resolve_path, short_id,
+    valid_id, Outcome, Target,
 };
 
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
@@ -31,7 +31,6 @@ fn tour_index(review: &Review) -> Value {
 
 /// Writes or replaces one tour page. Versions, history and anchors are derived here.
 pub async fn tour_page(
-    ccx: &Ccx,
     target: &Target,
     input: PageInput,
     call_id: &str,
@@ -90,12 +89,11 @@ pub async fn tour_page(
         ));
     }
     let quoted = inserts::quoted_paths(&target.review, candidate(&target.review)?, &fresh);
-    let privacy = provenance(ccx, target, &quoted).await?;
+    check_paths(target, &quoted)?;
     let (id, page_html, described) = (input.id.clone(), html.clone(), fresh.clone());
     let review = mutate(
         target,
         format!("tool:{call_id}"),
-        privacy,
         Arc::new(move |store: &ReviewStore, review: &Review| {
             let current = candidate(review)?;
             let old = review.tour.iter().find(|step| step.id == id);
@@ -186,7 +184,6 @@ pub struct FindingInput {
 
 /// Adds a finding, or updates the one named by `id`; omitted fields keep their value.
 pub async fn finding(
-    ccx: &Ccx,
     target: &Target,
     input: FindingInput,
     call_id: &str,
@@ -223,12 +220,11 @@ pub async fn finding(
         .and_then(|path| resolve_path(&target.review, candidate(&target.review).ok()?, path).ok())
         .into_iter()
         .collect();
-    let privacy = provenance(ccx, target, &quoted).await?;
+    check_paths(target, &quoted)?;
     let saved_id = id.clone();
     let review = mutate(
         target,
         format!("tool:{call_id}"),
-        privacy,
         Arc::new(move |store: &ReviewStore, review: &Review| {
             let current = candidate(review)?;
             let old = review.annotations.iter().find(|item| item.id == id);
@@ -373,7 +369,6 @@ pub struct SourceInput {
 
 /// Registers something that was consulted: a web page, a document or a file range.
 pub async fn source(
-    ccx: &Ccx,
     target: &Target,
     input: SourceInput,
     call_id: &str,
@@ -397,12 +392,11 @@ pub async fn source(
         .and_then(|path| resolve_path(&target.review, candidate(&target.review).ok()?, path).ok())
         .into_iter()
         .collect();
-    let privacy = provenance(ccx, target, &quoted).await?;
+    check_paths(target, &quoted)?;
     let saved_id = id.clone();
     let review = mutate(
         target,
         format!("tool:{call_id}"),
-        privacy,
         Arc::new(move |store: &ReviewStore, review: &Review| {
             let current = candidate(review)?;
             if review.evidence.iter().any(|item| item.id == id) {
@@ -453,7 +447,6 @@ pub async fn source(
 
 /// Answers a discussion thread; the reply is saved in the thread and shown in chat.
 pub async fn reply(
-    ccx: &Ccx,
     target: &Target,
     thread_id: &str,
     body: String,
@@ -479,7 +472,6 @@ pub async fn reply(
         ));
     }
     let key = format!("tool:{call_id}");
-    let privacy = provenance(ccx, target, &[]).await?;
     let changed = super::service::reply(
         target.app.clone(),
         target.root.clone(),
@@ -496,7 +488,6 @@ pub async fn reply(
             blocks: vec![],
             body,
         },
-        privacy,
     )
     .await
     .map_err(super::describe)?;

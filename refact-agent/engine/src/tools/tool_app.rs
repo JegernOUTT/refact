@@ -148,15 +148,6 @@ impl ToolApp {
     }
 }
 
-struct AppToolAudit(Vec<ChatMessage>);
-impl refact_privacy::PrivacyAudited for AppToolAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(&self.0)
-    }
-}
-
 struct Operation {
     action: &'static str,
     fields: Vec<(&'static str, Value, bool)>,
@@ -685,32 +676,8 @@ impl Tool for ToolApp {
                 return Err("app runtime checkout does not match tool execution scope".into());
             }
         }
-        let mut inherited = crate::apps::preflight_tool_records(&app, &caller).await?;
-        if matches!(self.family, Family::Binding | Family::Layout) {
-            let session = app
-                .chat
-                .sessions
-                .read()
-                .await
-                .get(&chat_id)
-                .cloned()
-                .ok_or("caller chat unavailable")?;
-            inherited.extend(
-                crate::privacy::records::records_to_carry(&session.lock().await.messages)
-                    .map_err(|error| error.to_string())?,
-            );
-            let scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)
-                .await
-                .map_err(|error| error.to_string())?;
-            let mut audit = ChatMessage::default();
-            crate::privacy::records::merge_records(&mut audit, inherited.clone());
-            crate::privacy::destinations::clear_for_model(
-                &app.gcx,
-                AppToolAudit(vec![audit]),
-                scope.model.as_ref().ok_or("caller model unavailable")?,
-            )
-            .map_err(|refusal| refusal.model_facing())?;
-        }
+        crate::apps::preflight_tool_records(&app, &caller).await?;
+        let destination = crate::privacy::records::provider_destination(&model);
         if matches!(self.family, Family::State | Family::Inspect)
             || (matches!(self.family, Family::Event)
                 && ["list", "read"].contains(&operation.action))
@@ -726,7 +693,7 @@ impl Tool for ToolApp {
                 } else {
                     None
                 };
-                crate::apps::context::bound_privacy_records(&app, &runtime, &chat_id, only_app)
+                crate::apps::context::bound_privacy_paths(&app, &runtime, &chat_id, only_app)
                     .await?
             } else {
                 let app_id = serde_json::from_value(args["app_id"].clone())
@@ -737,31 +704,13 @@ impl Tool for ToolApp {
                     .map(|value| serde_json::from_value(value.clone()))
                     .transpose()
                     .map_err(|error| error.to_string())?;
-                crate::apps::context::known_privacy_records(
-                    &app,
-                    &runtime,
-                    app_id,
-                    Some(&chat_id),
-                    binding_id,
+                crate::apps::context::known_privacy_paths(
+                    &runtime, app_id, binding_id,
                 )
                 .await?
             };
-            for record in records {
-                if !inherited.contains(&record) {
-                    inherited.push(record);
-                }
-            }
-            let mut audit = ChatMessage::default();
-            crate::privacy::records::merge_records(&mut audit, inherited.clone());
-            let scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)
-                .await
+            crate::privacy::filename_filter::check_paths(&app.gcx, &destination, records.iter().map(PathBuf::as_path))
                 .map_err(|error| error.to_string())?;
-            crate::privacy::destinations::clear_for_model(
-                &app.gcx,
-                AppToolAudit(vec![audit]),
-                scope.model.as_ref().ok_or("caller model unavailable")?,
-            )
-            .map_err(|refusal| refusal.model_facing())?;
         }
         let mutation_lease = if operation.mutates {
             let session = app
@@ -842,93 +791,17 @@ impl Tool for ToolApp {
                 .map(|value| serde_json::from_value(value.clone()))
                 .transpose()
                 .map_err(|error| error.to_string())?;
-            inherited.extend(
-                crate::apps::context::known_privacy_records(
-                    &app,
-                    &runtime,
-                    app_id,
-                    Some(&chat_id),
-                    binding_id,
-                )
-                .await?,
-            );
+            let paths = crate::apps::context::known_privacy_paths(&runtime, app_id, binding_id).await?;
+            crate::privacy::filename_filter::check_paths(&app.gcx, &destination, paths.iter().map(PathBuf::as_path))
+                .map_err(|error| error.to_string())?;
         }
-        if matches!(self.family, Family::State | Family::Inspect)
-            || (matches!(self.family, Family::Event)
-                && ["list", "read"].contains(&operation.action))
-            || (matches!(self.family, Family::Source)
-                && matches!(operation.action, "status" | "policy"))
-        {
-            let records = if matches!(self.family, Family::Inspect | Family::Event) {
-                let only_app = if matches!(self.family, Family::Inspect) {
-                    Some(
-                        serde_json::from_value(args["app_id"].clone())
-                            .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                crate::apps::context::bound_privacy_records(&app, &runtime, &chat_id, only_app)
-                    .await?
-            } else {
-                let app_id = serde_json::from_value(args["app_id"].clone())
-                    .map_err(|error| error.to_string())?;
-                let binding_id = args
-                    .get("scope")
-                    .and_then(|scope| scope.get("binding_id"))
-                    .map(|value| serde_json::from_value(value.clone()))
-                    .transpose()
-                    .map_err(|error| error.to_string())?;
-                crate::apps::context::known_privacy_records(
-                    &app,
-                    &runtime,
-                    app_id,
-                    Some(&chat_id),
-                    binding_id,
-                )
-                .await?
-            };
-            for record in records {
-                if !inherited.contains(&record) {
-                    inherited.push(record);
-                }
-            }
-        }
-        inherited.extend(crate::apps::preflight_tool_records(&app,&caller).await.map_err(|error|if operation.mutates {format!("App operation completed, but its response was withheld by post-operation privacy clearance: {error}")}else{error})?);
-        let (changed, mut output) = tool_output(
-            &app,
-            tool_call_id,
-            result,
-            matches!(self.family, Family::Screenshot),
-        )
-        .await?;
-        for item in &mut output {
-            if let ContextEnum::ChatMessage(message) = item {
-                crate::privacy::records::merge_records(message, inherited.clone());
-            }
-        }
-        let audit = output
-            .iter()
-            .filter_map(|item| match item {
-                ContextEnum::ChatMessage(message) => Some(message.clone()),
-                _ => None,
-            })
-            .collect();
-        let scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)
-            .await
-            .map_err(|error| error.to_string())?;
-        crate::privacy::destinations::clear_for_model(
-            &app.gcx,
-            AppToolAudit(audit),
-            scope.model.as_ref().ok_or("caller model unavailable")?,
-        )
-        .map_err(|refusal| refusal.model_facing())?;
-        Ok((changed, output))
+        tool_output(&app, &destination, tool_call_id, result, matches!(self.family, Family::Screenshot)).await
     }
 }
 
 async fn tool_output(
     app: &crate::app_state::AppState,
+    destination: &refact_privacy::Destination,
     id: &str,
     mut result: Value,
     capture: bool,
@@ -940,7 +813,8 @@ async fn tool_output(
         .filter_map(|record| record["path"].as_str().map(PathBuf::from))
         .collect();
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-    let records = crate::privacy::records::declared_file_records(&app.gcx, paths)?;
+    crate::privacy::filename_filter::check_paths(&app.gcx, destination, paths.iter().map(PathBuf::as_path))
+        .map_err(|error| error.to_string())?;
     let image = if capture {
         result
             .as_object_mut()
@@ -965,13 +839,12 @@ async fn tool_output(
         )),
         None => ChatContent::SimpleText(text),
     };
-    let mut message = ChatMessage {
+    let message = ChatMessage {
         role: "tool".into(),
         tool_call_id: id.into(),
         content,
         ..Default::default()
     };
-    crate::privacy::records::merge_records(&mut message, records);
     Ok((false, vec![ContextEnum::ChatMessage(message)]))
 }
 

@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::exec::types::ExecSandboxMode;
 use crate::exec::ExecSpawnRequest;
 use crate::tools::command_checkout::ValidatedCommandCheckout;
 use crate::worktrees::service::WorktreeService;
@@ -57,7 +56,7 @@ fn environment_binding(env: &std::collections::HashMap<String, String>) -> Strin
     crate::file_activity::digest_of(&json!(ordered).to_string())
 }
 
-fn target_policy(request: &ExecSpawnRequest, target: &Path) -> Result<(), CacheReason> {
+fn target_policy(request: &ExecSpawnRequest) -> Result<(), CacheReason> {
     if request.env.keys().any(|name| {
         matches!(
             name.as_str(),
@@ -85,13 +84,6 @@ fn target_policy(request: &ExecSpawnRequest, target: &Path) -> Result<(), CacheR
     .any(|key| request.command.contains(key))
     {
         return Err(CacheReason::InputMismatch);
-    }
-    if let Some(sandbox) = &request.sandbox {
-        if sandbox.mode == ExecSandboxMode::ReadOnly
-            || !sandbox.rw_paths.iter().any(|root| target.starts_with(root))
-        {
-            return Err(CacheReason::UnverifiedIsolation);
-        }
     }
     Ok(())
 }
@@ -563,24 +555,7 @@ async fn prepare_with_purpose(
     let context = service.cache_execution_context(&meta).await;
     let chat = ccx.lock().await.chat_id.clone();
     let mode = crate::exec::command_policy::chat_mode_for_exec(gcx.clone(), &chat).await;
-    let known_mode = matches!(
-        mode.as_deref(),
-        Some("agent" | "task_agent" | "task_planner" | "explore" | "no_tools" | "chat")
-    );
-    let writable = known_mode
-        && (matches!(
-            mode.as_deref(),
-            Some("agent" | "task_agent" | "task_planner")
-        ) || request
-            .sandbox
-            .as_ref()
-            .is_some_and(|sandbox| sandbox.mode != ExecSandboxMode::ReadOnly));
-    let explicitly_unconfined = matches!(
-        gcx.terminal_security_config.mode,
-        crate::global_context::TerminalSecurityMode::Off
-            | crate::global_context::TerminalSecurityMode::ApprovalOnly
-            | crate::global_context::TerminalSecurityMode::Audit
-    );
+    let writable = matches!(mode.as_deref(), Some("agent" | "task_agent" | "task_planner"));
     let checked_meta = meta.clone();
     let checkout_binding = tokio::task::spawn_blocking(move || checkout_binding(&checked_meta))
         .await
@@ -598,10 +573,10 @@ async fn prepare_with_purpose(
             .map_err(|reason| *reason)
             .and_then(|context| {
                 let target = context.cargo_target()?;
-                if !writable || (check_request.sandbox.is_none() && !explicitly_unconfined) {
+                if !writable {
                     return Err(CacheReason::UnverifiedIsolation);
                 }
-                target_policy(&check_request, &target)?;
+                target_policy(&check_request)?;
                 let privacy = gcx
                     .privacy_settings
                     .read()

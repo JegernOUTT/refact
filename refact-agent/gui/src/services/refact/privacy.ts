@@ -4,13 +4,10 @@ import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 
-export type PrivacyShellBehavior = "withhold" | "ask" | "deny";
-
 export type PrivacyZone = {
   name: string;
   patterns: string[];
   send_to: string[];
-  on_shell_read: PrivacyShellBehavior;
 };
 
 export type ResolvedPrivacyZone = Omit<PrivacyZone, "patterns">;
@@ -29,9 +26,6 @@ export type PrivacyPolicy = {
   enabled?: boolean;
   blocked: string[];
   zones: PrivacyZone[];
-  subagents: {
-    report_declassifies: boolean;
-  };
   tool_access: PrivacyToolAccess;
 };
 
@@ -66,144 +60,12 @@ export function filenameFilterEnabled(response: PrivacyPolicyResponse) {
     policy.zones.some((zone) =>
       zone.name === "normal"
         ? !zone.send_to.includes("*") ||
-          zone.on_shell_read !== "withhold" ||
           zone.patterns.some(
             (pattern) =>
               hasPattern(pattern) && pattern !== "*" && pattern !== "**",
           )
         : zone.patterns.some(hasPattern),
     )
-  );
-}
-
-export type PrivacyObservationCapability = {
-  platform_supported: boolean;
-  runtime_available: boolean;
-  last_error: string | null;
-};
-
-export type PrivacyStatusResponse = {
-  platform: string;
-  observation: PrivacyObservationCapability;
-  config_error: string | null;
-};
-
-export type PrivacyAttribution = "declared" | "observed" | "heuristic";
-
-export type PrivacyFileRecord = {
-  path: string;
-  zone: string;
-  attribution: PrivacyAttribution;
-};
-
-export type PrivacyInspectRequest = {
-  chat_id: string;
-  destination: PrivacyDestination;
-  records: PrivacyFileRecord[];
-};
-
-export type PrivacyBlockedRecord = {
-  record_index: number;
-  record: PrivacyFileRecord;
-};
-
-export type PrivacyInspectResponse = {
-  chat_id: string;
-  destination: PrivacyDestination;
-  sendable: boolean;
-  records: PrivacyFileRecord[];
-  blocked: PrivacyBlockedRecord[];
-  refusal: string | null;
-};
-
-export type PrivacyClearRecordsRequest = {
-  chat_id: string;
-  paths: string[];
-};
-
-export type PrivacyClearRecordsResponse = {
-  cleared: number;
-  remaining: number;
-  persisted?: boolean;
-};
-
-export type PrivacyRecordMetadata = {
-  files: PrivacyFileRecord[];
-};
-
-export type PrivacyShellMetadata = {
-  withheld: true;
-  local_only_output: string;
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isPrivacyFileRecord(value: unknown): value is PrivacyFileRecord {
-  return (
-    isRecord(value) &&
-    typeof value.path === "string" &&
-    typeof value.zone === "string" &&
-    (value.attribution === "declared" ||
-      value.attribution === "observed" ||
-      value.attribution === "heuristic")
-  );
-}
-
-export function extractPrivacyFiles(
-  extra: Record<string, unknown> | undefined,
-): PrivacyFileRecord[] {
-  const privacy = extra?.privacy;
-  if (!isRecord(privacy) || !Array.isArray(privacy.files)) return [];
-  return privacy.files.filter(isPrivacyFileRecord);
-}
-
-export function extractPrivacyShellMetadata(
-  extra: Record<string, unknown> | undefined,
-): PrivacyShellMetadata | null {
-  const shell = extra?.privacy_shell;
-  if (
-    !isRecord(shell) ||
-    shell.withheld !== true ||
-    typeof shell.local_only_output !== "string"
-  ) {
-    return null;
-  }
-  return {
-    withheld: true,
-    local_only_output: shell.local_only_output,
-  };
-}
-
-export function privacyDestinationForModel(model: string): PrivacyDestination {
-  const separator = model.indexOf("/");
-  return {
-    id: separator === -1 ? model : model.slice(0, separator),
-    kind: "provider",
-    display_name: model,
-  };
-}
-
-export function blockedPrivacyFilesFromInspection(
-  files: PrivacyFileRecord[],
-  inspection: PrivacyInspectResponse | undefined,
-): PrivacyFileRecord[] {
-  if (!inspection) return files;
-  const blocked = new Set(
-    inspection.blocked.map(({ record }) =>
-      [record.path, record.zone, record.attribution].join("\u0000"),
-    ),
-  );
-  return files.filter((file) =>
-    blocked.has([file.path, file.zone, file.attribution].join("\u0000")),
-  );
-}
-
-export function isPrivacyRefusalContent(content: unknown): boolean {
-  return (
-    typeof content === "string" &&
-    content.startsWith("Output withheld by user privacy policy")
   );
 }
 
@@ -239,46 +101,6 @@ export const privacyApi = createApi({
         },
       },
     ),
-    inspectPrivacy: builder.query<
-      PrivacyInspectResponse,
-      PrivacyInspectRequest
-    >({
-      providesTags: ["PRIVACY_POLICY"],
-      async queryFn(request, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/privacy/inspect");
-        const response = await baseQuery({
-          url,
-          method: "POST",
-          body: {
-            chat_id: request.chat_id,
-            destination: request.destination,
-            include_messages: false,
-          },
-          ...extraOptions,
-        });
-        if (response.error) return { error: response.error };
-        return { data: response.data as PrivacyInspectResponse };
-      },
-    }),
-    clearPrivacyRecords: builder.mutation<
-      PrivacyClearRecordsResponse,
-      PrivacyClearRecordsRequest
-    >({
-      invalidatesTags: ["PRIVACY_POLICY"],
-      async queryFn(request, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/privacy/records/clear");
-        const response = await baseQuery({
-          url,
-          method: "POST",
-          body: { chat_id: request.chat_id, paths: request.paths },
-          ...extraOptions,
-        });
-        if (response.error) return { error: response.error };
-        return { data: response.data as PrivacyClearRecordsResponse };
-      },
-    }),
   }),
 });
 
@@ -294,11 +116,7 @@ export async function invalidatePrivacyPolicyAfter(
   dispatch(privacyApi.util.invalidateTags(["PRIVACY_POLICY"]));
 }
 
-export const {
-  useUpdatePrivacyPolicyMutation,
-  useInspectPrivacyQuery,
-  useClearPrivacyRecordsMutation,
-} = privacyApi;
+export const { useUpdatePrivacyPolicyMutation } = privacyApi;
 
 export function useGetPrivacyPolicyQuery(
   _arg?: undefined,

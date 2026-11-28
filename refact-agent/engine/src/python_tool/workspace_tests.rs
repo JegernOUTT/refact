@@ -83,11 +83,10 @@ fn workspace(root: &std::path::Path, id: &str) -> PythonWorkspace {
     )
 }
 async fn snapshot(ws: &PythonWorkspace) -> std::path::PathBuf {
-    record(ws, vec![], false).await
+    record(ws, false).await
 }
 async fn record(
     ws: &PythonWorkspace,
-    taint: Vec<serde_json::Value>,
     variables_truncated: bool,
 ) -> std::path::PathBuf {
     ws.ensure_dirs().await.unwrap();
@@ -99,7 +98,6 @@ async fn record(
             sha256: format!("{:x}", Sha256::digest(b"trusted dump")),
             bytes: 12,
             last_run_id: "run".into(),
-            taint,
             variables: vec![],
             variables_truncated,
             variables_total: None,
@@ -190,7 +188,6 @@ async fn oversized_state_is_not_persisted() {
                 sha256: "unused".into(),
                 bytes: 12,
                 last_run_id: "run".into(),
-                taint: vec![],
                 variables: vec![],
                 variables_truncated: false,
                 variables_total: None,
@@ -230,9 +227,6 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
     fs::write(src.artifacts_dir().join("a"), b"artifact")
         .await
         .unwrap();
-    fs::write(src.dir().join("privacy_ledger.json"), b"[]")
-        .await
-        .unwrap();
     fs::create_dir_all(src.run_dir("run")).await.unwrap();
     let dst = workspace(temp.path(), "dst");
     assert_eq!(src.fork_to(&dst).await.unwrap(), ForkOutcome::default());
@@ -242,76 +236,13 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
         dst.read_state_meta().await.unwrap().hmac
     );
     assert!(dst.artifacts_dir().join("a").exists());
-    assert!(dst.dir().join("privacy_ledger.json").exists());
     assert!(!dst.run_dir("run").exists());
 }
 
-#[tokio::test]
-async fn fork_does_not_copy_any_workspace_data_with_an_empty_ledger() {
-    let temp = tempfile::tempdir().unwrap();
-    let src = workspace(temp.path(), "src");
-    let generation = snapshot(&src).await;
-    let manifest = src.dir().join("state.json");
-    let manifest_before = fs::read(&manifest).await.unwrap();
-    let artifact = src.artifacts_dir().join("a");
-    fs::write(&artifact, b"artifact").await.unwrap();
-    let ledger = src.dir().join("privacy_ledger.json");
-    fs::write(&ledger, b"").await.unwrap();
-    let dst = workspace(temp.path(), "dst");
 
-    let outcome = src.fork_to(&dst).await.unwrap();
-
-    assert_eq!(
-        outcome,
-        ForkOutcome {
-            workspace_not_copied: Some(
-                "the source privacy ledger is invalid or unreadable".into()
-            ),
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        outcome.summary().as_deref(),
-        Some("Python workspace was not copied (the source privacy ledger is invalid or unreadable).")
-    );
-    assert!(!fs::try_exists(dst.dir()).await.unwrap());
-    assert_eq!(fs::read(&manifest).await.unwrap(), manifest_before);
-    assert_eq!(fs::read(&generation).await.unwrap(), b"trusted dump");
-    assert_eq!(fs::read(&artifact).await.unwrap(), b"artifact");
-    assert!(fs::read(&ledger).await.unwrap().is_empty());
-}
 
 #[tokio::test]
-async fn fork_skips_workspace_when_ledger_has_not_published_its_current_generation() {
-    let temp = tempfile::tempdir().unwrap();
-    let src = workspace(temp.path(), "src");
-    snapshot(&src).await;
-    let artifact = src.artifacts_dir().join("a");
-    fs::write(&artifact, b"derived").await.unwrap();
-    super::run_output::write_fork_ledger(
-        src.dir(),
-        vec![(
-            artifact,
-            crate::privacy::records::DerivedZone {
-                zone: "blocked".into(),
-                origin: None,
-            },
-        )],
-        src.signing_key_path(),
-    )
-    .await
-    .unwrap();
-    fs::write(src.dir().join("privacy_ledger.json"), b"[]")
-        .await
-        .unwrap();
-    let dst = workspace(temp.path(), "dst");
-    let outcome = src.fork_to(&dst).await.unwrap();
-    assert!(outcome.workspace_not_copied.is_some());
-    assert!(!dst.dir().exists());
-}
-
-#[tokio::test]
-async fn fork_copies_workspace_without_a_ledger() {
+async fn fork_copies_workspace_state_and_artifacts() {
     let temp = tempfile::tempdir().unwrap();
     let src = workspace(temp.path(), "src");
     snapshot(&src).await;
@@ -327,32 +258,8 @@ async fn fork_copies_workspace_without_a_ledger() {
         fs::read(dst.artifacts_dir().join("a")).await.unwrap(),
         b"artifact"
     );
-    assert!(!fs::try_exists(dst.dir().join("privacy_ledger.json"))
-        .await
-        .unwrap());
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn fork_refuses_dangling_or_valid_target_symlinked_ledgers() {
-    let temp = tempfile::tempdir().unwrap();
-    let src = workspace(temp.path(), "src");
-    snapshot(&src).await;
-    let ledger = src.dir().join("privacy_ledger.json");
-    let target = temp.path().join("other-ledger.json");
-    std::os::unix::fs::symlink(&target, &ledger).unwrap();
-
-    for id in ["dangling", "valid_target"] {
-        if id == "valid_target" {
-            fs::write(&target, b"[]").await.unwrap();
-        }
-        let dst = workspace(temp.path(), id);
-        let outcome = src.fork_to(&dst).await.unwrap();
-        assert!(outcome.workspace_not_copied.is_some(), "{id}");
-        assert!(!fs::try_exists(dst.dir()).await.unwrap(), "{id}");
-        assert_eq!(fs::read_link(&ledger).await.unwrap(), target);
-    }
-}
 
 #[tokio::test]
 async fn delete_for_chat_removes_workspace() {
@@ -516,21 +423,6 @@ async fn quota_never_deletes_active_or_recent_runs() {
     assert!(ws.run_dir("recent").exists());
 }
 
-#[tokio::test]
-async fn tampered_taint_is_rejected() {
-    let temp = tempfile::tempdir().unwrap();
-    let ws = workspace(temp.path(), "chat");
-    snapshot(&ws).await;
-    let mut meta = ws.read_state_meta().await.unwrap();
-    meta.taint = vec![serde_json::json!({"files":[]})];
-    fs::write(
-        ws.dir().join("state.json"),
-        serde_json::to_vec(&meta).unwrap(),
-    )
-    .await
-    .unwrap();
-    assert!(ws.verify_state().await.is_err());
-}
 
 #[tokio::test]
 async fn quota_discovers_only_owned_storage_roots() {
@@ -587,46 +479,12 @@ async fn quota_discovers_only_owned_storage_roots() {
     }
 }
 
-#[tokio::test]
-async fn fork_carries_signed_taint_and_remaps_artifact_ledger() {
-    let temp = tempfile::tempdir().unwrap();
-    let src = workspace(temp.path(), "src");
-    let taint = vec![
-        serde_json::json!({"files":[{"path":"secret","zone":"blocked","attribution":"observed"}]}),
-    ];
-    record(&src, taint.clone(), false).await;
-    let artifact = src.artifacts_dir().join("a");
-    fs::write(&artifact, "derived").await.unwrap();
-    // DerivedZone's wire representation is the persisted ledger contract.
-    let ledger = serde_json::json!([[artifact, {"zone":"blocked", "origin":"secret"}]]);
-    fs::write(
-        src.dir().join("privacy_ledger.json"),
-        serde_json::to_vec(&ledger).unwrap(),
-    )
-    .await
-    .unwrap();
-    let dst = workspace(temp.path(), "dst");
-    assert_eq!(src.fork_to(&dst).await.unwrap(), ForkOutcome::default());
-    assert!(dst.verify_state().await.is_ok());
-    assert_eq!(dst.read_state_meta().await.unwrap().taint, taint);
-    let copied: serde_json::Value = serde_json::from_slice(
-        &fs::read(dst.dir().join("privacy_ledger.json"))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        copied[0][0],
-        dst.artifacts_dir().join("a").to_string_lossy().as_ref()
-    );
-    assert_eq!(copied[0][1], ledger[0][1]);
-}
 
 #[tokio::test]
 async fn variable_truncation_metadata_survives_persistence() {
     let temp = tempfile::tempdir().unwrap();
     let ws = workspace(temp.path(), "chat");
-    record(&ws, vec![], true).await;
+    record(&ws, true).await;
     assert!(ws.read_state_meta().await.unwrap().variables_truncated);
     assert!(ws.verify_state().await.is_ok());
 }
@@ -767,7 +625,7 @@ async fn quota_and_failed_guard_work_under_a_symlinked_ancestor() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_fork_of_a_busy_source_leaves_out_artifacts_the_run_has_not_labelled_yet() {
+async fn a_fork_of_a_busy_source_leaves_out_artifacts_the_run_may_be_writing() {
     let temp = tempfile::tempdir().unwrap();
     let real = temp.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
@@ -782,23 +640,10 @@ async fn a_fork_of_a_busy_source_leaves_out_artifacts_the_run_has_not_labelled_y
     filetime::set_file_mtime(&old, filetime::FileTime::from_unix_time(1, 0)).unwrap();
     let _busy = ActiveRunPath::new(src.run_dir("busy"));
     std::fs::write(src.artifacts_dir().join("new.txt"), "written by the run").unwrap();
-    std::fs::write(src.artifacts_dir().join("labelled.txt"), "labelled").unwrap();
-    let ledger = serde_json::json!([[canonical.join("labelled.txt"), {"zone":"blocked", "origin":"secret"}]]);
-    std::fs::write(src.dir().join("privacy_ledger.json"), ledger.to_string()).unwrap();
     let dst = workspace(temp.path(), "dst");
     let outcome = src.fork_to(&dst).await.unwrap();
     assert_eq!(outcome.artifacts_skipped, 1);
     assert!(dst.artifacts_dir().join("old.txt").exists());
-    assert!(dst.artifacts_dir().join("labelled.txt").exists());
     assert!(!dst.artifacts_dir().join("new.txt").exists());
-    let copied: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dst.dir().join("privacy_ledger.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        copied[0][0],
-        dst.artifacts_dir()
-            .join("labelled.txt")
-            .to_string_lossy()
-            .as_ref()
-    );
+
 }

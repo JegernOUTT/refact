@@ -161,8 +161,6 @@ async fn prepare_internal(
     if repository != root {
         return Err("Stack repository must be the owning chat's trusted source repository".into());
     }
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &repository)
-        .await?;
     manifest.repository = repository.to_string_lossy().into();
     manifest.scope_choice.confirmed = false;
     manifest.scope_choice.explicit_request = false;
@@ -353,30 +351,10 @@ async fn capture_members(
     })
     .await
     .map_err(|e| e.to_string())?;
+    let model = super::service::chat_model(app, chat).await?;
     for (_, candidate) in &captured {
-        for file in &candidate.files {
-            crate::files_in_workspace::check_file_privacy_for_model_context(
-                app.gcx.clone(),
-                &PathBuf::from(&candidate.repository).join(&file.path),
-            )
-            .await?;
-        }
+        super::context::check_candidate_paths(app, &model, candidate, None)?;
     }
-    let source_privacy = super::context::chat_source_privacy(app, chat).await?;
-    let privacy = captured
-        .iter()
-        .map(|(member, candidate)| {
-            let mut records = source_privacy.clone();
-            records.extend(crate::privacy::records::declared_file_records(
-                &app.gcx,
-                candidate
-                    .files
-                    .iter()
-                    .map(|f| PathBuf::from(&candidate.repository).join(&f.path)),
-            )?);
-            Ok((member.id.clone(), records))
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
     let preparation = preparation.to_owned();
     let key = key.to_owned();
     super::service::with_store(root, move |store| {
@@ -384,7 +362,7 @@ async fn capture_members(
             .into_iter()
             .map(|(member, candidate)| (member.id, candidate))
             .collect();
-        store.publish_stack_import_with_privacy(manifest, &preparation, &key, candidates, privacy)
+        store.publish_stack_import(manifest, &preparation, &key, candidates)
     })
     .await
     .map_err(|e| e.to_string())
@@ -505,8 +483,6 @@ async fn refresh_internal(
         return Err("Stale stack revision".into());
     }
     let repository = PathBuf::from(&manifest.repository);
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &repository)
-        .await?;
     let root = super::service::trusted_root(app, chat).await?;
     let (manifest, candidates) = super::service::with_store(root.clone(), move |store| {
         let repo = git2::Repository::open(&repository)?;
@@ -598,30 +574,10 @@ async fn refresh_internal(
     })
     .await
     .map_err(|e| e.to_string())?;
+    let model = super::service::chat_model(app, chat).await?;
     for (_, candidate) in &candidates {
-        for file in &candidate.files {
-            crate::files_in_workspace::check_file_privacy_for_model_context(
-                app.gcx.clone(),
-                &PathBuf::from(&candidate.repository).join(&file.path),
-            )
-            .await?;
-        }
+        super::context::check_candidate_paths(app, &model, candidate, None)?;
     }
-    let source_privacy = super::context::chat_source_privacy(app, chat).await?;
-    let privacy = candidates
-        .iter()
-        .map(|(id, candidate)| {
-            let mut records = source_privacy.clone();
-            records.extend(crate::privacy::records::declared_file_records(
-                &app.gcx,
-                candidate
-                    .files
-                    .iter()
-                    .map(|f| PathBuf::from(&candidate.repository).join(&f.path)),
-            )?);
-            Ok((id.clone(), records))
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
     super::service::with_store(root, move |store| {
         if skip_unchanged && manifest == original {
             if !store.stack_scope_confirmed(&manifest.owner_chat_id)? {
@@ -632,12 +588,11 @@ async fn refresh_internal(
             }
             return Ok(manifest);
         }
-        store.publish_stack_refresh_with_privacy(
+        store.publish_stack_refresh(
             manifest,
             expected_revision,
             &request_key,
             candidates,
-            privacy,
         )
     })
     .await
@@ -770,13 +725,8 @@ pub async fn cumulative(
     })
     .await
     .map_err(|e| e.to_string())?;
-    for file in &candidate.files {
-        crate::files_in_workspace::check_file_privacy_for_model_context(
-            app.gcx.clone(),
-            &PathBuf::from(&candidate.repository).join(&file.path),
-        )
-        .await?;
-    }
+    let model = super::service::chat_model(app, chat).await?;
+    super::context::check_candidate_paths(app, &model, &candidate, None)?;
     Ok(
         json!({"comparison_id":format!("cumulative:{}:{}:{}",manifest.id,manifest.revision,member_id),"stack_id":manifest.id,"stack_revision":manifest.revision,"member_id":member_id,"read_only":true,"annotation_target":null,"candidate":candidate}),
     )
@@ -830,17 +780,6 @@ mod tests {
         let app = AppState::from_gcx(gcx).await;
         let mut session = crate::chat::types::ChatSession::new("owner".into());
         session.work_project_root = Some(root.clone());
-        let source_record: refact_privacy::FileRecord = serde_json::from_value(json!({
-            "path":root.join("design.md"), "zone":"normal", "attribution":"declared"
-        }))
-        .unwrap();
-        let mut source_message = crate::call_validation::ChatMessage::new(
-            "tool".into(),
-            "Retrieved design context".into(),
-        );
-        crate::privacy::records::merge_records(&mut source_message, vec![source_record.clone()]);
-        session.add_message(source_message);
-
         let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
         app.chat
             .sessions
@@ -944,7 +883,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_ne!(review.id, legacy.id);
-            assert!(review.privacy.contains(&source_record));
             assert_eq!(review.candidates.len(), 1);
             let candidate = &review.candidates[0];
             assert_eq!(candidate.base_oid, heads[index].to_string());
@@ -1048,7 +986,6 @@ mod tests {
             .unwrap();
         let authored = store.load(&active.id).unwrap();
         assert_eq!(authored.tour.len(), 1);
-        assert!(authored.privacy.contains(&source_record));
         assert_eq!(
             authored.tour[0].current.candidate_id.as_deref(),
             Some(b.candidate_id.as_str())

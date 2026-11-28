@@ -78,9 +78,9 @@ pub(super) async fn run_ccx(
         _ => panic!("expected a message"),
     };
     let run_dir = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap());
-    let marker = run_dir.join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
+    let result = run_dir.join("result.json");
     tokio::time::timeout(BUDGET, async {
-        while marker.exists() {
+        while !result.exists() {
             match changes.recv().await {
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
                 Err(error) => panic!("workspace publication closed: {error}"),

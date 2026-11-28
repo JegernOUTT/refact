@@ -36,7 +36,6 @@ use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
 use crate::stats::event::{canonicalize_mode_for_stats, split_model_provider, LlmCallEvent};
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::WorktreeReference;
-use refact_privacy::{Destination, DestinationId, DestinationKind, PrivacyAuditError, PrivacyAudited};
 
 pub(crate) mod background_budget;
 
@@ -915,122 +914,12 @@ pub struct SubchatResult {
     pub aborted: bool,
 }
 
-struct AuditedSubchatReport(Vec<(usize, refact_privacy::FileRecord)>);
-
-impl PrivacyAudited for AuditedSubchatReport {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, PrivacyAuditError> {
-        Ok(self.0.clone())
-    }
-}
-
-fn unique_privacy_records(
-    messages: &[ChatMessage],
-) -> Result<Vec<(usize, refact_privacy::FileRecord)>, PrivacyAuditError> {
-    refact_privacy::records_from_messages(messages).map(|indexed| {
-        indexed
-            .into_iter()
-            .fold(Vec::new(), |mut records, (message_index, record)| {
-                if !records.iter().any(|(_, existing)| existing == &record) {
-                    records.push((message_index, record));
-                }
-                records
-            })
-    })
-}
-
-fn subagent_destination(model_id: &str) -> Destination {
-    let id = model_id
-        .split_once('/')
-        .map_or(model_id, |(provider, _)| provider);
-    Destination {
-        id: DestinationId(id.to_string()),
-        kind: DestinationKind::SubagentModel,
-        display_name: model_id.to_string(),
-    }
-}
-
-fn gate_subchat_boundary(
-    gcx: &Arc<GlobalContext>,
-    messages: &[ChatMessage],
-    model_id: &str,
-) -> Result<(), String> {
-    let records = unique_privacy_records(messages).map_err(|error| error.to_string())?;
-    match crate::privacy::destinations::clear_current(
-        gcx,
-        AuditedSubchatReport(records),
-        &subagent_destination(model_id),
-    ) {
-        Ok(_) => Ok(()),
-        Err(refusal) => Err(refusal.model_facing()),
-    }
-}
-
-pub(crate) fn prepare_subchat_messages(
-    gcx: &Arc<GlobalContext>,
-    messages: Vec<ChatMessage>,
-    model_id: &str,
-) -> Result<Vec<ChatMessage>, String> {
+pub(crate) fn prepare_subchat_messages(messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>, String> {
     let messages = refact_core::active_context::repair_identical_message_duplicates(&messages)
         .map_err(|e| e.to_string())?;
-    let messages = refact_core::active_context::active_context(&messages)
-        .map_err(|e| e.to_string())?
-        .messages;
-    gate_subchat_boundary(gcx, &messages, model_id)?;
-    let records =
-        refact_privacy::records_from_messages(&messages).map_err(|error| error.to_string())?;
-    let current = crate::privacy::records::declared_file_records(
-        gcx,
-        records
-            .iter()
-            .map(|(_, record)| std::path::PathBuf::from(&record.path)),
-    )?;
-    if !records
-        .iter()
-        .map(|(_, record)| record)
-        .chain(current.iter())
-        .any(|record| record.zone != "normal")
-    {
-        return Ok(messages);
-    }
-
-    if messages.iter().any(|message| {
-        message.role == "system"
-            && message.content.content_text_only() == GUARDED_REPORT_INSTRUCTION
-    }) {
-        return Ok(messages);
-    }
-    let mut prepared = Vec::with_capacity(messages.len() + 1);
-    prepared.push(ChatMessage::new(
-        "system".to_string(),
-        GUARDED_REPORT_INSTRUCTION.to_string(),
-    ));
-    prepared.extend(messages);
-    Ok(prepared)
-}
-
-fn apply_subchat_report_policy(
-    policy: &refact_privacy::SubagentPolicy,
-    messages: &mut [ChatMessage],
-) -> Result<(), PrivacyAuditError> {
-    let Some(report_index) = messages
-        .iter()
-        .rposition(|message| message.role == "assistant")
-    else {
-        return Ok(());
-    };
-    let records = unique_privacy_records(messages)?;
-    messages[report_index].extra.remove("privacy");
-    if policy.report_declassifies {
-        return Ok(());
-    }
-
-    crate::privacy::records::merge_records(
-        &mut messages[report_index],
-        records.into_iter().map(|(_, record)| record),
-    );
-    Ok(())
+    refact_core::active_context::active_context(&messages)
+        .map(|context| context.messages)
+        .map_err(|e| e.to_string())
 }
 
 pub fn apply_launch_context_window(
@@ -2641,7 +2530,7 @@ async fn run_subchat_with_lease_scoped(
             || previous_agent_cap(&resume_history, config.background_agent_id.as_deref())
                 .is_some());
     let messages = prepare_subchat_run_history(messages, &config, resuming);
-    let mut messages = prepare_subchat_messages(&gcx, messages, &config.model)?;
+    let mut messages = prepare_subchat_messages(messages)?;
     let app = AppState::from_gcx(gcx.clone()).await;
     let progress_messages = new_subchat_progress(messages.clone());
     if should_persist_subchat_trajectory(&config) && !resuming && !config.stateful {
@@ -2768,7 +2657,7 @@ async fn run_subchat_with_lease_scoped(
             },
         );
     let current_messages_result: Result<(Vec<ChatMessage>, bool), String> = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(trace, run).await;
-    let (mut current_messages, aborted) = match current_messages_result {
+    let (current_messages, aborted) = match current_messages_result {
         Ok((messages, aborted)) => (messages, aborted),
         Err(e) => {
             save_failed_subchat_trajectory(gcx.clone(), &chat_id, &config, &progress_messages, &e)
@@ -2778,22 +2667,6 @@ async fn run_subchat_with_lease_scoped(
             return Err(e);
         }
     };
-
-    let subagent_policy = gcx
-        .privacy_policy_load
-        .read()
-        .unwrap()
-        .policy
-        .subagents
-        .clone();
-    if let Err(error) = apply_subchat_report_policy(&subagent_policy, &mut current_messages) {
-        let error = error.to_string();
-        save_failed_subchat_trajectory(gcx.clone(), &chat_id, &config, &progress_messages, &error)
-            .await;
-        finish_stateful_subchat_session(&app, &chat_id, &config).await;
-        clear_unbound_openai_codex_websocket_session(&chat_id).await;
-        return Err(error);
-    }
 
     if config.stateful {
         let thread = stateful_thread_from_config(&chat_id, &config);
@@ -5953,8 +5826,8 @@ mod subchat_tests {
     }
 
     use super::{
-        apply_subchat_reactive_compaction, apply_subchat_report_policy,
-        emit_parent_compaction_diagnostics, gate_subchat_boundary,
+        apply_subchat_reactive_compaction,
+        emit_parent_compaction_diagnostics,
         parent_compaction_diagnostic_status, parent_thread_worktree, parse_subchat_cache_control,
         partial_output_stream_error_message, prepare_subchat_messages,
         resolve_subchat_config_with_parent, resolve_subagent_confirmation_defaults,
@@ -5987,10 +5860,6 @@ use crate::chat::trajectories::save_trajectory_as;
     use crate::llm::params::CacheControl;
     use crate::worktrees::types::WorktreeMeta;
     use crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all;
-    use refact_privacy::{
-        Attribution, FileRecord, PolicyLoad, PrivacyPolicy, PrivacyRecord, ShellBehavior,
-        SubagentPolicy, Zone,
-    };
     use crate::chat::stream_core::StreamCollector;
     use std::fs;
     use std::path::Path;
@@ -8016,68 +7885,9 @@ use crate::chat::trajectories::save_trajectory_as;
         crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now).await;
     }
 
-    fn privacy_record(path: &str, zone: &str) -> FileRecord {
-        FileRecord {
-            path: path.to_string(),
-            zone: zone.to_string(),
-            attribution: Attribution::Declared,
-        }
-    }
-
-    fn message_with_privacy(role: &str, content: &str, records: Vec<FileRecord>) -> ChatMessage {
-        let mut message = ChatMessage::new(role.to_string(), content.to_string());
-        message.extra.insert(
-            "privacy".to_string(),
-            serde_json::to_value(PrivacyRecord {
-                files: records,
-            })
-            .unwrap(),
-        );
-        message
-    }
-
-    fn install_privacy_policy(
-        gcx: &Arc<crate::global_context::GlobalContext>,
-        allowed_destination: &str,
-        report_declassifies: bool,
-    ) {
-        *gcx.privacy_policy_load.write().unwrap() = PolicyLoad {
-            policy: Arc::new(PrivacyPolicy {
-                blocked: Vec::new(),
-                zones: vec![
-                    Zone {
-                        name: "secrets".to_string(),
-                        patterns: vec![".env*".to_string()],
-                        send_to: vec![allowed_destination.to_string()],
-                        on_shell_read: ShellBehavior::Withhold,
-                    },
-                    Zone {
-                        name: "normal".to_string(),
-                        patterns: vec!["*".to_string()],
-                        send_to: vec!["*".to_string()],
-                        on_shell_read: ShellBehavior::Withhold,
-                    },
-                ],
-                subagents: SubagentPolicy {
-                    report_declassifies,
-                },
-                ..Default::default()
-            }),
-            error: None,
-            source_paths: Vec::new(),
-        };
-    }
-
-    #[tokio::test]
-    async fn subchat_projects_archived_secrets_before_privacy_gate() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        install_privacy_policy(&gcx, "trusted", true);
-        let archived = message_with_privacy(
-            "user",
-            "archived secret",
-            vec![privacy_record(".env", "secrets")],
-        );
-        assert!(gate_subchat_boundary(&gcx, &[archived.clone()], "untrusted/model").is_err());
+    #[test]
+    fn subchat_projects_archived_history() {
+        let archived = ChatMessage::new("user".into(), "archived request".into());
         let mut current = ChatMessage::new("user".into(), "public current request".into());
         current.message_id = "public-current-request".into();
         let report = refact_core::active_context::make_reconstruction_report(
@@ -8086,240 +7896,12 @@ use crate::chat::trajectories::save_trajectory_as;
         )
         .unwrap();
         let prepared =
-            prepare_subchat_messages(&gcx, vec![archived, report], "untrusted/model").unwrap();
+            prepare_subchat_messages(vec![archived, report]).unwrap();
         assert_eq!(prepared.len(), 1);
         assert_eq!(
             prepared[0].content.content_text_only(),
             "public current request"
         );
-    }
-
-    #[tokio::test]
-    async fn subchat_boundary_redacts_internal_policy_failure() {
-        let gcx = make_test_gcx().await;
-        gcx.privacy_policy_load.write().unwrap().error =
-            Some("internal policy failure: /private/config".into());
-        let error = gate_subchat_boundary(&gcx, &[], "trusted/model").unwrap_err();
-        assert_eq!(error, "Request not sent: user privacy policy — privacy metadata or policy could not be verified. Resolve the privacy verification problem before trying again.");
-    }
-
-    #[tokio::test]
-    async fn subchat_boundary_reclassifies_removed_zones_with_workspace_roots() {
-        let gcx = make_test_gcx().await;
-        let workspace = tempfile::tempdir().unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
-        install_privacy_policy(&gcx, "trusted", true);
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "current".into(),
-                patterns: vec!["private/**".into()],
-                send_to: vec!["trusted".into()],
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let path = workspace.path().join("private/payload");
-        let messages = vec![message_with_privacy(
-            "user",
-            "secret context",
-            vec![privacy_record(&path.to_string_lossy(), "removed")],
-        )];
-        assert!(gate_subchat_boundary(&gcx, &messages, "trusted/model").is_ok());
-        let error = gate_subchat_boundary(&gcx, &messages, "untrusted/model").unwrap_err();
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-    }
-
-    #[tokio::test]
-    async fn subchat_privacy_in_gate_checks_subagent_model_destination() {
-        let gcx = make_test_gcx().await;
-        install_privacy_policy(&gcx, "trusted", true);
-        let messages = vec![message_with_privacy(
-            "user",
-            "guarded context",
-            vec![privacy_record(".env", "secrets")],
-        )];
-
-        let error = gate_subchat_boundary(&gcx, &messages, "untrusted/model").unwrap_err();
-
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-        assert!(error.contains("zone \""));
-    }
-
-    #[tokio::test]
-    async fn subchat_sanitization_preserves_records_for_destination_gate() {
-        let gcx = make_test_gcx().await;
-        install_privacy_policy(&gcx, "trusted", true);
-        let messages = vec![message_with_privacy(
-            "user",
-            "guarded context",
-            vec![privacy_record(".env", "secrets")],
-        )];
-
-        let sanitized = sanitize_messages_for_new_thread(&messages);
-        let error = prepare_subchat_messages(&gcx, sanitized, "untrusted/model").unwrap_err();
-
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-        assert!(error.contains("zone \""));
-    }
-
-    #[tokio::test]
-    async fn subchat_privacy_out_gate_checks_parent_model_destination() {
-        let gcx = make_test_gcx().await;
-        install_privacy_policy(&gcx, "child", false);
-        let mut messages = vec![
-            message_with_privacy(
-                "tool",
-                "guarded result",
-                vec![privacy_record(".env", "secrets")],
-            ),
-            ChatMessage::new("assistant".to_string(), "safe report".to_string()),
-        ];
-        let policy = gcx
-            .privacy_policy_load
-            .read()
-            .unwrap()
-            .policy
-            .subagents
-            .clone();
-        apply_subchat_report_policy(&policy, &mut messages).unwrap();
-
-        let error = gate_subchat_boundary(&gcx, &messages[1..], "parent/model").unwrap_err();
-
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-    }
-
-    #[test]
-    fn subchat_report_declassifies_by_default() {
-        let mut messages = vec![
-            message_with_privacy(
-                "tool",
-                "guarded result",
-                vec![privacy_record(".env", "secrets")],
-            ),
-            message_with_privacy(
-                "assistant",
-                "final report",
-                vec![privacy_record("generated.txt", "normal")],
-            ),
-        ];
-
-        apply_subchat_report_policy(&SubagentPolicy::default(), &mut messages).unwrap();
-
-        assert!(!messages[1].extra.contains_key("privacy"));
-    }
-
-    #[test]
-    fn subchat_report_inherits_union_when_declassification_is_disabled() {
-        let secret = privacy_record(".env", "secrets");
-        let normal = privacy_record("src/lib.rs", "normal");
-        let mut messages = vec![
-            message_with_privacy("tool", "first", vec![secret.clone(), normal.clone()]),
-            message_with_privacy("tool", "second", vec![secret.clone()]),
-            ChatMessage::new("assistant".to_string(), "final report".to_string()),
-        ];
-
-        apply_subchat_report_policy(
-            &SubagentPolicy {
-                report_declassifies: false,
-            },
-            &mut messages,
-        )
-        .unwrap();
-
-        let report: PrivacyRecord =
-            serde_json::from_value(messages[2].extra["privacy"].clone()).unwrap();
-        assert_eq!(report.files, vec![secret, normal]);
-    }
-
-    #[tokio::test]
-    async fn declared_normal_subchat_context_is_guarded_only_after_policy_tightens() {
-        let gcx = make_test_gcx().await;
-        let system = message_with_privacy(
-            "system",
-            "  PARENT SYSTEM\n",
-            vec![privacy_record(".env", "normal")],
-        );
-        let prepared =
-            prepare_subchat_messages(&gcx, vec![system.clone()], "trusted/model").unwrap();
-        assert_eq!(
-            serde_json::to_value(&prepared).unwrap(),
-            serde_json::to_value(vec![system.clone()]).unwrap()
-        );
-        install_privacy_policy(&gcx, "trusted", true);
-        let prepared = prepare_subchat_messages(&gcx, prepared, "trusted/model").unwrap();
-        assert_eq!(
-            prepared[0].content.content_text_only(),
-            GUARDED_REPORT_INSTRUCTION
-        );
-        assert_eq!(
-            serde_json::to_value(&prepared[1]).unwrap(),
-            serde_json::to_value(system).unwrap()
-        );
-    }
-
-    #[tokio::test]
-    async fn guarded_subchat_context_gets_non_quotation_instruction() {
-        let gcx = make_test_gcx().await;
-        install_privacy_policy(&gcx, "trusted", true);
-        let messages = vec![message_with_privacy(
-            "user",
-            "guarded context",
-            vec![privacy_record(".env", "secrets")],
-        )];
-
-        let prepared = prepare_subchat_messages(&gcx, messages, "trusted/model").unwrap();
-
-        assert_eq!(prepared[0].role, "system");
-        assert_eq!(
-            prepared[0].content.content_text_only(),
-            GUARDED_REPORT_INSTRUCTION
-        );
-    }
-
-    #[tokio::test]
-    async fn guarded_followup_then_two_continuations_is_idempotent() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        install_privacy_policy(&gcx, "trusted", true);
-        let input = vec![message_with_privacy(
-            "user",
-            "guarded context",
-            vec![privacy_record(".env", "secrets")],
-        )];
-        let mut messages = prepare_subchat_messages(&gcx, input, "trusted/model").unwrap();
-        messages[0].message_id = "legacy:system:ec51f16f7e94419faa2c170f1f717230".into();
-        messages.push(ChatMessage::new("assistant".into(), "complete".into()));
-        let followup = refact_chat_api::PendingDelivery::new(
-            vec![ChatMessage::new("user".into(), "saved follow-up".into())],
-            refact_chat_api::PushMode::Append,
-            "agents.message",
-            true,
-        );
-        for generation in 2..=3 {
-            super::append_runner_deliveries(&mut messages, vec![followup.clone()]);
-            messages.push(ChatMessage::new(
-                "user".into(),
-                format!("continue {generation}"),
-            ));
-            messages = prepare_subchat_messages(&gcx, messages, "trusted/model").unwrap();
-            assert!(refact_core::active_context::active_context(&messages).is_ok());
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter(
-                        |message| message.content.content_text_only() == GUARDED_REPORT_INSTRUCTION
-                    )
-                    .count(),
-                1
-            );
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter(|message| message.content.content_text_only() == "saved follow-up")
-                    .count(),
-                1
-            );
-        }
     }
 
     #[test]
@@ -8501,11 +8083,7 @@ use crate::chat::trajectories::save_trajectory_as;
         install_caps(gcx.clone(), caps).await;
         let mut config = test_subchat_config();
         config.n_ctx = 200_000;
-        let system = message_with_privacy(
-            "system",
-            "  ORIGINAL SYSTEM\n",
-            vec![privacy_record("public.txt", "normal")],
-        );
+        let system = ChatMessage::new("system".into(), "  ORIGINAL SYSTEM\n".into());
         assert!(system.message_id.is_empty());
         let mut messages = vec![
             system.clone(),

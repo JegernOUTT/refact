@@ -161,9 +161,7 @@ fn size(catalog: &WorkCatalog) -> usize {
     ))
     .map_or(usize::MAX, |v| v.len());
     catalog.all_rows().iter().fold(roots, |bytes, row| {
-        bytes.saturating_add(
-            serde_json::to_vec(&(row, &row.source_records)).map_or(usize::MAX, |v| v.len()),
-        )
+        bytes.saturating_add(serde_json::to_vec(row).map_or(usize::MAX, |v| v.len()))
     })
 }
 

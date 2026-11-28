@@ -5,7 +5,6 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use refact_privacy::{FileRecord, PrivacyAuditError, PrivacyAudited};
 use serde::{Deserialize, Serialize};
 use crate::{
     app_state::AppState,
@@ -17,7 +16,6 @@ use crate::{
 use super::types::{Error, Item, ItemKind};
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_RECORD_BYTES: usize = 64 * 1024;
 static READERS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
 
@@ -36,14 +34,6 @@ pub struct Candidate {
     pub summary: Option<String>,
     pub user_excerpts: Vec<String>,
     pub partial: bool,
-    pub source_records: Vec<FileRecord>,
-}
-
-struct Audit(Vec<FileRecord>);
-impl PrivacyAudited for Audit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        Ok(self.0.iter().cloned().enumerate().collect())
-    }
 }
 
 pub(crate) fn canonical_item(entry: &TrajectoryIndexEntry) -> Option<Item> {
@@ -412,31 +402,16 @@ pub(crate) fn project(
     source: &Source,
     model: &BaseModelRecord,
 ) -> Result<Candidate, Error> {
-    let policy =
-        crate::coordination::privacy_guard::policy_key(gcx, model).map_err(|_| Error::denied())?;
-    let (value, fingerprint) = read_source(root, source)?;
-    let mut records = crate::privacy::records::declared_file_records(gcx, [source.path.clone()])
+    let destination = crate::privacy::records::provider_destination(&model.id);
+    crate::privacy::filename_filter::check_paths(gcx, &destination, [source.path.as_path()])
         .map_err(|_| Error::denied())?;
+    let (value, fingerprint) = read_source(root, source)?;
     let mut excerpts = Vec::new();
     if source.entry.is_some() {
         let messages = value
             .get("messages")
             .and_then(|v| v.as_array())
             .ok_or_else(Error::denied)?;
-        let work = crate::coordination::history::WorkIndexMetadata::from_values(
-            messages,
-            value.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
-        );
-        if !work.provenance_complete {
-            return Err(Error::denied());
-        }
-        records.extend(work.records);
-        if let Some(all_records) = value.get("organization_records") {
-            records.extend(
-                serde_json::from_value::<Vec<FileRecord>>(all_records.clone())
-                    .map_err(|_| Error::denied())?,
-            );
-        }
         for message in messages
             .iter()
             .filter(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
@@ -447,34 +422,8 @@ pub(crate) fn project(
             }
         }
     }
-    // Reclassify recorded paths under the current policy as well as preserving
-    // their original labels: policy edits may only narrow this disclosure.
-    let paths = records
-        .iter()
-        .map(|r| {
-            let p = PathBuf::from(&r.path);
-            if p.is_absolute() {
-                p
-            } else {
-                root.join(p)
-            }
-        })
-        .collect::<Vec<_>>();
-    records.extend(
-        crate::privacy::records::declared_file_records(gcx, paths).map_err(|_| Error::denied())?,
-    );
-    let mut seen = std::collections::HashSet::new();
-    records.retain(|r| seen.insert(r.clone()));
-    if serde_json::to_vec(&records)?.len() > MAX_RECORD_BYTES {
-        return Err(Error::denied());
-    }
-    crate::privacy::destinations::clear_for_model(gcx, Audit(records.clone()), model)
+    crate::privacy::filename_filter::check_paths(gcx, &destination, [source.path.as_path()])
         .map_err(|_| Error::denied())?;
-    if crate::coordination::privacy_guard::policy_key(gcx, model).map_err(|_| Error::denied())?
-        != policy
-    {
-        return Err(Error::denied());
-    }
     Ok(Candidate {
         item: source.item.clone(),
         fingerprint,
@@ -486,7 +435,6 @@ pub(crate) fn project(
         summary: None,
         user_excerpts: excerpts,
         partial: true,
-        source_records: records,
     })
 }
 
@@ -543,12 +491,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProjectionSeed {
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
                 let mut out = serde_json::Map::new();
-                let mut records = Vec::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "messages" {
-                        let projection = map.next_value_seed(MessagesSeed)?;
-                        out.insert(key, serde_json::Value::Array(projection.0));
-                        records = projection.1;
+                        out.insert(key, serde_json::Value::Array(map.next_value_seed(MessagesSeed)?));
                     } else if matches!(
                         key.as_str(),
                         "id" | "title"
@@ -564,10 +509,6 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProjectionSeed {
                         map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
-                out.insert(
-                    "organization_records".into(),
-                    serde_json::to_value(records).map_err(serde::de::Error::custom)?,
-                );
                 Ok(serde_json::Value::Object(out))
             }
         }
@@ -576,11 +517,11 @@ impl<'de> serde::de::DeserializeSeed<'de> for ProjectionSeed {
 }
 struct MessagesSeed;
 impl<'de> serde::de::DeserializeSeed<'de> for MessagesSeed {
-    type Value = (Vec<serde_json::Value>, Vec<FileRecord>);
+    type Value = Vec<serde_json::Value>;
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = (Vec<serde_json::Value>, Vec<FileRecord>);
+            type Value = Vec<serde_json::Value>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 write!(f, "messages array")
             }
@@ -588,15 +529,10 @@ impl<'de> serde::de::DeserializeSeed<'de> for MessagesSeed {
                 self,
                 mut seq: S,
             ) -> Result<Self::Value, S::Error> {
-                let settings = crate::file_activity::settings();
-                let mut provenance = crate::coordination::provenance::WorkProvenance::default();
-                let mut count = 0;
                 let mut excerpts = Vec::new();
                 while let Some(message) =
                     seq.next_element::<crate::call_validation::ChatMessage>()?
                 {
-                    count += 1;
-                    provenance.observe(&message, count, &settings);
                     if message.role == "user" && excerpts.len() < 3 {
                         let text: String = message
                             .content
@@ -607,11 +543,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for MessagesSeed {
                         excerpts.push(serde_json::json!({"role":"user","content":text}));
                     }
                 }
-                let (records, complete) = provenance.snapshot(count, &settings);
-                if !complete {
-                    return Err(serde::de::Error::custom("incomplete source provenance"));
-                }
-                Ok((excerpts, records))
+                Ok(excerpts)
             }
         }
         de.deserialize_seq(Visitor)
@@ -723,11 +655,11 @@ mod tests {
         assert_eq!(visible.title.as_deref(), Some("Public topic"));
     }
     #[tokio::test]
-    async fn streaming_large_source_carries_late_provenance_and_rejects_changed_bytes() {
+    async fn streaming_large_source_rejects_changed_bytes() {
         let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let path = dir.path().join("synthetic.json");
-        let value = json!({"id":"synthetic","title":"Private fixture title","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","model":"trusted/model","mode":"agent","tool_use":"agent","version":1,"messages":[{"role":"user","content":"Build a fixture parser"},{"role":"assistant","content":"x".repeat(3*1024*1024)},{"role":"tool","content":"late guarded result","privacy":{"files":[{"path":"/synthetic/guarded","zone":"guarded","attribution":"declared"}]}}]});
+        let value = json!({"id":"synthetic","title":"Private fixture title","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","model":"trusted/model","mode":"agent","tool_use":"agent","version":1,"messages":[{"role":"user","content":"Build a fixture parser"},{"role":"assistant","content":"x".repeat(3*1024*1024)}]});
         let bytes = serde_json::to_vec(&value).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let entry = crate::chat::trajectory_index::entry_from_trajectory_value(
@@ -746,15 +678,6 @@ mod tests {
             path: path.clone(),
             entry: Some(entry),
         };
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["/synthetic/guarded".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
         let model = BaseModelRecord {
             id: "trusted/model".into(),
             ..Default::default()
@@ -765,30 +688,12 @@ mod tests {
         assert_eq!(candidate.user_excerpts, vec!["Build a fixture parser"]);
         assert_eq!(candidate.summary, None);
         assert!(candidate.partial);
-        assert!(candidate
-            .source_records
-            .iter()
-            .any(|r| r.path == "/synthetic/guarded"));
         assert_eq!(
             candidate.fingerprint,
             crate::chat::trajectory_index::source_sha256(&bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
-        );
-        assert!(
-            resolve(
-                gcx,
-                dir.path().into(),
-                source.clone(),
-                BaseModelRecord {
-                    id: "other/model".into(),
-                    ..Default::default()
-                }
-            )
-            .await
-            .is_err(),
-            "late provenance must gate title and excerpt together"
         );
         std::fs::write(
             &path,
@@ -808,55 +713,21 @@ pub async fn authorize(
     app: &AppState,
     caller: &WorkCaller,
     items: &[Item],
-) -> Result<Vec<FileRecord>, Error> {
+) -> Result<(), Error> {
     if items.len() > 200 {
         return Err(Error::invalid("at most 200 organization items"));
     }
     let catalog = catalog(app, caller).await?;
     let by_key: BTreeMap<_, _> = catalog.into_iter().map(|s| (s.item.key(), s)).collect();
-    let mut records = Vec::new();
-    let policy = caller
-        .model
-        .as_ref()
-        .map(|m| {
-            crate::coordination::privacy_guard::policy_key(&app.gcx, m).map_err(|_| Error::denied())
-        })
-        .transpose()?;
     for item in items {
         let source = by_key
             .get(&item.key())
             .filter(|s| s.item == *item)
             .ok_or_else(Error::denied)?;
         if let Some(model) = &caller.model {
-            records.extend(
-                resolve(
-                    app.gcx.clone(),
-                    caller.source_root.clone(),
-                    source.clone(),
-                    model.clone(),
-                )
-                .await?
-                .source_records,
-            );
-        } else {
-            // Local operators receive no source text through this helper. The
-            // complete catalog establishes identity without reading transcripts.
-            records.extend(
-                crate::privacy::records::declared_file_records(&app.gcx, [source.path.clone()])
-                    .map_err(|_| Error::denied())?,
-            );
+            resolve(app.gcx.clone(), caller.source_root.clone(), source.clone(), model.clone())
+                .await?;
         }
     }
-    if let Some(model) = &caller.model {
-        if Some(
-            crate::coordination::privacy_guard::policy_key(&app.gcx, model)
-                .map_err(|_| Error::denied())?,
-        ) != policy
-        {
-            return Err(Error::denied());
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    records.retain(|r| seen.insert(r.clone()));
-    Ok(records)
+    Ok(())
 }

@@ -133,8 +133,6 @@ pub struct ItemsRequest {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ItemsResponse {
-    #[serde(skip)]
-    pub source_records: Vec<refact_privacy::FileRecord>,
     pub revision: u64,
     pub assignments: Vec<Assignment>,
 }

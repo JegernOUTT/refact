@@ -673,9 +673,6 @@ async fn approved_child_diagnostics(app: &AppState) -> String {
                 crate::exec::ExecStatus::Exited {
                     exit_code,
                 } => *exit_code,
-                crate::exec::ExecStatus::SandboxLauncherFailed {
-                    exit_code,
-                } => Some(*exit_code),
                 _ => None,
             };
             diagnostics.push(format!(

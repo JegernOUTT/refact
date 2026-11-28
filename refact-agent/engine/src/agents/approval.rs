@@ -68,16 +68,6 @@ fn settle_escalation_question(
     };
 }
 
-struct ApprovalNoticeAudit<'a>(&'a ChatMessage);
-
-impl refact_privacy::PrivacyAudited for ApprovalNoticeAudit<'_> {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(std::slice::from_ref(self.0))
-    }
-}
-
 pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -256,34 +246,23 @@ pub async fn request_with_parking(
     } else {
         format!("Use agent_approval with request_id {request_id} and action approve or reject.")
     };
-    let mut notice = crate::chat::internal_roles::event(
+    let notice = crate::chat::internal_roles::event(
         crate::chat::internal_roles::EventSubkind::SystemNotice, crate::agents::push::NOTICE_APPROVAL,
         serde_json::json!({"agent_id":agent_id,"request_id":request_id,"tool_call_id":call.id}),
         format!("Child {} needs command approval (request {}): {} {}\nExecution binding: {}\nReason: {}\n{}", target.title, request_id, pending.tool_name, pending.args, serde_json::to_string(&pending.execution).map_err(|_| "approval binding serialization failed")?, reason, instructions),
     );
-    {
-        let context = ccx.lock().await;
-        crate::privacy::records::carry_records_into(&mut notice, &context.messages)
-            .map_err(|e| e.to_string())?;
-    }
     if let Some(execution) = &pending.execution {
-        let records = crate::privacy::records::declared_file_records(
+        let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
+            .await
+            .map_err(|e| e.message)?;
+        let model = crate::caps::resolve_chat_model(caps, &parent_thread.model)?;
+        crate::agents::launch_spec::clear_model_paths(
             &app.gcx,
-            [std::path::PathBuf::from(&execution.cwd)],
+            &model.base,
+            [std::path::Path::new(&execution.cwd)],
         )
-        .map_err(|_| "approval working-directory provenance unavailable")?;
-        crate::privacy::records::merge_records(&mut notice, records);
+        .map_err(|e| e.to_string())?;
     }
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .map_err(|e| e.message)?;
-    let model = crate::caps::resolve_chat_model(caps, &parent_thread.model)?;
-    crate::privacy::destinations::clear_for_model(
-        &app.gcx,
-        ApprovalNoticeAudit(&notice),
-        &model.base,
-    )
-    .map_err(|e| e.to_string())?;
     app.agent_approvals
         .register(pending.clone(), created)
         .map_err(|e| format!("approval registration: {e:?}"))?;
@@ -645,34 +624,6 @@ pub async fn parent_command_policy(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use refact_privacy::{Attribution, FileRecord, PrivacyAudited};
-
-    #[test]
-    fn notice_audit_preserves_source_records() {
-        let record = FileRecord {
-            path: "/project/private.rs".into(),
-            zone: "private".into(),
-            attribution: Attribution::Declared,
-        };
-        let mut notice = ChatMessage::new("event".into(), "approval".into());
-        notice.extra.insert(
-            "privacy".into(),
-            serde_json::json!({"files": [record.clone()]}),
-        );
-        assert_eq!(
-            ApprovalNoticeAudit(&notice).privacy_records().unwrap(),
-            vec![(0, record)]
-        );
-    }
-
-    #[test]
-    fn notice_audit_rejects_malformed_provenance() {
-        let mut notice = ChatMessage::new("event".into(), "approval".into());
-        notice
-            .extra
-            .insert("privacy".into(), serde_json::json!({"files": "invalid"}));
-        assert!(ApprovalNoticeAudit(&notice).privacy_records().is_err());
-    }
 
     #[test]
     fn dropping_pending_approval_cancels_it_without_changing_an_existing_decision() {
@@ -760,6 +711,7 @@ pub(crate) mod tests {
             Arc::new(crate::caps::ChatModelRecord {
                 base: crate::caps::BaseModelRecord {
                     id: "test/model".into(),
+                    n_ctx: 8192,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -837,7 +789,7 @@ pub(crate) mod tests {
                 worktree: None,
                 model: "test/model".into(),
                 mode: "agent".into(),
-                n_ctx: 4096,
+                n_ctx: 8192,
                 implicit_context_window: false,
                 max_new_tokens: 512,
                 temperature: None,
@@ -879,7 +831,7 @@ pub(crate) mod tests {
         let ccx = Arc::new(Mutex::new(
             AtCommandsContext::new_from_app(
                 app.clone(),
-                4096,
+                8192,
                 10,
                 false,
                 vec![],
@@ -1423,19 +1375,6 @@ pub(crate) mod tests {
                     for snapshot in snapshots.iter().take(4) {
                         let id = &snapshot.meta.process_id;
                         diagnostics.push(format!("id={id} status={:?}", snapshot.status.kind()));
-                        let observation = registry.observation_reader(id).await.map(|reader| {
-                            match reader.status() {
-                                refact_exec::observe::ObservationStatus::Observed(_) => "observed",
-                                refact_exec::observe::ObservationStatus::Pending(_) => "pending",
-                                refact_exec::observe::ObservationStatus::Incomplete(_) => {
-                                    "incomplete"
-                                }
-                                refact_exec::observe::ObservationStatus::Unavailable(_) => {
-                                    "unavailable"
-                                }
-                            }
-                        });
-                        diagnostics.push(format!("observation={observation:?}"));
                         let read = registry.read(id, 0, Some(4)).await;
                         let byte_lengths = read
                             .chunks

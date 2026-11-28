@@ -8,7 +8,6 @@ test-support = []
 
 [dependencies]
 refact-core = { path = "../refact-core" }
-refact-sandbox = { path = "../refact-sandbox" }
 dunce.workspace = true
 futures.workspace = true
 hex.workspace = true

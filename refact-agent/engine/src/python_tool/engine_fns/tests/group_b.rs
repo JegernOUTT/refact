@@ -30,28 +30,12 @@ async fn blocked_zone(app: &AppState, pattern: &str) {
         name: "zone_a".into(),
         patterns: vec![pattern.into()],
         send_to: vec!["nobody".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
         .unwrap();
 }
 
-/// A tool message in the chat history that read a file of a guarded zone.
-fn guarded_history(
-    app: &AppState,
-    file: &std::path::Path,
-) -> Vec<crate::call_validation::ChatMessage> {
-    let mut read = crate::call_validation::ChatMessage::new("tool".into(), "guarded".into());
-    read.tool_call_id = "cat-1".into();
-    let record = crate::privacy::records::declared_file_record(&app.gcx, file).unwrap();
-    crate::privacy::records::merge_records(&mut read, [record]);
-    vec![
-        crate::call_validation::ChatMessage::new("user".into(), "read it".into()),
-        serde_json::from_value(json!({"role":"assistant","content":"","tool_calls":[{"id":"cat-1","type":"function","function":{"name":"cat","arguments":"{}"}}]})).unwrap(),
-        read,
-    ]
-}
 
 fn memory(dir: &tempfile::TempDir, id: &str, body: &str) -> std::path::PathBuf {
     let knowledge = project(dir).join(".refact/knowledge");
@@ -225,32 +209,6 @@ async fn knowledge_update_shows_full_new_content_and_quotes_no_memory_text_when_
     }
 }
 
-#[tokio::test]
-async fn knowledge_update_refuses_zoned_content_for_shared_memory() {
-    let (dir, app, ccx) = fixture().await;
-    let path = memory(&dir, "zone-one", "old body");
-    let guarded = project(&dir).join("zone_a.txt");
-    std::fs::write(&guarded, "secret").unwrap();
-    blocked_zone(&app, "zone_a.txt").await;
-    ccx.lock().await.messages = guarded_history(&app, &guarded);
-    let m = run_ccx(
-        ccx,
-        &format!("try:\n    await engine('knowledge.update', file_path={:?}, content='copied')\n    r = 'asked'\nexcept PermissionError as e:\n    r = str(e)\nr", path.to_string_lossy()),
-    )
-    .await;
-    assert!(
-        result(&m).as_str().unwrap().contains("not sent"),
-        "{}",
-        result(&m)
-    );
-    assert!(session(&app)
-        .await
-        .lock()
-        .await
-        .runtime
-        .python_approvals
-        .is_empty());
-}
 
 #[tokio::test]
 async fn knowledge_delete_archives_or_deletes_and_lists_incoming_links() {
@@ -323,7 +281,7 @@ async fn knowledge_graph_hides_referenced_files_of_blocked_zones() {
 }
 
 #[tokio::test]
-async fn enrichment_preview_needs_the_llm_budget_and_passes_the_egress_check() {
+async fn enrichment_preview_needs_the_llm_budget() {
     let (dir, app, ccx) = fixture().await;
     coordination(&dir, "python_max_llm_calls: 0\n");
     let m = run(&app, "try:\n    await engine('knowledge.enrichment_preview', text='hello')\n    r = 'ran'\nexcept PermissionError as e:\n    r = str(e)\nr").await;
@@ -335,35 +293,7 @@ async fn enrichment_preview_needs_the_llm_budget_and_passes_the_egress_check() {
         "{}",
         result(&m)
     );
-    coordination(&dir, "");
-    super::agents_fns::scoped_session(&app, &project(&dir)).await;
-    {
-        let mut state = app.gcx.caps_state.write().await;
-        let mut caps = (**state.caps.as_ref().unwrap()).clone();
-        caps.chat_models.insert(
-            "cheap/light".into(),
-            std::sync::Arc::new(crate::caps::ChatModelRecord {
-                base: crate::caps::BaseModelRecord {
-                    id: "cheap/light".into(),
-                    tokenizer: "fake".into(),
-                    n_ctx: 32_000,
-                    endpoint: "https://example.invalid/v1".into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-        );
-        caps.defaults.chat_light_model = "cheap/light".into();
-        state.caps = Some(std::sync::Arc::new(caps));
-    }
-    let guarded = project(&dir).join("zone_a.txt");
-    std::fs::write(&guarded, "secret").unwrap();
-    blocked_zone(&app, "zone_a.txt").await;
-    ccx.lock().await.messages = guarded_history(&app, &guarded);
-    let m = run_ccx(ccx, "try:\n    r = await engine('knowledge.enrichment_preview', text='hello')\n    r = r['error']\nexcept PermissionError as e:\n    r = str(e)\n[r, (await engine('session.budget'))['data']['llm']]").await;
-    let out = result(&m);
-    assert!(out[0].as_str().unwrap().contains("not sent"), "{out}");
-    assert_eq!(out[1]["calls_used"], 0, "{out}");
+
 }
 
 #[tokio::test]

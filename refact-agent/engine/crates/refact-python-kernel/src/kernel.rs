@@ -26,9 +26,6 @@ pub trait OsBackend: Send {
     fn cwd(&self) -> Option<String> {
         None
     }
-    fn pending_run_output(&self, _call: &OsFunctionCall) -> Option<std::path::PathBuf> {
-        None
-    }
     fn handle_result(&mut self, call: OsFunctionCall) -> ExtFunctionResult {
         match self.handle(call) {
             Ok(v) => v.into(),
@@ -332,9 +329,6 @@ impl Kernel {
                 ..
             }
             | KernelCommand::GrepRevalidated {
-                ..
-            }
-            | KernelCommand::RunOutputReady {
                 ..
             } => {}
         }
@@ -754,23 +748,6 @@ impl Kernel {
                 }
                 ReplProgress::OsCall(call) => {
                     let result = call.resume_with(print, |op| {
-                        if let Some(path) = self.os.pending_run_output(&op) {
-                            let answer = io.emit(KernelEvent::AwaitRunOutput {
-                                run_id: run_id.into(),
-                                path,
-                            }).and_then(|()| recv_active(io, run_id));
-                            match answer {
-                                Ok(KernelCommand::RunOutputReady { error: None, .. }) => (),
-                                Ok(KernelCommand::RunOutputReady { error: Some(error), .. }) => {
-                                    return exception("OSError", error).into();
-                                }
-                                Ok(KernelCommand::Shutdown) => {
-                                    self.shutdown = true;
-                                    return exception("OSError", "Python worker is shutting down".into()).into();
-                                }
-                                _ => return exception("OSError", "Python output read cancelled".into()).into(),
-                            }
-                        }
                         match op {
                         OsFunctionCall::Import(args) => {
                             match crate::shims::module_file(&args.module) {
@@ -1143,9 +1120,6 @@ fn recv_active(io: &mut dyn KernelIo, active: &str) -> io::Result<KernelCommand>
                 run_id,
             }
             | KernelCommand::Results {
-                run_id, ..
-            }
-            | KernelCommand::RunOutputReady {
                 run_id, ..
             } if run_id != active => continue,
             _ => return Ok(cmd),

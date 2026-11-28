@@ -28,12 +28,10 @@ use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::global_context::SharedGlobalContext;
 use crate::llm::{LlmRequest, LlmStreamDelta, WireFormat, get_adapter, safe_truncate};
 use crate::llm::adapter::{AdapterSettings, HttpParts, StreamParseError};
-use crate::privacy::destinations::clear_for_model;
 use crate::privacy::filename_filter;
 use crate::providers::ProviderRegistry;
 use crate::providers::xai_oauth::{XAIOAuthProvider, XAIQuotaRequestAuth};
 use refact_chat_api::TurnProgressStage;
-use refact_privacy::PrivacyPolicy;
 
 use super::openai_codex_ws::{
     CodexWebSocketConnection, OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession,
@@ -3053,49 +3051,10 @@ struct RequestFence {
     codex_developer_instructions: Option<bool>,
 }
 
-pub(super) type FilenameAudit = (
-    Arc<PrivacyPolicy>,
-    Weak<tokio::sync::Mutex<ChatSession>>,
-);
-
 struct FilenameDispatch {
-    audited_policy: std::sync::Mutex<Arc<PrivacyPolicy>>,
-    messages: Vec<refact_core::chat_types::ChatMessage>,
+    paths: Vec<std::path::PathBuf>,
     model: String,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
-}
-
-fn same_filename_rules(left: &Arc<PrivacyPolicy>, right: &Arc<PrivacyPolicy>) -> bool {
-    Arc::ptr_eq(left, right)
-        || (left.filename_filter_enabled() == right.filename_filter_enabled()
-            && left.blocked == right.blocked
-            && left.zones == right.zones)
-}
-
-pub(super) fn revalidate_filename_policy(
-    gcx: &SharedGlobalContext,
-    audited_policy: &mut Arc<PrivacyPolicy>,
-    messages: &[refact_core::chat_types::ChatMessage],
-    model: &str,
-    mut session: Option<&mut ChatSession>,
-) -> Result<(), String> {
-    for _ in 0..3 {
-        let current = filename_filter::policy(gcx)?;
-        if same_filename_rules(audited_policy, &current) {
-            *audited_policy = current;
-            return Ok(());
-        }
-        if let Some(session) = session.as_deref_mut() {
-            filename_filter::check_history_with_policy(gcx, session, model, current.clone())?;
-        }
-        filename_filter::check_messages_with_policy(gcx, &current, messages, model)?;
-        *audited_policy = current;
-    }
-    let current = filename_filter::policy(gcx)?;
-    if same_filename_rules(audited_policy, &current) {
-        return Ok(());
-    }
-    Err("Filename privacy rules changed during verification. No context was sent.".into())
 }
 
 #[derive(Clone, Default)]
@@ -3110,11 +3069,11 @@ impl CountHandoff {
         self.0.lock().unwrap().is_some()
     }
 
-    pub(super) fn verify(&self, session: &mut ChatSession, registry: &ProviderRegistry) -> Result<(), LlmStreamError> {
+    pub(super) fn verify(&self, _session: &mut ChatSession, registry: &ProviderRegistry) -> Result<(), LlmStreamError> {
         let handoff = self.0.lock().unwrap();
         let fence = handoff.as_ref().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
         fence.verify_locked(registry)?;
-        fence.verify_filename(Some(session))?;
+        fence.verify_filename()?;
         Ok(())
     }
 }
@@ -3161,17 +3120,15 @@ async fn verify_request_fence() -> Result<(), String> {
 }
 
 impl RequestFence {
-    fn verify_filename(&self, session: Option<&mut ChatSession>) -> Result<(), String> {
+    fn verify_filename(&self) -> Result<(), String> {
         let Some(filename) = &self.filename else {
             return Ok(());
         };
-        revalidate_filename_policy(
+        filename_filter::check_paths(
             &self.app.gcx,
-            &mut filename.audited_policy.lock().unwrap(),
-            &filename.messages,
-            &filename.model,
-            if filename.history_session.is_some() { session } else { None },
-        )
+            &crate::privacy::records::provider_destination(&filename.model),
+            filename.paths.iter().map(std::path::PathBuf::as_path),
+        ).map_err(|error| error.to_string())
     }
 }
 
@@ -3180,7 +3137,6 @@ struct ConfirmedHistoryDispatch {
     id: String,
     draft_id: String,
     cancellation: tokio_util::sync::CancellationToken,
-    model: Arc<BaseModelRecord>,
     consumed: Arc<AtomicBool>,
 }
 
@@ -3285,12 +3241,11 @@ async fn preflight_sent_history(
         let previous = previous.clone();
         let draft_id = draft.message_id.clone();
         fence.verify_locked(&registry)?;
-        fence.verify_filename(Some(&mut live))?;
+        fence.verify_filename()?;
         if fence.codex_developer_instructions.is_some_and(|prepared| prepared != live.thread.codex_developer_instructions) {
             return Err("Reply not sent: Codex instruction layout changed while preparing the request.".to_owned().into());
         }
-        clear_for_model(&fence.app.gcx, BorrowedMessages(&filename.messages), &params.model_rec)
-            .map_err(|refusal| refusal.model_facing().to_string())?;
+
         if cancellation.is_cancelled() || abort_requested(params.abort_flag.as_ref()) {
             return Err(ABORT_ERROR_MESSAGE.to_owned().into());
         }
@@ -3305,7 +3260,7 @@ async fn preflight_sent_history(
         }) {
             fence.confirmed_history = Some(ConfirmedHistoryDispatch {
                 id: confirmation.id.clone(), draft_id, cancellation: cancellation.clone(),
-                model: Arc::new(params.model_rec.clone()), consumed: Arc::new(AtomicBool::new(false)),
+                consumed: Arc::new(AtomicBool::new(false)),
             });
             return Ok(false);
         }
@@ -3361,7 +3316,7 @@ async fn admit_model_send(
         };
         if let (Some(fence), Some(registry)) = (&fence, &registry) {
             fence.verify_locked(registry)?;
-            fence.verify_filename(session.as_deref_mut().or(unscoped_history.as_deref_mut()))?;
+            fence.verify_filename()?;
             if let Some(history) = &fence.sent_history {
                 let live = session.as_deref_mut().or(unscoped_history.as_deref_mut())
                     .ok_or(ABORT_ERROR_MESSAGE)?;
@@ -3389,11 +3344,7 @@ async fn admit_model_send(
                     if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
                         return Err(ABORT_ERROR_MESSAGE.into());
                     }
-                    clear_for_model(
-                        &fence.app.gcx,
-                        BorrowedMessages(&fence.filename.as_ref().expect("history filename audit").messages),
-                        &confirmed.model,
-                    ).map_err(|refusal| refusal.model_facing().to_string())?;
+
                     if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
                         return Err(ABORT_ERROR_MESSAGE.into());
                     }
@@ -3431,16 +3382,6 @@ fn invalidate_count_handoff() {
     });
 }
 
-struct BorrowedMessages<'a>(&'a [refact_core::chat_types::ChatMessage]);
-
-impl refact_privacy::PrivacyAudited for BorrowedMessages<'_> {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(self.0)
-    }
-}
-
 fn build_audited_secondary_http(
     gcx: &crate::global_context::SharedGlobalContext,
     llm_request: &LlmRequest,
@@ -3448,8 +3389,7 @@ fn build_audited_secondary_http(
     adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     adapter_settings: &AdapterSettings,
 ) -> Result<HttpParts, String> {
-    clear_for_model(gcx, BorrowedMessages(&llm_request.messages), model_rec)
-        .map_err(|refusal| refusal.model_facing().to_string())?;
+    filename_filter::check_messages(gcx, &llm_request.messages, &model_rec.id)?;
     adapter
         .build_http(llm_request, adapter_settings)
         .map_err(|error| format!("Failed to build LLM request: {error}"))
@@ -3545,7 +3485,7 @@ async fn prepare_owned_llm_stream_request(
     mut request: LlmRequest,
     audit_secondary_request: bool,
     prepare_started_at: Option<Instant>,
-    filename_policy: Option<FilenameAudit>,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     let partial_output_emitted = false;
     let client = app.runtime.http_client.clone();
@@ -3580,7 +3520,7 @@ async fn prepare_owned_llm_stream_request(
         && wire_format == WireFormat::OpenaiResponses
         && is_openai_codex_chatgpt_backend(&params.model_rec)
     {
-        if let Some((_, session)) = &filename_policy {
+        if let Some(session) = &history_session {
             let session = session.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
             tokio::select! {
                 biased;
@@ -3629,7 +3569,7 @@ async fn prepare_owned_llm_stream_request(
     let model = params.model_rec.clone();
     let append_only = request.append_only_history;
     let previous_history = if append_only {
-        match filename_policy.as_ref().and_then(|(_, session)| session.upgrade()) {
+        match history_session.as_ref().and_then(Weak::upgrade) {
             Some(session) => tokio::select! {
                 biased;
                 _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -3648,27 +3588,17 @@ async fn prepare_owned_llm_stream_request(
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
         prepared = prepare_wire_on_worker(move |cancellation| {
-            let (audited_policy, history_session) = match filename_policy {
-                Some((policy, session)) => (policy, Some(session)),
-                None => {
-                    let policy = filename_filter::policy(&gcx)?;
-                    if !audit_secondary_request {
-                        filename_filter::check_messages_with_policy(&gcx, &policy, &request.messages, &model.id)?;
-                    }
-                    (policy, None)
-                }
-            };
             let http_parts = if audit_secondary_request {
                 build_audited_secondary_http(&gcx, &request, &model, adapter, &adapter_settings)?
             } else {
+                filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
                 adapter
                     .build_http(&request, &adapter_settings)
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?
             };
             check_wire_cancellation(cancellation)?;
             let filename = FilenameDispatch {
-                audited_policy: std::sync::Mutex::new(audited_policy),
-                messages: request.messages,
+                paths: filename_filter::context_file_paths(&request.messages).map(std::path::Path::to_owned).collect(),
                 model: model.id,
                 history_session,
             };
@@ -3700,13 +3630,11 @@ async fn prepare_owned_llm_stream_request(
         refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER,
     ) && params.model_rec.credential.is_none();
     let mutated = if let Some(id) = chat_id.as_deref() {
-        let filename = fence.filename.as_ref().expect("filename audit");
         let authorize = || async {
             fence.verify().await?;
             verify_provider_request().await.map_err(String::from)?;
-            fence.verify_filename(None)?;
-            clear_for_model(&app.gcx, BorrowedMessages(&filename.messages), &params.model_rec)
-                .map_err(|refusal| refusal.model_facing().to_string())?;
+            fence.verify_filename()?;
+
             if abort_requested(params.abort_flag.as_ref()) {
                 return Err(ABORT_ERROR_MESSAGE.to_owned());
             }
@@ -3721,7 +3649,7 @@ async fn prepare_owned_llm_stream_request(
                 return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
             }
             result = super::image_dispatch::project(
-                app, id, wire_format, &mut http_parts, &filename.messages, start, previous_len, direct_transport, authorize,
+                app, id, wire_format, &mut http_parts, start, previous_len, direct_transport, authorize,
             ) => result?,
         }
     } else {
@@ -4477,9 +4405,9 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     collector: &mut C,
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
-    filename_policy: Option<FilenameAudit>,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_checked(app, params, collector, prepare_started_at, progress, false, filename_policy).await
+    run_llm_stream_checked(app, params, collector, prepare_started_at, progress, false, history_session).await
 }
 
 async fn run_llm_stream_checked<C: StreamCollector>(
@@ -4489,7 +4417,7 @@ async fn run_llm_stream_checked<C: StreamCollector>(
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
     audit_secondary_request: bool,
-    filename_policy: Option<FilenameAudit>,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let budget = params.recovery_budget.clone();
     let shutdown = app.gcx.shutdown.clone();
@@ -4507,7 +4435,7 @@ async fn run_llm_stream_checked<C: StreamCollector>(
             _ = wait_for_abort_signal(cancellation) => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             error = wait_for_recovery_stop(budget) => Err(LlmStreamError::new(error, false)),
             result = run_llm_stream_with_prepare_started_inner(
-                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, filename_policy,
+                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, history_session,
             ) => result,
         }
     };
@@ -4524,7 +4452,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
     audit_secondary_request: bool,
-    filename_policy: Option<FilenameAudit>,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let mut partial_output_emitted = false;
     if params.llm_request.params.n.unwrap_or(1) != 1 {
@@ -4568,7 +4496,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
                 request,
                 audit_secondary_request,
                 prepare_started_at,
-                filename_policy,
+                history_session,
             ),
         )
         .await?
@@ -4891,8 +4819,8 @@ mod tests {
     use refact_core::provider_types::{
         CredentialSpec, DEFAULT_CREDENTIAL_REFRESH_INTERVAL_MS, DEFAULT_CREDENTIAL_TIMEOUT_MS,
     };
-    use refact_privacy::{Attribution, FileRecord, PolicyLoad, PrivacyPolicy, PrivacyRecord};
-    use refact_privacy::{ShellBehavior, SubagentPolicy, Zone};
+    use refact_privacy::{PolicyLoad, PrivacyPolicy};
+    use refact_privacy::{Zone};
 
     #[tokio::test]
     async fn codex_instruction_layout_survives_reload_tools_and_websocket() {
@@ -4920,7 +4848,7 @@ mod tests {
         let prepare = |live: Arc<tokio::sync::Mutex<ChatSession>>, messages: Vec<ChatMessage>| {
             let mut request = LlmRequest::new(model.id.clone(), messages);
             request.append_only_history = true;
-            let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(&live));
+            let audit = Arc::downgrade(&live);
             prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit))
         };
         let initial = vec![prompt.clone(), first_user];
@@ -5060,7 +4988,7 @@ mod tests {
                 params.llm_request = LlmRequest::new(model.id.clone(), history.clone())
                     .with_reasoning(crate::llm::ReasoningIntent::Low);
                 params.llm_request.append_only_history = true;
-                let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(live));
+                let audit = Arc::downgrade(live);
                 let mut collector = ReplayCollector::default();
                 let outcome = tokio::time::timeout(Duration::from_secs(70), run_llm_stream_with_prepare_started(
                     app.clone(), params, &mut collector, None, None, Some(audit),
@@ -5090,7 +5018,7 @@ mod tests {
         let model = model_record("history-fixture");
         let params = controlled_params(&model, None, None);
         let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new("history-fixture".into())));
-        let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(&session));
+        let audit = Arc::downgrade(&session);
         let prepare = |contents: &[&str]| {
             let mut request = LlmRequest::new(
                 model.id.clone(),
@@ -5218,7 +5146,7 @@ mod tests {
                 params.llm_request.messages = head.into_iter().map(|head| ChatMessage::new("system".into(), head.into())).chain(messages).collect();
                 params.llm_request.append_only_history = true;
                 params.llm_request.params.max_tokens = max_tokens;
-                let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(&session));
+                let audit = Arc::downgrade(&session);
                 tokio::time::timeout(Duration::from_secs(5), run_llm_stream_with_prepare_started(
                     app, params, &mut ReplayCollector::default(), None, None, Some(audit),
                 )).await.unwrap()
@@ -5433,34 +5361,22 @@ mod tests {
                     name: "secrets".to_string(),
                     patterns: vec![".env*".to_string()],
                     send_to: vec![allowed_provider.to_string()],
-                    on_shell_read: ShellBehavior::Withhold,
                 },
                 Zone {
                     name: "normal".to_string(),
                     patterns: vec!["*".to_string()],
                     send_to: vec!["*".to_string()],
-                    on_shell_read: ShellBehavior::Withhold,
                 },
             ],
-            subagents: SubagentPolicy::default(),
             ..Default::default()
         }
     }
 
     pub(super) fn request_with_secret() -> LlmRequest {
-        let mut message = ChatMessage::new("user".to_string(), "guarded".to_string());
-        message.extra.insert(
-            "privacy".to_string(),
-            serde_json::to_value(PrivacyRecord {
-                files: vec![FileRecord {
-                    path: ".env".to_string(),
-                    zone: "secrets".to_string(),
-                    attribution: Attribution::Declared,
-                }],
-            })
-            .unwrap(),
-        );
-        LlmRequest::new("model".to_string(), vec![message])
+        LlmRequest::new("model".into(), vec![
+            super::versioned_settings_tests::guarded_context_file(),
+            ChatMessage::new("user".into(), "hello".into()),
+        ])
     }
 
     pub(super) fn model_record(provider: &str) -> BaseModelRecord {
@@ -5598,25 +5514,6 @@ mod tests {
         AppState::from_gcx(gcx).await
     }
 
-    #[tokio::test]
-    async fn privacy_gate_refuses_disallowed_provider_before_build_http() {
-        let app = app_with_privacy_policy(privacy_policy("trusted")).await;
-        let model = model_record("untrusted");
-
-        let result = build_audited_secondary_http(
-            &app.gcx,
-            &request_with_secret(),
-            &model,
-            get_adapter(model.wire_format),
-            &adapter_settings(&model),
-        );
-        let error = match result {
-            Ok(_) => panic!("untrusted provider should be refused"),
-            Err(error) => error,
-        };
-
-        assert!(error.starts_with("Request not sent: user privacy policy"));
-    }
 
     #[tokio::test]
     async fn privacy_gate_allows_provider_through_build_http() {
@@ -5636,35 +5533,6 @@ mod tests {
         assert_eq!(parts.body["model"], model.name);
     }
 
-    #[tokio::test]
-    async fn privacy_gate_rechecks_each_provider_attempt() {
-        let app = app_with_privacy_policy(privacy_policy("fallback")).await;
-        let request = request_with_secret();
-        let denied = model_record("primary");
-        let allowed = model_record("fallback");
-
-        let first = build_audited_secondary_http(
-            &app.gcx,
-            &request,
-            &denied,
-            get_adapter(denied.wire_format),
-            &adapter_settings(&denied),
-        );
-        let second = build_audited_secondary_http(
-            &app.gcx,
-            &request,
-            &allowed,
-            get_adapter(allowed.wire_format),
-            &adapter_settings(&allowed),
-        );
-
-        let first_error = match first {
-            Ok(_) => panic!("primary provider should be refused"),
-            Err(error) => error,
-        };
-        assert!(first_error.starts_with("Request not sent: user privacy policy"));
-        assert_eq!(second.unwrap().body["model"], allowed.name);
-    }
 
     #[cfg(unix)]
     #[tokio::test]

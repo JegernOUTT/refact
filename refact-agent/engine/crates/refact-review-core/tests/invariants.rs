@@ -941,11 +941,6 @@ fn contribution_context_survives_restart_and_retry_without_rewriting_provenance(
         candidate_id: Some(c.id),
         run_id: Some("run".into()),
         applicability: Applicability::NeedsRevalidation,
-        privacy: vec![refact_privacy::FileRecord {
-            path: "file.txt".into(),
-            zone: "private".into(),
-            attribution: refact_privacy::Attribution::Observed,
-        }],
     };
     let contribution = Contribution {
         blocks: vec![],
@@ -1336,7 +1331,6 @@ fn rich_cross_candidate_paths_evidence_and_partial_writes_are_rejected() {
                 candidate_id: Some(c.id.clone()),
                 run_id: None,
                 applicability: Applicability::Historical,
-                privacy: vec![],
             }),
         };
         let thread = Thread {

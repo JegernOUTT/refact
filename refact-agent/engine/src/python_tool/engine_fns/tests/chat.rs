@@ -4,17 +4,6 @@ fn message(role: &str, text: &str) -> ChatMessage {
     ChatMessage::new(role.into(), text.into())
 }
 
-fn zone_record(dir: &tempfile::TempDir, zone: &str) -> refact_privacy::FileRecord {
-    refact_privacy::FileRecord {
-        path: dir
-            .path()
-            .join("project/zone_a.txt")
-            .to_string_lossy()
-            .into_owned(),
-        zone: zone.into(),
-        attribution: refact_privacy::Attribution::Declared,
-    }
-}
 
 #[tokio::test]
 async fn chat_get_reports_parameters_without_pause_commands() {
@@ -48,7 +37,7 @@ async fn chat_get_reports_parameters_without_pause_commands() {
 }
 
 #[tokio::test]
-async fn chat_messages_carry_privacy_records_and_bound_the_range() {
+async fn chat_messages_bound_the_range() {
     let (dir, app, _) = fixture().await;
     {
         let session = session(&app).await;
@@ -56,7 +45,6 @@ async fn chat_messages_carry_privacy_records_and_bound_the_range() {
         s.messages.push(message("user", "hello"));
         let mut tool = message("tool", &"x".repeat(300));
         tool.tool_call_id = "t1".into();
-        crate::privacy::records::attach_record(&mut tool, zone_record(&dir, "zone_secret"));
         s.messages.push(tool);
         s.messages.push(message("assistant", "done"));
     }
@@ -76,29 +64,15 @@ async fn chat_messages_carry_privacy_records_and_bound_the_range() {
     assert_eq!(out[1]["messages"].as_array().unwrap().len(), 1);
     assert!(out[1]["messages"][0].get("content").is_none());
     assert!(out[2].as_str().unwrap().contains("3 messages"), "{out}");
-    let files = m
-        .extra
-        .get("privacy")
-        .map(|p| p["files"].clone())
-        .unwrap_or_default()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        files.iter().any(|f| f["zone"] == "zone_secret"),
-        "{:?}",
-        m.extra
-    );
 }
 
 #[tokio::test]
-async fn chat_messages_without_content_carry_no_records() {
+async fn chat_messages_without_content_still_count_messages() {
     let (dir, app, _) = fixture().await;
     {
         let session = session(&app).await;
         let mut s = session.lock().await;
         let mut tool = message("tool", "secret text");
-        crate::privacy::records::attach_record(&mut tool, zone_record(&dir, "zone_secret"));
         s.messages.push(tool);
     }
     let m = run(
@@ -107,19 +81,6 @@ async fn chat_messages_without_content_carry_no_records() {
     )
     .await;
     assert_eq!(result(&m), 1);
-    let files = m
-        .extra
-        .get("privacy")
-        .map(|p| p["files"].clone())
-        .unwrap_or_default()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !files.iter().any(|f| f["zone"] == "zone_secret"),
-        "{:?}",
-        m.extra
-    );
 }
 
 #[tokio::test]
@@ -133,7 +94,6 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
             json!({"content":"use api_key=sk-abcdefghijklmnopqrstuvwx please"}),
         ));
         let mut delivered = message("user", "agent result");
-        crate::privacy::records::attach_record(&mut delivered, zone_record(&dir, "zone_secret"));
         s.pending_deliveries
             .push_back(refact_chat_api::PendingDelivery::new(
                 vec![delivered],
@@ -155,19 +115,6 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
     assert!(
         !out.to_string().contains("abcdefghijklmnopqrstuvwx"),
         "{out}"
-    );
-    let files = m
-        .extra
-        .get("privacy")
-        .map(|p| p["files"].clone())
-        .unwrap_or_default()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        files.iter().any(|f| f["zone"] == "zone_secret"),
-        "{:?}",
-        m.extra
     );
 }
 

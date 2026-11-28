@@ -127,9 +127,7 @@ pub(super) fn row_from_session(
     } else {
         Some(session.thread.title.clone())
     };
-    let (source_records, provenance_complete) = session
-        .work_provenance
-        .snapshot(session.messages.len(), &crate::file_activity::settings());
+    let provenance_complete = session.work_provenance.matches_message_count(session.messages.len());
     WorkRow {
         key: WorkKey::trajectory(session.chat_id.clone()),
         metadata: WorkMetadata {
@@ -169,7 +167,6 @@ pub(super) fn row_from_session(
         updated_at_ms: now_ms().saturating_sub(session.last_activity.elapsed().as_millis() as u64),
         stale,
         disclosure: Disclosure::Full,
-        source_records,
         provenance_complete,
     }
 }
@@ -226,7 +223,6 @@ fn row_from_agent(agent: &BackgroundAgent, roots: &ProjectRoots) -> WorkRow {
         updated_at_ms: agent.last_update_at.timestamp_millis().max(0) as u64,
         stale: false,
         disclosure: Disclosure::Full,
-        source_records: Vec::new(),
         provenance_complete: false,
     }
 }
@@ -303,7 +299,9 @@ pub(super) async fn build_catalog_for_destination(
 
     let history_span = perf_diagnostics::span(PerfComponent::WorkCatalogHistory, None, None);
     for row in super::history::indexed_rows(app, &roots, &mut degraded, resolve_history).await {
-        rows.insert(row.key.to_string(), row);
+        if !resolve_history || row.provenance_complete {
+            rows.insert(row.key.to_string(), row);
+        }
     }
     history_span.finish(PerfOutcome::Success, None, None, None, None);
     let sources_span = perf_diagnostics::span(PerfComponent::WorkCatalogSources, None, None);
@@ -420,7 +418,6 @@ pub(super) async fn build_catalog_for_destination(
                 updated_at_ms: 0,
                 stale: false,
                 disclosure: Disclosure::Full,
-                source_records: Vec::new(),
                 provenance_complete: false,
             });
     }
@@ -484,12 +481,6 @@ async fn project_agent(
         return None;
     }
     let mut row = row_from_agent(agent, roots);
-    if row.state == WorkStateTag::Queued {
-        if let Some((records, complete)) = app.agent_executions.launch_provenance(&agent.agent_id) {
-            row.source_records = records;
-            row.provenance_complete = complete;
-        }
-    }
     if let Some(child) = child {
         row.root = child.root.clone();
     }
@@ -520,7 +511,6 @@ fn fold_child(agent: &mut WorkRow, child: WorkRow) {
         agent.title = child.title;
     }
     agent.stale |= child.stale;
-    agent.source_records = child.source_records;
     agent.provenance_complete = child.provenance_complete;
 }
 
@@ -743,11 +733,6 @@ mod tests {
             updated_at_ms: 123,
             stale: true,
             disclosure: Disclosure::Full,
-            source_records: vec![refact_privacy::FileRecord {
-                path: "/private/source".into(),
-                zone: "guarded".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }],
             provenance_complete: true,
         }
     }
@@ -965,92 +950,4 @@ mod tests {
         assert!(catalog.find("unknown").is_none());
     }
 
-    #[tokio::test]
-    async fn message_events_maintain_provenance_without_a_subscriber_or_catalog_body_scan() {
-        let project =
-            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.path().into()];
-        let app = AppState::from_gcx(gcx).await;
-        let mut session = ChatSession::new("indexed".into());
-        session.work_project_root = Some(project.path().into());
-        assert_eq!(session.event_tx.receiver_count(), 0);
-        let mut source = crate::call_validation::ChatMessage::new("tool".into(), "source".into());
-        source.message_id = "source".into();
-        source.extra.insert("privacy".into(), serde_json::json!({"files":[{
-            "path": project.path().join("guarded.rs"), "zone":"guarded", "attribution":"declared"
-        }]}));
-        session.add_message(source.clone());
-        let session = Arc::new(tokio::sync::Mutex::new(session));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("indexed".into(), session.clone());
-        for _ in 0..3 {
-            let catalog = build_catalog(&app, None).await.unwrap();
-            let row = catalog.find("indexed").unwrap();
-            assert!(row.provenance_complete);
-            assert_eq!(row.source_records.len(), 1);
-        }
-        {
-            let mut session = session.lock().await;
-            let mut malformed = source.clone();
-            malformed
-                .extra
-                .insert("privacy".into(), serde_json::json!({"files":false}));
-            session.update_message("source", malformed);
-        }
-        assert!(
-            !build_catalog(&app, None)
-                .await
-                .unwrap()
-                .find("indexed")
-                .unwrap()
-                .provenance_complete
-        );
-        session.lock().await.replace_messages(vec![source]);
-        assert!(
-            build_catalog(&app, None)
-                .await
-                .unwrap()
-                .find("indexed")
-                .unwrap()
-                .provenance_complete
-        );
-        session.lock().await.remove_message("source");
-        let catalog = build_catalog(&app, None).await.unwrap();
-        let row = catalog.find("indexed").unwrap();
-        assert!(row.provenance_complete);
-        assert!(row.source_records.is_empty());
-    }
-
-    #[test]
-    fn runner_mirrors_and_restores_refresh_provenance() {
-        let mut source = crate::call_validation::ChatMessage::new("tool".into(), "source".into());
-        source.extra.insert(
-            "privacy".into(),
-            serde_json::json!({"files":[{
-                "path":"/p/guarded.rs", "zone":"guarded", "attribution":"declared"
-            }]}),
-        );
-        let mut session = ChatSession::new_with_trajectory(
-            "restored".into(),
-            vec![source.clone()],
-            Default::default(),
-            "2026-01-01T00:00:00Z".into(),
-            None,
-            vec![],
-            None,
-        );
-        let settings = crate::file_activity::settings();
-        assert_eq!(session.work_provenance.snapshot(1, &settings).0.len(), 1);
-        session.mirror_runner_messages(vec![]);
-        assert_eq!(
-            session.work_provenance.snapshot(0, &settings),
-            (vec![], true)
-        );
-        session.mirror_runner_messages(vec![source]);
-        assert_eq!(session.work_provenance.snapshot(1, &settings).0.len(), 1);
-    }
 }

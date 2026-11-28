@@ -257,11 +257,7 @@ const getThreadMode = ({
   return "agent";
 };
 
-const FLATTENED_EXTRA_KEYS = [
-  "tool_job_result",
-  "delivery",
-  "privacy_shell",
-] as const;
+const FLATTENED_EXTRA_KEYS = ["tool_job_result", "delivery"] as const;
 
 /**
  * Python run metadata (`extra.python`) arrives flattened, but only tool

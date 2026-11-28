@@ -259,7 +259,6 @@ async fn many_rows_shrink_to_total_message_budget_and_supply_a_recoverable_inven
             name: "guarded".into(),
             patterns: vec![dir.path().join("guarded.rs").to_string_lossy().into()],
             send_to: vec!["other".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
         }],
         ..Default::default()
     });
@@ -395,28 +394,10 @@ async fn model_policy_changes_force_recheck_inside_debounce_and_never_disclose_d
             name: "guarded".into(),
             patterns: vec![path.to_string_lossy().into()],
             send_to: vec!["trusted".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
         }],
         ..Default::default()
     });
-    let peer = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get("capsule-peer")
-        .cloned()
-        .unwrap();
-    let mut source = ChatMessage::new("tool".into(), "source".into());
-    crate::privacy::records::merge_records(
-        &mut source,
-        [refact_privacy::FileRecord {
-            path: path.to_string_lossy().into(),
-            zone: "guarded".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        }],
-    );
-    peer.lock().await.add_message(source);
+    crate::file_activity::record_read(Some("capsule-peer"), &path, "source", 1, 1, 1, None);
     let mut state = CapsuleState::default();
     let first = prepare_work_context(&app, &mut state, "capsule-caller", "trusted/model")
         .await
@@ -431,9 +412,6 @@ async fn model_policy_changes_force_recheck_inside_debounce_and_never_disclose_d
         .content_text_only()
         .contains("Permitted peer"));
     assert!(!second.content.content_text_only().contains("guarded"));
-    assert!(crate::privacy::records::records_to_carry(&[second])
-        .unwrap()
-        .is_empty());
     assert!(
         prepare_work_context(&app, &mut state, "capsule-caller", "other/model")
             .await
@@ -466,7 +444,6 @@ async fn policy_revocation_after_blocking_projection_prevents_returned_metadata(
             name: "guarded".into(),
             patterns: vec![path.to_string_lossy().into()],
             send_to: vec!["other".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
         }],
         ..Default::default()
     });
@@ -510,17 +487,9 @@ async fn benchmark_provenance_rich_capsule_omission_inventory() {
                 "Synthetic inventory work {index} — {}",
                 "details ".repeat(5)
             );
-            let mut records_message =
-                ChatMessage::new("tool".into(), "synthetic declared files".into());
-            crate::privacy::records::merge_records(
-                &mut records_message,
-                files.iter().map(|path| refact_privacy::FileRecord {
-                    path: path.to_string_lossy().into_owned(),
-                    zone: "normal".into(),
-                    attribution: refact_privacy::Attribution::Declared,
-                }),
-            );
-            peer.add_message(records_message);
+            for path in &files {
+                crate::file_activity::record_read(Some(&id), path, "source", 1, 1, 1, None);
+            }
             app.chat
                 .sessions
                 .write()
@@ -567,12 +536,8 @@ async fn benchmark_provenance_rich_capsule_omission_inventory() {
         .await
         .expect("inventory cursor should recover inventory");
         let inventory_elapsed = inventory_start.elapsed();
-        assert!(
-            page.source_records.len() >= 10,
-            "provenance must be real before counting benchmark valid"
-        );
         assert_eq!(page.total, count + 2);
-        eprintln!("capsule synthetic rows={count} records={} capsule_stage_ms={} inventory_stage_ms={} inventory_page_rows={}", page.source_records.len(), elapsed.as_millis(), inventory_elapsed.as_millis(), page.rows.len());
+        eprintln!("capsule synthetic rows={count} capsule_stage_ms={} inventory_stage_ms={} inventory_page_rows={}", elapsed.as_millis(), inventory_elapsed.as_millis(), page.rows.len());
     }
 }
 

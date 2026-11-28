@@ -7,71 +7,6 @@ use std::sync::Arc;
 use serial_test::serial;
 use tokio::sync::Mutex;
 
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn provenance_budget_paginates_complete_rows_without_skipping_or_splicing() {
-    let (app, dir, caller) = fixture().await;
-    app.chat.sessions.write().await.remove("c");
-    for id in ["a", "b"] {
-        let records = (0..700).map(|n| refact_privacy::FileRecord {
-            path: dir
-                .path()
-                .join(format!("{id}-{n}.rs"))
-                .to_string_lossy()
-                .into_owned(),
-            zone: "normal".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        });
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-        crate::privacy::records::merge_records(&mut message, records);
-        app.chat
-            .sessions
-            .read()
-            .await
-            .get(id)
-            .unwrap()
-            .lock()
-            .await
-            .add_message(message);
-    }
-    let request = WorkOverviewRequest {
-        rows: Some(2),
-        ..Default::default()
-    };
-    let first = overview(&app, &caller, request.clone()).await.unwrap();
-    assert_eq!(first.total, 2);
-    assert_eq!(
-        first.returned, 1,
-        "complete provenance union must determine page end"
-    );
-    let mut message = crate::call_validation::ChatMessage::default();
-    attach_provenance(&app, &mut message, &first, None).unwrap();
-    let privacy: refact_privacy::PrivacyRecord =
-        serde_json::from_value(message.extra["privacy"].clone()).unwrap();
-    assert!(first.rows[0]
-        .source_records
-        .iter()
-        .all(|record| privacy.files.contains(record)));
-    let continuation = WorkOverviewRequest {
-        cursor: first.next_cursor.clone(),
-        ..request.clone()
-    };
-    let second = overview(&app, &caller, continuation.clone()).await.unwrap();
-    assert_eq!(second.returned, 1);
-    assert_eq!(second.snapshot_id, first.snapshot_id);
-    assert_eq!(second.seq, first.seq);
-    assert_ne!(second.rows[0].key, first.rows[0].key);
-    assert!(second.next_cursor.is_none());
-    let retry = overview(&app, &caller, request).await.unwrap();
-    assert_eq!(retry.rows, first.rows);
-    assert_eq!(retry.next_cursor, first.next_cursor);
-    let mut changed = caller;
-    changed.model.as_mut().unwrap().id = "other/model".into();
-    let error = overview(&app, &changed, continuation).await.unwrap_err();
-    assert_eq!(error.code, "invalid_cursor");
-    assert!(!error.to_string().contains(dir.path().to_str().unwrap()));
-}
-
 async fn fixture() -> (AppState, tempfile::TempDir, WorkCaller) {
     let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
     let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
@@ -102,211 +37,6 @@ async fn fixture() -> (AppState, tempfile::TempDir, WorkCaller) {
             .insert(id.into(), Arc::new(Mutex::new(session)));
     }
     (app, dir, caller)
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn provenance_budget_single_detail_overflow_is_truncated_with_counts() {
-    let (app, dir, caller) = fixture().await;
-    let mut message = crate::call_validation::ChatMessage::default();
-    let total = PROVENANCE_RECORD_CAP + 100;
-    crate::privacy::records::merge_records(
-        &mut message,
-        (0..total).map(|n| refact_privacy::FileRecord {
-            path: dir
-                .path()
-                .join(format!("detail-{n}.rs"))
-                .to_string_lossy()
-                .into_owned(),
-            zone: "normal".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        }),
-    );
-    app.chat
-        .sessions
-        .read()
-        .await
-        .get("a")
-        .unwrap()
-        .lock()
-        .await
-        .add_message(message);
-    let inspection = inspect(
-        &app,
-        &caller,
-        InspectRequest {
-            selector: InspectSelector::Work {
-                work_id: "a".into(),
-            },
-            cursor: None,
-            limit: Some(1),
-        },
-    )
-    .await
-    .unwrap();
-    let page = &inspection.page;
-    assert!(page.provenance_truncated);
-    assert!(page.omitted_provenance_records >= 100);
-    assert!(page.omitted_provenance_bytes > 0);
-    assert_eq!(page.source_records.len(), PROVENANCE_RECORD_CAP);
-    let rendered = serde_json::to_value(&inspection).unwrap();
-    assert_eq!(rendered["provenance_truncated"], true);
-    assert_eq!(
-        rendered["omitted_provenance_records"],
-        page.omitted_provenance_records
-    );
-    assert!(rendered["omitted_provenance_bytes"].as_u64().unwrap() > 0);
-    let mut attached = crate::call_validation::ChatMessage::default();
-    attach_provenance(&app, &mut attached, page, inspection.row.as_ref()).unwrap();
-    assert_eq!(
-        attached.extra["privacy"]["files"].as_array().unwrap().len(),
-        PROVENANCE_RECORD_CAP
-    );
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn provenance_budget_within_caps_reports_no_truncation() {
-    let (app, _dir, caller) = fixture().await;
-    let page = overview(&app, &caller, WorkOverviewRequest::default())
-        .await
-        .unwrap();
-    assert!(!page.provenance_truncated);
-    assert_eq!(page.omitted_provenance_records, 0);
-    assert_eq!(page.omitted_provenance_bytes, 0);
-    let rendered = serde_json::to_value(&page).unwrap();
-    assert!(rendered.get("provenance_truncated").is_none());
-    assert!(rendered.get("omitted_provenance_records").is_none());
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn provenance_budget_attachment_exact_count_bytes_and_duplicate_boundaries() {
-    let (app, _dir, caller) = fixture().await;
-    let mut page = overview(&app, &caller, WorkOverviewRequest::default())
-        .await
-        .unwrap();
-    page.rows.clear();
-    page.roots.clear();
-    let record = |path: String| refact_privacy::FileRecord {
-        path,
-        zone: "normal".into(),
-        attribution: refact_privacy::Attribution::Declared,
-    };
-    let attached = |page: &WorkOverview| {
-        let mut message = crate::call_validation::ChatMessage::default();
-        attach_provenance(&app, &mut message, page, None).unwrap();
-        message
-            .extra
-            .get("privacy")
-            .map_or(0, |privacy| privacy["files"].as_array().unwrap().len())
-    };
-    page.source_records = (0..PROVENANCE_RECORD_CAP)
-        .map(|n| record(format!("file-{n}.rs")))
-        .collect();
-    assert_eq!(attached(&page), PROVENANCE_RECORD_CAP);
-    page.source_records.extend(page.source_records.clone());
-    assert_eq!(attached(&page), PROVENANCE_RECORD_CAP);
-    page.source_records.push(record("one-too-many.rs".into()));
-    assert_eq!(attached(&page), PROVENANCE_RECORD_CAP);
-    let guarded = refact_privacy::FileRecord {
-        path: "guarded.rs".into(),
-        zone: "secret".into(),
-        attribution: refact_privacy::Attribution::Declared,
-    };
-    page.source_records.push(guarded);
-    assert_eq!(
-        attached(&page),
-        PROVENANCE_RECORD_CAP + 1,
-        "restricted-zone records are never dropped"
-    );
-    let cap = PROVENANCE_BYTE_CAP;
-    let overhead = serde_json::to_vec(&vec![record(String::new())])
-        .unwrap()
-        .len();
-    for delta in [-1isize, 0, 1] {
-        page.source_records = vec![record(
-            "x".repeat((cap - overhead).checked_add_signed(delta).unwrap()),
-        )];
-        assert_eq!(
-            serde_json::to_vec(&page.source_records).unwrap().len(),
-            cap.checked_add_signed(delta).unwrap()
-        );
-        assert_eq!(attached(&page), usize::from(delta <= 0));
-    }
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn provenance_budget_inventory_roots_and_fixed_guards_are_complete() {
-    let (app, _dir, caller) = fixture().await;
-    let seed = overview(&app, &caller, WorkOverviewRequest::default())
-        .await
-        .unwrap();
-    let mut first = seed.roots[0].clone();
-    first.id = "inventory-a".into();
-    first.path = Some(format!("/{}", "a".repeat(140_000)));
-    first.source_path = Some("/source-a".into());
-    let mut second = first.clone();
-    second.id = "inventory-b".into();
-    second.path = Some(format!("/{}", "b".repeat(140_000)));
-    second.source_path = Some("/source-b".into());
-    let snapshot = WorkSnapshot {
-        roots: vec![first.clone(), second.clone()],
-        ..Default::default()
-    };
-    let views = super::paging::WorkViews::default();
-    let binding = super::paging::ViewBinding {
-        project: "p".into(),
-        principal: "caller".into(),
-        disclosure: "policy".into(),
-        filter: "inventory".into(),
-    };
-    let settings = crate::file_activity::settings();
-    let page = views
-        .frozen_page_select(
-            binding.clone(),
-            snapshot.clone(),
-            2,
-            None,
-            &settings,
-            1,
-            |_| Ok(()),
-            |saved, start, end| budget_page(&app, saved, start, end).map(|result| result.end),
-        )
-        .unwrap();
-    assert_eq!(page.snapshot.roots, vec![first]);
-    assert_eq!(page.window.end, 1);
-    let next = views
-        .frozen_page_select(
-            binding,
-            snapshot,
-            2,
-            page.window.next_cursor.as_deref(),
-            &settings,
-            2,
-            |_| Ok(()),
-            |saved, start, end| budget_page(&app, saved, start, end).map(|result| result.end),
-        )
-        .unwrap();
-    assert_eq!(next.snapshot.roots, vec![second]);
-    assert!(next.window.next_cursor.is_none());
-    let mut oversized = seed.rows[0].clone();
-    oversized.source_records = (0..PROVENANCE_RECORD_CAP + 8)
-        .map(|n| refact_privacy::FileRecord {
-            path: format!("guard-{n}"),
-            zone: "normal".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        })
-        .collect();
-    let guarded = WorkSnapshot {
-        guard_rows: vec![oversized],
-        ..Default::default()
-    };
-    let selected = budget_page(&app, &guarded, 0, 0).unwrap();
-    assert_eq!(selected.records.len(), PROVENANCE_RECORD_CAP);
-    assert!(selected.omitted_records >= 8);
-    assert!(selected.omitted_bytes > 0);
 }
 
 /// Register one worktree against the fixture project exactly as the worktree
@@ -520,7 +250,7 @@ async fn ordinary_activity_preserves_immutable_page_rows_and_fresh_view_advances
 #[serial(runtime_settings)]
 #[tokio::test]
 async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
-    use refact_privacy::{PrivacyPolicy, Zone, ShellBehavior, Attribution, FileRecord};
+    use refact_privacy::{PrivacyPolicy, Zone};
     let (app, dir, caller) = fixture().await;
     let secret = dir.path().join("secret");
     std::fs::write(&secret, "private").unwrap();
@@ -529,22 +259,11 @@ async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
             name: "secret".into(),
             patterns: vec![secret.to_string_lossy().into()],
             send_to: vec!["other".into()],
-            on_shell_read: ShellBehavior::Withhold,
         }],
         ..Default::default()
     });
     let private = app.chat.sessions.read().await.get("b").cloned().unwrap();
-    let mut message =
-        crate::call_validation::ChatMessage::new("user".into(), "private content".into());
-    crate::privacy::records::merge_records(
-        &mut message,
-        [FileRecord {
-            path: secret.to_string_lossy().into(),
-            zone: "secret".into(),
-            attribution: Attribution::Declared,
-        }],
-    );
-    private.lock().await.add_message(message);
+    crate::file_activity::record_read(Some("b"), &secret, "private", 1, 1, 1, None);
     let first = overview(
         &app,
         &caller,
@@ -614,7 +333,7 @@ async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
     assert_eq!(files.code, absent.code);
     assert!(!serde_json::to_string(&files).unwrap().contains("secret"));
 
-    for id in ["a", "c"] {
+    for id in ["a", "c", "d"] {
         app.chat.sessions.write().await.remove(id);
         let id = format!("discovery-cap-visible-{id}");
         let mut session = ChatSession::new(id.clone());
@@ -690,6 +409,7 @@ async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
         assert!(!before.to_string().contains(private));
         assert!(!operator_error.to_string().contains(private));
     }
+    app.chat.sessions.write().await.remove("discovery-cap-visible-d");
     assert_eq!(
         overview(&app, &operator, request.clone())
             .await
@@ -700,81 +420,6 @@ async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
     let filtered_without_denied = overview(&app, &caller, filtered_request).await.unwrap();
     assert_eq!(filtered_without_denied.total, filtered.total);
     assert_eq!(filtered_without_denied.rows, filtered.rows);
-}
-
-#[cfg(unix)]
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn frozen_source_paths_reuse_classification_until_explicit_invalidation() {
-    let (app, dir, caller) = fixture().await;
-    let allowed = dir.path().join("allowed.rs");
-    let denied = dir.path().join("private.rs");
-    let alias = dir.path().join("alias.rs");
-    std::fs::write(&allowed, "public").unwrap();
-    std::fs::write(&denied, "private").unwrap();
-    std::os::unix::fs::symlink(&allowed, &alias).unwrap();
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "private".into(),
-            patterns: vec![denied.to_string_lossy().into_owned()],
-            send_to: vec!["other".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
-        }],
-        ..Default::default()
-    });
-    let mut message = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-    crate::privacy::records::merge_records(
-        &mut message,
-        [refact_privacy::FileRecord {
-            path: alias.to_string_lossy().into_owned(),
-            zone: "normal".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        }],
-    );
-    app.chat
-        .sessions
-        .read()
-        .await
-        .get("b")
-        .cloned()
-        .unwrap()
-        .lock()
-        .await
-        .add_message(message);
-    let request = WorkOverviewRequest {
-        rows: Some(1),
-        ..Default::default()
-    };
-    let first = overview(&app, &caller, request.clone()).await.unwrap();
-    assert_eq!(first.total, 3);
-    std::fs::remove_file(&alias).unwrap();
-    std::os::unix::fs::symlink(&denied, &alias).unwrap();
-    let next_cursor = first.next_cursor.unwrap();
-    let reused = overview(
-        &app,
-        &caller,
-        WorkOverviewRequest {
-            cursor: Some(next_cursor.clone()),
-            ..request.clone()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(reused.total, first.total);
-    assert!(reused.rows.iter().all(|row| row.provenance_complete));
-    crate::privacy::classification_cache::invalidate(&app.gcx);
-    let error = overview(
-        &app,
-        &caller,
-        WorkOverviewRequest {
-            cursor: Some(next_cursor),
-            ..request
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code, "cursor_expired");
-    assert!(!serde_json::to_string(&error).unwrap().contains("alias.rs"));
 }
 
 #[serial(coordination_work_overview)]
@@ -821,83 +466,7 @@ async fn changed_destination_invalidates_cursor_and_policy_failure_is_not_empty_
 
 #[serial(coordination_work_overview)]
 #[tokio::test]
-async fn frozen_pages_revoke_removed_unknown_or_newly_private_sources_without_counts() {
-    for change in ["removed", "unknown", "private", "lost_provenance", "policy"] {
-        let (app, dir, caller) = fixture().await;
-        let secret = dir.path().join("secret.rs");
-        std::fs::write(&secret, "source").unwrap();
-        let session = app.chat.sessions.read().await.get("b").cloned().unwrap();
-        let mut source = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-        source.message_id = "source".into();
-        crate::privacy::records::merge_records(
-            &mut source,
-            [refact_privacy::FileRecord {
-                path: secret.to_string_lossy().into_owned(),
-                zone: "normal".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }],
-        );
-        if change == "lost_provenance" {
-            session.lock().await.add_message(source.clone());
-        }
-        let request = WorkOverviewRequest {
-            rows: Some(1),
-            ..Default::default()
-        };
-        let first = overview(&app, &caller, request.clone()).await.unwrap();
-        match change {
-            "removed" => {
-                app.chat.sessions.write().await.remove("b");
-            }
-            "unknown" => {
-                source
-                    .extra
-                    .insert("privacy".into(), serde_json::json!({"files":false}));
-                session.lock().await.add_message(source);
-            }
-            "lost_provenance" => {
-                session.lock().await.remove_message("source");
-            }
-            _ => {
-                app.gcx.privacy_policy_load.write().unwrap().policy =
-                    Arc::new(refact_privacy::PrivacyPolicy {
-                        zones: vec![refact_privacy::Zone {
-                            name: "secret".into(),
-                            patterns: vec![secret.to_string_lossy().into_owned()],
-                            send_to: vec!["other".into()],
-                            on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                        }],
-                        ..Default::default()
-                    });
-                if change == "private" {
-                    session.lock().await.add_message(source);
-                }
-            }
-        }
-        let error = overview(
-            &app,
-            &caller,
-            WorkOverviewRequest {
-                cursor: first.next_cursor,
-                ..request
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(error.code, "cursor_expired" | "invalid_cursor"),
-            "{change}: {error}"
-        );
-        let json = serde_json::to_string(&error).unwrap();
-        for value in ["title b", "secret.rs", "total", "rows", "source"] {
-            assert!(!json.contains(value), "{change}: {json}");
-        }
-    }
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn inspection_freezes_detail_and_file_matches_and_carries_selected_path_provenance() {
+async fn inspection_freezes_detail_and_file_matches() {
     let (app, dir, caller) = fixture().await;
     let a = app.chat.sessions.read().await.get("a").cloned().unwrap();
     let b = app.chat.sessions.read().await.get("b").cloned().unwrap();
@@ -963,39 +532,13 @@ async fn inspection_freezes_detail_and_file_matches_and_carries_selected_path_pr
     assert_eq!(next.page.total, 2);
     assert!(next.page.snapshot_stale);
     assert_ne!(next.page.rows[0].chat_id.as_deref(), Some("c"));
-    let mut message = crate::call_validation::ChatMessage::new("tool".into(), "files".into());
-    attach_provenance(&app, &mut message, &next.page, None).unwrap();
-    assert!(serde_json::to_string(&message.extra)
-        .unwrap()
-        .contains("read.rs"));
+
 }
 
 #[serial(coordination_work_overview)]
 #[tokio::test]
-async fn board_model_disclosure_carries_writer_provenance_and_denied_counts_stay_hidden() {
-    let (app, dir, caller) = fixture().await;
-    let secret = dir.path().join("secret.rs");
-    tokio::fs::write(&secret, "source").await.unwrap();
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "guarded".into(),
-            patterns: vec![secret.to_string_lossy().into()],
-            send_to: vec!["trusted".into()],
-            on_shell_read: refact_privacy::ShellBehavior::Withhold,
-        }],
-        ..Default::default()
-    });
-    let writer = app.chat.sessions.read().await.get("a").cloned().unwrap();
-    let mut message = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-    crate::privacy::records::merge_records(
-        &mut message,
-        [refact_privacy::FileRecord {
-            path: secret.to_string_lossy().into(),
-            zone: "guarded".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        }],
-    );
-    writer.lock().await.add_message(message);
+async fn board_model_disclosure_preserves_tracked_writer_updates() {
+    let (app, _dir, caller) = fixture().await;
     let task = crate::tasks::storage::create_task(app.gcx.clone(), "Task")
         .await
         .unwrap();
@@ -1016,10 +559,6 @@ async fn board_model_disclosure_carries_writer_provenance_and_denied_counts_stay
         .find(|row| row.chat_id.as_deref() == Some("agent-a"))
         .unwrap();
     assert!(row.provenance_complete);
-    assert!(row
-        .source_records
-        .iter()
-        .any(|record| record.zone == "guarded"));
     let child = format!("board-provenance-{}", uuid::Uuid::new_v4());
     crate::tasks::admission::reserve(&app, &child, "project", "root", 0)
         .await
@@ -1061,16 +600,6 @@ async fn board_model_disclosure_carries_writer_provenance_and_denied_counts_stay
     .unwrap();
     assert!(continued.provenance_complete);
     assert_eq!(continued.state, WorkStateTag::Completed);
-    let mut incompatible = caller;
-    incompatible.model.as_mut().unwrap().id = "other/model".into();
-    let hidden = overview(&app, &incompatible, WorkOverviewRequest::default())
-        .await
-        .unwrap();
-    assert_eq!(hidden.total, 2);
-    assert!(!serde_json::to_string(&hidden)
-        .unwrap()
-        .contains("Board title"));
-    assert_eq!(hidden.withheld_rows, 0);
 }
 
 #[serial(coordination_work_overview)]
@@ -1138,82 +667,9 @@ async fn inspection_keeps_operator_degradation_but_models_cannot_probe_hidden_so
 
 #[serial(coordination_work_overview)]
 #[tokio::test]
-async fn missing_or_timed_out_board_writer_never_changes_persisted_board() {
-    let (app, dir, _caller) = fixture().await;
-    let task = crate::tasks::storage::create_task(app.gcx.clone(), "Task")
-        .await
-        .unwrap();
-    let path = dir
-        .path()
-        .join(".refact/tasks")
-        .join(&task.id)
-        .join("board.yaml");
-    let before = tokio::fs::read(&path).await.unwrap();
-    let attempted = super::board_rows::tests::board();
-    let error = crate::file_activity::TOOL_ACTOR
-        .scope(
-            "missing".into(),
-            crate::tasks::storage::save_board_checked(app.gcx.clone(), &task.id, 0, &attempted),
-        )
-        .await
-        .unwrap_err();
-    assert!(error.message().contains("writer session unavailable"));
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
-    let writer = app.chat.sessions.read().await.get("a").cloned().unwrap();
-    let held = writer.lock().await;
-    tokio::time::pause();
-    let mut write = Box::pin(crate::file_activity::TOOL_ACTOR.scope(
-        "a".into(),
-        crate::tasks::storage::save_board_checked(app.gcx.clone(), &task.id, 0, &attempted),
-    ));
-    assert!(matches!(
-        futures::poll!(write.as_mut()),
-        std::task::Poll::Pending
-    ));
-    tokio::time::advance(std::time::Duration::from_secs(
-        crate::file_activity::settings().lock_timeout_secs + 1,
-    ))
-    .await;
-    assert!(write
-        .await
-        .unwrap_err()
-        .message()
-        .contains("temporarily unavailable"));
-    tokio::time::resume();
-    drop(held);
-    assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn direct_inventory_cursor_uses_frozen_order_budget_and_revalidates_records() {
-    let (app, dir, caller) = fixture().await;
+async fn direct_inventory_cursor_uses_frozen_order_and_revalidates_scope() {
+    let (app, _dir, caller) = fixture().await;
     app.chat.sessions.write().await.remove("c");
-    for id in ["a", "b"] {
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-        message.message_id = "source".into();
-        crate::privacy::records::merge_records(
-            &mut message,
-            (0..700).map(|n| refact_privacy::FileRecord {
-                path: dir
-                    .path()
-                    .join(format!("{id}-{n}.rs"))
-                    .to_string_lossy()
-                    .into_owned(),
-                zone: "normal".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }),
-        );
-        app.chat
-            .sessions
-            .read()
-            .await
-            .get(id)
-            .unwrap()
-            .lock()
-            .await
-            .add_message(message);
-    }
     let privacy = crate::privacy::classification_cache::privacy_key(&app.gcx).unwrap();
     let (catalog, disclosure) = visible_projection(&app, &caller).await.unwrap();
     let token = inventory_cursor_from_projection(&app, &caller, catalog, &disclosure, &privacy)
@@ -1233,32 +689,12 @@ async fn direct_inventory_cursor_uses_frozen_order_budget_and_revalidates_record
     .unwrap();
     let ordinary = overview(&app, &caller, request.clone()).await.unwrap();
     assert_eq!(direct.rows, ordinary.rows);
-    assert_eq!(direct.returned, 1);
+    assert_eq!(direct.returned, 2);
     assert_eq!(direct.total, 2);
     assert_eq!(direct.next_cursor, ordinary.next_cursor);
-    let next = overview(
-        &app,
-        &caller,
-        WorkOverviewRequest {
-            cursor: direct.next_cursor.clone(),
-            ..request.clone()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(next.returned, 1);
-    assert_ne!(direct.rows[0].key, next.rows[0].key);
-    assert!(next.next_cursor.is_none());
-    let id = next.rows[0].chat_id.as_ref().unwrap();
-    app.chat
-        .sessions
-        .read()
-        .await
-        .get(id)
-        .unwrap()
-        .lock()
-        .await
-        .remove_message("source");
+    assert!(direct.next_cursor.is_none());
+    let id = direct.rows[0].chat_id.as_ref().unwrap();
+    app.chat.sessions.write().await.remove(id);
     let error = overview(
         &app,
         &caller,
@@ -1291,57 +727,4 @@ async fn direct_inventory_cursor_refuses_changed_projection_privacy_receipt() {
         .unwrap_err();
     assert_eq!(error.code, "policy_unavailable");
     assert_eq!(app.work_views.page_selections(), 0);
-}
-
-#[serial(coordination_work_overview)]
-#[tokio::test]
-async fn direct_inventory_cursor_rechecks_absolute_and_relative_carried_paths() {
-    for relative in [false, true] {
-        let (app, dir, caller) = fixture().await;
-        let secret = dir.path().join("private.rs");
-        std::fs::write(&secret, "private").unwrap();
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            Arc::new(refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "private".into(),
-                    patterns: vec![secret.to_string_lossy().into_owned()],
-                    send_to: vec!["other".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            });
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), "source".into());
-        crate::privacy::records::merge_records(
-            &mut message,
-            [refact_privacy::FileRecord {
-                path: if relative {
-                    "private.rs".into()
-                } else {
-                    secret.to_string_lossy().into_owned()
-                },
-                zone: "normal".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }],
-        );
-        app.chat
-            .sessions
-            .read()
-            .await
-            .get("b")
-            .unwrap()
-            .lock()
-            .await
-            .add_message(message);
-        let privacy = crate::privacy::classification_cache::privacy_key(&app.gcx).unwrap();
-        let (catalog, disclosure) = visible_projection(&app, &caller).await.unwrap();
-        assert_eq!(catalog.find("b").is_some(), relative);
-        let result =
-            inventory_cursor_from_projection(&app, &caller, catalog, &disclosure, &privacy).await;
-        if relative {
-            assert_eq!(result.unwrap_err().code, "cursor_expired");
-        } else {
-            result.unwrap();
-        }
-        assert_eq!(app.work_views.page_selections(), 0);
-    }
 }

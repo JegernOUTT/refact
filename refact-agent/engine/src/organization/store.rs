@@ -56,7 +56,6 @@ impl Store {
             CREATE TABLE IF NOT EXISTS taxonomy (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, protected INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS active_taxonomy_name ON taxonomy(kind,name_key) WHERE archived=0;
             CREATE TABLE IF NOT EXISTS assignments (item TEXT PRIMARY KEY, body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS provenance (record TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, payload TEXT NOT NULL, response TEXT NOT NULL);")?;
         let project = crate::coordination::roots::project_identity(&canonical);
         conn.execute("INSERT OR IGNORE INTO meta VALUES(1,0,?1)", [&project])?;
@@ -78,21 +77,12 @@ impl Store {
         request: &ApplyRequest,
         authority: Authority,
     ) -> Result<ApplyResponse, Error> {
-        self.apply_with_provenance(request, authority, &[])
-    }
-    pub fn apply_with_provenance(
-        &mut self,
-        request: &ApplyRequest,
-        authority: Authority,
-        records: &[refact_privacy::FileRecord],
-    ) -> Result<ApplyResponse, Error> {
-        self.apply_guarded(request, authority, records, || Ok(()))
+        self.apply_guarded(request, authority, || Ok(()))
     }
     pub fn apply_guarded(
         &mut self,
         request: &ApplyRequest,
         authority: Authority,
-        records: &[refact_privacy::FileRecord],
         before_commit: impl FnOnce() -> Result<(), Error>,
     ) -> Result<ApplyResponse, Error> {
         if request.operations.len() > 100
@@ -127,7 +117,6 @@ impl Store {
             return Err(Error::conflict("organization revision changed"));
         }
         let results = apply_ops(&tx, &request.operations, authority)?;
-        merge_provenance(&tx, records)?;
         let revision = current
             .checked_add(1)
             .filter(|r| *r <= i64::MAX as u64)
@@ -204,27 +193,6 @@ impl Store {
             next_cursor,
         })
     }
-}
-pub fn merge_provenance(
-    conn: &Connection,
-    records: &[refact_privacy::FileRecord],
-) -> Result<(), Error> {
-    for record in records {
-        conn.execute(
-            "INSERT OR IGNORE INTO provenance VALUES(?1)",
-            [serde_json::to_string(record)?],
-        )?;
-    }
-    Ok(())
-}
-pub fn provenance(conn: &Connection) -> Result<Vec<refact_privacy::FileRecord>, Error> {
-    let mut stmt = conn.prepare("SELECT record FROM provenance ORDER BY record")?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.iter()
-        .map(|r| serde_json::from_str(r).map_err(Into::into))
-        .collect()
 }
 pub fn revision(conn: &Connection) -> Result<u64, Error> {
     Ok(conn.query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get(0))?)

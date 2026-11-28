@@ -80,14 +80,12 @@ pub fn render(context_id: &str, ticket: Ticket) -> ChatMessage {
             "captured_at": ticket.captured_at,
         }),
     );
-    crate::privacy::records::merge_records(&mut message, ticket.records);
     message
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use refact_privacy::{Attribution, FileRecord};
 
     fn staged(chat: &str, text: &str) -> String {
         context::store()
@@ -101,11 +99,6 @@ mod tests {
                     label: "../../etc/passwd".into(),
                     text: text.into(),
                     captured_at: "now".into(),
-                    records: vec![FileRecord {
-                        path: "/repo/.env".into(),
-                        zone: "sensitive".into(),
-                        attribution: Attribution::Declared,
-                    }],
                 },
                 Instant::now(),
             )
@@ -120,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn admitted_ticket_yields_provenance_carrying_message_once() {
+    fn admitted_ticket_yields_message_once() {
         let chat = Uuid::new_v4().to_string();
         let id = staged(&chat, "row: SECRET=1");
         let req = request("req-a", vec![id.clone()]);
@@ -132,9 +125,6 @@ mod tests {
 
         let messages = messages_for(&chat, "req-a", &[id.clone()]).unwrap();
         assert_eq!(messages.len(), 1);
-        let records = refact_privacy::records_from_messages(&messages).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].1.path, "/repo/.env");
         let ChatContent::ContextFiles(files) = &messages[0].content else {
             panic!("context file expected")
         };

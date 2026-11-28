@@ -3,9 +3,8 @@ use tokenizers::Tokenizer;
 
 pub use refact_postprocessing::pp_tool_results::ToolBudget;
 use refact_core::chat_types::{ChatContent, ChatMessage, ContextFile, PostprocessSettings};
-use refact_privacy::PrivacyRecord;
 use refact_chat_api::{
-    attach_tool_enrichment, redact_tool_enrichment, ToolEnrichment, ToolEnrichmentKind,
+    attach_tool_enrichment, ToolEnrichment, ToolEnrichmentKind,
     ToolEnrichmentProvenance, ToolEnrichmentReference, ToolEnrichmentReferenceDetails,
 };
 
@@ -35,7 +34,7 @@ pub async fn postprocess_tool_results(
         .scope(
             snapshots.clone(),
             refact_postprocessing::pp_tool_results::postprocess_tool_results(
-                Arc::new(GcxPPContext(gcx.clone())),
+                Arc::new(GcxPPContext(gcx)),
                 tokenizer,
                 tool_messages,
                 context_files,
@@ -46,13 +45,6 @@ pub async fn postprocess_tool_results(
             ),
         )
         .await;
-    let outcome = match crate::privacy::records::attach_declared_output_files(&gcx, &mut messages) {
-        Ok(()) => PerfOutcome::Success,
-        Err(error) => {
-            tracing::error!("failed to attach file privacy records: {error}");
-            PerfOutcome::Failure
-        }
-    };
     enrich_tool_messages(&mut messages);
     if let Some(actor) = crate::file_activity::current_actor() {
         let snapshots = snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,17 +67,13 @@ pub async fn postprocess_tool_results(
             }
         }
     }
-    span.finish_tool(outcome, 1, item_count, None);
+    span.finish_tool(PerfOutcome::Success, 1, item_count, None);
     messages
 }
 
 fn enrich_tool_messages(messages: &mut [ChatMessage]) {
     for message in messages {
         if message.role != "tool" && message.role != "context_file" && message.role != "diff" {
-            continue;
-        }
-        if tool_result_is_privacy_restricted(message) {
-            redact_tool_enrichment(message);
             continue;
         }
         let references = native_references(message);
@@ -99,20 +87,6 @@ fn enrich_tool_messages(messages: &mut [ChatMessage]) {
                 ..Default::default()
             },
         );
-    }
-}
-
-fn tool_result_is_privacy_restricted(message: &ChatMessage) -> bool {
-    if message.extra.contains_key("privacy_shell")
-        || message.extra.contains_key("privacy_observation")
-    {
-        return true;
-    }
-    match message.extra.get("privacy") {
-        Some(value) => serde_json::from_value::<PrivacyRecord>(value.clone())
-            .map(|privacy| privacy.files.iter().any(|file| file.zone != "normal"))
-            .unwrap_or(true),
-        None => false,
     }
 }
 
@@ -446,35 +420,6 @@ fn reference(kind: ToolEnrichmentKind, target: &str) -> ToolEnrichmentReference 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn restricted_privacy_records_remove_existing_structured_metadata() {
-        let mut message = ChatMessage::new("tool".to_string(), "raw result".to_string());
-        message.extra.insert(
-            "privacy".to_string(),
-            serde_json::json!({
-                "files": [{
-                    "path": ".env",
-                    "zone": "secrets",
-                    "attribution": "declared"
-                }]
-            }),
-        );
-        attach_tool_enrichment(
-            &mut message,
-            ToolEnrichment {
-                references: vec![reference(ToolEnrichmentKind::Path, "src/lib.rs")],
-                ..Default::default()
-            },
-        );
-
-        enrich_tool_messages(std::slice::from_mut(&mut message));
-
-        let enrichment = refact_chat_api::tool_enrichment_from_extra(&message.extra).unwrap();
-        assert!(enrichment.references.is_empty());
-        assert!(enrichment.privacy.restricted);
-        assert_eq!(message.content.content_text_only(), "raw result");
-    }
 
     #[test]
     fn native_web_metadata_keeps_redirect_status_and_strips_url_secrets() {

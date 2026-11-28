@@ -499,18 +499,6 @@ fn respond_preview<'a>(
                 true,
             ),
         };
-        if action == "accept" && content.is_some() {
-            super::knowledge::egress(
-                ctx,
-                refact_privacy::Destination {
-                    id: refact_privacy::DestinationId(info.server_name.clone()),
-                    kind: refact_privacy::DestinationKind::Mcp,
-                    display_name: info.server_name.clone(),
-                },
-                "the answer",
-            )
-            .await?;
-        }
         let keys = content
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))

@@ -426,20 +426,6 @@ pub(crate) fn unmask_rewrite(rewritten: &mut Value, sent: &Value, original: &Val
     }
 }
 
-/// Privacy records a preview added to the run (P1): taken out of the run's taint so that they
-/// travel once, with this call's records, whatever happens to the call afterwards.
-fn taint_since(
-    run: &std::sync::Mutex<crate::python_tool::llm::RunPrivacy>,
-    start: usize,
-) -> Vec<Value> {
-    let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
-    if run.taint.len() > start {
-        run.taint.split_off(start)
-    } else {
-        Vec::new()
-    }
-}
-
 /// Functions whose approval card shows message text of another chat (P2): the call summary, the
 /// call file and the stored change items keep their labels, counts and flags, never that text.
 fn card_shows_other_chat_text(name: &str) -> bool {
@@ -542,7 +528,6 @@ impl NestedDispatcher {
         };
         c.sink.call_started(&record);
         let mut log = json!({"seq":seq,"call_id":record.call_id,"tool":record.tool,"kwargs":stored_kwargs(&name, &args)});
-        let mut privacy = Vec::new();
         let awaiting = std::sync::atomic::AtomicBool::new(false);
         let handler_started = std::sync::atomic::AtomicBool::new(false);
         let outcome = {
@@ -552,7 +537,6 @@ impl NestedDispatcher {
                 too_large.as_deref(),
                 &mut record,
                 &mut log,
-                &mut privacy,
                 &awaiting,
                 &handler_started,
             );
@@ -615,13 +599,6 @@ impl NestedDispatcher {
                 )
             }
         };
-        if !privacy.is_empty() {
-            c.run_privacy
-                .lock()
-                .unwrap()
-                .taint
-                .extend(privacy.iter().cloned());
-        }
         record.duration_ms = Some(start.elapsed().as_millis().min(u64::MAX as u128) as u64);
         log["record"] = json!(record);
         let dir = c.run_dir.join("calls");
@@ -641,7 +618,6 @@ impl NestedDispatcher {
         NestedOutcome {
             result,
             record,
-            privacy,
             images: Vec::new(),
             stop_run,
         }
@@ -655,7 +631,6 @@ impl NestedDispatcher {
         too_large: Option<&str>,
         record: &mut PythonCallRecord,
         log: &mut Value,
-        privacy: &mut Vec<Value>,
         awaiting: &std::sync::atomic::AtomicBool,
         handler_started: &std::sync::atomic::AtomicBool,
     ) -> Result<Value, Raise> {
@@ -749,7 +724,7 @@ impl NestedDispatcher {
                 .await
                 .ok_or_else(|| ("RuntimeError", "python run cancelled".to_string(), true))?;
             let result = self.engine_execute(function, &ctx, &args).await?;
-            return self.finish_read(name, result, record, privacy);
+            return self.finish_read(name, result, record);
         }
         let _exclusive = tokio::select! {
             biased;
@@ -769,9 +744,7 @@ impl NestedDispatcher {
                 }
             },
         };
-        let taint_before = c.run_privacy.lock().unwrap().taint.len();
         let previewed = self.engine_preview(function, &ctx, &args).await;
-        privacy.extend(taint_since(&c.run_privacy, taint_before));
         let mut preview = match previewed {
             Ok(preview) => preview,
             Err((exc, message, stopped)) => {
@@ -885,7 +858,7 @@ impl NestedDispatcher {
             Ok(output) => output,
             Err(error) => return raise(error),
         };
-        let envelope = self.finish_output(output, record, privacy);
+        let envelope = self.finish_output(output, record);
         let ok = envelope["ok"] == true;
         Ok(fit_for_script(
             name,
@@ -900,13 +873,12 @@ impl NestedDispatcher {
         name: &str,
         result: Result<super::EngineOutput, EngineError>,
         record: &mut PythonCallRecord,
-        privacy: &mut Vec<Value>,
     ) -> Result<Value, Raise> {
         let output = match result {
             Ok(output) => output,
             Err(error) => return raise(error),
         };
-        let envelope = self.finish_output(output, record, privacy);
+        let envelope = self.finish_output(output, record);
         Ok(fit_for_script(
             name,
             envelope,
@@ -919,7 +891,6 @@ impl NestedDispatcher {
         &self,
         mut output: super::EngineOutput,
         record: &mut PythonCallRecord,
-        privacy: &mut Vec<Value>,
     ) -> Value {
         super::mask::scrub(&mut output.data);
         let text = super::mask::scrub_text(&output.text);
@@ -930,7 +901,6 @@ impl NestedDispatcher {
         if record.summary.is_empty() {
             record.summary = summary_preview(error.as_deref().unwrap_or(&text));
         }
-        privacy.extend(output.privacy);
         json!({"ok":error.is_none(),"data":output.data,"text":text,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":error,"truncated":false})
     }
 
@@ -1000,7 +970,6 @@ impl NestedDispatcher {
             project_root,
             settings,
             llm: c.llm.clone(),
-            run_privacy: c.run_privacy.clone(),
             nested: super::NestedCalls {
                 used: self.charged_calls(),
                 limit: c.max_nested_calls,

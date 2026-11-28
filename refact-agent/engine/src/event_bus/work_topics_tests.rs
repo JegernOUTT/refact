@@ -144,7 +144,6 @@ impl Fixture {
                     name: "guarded".into(),
                     patterns: vec![path.to_string_lossy().into_owned()],
                     send_to: vec!["trusted".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
                 }],
                 ..Default::default()
             });

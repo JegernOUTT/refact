@@ -162,14 +162,6 @@ impl Fixture {
     }
 }
 
-fn paths(message: &ChatMessage) -> Vec<String> {
-    crate::privacy::records::records_to_carry(std::slice::from_ref(message))
-        .unwrap()
-        .into_iter()
-        .map(|record| record.path)
-        .collect()
-}
-
 #[tokio::test]
 async fn reading_before_a_review_exists_reports_the_state_instead_of_failing() {
     let f = Fixture::new().await;
@@ -301,19 +293,13 @@ async fn pages_get_versions_history_and_anchored_inserts_from_tags_alone() {
 #[tokio::test]
 async fn results_stay_compact_and_declare_only_the_files_they_quote() {
     let f = Fixture::new().await;
-    let opened = f
+    f
         .message(
             ReviewToolKind::Open,
             json!({"base":f.oids[0],"head":f.oids[1]}),
         )
         .await
         .unwrap();
-    let declared = paths(&opened);
-    assert!(declared.iter().any(|path| path.ends_with("tracked.py")));
-    assert!(
-        !declared.iter().any(|path| path.ends_with("unrelated.txt")),
-        "{declared:?}"
-    );
 
     let added = f
         .call(ReviewToolKind::Finding, json!({"title":"b jumps","body":"b is now 20.","path":"tracked.py","lines":"2","severity":"high"}))
@@ -356,9 +342,6 @@ async fn results_stay_compact_and_declare_only_the_files_they_quote() {
     assert!(text.len() < 4000, "{}", text.len());
     assert!(text.contains("b jumps") && text.contains("\"why\""));
     assert!(serde_json::to_string(&overview).unwrap().len() < 8000);
-    assert!(!paths(&overview)
-        .iter()
-        .any(|path| path.ends_with("unrelated.txt")));
 
     let file = f
         .call(
@@ -684,7 +667,6 @@ async fn historical_finding_evidence_is_rejected_without_writing() {
     target.review = review;
     let before = serde_json::to_value(f.active()).unwrap();
     let error = write::finding(
-        &f.ccx,
         &target,
         write::FindingInput {
             id: Some("value".into()),
@@ -773,7 +755,6 @@ async fn the_canvas_document_lists_changed_and_referenced_files_only() {
         listed(f.active()),
         ["added.py", "tracked.py", "unrelated.txt"]
     );
-    assert!(crate::review::http::slim(f.active()).privacy.is_empty());
 }
 
 #[tokio::test]

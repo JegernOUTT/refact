@@ -719,20 +719,6 @@ describe("TaskWorkspace owner workflow requests", () => {
           },
         ]),
       ),
-      http.post("*/v1/privacy/inspect", () =>
-        HttpResponse.json({
-          chat_id: board.owner_chat_id,
-          destination: {
-            id: "test-provider",
-            kind: "provider",
-            display_name: "test-provider/test-model",
-          },
-          sendable: true,
-          records: [],
-          blocked: [],
-          refusal: null,
-        }),
-      ),
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
         const body = (await request.json()) as Record<string, unknown>;
         commands.push({ chatId: String(params.id), body });
@@ -1046,7 +1032,7 @@ describe("TaskWorkspace owner workflow requests", () => {
     expect(fixture.mutations).toEqual([]);
   });
 
-  it("requires inspection after uncertain delivery and reruns privacy before any separate request", async () => {
+  it("requires inspection after uncertain delivery before any separate request", async () => {
     const fixture = setupOwnerRequest();
     registerHandlers(
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
@@ -1090,34 +1076,7 @@ describe("TaskWorkspace owner workflow requests", () => {
     expect(
       screen.getByText(/Owner request delivery is unconfirmed/),
     ).toHaveTextContent(firstId);
-    let inspections = 0;
     registerHandlers(
-      http.post("*/v1/privacy/inspect", () => {
-        inspections += 1;
-        return HttpResponse.json({
-          chat_id: ownerId,
-          destination: { id: "test-provider" },
-          sendable: false,
-          refusal: "Separate request privacy denied",
-        });
-      }),
-    );
-    await user.click(
-      screen.getByRole("button", {
-        name: "Request verify card from owner planner",
-      }),
-    );
-    await screen.findByText(/Separate request privacy denied/);
-    expect(inspections).toBe(1);
-    expect(fixture.commands).toHaveLength(1);
-    registerHandlers(
-      http.post("*/v1/privacy/inspect", () =>
-        HttpResponse.json({
-          chat_id: ownerId,
-          destination: { id: "test-provider" },
-          sendable: true,
-        }),
-      ),
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
         const body = (await request.json()) as Record<string, unknown>;
         fixture.commands.push({ chatId: String(params.id), body });
@@ -1196,31 +1155,6 @@ describe("TaskWorkspace owner workflow requests", () => {
         name: "Use current owner and revision after review",
       }),
     ).toBeInTheDocument();
-  });
-
-  it("blocks denied model permission rather than delivering a workflow request", async () => {
-    const fixture = setupOwnerRequest();
-    registerHandlers(
-      http.post("*/v1/privacy/inspect", () =>
-        HttpResponse.json({
-          chat_id: ownerId,
-          destination: { id: "test-provider" },
-          sendable: false,
-          refusal: "Owner model privacy denied",
-        }),
-      ),
-    );
-    const { user } = renderOwner(fixture.preloadedState);
-    const request = await screen.findByRole("button", {
-      name: "Request verify card from owner planner",
-    });
-    await waitFor(() => expect(request).toBeEnabled());
-    await user.click(request);
-    expect(
-      await screen.findByText(/Request blocked or not confirmed:/),
-    ).toHaveTextContent("Owner model privacy denied");
-    expect(fixture.commands).toEqual([]);
-    expect(fixture.mutations).toEqual([]);
   });
 });
 

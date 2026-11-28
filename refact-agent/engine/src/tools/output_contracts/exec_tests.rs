@@ -64,7 +64,6 @@ async fn shell_output_contract_exit_zero() {
     assert_eq!(output["exit_code"], 0);
     assert_eq!(output["stdout"], "hello\n");
     assert_eq!(output["stderr"], "");
-    assert!(!output["output_withheld"].as_bool().unwrap());
 }
 
 #[cfg(unix)]

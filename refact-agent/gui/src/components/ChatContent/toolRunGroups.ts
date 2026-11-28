@@ -20,10 +20,6 @@ import {
 } from "./ToolCard/execToolModel";
 import { extractExecMetadata } from "../../services/refact/types";
 import { parseToolJobReceipt } from "../../services/refact/toolJobs";
-import {
-  extractPrivacyShellMetadata,
-  isPrivacyRefusalContent,
-} from "../../services/refact/privacy";
 import { isAppToolName } from "./ToolCard/appToolModel";
 import { isRawTextDocToolCall } from "../Tools/types";
 import {
@@ -510,14 +506,6 @@ function execRendererName(
   result: ToolResult | undefined,
   threadId: string,
 ): ExecToolName | null {
-  if (
-    result &&
-    call.id &&
-    (extractPrivacyShellMetadata(result.extra) !== null ||
-      isPrivacyRefusalContent(result.content))
-  ) {
-    return null;
-  }
   if (rendersAsToolJob(call, result, threadId)) return null;
   const name = normalizeToolName(call.function.name) ?? "";
   if (isExecToolName(name) && name !== "exec") return name;

@@ -101,7 +101,7 @@ async fn write_memories(dir: &tempfile::TempDir) -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn knowledge_graph_bounds_nodes_masks_content_and_attaches_records() {
+async fn knowledge_graph_bounds_nodes_masks_content() {
     let (dir, app, _) = fixture().await;
     write_memories(&dir).await;
     let m = run(
@@ -125,13 +125,7 @@ async fn knowledge_graph_bounds_nodes_masks_content_and_attaches_records() {
         .contains("sk-abcdefghijklmnopqrstuvwxyz0123"));
     assert_eq!(out[2]["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(out[2]["truncated"], true);
-    let files = m.extra["privacy"]["files"].as_array().unwrap();
-    assert!(
-        files
-            .iter()
-            .any(|f| f["path"].as_str().unwrap().ends_with("zone-one.md")),
-        "{files:?}"
-    );
+
 }
 
 #[tokio::test]

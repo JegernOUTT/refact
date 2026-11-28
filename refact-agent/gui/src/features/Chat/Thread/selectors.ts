@@ -53,10 +53,6 @@ import type {
   CompressionReason,
 } from "../../../services/refact/chatSubscription";
 import {
-  extractPrivacyFiles,
-  type PrivacyFileRecord,
-} from "../../../services/refact/privacy";
-import {
   computeActiveContext,
   describeActiveContextGate,
   type ActiveContext,
@@ -599,73 +595,6 @@ export const selectContextRebuildMessageById = (
 
 export const selectContextRebuildMessage = (state: RootState): string | null =>
   selectContextRebuildMessageById(state, state.chat.current_thread_id);
-
-export const selectPrivacyFilesById = createSelector(
-  [selectMessagesById],
-  (messages): PrivacyFileRecord[] => {
-    const files: PrivacyFileRecord[] = [];
-    const seen = new Set<string>();
-    for (const message of messages) {
-      for (const file of extractPrivacyFiles(message.extra)) {
-        const key = JSON.stringify([file.path, file.zone, file.attribution]);
-        if (!seen.has(key)) {
-          seen.add(key);
-          files.push(file);
-        }
-      }
-    }
-    return files;
-  },
-  {
-    memoizeOptions: {
-      resultEqualityCheck: (
-        left: PrivacyFileRecord[],
-        right: PrivacyFileRecord[],
-      ) =>
-        left.length === right.length &&
-        left.every((file, index) => {
-          const other = right[index];
-          return (
-            file.path === other.path &&
-            file.zone === other.zone &&
-            file.attribution === other.attribution
-          );
-        }),
-    },
-  },
-);
-
-export type PrivacyStepContext = {
-  step: number;
-  branchMessageId: string | null;
-};
-
-export const selectPrivacyStepContextById = createSelector(
-  [
-    selectMessagesById,
-    (_state: RootState, _chatId: string, toolCallId: string) => toolCallId,
-  ],
-  (messages, toolCallId): PrivacyStepContext => {
-    const resultIndex = messages.findIndex(
-      (message) =>
-        isToolMessage(message) && message.tool_call_id === toolCallId,
-    );
-    const callIndex = messages.findIndex(
-      (message) =>
-        isAssistantMessage(message) &&
-        message.tool_calls?.some((toolCall) => toolCall.id === toolCallId),
-    );
-    const stepIndex = callIndex === -1 ? resultIndex : callIndex;
-    const branchMessage = messages
-      .slice(0, Math.max(stepIndex, 0))
-      .reverse()
-      .find((message) => typeof message.message_id === "string");
-    return {
-      step: stepIndex === -1 ? messages.length : stepIndex + 1,
-      branchMessageId: branchMessage?.message_id ?? null,
-    };
-  },
-);
 
 export const selectModel = (state: RootState) =>
   selectModelById(state, state.chat.current_thread_id);

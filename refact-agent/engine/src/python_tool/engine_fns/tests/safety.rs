@@ -614,7 +614,7 @@ fn every_settings_key_is_classified_and_unlisted_keys_are_guarded() {
 }
 
 #[tokio::test]
-async fn the_context_carries_the_run_facts_and_an_egress_check() {
+async fn the_context_carries_the_run_facts() {
     let (dir, app, _) = fixture().await;
     coordination(
         &dir,
@@ -631,7 +631,6 @@ async fn the_context_carries_the_run_facts_and_an_egress_check() {
     assert_eq!(facts["limit"], 40);
     assert_eq!(facts["parallel"], 3);
     assert_eq!(facts["llm_calls"], 5);
-    assert_eq!(facts["egress"], Value::Null, "{facts}");
 }
 
 #[tokio::test]

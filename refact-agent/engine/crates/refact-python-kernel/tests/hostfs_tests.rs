@@ -1059,7 +1059,6 @@ struct Chat {
     artifacts: PathBuf,
     run: PathBuf,
     outside: PathBuf,
-    write_revocation: refact_python_kernel::write_revocation::WriteRevocation,
 }
 impl Chat {
     fn new() -> Self {
@@ -1068,13 +1067,10 @@ impl Chat {
         let workspace = root.join("workspace");
         let run = workspace.join("runs/r1");
         std::fs::create_dir_all(&run).unwrap();
-        let write_revocation =
-            refact_python_kernel::write_revocation::WriteRevocation::new(&run).unwrap();
         let chat = Self {
             project: root.join("project"),
             artifacts: workspace.join("artifacts"),
             run,
-            write_revocation,
             outside: root.join("outside"),
             workspace,
             t,
@@ -1113,7 +1109,6 @@ impl Chat {
             workspace_folders: vec![self.project.clone()],
             worktree: None,
             privacy: Some(Default::default()),
-            privacy_revocation: Some(self.write_revocation.path().to_path_buf()),
         });
         config
     }
@@ -1826,57 +1821,6 @@ fn policy_refusal(err: (String, String), remedy: &str) {
     assert!(err.1.contains(remedy), "{err:?}");
 }
 
-#[test]
-fn live_privacy_revocation_disables_only_project_mutations() {
-    let c = Chat::new();
-    let config = || {
-        c.policy_config(ScriptWritePolicy {
-            create: true,
-            update: true,
-            delete: true,
-            rename: true,
-            ..Default::default()
-        })
-    };
-    let project = c.project.join("project.txt");
-    let artifact = c.artifacts.join("artifact.txt");
-    let renamed = c.project.join("renamed.txt");
-    let mut first = HostFs::new(config());
-    let mut second = HostFs::new(config());
-    first.handle(write_call(&project, "before")).unwrap();
-    c.write_revocation.revoke().unwrap();
-    for (host, op) in [
-        (&mut first, write_call(&project, "after")),
-        (&mut second, rename_call(&project, &renamed)),
-    ] {
-        let error = host.handle(op).unwrap_err();
-        assert_eq!(error.0, "PermissionError");
-        assert!(error
-            .1
-            .contains("privacy policy changed during this run; run the script again"));
-    }
-    assert_eq!(std::fs::read_to_string(&project).unwrap(), "before");
-    assert!(!renamed.exists());
-    first
-        .handle(OsFunctionCall::ReadText(text_of(&project).as_str().into()))
-        .unwrap();
-    second
-        .handle(write_call(&artifact, "still allowed"))
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "still allowed");
-
-    let next = refact_python_kernel::write_revocation::WriteRevocation::new(&c.run).unwrap();
-    let mut next_config = config();
-    next_config
-        .deny_write
-        .write_scope
-        .as_mut()
-        .unwrap()
-        .privacy_revocation = Some(next.path().to_owned());
-    let mut next_host = HostFs::new(next_config);
-    next_host.handle(write_call(&project, "next run")).unwrap();
-    assert_eq!(std::fs::read_to_string(project).unwrap(), "next run");
-}
 
 #[cfg(unix)]
 #[test]
@@ -2027,12 +1971,13 @@ fn worktree_source_symlink_reads_keep_deny_read_identity_and_containment() {
     let alias = source.join("alias");
     symlink("a", &alias).unwrap();
     let checkout_entry = c.project.join("alias");
-    let marker = c.write_revocation.path();
+    let protected = c.outside.join("protected.txt");
+    fs::write(&protected, "configuration").unwrap();
     let checkout_alias = c.project.join("marker-alias");
-    fs::hard_link(marker, &checkout_alias).unwrap();
+    fs::hard_link(&protected, &checkout_alias).unwrap();
     symlink(&checkout_alias, &checkout_entry).unwrap();
     let mut config = c.worktree_config(&source, true);
-    config.deny_read.files.push(marker.to_path_buf());
+    config.deny_read.files.push(protected);
     let mut host = HostFs::new(config);
     let alias_text = text_of(&alias);
     let read = || OsFunctionCall::ReadText(alias_text.as_str().into());
@@ -2065,8 +2010,6 @@ fn partial_script_write_configuration_cannot_authorize_project_writes() {
         "approval",
         "scope",
         "privacy",
-        "marker",
-        "missing-marker-file",
     ] {
         let mut config = c.policy_config(ScriptWritePolicy {
             create: true,
@@ -2076,22 +2019,7 @@ fn partial_script_write_configuration_cannot_authorize_project_writes() {
             "approval" => config.deny_write.write_policy = None,
             "scope" => config.deny_write.write_scope = None,
             "privacy" => config.deny_write.write_scope.as_mut().unwrap().privacy = None,
-            "marker" => {
-                config
-                    .deny_write
-                    .write_scope
-                    .as_mut()
-                    .unwrap()
-                    .privacy_revocation = None
-            }
-            _ => {
-                config
-                    .deny_write
-                    .write_scope
-                    .as_mut()
-                    .unwrap()
-                    .privacy_revocation = Some(c.run.join("not-present"))
-            }
+            _ => unreachable!(),
         }
         let mut host = HostFs::new(config);
         let err = host

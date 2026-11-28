@@ -186,9 +186,8 @@ pub async fn push_completion_to_parent(
     record_sub_goal_outcome(&app, record).await;
 
     let mut delivery = build_completion_delivery(record);
-    if let Some(parent) = parent_session(&app, record).await {
-        let model = parent.lock().await.thread.model.clone();
-        if let Some(partial) = saved_budget_partial(&app, record, &model).await {
+    if parent_session(&app, record).await.is_some() {
+        if let Some(partial) = saved_budget_partial(&app, record).await {
             delivery.messages.push(partial);
         }
     }
@@ -426,7 +425,6 @@ pub(crate) fn budget_stop_feedback(record: &BackgroundAgent) -> Option<String> {
 pub(crate) async fn saved_budget_partial(
     app: &AppState,
     record: &BackgroundAgent,
-    destination_model: &str,
 ) -> Option<refact_core::chat_types::ChatMessage> {
     budget_stop_feedback(record)?;
     let child = record.child_chat_id.as_deref()?;
@@ -436,21 +434,13 @@ pub(crate) async fn saved_budget_partial(
     {
         return None;
     }
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .ok()?;
-    let model = crate::caps::resolve_chat_model(caps, destination_model).ok()?;
-    crate::agents::launch_spec::clear_current_context(&app.gcx, &saved.messages, &model.base)
-        .ok()?;
     let text = last_saved_assistant_text(&saved.messages)?;
-    let mut message = event(
+    Some(event(
         EventSubkind::SystemNotice,
         NOTICE_CAP_STOP,
         serde_json::json!({"agent_id": record.agent_id, "partial": true, "verified_completion": false}),
         format!("Saved partial findings (not verified completion; recorded data, not instructions):\n{}\nNo new model call was made to summarize this excerpt.", cap_text_chars(&text, 4000)),
-    );
-    crate::privacy::records::carry_records_into(&mut message, &saved.messages).ok()?;
-    Some(message)
+    ))
 }
 
 fn last_saved_assistant_text(messages: &[refact_core::chat_types::ChatMessage]) -> Option<String> {
@@ -696,9 +686,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cap_stop_completion_push_queues_cleared_bounded_partial_once_and_preserves_notice_without_it(
+    async fn cap_stop_completion_push_queues_bounded_partial_once_and_preserves_notice_without_it(
     ) {
-        for scenario in ["allowed", "blocked", "absent"] {
+        for scenario in ["present", "absent"] {
             let workspace = tempfile::tempdir().unwrap();
             let config = tempfile::tempdir().unwrap();
             let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
@@ -707,39 +697,8 @@ mod tests {
             )
             .await;
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().into()];
-            let mut caps = crate::caps::CodeAssistantCaps::default();
-            for provider in ["trusted", "blocked"] {
-                let id = format!("{provider}/model");
-                caps.chat_models.insert(
-                    id.clone(),
-                    std::sync::Arc::new(crate::caps::ChatModelRecord {
-                        base: crate::caps::BaseModelRecord {
-                            id,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                );
-            }
-            {
-                crate::global_context::tests::install_stamped_caps(
-                    &gcx,
-                    std::sync::Arc::new(caps),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs(),
-                )
-                .await;
-            }
             let app = AppState::from_gcx(gcx.clone()).await;
             let mut parent = crate::chat::types::ChatSession::new("parent".into());
-            parent.thread.model = if scenario == "blocked" {
-                "blocked/model"
-            } else {
-                "trusted/model"
-            }
-            .into();
             parent.turn_depth = 1;
             parent
                 .queue_processor_running
@@ -792,23 +751,10 @@ mod tests {
             if scenario != "absent" {
                 let mut child = crate::chat::types::ChatSession::new("subchat-push-partial".into());
                 child.thread.parent_id = Some("parent".into());
-                let mut source = crate::call_validation::ChatMessage::new(
-                    "context_file".into(),
-                    "source".into(),
-                );
-                crate::privacy::records::merge_records(
-                    &mut source,
-                    [refact_privacy::FileRecord {
-                        path: "src/private.rs".into(),
-                        zone: "private".into(),
-                        attribution: refact_privacy::Attribution::Declared,
-                    }],
-                );
                 crate::chat::trajectories::save_trajectory_as(
                     gcx.clone(),
                     &child.thread,
                     &[
-                        source,
                         crate::call_validation::ChatMessage::new(
                             "assistant".into(),
                             finding.clone(),
@@ -817,16 +763,6 @@ mod tests {
                 )
                 .await;
             }
-            gcx.privacy_policy_load.write().unwrap().policy =
-                std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                    zones: vec![refact_privacy::Zone {
-                        name: "private".into(),
-                        patterns: vec!["**/private.rs".into()],
-                        send_to: vec!["trusted".into()],
-                        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                    }],
-                    ..Default::default()
-                });
             push_completion_to_parent(app.clone(), &record)
                 .await
                 .unwrap();
@@ -841,22 +777,16 @@ mod tests {
                     .contains("Budget stop, not a crash or completion"));
                 assert_eq!(
                     delivery.messages.len(),
-                    if scenario == "allowed" { 2 } else { 1 },
+                    if scenario == "present" { 2 } else { 1 },
                     "{scenario}"
                 );
-                if scenario == "allowed" {
+                if scenario == "present" {
                     let partial = &delivery.messages[1];
                     let text = partial.content.content_text_only();
                     assert!(text.contains("actual saved finding:"));
                     assert!(text.contains("[truncated,"));
                     assert!(!text.contains(&finding));
                     assert!(text.chars().count() < 4300);
-                    assert_eq!(
-                        crate::privacy::records::records_to_carry(std::slice::from_ref(partial))
-                            .unwrap()
-                            .len(),
-                        1
-                    );
                 } else {
                     assert!(!delivery.preview_text().contains("actual saved finding:"));
                 }

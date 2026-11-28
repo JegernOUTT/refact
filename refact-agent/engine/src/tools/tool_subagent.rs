@@ -500,7 +500,6 @@ impl Tool for ToolSubagent {
                     &parent_messages,
                     &parent_thread,
                     args.system_prompt.as_deref(),
-                    &gcx,
                 )?,
                 prompt_source: if args.system_prompt.is_some() {
                     "override"
@@ -670,14 +669,7 @@ impl Tool for ToolSubagent {
                     text.push_str(&crate::coordination::decomposition::render(&advice));
                 }
             }
-            if let (Some(scope), Some(resolved), ContextEnum::ChatMessage(message)) =
-                (&launch_scope, &resolved_launch, &mut preview)
-            {
-                crate::privacy::records::carry_records_into(message, &resolved.prepended_messages)
-                    .map_err(|_| "launch preview provenance unavailable")?;
-                crate::privacy::records::carry_records_into(message, &parent_messages)
-                    .map_err(|_| "launch parent provenance unavailable")?;
-                scope.clear(&gcx, std::slice::from_ref(message))?;
+            if let (Some(scope), ContextEnum::ChatMessage(message)) = (&launch_scope, &mut preview) {
                 message.extra.insert(
                     "launch_limits".into(),
                     json!({
@@ -854,7 +846,6 @@ fn inherited_preamble(
     messages: &[ChatMessage],
     parent: &crate::chat::types::ThreadParams,
     override_prompt: Option<&str>,
-    gcx: &Arc<crate::global_context::GlobalContext>,
 ) -> Result<Vec<ChatMessage>, String> {
     let system = override_prompt
         .or_else(|| {
@@ -904,24 +895,6 @@ fn inherited_preamble(
             result.push(message.clone());
         }
     }
-    for message in &mut result {
-        if let ChatContent::ContextFiles(files) = &message.content {
-            let paths: Vec<_> = files
-                .iter()
-                .map(|file| std::path::PathBuf::from(&file.file_name))
-                .collect();
-            let records = crate::privacy::records::declared_file_records(gcx, paths)?;
-            crate::privacy::records::merge_records(message, records);
-        }
-    }
-    let roots = gcx
-        .documents_state
-        .workspace_folders
-        .lock()
-        .map_err(|_| "workspace roots unavailable")?
-        .clone();
-    let records = crate::privacy::records::declared_file_records(gcx, roots)?;
-    crate::privacy::records::merge_records(&mut result[0], records);
     Ok(result)
 }
 
@@ -1819,7 +1792,6 @@ mod tests {
 
     #[tokio::test]
     async fn inherited_prompt_is_exact_allowlisted_preamble_and_override_only_replaces_system() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut messages = vec![ChatMessage::new("system".into(), "PARENT".into())];
         for marker in [
             "project_context",
@@ -1839,7 +1811,7 @@ mod tests {
         enrichment.tool_call_id = "project_context".into();
         messages.push(enrichment);
         let thread = crate::chat::types::ThreadParams::default();
-        let inherited = inherited_preamble(&messages, &thread, None, &gcx).unwrap();
+        let inherited = inherited_preamble(&messages, &thread, None).unwrap();
         assert_eq!(inherited.len(), 5);
         assert_eq!(inherited[0].content.content_text_only(), "PARENT");
         for index in 1..5 {
@@ -1849,17 +1821,17 @@ mod tests {
             );
         }
         let overridden =
-            inherited_preamble(&messages, &thread, Some("  OVERRIDE\n"), &gcx).unwrap();
+            inherited_preamble(&messages, &thread, Some("  OVERRIDE\n")).unwrap();
         assert_eq!(overridden[0].content.content_text_only(), "  OVERRIDE\n");
         assert_eq!(
             serde_json::to_value(&overridden[1..]).unwrap(),
             serde_json::to_value(&inherited[1..]).unwrap()
         );
         assert_eq!(
-            inherited_preamble(&[], &thread, None, &gcx).unwrap_err(),
+            inherited_preamble(&[], &thread, None).unwrap_err(),
             "parent system prompt unavailable; pass system_prompt"
         );
-        let nested = inherited_preamble(&inherited, &thread, None, &gcx).unwrap();
+        let nested = inherited_preamble(&inherited, &thread, None).unwrap();
         assert_eq!(
             serde_json::to_value(nested).unwrap(),
             serde_json::to_value(inherited).unwrap()
@@ -1868,8 +1840,8 @@ mod tests {
 
     #[tokio::test]
     #[serial(test_runner)]
-    async fn inherited_preamble_normal_and_restricted_zones_preserve_nested_prompt() {
-        let (ccx, app, _parent, workspace) = profile_parent().await;
+    async fn inherited_preamble_preserves_nested_prompt() {
+        let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();
         let mut messages = vec![ChatMessage::new(
             "system".into(),
@@ -1887,105 +1859,11 @@ mod tests {
             messages.push(message);
         }
         let thread = crate::chat::types::ThreadParams::default();
-        let inherited = inherited_preamble(&messages, &thread, None, &app.gcx).unwrap();
-        assert_eq!(inherited.len(), messages.len());
-        for (copy, original) in inherited.iter().zip(&messages) {
-            let mut without_privacy = copy.clone();
-            without_privacy.extra.remove("privacy");
-            assert_eq!(
-                serde_json::to_value(&without_privacy).unwrap(),
-                serde_json::to_value(original).unwrap()
-            );
-            let records =
-                crate::privacy::records::records_to_carry(std::slice::from_ref(copy)).unwrap();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].zone, "normal");
-            assert_eq!(
-                records[0].attribution,
-                refact_privacy::Attribution::Declared
-            );
-            assert_eq!(
-                records[0].path,
-                if copy.role == "system" {
-                    root.clone()
-                } else {
-                    root.join("context.md")
-                }
-                .to_string_lossy()
-            );
-        }
-        let prepared =
-            crate::subchat::prepare_subchat_messages(&app.gcx, inherited, "test/default").unwrap();
-        assert_eq!(prepared.len(), 5);
-        assert_eq!(
-            prepared[0].content.content_text_only(),
-            "  ORIGINAL PARENT\n"
-        );
-        crate::privacy::save_privacy_policy(
-            app.gcx.clone(),
-            refact_privacy::PrivacyPolicy {
-                zones: vec![refact_privacy::Zone {
-                    name: "restricted".into(),
-                    patterns: vec![
-                        format!("{}/**", root.display()),
-                        root.to_string_lossy().into_owned(),
-                    ],
-                    send_to: vec!["test".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                }],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let inherited = inherited_preamble(&messages, &thread, None, &app.gcx).unwrap();
-        assert!(!crate::privacy::records::records_to_carry(&inherited)
-            .unwrap()
-            .is_empty());
-        let prepared =
-            crate::subchat::prepare_subchat_messages(&app.gcx, inherited, "test/default").unwrap();
-        assert_eq!(
-            prepared[0].content.content_text_only(),
-            crate::subchat::GUARDED_REPORT_INSTRUCTION
-        );
-        let nested = inherited_preamble(&prepared, &thread, None, &app.gcx).unwrap();
-        assert_eq!(nested[0].content.content_text_only(), "  ORIGINAL PARENT\n");
-        assert_eq!(nested.len(), 5);
-        let carried = crate::privacy::records::records_to_carry(&nested).unwrap();
-        assert!(!carried.is_empty());
-        for message in &prepared[1..] {
-            let old_records =
-                crate::privacy::records::records_to_carry(std::slice::from_ref(message)).unwrap();
-            let copied = nested
-                .iter()
-                .find(|copy| copy.role == message.role && copy.tool_call_id == message.tool_call_id)
-                .unwrap();
-            let copied_records =
-                crate::privacy::records::records_to_carry(std::slice::from_ref(copied)).unwrap();
-            assert!(old_records
-                .iter()
-                .all(|record| copied_records.contains(record)));
-        }
-        ccx.lock().await.messages = messages;
-        let request = args();
-        let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-        policy.zones[0].send_to = vec!["forbidden".into()];
-        crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-            .await
-            .unwrap();
-        let error = run_subagent(&app, &ccx, "forbidden-inherited", request)
-            .await
-            .unwrap_err();
-        assert_eq!(error, "launch context is no longer permitted");
-        assert!(app.agents.list_all().await.is_empty());
-        assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
-        assert_eq!(app.chat.sessions.read().await.len(), 1);
-        assert!(app
-            .chat
-            .sessions
-            .read()
-            .await
-            .contains_key("profile-parent"));
+        let inherited = inherited_preamble(&messages, &thread, None).unwrap();
+        assert_eq!(serde_json::to_value(&inherited).unwrap(), serde_json::to_value(&messages).unwrap());
+        let prepared = crate::subchat::prepare_subchat_messages(inherited).unwrap();
+        let nested = inherited_preamble(&prepared, &thread, None).unwrap();
+        assert_eq!(serde_json::to_value(&nested).unwrap(), serde_json::to_value(&prepared).unwrap());
     }
 
     #[test]
@@ -2312,7 +2190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_launch_preview_enforces_scope_destination_and_preserves_source_records() {
+    async fn public_launch_preview_enforces_scope_and_destination() {
         let (ccx, workspace) = test_context("launch-parent").await;
         let workspace_root = dunce::canonicalize(workspace.path()).unwrap();
         let app = ccx.lock().await.app.clone();
@@ -2369,13 +2247,6 @@ mod tests {
             .content
             .content_text_only()
             .contains("launch-source-body"));
-        assert!(crate::privacy::records::records_to_carry(&preview.messages)
-            .unwrap()
-            .iter()
-            .any(|record| record.path
-                == refact_core::chat_types::normalize_file_name(
-                    file.to_string_lossy().into_owned()
-                )));
         assert!(app.agents.list_all().await.is_empty());
         let effective = &message.extra["effective_launch"];
         assert!(message.extra.get("launch_blocked").is_none());
@@ -2459,7 +2330,6 @@ mod tests {
                     name: "private".into(),
                     patterns: vec![file.to_string_lossy().into_owned()],
                     send_to: vec!["other".into()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
                 }],
                 ..Default::default()
             },
@@ -2839,7 +2709,6 @@ mod tests {
             &child_messages,
             &crate::chat::types::ThreadParams::default(),
             None,
-            &app.gcx,
         )
         .unwrap();
         assert_eq!(nested.len(), 5);
@@ -3518,133 +3387,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[serial(test_runner)]
-    async fn queued_inherited_normal_provenance_rechecks_tightened_destination_before_runner() {
-        for restrict_root in [false, true] {
-            let (ccx, workspace) = test_context("queued-parent").await;
-            let app = ccx.lock().await.app.clone();
-            let mut parent = crate::chat::types::ChatSession::new("queued-parent".into());
-            parent.thread.model = "test/default".into();
-            parent.work_project_root = Some(workspace.path().into());
-            let parent = Arc::new(AMutex::new(parent));
-            app.chat
-                .sessions
-                .write()
-                .await
-                .insert("queued-parent".into(), parent.clone());
-            let (root, _) = crate::caps::project_model_defaults_state(app.gcx.clone()).await;
-            app.gcx.caps_state.write().await.loaded_project_root = Some(root);
-            std::fs::write(workspace.path().join("context.txt"), "accepted source body").unwrap();
-            app.work_scheduler
-                .configure(refact_work_core::CoordinationSettings {
-                    max_active_engine: 1,
-                    max_active_project: 1,
-                    max_active_root: 1,
-                    ..Default::default()
-                })
-                .unwrap();
-            let blocker = app
-                .work_scheduler
-                .reserve(refact_work_core::AdmissionRequest::new(
-                    refact_work_core::WorkKey::background_agent("blocker").run(1),
-                    refact_work_core::WorkScope::new(
-                        refact_work_core::ProjectKey::new("blocker"),
-                        refact_work_core::CheckoutKey::new("blocker"),
-                    ),
-                ))
-                .unwrap()
-                .acquire()
-                .await
-                .unwrap();
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let observed = ran.clone();
-            let _runner =
-                crate::agents::spawn::install_test_runner(Arc::new(move |_, messages, _| {
-                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Box::pin(async move {
-                        Ok(SubchatResult {
-                            messages,
-                            metering: Map::new(),
-                            chat_id: None,
-                            aborted: false,
-                        })
-                    })
-                }));
-            let mut context = ChatMessage::new("context_file".into(), "".into());
-            context.tool_call_id = "project_context".into();
-            context.content = serde_json::from_value(json!([{
-                "file_name": workspace.path().join("context.txt").to_string_lossy(),
-                "file_content": "accepted source body", "line1": 1, "line2": 1
-            }]))
-            .unwrap();
-            ccx.lock().await.messages.push(context);
-            let inherited = inherited_preamble(
-                &ccx.lock().await.messages,
-                &parent.lock().await.thread,
-                None,
-                &app.gcx,
-            )
-            .unwrap();
-            let records = crate::privacy::records::records_to_carry(&inherited).unwrap();
-            assert_eq!(records.len(), 2);
-            assert!(records.iter().all(|record| record.zone == "normal"
-                && record.attribution == refact_privacy::Attribution::Declared));
-            let request = args();
-            let result = app
-                .tool_registry
-                .execute_tool(
-                    &ccx,
-                    "agent",
-                    Some("test/default"),
-                    "queued-call",
-                    "subagent",
-                    request.into_iter().collect(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let receipt = &result.messages[0];
-            let agent = receipt.extra["background_agent_id"].as_str().unwrap();
-            let child = receipt.extra["child_chat_id"].as_str().unwrap();
-            crate::privacy::save_privacy_policy(
-                app.gcx.clone(),
-                refact_privacy::PrivacyPolicy {
-                    zones: vec![refact_privacy::Zone {
-                        name: "restricted".into(),
-                        patterns: vec![if restrict_root {
-                            workspace.path().to_string_lossy().into_owned()
-                        } else {
-                            "context.txt".into()
-                        }],
-                        send_to: vec!["other".into()],
-                        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-                    }],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-            drop(blocker);
-            let stopped = app
-                .agents
-                .wait("queued-parent", agent, Duration::from_secs(5))
-                .await
-                .unwrap();
-            assert_eq!(stopped.status, crate::agents::types::BgAgentStatus::Failed);
-            assert!(
-                stopped
-                    .error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("launch context is no longer permitted")),
-                "{:?}",
-                stopped.error
-            );
-            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
-            assert!(!app.chat.sessions.read().await.contains_key(child));
-            assert!(stopped.worktree_id.is_none());
-        }
-    }
 
     #[test]
     fn goal_string_and_object_parse() {

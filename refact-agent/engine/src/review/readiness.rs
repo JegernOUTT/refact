@@ -3,7 +3,6 @@
 //! a completed private batch is admitted exactly once or discarded before releasing it.
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -14,13 +13,11 @@ use tokio::{sync::Notify, time::Instant};
 use crate::{
     app_state::AppState,
     chat::types::ChatSession,
-    privacy::records::{DerivedZone, ReviewPrivacyInputs},
     tool_jobs::{ExecutionLease, JobBinding, JobReceipt, JobResult, JobStatus, ScopeKey},
 };
 use super::context::{PreparedBinding, resolve_binding};
 
 type Key = (String, String);
-type Labels = Vec<(PathBuf, DerivedZone)>;
 const CAPACITY: usize = 64;
 const RETENTION: Duration = Duration::from_secs(300);
 
@@ -116,8 +113,6 @@ fn frontier(session: &ChatSession, len: usize) -> Result<String, String> {
 }
 struct Batch {
     binding: PreparedBinding,
-    inputs: ReviewPrivacyInputs,
-    labels: Labels,
 }
 struct Entry {
     submission: Arc<AtomicBool>,
@@ -347,7 +342,7 @@ pub async fn prepare_readiness(
         }
     };
     if let Some(mut entry) = completed {
-        let outcome: Result<bool, String> = async {
+        let outcome: Result<(), String> = async {
             let batch = entry.completed.take().expect("completed entry")?;
             if entry
                 .cancel
@@ -363,40 +358,30 @@ pub async fn prepare_readiness(
             if !batch.binding.same_identity(&current) {
                 return Err("Review binding changed during readiness".into());
             }
-            // Drift is a normal restart, not permission to use old labels.
-            if !batch.inputs.still_current(app.gcx.clone()).await {
-                return Ok(false);
-            }
+            let model = super::service::chat_model(app, chat_id).await?;
+            super::context::check_candidate_paths(app, &model, &current.candidate, Some(&current.worktree))?;
             super::context::publish_binding_checked(
                 app,
                 chat_id,
                 &batch.binding,
-                batch.labels,
                 Some(&entry.identity),
             )
             .await?;
-            Ok(true)
+            Ok(())
         }
         .await;
         if let Some(lease) = entry.lease.take() {
             lease.settle();
         }
         registry.changed.notify_waiters();
-        if outcome? {
-            return Ok(None);
-        }
-        // Policy drift deliberately redoes this same parked request from scratch.
-        registry
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .consumed
-            .remove(&key);
+        outcome?;
+        return Ok(None);
     }
     // Strict checkout validation is cheap relative to full origin scans and has no publication effects.
     let Some(binding) = resolve_binding(app, chat_id).await? else {
         return Ok(None);
     };
+    let model = super::service::chat_model(app, chat_id).await?;
     let (identity, session_changed, stopped) = {
         let session = session.lock().await;
         (
@@ -560,6 +545,7 @@ pub async fn prepare_readiness(
                                 let result = std::panic::AssertUnwindSafe(build_batch(
                                     &worker_app,
                                     binding,
+                                    model,
                                     cancel.clone(),
                                 ))
                                 .catch_unwind()
@@ -760,61 +746,28 @@ pub async fn prepare_readiness(
 async fn build_batch(
     app: &AppState,
     binding: PreparedBinding,
+    model: String,
     cancel: Arc<AtomicBool>,
 ) -> Result<Batch, String> {
-    let inputs = crate::privacy::records::prepare_review_privacy_inputs(app.gcx.clone()).await?;
-    let checked = inputs.clone();
-    let candidate = binding.candidate.clone();
-    let worktree = binding.worktree.clone();
-    let gcx = app.gcx.clone();
+    let checked_binding = binding.clone();
+    let app = app.clone();
     // Always await the JoinHandle, including cooperative cancellation. A dropped owner
     // is not quiescence; its retained lease consequently drops Unknown (fail closed).
     #[cfg(test)]
     let barrier = tests::WORKER_BARRIER.with(|hook| hook.borrow_mut().take());
-    let labels = joined_blocking(move || {
+    joined_blocking(move || {
         #[cfg(test)]
         if let Some((entered, release)) = barrier {
             let _ = entered.send(());
             release.recv().unwrap();
         }
-        let origins = candidate
-            .files
-            .iter()
-            .map(|file| PathBuf::from(&candidate.repository).join(&file.path))
-            .collect::<Vec<_>>();
-        for path in &origins {
-            if cancel.load(Ordering::Acquire) {
-                return Err("Review readiness cancelled".to_string());
-            }
-            checked.check_origin(path)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Review readiness cancelled".into());
         }
-        let records = checked.records_cancellable(&gcx, origins, &cancel)?;
-        let records = records
-            .into_iter()
-            .map(|r| (PathBuf::from(&r.path), r))
-            .collect::<HashMap<_, _>>();
-        candidate
-            .files
-            .iter()
-            .map(|file| {
-                let origin = PathBuf::from(&candidate.repository).join(&file.path);
-                let record = records.get(&origin).ok_or("Review origin record missing")?;
-                Ok((
-                    worktree.root.join(&file.path),
-                    DerivedZone {
-                        zone: record.zone.clone(),
-                        origin: Some(record.path.clone()),
-                    },
-                ))
-            })
-            .collect::<Result<Labels, String>>()
+        super::context::check_candidate_paths(&app, &model, &checked_binding.candidate, Some(&checked_binding.worktree))
     })
     .await?;
-    Ok(Batch {
-        binding,
-        inputs,
-        labels,
-    })
+    Ok(Batch { binding })
 }
 
 #[cfg(test)]

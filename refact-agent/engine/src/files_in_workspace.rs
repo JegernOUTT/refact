@@ -3653,30 +3653,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_inputs_refresh_mapping_values_without_waiting_for_cache_ttl() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source");
-        let file = source.join("src/lib.rs");
-        write_file(&file, "fn source() {}\n");
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::privacy::save_privacy_policy(gcx.clone(), crate::privacy::PrivacyPolicy::default())
-            .await
-            .unwrap();
-        let inputs = crate::privacy::records::prepare_review_privacy_inputs(gcx.clone())
-            .await
-            .unwrap();
-        assert!(inputs.still_current(gcx.clone()).await);
-        let worktree = worktree_root(&gcx.cache_dir, &source, "wt");
-        write_file(&worktree.join("src/lib.rs"), "fn alias() {}\n");
-        write_worktree_registry(&gcx.cache_dir, &source, &worktree);
-        assert!(!inputs.still_current(gcx.clone()).await);
-        let fresh = crate::privacy::records::prepare_review_privacy_inputs(gcx.clone())
-            .await
-            .unwrap();
-        assert!(fresh.still_current(gcx).await);
-    }
-
-    #[tokio::test]
     async fn read_context_compiles_once_and_preserves_repeated_alias_checks() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -4291,16 +4267,13 @@ mod tests {
                     name: "secrets".to_string(),
                     patterns: vec![worktree_file.to_string_lossy().to_string()],
                     send_to: Vec::new(),
-                    on_shell_read: refact_privacy::ShellBehavior::Deny,
                 },
                 refact_privacy::Zone {
                     name: "normal".to_string(),
                     patterns: vec!["*".to_string()],
                     send_to: vec!["*".to_string()],
-                    on_shell_read: refact_privacy::ShellBehavior::Withhold,
                 },
             ],
-            subagents: refact_privacy::SubagentPolicy::default(),
             ..Default::default()
         }
         .compile()

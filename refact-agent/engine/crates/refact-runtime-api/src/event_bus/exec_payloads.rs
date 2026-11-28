@@ -23,7 +23,6 @@ pub enum ExecProcessStatus {
     Starting,
     Running,
     Exited,
-    SandboxLauncherFailed,
     Failed,
     Killed,
     TimedOut,

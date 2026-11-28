@@ -2,7 +2,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
-use crate::call_validation::ChatMessage;
 use super::capsule::{prepare_work_context, CapsuleState};
 
 async fn fixture() -> (AppState, tempfile::TempDir) {
@@ -97,7 +96,7 @@ async fn fixture() -> (AppState, tempfile::TempDir) {
 #[serial_test::serial(runtime_settings)]
 #[tokio::test]
 #[ignore = "opt-in realistic provenance scale validation benchmark"]
-async fn realistic_provenance_scale_and_first_row_truncation() {
+async fn realistic_work_projection_scale() {
     let (app, dir) = fixture().await;
     let policy = refact_privacy::PrivacyPolicy {
         zones: (0..20)
@@ -109,7 +108,6 @@ async fn realistic_provenance_scale_and_first_row_truncation() {
                     .to_string_lossy()
                     .into_owned()],
                 send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
             })
             .collect(),
         ..Default::default()
@@ -124,21 +122,12 @@ async fn realistic_provenance_scale_and_first_row_truncation() {
         for index in 0..count {
             let mut peer = ChatSession::new(format!("load-{count}-{index}"));
             peer.work_project_root = Some(dir.path().into());
-            let mut source = ChatMessage::new("tool".into(), "synthetic provenance".into());
-            crate::privacy::records::merge_records(
-                &mut source,
-                (0..10).map(|n| {
-                    let zone = n % 20;
-                    let path = dir.path().join(format!("z{zone}-{index}-{n}.rs"));
-                    std::fs::write(&path, "synthetic source\n").unwrap();
-                    refact_privacy::FileRecord {
-                        path: path.to_string_lossy().into_owned(),
-                        zone: format!("zone-{zone}"),
-                        attribution: refact_privacy::Attribution::Declared,
-                    }
-                }),
-            );
-            peer.add_message(source);
+            for n in 0..10 {
+                let zone = n % 20;
+                let path = dir.path().join(format!("z{zone}-{index}-{n}.rs"));
+                std::fs::write(&path, "synthetic source\n").unwrap();
+                crate::file_activity::record_read(Some(&peer.chat_id), &path, "synthetic source", 1, 1, 1, None);
+            }
             app.chat
                 .sessions
                 .write()
@@ -189,7 +178,6 @@ async fn realistic_provenance_scale_and_first_row_truncation() {
             "large inventory must continue beyond one page"
         );
         assert!(page.rows.iter().all(|row| row.provenance_complete));
-        assert!(page.source_records.len() > 100);
         let setup = build_start.duration_since(started);
         eprintln!("realistic_load rows={count} policy_zones=20 worktree_mappings=50 records_per_row=10 record_inputs={} page_rows={} setup_ms={} capsule_ms={} warm_unchanged_capsule_ms={} overview_ms={} result=success", count * 10, page.rows.len(), setup.as_millis(), build.as_millis(), warm_unchanged_capsule.as_millis(), page_time.as_millis());
         app.chat
@@ -198,52 +186,4 @@ async fn realistic_provenance_scale_and_first_row_truncation() {
             .await
             .retain(|id, _| id == "load-caller");
     }
-    let mut peer = ChatSession::new("oversized-first-row".into());
-    peer.work_project_root = Some(dir.path().into());
-    let mut source = ChatMessage::new("tool".into(), "oversized provenance".into());
-    crate::privacy::records::merge_records(
-        &mut source,
-        (0..super::service::PROVENANCE_RECORD_CAP + 8).map(|n| {
-            let path = dir.path().join(format!("overflow-{n}.rs"));
-            std::fs::write(&path, "synthetic overflow source\n").unwrap();
-            refact_privacy::FileRecord {
-                path: path.to_string_lossy().into_owned(),
-                zone: "normal".into(),
-                attribution: refact_privacy::Attribution::Declared,
-            }
-        }),
-    );
-    peer.add_message(source);
-    app.chat
-        .sessions
-        .write()
-        .await
-        .insert("oversized-first-row".into(), Arc::new(Mutex::new(peer)));
-    let caller = super::scope::model_caller(&app, "load-caller", "trusted/model")
-        .await
-        .unwrap();
-    let start = std::time::Instant::now();
-    let result = super::service::overview(
-        &app,
-        &caller,
-        super::types::WorkOverviewRequest {
-            rows: Some(50),
-            ..Default::default()
-        },
-    )
-    .await;
-    let elapsed = start.elapsed();
-    let page = result.expect("first row exceeding the provenance record cap is truncated");
-    assert!(page.provenance_truncated);
-    assert!(page.omitted_provenance_records >= 8);
-    assert!(page.omitted_provenance_bytes > 0);
-    assert_eq!(
-        page.source_records.len(),
-        super::service::PROVENANCE_RECORD_CAP
-    );
-    assert!(
-        !page.rows.is_empty(),
-        "the oversized first row is still returned"
-    );
-    eprintln!("realistic_load rows=1 records_per_row={} setup_ms=0 overview_ms={} result=truncated omitted_records={}", super::service::PROVENANCE_RECORD_CAP + 8, elapsed.as_millis(), page.omitted_provenance_records);
 }

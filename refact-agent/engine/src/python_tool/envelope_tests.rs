@@ -56,7 +56,7 @@ fn oversized_structured_data_and_files_are_bounded() {
 }
 
 #[test]
-fn diffs_privacy_records_and_images_are_collected() {
+fn diffs_and_images_are_collected() {
     let mut message = ChatMessage {
         role: "tool".into(),
         content: ChatContent::Multimodal(vec![MultimodalElement {
@@ -76,7 +76,6 @@ fn diffs_privacy_records_and_images_are_collected() {
     let result = build_envelope(&[message, diff], 4096, &AtomicUsize::new(3));
     assert_eq!(result.images.len(), 1);
     assert_eq!(result.envelope["images"][0]["index"], 3);
-    assert_eq!(result.privacy.len(), 1);
     assert_eq!(result.envelope["diffs"][0]["file_name"], "x");
 }
 

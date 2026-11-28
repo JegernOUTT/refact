@@ -6412,10 +6412,17 @@ mod tests {
         // Frozen a18db4d6f contract; 51d71d76e has identical relevant structs
         // and CRC32 implementation. Unknown entry fields are dropped by serde.
         #[derive(Serialize, Deserialize)]
+        struct OldWork {
+            records: Vec<serde_json::Value>,
+            provenance_complete: bool,
+            source_revision: u64,
+            measured_tokens: Option<u64>,
+        }
+        #[derive(Serialize, Deserialize)]
         struct OldEntry {
             pub id: String,
             #[serde(default, skip_serializing_if = "Option::is_none")]
-            pub work: Option<crate::coordination::history::WorkIndexMetadata>,
+            pub work: Option<OldWork>,
             pub file_name: String,
             #[serde(default)]
             pub source: TrajectoryIndexSource,

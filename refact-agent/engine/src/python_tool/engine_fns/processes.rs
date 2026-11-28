@@ -256,9 +256,6 @@ fn status_label(status: &ExecStatus) -> &'static str {
         ExecStatus::Exited {
             ..
         } => "exited",
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => "sandbox_launcher_failed",
         ExecStatus::Failed {
             ..
         } => "failed",
@@ -272,9 +269,6 @@ fn exit_code(status: &ExecStatus) -> Option<i32> {
         ExecStatus::Exited {
             exit_code,
         } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
         _ => None,
     }
 }

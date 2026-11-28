@@ -252,7 +252,9 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     };
     assert_eq!(sent.extra["python"]["status"], "completed", "{sent:?}");
     let output = std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
-    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &output).await.unwrap();
+tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(output).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.unwrap();
     let result: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap())

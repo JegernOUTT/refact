@@ -58,8 +58,6 @@ async fn run_command_inner(
             command: CommandKind::Argv(&cmd.argv),
             cwd,
             env: command_env(cmd),
-            chat_mode: None,
-            escalation: None,
         },
     )
     .await
@@ -260,9 +258,6 @@ fn exec_exit_code(status: &ExecStatus) -> Option<i32> {
         ExecStatus::Exited {
             exit_code,
         } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
         ExecStatus::Starting
         | ExecStatus::Running
         | ExecStatus::Failed {
@@ -279,10 +274,7 @@ fn command_status_is_success(status: &ExecStatus) -> bool {
             exit_code,
         } => exit_code.unwrap_or_default() == 0,
         ExecStatus::Starting | ExecStatus::Running => true,
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        }
-        | ExecStatus::Failed {
+        ExecStatus::Failed {
             ..
         }
         | ExecStatus::Killed
@@ -296,11 +288,6 @@ fn append_status_summary(stderr: &mut String, status: &ExecStatus, timeout_secs:
             exit_code,
         } => {
             format!("command exited with code {}", exit_code.unwrap_or_default())
-        }
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => {
-            format!("sandbox launcher failed with code {exit_code}")
         }
         ExecStatus::Failed {
             message,

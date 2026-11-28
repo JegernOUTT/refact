@@ -1,4 +1,3 @@
-use refact_privacy::{FileRecord, PrivacyAuditError, PrivacyAudited};
 use serde::Serialize;
 
 use crate::app_state::AppState;
@@ -48,14 +47,6 @@ pub struct MetricsPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub generated_at_ms: i64,
-}
-
-struct MetricsAudit;
-
-impl PrivacyAudited for MetricsAudit {
-    fn privacy_records(&self) -> Result<Vec<(usize, FileRecord)>, PrivacyAuditError> {
-        Ok(Vec::new())
-    }
 }
 
 fn redacted_series(key: &SeriesKey, sample: Sample, max_chars: usize) -> MetricSeries {
@@ -130,15 +121,7 @@ pub fn page(
 ) -> Result<MetricsPage, WorkError> {
     let settings = crate::file_activity::settings();
     let disclosure = match &caller.model {
-        Some(model) => {
-            let before = super::privacy_guard::policy_key(&app.gcx, model)?;
-            crate::privacy::destinations::clear_for_model(&app.gcx, MetricsAudit, model)
-                .map_err(|_| WorkError::policy_unavailable())?;
-            if super::privacy_guard::policy_key(&app.gcx, model)? != before {
-                return Err(WorkError::policy_unavailable());
-            }
-            before
-        }
+        Some(model) => model.id.clone(),
         None => "operator".to_string(),
     };
     let series_total = snapshot.keys.len();

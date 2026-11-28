@@ -252,9 +252,6 @@ fn exec_status_label(status: &ExecStatus) -> &'static str {
         ExecStatus::Exited {
             ..
         } => "exited",
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => "sandbox_launcher_failed",
         ExecStatus::Failed {
             ..
         } => "failed",
@@ -268,9 +265,6 @@ fn exec_exit_code(status: &ExecStatus) -> Option<i32> {
         ExecStatus::Exited {
             exit_code,
         } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
         ExecStatus::Starting
         | ExecStatus::Running
         | ExecStatus::Failed {
@@ -297,9 +291,6 @@ fn append_status_line(
         ExecStatus::Exited { exit_code: None } => out.push_str(&format!(
             "The command was running {:.3}s, finished with unknown exit status\n",
             duration.as_secs_f64()
-        )),
-        ExecStatus::SandboxLauncherFailed { exit_code } => out.push_str(&format!(
-            "⚠️ The sandbox launcher failed before the command ran (exit code {exit_code}).\n"
         )),
         ExecStatus::Killed => out.push_str(&format!(
             "⚠️ The command was interrupted by user after {:.3}s (process killed). Output above may be incomplete.\n",
@@ -332,9 +323,6 @@ fn tool_failed_for_status(status: &ExecStatus) -> Option<bool> {
         }
         | ExecStatus::Exited {
             exit_code: Some(_),
-        }
-        | ExecStatus::SandboxLauncherFailed {
-            ..
         }
         | ExecStatus::Failed {
             ..
@@ -402,7 +390,7 @@ pub async fn execute_blocking_command(
     owner: ExecOwnerMeta,
     abort_flag: Arc<AtomicBool>,
     short_description: String,
-) -> Result<(String, String, bool, ExecProcessSnapshot, Duration), String> {
+) -> Result<(String, ExecProcessSnapshot, Duration), String> {
     info!("EXEC workdir {:?}:\n{:?}", command_workdir, command);
 
     let timeout_secs = cfg.timeout.parse::<u64>().unwrap_or(10);
@@ -414,8 +402,6 @@ pub async fn execute_blocking_command(
             command: CommandKind::Shell(command),
             cwd,
             env: env_variables.clone(),
-            chat_mode: None,
-            escalation: None,
         },
     )
     .await
@@ -440,9 +426,6 @@ pub async fn execute_blocking_command(
         .read_raw_capture(&result.snapshot.meta.process_id)
         .await;
     let (stdout, stderr) = collect_foreground_output(&read, raw_output.as_ref());
-    let diagnostic_output =
-        crate::exec::path_enrichment::bounded_diagnostic_output(&stdout, &stderr);
-
     let stdout = output_mini_postprocessing(&cfg.output_filter, &stdout);
     let stderr = output_mini_postprocessing(&cfg.output_filter, &stderr);
 
@@ -467,13 +450,7 @@ pub async fn execute_blocking_command(
         }
     }
     append_status_line(&mut out, &result.snapshot.status, duration, timeout_secs);
-    Ok((
-        out,
-        diagnostic_output.0,
-        diagnostic_output.1,
-        result.snapshot,
-        duration,
-    ))
+    Ok((out, result.snapshot, duration))
 }
 
 fn _parse_command_args(
@@ -521,19 +498,15 @@ impl Tool for ToolCmdline {
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let (command, workdir) = _parse_command_args(args, &self.cfg)?;
 
-        let (gcx, exec_registry, abort_flag, chat_id, current_model, derived_privacy_zones) = {
+        let (gcx, exec_registry, abort_flag, chat_id) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.global_context.clone(),
                 cgcx.app.runtime.exec_registry.clone(),
                 cgcx.abort_flag.clone(),
                 cgcx.chat_id.clone(),
-                cgcx.current_model.clone(),
-                cgcx.derived_privacy_zones.clone(),
             )
         };
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let destination = crate::privacy::records::provider_destination(&current_model);
         let user_activity = gcx.user_activity.clone();
         if let Ok(mut ring) = user_activity.try_lock() {
             ring.push(UserAction::CommandRun {
@@ -550,7 +523,6 @@ impl Tool for ToolCmdline {
             )
             .await;
         let project_dirs = crate::files_correction::get_project_dirs(gcx.clone()).await;
-        let enrichment_roots = project_dirs.clone();
 
         let owner = ExecOwnerMeta {
             chat_id: Some(chat_id),
@@ -560,7 +532,7 @@ impl Tool for ToolCmdline {
         };
         let short_description =
             cmdline_short_description(&self.name, &self.cfg.description, &command);
-        let (tool_output, diagnostic_output, diagnostic_truncated, snapshot, duration) =
+        let (tool_output, snapshot, duration) =
             execute_blocking_command(
                 gcx.clone(),
                 &command,
@@ -575,42 +547,7 @@ impl Tool for ToolCmdline {
             )
             .await?;
 
-        let cwd = snapshot
-            .meta
-            .cwd
-            .as_deref()
-            .or(snapshot.meta.owner.workspace.as_deref())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let workspace_roots = if enrichment_roots.is_empty() {
-            vec![snapshot
-                .meta
-                .owner
-                .workspace
-                .clone()
-                .unwrap_or_else(|| cwd.to_path_buf())]
-        } else {
-            enrichment_roots
-        };
-        let collected = crate::exec::path_enrichment::collect_async_with_truncation(
-            &command,
-            cwd,
-            &workspace_roots,
-            diagnostic_output,
-            diagnostic_truncated,
-        )
-        .await;
-        let enrichment = crate::privacy::records::filter_path_enrichment_for_model_context(
-            gcx,
-            &destination,
-            &derived_privacy_zones,
-            collected,
-        )
-        .await;
-        let mut extra = exec_extra(&snapshot, duration);
-        refact_chat_api::attach_tool_enrichment_to_extra(
-            &mut extra,
-            crate::privacy::records::tool_enrichment_from_path_references(enrichment),
-        );
+        let extra = exec_extra(&snapshot, duration);
 
         let result = vec![ContextEnum::ChatMessage(ChatMessage {
             role: "tool".to_string(),
@@ -919,9 +856,6 @@ mod tests {
     #[test]
     fn cmdline_terminal_failure_statuses_remain_failed() {
         for status in [
-            ExecStatus::SandboxLauncherFailed {
-                exit_code: 1,
-            },
             ExecStatus::Killed,
             ExecStatus::TimedOut,
         ] {

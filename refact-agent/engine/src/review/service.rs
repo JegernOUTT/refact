@@ -464,15 +464,13 @@ pub(crate) async fn activate_owned(
     review_id: String,
     expected_active: Option<String>,
     mutation: Mutation,
-    privacy: Vec<refact_privacy::FileRecord>,
 ) -> Result<Review> {
     with_store(root, move |store| {
-        store.mutate_and_set_active_with_privacy(
+        store.mutate_and_set_active(
             &owner,
             &review_id,
             expected_active.as_deref(),
             mutation,
-            privacy,
         )
     })
     .await
@@ -566,16 +564,12 @@ pub async fn resolve_review(
     }
     found.ok_or_else(|| "review not found".into())
 }
-/// Guarded provenance of everything retained by the review. Unguarded files are
-/// declared per message, only where a message actually carries their content.
-pub(crate) fn guarded_records(review: &Review) -> Vec<refact_privacy::FileRecord> {
-    review
-        .privacy
-        .iter()
-        .filter(|record| record.zone != "normal")
-        .cloned()
-        .collect()
+pub(super) async fn chat_model(app: &AppState, chat: &str) -> std::result::Result<String, String> {
+    let session = app.chat.sessions.read().await.get(chat).cloned().ok_or("Review chat unavailable")?;
+    let model = session.lock().await.thread.model.clone();
+    Ok(model)
 }
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -666,7 +660,6 @@ async fn add_comment(
     review_id: String,
     actor: Actor,
     mut req: CommentRequest,
-    mut privacy: Vec<refact_privacy::FileRecord>,
 ) -> Result<Review> {
     if req.request_key.trim().is_empty()
         || req.request_key.len() > 256
@@ -713,9 +706,11 @@ async fn add_comment(
             }
         }
     }
-    privacy.extend(
-        crate::privacy::records::declared_file_records(&app.gcx, paths).map_err(Error::Invalid)?,
-    );
+
+    if actor.kind == ActorKind::Agent && !paths.is_empty() {
+        let model = chat_model(&app, &owner).await.map_err(Error::Invalid)?;
+        super::context::check_paths(&app, &model, paths.iter().map(PathBuf::as_path)).map_err(Error::Invalid)?;
+    }
     if actor.kind == ActorKind::Agent && actor.id != owner {
         let review = load_owned(root.clone(), owner.clone(), review_id.clone()).await?;
         let candidate = &review
@@ -748,7 +743,6 @@ async fn add_comment(
             review_id.clone(),
             actor.clone(),
             req.clone(),
-            privacy.clone(),
         )
         .await
         {
@@ -771,7 +765,6 @@ async fn append_comment(
     rid: String,
     actor: Actor,
     req: CommentRequest,
-    privacy: Vec<refact_privacy::FileRecord>,
 ) -> Result<Review> {
     let key = req.request_key.clone();
     with_store(root, move |s| {
@@ -852,7 +845,6 @@ async fn append_comment(
             candidate_id,
             run_id: run.map(|run| run.id.clone()),
             applicability,
-            privacy: privacy.clone(),
         });
         let contribution_id = reply_contribution_id(&rid, &key);
         if let Some(existing) = r
@@ -897,7 +889,7 @@ async fn append_comment(
                 contribution: c,
             }
         };
-        s.mutate_with_privacy(
+        s.mutate(
             &rid,
             Mutation {
                 expected_revision: r.revision,
@@ -906,7 +898,6 @@ async fn append_comment(
                 at_ms: now_ms(),
                 operation,
             },
-            privacy,
         )
     })
     .await
@@ -918,7 +909,7 @@ pub async fn comment(
     review_id: String,
     request: CommentRequest,
 ) -> Result<Review> {
-    add_comment(app, root, owner, review_id, user_actor(), request, vec![]).await
+    add_comment(app, root, owner, review_id, user_actor(), request).await
 }
 pub async fn reply(
     app: AppState,
@@ -927,7 +918,6 @@ pub async fn reply(
     review_id: String,
     agent_id: String,
     request: CommentRequest,
-    privacy: Vec<refact_privacy::FileRecord>,
 ) -> Result<Review> {
     add_comment(
         app,
@@ -939,7 +929,6 @@ pub async fn reply(
             id: agent_id,
         },
         request,
-        privacy,
     )
     .await
 }
@@ -1103,17 +1092,6 @@ pub async fn model_mutate(
     agent_id: String,
     mutation: Mutation,
 ) -> Result<Review> {
-    model_mutate_with_privacy(root, owner, review_id, agent_id, mutation, vec![]).await
-}
-
-pub async fn model_mutate_with_privacy(
-    root: PathBuf,
-    owner: String,
-    review_id: String,
-    agent_id: String,
-    mutation: Mutation,
-    privacy: Vec<refact_privacy::FileRecord>,
-) -> Result<Review> {
     let mut mutation = mutation;
     let actor = Actor {
         kind: ActorKind::Agent,
@@ -1159,7 +1137,7 @@ pub async fn model_mutate_with_privacy(
             // A stale request can only be an exact replay or a CAS failure in the store.
             // Let its fingerprint check run before validating against newer object history.
             if mutation.expected_revision != r.revision {
-                return s.mutate_with_privacy(&review_id, mutation, privacy);
+                return s.mutate(&review_id, mutation);
             }
             validate_block_candidate(&r, &step.current.blocks, candidate)?;
         }
@@ -1266,7 +1244,7 @@ pub async fn model_mutate_with_privacy(
                 .find(|run| run.agent_id == agent_id)
                 .map(|run| run.id.clone());
             evidence.created_at_ms = now_ms();
-            return s.mutate_with_privacy(&review_id, mutation, privacy);
+            return s.mutate(&review_id, mutation);
         }
         let anchors: &[Anchor] = match &mutation.operation {
             Operation::PutTourStep {
@@ -1285,7 +1263,7 @@ pub async fn model_mutate_with_privacy(
             return Err(invalid("operation differs from inspected candidate"));
         }
         validate_operation(&r, &mutation.operation)?;
-        s.mutate_with_privacy(&review_id, mutation, privacy)
+        s.mutate(&review_id, mutation)
     })
     .await
 }

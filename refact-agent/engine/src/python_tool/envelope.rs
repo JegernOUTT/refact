@@ -125,18 +125,6 @@ pub(super) fn gui_native_result(
     {
         return None;
     }
-    if message
-        .extra
-        .get("privacy_shell")
-        .is_some_and(|privacy| privacy["withheld"] != false || privacy["ask_pending"] != false)
-        || message
-            .extra
-            .get("privacy_observation")
-            .is_some_and(|privacy| privacy["degraded"] != false || privacy["incomplete"] != false)
-    {
-        return None;
-    }
-
     let native = NativeResult {
         tool_call_id: &call.id,
         name: &call.function.name,
@@ -201,7 +189,6 @@ pub(super) fn retain_changed_files(
 
 pub struct BuiltEnvelope {
     pub envelope: Value,
-    pub privacy: Vec<Value>,
     pub images: Vec<MultimodalElement>,
     pub summary: String,
     pub diffs: Vec<Value>,
@@ -223,20 +210,10 @@ pub fn build_envelope(
     let mut images = Vec::new();
     let mut refs = Vec::new();
     let mut images_dropped = 0usize;
-    let mut privacy = Vec::new();
     let mut data = Value::Null;
     let mut ok = true;
     let mut have_data = false;
     for message in messages {
-        for key in ["privacy", "privacy_shell", "privacy_observation"] {
-            if let Some(record) = message.extra.get(key) {
-                privacy.push(if key == "privacy" {
-                    record.clone()
-                } else {
-                    json!({key: record})
-                });
-            }
-        }
         if !have_data {
             if let Some(output) = message.extra.get("tool_output") {
                 data = output.clone();
@@ -318,7 +295,6 @@ pub fn build_envelope(
     };
     BuiltEnvelope {
         envelope,
-        privacy,
         images,
         summary,
         diffs: retained_diffs,

@@ -1123,12 +1123,6 @@ async fn get_or_create_session_under_transition(
         let work_project_root =
             crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
         let persistence_binding = (loaded.source_path.clone(), loaded.source_pin);
-        let mut messages = std::mem::take(&mut loaded.messages);
-        let (compacted, messages) = tokio::task::spawn_blocking(move || {
-            let changed = crate::privacy::records::compact_stored_reconstruction_privacy(&mut messages);
-            (changed, messages)
-        }).await.map_err(|_| SessionOpenError::failed(chat_id, "could not prepare restored history"))?;
-        loaded.messages = messages;
         let persistence = loaded.persistence.take();
         if let Some(draft) = persistence.as_ref().and_then(|metadata| metadata.interrupted_draft.as_ref()).and_then(super::trajectories::interrupted_draft_view) {
             loaded.messages.push(draft);
@@ -1182,7 +1176,7 @@ async fn get_or_create_session_under_transition(
         {
             session.board_restored_pending_tools = session.has_pending_tool_result_window();
         }
-        if transition_identity_repaired || compacted {
+        if transition_identity_repaired {
             session.increment_version();
         }
         (session, false, transition_repair_patch)
@@ -2366,42 +2360,23 @@ mod tests {
             .with_short_description("cleanup order".to_string())
     }
 
-    fn legacy_reconstruction_trajectory(chat_id: &str) -> serde_json::Value {
-        let record = serde_json::json!({
-            "path": "a.rs",
-            "zone": "secrets",
-            "attribution": "declared",
-        });
-        let union = serde_json::json!({"files": [record]});
-        let payload = ["user", "event", "goal", "user"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, role)| {
-                let mut message = serde_json::json!({
-                    "message_id": format!("payload-{index}"),
-                    "role": role,
-                    "content": format!("{role} {index}"),
-                    "privacy": union.clone(),
-                });
-                match role {
-                    "goal" => {
-                        message["goal"] = serde_json::json!({"version": 1, "mode": "agent"});
-                    }
-                    "event" => {
-                        message["event"] = serde_json::json!({
-                            "subkind": "system_notice",
-                            "source": "test",
-                            "payload": {},
-                        });
-                    }
-                    _ => {}
-                }
-                message
-            })
-            .collect::<Vec<_>>();
-        serde_json::json!({
+    #[tokio::test]
+    async fn opening_a_transition_trajectory_repairs_response_identity() {
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_root =
+            crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
+        let (app, _config_dir) = test_app_with_workspace(&workspace_root).await;
+        let chat_id = "transition-identity-repair";
+        let path = workspace_root
+            .join(".refact")
+            .join("trajectories")
+            .join(format!("{chat_id}.json"));
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let trajectory = serde_json::json!({
             "id": chat_id,
-            "title": "Legacy reconstruction",
+            "title": "Transition identity repair",
             "model": "model",
             "mode": "agent",
             "tool_use": "agent",
@@ -2409,97 +2384,10 @@ mod tests {
             "updated_at": "2024-01-01T00:00:01Z",
             "include_project_info": true,
             "checkpoints_enabled": true,
-            "messages": [
-                {
-                    "message_id": "archived",
-                    "role": "user",
-                    "content": "archived",
-                },
-                {
-                    "message_id": "boundary",
-                    "role": "compression_report",
-                    "content": "Conversation context reconstructed.",
-                    "compression_report": {
-                        "kind": "reconstructed_history",
-                        "schema_version": 1,
-                        "payload": {"messages": payload},
-                    },
-                },
-            ],
-        })
-    }
-
-    fn payload_roles_carrying_privacy(messages: &[ChatMessage]) -> Vec<String> {
-        refact_core::active_context::active_context(messages)
-            .unwrap()
-            .messages
-            .into_iter()
-            .filter(|message| message.extra.contains_key("privacy"))
-            .map(|message| message.role)
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn opening_a_legacy_reconstruction_trajectory_compacts_and_rewrites_it() {
-        let workspace = tempfile::tempdir().unwrap();
-        let workspace_root =
-            crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
-        let (app, _config_dir) = test_app_with_workspace(&workspace_root).await;
-        let chat_id = "legacy-reconstruction-open";
-        let path = workspace_root
-            .join(".refact")
-            .join("trajectories")
-            .join(format!("{chat_id}.json"));
-        tokio::fs::create_dir_all(path.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(
-            &path,
-            serde_json::to_string(&legacy_reconstruction_trajectory(chat_id)).unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let session_arc =
-            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
-                .await
-                .unwrap();
-
-        let loaded_roles = {
-            let session = session_arc.lock().await;
-            payload_roles_carrying_privacy(&session.messages)
-        };
-        assert_eq!(loaded_roles, vec!["user"]);
-
-        super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
-        let rewritten = serde_json::from_str::<serde_json::Value>(
-            &tokio::fs::read_to_string(&path).await.unwrap(),
-        )
-        .unwrap();
-        let stored = crate::call_validation::deserialize_messages_from_post(
-            rewritten["messages"].as_array().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(payload_roles_carrying_privacy(&stored), vec!["user"]);
-    }
-
-    #[tokio::test]
-    async fn opening_a_transition_trajectory_needing_identity_repair_still_compacts() {
-        let workspace = tempfile::tempdir().unwrap();
-        let workspace_root =
-            crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
-        let (app, _config_dir) = test_app_with_workspace(&workspace_root).await;
-        let chat_id = "legacy-reconstruction-transition";
-        let path = workspace_root
-            .join(".refact")
-            .join("trajectories")
-            .join(format!("{chat_id}.json"));
-        tokio::fs::create_dir_all(path.parent().unwrap())
-            .await
-            .unwrap();
-        let mut trajectory = legacy_reconstruction_trajectory(chat_id);
-        trajectory["link_type"] = serde_json::json!("mode_transition");
-        trajectory["previous_response_id"] = serde_json::json!("resp-1");
+            "link_type": "mode_transition",
+            "previous_response_id": "resp-1",
+            "messages": [{"message_id": "first", "role": "user", "content": "hello"}],
+        });
         tokio::fs::write(&path, serde_json::to_string(&trajectory).unwrap())
             .await
             .unwrap();
@@ -2509,23 +2397,12 @@ mod tests {
                 .await
                 .unwrap();
 
-        let loaded_roles = {
-            let session = session_arc.lock().await;
-            payload_roles_carrying_privacy(&session.messages)
-        };
-        assert_eq!(loaded_roles, vec!["user"]);
-
         super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let rewritten = serde_json::from_str::<serde_json::Value>(
             &tokio::fs::read_to_string(&path).await.unwrap(),
         )
         .unwrap();
         assert!(rewritten.get("previous_response_id").is_none());
-        let stored = crate::call_validation::deserialize_messages_from_post(
-            rewritten["messages"].as_array().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(payload_roles_carrying_privacy(&stored), vec!["user"]);
     }
 
     #[tokio::test]

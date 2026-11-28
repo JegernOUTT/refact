@@ -555,17 +555,9 @@ struct CardEvidenceRunner {
     request: VerifyCardRequest,
     candidate: ValidatedCommandCheckout,
     expected: ExpectedCardState,
-    output_records: std::sync::Mutex<crate::coordination::provenance::WorkProvenance>,
 }
 
 impl CardEvidenceRunner {
-    async fn model(&self) -> Result<String, String> {
-        match &self.actor {
-            VerifierActor::Planner(ccx) => Ok(ccx.lock().await.current_model.clone()),
-            VerifierActor::Finished(_) => resolve_verifier_model(self.gcx.clone()).await,
-        }
-    }
-
     async fn abort_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         match &self.actor {
             VerifierActor::Planner(ccx) => ccx.lock().await.abort_flag.clone(),
@@ -1486,7 +1478,6 @@ async fn verify_card_inner(
         request: request.clone(),
         candidate,
         expected,
-        output_records: std::sync::Mutex::new(Default::default()),
     };
     runner.revalidate().await?;
     let cache = crate::chat::evidence_cache::evidence_cache();
@@ -1620,19 +1611,8 @@ async fn verify_card_inner(
                 .filter(|line| !line.starts_with('('))
                 .map(|line| worktree.join(line)),
         );
-        let mut records = crate::privacy::records::declared_file_records(&gcx, paths)
-            .map_err(|_| "verification review provenance unavailable")?;
-        let (observed, complete) = runner
-            .output_records
-            .lock()
-            .map_err(|_| "verification provenance unavailable")?
-            .snapshot(0, &crate::file_activity::settings());
-        if !complete {
-            return Err("verification provenance bound exceeded".into());
-        }
-        records.extend(observed);
         let review =
-            run_verifier_review(gcx.clone(), prompt, card.agent_chat_id.as_deref(), records).await;
+            run_verifier_review(gcx.clone(), prompt, card.agent_chat_id.as_deref(), paths).await;
         let review_unavailable = review.is_err();
         let review_error = review.as_ref().err().cloned();
         let findings = review.unwrap_or_else(|error| ReviewFindings {
@@ -1915,16 +1895,6 @@ pub(crate) async fn run_verification_argv_impl(
     .await
 }
 
-struct VerifierOutputAudit(crate::call_validation::ChatMessage);
-
-impl refact_privacy::PrivacyAudited for VerifierOutputAudit {
-    fn privacy_records(
-        &self,
-    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-        refact_privacy::records_from_messages(std::slice::from_ref(&self.0))
-    }
-}
-
 fn unrun_verification(
     command: &str,
     reason: String,
@@ -2031,8 +2001,6 @@ async fn run_verification_argv_scoped(
             verifier_env.into_iter().collect(),
             skip_gui_build.as_deref(),
         ),
-        chat_mode: None,
-        escalation: None,
     };
     let policy = if let Some(runner) = runner {
         crate::exec::command_policy::build_verifier_exec_request(
@@ -2065,7 +2033,6 @@ async fn run_verification_argv_scoped(
     if let Some(runner) = runner {
         request = request
             .with_abort_flag(runner.abort_flag().await)
-            .with_observe(true)
             .with_owner(crate::exec::ExecOwnerMeta {
                 workspace: Some(runner.candidate.root().to_path_buf()),
                 ..Default::default()
@@ -2112,91 +2079,6 @@ async fn run_verification_argv_scoped(
         }
     }
     let mut output = format!("{stdout}{stderr}");
-    if let Some(runner) = runner {
-        let clearance = async {
-            let model = runner
-                .model()
-                .await
-                .map_err(|_| "verification destination unavailable")?;
-            let destination = crate::privacy::records::provider_destination(&model);
-            let mut message = crate::call_validation::ChatMessage {
-                role: "tool".into(),
-                content: crate::call_validation::ChatContent::SimpleText(output.clone()),
-                ..Default::default()
-            };
-            let decision = crate::privacy::records::apply_shell_observation(
-                &gcx,
-                command,
-                &effective_cwd,
-                &destination,
-                result.observation.clone(),
-                &crate::privacy::records::new_derived_privacy_zones(),
-                &mut message,
-            )
-            .await
-            .map_err(|_| "verification output privacy check unavailable")?;
-            if !matches!(decision, crate::privacy::records::ShellReadDecision::Pass) {
-                return Err(
-                    "verification output requires privacy approval or is withheld".to_string(),
-                );
-            }
-            let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-                .await
-                .map_err(|_| "verification destination unavailable")?;
-            let record = crate::caps::resolve_chat_model(caps, &model)
-                .map_err(|_| "verification destination unavailable")?;
-            crate::privacy::destinations::clear_for_model(
-                &gcx,
-                VerifierOutputAudit(message.clone()),
-                &record.base,
-            )
-            .map_err(|_| "verification output is not cleared for destination")?;
-            if let Ok(review_model) = resolve_verifier_model(gcx.clone()).await {
-                let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
-                    .await
-                    .map_err(|_| "verification review destination unavailable")?;
-                let review_record = crate::caps::resolve_chat_model(caps, &review_model)
-                    .map_err(|_| "verification review destination unavailable")?;
-                crate::privacy::destinations::clear_for_model(
-                    &gcx,
-                    VerifierOutputAudit(message.clone()),
-                    &review_record.base,
-                )
-                .map_err(|_| "verification output is not cleared for review destination")?;
-            }
-            let settings = crate::file_activity::settings();
-            let mut provenance = runner
-                .output_records
-                .lock()
-                .map_err(|_| "verification provenance unavailable")?;
-            provenance.observe(&message, 0, &settings);
-            if !provenance.snapshot(0, &settings).1 {
-                return Err("verification provenance bound exceeded".to_string());
-            }
-            Ok::<_, String>(message.content.content_text_only())
-        }
-        .await;
-        match clearance {
-            Ok(cleared) => output = cleared,
-            Err(error) => {
-                let exit_code = match &result.snapshot.status {
-                    ExecStatus::Exited {
-                        exit_code,
-                    } => *exit_code,
-                    _ => None,
-                };
-                return VerificationResult {
-                    command: command.into(),
-                    exit_code,
-                    passed: false,
-                    output_tail: format!("command attempted; output withheld: {error}"),
-                    outcome: VerificationOutcome::PolicyDenied,
-                    from_cache: false,
-                    executed_at: Some(executed_at.clone()),
-                };
-            }
-        }
-    }
     let (exit_code, passed, outcome) = match &result.snapshot.status {
         ExecStatus::Exited {
             exit_code,
@@ -2205,18 +2087,6 @@ async fn run_verification_argv_scoped(
             exit_code == &Some(0),
             verification_outcome_for_exit(*exit_code, &output),
         ),
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => {
-            output.push_str(&format!(
-                "sandbox launcher failed before command execution with exit code {exit_code}"
-            ));
-            (
-                Some(*exit_code),
-                false,
-                VerificationOutcome::InfrastructureFailed,
-            )
-        }
         ExecStatus::TimedOut => {
             output.push_str(&format!(
                 "command timed out after {} seconds",
@@ -2264,9 +2134,12 @@ async fn run_verifier_review(
     gcx: Arc<GlobalContext>,
     prompt: String,
     parent_chat_id: Option<&str>,
-    records: Vec<refact_privacy::FileRecord>,
+    paths: Vec<PathBuf>,
 ) -> Result<ReviewFindings, String> {
     let model = resolve_verifier_model(gcx.clone()).await?;
+    let destination = crate::privacy::records::provider_destination(&model);
+    crate::privacy::filename_filter::check_paths(&gcx, &destination, paths.iter().map(PathBuf::as_path))
+        .map_err(|error| error.to_string())?;
     let config = crate::subchat::SubchatConfig {
         parent_inherited_launch: None,
         runner_lease_token: None,
@@ -2310,13 +2183,12 @@ async fn run_verifier_review(
         step_progress: None,
         trace_parent: crate::subchat::TraceParent::from_parts(parent_chat_id, None),
     };
-    let mut message = event(
+    let message = event(
         EventSubkind::VerifierReport,
         VERIFIER_SOURCE,
         json!({ "kind": "verifier_review_prompt" }),
         prompt,
     );
-    crate::privacy::records::merge_records(&mut message, records);
     let result = crate::subchat::run_subchat(gcx, vec![message], config).await?;
     let answer = result
         .messages

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use glob::Pattern;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::policy::{PrivacyPolicy, ShellBehavior, Zone};
+use crate::policy::{PrivacyPolicy, Zone};
 
 #[cfg(test)]
 thread_local! {
@@ -241,23 +241,25 @@ fn canonical_pattern_aliases(pattern: &str) -> Vec<String> {
 
 impl PrivacyPolicy {
     pub fn compile(&self) -> Result<CompiledPolicy, PolicyError> {
-        let mut zones = Vec::with_capacity(self.zones.len() + 2);
+        let user_rules_disabled = self.enabled == Some(false);
+        let user_zones = if user_rules_disabled { &[][..] } else { self.zones.as_slice() };
+        let mut zones = Vec::with_capacity(user_zones.len() + 2);
         let mut blocked = compile_patterns(&crate::builtin::deny_patterns())?
             .into_iter()
             .map(|pattern| PrefixedPattern::new(pattern).requiring(crate::builtin::PROFILES_DIR))
             .collect::<Vec<_>>();
-        blocked.extend(compile_zone_patterns(&self.blocked)?);
+        let user_blocked = if user_rules_disabled { &[][..] } else { self.blocked.as_slice() };
+        blocked.extend(compile_zone_patterns(user_blocked)?);
         zones.push(CompiledZone {
             zone: Zone {
                 name: "blocked".to_string(),
-                patterns: self.blocked.clone(),
+                patterns: user_blocked.to_vec(),
                 send_to: Vec::new(),
-                on_shell_read: ShellBehavior::Deny,
             },
             patterns: blocked,
         });
 
-        for zone in &self.zones {
+        for zone in user_zones {
             if zone.name.starts_with("effective:") || zone.name.contains('+') {
                 return Err(PolicyError::InvalidZoneName {
                     name: zone.name.clone(),
@@ -279,7 +281,6 @@ impl PrivacyPolicy {
                     name: "normal".to_string(),
                     patterns: vec!["**".to_string()],
                     send_to: vec!["*".to_string()],
-                    on_shell_read: ShellBehavior::Withhold,
                 };
                 let index = zones.len();
                 zones.push(CompiledZone {
@@ -550,15 +551,10 @@ fn effective_zone(zones: &[(usize, &Zone)]) -> Option<Zone> {
         .fold(first.send_to.clone(), |allowed, (_, zone)| {
             intersect_destinations(&allowed, &zone.send_to)
         });
-    let on_shell_read = zones
-        .iter()
-        .fold(ShellBehavior::Withhold, |strictest, (_, zone)| {
-            strictest_shell_behavior(strictest, zone.on_shell_read)
-        });
     let name = zones
         .iter()
         .filter(|(_, zone)| {
-            same_destinations(&zone.send_to, &send_to) && zone.on_shell_read == on_shell_read
+            same_destinations(&zone.send_to, &send_to)
         })
         .min_by_key(|(index, _)| *index)
         .map(|(_, zone)| zone.name.clone())
@@ -576,7 +572,6 @@ fn effective_zone(zones: &[(usize, &Zone)]) -> Option<Zone> {
         name,
         patterns: Vec::new(),
         send_to,
-        on_shell_read,
     })
 }
 
@@ -616,16 +611,6 @@ fn same_destinations(left: &[String], right: &[String]) -> bool {
         }
     };
     canonical(left) == canonical(right)
-}
-
-fn strictest_shell_behavior(left: ShellBehavior, right: ShellBehavior) -> ShellBehavior {
-    use ShellBehavior::{Ask, Deny, Withhold};
-
-    match (left, right) {
-        (Deny, _) | (_, Deny) => Deny,
-        (Ask, _) | (_, Ask) => Ask,
-        (Withhold, Withhold) => Withhold,
-    }
 }
 
 fn normalize(value: &str) -> String {
@@ -746,7 +731,6 @@ fn normalized_candidates(paths: &[PathBuf]) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use crate::destination::{Destination, DestinationId, DestinationKind};
-    use crate::policy::{ShellBehavior, SubagentPolicy};
 
     fn owner_oracle(batch: &mut ClassificationBatch, paths: &[PathBuf], roots: &[PathBuf]) {
         let absolute_roots = roots
@@ -792,17 +776,15 @@ mod tests {
                     let mut zones = vec![
                         zone("duplicate", &["early.txt"], &["a", "b"]),
                         zone("normal", &normal_patterns, &["*"]),
-                        zone_with_shell_behavior(
+                        zone(
                             "other",
                             &["other.txt"],
                             &["b"],
-                            ShellBehavior::Deny,
                         ),
-                        zone_with_shell_behavior(
+                        zone(
                             "duplicate",
                             &["late.txt", "café.txt"],
                             &["b"],
-                            ShellBehavior::Deny,
                         ),
                     ];
                     if reversed {
@@ -979,7 +961,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let compiled = policy(vec![
             zone("duplicate", &["early.txt"], &["a", "b"]),
-            zone_with_shell_behavior("duplicate", &["late.txt"], &["b"], ShellBehavior::Deny),
+            zone("duplicate", &["late.txt"], &["b"]),
             zone("normal", &["never"], &["*"]),
         ])
         .compile()
@@ -998,7 +980,6 @@ mod tests {
                 );
                 if name == "late.txt" {
                     assert_eq!(expected.send_to, ["b"]);
-                    assert_eq!(expected.on_shell_read, ShellBehavior::Deny);
                 }
             }
         }
@@ -1187,13 +1168,12 @@ mod tests {
         }
         for normal_patterns in [vec!["never-matches"], vec!["first/*"], vec!["**"]] {
             let compiled = policy(vec![
-                zone_with_shell_behavior("first", &["first/*"], &["a", "b"], ShellBehavior::Ask),
+                zone("first", &["first/*"], &["a", "b"]),
                 zone("normal", &normal_patterns, &["*"]),
-                zone_with_shell_behavior(
+                zone(
                     "second",
                     &["second/*", "café.txt"],
                     &["b", "c"],
-                    ShellBehavior::Deny,
                 ),
                 zone("duplicate", &["x.txt"], &["a"]),
                 zone("duplicate", &["never"], &[]),
@@ -1209,8 +1189,8 @@ mod tests {
             assert_batch_oracle(&compiled, &paths, &reversed_roots);
         }
         let compiled = policy(vec![
-            zone_with_shell_behavior("first", &["first/*"], &["a", "b"], ShellBehavior::Ask),
-            zone_with_shell_behavior("second", &["second/*"], &["b", "c"], ShellBehavior::Deny),
+            zone("first", &["first/*"], &["a", "b"]),
+            zone("second", &["second/*"], &["b", "c"]),
         ])
         .compile()
         .unwrap();
@@ -1223,7 +1203,6 @@ mod tests {
         );
         assert_eq!(result.name, "effective:first+second");
         assert_eq!(result.send_to, ["b"]);
-        assert_eq!(result.on_shell_read, ShellBehavior::Deny);
     }
 
     #[cfg(unix)]
@@ -1298,14 +1277,13 @@ mod tests {
     #[test]
     fn later_duplicate_name_keeps_matched_zone_and_first_name_order() {
         let compiled = policy(vec![
-            zone_with_shell_behavior(
+            zone(
                 "duplicate",
                 &["early.txt"],
                 &["a", "b"],
-                ShellBehavior::Withhold,
             ),
-            zone_with_shell_behavior("other", &["other.txt"], &["b"], ShellBehavior::Deny),
-            zone_with_shell_behavior("duplicate", &["late.txt"], &["b"], ShellBehavior::Deny),
+            zone("other", &["other.txt"], &["b"]),
+            zone("duplicate", &["late.txt"], &["b"]),
         ])
         .compile()
         .unwrap();
@@ -1318,7 +1296,6 @@ mod tests {
                 name: "duplicate".into(),
                 patterns: Vec::new(),
                 send_to: vec!["b".into()],
-                on_shell_read: ShellBehavior::Deny,
             }
         );
         assert_eq!(compiled.zone_for_path(Path::new("late.txt")).send_to, ["b"]);
@@ -1555,22 +1532,12 @@ mod tests {
         }
     }
 
-    fn zone_with_shell_behavior(
-        name: &str,
-        patterns: &[&str],
-        send_to: &[&str],
-        on_shell_read: ShellBehavior,
-    ) -> Zone {
+    fn zone(name: &str, patterns: &[&str], send_to: &[&str]) -> Zone {
         Zone {
             name: name.to_string(),
             patterns: patterns.iter().map(|value| (*value).to_string()).collect(),
             send_to: send_to.iter().map(|value| (*value).to_string()).collect(),
-            on_shell_read,
         }
-    }
-
-    fn zone(name: &str, patterns: &[&str], send_to: &[&str]) -> Zone {
-        zone_with_shell_behavior(name, patterns, send_to, ShellBehavior::Withhold)
     }
 
     #[test]
@@ -1670,7 +1637,6 @@ mod tests {
         PrivacyPolicy {
             blocked: Vec::new(),
             zones,
-            subagents: SubagentPolicy::default(),
             ..Default::default()
         }
     }
@@ -1873,39 +1839,9 @@ mod tests {
                     name: "effective:a+b".to_string(),
                     patterns: Vec::new(),
                     send_to: Vec::new(),
-                    on_shell_read: ShellBehavior::Withhold,
                 }
             );
         }
-    }
-
-    #[test]
-    fn strictest_zone_combines_shell_behavior() {
-        let policy = policy(vec![
-            zone_with_shell_behavior(
-                "withhold",
-                &["withhold.txt"],
-                &["provider-a"],
-                ShellBehavior::Withhold,
-            ),
-            zone_with_shell_behavior("ask", &["ask.txt"], &["provider-a"], ShellBehavior::Ask),
-            zone_with_shell_behavior("deny", &["deny.txt"], &["provider-a"], ShellBehavior::Deny),
-            zone("normal", &["*"], &["*"]),
-        ]);
-        let compiled = policy.compile().expect("policy should compile");
-
-        assert_eq!(
-            compiled
-                .strictest_zone_for_paths([Path::new("withhold.txt"), Path::new("ask.txt")])
-                .on_shell_read,
-            ShellBehavior::Ask
-        );
-        assert_eq!(
-            compiled
-                .strictest_zone_for_paths([Path::new("ask.txt"), Path::new("deny.txt")])
-                .on_shell_read,
-            ShellBehavior::Deny
-        );
     }
 
     #[test]
@@ -1923,13 +1859,11 @@ mod tests {
     }
 
     #[test]
-    fn policy_defaults_are_restrictive_except_for_subagent_reports() {
+    fn policy_defaults_have_no_configured_patterns() {
         let policy: PrivacyPolicy = serde_yaml::from_str("{}").expect("policy should deserialize");
 
         assert!(policy.blocked.is_empty());
         assert!(policy.zones.is_empty());
-        assert!(policy.subagents.report_declassifies);
-        assert_eq!(Zone::default().on_shell_read, ShellBehavior::Withhold);
     }
 
     #[test]
@@ -2117,11 +2051,10 @@ mod tests {
         std::os::unix::fs::symlink(&real, &spelling).unwrap();
         std::os::unix::fs::symlink(&secret, &indirect).unwrap();
         let pattern = spelling.join("Secret.txt").to_string_lossy().into_owned();
-        let compiled = policy(vec![zone_with_shell_behavior(
+        let compiled = policy(vec![zone(
             "guarded",
             &[&pattern],
             &[],
-            ShellBehavior::Deny,
         )])
         .compile()
         .unwrap();
@@ -2130,7 +2063,6 @@ mod tests {
             let zone = compiled.zone_for_path(path);
             assert_eq!(zone.name, "guarded", "{}", path.display());
             assert!(zone.send_to.is_empty());
-            assert_eq!(zone.on_shell_read, ShellBehavior::Deny);
         }
         assert_eq!(compiled.zone_for_path(&sibling).name, "normal");
         assert_eq!(
@@ -2142,7 +2074,6 @@ mod tests {
         let strictest = compiled.strictest_zone_for_paths([&sibling, &indirect]);
         assert_eq!(strictest.name, "guarded");
         assert!(strictest.send_to.is_empty());
-        assert_eq!(strictest.on_shell_read, ShellBehavior::Deny);
         assert!(compile_patterns(&[pattern.clone()])
             .unwrap()
             .iter()
@@ -2167,7 +2098,7 @@ mod tests {
             let pattern = spelling.join("ok.txt").to_string_lossy().into_owned();
             let compiled = policy(vec![
                 zone("allowed", &[&pattern], &["*"]),
-                zone_with_shell_behavior("denied", &["**"], &[], ShellBehavior::Deny),
+                zone("denied", &["**"], &[]),
             ])
             .compile()
             .unwrap();
@@ -2176,12 +2107,10 @@ mod tests {
             let denied = compiled.zone_for_path(&unrelated);
             assert_eq!(denied.name, "denied", "{name}");
             assert!(denied.send_to.is_empty());
-            assert_eq!(denied.on_shell_read, ShellBehavior::Deny);
             let paths = [&secret, &unrelated];
             let strictest = compiled.strictest_zone_for_paths(paths);
             assert_eq!(strictest.name, "denied", "{name}");
             assert!(strictest.send_to.is_empty());
-            assert_eq!(strictest.on_shell_read, ShellBehavior::Deny);
             let mut batch = ClassificationBatch::new(compiled);
             assert_eq!(
                 batch.strictest_zone_for_paths_with_roots(paths, [] as [&Path; 0]),

@@ -151,7 +151,6 @@ async fn logs_refuse_when_the_privacy_policy_cannot_be_loaded() {
         project_root: Some(dir.path().join("project")),
         settings: crate::runtime_settings::current().coordination,
         llm: None,
-        run_privacy: Default::default(),
         nested: super::super::NestedCalls {
             used: 0,
             limit: 1,

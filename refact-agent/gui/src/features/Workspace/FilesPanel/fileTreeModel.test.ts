@@ -11,7 +11,7 @@ const entry = (
   path: `/root/${name}`,
   size,
   kind,
-  privacy_zone: { name: "normal", send_to: ["*"], on_shell_read: "withhold" },
+  privacy_zone: { name: "normal", send_to: ["*"] },
 });
 
 describe("Explorer ordering", () => {

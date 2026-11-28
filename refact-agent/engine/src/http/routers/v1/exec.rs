@@ -455,9 +455,6 @@ fn status_label(status: &ExecStatus) -> &'static str {
         ExecStatus::Exited {
             ..
         } => "exited",
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => "sandbox_launcher_failed",
         ExecStatus::Failed {
             ..
         } => "failed",

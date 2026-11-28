@@ -431,7 +431,7 @@ pub(crate) async fn document_at_revision(
 pub async fn preflight_tool_records(
     app: &crate::app_state::AppState,
     caller: &Caller,
-) -> Result<Vec<refact_privacy::FileRecord>, String> {
+) -> Result<(), String> {
     let runtime = runtime(app, caller).await?;
     privacy::preflight_metadata(app, &runtime, caller).await
 }

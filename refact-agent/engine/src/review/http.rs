@@ -35,24 +35,8 @@ async fn resolve(
         .await
         .map_err(|e| error(StatusCode::NOT_FOUND, e))
 }
-/// Provenance lists stay in the store, and of the
-/// unchanged files only those the review points at are listed; the rest load on demand.
+/// Of the unchanged files only those the review points at are listed; the rest load on demand.
 pub(crate) fn slim(mut review: Review) -> Review {
-    review.privacy.clear();
-    for material in &mut review.materials {
-        if let Some(labels) = material.input_digests.get_mut("derived_origin_labels") {
-            labels.clear();
-        }
-    }
-    for contribution in review
-        .threads
-        .iter_mut()
-        .flat_map(|thread| thread.contributions.iter_mut())
-    {
-        if let Some(context) = &mut contribution.context {
-            context.privacy.clear();
-        }
-    }
     let mut keep: HashSet<String> = review
         .candidates
         .iter()

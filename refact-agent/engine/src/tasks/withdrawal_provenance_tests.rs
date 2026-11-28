@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use refact_chat_api::QuestionState;
-use refact_privacy::{PrivacyPolicy, ShellBehavior, Zone};
+use refact_privacy::{PrivacyPolicy, Zone};
 
 use crate::caps::BaseModelRecord;
 use crate::chat::questions_closure_tests::{ask, fixture, Fixture};
@@ -106,7 +106,6 @@ async fn withdrawn_board_rows_stay_visible_to_a_cleared_model() {
             name: "project".into(),
             patterns: vec![format!("{}/**", root.display()), root.display().to_string()],
             send_to: vec!["trusted".into()],
-            on_shell_read: ShellBehavior::Withhold,
         }],
         ..Default::default()
     });
@@ -140,7 +139,7 @@ async fn withdrawn_board_rows_stay_visible_to_a_cleared_model() {
 }
 
 #[tokio::test]
-async fn provenance_stays_complete_on_the_next_write() {
+async fn board_authority_stays_valid_on_the_next_write() {
     let f = provenanced_fixture().await;
     withdraw(&f).await;
     let (before, _) = persisted(&f).await;
@@ -156,9 +155,5 @@ async fn provenance_stays_complete_on_the_next_write() {
     .unwrap();
     let (board, provenance) = persisted(&f).await;
     assert_eq!(board.rev, before.rev + 1);
-    assert!(
-        provenance.complete,
-        "withdrawal must not poison later provenance"
-    );
     assert!(provenance.valid_for(&board, &crate::file_activity::settings()));
 }

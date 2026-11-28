@@ -34,7 +34,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chat.messages",
-            summary: "This chat's messages by index range with roles, sizes and token estimates; their privacy records travel with the content into this run.",
+            summary: "This chat's messages by index range with roles, sizes and token estimates.",
             class: EngineClass::Read,
             input: || json!({"type":"object","additionalProperties":false,"properties":{
                 "start":{"type":"integer","minimum":0,"description":"First index; the last `limit` messages by default."},
@@ -50,7 +50,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chat.queue",
-            summary: "This chat's queued commands and pending deliveries; delivery previews carry their privacy records.",
+            summary: "This chat's queued commands and pending deliveries.",
             class: EngineClass::Read,
             input: none,
             output: || Some(json!({"type":"object","required":["items","size"],"properties":{"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"kind":{"enum":["command","delivery"]},"command_type":{"type":"string"},"priority":{"type":"boolean"},"preview":{"type":"string"},"push":{"type":"string"},"source":{"type":"string"},"enqueued_at_ms":{"type":"integer"}}}},"size":{"type":"integer"}}})),
@@ -196,7 +196,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chat.send",
-            summary: "Queue a follow-up user message for this chat: it lands after this turn and starts a new turn, which cannot raise engine change cards. The text stays literal (no @ commands) and carries this run's privacy records.",
+            summary: "Queue a follow-up user message for this chat: it lands after this turn and starts a new turn, which cannot raise engine change cards. The text stays literal (no @ commands).",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","minLength":1,"maxLength":20000}}}),
             output: || Some(json!({"type":"object","required":["request_id","outcome"],"properties":{"request_id":{"type":"string"},"outcome":{"enum":["delivered","queued","duplicate","expired","superseded","sealed"]}}})),
@@ -476,29 +476,6 @@ pub(super) fn message_rows(
 }
 
 /// Privacy records the returned messages carry, in the shape the run taint expects.
-pub(super) fn carried_records(
-    messages: &[ChatMessage],
-    whose: &str,
-) -> Result<Vec<Value>, EngineError> {
-    let records = crate::privacy::records::records_to_carry(messages).map_err(|e| {
-        EngineError::Failed(format!(
-            "the privacy records of {whose} messages could not be read ({}); nothing was returned",
-            e.message
-        ))
-    })?;
-    let mut out = Vec::new();
-    if !records.is_empty() {
-        out.push(json!({"files":to_value(records)?}));
-    }
-    for message in messages {
-        for key in ["privacy_shell", "privacy_observation"] {
-            if let Some(observation) = message.extra.get(key) {
-                out.push(json!({key: observation}));
-            }
-        }
-    }
-    Ok(out)
-}
 
 fn messages<'a>(
     ctx: &'a EngineCtx,
@@ -516,11 +493,8 @@ fn messages<'a>(
                 s.messages[range.start..range.end].to_vec(),
             )
         };
-        let (rows, selected) = message_rows(&slice, range, args, true);
+        let (rows, _) = message_rows(&slice, range, args, true);
         let mut output = EngineOutput::new(Value::Null, "");
-        if args.get("content").and_then(Value::as_bool) != Some(false) {
-            output.privacy = carried_records(&selected, "this chat's")?;
-        }
         let end = range + slice.len();
         output.text = format!("messages {range}..{end} of {total}");
         output.data = json!({"total":total,"start":range,"messages":rows});
@@ -569,7 +543,6 @@ fn queue<'a>(
             json!({"items":rows,"size":items.len()}),
             format!("{} queued ({delivery_count} deliveries)", items.len()),
         );
-        output.privacy = carried_records(&deliveries, "the queued deliveries'")?;
         Ok(output)
     })
 }
@@ -2070,15 +2043,6 @@ fn set_auto_approve<'a>(
     })
 }
 
-async fn follow_up_clearance(ctx: &EngineCtx, model: &str) -> Result<(), EngineError> {
-    ctx.clear_for(&crate::privacy::records::provider_destination(model))
-        .await
-        .map_err(|refusal| {
-            EngineError::Permission(format!(
-                "the message cannot go to this chat's model: {refusal}"
-            ))
-        })
-}
 
 fn send_follow_up_preview<'a>(
     ctx: &'a EngineCtx,
@@ -2091,7 +2055,6 @@ fn send_follow_up_preview<'a>(
             .map_err(EngineError::Type)?;
         let model = this_session(ctx).await?.lock().await.thread.model.clone();
         let resolved = super::chats::effective_model(ctx, &model).await;
-        follow_up_clearance(ctx, &resolved).await?;
         Ok(Preview {
             title: "send a follow-up message to this chat".into(),
             items: vec![super::mask::item("message", None, Some(json!(text)))],
@@ -2114,12 +2077,10 @@ fn send_follow_up<'a>(
             "chat.send",
             &json!({"model":model,"resolved_model":resolved}),
         )?;
-        follow_up_clearance(ctx, &resolved).await?;
         let mut message = ChatMessage::new(
             "user".into(),
             args["text"].as_str().unwrap_or_default().to_string(),
         );
-        crate::privacy::records::merge_records(&mut message, super::chats::run_records(ctx).await?);
         let delivery = refact_chat_api::PendingDelivery::new(
             vec![message],
             refact_chat_api::PushMode::WhenIdle,
@@ -2307,14 +2268,11 @@ fn patch_this_preview<'a>(
         let session = this_session(ctx).await?;
         let model = session.lock().await.thread.model.clone();
         let resolved = super::chats::effective_model(ctx, &model).await;
-        follow_up_clearance(ctx, &resolved).await?;
-        let records = super::chats::run_records(ctx).await?;
-        let carry = super::chats::carry_records(&records);
         let s = session.lock().await;
         let pin = TurnPin::of(&s, &ctx.outer_tool_call_id)?;
         turn_refusal(&s.messages, pin.tail, &ops)?;
         let outcome =
-            plan_history_patch(&s.messages[..pin.tail], &ops, &patch_env(&s.thread, &carry))
+            plan_history_patch(&s.messages[..pin.tail], &ops, &patch_env(&s.thread, &|_| Ok(())))
                 .map_err(super::chats::patch_refusal)?;
         let plan = match outcome {
             PatchOutcome::NothingToChange => {
@@ -2379,13 +2337,6 @@ fn patch_this<'a>(
             )
         };
         let plan: PatchThisPlan = ctx.take_plan("chat.patch", &state)?;
-        follow_up_clearance(ctx, &resolved).await?;
-        let records = super::chats::run_records(ctx)
-            .await?
-            .iter()
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| EngineError::Failed(e.to_string()))?;
         let raw_ops: Vec<Value> = serde_json::from_value(args["ops"].clone())
             .map_err(|e| EngineError::Type(format!("ops: {e}")))?;
         let request_id = queue_built(ctx, &session, |s| {
@@ -2399,7 +2350,6 @@ fn patch_this<'a>(
             Ok(refact_chat_api::ChatCommand::PatchMessages {
                 patch: refact_chat_api::QueuedPatch {
                     ops: raw_ops,
-                    records,
                     prefix: pin.prefix,
                     tail: pin.tail,
                     turn_at_ms: pin.turn_at_ms,
@@ -2444,11 +2394,7 @@ pub(crate) fn apply_queued_patch(
     }
     let ops: Vec<PatchOp> = serde_json::from_value(Value::Array(patch.ops.clone()))
         .map_err(|e| format!("its ops do not parse: {e}"))?;
-    let records: Vec<refact_privacy::FileRecord> =
-        serde_json::from_value(Value::Array(patch.records.clone()))
-            .map_err(|e| format!("its privacy records do not parse: {e}"))?;
-    let carry = super::chats::carry_records(&records);
-    let planned = match plan_history_patch(&s.messages, &ops, &patch_env(&s.thread, &carry))
+    let planned = match plan_history_patch(&s.messages, &ops, &patch_env(&s.thread, &|_| Ok(())))
         .map_err(|refusal| refusal.reason().to_string())?
     {
         PatchOutcome::Planned(plan) => plan,

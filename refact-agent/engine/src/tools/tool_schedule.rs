@@ -67,23 +67,17 @@ async fn execute_automation(
             return Err("automation checkout scope mismatch".into());
         }
     }
-    let mut records = crate::apps::preflight_tool_records(&app, &caller).await?;
+    crate::apps::preflight_tool_records(&app, &caller).await?;
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-    records.extend(crate::privacy::records::declared_file_records(
-        &app.gcx,
-        vec![project.root.join(".refact/automations.json")],
-    )?);
     let caller_scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)
         .await
         .map_err(|e| e.to_string())?;
-    let mut preflight = crate::call_validation::ChatMessage::default();
-    crate::privacy::records::merge_records(&mut preflight, records.clone());
-    crate::privacy::destinations::clear_for_model(
-        &app.gcx,
-        Audit(vec![preflight]),
-        caller_scope.model.as_ref().ok_or("model unavailable")?,
-    )
-    .map_err(|e| e.model_facing())?;
+    let destination = crate::privacy::records::provider_destination(
+        &caller_scope.model.as_ref().ok_or("model unavailable")?.id,
+    );
+    let catalog = project.root.join(".refact/automations.json");
+    crate::privacy::filename_filter::check_paths(&app.gcx, &destination, [catalog.as_path()])
+        .map_err(|error| error.to_string())?;
     let rt =
         crate::scheduler::generic_runtime::runtime(app.gcx.clone(), project.root.clone()).await?;
     let required_id = || id.as_deref().ok_or("id required".to_string());
@@ -165,31 +159,14 @@ async fn execute_automation(
             )
         }
     };
-    let mut message = crate::call_validation::ChatMessage {
+    let message = crate::call_validation::ChatMessage {
         role: "tool".into(),
         tool_call_id: call_id.into(),
         content: crate::call_validation::ChatContent::SimpleText(value.to_string()),
         ..Default::default()
     };
-    crate::privacy::records::merge_records(&mut message, records);
-    struct Audit(Vec<crate::call_validation::ChatMessage>);
-    impl refact_privacy::PrivacyAudited for Audit {
-        fn privacy_records(
-            &self,
-        ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError>
-        {
-            refact_privacy::records_from_messages(&self.0)
-        }
-    }
-    let caller_scope = crate::coordination::scope::model_caller(&app, &chat_id, &model)
-        .await
-        .map_err(|e| e.to_string())?;
-    crate::privacy::destinations::clear_for_model(
-        &app.gcx,
-        Audit(vec![message.clone()]),
-        caller_scope.model.as_ref().ok_or("model unavailable")?,
-    )
-    .map_err(|e| e.model_facing())?;
+    crate::privacy::filename_filter::check_paths(&app.gcx, &destination, [catalog.as_path()])
+        .map_err(|error| error.to_string())?;
     Ok((false, vec![ContextEnum::ChatMessage(message)]))
 }
 

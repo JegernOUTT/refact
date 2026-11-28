@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use refact_agentic::mode_transition::LIVE_AGENTS_EVENT_SOURCE;
@@ -11,18 +10,10 @@ use crate::call_validation::ChatMessage;
 use crate::chat::internal_roles::{event, EventSubkind};
 use crate::global_context::GlobalContext;
 
-#[derive(Clone, Debug, Default)]
-pub struct AgentProvenance {
-    pub records: Vec<refact_privacy::FileRecord>,
-    pub launch_cleared: bool,
-    pub child_content_cleared: bool,
-}
-
 #[derive(Clone, Debug)]
 struct LiveAgent {
     agent_id: String,
     state: Value,
-    records: Vec<refact_privacy::FileRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,40 +120,17 @@ fn scoped_agents(scope_chat_id: &str, all: &[BackgroundAgent]) -> Vec<ScopedAgen
     result
 }
 
-fn agent_state(agent: &ScopedAgent, provenance: &AgentProvenance) -> Value {
+fn agent_state(agent: &ScopedAgent) -> Value {
     let record = &agent.record;
-    let launch_text = |value: Option<&String>| {
-        if provenance.launch_cleared {
-            json!(value)
-        } else {
-            json!(value.map(|_| "[withheld: launch provenance unavailable; retrieve via agent_id]"))
-        }
-    };
-    let child_text = |value: &Option<String>| {
-        if provenance.child_content_cleared {
-            json!(value)
-        } else {
-            json!(value
-                .as_ref()
-                .map(|_| "[withheld: child provenance unavailable]"))
-        }
-    };
     let questions = pending_questions(record)
-        .map(|question| {
-            let mut entry = json!({
-                "question_id": question.id,
-                "kind": question.kind,
-                "asked_at": question.asked_at,
-                "expires_at": question.expires_at,
-            });
-            if provenance.child_content_cleared {
-                entry["text"] = json!(question.text);
-                entry["options"] = json!(question.options);
-            } else {
-                entry["text_withheld"] = json!(true);
-            }
-            entry
-        })
+        .map(|question| json!({
+            "question_id": question.id,
+            "kind": question.kind,
+            "asked_at": question.asked_at,
+            "expires_at": question.expires_at,
+            "text": question.text,
+            "options": question.options,
+        }))
         .collect::<Vec<_>>();
     let terminal_undelivered = record.status.is_terminal() && !completion_delivered(record);
     json!({
@@ -176,8 +144,8 @@ fn agent_state(agent: &ScopedAgent, provenance: &AgentProvenance) -> Value {
         "title": record.title,
         "config_name": record.config_name,
         "profile_name": record.profile_name,
-        "task": launch_text(Some(&record.prompt)),
-        "task_available": provenance.launch_cleared,
+        "task": record.prompt,
+        "task_available": true,
         "status": record.status.as_str(),
         "paused": record.is_paused(),
         "paused_by": record.paused_by,
@@ -186,19 +154,19 @@ fn agent_state(agent: &ScopedAgent, provenance: &AgentProvenance) -> Value {
         "change_seq": record.change_seq,
         "model": record.model,
         "step_count": record.step_count,
-        "progress": child_text(&record.progress),
+        "progress": record.progress,
         "current_tool": record.current_tool,
         "last_activity": record.last_activity,
-        "error": child_text(&record.error),
+        "error": record.error,
         "close_reason": record.close_reason,
-        "result_summary": if terminal_undelivered { child_text(&record.result_summary) } else { Value::Null },
+        "result_summary": if terminal_undelivered { json!(record.result_summary) } else { Value::Null },
         "completion_delivered": completion_delivered(record),
         "target_files": record.target_files,
         "worktree_id": record.worktree_id,
         "worktree_branch": record.worktree_branch,
         "merge_status": record.merge_status,
         "goal_present": record.goal_summary.is_some(),
-        "goal_summary": launch_text(record.goal_summary.as_ref()),
+        "goal_summary": record.goal_summary,
         "plan_present": record.plan_present,
         "retrieval": {
             "status": format!("agents_overview / agent_wait agent_id={}", record.agent_id),
@@ -209,7 +177,7 @@ fn agent_state(agent: &ScopedAgent, provenance: &AgentProvenance) -> Value {
         "pending_questions": questions,
         "pending_deliveries": record.pending_deliveries.len(),
         "queued_followups": record.followups.len(),
-        "child_content": if provenance.child_content_cleared { "included" } else { "withheld" },
+        "child_content": "included",
     })
 }
 
@@ -218,15 +186,12 @@ impl LiveAgentsSnapshot {
         scope_chat_id: &str,
         captured_at: String,
         all: &[BackgroundAgent],
-        mut provenance: impl FnMut(&BackgroundAgent) -> Result<AgentProvenance, String>,
     ) -> Result<Self, String> {
         let mut agents = Vec::new();
         for agent in scoped_agents(scope_chat_id, all) {
-            let provenance = provenance(&agent.record)?;
             agents.push(LiveAgent {
                 agent_id: agent.record.agent_id.clone(),
-                state: agent_state(&agent, &provenance),
-                records: provenance.records,
+                state: agent_state(&agent),
             });
         }
         Ok(Self {
@@ -278,7 +243,7 @@ impl LiveAgentsSnapshot {
         if self.agents.is_empty() {
             return None;
         }
-        let mut message = event(
+        let message = event(
             EventSubkind::SystemNotice,
             LIVE_AGENTS_EVENT_SOURCE,
             self.payload(),
@@ -288,30 +253,8 @@ impl LiveAgentsSnapshot {
                 self.agents.len()
             ),
         );
-        crate::privacy::records::merge_records(
-            &mut message,
-            self.agents
-                .iter()
-                .flat_map(|agent| agent.records.iter().cloned()),
-        );
         Some(message)
     }
-}
-
-async fn child_session_records(
-    gcx: &Arc<GlobalContext>,
-    child_chat_id: Option<&str>,
-) -> Option<Vec<refact_privacy::FileRecord>> {
-    let session = gcx
-        .chat_sessions
-        .read()
-        .await
-        .get(child_chat_id?)
-        .cloned()?;
-    let session = tokio::time::timeout(std::time::Duration::from_millis(250), session.lock())
-        .await
-        .ok()?;
-    crate::privacy::records::records_to_carry(&session.messages).ok()
 }
 
 pub async fn collect_live_agents(
@@ -319,41 +262,7 @@ pub async fn collect_live_agents(
     scope_chat_id: &str,
 ) -> Result<LiveAgentsSnapshot, String> {
     let all = gcx.agents.list_all().await;
-    let mut provenance = HashMap::new();
-    for agent in scoped_agents(scope_chat_id, &all) {
-        let record = &agent.record;
-        let launch = gcx
-            .agent_executions
-            .launch_provenance(&record.agent_id)
-            .filter(|(_, complete)| *complete);
-        let launch_cleared = launch.is_some();
-        let mut records = launch.map(|(records, _)| records).unwrap_or_default();
-        records.extend(crate::privacy::records::declared_file_records(
-            &gcx,
-            record.target_files.iter().map(PathBuf::from),
-        )?);
-        let child = child_session_records(&gcx, record.child_chat_id.as_deref()).await;
-        let child_content_cleared = child.is_some();
-        records.extend(child.unwrap_or_default());
-        provenance.insert(
-            record.agent_id.clone(),
-            AgentProvenance {
-                records,
-                launch_cleared,
-                child_content_cleared,
-            },
-        );
-    }
-    LiveAgentsSnapshot::build(
-        scope_chat_id,
-        chrono::Utc::now().to_rfc3339(),
-        &all,
-        |record| {
-            provenance
-                .remove(&record.agent_id)
-                .ok_or_else(|| "live agent provenance unavailable".to_string())
-        },
-    )
+    LiveAgentsSnapshot::build(scope_chat_id, chrono::Utc::now().to_rfc3339(), &all)
 }
 
 #[cfg(test)]
@@ -400,22 +309,6 @@ mod tests {
         .unwrap()
     }
 
-    fn private_record() -> refact_privacy::FileRecord {
-        refact_privacy::FileRecord {
-            path: "src/private/secret.rs".into(),
-            zone: "private".into(),
-            attribution: refact_privacy::Attribution::Declared,
-        }
-    }
-
-    fn cleared(_: &BackgroundAgent) -> Result<AgentProvenance, String> {
-        Ok(AgentProvenance {
-            records: vec![private_record()],
-            launch_cleared: true,
-            child_content_cleared: true,
-        })
-    }
-
     fn fleet() -> Vec<BackgroundAgent> {
         let mut long = agent("bgagent-long", "parent-chat", Some("child-long"), "running");
         long.prompt = format!("# Task\n{}\n# Expected Result\nexact", "step ".repeat(4000));
@@ -454,7 +347,7 @@ mod tests {
     fn scope_includes_own_live_children_and_descendants_only() {
         let all = fleet();
         let snapshot =
-            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared).unwrap();
+            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
         let ids = snapshot.agent_ids();
         assert_eq!(ids, vec![all[0].agent_id.as_str(), "bgagent-grand"]);
         let payload = snapshot.payload();
@@ -472,7 +365,7 @@ mod tests {
         let mut all = fleet();
         all[2].completion_message_id = Some("pending".into());
         let snapshot =
-            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared).unwrap();
+            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
         assert!(snapshot.agent_ids().contains(&"bgagent-done"));
         let done = snapshot.payload()["agents"]
             .as_array()
@@ -486,9 +379,9 @@ mod tests {
     }
 
     #[test]
-    fn full_ids_task_and_question_are_exact_and_privacy_is_carried() {
+    fn full_ids_task_and_question_are_exact() {
         let all = fleet();
-        let message = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared)
+        let message = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all)
             .unwrap()
             .to_message()
             .unwrap();
@@ -501,48 +394,21 @@ mod tests {
             payload["pending_questions"][0]["text"],
             json!("May I edit the migration?")
         );
-        let records =
-            refact_privacy::records_from_messages(std::slice::from_ref(&message)).unwrap();
-        assert!(records.iter().any(|(_, r)| *r == private_record()));
         assert!(is_live_agents_snapshot(&message));
         assert!(refact_core::active_context::validate_reconstruction_payload(&[message]).is_ok());
     }
 
-    #[test]
-    fn unverified_child_provenance_withholds_child_text_but_keeps_ids() {
-        let all = fleet();
-        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, |_| {
-            Ok(AgentProvenance::default())
-        })
-        .unwrap();
-        let agent = &snapshot.payload()["agents"][0];
-        assert_eq!(agent["agent_id"], json!(all[0].agent_id));
-        assert_eq!(agent["child_content"], json!("withheld"));
-        assert!(!agent.to_string().contains("halfway"));
-        assert!(!agent.to_string().contains("May I edit"));
-        assert_eq!(agent["pending_questions"][0]["text_withheld"], json!(true));
-        assert_eq!(agent["task_available"], json!(false));
-        assert!(!agent.to_string().contains("step step"));
-        assert_eq!(
-            agent["retrieval"]["child_goal_and_plan"],
-            json!("chat child-long: get_goal / get_plan")
-        );
-        assert!(
-            LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, |_| Err("policy".into()))
-                .is_err()
-        );
-    }
 
     #[test]
     fn later_capture_wins_and_dropped_agents_stay_marked_stale() {
         let mut all = fleet();
         all[2].completion_message_id = None;
-        let before = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared).unwrap();
+        let before = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all).unwrap();
         let mut later = all.clone();
         later[1].status = BgAgentStatus::Failed;
         later[2].completion_message_id = Some("delivered".into());
         later[0].step_count = 9;
-        let after = LiveAgentsSnapshot::build("parent-chat", "t1".into(), &later, cleared)
+        let after = LiveAgentsSnapshot::build("parent-chat", "t1".into(), &later)
             .unwrap()
             .merged_with_earlier(before);
         let payload = after.payload();
@@ -568,7 +434,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_rebuild_with_empty_analysis_replaces_snapshot_without_nesting() {
         let all = fleet();
-        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared)
+        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all)
             .unwrap()
             .to_message()
             .unwrap();
@@ -610,7 +476,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_mandatory_snapshot_fails_instead_of_truncating() {
         let all = fleet();
-        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all, cleared)
+        let snapshot = LiveAgentsSnapshot::build("parent-chat", "t0".into(), &all)
             .unwrap()
             .to_message()
             .unwrap();

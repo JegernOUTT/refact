@@ -952,7 +952,6 @@ impl ChatSession {
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
             turn_origin: None,
-            derived_privacy_zones: crate::privacy::records::new_derived_privacy_zones(),
             recovery_budget: None,
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             recovery_notify: Arc::new(Notify::new()),
@@ -961,7 +960,6 @@ impl ChatSession {
                 ..Default::default()
             },
             messages: Vec::new(),
-            filename_history: Default::default(),
             persistence_history: Default::default(),
             persistence_source: None,
             persistence_binding: None,
@@ -1125,10 +1123,8 @@ impl ChatSession {
                     .map(str::to_string)
             })
             .collect();
-        let work_provenance = crate::coordination::provenance::WorkProvenance::from_messages(
-            &messages,
-            &crate::file_activity::settings(),
-        );
+        let work_provenance =
+            crate::coordination::provenance::WorkProvenance::from_message_count(messages.len());
         Self {
             #[cfg(test)]
             test_queue_capacity: None,
@@ -1142,12 +1138,10 @@ impl ChatSession {
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
             turn_origin: None,
-            derived_privacy_zones: crate::privacy::records::new_derived_privacy_zones(),
             recovery_budget: None,
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             recovery_notify: Arc::new(Notify::new()),
             thread,
-            filename_history: Default::default(),
             persistence_history: super::persistence::history::History::from_slice(&messages),
             persistence_source: None,
             persistence_binding: None,
@@ -1301,7 +1295,6 @@ impl ChatSession {
             self.waiting_for_card_ids,
             self.pending_questions,
             self.goal.as_ref().map(|goal| format!("{:?}", goal.status)),
-            self.work_provenance.signature(),
             self.trajectory_dirty
         ])
         .to_string();
@@ -1318,19 +1311,16 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_persistence_message(&mut self, index: usize) {
-        self.filename_history.invalidate_from(index);
         self.persistence_history.replace(index, &self.messages[index]);
     }
 
     pub(crate) fn refresh_persistence_history(&mut self) {
         self.invalidate_ui_history();
-        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
     }
 
     pub(crate) fn remove_persistence_message(&mut self, index: usize) {
         self.invalidate_ui_history();
-        self.filename_history.invalidate_from(index);
         self.persistence_history.remove(index);
     }
 
@@ -1338,7 +1328,6 @@ impl ChatSession {
         if index < self.messages.len() {
             self.invalidate_ui_history();
         }
-        self.filename_history.invalidate_from(index);
         self.persistence_history.insert(index, message);
     }
 
@@ -2131,7 +2120,6 @@ impl ChatSession {
         self.thread.sent_provider_history = None;
         self.thread.codex_developer_instructions = true;
         self.invalidate_instant_enrichment();
-        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         self.refresh_work_provenance();
@@ -2404,7 +2392,6 @@ impl ChatSession {
         if !append_only {
             self.invalidate_ui_history();
         }
-        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if self.runner_lease.is_some() && self.refresh_runner_history().is_err() {
@@ -2464,10 +2451,8 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_work_provenance(&mut self) {
-        self.work_provenance = crate::coordination::provenance::WorkProvenance::from_messages(
-            &self.messages,
-            &crate::file_activity::settings(),
-        );
+        self.work_provenance =
+            crate::coordination::provenance::WorkProvenance::from_message_count(self.messages.len());
     }
 
     pub fn emit(&mut self, event: ChatEvent) {
@@ -2491,17 +2476,8 @@ impl ChatSession {
             super::handlers::instant_settings::project_thread_event(self, params);
         }
         match &event {
-            ChatEvent::MessageAdded {
-                message, ..
-            }
-            | ChatEvent::MessageUpdated {
-                message, ..
-            } => {
-                self.work_provenance.observe(
-                    message,
-                    self.messages.len(),
-                    &crate::file_activity::settings(),
-                );
+            ChatEvent::MessageAdded { .. } | ChatEvent::MessageUpdated { .. } => {
+                self.work_provenance.observe(self.messages.len());
             }
             ChatEvent::Snapshot {
                 ..
@@ -3693,7 +3669,9 @@ impl ChatSession {
 
     /// Reprioritize or cancel a still-pending delivery. Works while a
     /// generation is running, since the pending queue is independent of the
-    /// command loop. Returns whether the delivery is now ready to land.
+    /// command loop. Without a change, recheck at the current boundary without
+    /// discarding the last definitive refusal.
+    /// Returns whether the boundary is open, not whether clearance passed.
     pub fn update_pending_delivery(
         &mut self,
         delivery_id: &str,
@@ -3739,10 +3717,7 @@ impl ChatSession {
         }
 
         let Some(push) = push else {
-            return Ok(self
-                .pending_deliveries
-                .get(index)
-                .is_some_and(|pending| self.delivery_envelope_boundary_open(pending)));
+            return Ok(self.delivery_envelope_boundary_open(&self.pending_deliveries[index]));
         };
         if let Some(pending) = self.pending_deliveries.get_mut(index) {
             pending.push = push;
@@ -4043,7 +4018,6 @@ impl ChatSession {
         )
         .map_err(|error| error.to_string())?;
         let affects_goal = message_affects_goal_projection(&message);
-        self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if affects_goal {
@@ -4102,7 +4076,6 @@ impl ChatSession {
             }
             let affects_goal = message_affects_goal_projection(&self.messages[idx])
                 || message_affects_goal_projection(&message);
-            self.filename_history.invalidate_from(idx);
             self.persistence_history.replace(idx, &message);
             self.messages[idx] = message.clone();
             if affects_goal {
@@ -4147,7 +4120,6 @@ impl ChatSession {
                 .map(|tcs| tcs.iter().map(|tc| tc.id.clone()).collect())
                 .unwrap_or_default();
 
-            self.filename_history.invalidate_from(idx);
             self.persistence_history.remove(idx);
             self.messages.remove(idx);
             if affects_goal {
@@ -4191,7 +4163,6 @@ impl ChatSession {
     pub fn truncate_messages(&mut self, from_index: usize) {
         if from_index < self.messages.len() {
             self.invalidate_instant_enrichment();
-            self.filename_history.invalidate_from(from_index);
             self.persistence_history.truncate(from_index);
             self.messages.truncate(from_index);
             self.rebuild_goal_projection_from_messages();
@@ -4447,9 +4418,9 @@ impl ChatSession {
             .chain(
                 self.pending_deliveries
                     .iter()
-                    .chain(self.runner_pending_deliveries.iter())
                     .map(QueuedItem::from_pending_delivery),
             )
+            .chain(self.runner_pending_deliveries.iter().map(QueuedItem::from_pending_delivery))
             .collect()
     }
 

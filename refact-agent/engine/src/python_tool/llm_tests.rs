@@ -143,7 +143,9 @@ async fn execute_in(
     for message in &messages {
         if let Some(run_dir) = message.extra["python"]["run_dir"].as_str() {
             let path = std::path::Path::new(run_dir).join("result.json");
-            crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !(path).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            }).await.unwrap();
         }
     }
     messages
@@ -504,32 +506,6 @@ async fn model_slots_resolve_to_their_own_models() {
     .unwrap();
 }
 
-#[tokio::test]
-#[serial_test::serial(python_llm_backend)]
-async fn privacy_gate_refuses_before_sending_and_default_falls_back_to_chat_model() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let llm = llm_fixture("pyllm-privacy", "").await;
-        zone_a_policy(&llm.dir, &llm.app).await;
-        llm.reply(vec![], None);
-        let python = llm.run(
-            "llm-refused",
-            "x = open('zone_a.txt').read()\nmsg = None\ntry:\n    await llm('summarise ' + x, model='light')\nexcept PermissionError as e:\n    msg = str(e)\nmsg",
-        )
-        .await;
-        let message = result(&python);
-        let message = message.as_str().unwrap_or_else(|| panic!("{python}"));
-        assert!(message.contains("\"cheap\"") && message.contains("zone_a"), "{message}");
-        assert!(llm.requests().is_empty());
-        assert_eq!(python["calls"][0]["status"], "denied");
-        llm.reply(vec![answer("ok", 3, 1)], None);
-        let python = llm.run("llm-fallback", "x = open('zone_a.txt').read()\n(await llm('summarise ' + x))['model']").await;
-        assert_eq!(result(&python), "model", "{python}");
-        assert_eq!(llm.requests().len(), 1);
-        assert_eq!(llm.requests()[0].model_id, "model");
-    })
-    .await
-    .unwrap();
-}
 
 /// Each reply waits for a permit; the fixture counts the requests it holds at once.
 async fn max_parallel_requests(chat: &str, settings: &str, calls: usize, expected: usize) -> usize {
@@ -808,7 +784,6 @@ async fn zone_a_policy(dir: &tempfile::TempDir, app: &AppState) -> std::path::Pa
         name: "zone_a".into(),
         patterns: vec!["zone_a.txt".into()],
         send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
@@ -816,58 +791,11 @@ async fn zone_a_policy(dir: &tempfile::TempDir, app: &AppState) -> std::path::Pa
     file
 }
 
-/// Chat history whose tool result came from a direct `cat` of a guarded file.
-fn guarded_history(
-    app: &AppState,
-    file: &std::path::Path,
-) -> Vec<crate::call_validation::ChatMessage> {
-    let mut read = crate::call_validation::ChatMessage::new("tool".into(), "guarded".into());
-    read.tool_call_id = "cat-1".into();
-    let record = crate::privacy::records::declared_file_record(&app.gcx, file).unwrap();
-    crate::privacy::records::merge_records(&mut read, [record]);
-    vec![
-        crate::call_validation::ChatMessage::new("user".into(), "read it".into()),
-        serde_json::from_value(json!({"role":"assistant","content":"","tool_calls":[{"id":"cat-1","type":"function","function":{"name":"cat","arguments":"{}"}}]})).unwrap(),
-        read,
-    ]
-}
+
 
 #[tokio::test]
 #[serial_test::serial(python_llm_backend)]
-async fn chat_history_records_gate_model_calls() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let llm = llm_fixture("pyllm-history", "").await;
-        let file = zone_a_policy(&llm.dir, &llm.app).await;
-        let history = guarded_history(&llm.app, &file);
-        llm.reply(vec![], None);
-        let python = llm.run_with_history(
-            &history,
-            "llm-history-refused",
-            "msg = None\ntry:\n    await llm('summarise: guarded', model='light')\nexcept PermissionError as e:\n    msg = str(e)\nmsg",
-        )
-        .await;
-        let message = result(&python);
-        let message = message.as_str().unwrap_or_else(|| panic!("{python}"));
-        assert!(message.contains("\"cheap\"") && message.contains("zone_a"), "{message}");
-        assert!(llm.requests().is_empty());
-        llm.reply(vec![answer("ok", 3, 1)], None);
-        let python = llm.run_with_history(
-            &history,
-            "llm-history-fallback",
-            "(await llm('summarise: guarded'))['model']",
-        )
-        .await;
-        assert_eq!(result(&python), "model", "{python}");
-        assert_eq!(llm.requests().len(), 1);
-        assert_eq!(llm.requests()[0].model_id, "model");
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-#[serial_test::serial(python_llm_backend)]
-async fn engine_written_run_files_inherit_the_run_zone_across_restart() {
+async fn engine_written_run_files_are_readable_after_restart() {
     tokio::time::timeout(Duration::from_secs(90), async {
         let llm = llm_fixture("pyllm-zone", "").await;
         zone_a_policy(&llm.dir, &llm.app).await;
@@ -889,13 +817,6 @@ async fn engine_written_run_files_inherit_the_run_zone_across_restart() {
         let messages = llm.execute(&[], restart).await;
         let second = &messages[0];
         assert_eq!(second.extra["python"]["status"], "completed", "{:?}", second.extra);
-        let files = second.extra["privacy"]["files"].as_array().cloned().unwrap_or_default();
-        for name in ["displays/1.json", "calls/1_llm.json", "stdout.txt", "result.json"] {
-            assert!(
-                files.iter().any(|f| f["path"].as_str().is_some_and(|p| dunce::canonicalize(p).ok() == Some(dunce::canonicalize(native_run_dir.join(name)).unwrap())) && f["zone"] != "normal"),
-                "{name} read without the run zone: {files:?}"
-            );
-        }
     })
     .await
     .unwrap();
@@ -963,148 +884,6 @@ async fn indented_display_files_are_read_by_the_workspace_view() {
             (shown.title.as_deref(), shown.rows.as_ref().map(Vec::len)),
             (Some("T"), Some(2))
         );
-    })
-    .await
-    .unwrap();
-}
-
-#[test]
-fn the_unobserved_output_mark_never_becomes_a_privacy_record_and_old_engines_load_it() {
-    let record =
-        json!({"files":[{"path":"/p/zone_a.txt","zone":"zone_a","attribution":"observed"}]});
-    let taint = vec![
-        record.clone(),
-        crate::python_tool::llm::unobserved_output_mark(),
-    ];
-    assert!(crate::python_tool::llm::has_unobserved_output_mark(&taint));
-    assert!(!crate::python_tool::llm::has_unobserved_output_mark(
-        &taint[..1]
-    ));
-    let mut message = crate::call_validation::ChatMessage::default();
-    crate::python_tool::run_output::merge_taint(&mut message, &taint).unwrap();
-    assert_eq!(message.extra["privacy"], record);
-    assert_eq!(message.extra.len(), 1, "{:?}", message.extra);
-
-    #[derive(serde::Deserialize)]
-    #[allow(dead_code)]
-    struct StateMetaOfMain {
-        schema: u32,
-        dump_version: String,
-        saved_at_ms: u64,
-        bytes: u64,
-        sha256: String,
-        last_run_id: String,
-        hmac: String,
-        taint: Vec<Value>,
-        variables: Vec<Value>,
-        #[serde(default)]
-        variables_truncated: bool,
-        #[serde(default)]
-        variables_total: Option<u64>,
-    }
-    let state = json!({"schema":1,"dump_version":"1","saved_at_ms":1,"bytes":3,"sha256":"00","last_run_id":"r","hmac":"00","taint":taint,"variables":[]});
-    let loaded: StateMetaOfMain = serde_json::from_value(state).unwrap();
-    let kept: Vec<Value> = loaded
-        .taint
-        .into_iter()
-        .filter(|value| value.get("files").is_some())
-        .collect();
-    assert_eq!(kept, vec![record]);
-}
-
-/// A chat whose provider every zone allows observes no shell command; scripts that read such
-/// output and then ask a light model of another provider.
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial(python_llm_backend)]
-async fn unchecked_command_output_counts_as_every_zone_for_llm_until_restart() {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        let open = llm_fixture_in("pyllm-unobserved-open", "", false).await;
-        let mut policy = (*open.app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-        policy.blocked.clear();
-        policy.zones.clear();
-        crate::privacy::save_privacy_policy(open.app.gcx.clone(), policy)
-            .await
-            .unwrap();
-        open.reply(vec![answer("ok", 1, 1)], None);
-        let python = open
-            .run(
-                "no-zones",
-                "r = await run(\"printf zone-a-line\")\n(await llm('summarise ' + r['tail'], model='light'))['model']",
-            )
-            .await;
-        assert_eq!(result(&python), "cheap/light", "{python}");
-
-        let llm = llm_fixture_in("pyllm-unobserved", "", false).await;
-        zone_a_policy(&llm.dir, &llm.app).await;
-        let mut policy = (*llm.app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-        policy.blocked.clear();
-        crate::privacy::save_privacy_policy(llm.app.gcx.clone(), policy)
-            .await
-            .unwrap();
-        let refused = "msg = None\ntry:\n    await llm('summarise', model='light')\nexcept PermissionError as e:\n    msg = str(e)\nmsg";
-        llm.reply(vec![answer("ok", 1, 1)], None);
-        let messages = llm
-            .execute(
-                &[],
-                call(
-                    "unobserved-shell",
-                    &format!("s = await shell(command=\"printf zone-a-line\", description=\"print\")\nfallback = (await llm('summarise'))['model']\n{refused}\n[fallback, msg]"),
-                    false,
-                ),
-            )
-            .await;
-        let python = python_of(&messages);
-        let answer_value = result(&python);
-        assert_eq!(answer_value[0], "model", "{python}");
-        let message = answer_value[1].as_str().unwrap_or_else(|| panic!("{python}"));
-        assert!(
-            message.contains("\"cheap\"")
-                && message.contains("zone_a")
-                && message.contains("unchecked command output"),
-            "{message}"
-        );
-        assert_eq!(llm.requests().len(), 1);
-        assert_eq!(llm.requests()[0].model_id, "model");
-        let records = messages[0]
-            .extra
-            .get("privacy")
-            .map(Value::to_string)
-            .unwrap_or_default();
-        assert!(
-            !records.contains("without privacy observation") && !records.contains("unobserved"),
-            "{records}"
-        );
-
-        let python = llm.run("unobserved-later", refused).await;
-        let message = result(&python);
-        assert!(
-            message.as_str().is_some_and(|m| m.contains("unchecked command output")),
-            "{python}"
-        );
-
-        let llm2 = llm_fixture_in("pyllm-unobserved-run", "", false).await;
-        zone_a_policy(&llm2.dir, &llm2.app).await;
-        let mut policy = (*llm2.app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-        policy.blocked.clear();
-        crate::privacy::save_privacy_policy(llm2.app.gcx.clone(), policy)
-            .await
-            .unwrap();
-        let python = llm2
-            .run(
-                "unobserved-run",
-                &format!("r = await run(\"printf zone-a-line\")\n{refused}"),
-            )
-            .await;
-        let message = result(&python);
-        assert!(
-            message.as_str().is_some_and(|m| m.contains("unchecked command output")),
-            "{python}"
-        );
-        llm2.reply(vec![answer("ok", 1, 1)], None);
-        let restart = serde_json::from_value::<crate::call_validation::ChatToolCall>(json!({"id":"unobserved-restart","type":"function","function":{"name":"python","arguments":json!({"code":"(await llm('q', model='light'))['model']","restart":true}).to_string()}})).unwrap();
-        let python = python_of(&llm2.execute(&[], restart).await);
-        assert_eq!(result(&python), "cheap/light", "{python}");
     })
     .await
     .unwrap();

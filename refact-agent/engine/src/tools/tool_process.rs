@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,8 +9,8 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::exec::ExecRegistry;
 use crate::exec::command_policy::{
-    build_exec_request, chat_mode_for_exec, escalation_from_args, queue_sandbox_audit, CommandKind,
-    prepare_managed_cache, CommandPolicyInput, ExecEscalation, ExecSource, ManagedCacheDecision,
+    build_exec_request, CommandKind,
+    prepare_managed_cache, CommandPolicyInput, ExecSource, ManagedCacheDecision,
 };
 
 use crate::at_commands::at_commands::AtCommandsContext;
@@ -49,9 +48,6 @@ const TOOL_PTY_ROWS: u16 = 32;
 const TOOL_PTY_COLS: u16 = 120;
 const TTY_DESCRIPTION: &str = "If true, run the command attached to a pseudo-terminal (PTY). Enables interactive stdin via process_write_stdin and merges stdout+stderr into a single combined stream. Defeats some pipe-only output buffering. Defaults to true, except on Windows, where a pty cannot currently deliver output and pipes are used instead.";
 
-static PATH_ENRICHMENT_CACHE: LazyLock<
-    Mutex<HashMap<(String, u64, u64), crate::exec::path_enrichment::CollectedPathEnrichment>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(test)]
 tokio::task_local! {
@@ -184,13 +180,6 @@ pub(crate) fn attach_output(
     );
 }
 
-fn output_withheld(message: &ChatMessage) -> bool {
-    message
-        .extra
-        .get("privacy_shell")
-        .is_some_and(|v| v["withheld"] == true || v["ask_pending"] == true)
-}
-
 pub struct ToolProcessStart {
     pub config_path: String,
 }
@@ -243,7 +232,6 @@ struct ProcessStartArgs {
     description: String,
     tty: Option<bool>,
     scope_warnings: Vec<String>,
-    escalation: Option<ExecEscalation>,
     push: PushMode,
 }
 
@@ -273,12 +261,11 @@ pub(crate) async fn approval_request_without_cache(
     ),
     String,
 > {
-    let (gcx, scope, chat_id) = {
+    let (gcx, scope) = {
         let context = ccx.lock().await;
         (
             context.app.gcx.clone(),
             context.execution_scope.clone(),
-            context.chat_id.clone(),
         )
     };
     let checkout = command_checkout::resolve(ccx, args).await?;
@@ -289,7 +276,6 @@ pub(crate) async fn approval_request_without_cache(
         &mut errors,
     )
     .await;
-    let chat_mode = chat_mode_for_exec(gcx.clone(), &chat_id).await;
     let policy = build_exec_request(
         gcx,
         CommandPolicyInput {
@@ -297,8 +283,6 @@ pub(crate) async fn approval_request_without_cache(
             command: CommandKind::Shell(&parsed.command),
             cwd: parsed.workdir,
             env,
-            chat_mode,
-            escalation: parsed.escalation,
         },
     )
     .await
@@ -343,19 +327,16 @@ impl Tool for ToolProcessStart {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
-        let (gcx, exec_registry, execution_scope, chat_id, current_model, derived_privacy_zones) = {
+        let (gcx, exec_registry, execution_scope, chat_id) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.runtime.exec_registry.clone(),
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
-                ccx_lock.current_model.clone(),
-                ccx_lock.derived_privacy_zones.clone(),
             )
         };
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let destination = crate::privacy::records::provider_destination(&current_model);
         let checkout = command_checkout::resolve(&ccx, args).await?;
         let parsed = parse_start_args(
             gcx.clone(),
@@ -412,33 +393,17 @@ impl Tool for ToolProcessStart {
             service_name: parsed.service_name.clone(),
             workspace,
         };
-        let chat_mode = chat_mode_for_exec(gcx.clone(), &chat_id).await;
-        let policy = match build_exec_request(
+        let policy = build_exec_request(
             gcx.clone(),
             CommandPolicyInput {
                 source: ExecSource::ProcessTool,
                 command: CommandKind::Shell(&parsed.command),
                 cwd: parsed.workdir.clone(),
                 env: env_variables,
-                chat_mode,
-                escalation: parsed.escalation.clone(),
             },
         )
         .await
-        {
-            Ok(policy) => policy,
-            Err(error) => {
-                if let Some(audit) = error.audit {
-                    queue_sandbox_audit(gcx.clone(), &chat_id, audit).await;
-                }
-                return Err(error.message);
-            }
-        };
-        if let Some(audit) = policy.audit.clone() {
-            queue_sandbox_audit(gcx.clone(), &chat_id, audit).await;
-        }
-        let sandbox_active = policy.request.sandbox.is_some();
-        let sandbox_warning = policy.warning;
+        .map_err(|error| error.message)?;
         let mut request = policy.request;
         request.mode = parsed.mode.clone();
         request = request
@@ -481,9 +446,6 @@ impl Tool for ToolProcessStart {
             .read(&result.snapshot.meta.process_id, 0, None)
             .await;
         let mut content = format_process_snapshot("Process started", &result.snapshot);
-        if let Some(warning) = sandbox_warning {
-            content = format!("{warning}\n{content}");
-        }
         if !parsed.scope_warnings.is_empty() {
             content.push_str(&format!("\n{}\n", parsed.scope_warnings.join("\n")));
         }
@@ -492,22 +454,10 @@ impl Tool for ToolProcessStart {
             ProcessStreamSelection::All,
             &OutputFilter::no_limits(),
         ));
-        append_sandbox_denial_hint(&mut content, &result.snapshot.status, sandbox_active);
         let mut extra = exec_extra(&result.snapshot, Some(&read), None, Some(tty));
         if let Some(cache) = &cache {
             cache.attach_report(&mut extra);
         }
-        attach_exec_path_references(
-            &mut extra,
-            gcx.clone(),
-            &destination,
-            &derived_privacy_zones,
-            &result.snapshot,
-            &parsed.command,
-            &collect_combined(&read.chunks),
-            read.latest_seq,
-        )
-        .await;
         let mut result_message = tool_message(
             tool_call_id,
             content,
@@ -691,19 +641,16 @@ impl Tool for ToolProcessRead {
         tool_call_id: &String,
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
-        let (gcx, exec_registry, execution_scope, chat_id, current_model, derived_privacy_zones) = {
+        let (gcx, exec_registry, execution_scope, chat_id) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.runtime.exec_registry.clone(),
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
-                ccx_lock.current_model.clone(),
-                ccx_lock.derived_privacy_zones.clone(),
             )
         };
         crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let destination = crate::privacy::records::provider_destination(&current_model);
         let process_id = parse_process_id(args)?;
         let snapshot = authorize_process_access(
             gcx.clone(),
@@ -729,39 +676,8 @@ impl Tool for ToolProcessRead {
                 json!({"process_id": process_id.as_str(), "from_disk": true, "stream": "combined"})
             ));
         }
-        let observation =
-            process_observation_status(exec_registry.as_ref(), &process_id, false).await;
-        if matches!(
-            observation,
-            Some(refact_exec::ObservationStatus::Pending(_))
-        ) {
-            // Pending reads are not proof that later output is safe. Do not read disk,
-            // enrich paths, expose transcript counters or advance the caller's cursor.
-            let mut pending_extra = serde_json::Map::from_iter([(
-                "exec".into(),
-                json!({
-                    "process_id": process_id.as_str(), "status": exec_status_label(&snapshot.status),
-                    "observation_pending": true, "since_seq": since_seq, "next_seq": since_seq,
-                }),
-            )]);
-            attach_output(
-                &mut pending_extra,
-                ProcessReadOutput {
-                    process_id: process_id.as_str().into(),
-                    status: status_label(&snapshot.status).into(),
-                    exit_code: exit_code(&snapshot.status),
-                    chunks: vec![],
-                    next_seq: since_seq,
-                    latest_seq: None,
-                },
-            );
-            return Ok(tool_result(tool_call_id,
-                format!("Process observation pending; output withheld.\nprocess_id: {}\nstatus: {}\nRetry process_read with the same process ID; do not rerun the command.\n", process_id, exec_status_label(&snapshot.status)),
-                Some(pending_extra), None));
-        }
         let read = exec_registry.read(&process_id, since_seq, None).await;
         let mut selected_chunks = selected_read_output(&read, stream, &output_filter);
-        let mut diagnostic_output = collect_combined(&read.chunks);
         let mut content = format_process_snapshot("Process output", &snapshot);
         content.push_str(&format!(
             "\nsince_seq: {}\nnext_seq: {}\nlatest_seq: {}\n",
@@ -775,7 +691,6 @@ impl Tool for ToolProcessRead {
                     text: output_mini_postprocessing(&output_filter, &text),
                     seq: read.latest_seq,
                 }];
-                diagnostic_output = text.clone();
                 content.push_str(&format!(
                     "from_disk: true\npersisted_output_path: {}\n",
                     path.display()
@@ -793,40 +708,17 @@ impl Tool for ToolProcessRead {
         } else {
             content.push_str(&format_read_sections(&read, stream, &output_filter));
         }
-        let mut extra = exec_extra(&snapshot, Some(&read), Some(stream_label(stream)), None);
-        attach_exec_path_references(
-            &mut extra,
-            gcx.clone(),
-            &destination,
-            &derived_privacy_zones,
-            &snapshot,
-            &snapshot.meta.command,
-            &diagnostic_output,
-            read.latest_seq,
-        )
-        .await;
+        let extra = exec_extra(&snapshot, Some(&read), Some(stream_label(stream)), None);
         let mut result_message = tool_message(tool_call_id, content, Some(extra), None);
-        if let Some(observation) = observation {
-            apply_process_privacy(
-                &gcx,
-                &snapshot,
-                &destination,
-                observation,
-                &derived_privacy_zones,
-                &mut result_message,
-            )
-            .await?;
-        }
-        let withheld = output_withheld(&result_message);
         attach_output(
             &mut result_message.extra,
             ProcessReadOutput {
                 process_id: process_id.as_str().into(),
                 status: status_label(&snapshot.status).into(),
                 exit_code: exit_code(&snapshot.status),
-                chunks: if withheld { vec![] } else { selected_chunks },
-                next_seq: if withheld { since_seq } else { read.next_seq },
-                latest_seq: (!withheld).then_some(read.latest_seq),
+                chunks: selected_chunks,
+                next_seq: read.next_seq,
+                latest_seq: Some(read.latest_seq),
             },
         );
         Ok((false, vec![ContextEnum::ChatMessage(result_message)]))
@@ -952,19 +844,16 @@ pub(crate) async fn execute_process_wait(
     tool_call_id: &String,
     args: &HashMap<String, Value>,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
-    let (gcx, exec_registry, execution_scope, chat_id, current_model, derived_privacy_zones) = {
+    let (gcx, exec_registry, execution_scope, chat_id) = {
         let ccx_lock = ccx.lock().await;
         (
             ccx_lock.app.gcx.clone(),
             ccx_lock.app.runtime.exec_registry.clone(),
             ccx_lock.execution_scope.clone(),
             ccx_lock.chat_id.clone(),
-            ccx_lock.current_model.clone(),
-            ccx_lock.derived_privacy_zones.clone(),
         )
     };
     crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-    let destination = crate::privacy::records::provider_destination(&current_model);
     let process_id = parse_process_id(args)?;
     authorize_process_access(
         gcx.clone(),
@@ -1010,15 +899,6 @@ pub(crate) async fn execute_process_wait(
         }
         result = wait => { let (snapshot, timed_out) = result?; (snapshot, timed_out, false) },
     };
-    if matches!(
-        process_observation_status(exec_registry.as_ref(), &process_id, false).await,
-        Some(refact_exec::ObservationStatus::Pending(_))
-    ) {
-        return Ok(tool_result(tool_call_id,
-            json!({"outcome": "pending", "target": "process", "process_id": process_id,
-                "evidence": "Process observation pending; output withheld. Retry with the same process ID."}).to_string(),
-            None, None));
-    }
     let read = exec_registry.read(&process_id, 0, None).await;
     let (title, timed_out) = process_wait_outcome(&snapshot.status, timed_out);
     let outcome = if interrupted {
@@ -1049,50 +929,20 @@ pub(crate) async fn execute_process_wait(
     if let Some(exec) = extra.get_mut("exec").and_then(Value::as_object_mut) {
         exec.insert("wait_timed_out".to_string(), Value::Bool(timed_out));
     }
-    attach_exec_path_references(
-        &mut extra,
-        gcx.clone(),
-        &destination,
-        &derived_privacy_zones,
-        &snapshot,
-        &snapshot.meta.command,
-        &collect_combined(&read.chunks),
-        read.latest_seq,
-    )
-    .await;
     let mut result_message = tool_message(
         tool_call_id,
         content,
         Some(extra),
         tool_failed_for_status(&snapshot.status),
     );
-    if let Some(observation) = process_observation_status(
-        exec_registry.as_ref(),
-        &process_id,
-        snapshot.status.is_terminal(),
-    )
-    .await
-    {
-        apply_process_privacy(
-            &gcx,
-            &snapshot,
-            &destination,
-            observation,
-            &derived_privacy_zones,
-            &mut result_message,
-        )
-        .await?;
-    }
     let mut evidence = result_message.content.content_text_only();
-    if !output_withheld(&result_message) {
-        if let Some(path) = &read.disk_log_path {
-            evidence.push_str(&format!(
-                "persisted_output_path: {}\nUse process_read with from_disk: true to inspect the saved log.\n",
-                path.display()
-            ));
-        } else {
-            evidence.push_str("Use process_read to inspect more output.\n");
-        }
+    if let Some(path) = &read.disk_log_path {
+        evidence.push_str(&format!(
+            "persisted_output_path: {}\nUse process_read with from_disk: true to inspect the saved log.\n",
+            path.display()
+        ));
+    } else {
+        evidence.push_str("Use process_read to inspect more output.\n");
     }
     result_message.content = ChatContent::SimpleText(
         json!({
@@ -1347,16 +1197,6 @@ fn process_start_input_schema() -> Value {
         "default": false,
         "description": "Set true when you know this command is destructive, irreversible, or touches something outside the workspace, and you want the user to confirm before it runs. Setting false never skips the normal safety checks."
     });
-    schema["properties"]["escalate"] = json!({
-        "type": "object",
-        "properties": {
-            "mode": {"type": "string", "enum": ["workspace_write", "full_access"]},
-            "justification": {"type": "string"}
-        },
-        "required": ["mode", "justification"],
-        "additionalProperties": false,
-        "description": "Request a per-call sandbox escalation. Only has an effect when a sandbox is actually enforced; must explain why the wider access is needed."
-    });
     // The process runs asynchronously, so its completion notice is a delivery
     // into the chat rather than this call's tool result; `push` picks when that
     // notice lands.
@@ -1407,71 +1247,6 @@ fn tool_result(
             tool_failed,
         ))],
     )
-}
-
-async fn process_observation_status(
-    exec_registry: &ExecRegistry,
-    process_id: &ExecProcessId,
-    terminal: bool,
-) -> Option<refact_exec::ObservationStatus> {
-    let Some(reader) = exec_registry.observation_reader(process_id).await else {
-        return None;
-    };
-    Some(if terminal {
-        reader.wait_status().await
-    } else {
-        reader.status()
-    })
-}
-
-async fn apply_process_privacy(
-    gcx: &Arc<GlobalContext>,
-    snapshot: &ExecProcessSnapshot,
-    destination: &refact_privacy::Destination,
-    observation: refact_exec::ObservationStatus,
-    derived_zones: &crate::privacy::records::DerivedPrivacyZones,
-    message: &mut ChatMessage,
-) -> Result<(), String> {
-    let cwd = snapshot
-        .meta
-        .cwd
-        .as_deref()
-        .or(snapshot.meta.owner.workspace.as_deref())
-        .unwrap_or_else(|| Path::new("."));
-    match crate::privacy::records::apply_shell_observation(
-        gcx,
-        &snapshot.meta.command,
-        cwd,
-        destination,
-        observation,
-        derived_zones,
-        message,
-    )
-    .await
-    .map_err(crate::privacy::records::unstable_context_notice)?
-    {
-        crate::privacy::records::ShellReadDecision::Pass => Ok(()),
-        crate::privacy::records::ShellReadDecision::Ask => Ok(()),
-    }
-}
-
-fn append_sandbox_denial_hint(content: &mut String, status: &ExecStatus, sandbox_active: bool) {
-    if !sandbox_active {
-        return;
-    }
-    if matches!(status, ExecStatus::SandboxLauncherFailed { .. }) {
-        content.push_str("Sandbox confinement could not start; the command did not run.\n");
-        return;
-    }
-    let lower = content.to_ascii_lowercase();
-    // Command output cannot prove a sandbox denial; this only supplements the typed launcher status.
-    if lower.contains("permission denied")
-        || lower.contains("operation not permitted")
-        || lower.contains("eacces")
-        || lower.contains("eperm")
-    {
-        content.push_str("Command output may indicate a sandbox denial. Retry with escalate:{mode, justification} if wider access is necessary.\n");
-    }
 }
 
 fn parse_required_string(args: &HashMap<String, Value>, name: &str) -> Result<String, String> {
@@ -1589,7 +1364,6 @@ async fn parse_start_args(
     let wait_keyword = parse_optional_string(args, "startup_wait_keyword")?;
     let tty = parse_optional_bool(args, "tty")?;
     parse_optional_bool(args, "needs_confirmation")?;
-    let escalation = escalation_from_args(args)?;
     let push = PushMode::from_args(args)?;
     let readiness = if wait_port.is_some() || wait_keyword.is_some() {
         Some(ExecReadinessProbe {
@@ -1609,7 +1383,6 @@ async fn parse_start_args(
         description,
         tty,
         scope_warnings,
-        escalation,
         push,
     })
 }
@@ -1888,9 +1661,6 @@ pub(super) fn status_label(status: &ExecStatus) -> &'static str {
         ExecStatus::Exited {
             ..
         } => "exited",
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => "sandbox_launcher_failed",
         ExecStatus::Failed {
             ..
         } => "failed",
@@ -1904,14 +1674,9 @@ fn exit_code(status: &ExecStatus) -> Option<i32> {
         ExecStatus::Exited {
             exit_code,
         } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
         ExecStatus::Starting
         | ExecStatus::Running
-        | ExecStatus::Failed {
-            ..
-        }
+        | ExecStatus::Failed { .. }
         | ExecStatus::Killed
         | ExecStatus::TimedOut => None,
     }
@@ -1919,19 +1684,8 @@ fn exit_code(status: &ExecStatus) -> Option<i32> {
 
 fn tool_failed_for_status(status: &ExecStatus) -> Option<bool> {
     match status {
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        }
-        | ExecStatus::Failed {
-            ..
-        }
-        | ExecStatus::Killed
-        | ExecStatus::TimedOut => Some(true),
-        ExecStatus::Starting
-        | ExecStatus::Running
-        | ExecStatus::Exited {
-            ..
-        } => None,
+        ExecStatus::Failed { .. } | ExecStatus::Killed | ExecStatus::TimedOut => Some(true),
+        ExecStatus::Starting | ExecStatus::Running | ExecStatus::Exited { .. } => None,
     }
 }
 
@@ -2001,67 +1755,6 @@ fn exec_extra(
     extra
 }
 
-async fn attach_exec_path_references(
-    extra: &mut serde_json::Map<String, Value>,
-    gcx: Arc<GlobalContext>,
-    destination: &refact_privacy::Destination,
-    derived_privacy_zones: &crate::privacy::records::DerivedPrivacyZones,
-    snapshot: &ExecProcessSnapshot,
-    command: &str,
-    output: &str,
-    latest_seq: u64,
-) {
-    let cwd = snapshot
-        .meta
-        .cwd
-        .as_deref()
-        .or(snapshot.meta.owner.workspace.as_deref())
-        .unwrap_or_else(|| Path::new("."));
-    let workspace = snapshot.meta.owner.workspace.as_deref().unwrap_or(cwd);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    output.hash(&mut hasher);
-    let key = (
-        snapshot.meta.process_id.as_str().to_string(),
-        latest_seq,
-        hasher.finish(),
-    );
-    let cached = PATH_ENRICHMENT_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .cloned();
-    let collected = if let Some(collected) = cached {
-        collected
-    } else {
-        let collected = crate::exec::path_enrichment::collect_async(
-            command,
-            cwd,
-            &[workspace.to_path_buf()],
-            output,
-        )
-        .await;
-        let mut cache = PATH_ENRICHMENT_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.len() >= 128 {
-            cache.clear();
-        }
-        cache.insert(key, collected.clone());
-        collected
-    };
-    let enrichment = crate::privacy::records::filter_path_enrichment_for_model_context(
-        gcx,
-        destination,
-        derived_privacy_zones,
-        collected,
-    )
-    .await;
-    refact_chat_api::attach_tool_enrichment_to_extra(
-        extra,
-        crate::privacy::records::tool_enrichment_from_path_references(enrichment),
-    );
-}
-
 pub(super) fn read_value(read: &ExecReadResult) -> Value {
     json!({
         "process_id": read.process_id.as_str(),
@@ -2099,9 +1792,6 @@ fn format_process_snapshot(title: &str, snapshot: &ExecProcessSnapshot) -> Strin
         .map(|code| code.to_string())
         .unwrap_or_else(|| "<none>".to_string());
     let failure_message = match &snapshot.status {
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        } => Some("sandbox confinement could not start".to_string()),
         ExecStatus::Failed {
             message,
         } => Some(message.clone()),
@@ -2497,10 +2187,6 @@ mod tests {
         assert_eq!(
             start_desc.input_schema["properties"]["tty"]["description"],
             TTY_DESCRIPTION
-        );
-        assert_eq!(
-            start_desc.input_schema["properties"]["escalate"]["properties"]["mode"]["enum"],
-            json!(["workspace_write", "full_access"])
         );
         assert!(start_desc
             .description
@@ -4462,25 +4148,10 @@ mod tests {
         .unwrap();
         let response: Value = serde_json::from_str(&text(&receipt)).unwrap();
         assert_eq!(response["command_checkout"], fixture.selector);
-        let records = receipt.extra["privacy"]["files"].as_array().unwrap();
-        assert!(records.iter().any(|record| {
-            record["path"]
-                == json!(refact_core::chat_types::normalize_file_name(
-                    fixture.root.to_string_lossy().into_owned()
-                ))
-                && record["attribution"] == "declared"
-        }));
-        assert!(records.iter().any(|record| {
-            record["path"]
-                == json!(refact_core::chat_types::normalize_file_name(
-                    fixture
-                        .source
-                        .join(".refact/tasks/task/board.yaml")
-                        .to_string_lossy()
-                        .into_owned()
-                ))
-                && record["attribution"] == "declared"
-        }));
+        assert_eq!(
+            response["command_checkout"]["expected_cwd"],
+            json!(dunce::canonicalize(&fixture.root).unwrap())
+        );
         let candidate =
             crate::tools::command_checkout::resolve_planner_verifier(&fixture.ccx, "task", "T-1")
                 .await
@@ -4493,8 +4164,6 @@ mod tests {
                 command: crate::exec::command_policy::CommandKind::Argv(&argv),
                 cwd: Some(fixture.root.join("child")),
                 env: HashMap::new(),
-                chat_mode: None,
-                escalation: None,
             },
             &candidate,
         )
@@ -4528,13 +4197,6 @@ mod tests {
         assert_eq!(completed.meta.process_id, id);
         assert_eq!(completed.meta.cwd, request.cwd);
         assert_eq!(completed.meta.cwd, Some(fixture.root.clone()));
-        assert!(fixture
-            .app
-            .runtime
-            .exec_registry
-            .observation_reader(&id)
-            .await
-            .is_none());
         let mut read = ToolProcessRead {
             config_path: String::new(),
         };
@@ -4580,6 +4242,23 @@ mod tests {
             exec(&message)["cache_report"]["compiler_cache"]["reason"],
             "unsafe_daemon_boundary"
         );
+
+        let board = fixture.source.join(".refact/tasks/task/board.yaml");
+        crate::privacy::save_privacy_policy(
+            fixture.app.gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec![board.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(crate::tools::command_checkout::inspection_receipt(
+            &fixture.ccx,
+            fixture.selector["expected_worktree_id"].as_str().unwrap(),
+        )
+        .await
+        .is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -4589,20 +4268,12 @@ mod tests {
         let args = fixture.command_args();
         let (mut request, checkout, _) = approval_request(&fixture.ccx, &args).await.unwrap();
         request.env.remove("CARGO_TARGET_DIR");
-        request.sandbox = Some(crate::exec::types::ExecSandboxSpec {
-            mode: crate::exec::types::ExecSandboxMode::WorkspaceWrite,
-            ro_paths: vec![PathBuf::from("/")],
-            rw_paths: vec![fixture.root.clone()],
-            allow_network: false,
-        });
         let target = fixture.root.join("refact-agent/engine/target");
-        let roots = request.sandbox.clone();
         let cache = prepare_managed_cache(&fixture.ccx, checkout.as_ref(), &mut request)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(request.env["CARGO_TARGET_DIR"], target.to_str().unwrap());
-        assert_eq!(request.sandbox, roots);
         let mut approved = crate::agents::command_approval::descriptor(&request, "cache").unwrap();
         cache.bind_approval(&mut approved);
         cache.revalidate(&fixture.ccx, &request).await.unwrap();
@@ -4620,19 +4291,6 @@ mod tests {
         assert_eq!(
             extra["exec"]["cache_report"]["cargo_target"]["reason"],
             "input_mismatch"
-        );
-        let mut readonly = request.clone();
-        readonly.env.remove("CARGO_TARGET_DIR");
-        readonly.sandbox.as_mut().unwrap().mode = crate::exec::types::ExecSandboxMode::ReadOnly;
-        let disabled = prepare_managed_cache(&fixture.ccx, checkout.as_ref(), &mut readonly)
-            .await
-            .unwrap()
-            .unwrap();
-        disabled.attach_report(&mut extra);
-        assert!(!readonly.env.contains_key("CARGO_TARGET_DIR"));
-        assert_eq!(
-            extra["exec"]["cache_report"]["cargo_target"]["reason"],
-            "unverified_isolation"
         );
         assert_eq!(
             extra["exec"]["cache_report"]["compiler_cache"]["reason"],
@@ -4729,8 +4387,8 @@ mod tests {
         }
         let session = fixture.app.chat.sessions.read().await["planner"].clone();
         session.lock().await.thread.mode = "explore".into();
-        let mut unconfined_readonly = readonly.clone();
-        unconfined_readonly.sandbox = None;
+        let mut unconfined_readonly = request.clone();
+        unconfined_readonly.env.remove("CARGO_TARGET_DIR");
         let disabled =
             prepare_managed_cache(&fixture.ccx, checkout.as_ref(), &mut unconfined_readonly)
                 .await
@@ -5278,47 +4936,6 @@ mod tests {
         assert!(text(&listed).contains(owned.as_str()));
         assert!(text(&listed).contains(other.as_str()));
         assert_eq!(exec(&listed)["count"], 2);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn process_read_pending_observation_withholds_output_and_disk_metadata() {
-        let (gcx, ccx) = test_ccx().await;
-        let mut request = crate::exec::ExecSpawnRequest::foreground(
-            "printf PRIVATE_EARLY; sleep 1; printf PRIVATE_LATE",
-        )
-        .with_observe(true)
-        .with_owner(ExecOwnerMeta {
-            chat_id: Some("chat".into()),
-            ..Default::default()
-        });
-        request.return_after_monitor_attach = true;
-        let result = gcx.exec_registry.spawn(request).await.unwrap();
-        let id = result.snapshot.meta.process_id;
-        let reader = gcx.exec_registry.observation_reader(&id).await.unwrap();
-        if !matches!(reader.status(), refact_exec::ObservationStatus::Pending(_)) {
-            // ptrace may be unavailable on restricted CI hosts; degraded policy stays unchanged.
-            gcx.exec_registry.kill(&id).await.unwrap();
-            return;
-        }
-        let mut tool = ToolProcessRead {
-            config_path: String::new(),
-        };
-        let message = run_tool(
-            &mut tool,
-            ccx,
-            make_args_map(vec![
-                ("process_id", json!(id.as_str())),
-                ("from_disk", json!(true)),
-            ]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(exec(&message)["observation_pending"], true);
-        assert!(!text(&message).contains("PRIVATE_"));
-        assert!(exec(&message).get("transcript").is_none());
-        assert!(exec(&message).get("path_references").is_none());
-        gcx.exec_registry.kill(&id).await.unwrap();
     }
 
     #[tokio::test]

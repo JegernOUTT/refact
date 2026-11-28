@@ -26,13 +26,11 @@ const path = "notes.md";
 const privacyZone: ResolvedPrivacyZone = {
   name: "normal",
   send_to: ["workspace-provider"],
-  on_shell_read: "withhold",
 };
 const privacyPolicy: PrivacyPolicyResponse = {
   policy: {
     blocked: [],
     zones: [{ ...privacyZone, patterns: ["**"] }],
-    subagents: { report_declassifies: true },
     tool_access: { providers: {} },
   },
   destinations: [

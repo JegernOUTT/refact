@@ -194,7 +194,7 @@ fn completed_result(mut messages: Vec<ChatMessage>, config: SubchatConfig) -> Su
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn queued_spawn_is_discoverable_only_with_permitted_launch_provenance() {
+async fn queued_spawn_is_discoverable_before_child_session_creation() {
     use refact_work_core::{AdmissionRequest, WorkKey, WorkScope, CoordinationSettings};
     use crate::coordination::{scope::WorkCaller, service, types::WorkOverviewRequest};
     let fixture = repo_fixture().await;
@@ -225,22 +225,6 @@ async fn queued_spawn_is_discoverable_only_with_permitted_launch_provenance() {
         .unwrap();
     let mut parent = crate::chat::types::ChatSession::new("launch-parent".into());
     parent.work_project_root = Some(fixture.source.clone());
-    *fixture.app.gcx.privacy_settings.write().unwrap() =
-        Arc::new(refact_core::privacy_types::PrivacySettings {
-            privacy_rules: refact_core::privacy_types::FilePrivacySettings {
-                only_send_to_servers_I_control: Vec::new(),
-                blocked: Vec::new(),
-            },
-            loaded_ts: u64::MAX / 2,
-        });
-    let mut source = ChatMessage::new("tool".into(), "guarded context".into());
-    source.extra.insert(
-        "privacy".into(),
-        serde_json::json!({"files":[{
-            "path":fixture.source.join("guarded.rs"), "zone":"guarded", "attribution":"declared"
-        }]}),
-    );
-    parent.add_message(source);
     fixture
         .app
         .chat
@@ -248,23 +232,13 @@ async fn queued_spawn_is_discoverable_only_with_permitted_launch_provenance() {
         .write()
         .await
         .insert("launch-parent".into(), Arc::new(Mutex::new(parent)));
-    fixture.app.gcx.privacy_policy_load.write().unwrap().policy =
-        Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec!["**/guarded.rs".into()],
-                send_to: vec!["trusted".into()],
-                on_shell_read: refact_privacy::ShellBehavior::Withhold,
-            }],
-            ..Default::default()
-        });
     let handle = crate::agents::spawn::spawn_background_agent(
         fixture.app.clone(),
         spawn_request("launch-parent", BgAgentKind::Subagent),
     )
     .await
     .unwrap();
-    let mut caller = WorkCaller {
+    let caller = WorkCaller {
         source_root: fixture.source.clone(),
         checkout_root: fixture.source.clone(),
         root_chat_id: Some("observer".into()),
@@ -291,24 +265,11 @@ async fn queued_spawn_is_discoverable_only_with_permitted_launch_provenance() {
         .read()
         .await
         .contains_key(&handle.child_chat_id));
-    caller.model.as_mut().unwrap().id = "other/model".into();
-    let denied = service::overview(&fixture.app, &caller, WorkOverviewRequest::default())
-        .await
-        .unwrap();
-    assert!(!serde_json::to_string(&denied)
-        .unwrap()
-        .contains("Lifecycle test"));
     fixture
         .app
         .work_scheduler
         .cancel(&WorkKey::background_agent(&handle.agent_id).run(1));
-    let id = handle.agent_id.clone();
     await_completion(handle).await;
-    assert!(fixture
-        .app
-        .agent_executions
-        .launch_provenance(&id)
-        .is_none());
     drop(permit);
 }
 
@@ -2697,13 +2658,11 @@ async fn unacknowledged_resume_cancellation_never_dispatches_or_changes_history(
 
 #[serial(test_runner)]
 #[tokio::test]
-async fn queued_resume_revalidates_scope_policy_history_and_pause_without_dispatch() {
+async fn queued_resume_revalidates_scope_history_and_pause_without_dispatch() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    for mutation in ["scope", "privacy", "disk", "session", "pause"] {
+    for mutation in ["scope", "disk", "session", "pause"] {
         let fixture = repo_fixture().await;
         let parent_id = "resume-race-parent";
-        let source = fixture.source.join("private.txt");
-        std::fs::write(&source, "source").unwrap();
         let mut parent = crate::chat::types::ChatSession::new(parent_id.into());
         parent.work_project_root = Some(fixture.source.clone());
         parent.set_runtime_state(SessionState::Generating, None);
@@ -2738,14 +2697,6 @@ async fn queued_resume_revalidates_scope_policy_history_and_pause_without_dispat
             criteria: Vec::new(),
             budget: None,
         });
-        let mut message = ChatMessage::new("user".into(), "private source".into());
-        message.extra.insert(
-            "privacy".into(),
-            serde_json::json!({"files":[{
-                "path":source.to_string_lossy(),"zone":"normal","attribution":"declared"
-            }]}),
-        );
-        request.initial_context_messages.push(message);
         let stopped = await_completion(
             crate::agents::spawn::spawn_background_agent(fixture.app.clone(), request)
                 .await
@@ -2797,11 +2748,6 @@ async fn queued_resume_revalidates_scope_policy_history_and_pause_without_dispat
         let foreign = tempfile::tempdir().unwrap();
         match mutation {
             "scope" => parent.lock().await.work_project_root = Some(foreign.path().to_path_buf()),
-            "privacy" => {
-                let mut policy = refact_privacy::PrivacyPolicy::default();
-                policy.blocked.push(source.to_string_lossy().into_owned());
-                fixture.app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(policy);
-            }
             "disk" => {
                 crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, &session).await;
                 let removed = fixture.app.chat.sessions.write().await.remove(&child).unwrap();

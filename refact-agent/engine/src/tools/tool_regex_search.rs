@@ -596,7 +596,7 @@ impl Tool for ToolRegexSearch {
         }
 
         // Append related memories (short form) based on the matched file paths.
-        let (related_section, related_paths) = {
+        let related_section = {
             let idx_arc = { gcx.knowledge_index.clone() };
             let idx_guard = idx_arc.lock().await;
             let matched_files: Vec<String> = all_search_results
@@ -611,16 +611,9 @@ impl Tool for ToolRegexSearch {
             cards.retain(|card| crate::tools::tool_task_memory::memory_tags_visible_to_reader(&card.tags, &memory_reader));
             filter_filename_candidates(&mut cards, &gcx, &current_model, |card| card.file_path.as_path());
             cards.truncate(5);
-            let related_paths = cards.iter().map(|card| card.file_path.clone()).collect::<Vec<_>>();
-            (format_related_memories_section(&cards, &memory_reader), related_paths)
+            format_related_memories_section(&cards, &memory_reader)
         };
 
-        let disclosed_paths = search_results
-            .iter()
-            .map(|result| PathBuf::from(&result.file_name))
-            .chain(related_paths)
-            .unique()
-            .collect::<Vec<_>>();
         let mut results = vec_context_file_to_context_tools(all_search_results);
         let mut tool_message = ChatMessage {
             role: "tool".to_string(),
@@ -630,9 +623,6 @@ impl Tool for ToolRegexSearch {
             output_filter: Some(OutputFilter::no_limits()), // Already compressed internally
             ..Default::default()
         };
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let records = crate::privacy::records::declared_file_records(&gcx, disclosed_paths)?;
-        crate::privacy::records::merge_records(&mut tool_message, records);
         tool_message.extra.insert(
             refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(),
             serde_json::to_value(RegexSearchOutput {
@@ -706,61 +696,6 @@ mod tests {
             )
             .await,
         ))
-    }
-
-    #[tokio::test]
-    async fn tool_execute_declares_privacy_only_for_matched_files() {
-        let gcx = make_gcx().await;
-        let temp = tempfile::Builder::new()
-            .prefix("refact-regex-privacy-scope-")
-            .tempdir()
-            .unwrap();
-        let temp_root = dunce::simplified(&fs::canonicalize(temp.path()).unwrap()).to_path_buf();
-        let matched = temp_root.join("matched.rs");
-        let scanned_only = temp_root.join("scanned_only.rs");
-        fs::write(&matched, "fn needle() {}\n").unwrap();
-        fs::write(&scanned_only, "fn unrelated() {}\n").unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp_root];
-        *gcx.documents_state.workspace_files.lock().unwrap() =
-            vec![matched.clone(), scanned_only.clone()];
-        let ccx = make_ccx(gcx).await;
-        let mut tool = ToolRegexSearch {
-            config_path: String::new(),
-        };
-        let args = HashMap::from_iter([
-            ("pattern".to_string(), Value::String("needle".to_string())),
-            ("scope".to_string(), Value::String("workspace".to_string())),
-        ]);
-
-        let (_, results) = tool
-            .tool_execute(ccx, &"search-call".to_string(), &args)
-            .await
-            .unwrap();
-
-        let message = results
-            .iter()
-            .filter_map(|result| match result {
-                ContextEnum::ChatMessage(message) => Some(message),
-                _ => None,
-            })
-            .next_back()
-            .expect("tool message must be produced");
-        let declared = refact_privacy::records_from_messages(std::slice::from_ref(message))
-            .unwrap()
-            .into_iter()
-            .map(|(_, record)| record.path)
-            .collect::<Vec<_>>();
-        let matched_name =
-            refact_core::chat_types::normalize_file_name(matched.to_string_lossy().into_owned());
-        let scanned_name = refact_core::chat_types::normalize_file_name(
-            scanned_only.to_string_lossy().into_owned(),
-        );
-
-        assert_eq!(declared, vec![matched_name]);
-        assert!(
-            !declared.contains(&scanned_name),
-            "scanned but unmatched files must not be declared"
-        );
     }
 
     #[tokio::test]

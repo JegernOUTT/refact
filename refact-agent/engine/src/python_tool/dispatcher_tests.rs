@@ -323,12 +323,7 @@ async fn nested_native_result_respects_withheld_text_and_does_not_touch_script_c
         panic!("nested call failed")
     };
     assert_eq!(script["text"], "show this\nhide this");
-    let (call, mut message) = native_fixture_result(ChatContent::default());
-    message.extra.insert(
-        "privacy_observation".into(),
-        json!({"degraded":true,"incomplete":false}),
-    );
-    assert!(gui_native_result(&call, &message, &AtomicUsize::new(0)).is_none());
+
 }
 
 #[tokio::test]
@@ -829,12 +824,11 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         cancel: CancellationToken::new(),
         sink: Arc::new(Sink),
         llm: None,
-        run_privacy: Default::default(),
         engine: None,
         project_root: dir.path().into(),
         workspace_folders: vec![dir.path().into()],
         deny_read: Default::default(),
-        workspace_dir: dir.path().into(),
+        filename_filter: None,
     });
     (dispatcher, dir)
 }
@@ -1085,11 +1079,6 @@ fn optional_null_through_ref_follows_the_referenced_schema() {
 enum ShellEnd {
     Exited,
     Long,
-    Unobserved,
-    Withheld,
-    AskPending,
-    NoReceipt,
-    ObservationIncomplete,
     ForeignProcess,
     StillRunning,
     Detached,
@@ -1164,44 +1153,6 @@ async fn shell_result(
         "exec".into(),
         json!({"process_id":process_id.as_str(),"status":"exited","exit_code":3,"duration_ms":1200,"detached":end == ShellEnd::Detached}),
     );
-    if end != ShellEnd::Unobserved {
-        message.extra.insert(
-            "privacy".into(),
-            json!({"files":[{"path":"/secret/notes.txt","zone":"restricted","attribution":"observed"}]}),
-        );
-    }
-    if end != ShellEnd::NoReceipt {
-        let withheld = matches!(
-            end,
-            ShellEnd::Withheld | ShellEnd::AskPending | ShellEnd::Detached
-        );
-        message.extra.insert(
-            "tool_output".into(),
-            json!({"status":"exited","exit_code":3,"stdout":"","stderr":"","output_withheld":withheld}),
-        );
-    }
-    let local = json!("a\nerror: boom\n");
-    match end {
-        ShellEnd::Withheld => {
-            message.extra.insert(
-                "privacy_shell".into(),
-                json!({"withheld":true,"ask_pending":false,"local_only_output":local}),
-            );
-        }
-        ShellEnd::AskPending => {
-            message.extra.insert(
-                "privacy_shell".into(),
-                json!({"withheld":false,"ask_pending":true,"local_only_output":local}),
-            );
-        }
-        ShellEnd::ObservationIncomplete => {
-            message.extra.insert(
-                "privacy_observation".into(),
-                json!({"status":"incomplete","degraded":false,"incomplete":true}),
-            );
-        }
-        _ => {}
-    }
     Ok(message)
 }
 
@@ -1309,7 +1260,7 @@ async fn dispatch_run(d: &NestedDispatcher, seq: u32, kwargs: Value) -> NestedOu
 }
 
 #[tokio::test]
-async fn run_projects_the_shell_result_into_a_labeled_log() {
+async fn run_projects_the_shell_result_into_a_log() {
     let (mut d, dir) = fixture().await;
     let calls = register_shell_fixture(&mut d, ShellEnd::Exited);
     let outcome = dispatch_run(&d, 1, json!({"cmd":"make test","tail":1})).await;
@@ -1339,23 +1290,6 @@ async fn run_projects_the_shell_result_into_a_labeled_log() {
     assert_eq!(outcome.record.tool, "shell");
     assert_eq!(outcome.record.status, PythonCallStatus::Failed);
     assert_eq!(outcome.record.summary, "exit 3 · 1.2 s · 1 problem");
-    assert!(outcome
-        .privacy
-        .iter()
-        .any(|record| record["files"][0]["zone"] == "restricted"));
-    let derived = d.config.ccx.lock().await.derived_privacy_zones.clone();
-    assert_eq!(
-        crate::privacy::records::derived_zone_for_path(&d.config.app.gcx, &log, &derived)
-            .unwrap()
-            .zone,
-        "restricted"
-    );
-    let ledger: Vec<(PathBuf, crate::privacy::records::DerivedZone)> =
-        serde_json::from_slice(&std::fs::read(dir.path().join("privacy_ledger.json")).unwrap())
-            .unwrap();
-    assert!(ledger
-        .iter()
-        .any(|(path, zone)| path == &log && zone.zone == "restricted"));
     let artifact: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("calls/1_shell.json")).unwrap())
             .unwrap();
@@ -1367,12 +1301,8 @@ async fn run_projects_the_shell_result_into_a_labeled_log() {
 }
 
 #[tokio::test]
-async fn run_without_a_cleared_result_of_its_own_ended_process_is_withheld_without_a_log() {
+async fn run_without_a_result_of_its_own_ended_process_is_withheld_without_a_log() {
     for end in [
-        ShellEnd::Withheld,
-        ShellEnd::AskPending,
-        ShellEnd::NoReceipt,
-        ShellEnd::ObservationIncomplete,
         ShellEnd::ForeignProcess,
         ShellEnd::StillRunning,
         ShellEnd::Detached,
@@ -1411,124 +1341,6 @@ async fn run_without_a_cleared_result_of_its_own_ended_process_is_withheld_witho
     assert!(!dir.path().join("logs").exists());
 }
 
-#[tokio::test]
-async fn a_log_of_a_shell_run_without_observation_gets_the_strictest_zone_of_the_policy() {
-    let (mut d, dir) = fixture().await;
-    register_shell_fixture(&mut d, ShellEnd::Unobserved);
-    d.config.max_nested_calls = 8;
-    let label = |seq: u32| {
-        let log = dir.path().join(format!("logs/{seq}_run.log"));
-        let derived = d
-            .config
-            .ccx
-            .try_lock()
-            .unwrap()
-            .derived_privacy_zones
-            .clone();
-        crate::privacy::records::derived_zone_for_path(&d.config.app.gcx, &log, &derived)
-            .map(|zone| zone.zone)
-    };
-    assert_eq!(
-        run_value(&dispatch_run(&d, 1, json!({"cmd":"make test"})).await)["status"],
-        "exited"
-    );
-    assert_eq!(label(1), None);
-    let mut policy = (*d.config.app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.zones.push(refact_privacy::Zone {
-        name: "internal".into(),
-        patterns: vec!["/internal/**".into()],
-        send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
-    });
-    crate::privacy::save_privacy_policy(d.config.app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    assert_eq!(
-        run_value(&dispatch_run(&d, 2, json!({"cmd":"make test"})).await)["status"],
-        "exited"
-    );
-    assert_eq!(label(2).as_deref(), Some("internal"));
-}
-
-#[tokio::test]
-async fn stop_during_the_run_projection_publishes_no_log() {
-    let (d, dir) = fixture().await;
-    let registry = d.config.app.runtime.exec_registry.clone();
-    let message = shell_result(
-        &registry,
-        &d.config.chat_id,
-        "py_run_1",
-        "make test",
-        ShellEnd::Exited,
-    )
-    .await
-    .unwrap();
-    let log = dir.path().join("logs/1_run.log");
-    let staged = || {
-        std::fs::read_dir(dir.path().join("logs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".1_run.log.")
-            })
-            .count()
-    };
-    let held = d.config.ccx.lock().await;
-    let projection = d.project_run(1, "py_run_1", std::slice::from_ref(&message), 60);
-    tokio::pin!(projection);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while staged() == 0 {
-            tokio::select! {
-                biased;
-                result = &mut projection => panic!("the projection ended before labeling the log: {result:?}"),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(std::fs::read(&log).unwrap().is_empty());
-    d.config.cancel.cancel();
-    drop(held);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), projection)
-        .await
-        .unwrap();
-    assert_eq!(
-        result.unwrap_err(),
-        ("RuntimeError", "python run cancelled".to_string(), true)
-    );
-    assert!(!log.exists());
-    assert_eq!(staged(), 0);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_run_log_is_published_only_after_the_ledger_folder_is_synced() {
-    let (mut d, dir) = fixture().await;
-    register_shell_fixture(&mut d, ShellEnd::Exited);
-    d.config.max_nested_calls = 8;
-    crate::python_tool::workspace::arm_save_fault(&d.config.workspace_dir, "dir_sync_eio");
-    let message = exception(
-        dispatch_run(&d, 1, json!({"cmd":"make test"})).await,
-        "RuntimeError",
-    );
-    assert!(
-        message.contains("its log could not be written") && message.contains("not durable"),
-        "{message}"
-    );
-    assert!(!dir.path().join("logs/1_run.log").exists());
-    crate::python_tool::workspace::arm_save_fault(&d.config.workspace_dir, "dir_sync_einval");
-    let value = run_value(&dispatch_run(&d, 2, json!({"cmd":"make test"})).await);
-    assert_eq!(value["status"], "exited");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("logs/2_run.log")).unwrap(),
-        "a\nerror: boom\n"
-    );
-}
 
 #[tokio::test]
 async fn a_run_result_is_fitted_to_the_nested_result_budget_before_its_log_is_published() {

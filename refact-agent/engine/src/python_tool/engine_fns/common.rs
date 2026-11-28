@@ -105,7 +105,7 @@ pub fn date_range(args: &Value) -> Result<(Option<String>, Option<String>), Engi
 
 /// Path privacy for the chat's model destination: answers whether a path may appear in a result.
 pub struct PathFilter {
-    snapshot: std::sync::Arc<crate::privacy::classification_cache::Snapshot>,
+    snapshot: crate::privacy::classification_cache::Snapshot,
     destination: refact_privacy::Destination,
     gcx: std::sync::Arc<crate::global_context::GlobalContext>,
 }
@@ -142,8 +142,7 @@ impl PathFilter {
     pub fn allows(&self, path: &str) -> bool {
         let zone = self
             .snapshot
-            .classify(&self.gcx, std::path::Path::new(path))
-            .zone;
+            .classify_for_read_admission(&self.gcx, std::path::Path::new(path));
         zone.name != "blocked" && self.destination.matches_send_to(&zone.send_to)
     }
 

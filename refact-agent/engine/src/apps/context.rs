@@ -4,7 +4,6 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use refact_privacy::FileRecord;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -30,7 +29,6 @@ pub struct Ticket {
     pub label: String,
     pub text: String,
     pub captured_at: String,
-    pub records: Vec<FileRecord>,
 }
 
 struct Entry {
@@ -152,7 +150,6 @@ impl TicketStore {
             {
                 entry.consumed = true;
                 entry.ticket.text.clear();
-                entry.ticket.records.clear();
             }
         }
     }
@@ -208,22 +205,14 @@ pub fn sanitize_label(label: Option<String>) -> String {
     }
 }
 
-/// Declared app bundle + state files and the bound chat's carried privacy records.
-/// Process sources contribute observed records; unknown provenance refuses.
-pub async fn known_privacy_records(
-    app: &AppState,
+/// Explicit app bundle and state files.
+pub async fn known_privacy_paths(
     runtime: &super::AppRuntime,
     app_id: Uuid,
-    chat_id: Option<&str>,
     binding_id: Option<Uuid>,
-) -> Result<Vec<FileRecord>, String> {
+) -> Result<Vec<PathBuf>, String> {
     let record = runtime.store.get_by_id(app_id).await?;
     let bundle = runtime.store.published(&record.slug).await?;
-    let process_records = runtime
-        .process_sources
-        .known_records(&app_id.to_string())
-        .await
-        .map_err(|e| format!("process source provenance unavailable: {e}"))?;
     let dir = runtime.root.join(".refact/apps").join(&record.slug);
     let mut paths: Vec<PathBuf> = record
         .files
@@ -236,41 +225,17 @@ pub async fn known_privacy_records(
     if let Some(binding_id) = binding_id {
         paths.push(dir.join(format!(".local/state/binding-{binding_id}.json")));
     }
-    let mut records = crate::privacy::records::declared_file_records(&app.gcx, paths)?;
-    for r in process_records {
-        if !records.contains(&r) {
-            records.push(r);
-        }
-    }
-    if let Some(chat_id) = chat_id {
-        let session = app
-            .chat
-            .sessions
-            .read()
-            .await
-            .get(chat_id)
-            .cloned()
-            .ok_or("bound chat unavailable")?;
-        let messages = session.lock().await.messages.clone();
-        let carried = crate::privacy::records::records_to_carry(&messages)
-            .map_err(|e| format!("bound chat provenance unavailable: {}", e.message))?;
-        for r in carried {
-            if !records.contains(&r) {
-                records.push(r);
-            }
-        }
-    }
-    Ok(records)
+    Ok(paths)
 }
 
 /// Diagnostics/events can include every binding of an app, not merely a state
-/// operation's explicit scope. Resolve all provenance before reading runtime data.
-pub async fn bound_privacy_records(
+/// operation's explicit scope. Resolve declared paths before reading runtime data.
+pub async fn bound_privacy_paths(
     app: &AppState,
     runtime: &super::AppRuntime,
     chat_id: &str,
     only_app: Option<Uuid>,
-) -> Result<Vec<FileRecord>, String> {
+) -> Result<Vec<PathBuf>, String> {
     let session = app
         .chat
         .sessions
@@ -298,7 +263,7 @@ pub async fn bound_privacy_records(
     let mut records = Vec::new();
     for (app_id, binding_id) in bindings {
         for record in
-            known_privacy_records(app, runtime, app_id, Some(chat_id), Some(binding_id)).await?
+            known_privacy_paths(runtime, app_id, Some(binding_id)).await?
         {
             if !records.contains(&record) {
                 records.push(record);
@@ -331,7 +296,7 @@ pub async fn stage(
         return Err("app revision changed; reload the view".into());
     }
     let records =
-        known_privacy_records(app, runtime, view.app_id, Some(&chat_id), Some(binding_id)).await?;
+        known_privacy_paths(runtime, view.app_id, Some(binding_id)).await?;
     let label = sanitize_label(label);
     let captured_at = chrono::Utc::now().to_rfc3339();
     let preview: String = text.chars().take(PREVIEW_CHARS).collect();
@@ -346,7 +311,6 @@ pub async fn stage(
             label: label.clone(),
             text: text.clone(),
             captured_at: captured_at.clone(),
-            records,
         },
         Instant::now(),
     )?;
@@ -367,7 +331,6 @@ pub async fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use refact_privacy::Attribution;
 
     #[cfg(unix)]
     #[tokio::test]
@@ -391,12 +354,12 @@ mod tests {
             .unwrap();
         let binding = Uuid::new_v4();
         let records =
-            known_privacy_records(&app, &runtime, record.manifest.app_id, None, Some(binding))
+            known_privacy_paths(&runtime, record.manifest.app_id, Some(binding))
                 .await
                 .unwrap();
         let suffix = format!(".local/state/binding-{binding}.json");
         assert!(
-            records.iter().any(|record| record.path.ends_with(&suffix)),
+            records.iter().any(|record| record.ends_with(&suffix)),
             "binding state omitted from diagnostic/event provenance"
         );
         app.gcx.apps.shutdown().await;
@@ -412,11 +375,6 @@ mod tests {
             label: "l".into(),
             text: "secret".into(),
             captured_at: "t".into(),
-            records: vec![FileRecord {
-                path: "/p/.env".into(),
-                zone: "sensitive".into(),
-                attribution: Attribution::Declared,
-            }],
         }
     }
 
@@ -436,7 +394,6 @@ mod tests {
         assert!(s.claim("c1", "r2", &ids, now).is_err());
         let got = s.resolve("c1", "r1", &ids, now).unwrap();
         assert_eq!(got[0].1.text, "secret");
-        assert_eq!(got[0].1.records.len(), 1);
         s.commit("c1", "r1");
         assert_eq!(
             s.claim("c1", "r1", &ids, now).unwrap_err(),

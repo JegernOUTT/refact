@@ -342,144 +342,9 @@ async fn chats_set_auto_approve_moved_target_is_refused() {
 
 // ---------------------------------------------------------------- chats.clear_privacy_records
 
-pub(super) fn record(path: &str, zone: &str) -> refact_privacy::FileRecord {
-    refact_privacy::FileRecord {
-        path: path.into(),
-        zone: zone.into(),
-        attribution: refact_privacy::Attribution::Declared,
-    }
-}
 
-fn zones_of(s: &ChatSession) -> Vec<String> {
-    crate::privacy::records::records_to_carry(&s.messages)
-        .unwrap()
-        .into_iter()
-        .map(|r| format!("{}={}", r.path, r.zone))
-        .collect()
-}
 
-#[tokio::test]
-async fn clear_privacy_records_forgets_secret_keeps_blocked_and_refuses_busy() {
-    let (_dir, app, _) = fixture().await;
-    let target = other(&app, "zone-priv", |s| {
-        crate::privacy::records::merge_records(
-            &mut s.messages[1],
-            [
-                record("/zone/p.txt", "secret"),
-                record("/zone/b.txt", "blocked"),
-            ],
-        );
-    })
-    .await;
-    let request = deny(
-        &app,
-        "await engine('chats.clear_privacy_records', chat_id='zone-priv', paths=['/zone/p.txt', '/zone/b.txt'])",
-    )
-    .await;
-    let engine = request.engine.unwrap();
-    assert_eq!(engine.class, Class::Risky);
-    assert_eq!(engine.title, "forget privacy records in another chat");
-    assert!(engine
-        .warning
-        .unwrap()
-        .contains("destinations that were blocked"));
-    let p = engine
-        .items
-        .iter()
-        .find(|i| i.label == "/zone/p.txt")
-        .unwrap();
-    assert_eq!(p.old, Some(json!("secret")));
-    assert_eq!(p.new, Some(json!("forgotten")));
-    let b = engine
-        .items
-        .iter()
-        .find(|i| i.label == "/zone/b.txt")
-        .unwrap();
-    assert_eq!(b.new, Some(json!("kept (blocked zone)")));
-    assert_eq!(
-        zones_of(&*target.lock().await).len(),
-        2,
-        "deny changed records"
-    );
 
-    let (_, out) = approve(
-        &app,
-        "(await engine('chats.clear_privacy_records', chat_id='zone-priv', paths=['/zone/p.txt', '/zone/b.txt']))['data']",
-    )
-    .await;
-    assert_eq!(out["cleared"], 1, "{out}");
-    assert_eq!(out["remaining"], 1, "{out}");
-    assert_eq!(zones_of(&*target.lock().await), ["/zone/b.txt=blocked"]);
-
-    let only_blocked = result(
-        &run(
-            &app,
-            "(await engine('chats.clear_privacy_records', chat_id='zone-priv', paths=['/zone/b.txt']))['text']",
-        )
-        .await,
-    );
-    assert_eq!(only_blocked, "nothing to change");
-
-    other(&app, "zone-priv-busy", |s| {
-        crate::privacy::records::merge_records(
-            &mut s.messages[1],
-            [record("/zone/p.txt", "secret")],
-        );
-        s.runtime.state = refact_chat_api::SessionState::Generating;
-    })
-    .await;
-    let unloaded = build("zone-priv-saved", |_| {});
-    save(&app, &unloaded).await;
-    for (id, kind) in [
-        ("zone-priv-busy", "PermissionError"),
-        ("zone-priv-saved", "PermissionError"),
-        ("python-test", "TypeError"),
-    ] {
-        assert_eq!(
-            refused(
-                &app,
-                &format!("await engine('chats.clear_privacy_records', chat_id='{id}', paths=['/zone/p.txt'])")
-            )
-            .await,
-            kind,
-            "{id}"
-        );
-    }
-    assert!(!app
-        .chat
-        .sessions
-        .read()
-        .await
-        .contains_key("zone-priv-saved"));
-}
-
-#[tokio::test]
-async fn clear_privacy_records_moved_target_is_refused() {
-    let (_dir, app, _) = fixture().await;
-    let target = other(&app, "zone-priv-moved", |s| {
-        crate::privacy::records::merge_records(
-            &mut s.messages[1],
-            [record("/zone/p.txt", "secret")],
-        );
-    })
-    .await;
-    let t = target.clone();
-    let out = moved_then_allowed(
-        &app,
-        "await engine('chats.clear_privacy_records', chat_id='zone-priv-moved', paths=['/zone/p.txt'])",
-        async move {
-            let mut s = t.lock().await;
-            crate::privacy::records::merge_records(&mut s.messages[3], [record("/zone/p.txt", "other")]);
-        },
-    )
-    .await;
-    assert_eq!(out[0], false, "{out}");
-    assert!(out[1]
-        .as_str()
-        .unwrap()
-        .contains("changed since the preview"));
-    assert_eq!(zones_of(&*target.lock().await).len(), 2);
-}
 
 // ---------------------------------------------------------------- chats.retry_from / edit / remove
 
@@ -605,40 +470,12 @@ pub(super) fn guarded_policy(app: &AppState) -> refact_privacy::PrivacyPolicy {
         name: "zone_a".into(),
         patterns: vec!["zone_a.txt".into()],
         send_to: vec!["model".into()],
-        on_shell_read: refact_privacy::ShellBehavior::Withhold,
     }];
     policy
 }
 
 #[tokio::test]
-async fn retry_from_and_edit_message_refuse_text_that_may_not_reach_the_target_model() {
-    let (dir, app, _) = fixture().await;
-    install(&app).await;
-    let target = other(&app, "zone-egr", hold_queue).await;
-    crate::privacy::save_privacy_policy(app.gcx.clone(), guarded_policy(&app))
-        .await
-        .unwrap();
-    std::fs::write(dir.path().join("project/zone_a.txt"), "guarded").unwrap();
-    for call in [
-        "await engine('chats.retry_from', chat_id='zone-egr', index=2, text='zone ' + x)",
-        "await engine('chats.edit_message', chat_id='zone-egr', message_id='zone-egr-m2', text='zone ' + x)",
-    ] {
-        assert_eq!(
-            refused(&app, &format!("x = open('zone_a.txt').read()\n{call}")).await,
-            "PermissionError",
-            "{call}"
-        );
-    }
-    let s = target.lock().await;
-    assert!(s.command_queue.is_empty());
-    assert_eq!(
-        s.messages[2].content.content_text_only(),
-        "zone second question"
-    );
-}
-
-#[tokio::test]
-async fn edit_message_carries_run_records_and_refuses_non_user_and_unknown_messages() {
+async fn edit_message_refuses_non_user_and_unknown_messages() {
     let (dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-edit", |s| s.thread.mode = "ask".into()).await;
@@ -693,35 +530,6 @@ async fn edit_message_carries_run_records_and_refuses_non_user_and_unknown_messa
     .await;
     let s = target.lock().await;
     assert_eq!(s.messages.len(), 5);
-    assert!(
-        s.messages[2]
-            .extra
-            .get("privacy")
-            .is_some_and(|p| p.to_string().contains("zone_a")),
-        "the run's records did not travel with the text: {:?}",
-        s.messages[2].extra
-    );
-    drop(s);
-    assert_eq!(
-        refused(
-            &app,
-            "x = open('zone_a.txt').read()\nawait engine('chats.retry_from', chat_id='zone-edit', index=0, text='zone q')"
-        )
-        .await,
-        "PermissionError",
-        "a retry from the first message has no message to carry the run's records"
-    );
-    let m = run(
-        &app,
-        "x = open('zone_a.txt').read()\ntry:\n    await engine('chats.retry_from', chat_id='zone-edit', index=2, text='zone q')\n    r = 'asked'\nexcept PermissionError as e:\n    r = str(e)\nr",
-    )
-    .await;
-    let text = result(&m).as_str().unwrap().to_string();
-    assert!(text.contains("privacy records"), "{text}");
-    let s = target.lock().await;
-    assert_eq!(s.messages.len(), 5, "a refused retry changed the chat");
-    assert!(s.messages[1].extra.get("privacy").is_none());
-    assert!(s.command_queue.is_empty());
     drop(s);
     for (code, kind) in [
         ("message_id='zone-edit-m1'", "PermissionError"),

@@ -1,6 +1,6 @@
 //! One bounded read projection for model tools, HTTP and the Work panel.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -131,206 +131,6 @@ fn encoding_failure(cause: serde_json::Error) -> WorkError {
     let error = WorkError::projection_failure(WorkFailureCause::SnapshotEncodingUnavailable);
     tracing::debug!(request_id = %error.request_id, internal_cause = %cause, "work encoding failure");
     error
-}
-
-pub(super) const PROVENANCE_RECORD_CAP: usize = 1024;
-pub(super) const PROVENANCE_BYTE_CAP: usize = 256 * 1024 - 64;
-
-fn zone_is_unrestricted(policy: &refact_privacy::CompiledPolicy, zone: &str) -> bool {
-    zone != "blocked"
-        && policy
-            .zone_named(zone)
-            .is_some_and(|zone| zone.send_to.iter().any(|allowed| allowed == "*"))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct PageProvenance {
-    pub end: usize,
-    pub records: Vec<refact_privacy::FileRecord>,
-    pub omitted_records: usize,
-    pub omitted_bytes: usize,
-}
-
-#[cfg(test)]
-thread_local! {
-    static BUDGET_CREATED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-struct ProvenanceBudget {
-    policy: Arc<refact_privacy::CompiledPolicy>,
-    records: Vec<refact_privacy::FileRecord>,
-    seen: HashSet<refact_privacy::FileRecord>,
-    bytes: usize,
-    omitted: Vec<(refact_privacy::FileRecord, usize)>,
-    omitted_bytes: usize,
-}
-
-impl ProvenanceBudget {
-    fn new(policy: Arc<refact_privacy::CompiledPolicy>) -> Self {
-        let budget = Self {
-            policy,
-            records: Vec::new(),
-            seen: HashSet::new(),
-            bytes: 2,
-            omitted: Vec::new(),
-            omitted_bytes: 0,
-        };
-        #[cfg(test)]
-        if let Some(hook) = BUDGET_CREATED_HOOK.with(|hook| hook.borrow_mut().take()) {
-            hook();
-        }
-        budget
-    }
-
-    fn extend(
-        &mut self,
-        records: impl IntoIterator<Item = refact_privacy::FileRecord>,
-    ) -> Result<(), WorkError> {
-        for record in records {
-            if self.seen.contains(&record) {
-                continue;
-            }
-            let size = super::bounds::exact_serialized_size(&record).map_err(encoding_failure)?;
-            let bytes = self
-                .bytes
-                .saturating_add(size)
-                .saturating_add(usize::from(!self.records.is_empty()));
-            let over = self.records.len() >= PROVENANCE_RECORD_CAP || bytes > PROVENANCE_BYTE_CAP;
-            self.seen.insert(record.clone());
-            if over && zone_is_unrestricted(&self.policy, &record.zone) {
-                self.omitted_bytes = self.omitted_bytes.saturating_add(size);
-                self.omitted.push((record, size));
-                continue;
-            }
-            self.bytes = bytes;
-            self.records.push(record);
-        }
-        Ok(())
-    }
-
-    fn mark(&self) -> (usize, usize, usize) {
-        (self.records.len(), self.bytes, self.omitted.len())
-    }
-
-    fn rollback(&mut self, (records, bytes, omitted): (usize, usize, usize)) {
-        for record in self.records.drain(records..) {
-            self.seen.remove(&record);
-        }
-        for (record, size) in self.omitted.drain(omitted..) {
-            self.seen.remove(&record);
-            self.omitted_bytes = self.omitted_bytes.saturating_sub(size);
-        }
-        self.bytes = bytes;
-    }
-
-    fn roots<'a>(
-        &mut self,
-        app: &AppState,
-        batch: &mut crate::privacy::records::BatchDeclaredRecords,
-        roots: impl IntoIterator<Item = &'a WorkRootRef>,
-    ) -> Result<(), WorkError> {
-        let paths = roots
-            .into_iter()
-            .flat_map(|root| root.path.iter().chain(root.source_path.iter()))
-            .map(PathBuf::from);
-        let records = batch.classify_declared_paths(&app.gcx, paths);
-        self.extend(records)
-    }
-
-    fn row(
-        &mut self,
-        app: &AppState,
-        batch: &mut crate::privacy::records::BatchDeclaredRecords,
-        row: &WorkRow,
-    ) -> Result<(), WorkError> {
-        self.extend(row.source_records.iter().cloned())?;
-        self.roots(app, batch, [&row.root])
-    }
-}
-
-fn with_policy_snapshot<T>(
-    app: &AppState,
-    mut work: impl FnMut(&mut crate::privacy::records::BatchDeclaredRecords) -> Result<T, WorkError>,
-) -> Result<T, WorkError> {
-    let mut remaining = POLICY_SNAPSHOT_ATTEMPTS;
-    loop {
-        let mut batch = crate::privacy::records::BatchDeclaredRecords::new(&app.gcx)
-            .map_err(|_| WorkError::policy_unavailable())?;
-        let result = work(&mut batch);
-        match batch.finish(&app.gcx) {
-            Ok(()) => return result,
-            Err(_) if remaining > 1 => {
-                remaining -= 1;
-                std::thread::yield_now();
-            }
-            Err(_) => return Err(WorkError::policy_unavailable()),
-        }
-    }
-}
-
-const POLICY_SNAPSHOT_ATTEMPTS: usize = 8;
-
-pub(super) fn budget_page(
-    app: &AppState,
-    snapshot: &WorkSnapshot,
-    offset: usize,
-    requested_end: usize,
-) -> Result<PageProvenance, WorkError> {
-    with_policy_snapshot(app, |batch| {
-        budget_page_with_batch(app, snapshot, offset, requested_end, Some(batch))
-    })
-}
-
-fn budget_page_with_batch(
-    app: &AppState,
-    snapshot: &WorkSnapshot,
-    offset: usize,
-    requested_end: usize,
-    batch: Option<&mut crate::privacy::records::BatchDeclaredRecords>,
-) -> Result<PageProvenance, WorkError> {
-    let Some(batch) = batch else {
-        return with_policy_snapshot(app, |batch| {
-            budget_page_with_batch(app, snapshot, offset, requested_end, Some(batch))
-        });
-    };
-    let mut budget = ProvenanceBudget::new(batch.compiled.clone());
-    let paths = snapshot.selected_paths.iter().cloned().chain(
-        snapshot
-            .file_provenance
-            .iter()
-            .map(|entry| PathBuf::from(&entry.path)),
-    );
-    let records = batch.classify_declared_paths(&app.gcx, paths);
-    budget.extend(records)?;
-    for row in snapshot.detail.iter().chain(snapshot.guard_rows.iter()) {
-        budget.row(app, batch, row)?;
-    }
-    let roots_by_id: HashMap<_, _> = snapshot.roots.iter().map(|root| (&root.id, root)).collect();
-    let mut end = offset;
-    for index in offset..requested_end {
-        let mark = budget.mark();
-        let result = if snapshot.rows.is_empty() {
-            budget.roots(app, batch, [&snapshot.roots[index]])
-        } else {
-            let row = &snapshot.rows[index];
-            budget
-                .row(app, batch, row)
-                .and_then(|_| budget.roots(app, batch, roots_by_id.get(&row.root.id).copied()))
-        };
-        result?;
-        if index > offset && budget.omitted.len() > mark.2 {
-            budget.rollback(mark);
-            break;
-        }
-        end = index + 1;
-    }
-    Ok(PageProvenance {
-        end,
-        omitted_records: budget.omitted.len(),
-        omitted_bytes: budget.omitted_bytes,
-        records: budget.records,
-    })
 }
 
 pub async fn visible_projection(
@@ -555,13 +355,6 @@ impl WorkSnapshot {
                     .as_ref()
                     .map_or(0, |g| g.nodes.len().saturating_add(g.edges.len())),
             )
-            .saturating_add(
-                self.rows
-                    .iter()
-                    .chain(self.detail.iter())
-                    .chain(self.guard_rows.iter())
-                    .fold(0usize, |n, row| n.saturating_add(row.source_records.len())),
-            )
     }
 
     pub fn signature(&self, binding: &ViewBinding) -> Result<(String, usize), WorkError> {
@@ -597,7 +390,6 @@ impl WorkSnapshot {
             serde_json::to_writer(
                 &mut output,
                 &(
-                    &row.source_records,
                     row.provenance_complete,
                     row.metadata.source_revision,
                 ),
@@ -683,13 +475,8 @@ fn revalidate_snapshot(
         let current = catalog
             .get(&row.key.to_string())
             .ok_or_else(WorkError::cursor_expired)?;
-        let current_records: HashSet<_> = current.source_records.iter().collect();
         if row_scope(row)? != row_scope(current)?
             || current.metadata.source_revision < row.metadata.source_revision
-            || !row
-                .source_records
-                .iter()
-                .all(|record| current_records.contains(record))
         {
             return Err(WorkError::cursor_expired());
         }
@@ -723,17 +510,13 @@ fn revalidate_snapshot(
         if privacy_guard::policy_key(&app.gcx, model)? != disclosure {
             return Err(WorkError::policy_unavailable());
         }
-        let mut audit = snapshot
+        let audit = snapshot
             .rows
             .iter()
             .chain(snapshot.detail.iter())
             .chain(snapshot.guard_rows.iter())
             .cloned()
             .collect::<Vec<_>>();
-        for row in &mut audit {
-            row.observed_files
-                .extend(row.source_records.iter().map(|r| r.path.clone()));
-        }
         let expected = audit.len();
         privacy_guard::with_clearance(&app.gcx, model, |clearance| {
             if clearance.clear_rows(audit)?.len() != expected
@@ -753,22 +536,7 @@ fn revalidate_snapshot(
         {
             return Err(WorkError::cursor_expired());
         }
-        let selected = snapshot
-            .selected_paths
-            .iter()
-            .map(|path| WorkRootRef {
-                id: String::new(),
-                kind: super::types::WorkRootKind::Project,
-                path: Some(path.to_string_lossy().into_owned()),
-                branch: None,
-                project: catalog.project.clone(),
-                source_path: None,
-                presence: Default::default(),
-            })
-            .collect();
-        if privacy_guard::clear_roots(&app.gcx, selected, model)?.len()
-            != snapshot.selected_paths.len()
-        {
+        if !privacy_guard::check_model_paths(&app.gcx, model, &snapshot.selected_paths)? {
             return Err(WorkError::not_visible());
         }
         if privacy_guard::policy_key(&app.gcx, model)? != disclosure {
@@ -808,8 +576,6 @@ fn page(
     let settings = crate::file_activity::settings();
     let binding = prepare_snapshot(caller, &disclosure, filter, &mut snapshot);
     let provenance = snapshot.file_provenance.clone();
-    let mut records = Vec::new();
-    let mut omitted = (0, 0);
     let frozen = app.work_views.frozen_page_select(
         binding,
         snapshot,
@@ -818,15 +584,7 @@ fn page(
         &settings,
         now_ms(),
         |saved| revalidate_snapshot(app, caller, &disclosure, catalog, &provenance, saved),
-        |saved, offset, end| {
-            if caller.model.is_none() {
-                return Ok(end);
-            }
-            let selected = budget_page(app, saved, offset, end)?;
-            records = selected.records;
-            omitted = (selected.omitted_records, selected.omitted_bytes);
-            Ok(selected.end)
-        },
+        |_, _, end| Ok(end),
     )?;
     check_disclosure(app, caller, &disclosure)?;
     let window = frozen.window;
@@ -868,10 +626,6 @@ fn page(
             roots: snapshot.roots.clone(),
             withheld_rows: 0,
             degraded: snapshot.degraded.clone(),
-            provenance_truncated: omitted.0 > 0,
-            omitted_provenance_records: omitted.0,
-            omitted_provenance_bytes: omitted.1,
-            source_records: records,
         },
         snapshot,
     ))
@@ -933,36 +687,6 @@ pub(super) async fn inventory_cursor_from_projection(
         let selected = overview_selection(&caller_owned, &mut request)?;
         let (mut snapshot, filter) =
             overview_snapshot(&caller_owned, &request, selected, &catalog)?;
-        // The exact projection already cleared rows and roots; carried paths need their
-        // current classification as well as the carried zone authorization.
-        if let Some(model) = &caller_owned.model {
-            let paths = snapshot
-                .rows
-                .iter()
-                .flat_map(|row| {
-                    row.source_records.iter().map(move |record| WorkRootRef {
-                        id: String::new(),
-                        kind: super::types::WorkRootKind::Project,
-                        path: Some(if Path::new(&record.path).is_absolute() {
-                            record.path.clone()
-                        } else {
-                            Path::new(row.root.path.as_deref().unwrap_or(""))
-                                .join(&record.path)
-                                .to_string_lossy()
-                                .into_owned()
-                        }),
-                        branch: None,
-                        project: row.root.project.clone(),
-                        source_path: None,
-                        presence: Default::default(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let expected = paths.len();
-            if privacy_guard::clear_roots(&app_owned.gcx, paths, model)?.len() != expected {
-                return Err(WorkError::cursor_expired());
-            }
-        }
         check_disclosure(&app_owned, &caller_owned, &disclosure_owned)?;
         if crate::privacy::classification_cache::privacy_key(&app_owned.gcx)
             .map_err(|_| WorkError::policy_unavailable())?
@@ -1017,6 +741,11 @@ fn overview_selected(
     catalog: &WorkCatalog,
     disclosure: &str,
 ) -> Result<WorkOverview, WorkError> {
+    if let (Some(model), Some(path)) = (&caller.model, selected.as_deref()) {
+        if !privacy_guard::check_model_paths(&app.gcx, model, [path])? {
+            return Err(WorkError::not_visible());
+        }
+    }
     let (snapshot, filter) = overview_snapshot(caller, &request, selected, catalog)?;
     page(
         app,
@@ -1100,6 +829,11 @@ pub async fn inspect(
         }
         _ => Vec::new(),
     };
+    if let Some(model) = &caller.model {
+        if !privacy_guard::check_model_paths(&app.gcx, model, &paths)? {
+            return Err(WorkError::not_visible());
+        }
+    }
     let (catalog, disclosure) = visible_projection(app, caller).await?;
     let mut row = None;
     let mut roots = Vec::new();
@@ -1235,410 +969,4 @@ pub async fn inspect(
         file_provenance: snapshot.file_provenance,
         page,
     })
-}
-
-pub fn attach_provenance(
-    app: &AppState,
-    message: &mut crate::call_validation::ChatMessage,
-    page: &WorkOverview,
-    detail: Option<&WorkRow>,
-) -> Result<(), WorkError> {
-    let records = with_policy_snapshot(app, |batch| {
-        let mut budget = ProvenanceBudget::new(batch.compiled.clone());
-        budget.extend(page.source_records.iter().cloned())?;
-        for row in page.rows.iter().chain(detail) {
-            budget.row(app, batch, row)?;
-        }
-        budget.roots(app, batch, &page.roots)?;
-        Ok(budget.records)
-    })?;
-    crate::privacy::records::merge_records(message, records);
-    Ok(())
-}
-
-#[cfg(all(test, not(windows)))]
-mod batching_tests {
-    use super::*;
-    use crate::privacy::records::BatchDeclaredRecords;
-
-    fn root(id: usize, path: PathBuf) -> WorkRootRef {
-        WorkRootRef {
-            id: id.to_string(),
-            kind: super::super::types::WorkRootKind::Project,
-            path: Some(path.to_string_lossy().into_owned()),
-            branch: None,
-            project: "batching".into(),
-            source_path: None,
-            presence: Default::default(),
-        }
-    }
-
-    async fn fixture() -> (AppState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            dir.path().join("config"),
-        )
-        .await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
-        (AppState::from_gcx(gcx).await, dir)
-    }
-
-    #[tokio::test]
-    async fn budget_batch_matches_independent_order_and_capacity_rollback() {
-        let (app, dir) = fixture().await;
-        let mut snapshot = WorkSnapshot {
-            selected_paths: vec![dir.path().join("selected"), dir.path().join("selected")],
-            roots: (0..1030)
-                .map(|id| root(id, dir.path().join(format!("root-{id}"))))
-                .collect(),
-            ..Default::default()
-        };
-        let independent = budget_page_with_batch(&app, &snapshot, 0, 1030, None).unwrap();
-        let batched = budget_page(&app, &snapshot, 0, 1030).unwrap();
-        assert_eq!(batched, independent);
-        assert_eq!(batched.end, 1023);
-        assert_eq!(batched.records.len(), PROVENANCE_RECORD_CAP);
-        assert_eq!((batched.omitted_records, batched.omitted_bytes), (0, 0));
-        assert!(batched.records[0].path.ends_with("selected"));
-        assert!(batched.records[1023].path.ends_with("root-1022"));
-        assert!(!batched
-            .records
-            .iter()
-            .any(|record| record.path.ends_with("root-1023")));
-        let next = budget_page(&app, &snapshot, 1023, 1030).unwrap();
-        assert_eq!(
-            next,
-            budget_page_with_batch(&app, &snapshot, 1023, 1030, None).unwrap()
-        );
-        assert_eq!(next.end, 1030);
-        assert!(next.records[1].path.ends_with("root-1023"));
-        snapshot.selected_paths = (0..PROVENANCE_RECORD_CAP + 8)
-            .map(|id| dir.path().join(format!("selected-{id}")))
-            .collect();
-        let truncated = budget_page(&app, &snapshot, 0, 1).unwrap();
-        assert_eq!(truncated.end, 1);
-        assert_eq!(truncated.records.len(), PROVENANCE_RECORD_CAP);
-        assert!(truncated.omitted_records >= 8);
-        assert!(truncated.omitted_bytes > 0);
-        assert_eq!(
-            truncated,
-            budget_page_with_batch(&app, &snapshot, 0, 1, None).unwrap()
-        );
-        snapshot.selected_paths.clear();
-        snapshot.roots.clear();
-        let empty = budget_page(&app, &snapshot, 0, 0).unwrap();
-        assert_eq!(
-            (empty.end, empty.records.len(), empty.omitted_records),
-            (0, 0, 0)
-        );
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            Arc::new(refact_privacy::PrivacyPolicy {
-                blocked: vec!["[".into()],
-                ..Default::default()
-            });
-        assert_eq!(
-            budget_page(&app, &snapshot, 0, 0).unwrap_err().code,
-            "policy_unavailable"
-        );
-    }
-
-    fn normal_policy(send_to: &[&str]) -> Arc<refact_privacy::PrivacyPolicy> {
-        Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "normal".into(),
-                patterns: vec!["**".into()],
-                send_to: send_to.iter().map(|d| d.to_string()).collect(),
-                on_shell_read: Default::default(),
-            }],
-            ..Default::default()
-        })
-    }
-
-    fn over_cap_snapshot(dir: &Path) -> WorkSnapshot {
-        WorkSnapshot {
-            selected_paths: (0..PROVENANCE_RECORD_CAP + 8)
-                .map(|id| dir.join(format!("selected-{id}")))
-                .collect(),
-            roots: vec![root(0, dir.join("root-0"))],
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn budget_keeps_user_defined_restricted_normal_records_beyond_caps() {
-        let (app, dir) = fixture().await;
-        app.gcx.privacy_policy_load.write().unwrap().policy = normal_policy(&["openai/gpt-4o"]);
-        let snapshot = over_cap_snapshot(dir.path());
-        for page in [
-            budget_page(&app, &snapshot, 0, 1).unwrap(),
-            budget_page_with_batch(&app, &snapshot, 0, 1, None).unwrap(),
-        ] {
-            assert_eq!(page.end, 1);
-            assert!(page.records.iter().all(|record| record.zone == "normal"));
-            assert_eq!(page.records.len(), PROVENANCE_RECORD_CAP + 9);
-            assert_eq!((page.omitted_records, page.omitted_bytes), (0, 0));
-        }
-        let mut message = crate::call_validation::ChatMessage::default();
-        let overview = WorkOverview {
-            snapshot_id: String::new(),
-            seq: 0,
-            project: String::new(),
-            coverage: "partial".into(),
-            page_unit: "work".into(),
-            scope: OverviewScope::Project,
-            root: None,
-            generated_at_ms: 0,
-            snapshot_observed_at_ms: 0,
-            snapshot_stale: false,
-            rows: Vec::new(),
-            total: 0,
-            returned: 0,
-            truncated: false,
-            next_cursor: None,
-            roots: snapshot.roots.clone(),
-            withheld_rows: 0,
-            degraded: Vec::new(),
-            provenance_truncated: false,
-            omitted_provenance_records: 0,
-            omitted_provenance_bytes: 0,
-            source_records: budget_page(&app, &snapshot, 0, 1).unwrap().records,
-        };
-        attach_provenance(&app, &mut message, &overview, None).unwrap();
-        assert_eq!(
-            message.extra["privacy"]["files"].as_array().unwrap().len(),
-            PROVENANCE_RECORD_CAP + 9,
-            "restricted user-defined normal records are never dropped on attach"
-        );
-    }
-
-    fn swap_policy_after_budget_creation(
-        app: &AppState,
-        policy: Arc<refact_privacy::PrivacyPolicy>,
-    ) {
-        let app = app.clone();
-        BUDGET_CREATED_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                app.gcx.privacy_policy_load.write().unwrap().policy = policy;
-            }))
-        });
-    }
-
-    fn overview_with_roots(roots: Vec<WorkRootRef>) -> WorkOverview {
-        WorkOverview {
-            snapshot_id: String::new(),
-            seq: 0,
-            project: String::new(),
-            coverage: "partial".into(),
-            page_unit: "worktrees".into(),
-            scope: OverviewScope::Project,
-            root: None,
-            generated_at_ms: 0,
-            snapshot_observed_at_ms: 0,
-            snapshot_stale: false,
-            rows: Vec::new(),
-            total: 0,
-            returned: 0,
-            truncated: false,
-            next_cursor: None,
-            roots,
-            withheld_rows: 0,
-            degraded: Vec::new(),
-            provenance_truncated: false,
-            omitted_provenance_records: 0,
-            omitted_provenance_bytes: 0,
-            source_records: Vec::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn policy_swap_between_budget_and_classification_never_omits_restricted_records() {
-        let wildcard = normal_policy(&["*"]);
-        let restricted = normal_policy(&["openai/gpt-4o"]);
-        let (app, dir) = fixture().await;
-        let snapshot = over_cap_snapshot(dir.path());
-        let expected = PROVENANCE_RECORD_CAP + 9;
-
-        app.gcx.privacy_policy_load.write().unwrap().policy = wildcard.clone();
-        swap_policy_after_budget_creation(&app, restricted.clone());
-        match budget_page_with_batch(&app, &snapshot, 0, 1, None) {
-            Ok(page) => {
-                assert_eq!(
-                    page.records.len(),
-                    expected,
-                    "restricted records were omitted"
-                );
-                assert_eq!((page.omitted_records, page.omitted_bytes), (0, 0));
-                assert!(page.records.iter().all(|record| record.zone == "normal"));
-            }
-            Err(error) => assert_eq!(error.code, "policy_unavailable"),
-        }
-
-        app.gcx.privacy_policy_load.write().unwrap().policy = wildcard.clone();
-        swap_policy_after_budget_creation(&app, restricted.clone());
-        match budget_page(&app, &snapshot, 0, 1) {
-            Ok(page) => {
-                assert_eq!(page.records.len(), expected);
-                assert_eq!(page.omitted_records, 0);
-            }
-            Err(error) => assert_eq!(error.code, "policy_unavailable"),
-        }
-
-        app.gcx.privacy_policy_load.write().unwrap().policy = wildcard.clone();
-        let roots = (0..expected)
-            .map(|id| root(id, dir.path().join(format!("attach-{id}"))))
-            .collect();
-        let overview = overview_with_roots(roots);
-        let mut message = crate::call_validation::ChatMessage::default();
-        swap_policy_after_budget_creation(&app, restricted.clone());
-        match attach_provenance(&app, &mut message, &overview, None) {
-            Ok(()) => assert_eq!(
-                message.extra["privacy"]["files"].as_array().unwrap().len(),
-                expected,
-                "restricted records were omitted on attach"
-            ),
-            Err(error) => assert_eq!(error.code, "policy_unavailable"),
-        }
-        BUDGET_CREATED_HOOK.with(|hook| assert!(hook.borrow().is_none()));
-    }
-
-    #[tokio::test]
-    async fn policy_snapshot_retries_to_stable_bound_and_never_publishes_changed_results() {
-        let (app, dir) = fixture().await;
-        for changes in [1, 2, POLICY_SNAPSHOT_ATTEMPTS - 1] {
-            let mut calls = 0;
-            let published = with_policy_snapshot(&app, |_| {
-                calls += 1;
-                if calls <= changes {
-                    crate::privacy::classification_cache::invalidate(&app.gcx);
-                }
-                Ok(calls)
-            })
-            .unwrap();
-            assert_eq!(published, changes + 1);
-            assert_eq!(calls, changes + 1);
-        }
-        let mut calls = 0;
-        let error = with_policy_snapshot(&app, |_| {
-            calls += 1;
-            crate::privacy::classification_cache::invalidate(&app.gcx);
-            Ok(calls)
-        })
-        .unwrap_err();
-        assert_eq!(error.code, "policy_unavailable");
-        assert_eq!(calls, POLICY_SNAPSHOT_ATTEMPTS);
-        let wildcard = normal_policy(&["*"]);
-        let restricted = normal_policy(&["openai/gpt-4o"]);
-        app.gcx.privacy_policy_load.write().unwrap().policy = wildcard.clone();
-        let expected = PROVENANCE_RECORD_CAP + 9;
-        let roots = (0..expected)
-            .map(|id| root(id, dir.path().join(format!("churn-{id}"))))
-            .collect();
-        let overview = overview_with_roots(roots);
-        let mut message = crate::call_validation::ChatMessage::default();
-        let reloads = std::cell::Cell::new(0);
-        let records = with_policy_snapshot(&app, |batch| {
-            if reloads.get() < 2 {
-                reloads.set(reloads.get() + 1);
-                let next = if reloads.get() == 1 {
-                    &restricted
-                } else {
-                    &wildcard
-                };
-                app.gcx.privacy_policy_load.write().unwrap().policy = next.clone();
-            }
-            let mut budget = ProvenanceBudget::new(batch.compiled.clone());
-            budget.roots(&app, batch, &overview.roots)?;
-            Ok((budget.records.len(), budget.omitted.len()))
-        })
-        .unwrap();
-        assert_eq!(reloads.get(), 2);
-        assert_eq!(records, (PROVENANCE_RECORD_CAP, 9));
-        app.gcx.privacy_policy_load.write().unwrap().policy = restricted.clone();
-        swap_policy_after_budget_creation(&app, wildcard.clone());
-        attach_provenance(&app, &mut message, &overview, None).unwrap();
-        assert_eq!(
-            message.extra["privacy"]["files"].as_array().unwrap().len(),
-            PROVENANCE_RECORD_CAP,
-            "result is computed only under the snapshot that stayed current"
-        );
-    }
-
-    #[tokio::test]
-    async fn budget_omits_wildcard_normal_records_beyond_caps_with_exact_counts() {
-        for policy in [Arc::default(), normal_policy(&["openai/gpt-4o", "*"])] {
-            let (app, dir) = fixture().await;
-            app.gcx.privacy_policy_load.write().unwrap().policy = policy;
-            let snapshot = over_cap_snapshot(dir.path());
-            let page = budget_page(&app, &snapshot, 0, 1).unwrap();
-            assert_eq!(page.end, 1);
-            assert_eq!(page.records.len(), PROVENANCE_RECORD_CAP);
-            assert_eq!(page.omitted_records, 9);
-            let expected_bytes: usize = budget_page_with_batch(&app, &snapshot, 0, 1, None)
-                .map(|independent| {
-                    assert_eq!(independent, page);
-                    independent.omitted_bytes
-                })
-                .unwrap();
-            assert!(expected_bytes > 0);
-            let omitted_paths = (PROVENANCE_RECORD_CAP..PROVENANCE_RECORD_CAP + 8)
-                .map(|id| format!("selected-{id}"))
-                .chain(["root-0".to_string()]);
-            let manual: usize = omitted_paths
-                .map(|name| {
-                    let path = dir.path().join(name);
-                    super::super::bounds::exact_serialized_size(&refact_privacy::FileRecord {
-                        path: refact_core::chat_types::normalize_file_name(
-                            path.to_string_lossy().into_owned(),
-                        ),
-                        zone: "normal".into(),
-                        attribution: refact_privacy::Attribution::Declared,
-                    })
-                    .unwrap()
-                })
-                .sum();
-            assert_eq!(page.omitted_bytes, manual);
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn budget_batch_reuses_symlink_classification_until_explicit_invalidation() {
-        let (app, dir) = fixture().await;
-        let allowed = dir.path().join("allowed");
-        let guarded = dir.path().join("guarded");
-        let link = dir.path().join("link");
-        std::fs::write(&allowed, "allowed").unwrap();
-        std::fs::write(&guarded, "guarded").unwrap();
-        std::os::unix::fs::symlink(&allowed, &link).unwrap();
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            Arc::new(refact_privacy::PrivacyPolicy {
-                blocked: vec![guarded.to_string_lossy().into_owned()],
-                ..Default::default()
-            });
-        let root = root(0, link.clone());
-        let snapshot = WorkSnapshot {
-            roots: vec![root.clone()],
-            ..Default::default()
-        };
-        let before = budget_page(&app, &snapshot, 0, 1).unwrap();
-        assert!(before.records.iter().all(|record| record.zone != "blocked"));
-        let mut batch = BatchDeclaredRecords::new(&app.gcx).unwrap();
-        let mut budget = ProvenanceBudget::new(batch.compiled.clone());
-        budget.roots(&app, &mut batch, [&root]).unwrap();
-        assert_ne!(budget.records.last().unwrap().zone, "blocked");
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&guarded, &link).unwrap();
-        budget.roots(&app, &mut batch, [&root]).unwrap();
-        assert_eq!(budget.records.len(), 1);
-        assert_ne!(budget.records.last().unwrap().zone, "blocked");
-        batch.finish(&app.gcx).unwrap();
-        assert_eq!(budget_page(&app, &snapshot, 0, 1).unwrap(), before);
-        crate::privacy::classification_cache::invalidate(&app.gcx);
-        assert!(batch.finish(&app.gcx).is_err());
-        let after = budget_page(&app, &snapshot, 0, 1).unwrap();
-        assert_eq!(after.end, before.end);
-        assert_eq!(after.records.len(), before.records.len());
-        assert!(after.records.iter().all(|record| record.zone == "blocked"));
-    }
 }

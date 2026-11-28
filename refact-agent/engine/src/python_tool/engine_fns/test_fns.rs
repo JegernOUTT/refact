@@ -220,11 +220,6 @@ fn ctx_facts<'a>(
     _: &'a Value,
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        let destination = refact_privacy::Destination {
-            id: refact_privacy::DestinationId("example".into()),
-            kind: refact_privacy::DestinationKind::Provider,
-            display_name: "example".into(),
-        };
         Ok(EngineOutput::new(
             json!({
                 "outer": ctx.outer_tool_call_id,
@@ -232,7 +227,6 @@ fn ctx_facts<'a>(
                 "limit": ctx.nested.limit,
                 "parallel": ctx.nested.parallel_limit,
                 "llm_calls": ctx.llm.as_ref().map(|budget| budget.max_calls),
-                "egress": ctx.clear_for(&destination).await.err(),
             }),
             "facts",
         ))
@@ -262,11 +256,7 @@ fn noop_preview<'a>(
 
 fn content<'a>(_: &'a EngineCtx, _: &'a Value) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
-        let mut output = EngineOutput::new(json!({"content":"zone text"}), "one file");
-        output.privacy.push(
-            json!({"files":[{"path":"zone_a.txt","zone":"blocked","attribution":"observed"}]}),
-        );
-        Ok(output)
+        Ok(EngineOutput::new(json!({"content":"zone text"}), "one file"))
     })
 }
 

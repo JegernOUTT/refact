@@ -19,18 +19,6 @@ fn other_chat(dir: &tempfile::TempDir, id: &str, zone: &str) -> ChatSession {
         .push(ChatMessage::new("user".into(), "read the file".into()));
     let mut tool = ChatMessage::new("tool".into(), "zone text".into());
     tool.tool_call_id = "t1".into();
-    crate::privacy::records::attach_record(
-        &mut tool,
-        refact_privacy::FileRecord {
-            path: dir
-                .path()
-                .join("project/zone_a.txt")
-                .to_string_lossy()
-                .into_owned(),
-            zone: zone.into(),
-            attribution: refact_privacy::Attribution::Declared,
-        },
-    );
     session.messages.push(tool);
     session.trajectory_version = 1;
     session
@@ -105,18 +93,11 @@ async fn chats_activity_returns_the_route_rows() {
 }
 
 #[tokio::test]
-async fn chats_read_carries_records_and_refuses_this_chat() {
+async fn chats_read_refuses_this_chat() {
     let (dir, app, _) = fixture().await;
     persist(&app, &other_chat(&dir, "zone-saved-read", "zone_secret")).await;
     let mut loaded = other_chat(&dir, "zone-loaded-read", "normal");
     loaded.work_project_root = Some(dir.path().join("project"));
-    loaded.derived_privacy_zones.write().unwrap().insert(
-        dir.path().join("project/derived.txt"),
-        crate::privacy::records::DerivedZone {
-            zone: "zone_derived".into(),
-            origin: None,
-        },
-    );
     insert(&app, loaded).await;
     let m = run(
         &app,
@@ -128,24 +109,6 @@ async fn chats_read_carries_records_and_refuses_this_chat() {
     assert_eq!(out[0]["messages"][1]["content"], "zone text");
     assert_eq!(out[1]["loaded"], true);
     assert_eq!(out[2][0], "TypeError");
-    let files = m
-        .extra
-        .get("privacy")
-        .map(|p| p["files"].clone())
-        .unwrap_or_default()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        files.iter().any(|f| f["zone"] == "zone_secret"),
-        "{:?}",
-        m.extra
-    );
-    assert!(
-        files.iter().any(|f| f["zone"] == "zone_derived"),
-        "{:?}",
-        m.extra
-    );
     let failed = run(
         &app,
         "(await engine('chats.read', chat_id='zone-missing-chat'))['ok']",

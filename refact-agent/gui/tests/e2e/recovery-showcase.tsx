@@ -372,22 +372,12 @@ window.fetch = async (input, init) => {
         "recovery_total_timeout_ms",
       ],
     });
-  if (url.includes("privacy/inspect"))
-    return json({
-      chat_id: chatId,
-      destination: { kind: "provider", id: "example", display_name: "Example" },
-      sendable: true,
-      records: [],
-      blocked: [],
-      refusal: null,
-    });
   if (url.includes("privacy/policy"))
     return json({
       destinations: [],
       policy: {
         blocked: [],
         zones: [],
-        subagents: { report_declassifies: false },
         tool_access: { providers: {} },
       },
       source_paths: [],

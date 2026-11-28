@@ -14,12 +14,5 @@ pub fn run_if_requested() {
         };
         std::process::exit(status);
     }
-    if let Some(result) = refact_sandbox::run_sandbox_exec_from_env() {
-        if let Err(error) = result {
-            eprintln!("{error}");
-            std::process::exit(refact_sandbox::SANDBOX_LAUNCHER_FAILURE_EXIT_CODE);
-        }
-        unreachable!();
-    }
     refact_python_kernel::client::capture_running_image();
 }

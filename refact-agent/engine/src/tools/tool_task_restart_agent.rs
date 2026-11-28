@@ -711,24 +711,13 @@ async fn validate_restart_planner(
     Ok(())
 }
 
-fn context_file_message(
-    gcx: &Arc<GlobalContext>,
-    context_files: Vec<ContextFile>,
-) -> Result<ChatMessage, String> {
-    let records = crate::privacy::records::declared_file_records(
-        gcx,
-        context_files
-            .iter()
-            .map(|file| PathBuf::from(&file.file_name)),
-    )?;
-    let mut message = ChatMessage {
+fn context_file_message(context_files: Vec<ContextFile>) -> ChatMessage {
+    ChatMessage {
         role: "context_file".to_string(),
         content: ChatContent::ContextFiles(context_files),
         tool_call_id: "initial_files".to_string(),
         ..Default::default()
-    };
-    crate::privacy::records::merge_records(&mut message, records);
-    Ok(message)
+    }
 }
 
 async fn cleanup_old_worktree(
@@ -1920,7 +1909,7 @@ impl ToolTaskRestartAgent {
                 }
             }
             if !context_files.is_empty() {
-                messages.push(context_file_message(&gcx, context_files)?);
+                messages.push(context_file_message(context_files));
             }
         }
 
@@ -2983,34 +2972,6 @@ mod tests {
         assert_eq!(
             current.get_card("T-1").unwrap().agent_chat_id,
             queued.agent_chat_id
-        );
-    }
-
-    #[tokio::test]
-    async fn restart_agent_context_file_message_has_declared_record() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("safe.txt");
-        std::fs::write(&path, "safe\n").unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let message = context_file_message(
-            &gcx,
-            vec![ContextFile {
-                file_name: path.to_string_lossy().into_owned(),
-                file_content: "safe\n".to_string(),
-                line1: 1,
-                line2: 1,
-                ..Default::default()
-            }],
-        )
-        .unwrap();
-        let privacy: refact_privacy::PrivacyRecord =
-            serde_json::from_value(message.extra["privacy"].clone()).unwrap();
-
-        assert_eq!(privacy.files.len(), 1);
-        assert!(privacy.files[0].path.ends_with("safe.txt"));
-        assert_eq!(
-            privacy.files[0].attribution,
-            refact_privacy::Attribution::Declared
         );
     }
 

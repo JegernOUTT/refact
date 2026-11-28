@@ -206,7 +206,6 @@ pub async fn prepare(
     request: DiscoveryRequest,
 ) -> std::result::Result<PreparedStack, String> {
     let root = super::service::trusted_root(app, chat).await?;
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &root).await?;
     let manifest = discovery(request, chat, root.to_string_lossy().into())?;
     let fingerprint = format!(
         "entry:{}:{}",
@@ -410,7 +409,6 @@ pub async fn open_whole(
     request: OpenStack,
 ) -> std::result::Result<StackManifest, String> {
     let root = super::service::trusted_root(app, chat).await?;
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &root).await?;
     let live = request.members.iter().enumerate().all(|(index, member)| {
         member.branch_is_head
             && (index == 0 || request.members[index - 1].head_oid == member.base_oid)
@@ -522,7 +520,6 @@ async fn publish(
     {
         return Ok(result);
     }
-    crate::files_in_workspace::check_file_privacy_for_model_context(app.gcx.clone(), &root).await?;
     let req = request.clone();
     let manifest =
         super::service::with_store(root.clone(), move |_| acquire(manifest, scope, &req))
@@ -561,38 +558,17 @@ async fn publish(
     })
     .await
     .map_err(|e| e.to_string())?;
+    let model = super::service::chat_model(app, chat).await?;
     for (_, c) in &candidates {
-        for f in &c.files {
-            crate::files_in_workspace::check_file_privacy_for_model_context(
-                app.gcx.clone(),
-                &std::path::Path::new(&c.repository).join(&f.path),
-            )
-            .await?;
-        }
+        super::context::check_candidate_paths(app, &model, c, None)?;
     }
-    let source_privacy = super::context::chat_source_privacy(app, chat).await?;
-    let privacy = candidates
-        .iter()
-        .map(|(id, candidate)| {
-            let mut records = source_privacy.clone();
-            records.extend(crate::privacy::records::declared_file_records(
-                &app.gcx,
-                candidate
-                    .files
-                    .iter()
-                    .map(|f| std::path::PathBuf::from(&candidate.repository).join(&f.path)),
-            )?);
-            Ok((id.clone(), records))
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
     super::service::with_store(root, move |s| {
-        s.publish_stack_entry_acquisition_with_privacy(
+        s.publish_stack_entry_acquisition(
             manifest,
             &token,
             &request.request_key,
             candidates,
             &acquisition_fingerprint,
-            privacy,
         )
     })
     .await
@@ -759,17 +735,6 @@ mod tests {
         let app = AppState::from_gcx(gcx).await;
         let mut session = crate::chat::types::ChatSession::new("owner".into());
         session.work_project_root = Some(root.path().into());
-        let source_record: refact_privacy::FileRecord = serde_json::from_value(json!({
-            "path":root.path().join("design.md"), "zone":"normal", "attribution":"declared"
-        }))
-        .unwrap();
-        let mut source_message = crate::call_validation::ChatMessage::new(
-            "tool".into(),
-            "Retrieved design context".into(),
-        );
-        crate::privacy::records::merge_records(&mut source_message, vec![source_record.clone()]);
-        session.add_message(source_message);
-
         let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
         app.chat
             .sessions
@@ -809,7 +774,6 @@ mod tests {
             .stack_review_for_member(&published.id, &published.members[0].id)
             .unwrap()
             .unwrap();
-        assert!(member_review.privacy.contains(&source_record));
         let candidate = &member_review.candidates[0];
         assert_eq!(candidate.base_oid, ids[0]);
         assert_eq!(candidate.head_oid, ids[1]);

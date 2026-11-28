@@ -159,7 +159,7 @@ async fn git_refusals_raise_python_errors_and_run_nothing() {
 }
 
 #[tokio::test]
-async fn git_withholds_blocked_files_and_records_restricted_ones() {
+async fn git_withholds_blocked_files() {
     let (dir, app, ccx) = fixture().await;
     let project = dir.path().join("project");
     let repo = repo(&project);
@@ -200,22 +200,10 @@ async fn git_withholds_blocked_files_and_records_restricted_ones() {
     )
     .await;
     let result = text(&message);
-    assert!(result.contains("1:guarded.txt,plain.txt"), "{result}");
+    assert!(result.contains("2:plain.txt"), "{result}");
     assert!(!result.contains("secret"), "{result}");
     assert!(!result.contains("hidden"), "{result}");
-    let files = message.extra["privacy"]["files"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        files
-            .iter()
-            .any(|f| f["zone"] == "guarded" && f["path"].as_str().unwrap().ends_with("guarded.txt")),
-        "{files:?}"
-    );
-    assert!(!files
-        .iter()
-        .any(|f| f["path"].as_str().unwrap().ends_with("secret.txt")));
+
 }
 
 #[tokio::test]
@@ -264,7 +252,9 @@ diff = await git("diff")
     let python = &message.extra["python"];
     assert_eq!(message.tool_failed, Some(false), "{python}");
     let run_dir = Path::new(python["run_dir"].as_str().unwrap());
-    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &run_dir.join("result.json")).await.unwrap();
+tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(run_dir.join("result.json")).exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.unwrap();
     let read_json = |path: &str| -> Value {
         serde_json::from_slice(&std::fs::read(run_dir.join(path)).unwrap()).unwrap()
     };
@@ -286,50 +276,8 @@ diff = await git("diff")
         .contains("+fixture pear after"));
     assert!(!diff.to_string().contains("samples/withheld.txt"), "{diff}");
     assert!(!diff.to_string().contains("fixture plum"), "{diff}");
-    let privacy = message.extra["privacy"]["files"].as_array().unwrap();
-    assert_eq!(privacy.len(), 1, "{privacy:?}");
-    assert_eq!(privacy[0]["zone"], "fruit-fixture");
-    assert_eq!(privacy[0]["attribution"], "observed");
-    assert!(privacy[0]["path"]
-        .as_str()
-        .unwrap()
-        .ends_with("samples/allowed.txt"));
 }
 
-#[tokio::test]
-async fn git_discards_output_when_its_privacy_snapshot_changes() {
-    let (dir, app, ccx) = fixture().await;
-    let repo = repo(&dir.path().join("project"));
-    commit(
-        &repo,
-        &[("fruit.txt", "fixture apricot\n")],
-        "fruit fixture",
-    );
-    *app.gcx.privacy_classification.observer.lock().unwrap() = Some(Box::new(|gcx, event| {
-        if event == "git-output" {
-            crate::privacy::classification_cache::invalidate(gcx);
-        }
-    }));
-
-    let message = run(
-        ccx,
-        "try:\n    r = await git('show', 'HEAD', 'fruit.txt')\nexcept PermissionError as e:\n    r = str(e)\nr",
-    )
-    .await;
-    let python = &message.extra["python"];
-    assert_eq!(message.tool_failed, Some(false), "{python}");
-    let run_dir = Path::new(python["run_dir"].as_str().unwrap());
-    let logged: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("calls/1_git.json")).unwrap()).unwrap();
-    assert_eq!(calls(&message)[0]["status"], "denied");
-    assert_eq!(logged["envelope"]["exception"], "PermissionError");
-    assert_eq!(
-        logged["envelope"]["message"],
-        refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
-    );
-    assert!(!logged.to_string().contains("fixture apricot"), "{logged}");
-    assert!(!text(&message).contains("fixture apricot"));
-}
 
 #[tokio::test]
 async fn git_works_in_a_read_only_chat_and_obeys_the_mode_deny_rule() {

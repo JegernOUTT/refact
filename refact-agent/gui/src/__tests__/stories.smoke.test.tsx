@@ -22,7 +22,6 @@ import * as toolRunGroupsStories from "../components/ChatContent/ToolRunGroups.s
 import * as chatFormStories from "../components/ChatForm/ChatForm.stories";
 import * as taskProgressWidgetStories from "../components/TaskProgressWidget/TaskProgressWidget.stories";
 import * as planBannerStories from "../components/ChatContent/PlanBanner/PlanBanner.stories";
-import * as chatShieldStories from "../features/Privacy/ChatShield.stories";
 import * as modeSelectStories from "../components/ChatForm/ModeSelect.stories";
 import * as chatSettingsDropdownStories from "../components/ChatForm/ChatSettingsDropdown.stories";
 import * as deletePopoverStories from "../components/DeletePopover/DeletePopover.stories";
@@ -62,7 +61,6 @@ const COVERED_STORY_FILES = [
   "../components/IntegrationsView/MCPImportDialog.stories.tsx",
   "../components/TaskProgressWidget/TaskProgressWidget.stories.tsx",
   "../components/Trajectory/Trajectory.stories.tsx",
-  "../features/Privacy/ChatShield.stories.tsx",
   "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories.tsx",
   "../features/Worktrees/CreateWorktreeModal.stories.tsx",
 ] as const;
@@ -218,7 +216,6 @@ const smokeCases: SmokeCase[] = [
   ...casesFrom("ChatForm", composeStories(chatFormStories)),
   ...casesFrom("TaskProgressWidget", composeStories(taskProgressWidgetStories)),
   ...casesFrom("PlanBanner", composeStories(planBannerStories)),
-  ...casesFrom("ChatShield", composeStories(chatShieldStories)),
   ...casesFrom("ModeSelect", composeStories(modeSelectStories)),
   ...casesFrom(
     "ChatSettingsDropdown",

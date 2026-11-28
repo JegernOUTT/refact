@@ -97,7 +97,7 @@ impl ReviewStore {
         c.busy_timeout(std::time::Duration::from_secs(10))?;
         c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS reviews(id TEXT PRIMARY KEY, chat TEXT NOT NULL UNIQUE, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, response TEXT NOT NULL, PRIMARY KEY(scope,key)); CREATE TABLE IF NOT EXISTS blobs(digest TEXT PRIMARY KEY, data BLOB NOT NULL); CREATE TABLE IF NOT EXISTS captures(id TEXT PRIMARY KEY, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS object_revisions(review_id TEXT NOT NULL, revision INTEGER NOT NULL, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, review_id TEXT NOT NULL, document TEXT NOT NULL, delivered INTEGER NOT NULL);")?;
         c.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS object_revision_identity ON object_revisions(review_id, revision, json_extract(document,'$.object.kind'), json_extract(document,'$.object.value.id'));")?;
-        crate::privacy::migrate(&mut c)?;
+        crate::legacy::migrate(&mut c)?;
         crate::stacks::migrate(&mut c)?;
         Ok(Self {
             connection: Mutex::new(c),
@@ -111,26 +111,6 @@ impl ReviewStore {
         origin: Origin,
         request_key: &str,
     ) -> Result<Review> {
-        self.create_internal(owner_chat_id, title, origin, request_key, vec![])
-    }
-    pub fn create_with_privacy(
-        &self,
-        owner_chat_id: &str,
-        title: &str,
-        origin: Origin,
-        request_key: &str,
-        privacy: Vec<refact_privacy::FileRecord>,
-    ) -> Result<Review> {
-        self.create_internal(owner_chat_id, title, origin, request_key, privacy)
-    }
-    fn create_internal(
-        &self,
-        owner_chat_id: &str,
-        title: &str,
-        origin: Origin,
-        request_key: &str,
-        privacy: Vec<refact_privacy::FileRecord>,
-    ) -> Result<Review> {
         if owner_chat_id.is_empty() || request_key.is_empty() {
             return Err(invalid("missing identity/request key"));
         }
@@ -143,8 +123,6 @@ impl ReviewStore {
             .map_err(|_| invalid("poisoned store"))?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fingerprint)? {
-            let r = crate::privacy::retain(&tx, r, &privacy)?;
-            Self::commit_change(tx)?;
             return Ok(r);
         }
         if let Some(id) = tx
@@ -155,7 +133,7 @@ impl ReviewStore {
             )
             .optional()?
         {
-            let r = crate::privacy::retain(&tx, load(&tx, &id)?, &privacy)?;
+            let r = load(&tx, &id)?;
             tx.execute(
                 "INSERT INTO requests VALUES(?1,?2,?3,?4)",
                 params![scope, request_key, fingerprint, format!("review:{id}")],
@@ -167,7 +145,6 @@ impl ReviewStore {
             return Err(invalid("stack chat requires create_member_review"));
         }
         let r = Review {
-            privacy: crate::privacy::union(&[], &privacy)?,
             schema_version: SCHEMA_VERSION,
             id: uuid::Uuid::new_v4().to_string(),
             owner_chat_id: owner_chat_id.to_owned(),
@@ -230,21 +207,6 @@ impl ReviewStore {
     pub fn mutate(&self, id: &str, mutation: Mutation) -> Result<Review> {
         self.mutate_internal(id, mutation, None)
     }
-    pub fn mutate_with_privacy(
-        &self,
-        id: &str,
-        mutation: Mutation,
-        privacy: Vec<refact_privacy::FileRecord>,
-    ) -> Result<Review> {
-        let mut c = self
-            .connection
-            .lock()
-            .map_err(|_| invalid("poisoned store"))?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = mutate_with_privacy(&tx, id, mutation, None, &privacy)?;
-        Self::commit_change(tx)?;
-        Ok(result)
-    }
     /// Engine-only final activation: candidate journal and execution slot commit together.
     pub fn mutate_and_set_active(
         &self,
@@ -254,24 +216,6 @@ impl ReviewStore {
         mutation: Mutation,
     ) -> Result<Review> {
         self.mutate_internal(id, mutation, Some((owner, expected_active)))
-    }
-    pub fn mutate_and_set_active_with_privacy(
-        &self,
-        owner: &str,
-        id: &str,
-        expected_active: Option<&str>,
-        mutation: Mutation,
-        privacy: Vec<refact_privacy::FileRecord>,
-    ) -> Result<Review> {
-        let mut c = self
-            .connection
-            .lock()
-            .map_err(|_| invalid("poisoned store"))?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result =
-            mutate_with_privacy(&tx, id, mutation, Some((owner, expected_active)), &privacy)?;
-        Self::commit_change(tx)?;
-        Ok(result)
     }
     fn mutate_internal(
         &self,
@@ -931,20 +875,56 @@ fn changed_objects(old: &Review, next: &Review) -> Vec<HistoricalObject> {
     objects
 }
 
+fn mutation_fingerprint(
+    mutation: &Mutation,
+    operation: &impl serde::Serialize,
+    activation: Option<(&str, Option<&str>)>,
+) -> Result<String> {
+    let semantic = (
+        mutation.expected_revision,
+        &mutation.request_key,
+        &mutation.actor,
+        operation,
+    );
+    // Keep legacy mutation fingerprints byte-compatible when not switching slots.
+    Ok(content_hash(&if activation.is_some() {
+        serde_json::to_vec(&(semantic, activation))?
+    } else {
+        serde_json::to_vec(&semantic)?
+    }))
+}
+
+fn legacy_thread_operation(operation: &Operation) -> Result<Option<serde_json::Value>> {
+    // PutThread used to hash the thread with an empty `privacy` field in each context.
+    // Try that old wire shape on conflicts only; never read any labels or rerun a conflict.
+    let Operation::PutThread {
+        thread,
+    } = operation
+    else {
+        return Ok(None);
+    };
+    if !thread.contributions.iter().any(|c| c.context.is_some()) {
+        return Ok(None);
+    }
+    let mut operation = serde_json::to_value(operation)?;
+    if let Some(contributions) = operation["thread"]["contributions"].as_array_mut() {
+        for contribution in contributions {
+            if let Some(context) = contribution
+                .get_mut("context")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                context.insert("privacy".into(), serde_json::json!([]));
+            }
+        }
+    }
+    Ok(Some(operation))
+}
+
 pub(crate) fn mutate_in_transaction(
     c: &Connection,
     id: &str,
     mutation: Mutation,
     activation: Option<(&str, Option<&str>)>,
-) -> Result<Review> {
-    mutate_with_privacy(c, id, mutation, activation, &[])
-}
-fn mutate_with_privacy(
-    c: &Connection,
-    id: &str,
-    mutation: Mutation,
-    activation: Option<(&str, Option<&str>)>,
-    privacy: &[refact_privacy::FileRecord],
 ) -> Result<Review> {
     if mutation.request_key.is_empty() {
         return Err(invalid("missing request key"));
@@ -983,20 +963,19 @@ fn mutate_with_privacy(
         } => evidence.created_at_ms = 0,
         _ => {}
     }
-    let semantic = (
-        mutation.expected_revision,
-        &mutation.request_key,
-        &mutation.actor,
-        &semantic_operation,
-    );
-    // Keep legacy mutation fingerprints byte-compatible when not switching slots.
-    let fingerprint = content_hash(&if activation.is_some() {
-        serde_json::to_vec(&(semantic, activation))?
-    } else {
-        serde_json::to_vec(&semantic)?
-    });
-    if let Some(r) = replay(c, id, &mutation.request_key, &fingerprint)? {
-        return crate::privacy::retain(c, r, privacy);
+    let fingerprint = mutation_fingerprint(&mutation, &semantic_operation, activation)?;
+    match replay(c, id, &mutation.request_key, &fingerprint) {
+        Ok(Some(r)) => return Ok(r),
+        Ok(None) => {}
+        Err(Error::IdempotencyConflict) => {
+            let Some(legacy) = legacy_thread_operation(&semantic_operation)? else {
+                return Err(Error::IdempotencyConflict);
+            };
+            let fingerprint = mutation_fingerprint(&mutation, &legacy, activation)?;
+            return replay(c, id, &mutation.request_key, &fingerprint)?
+                .ok_or(Error::IdempotencyConflict);
+        }
+        Err(err) => return Err(err),
     }
     let mut r = load(c, id)?;
     if let Some((owner, expected)) = activation {
@@ -1020,7 +999,6 @@ fn mutate_with_privacy(
         _ => {}
     }
     let previous = r.clone();
-    r.privacy = crate::privacy::union(&r.privacy, privacy)?;
     apply(c, &mut r, &mutation.operation)?;
     validate(c, &r)?;
     r.revision = r

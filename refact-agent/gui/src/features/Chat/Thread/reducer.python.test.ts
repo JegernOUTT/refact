@@ -637,7 +637,6 @@ describe("Python runtime", () => {
       expect(tool).toBeDefined();
       expect(tool && "python" in tool).toBe(false);
       expect(isPythonRunExtra(tool?.extra?.python)).toBe(true);
-      expect(tool?.extra?.privacy_shell).toBeUndefined();
     };
     it("lifts python from a live message_added event", () => {
       const { send } = setup();

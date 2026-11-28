@@ -359,14 +359,6 @@ fn models_info_snapshot_from(
             .join("; ");
         lines.push(format!("- MCP access per provider: {providers}"));
     }
-    lines.push(format!(
-        "- Subagent reports declassify: {}",
-        if policy.subagents.report_declassifies {
-            "yes"
-        } else {
-            "no"
-        }
-    ));
     lines.join("\n")
 }
 
@@ -382,7 +374,7 @@ pub(crate) async fn models_info_snapshot(app: &AppState) -> String {
 
 pub const ARTIFACTS_INSTRUCTIONS_MARKER: &str = "%ARTIFACTS_INSTRUCTIONS%";
 
-fn artifacts_can_write(tool_names: &HashSet<String>, mode_id: &str) -> bool {
+fn artifacts_can_write(tool_names: &HashSet<String>) -> bool {
     tool_names.iter().any(|name| {
         matches!(
             name.as_str(),
@@ -393,14 +385,10 @@ fn artifacts_can_write(tool_names: &HashSet<String>, mode_id: &str) -> bool {
                 | "update_textdoc_anchored"
                 | "apply_patch"
                 | "python"
+                | "shell"
+                | "process_start"
         )
-    }) || (tool_names
-        .iter()
-        .any(|name| matches!(name.as_str(), "shell" | "process_start"))
-        && !matches!(
-            crate::exec::command_policy::baseline_sandbox_mode(Some(mode_id)),
-            crate::exec::types::ExecSandboxMode::ReadOnly
-        ))
+    })
 }
 
 pub(crate) fn replace_artifacts_in_content(content: &mut ChatContent, rendered: &str) {
@@ -447,12 +435,12 @@ pub(crate) fn render_artifacts_instructions(
     prompt: &str,
     chat_id: &str,
     tool_names: &HashSet<String>,
-    mode_id: &str,
+    _mode_id: &str,
     workspace: Option<&crate::python_tool::workspace::PythonWorkspace>,
 ) -> String {
     let rendered = match workspace {
         Some(workspace) => {
-            let template = if artifacts_can_write(tool_names, mode_id) {
+            let template = if artifacts_can_write(tool_names) {
                 super::prompt_snippets::ARTIFACTS_INSTRUCTIONS_FULL
             } else {
                 super::prompt_snippets::ARTIFACTS_INSTRUCTIONS_READ_ONLY
@@ -828,7 +816,7 @@ mod tests {
     use refact_buddy_core::runtime_queue::RuntimeQueue;
     use refact_buddy_core::settings::BuddySettings;
     use refact_privacy::{
-        PolicyLoad, PrivacyPolicy, ProviderToolAccess, SubagentPolicy, ToolAccess, Zone,
+        PolicyLoad, PrivacyPolicy, ProviderToolAccess, ToolAccess, Zone,
     };
     use crate::call_validation::{ChatContent, ChatMeta};
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
@@ -1038,7 +1026,7 @@ mod tests {
     }
 
     #[test]
-    fn artifacts_write_capabilities_follow_shell_sandbox_and_native_tools() {
+    fn artifacts_write_capabilities_follow_native_tools() {
         for name in [
             "create_textdoc",
             "update_textdoc",
@@ -1048,22 +1036,9 @@ mod tests {
             "apply_patch",
             "python",
         ] {
-            assert!(artifacts_can_write(
-                &HashSet::from([name.into()]),
-                "explore"
-            ));
+            assert!(artifacts_can_write(&HashSet::from([name.into()])));
         }
-        for name in ["shell", "process_start"] {
-            let names = HashSet::from([name.into()]);
-            for mode in ["explore", "no_tools", "no-tools", "chat"] {
-                assert!(!artifacts_can_write(&names, mode));
-            }
-            assert!(artifacts_can_write(&names, "agent"));
-        }
-        assert!(!artifacts_can_write(
-            &HashSet::from(["cat".into()]),
-            "agent"
-        ));
+        assert!(!artifacts_can_write(&HashSet::from(["cat".into()])));
     }
 
     async fn task_memory_test_app(task_id: &str) -> (tempfile::TempDir, AppState, PathBuf) {
@@ -1300,9 +1275,6 @@ mod tests {
                         ..Default::default()
                     },
                 ],
-                subagents: SubagentPolicy {
-                    report_declassifies: false,
-                },
                 tool_access: ToolAccess {
                     providers: BTreeMap::from([
                         (

@@ -29,12 +29,6 @@ privacy_rules:
   #       - "*"
   #     send_to:
   #       - "*"
-  #
-  # Subagent reports declassify by default. Set false to preserve the union of subchat records
-  # so the parent model's destination check independently authorizes the returned report.
-  # subagents:
-  #   report_declassifies: true
-
   # tool_access controls which MCP servers a model provider may use tools from. This is tool
   # availability, not file content: a denied server's tools are never offered to that provider,
   # and mcp_call / mcp_tool_search refuse it too. A provider that is not listed may use every

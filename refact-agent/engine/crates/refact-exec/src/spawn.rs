@@ -16,9 +16,6 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::env::{apply_pty_child_env, apply_tokio_child_env};
-use crate::observe::ObservationStatus;
-#[cfg(target_os = "linux")]
-use crate::observe::{Handle as ObservationHandle, Setup};
 use crate::registry::{ExecProcessCommand, ExecProcessRuntime};
 use crate::types::{
     ExecMode, ExecOutputStream, ExecProcessId, ExecProcessMeta, ExecProcessSnapshot,
@@ -41,27 +38,15 @@ const READINESS_PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct ExecSpawnResult {
     pub snapshot: ExecProcessSnapshot,
-    pub observation: ObservationStatus,
 }
 
-fn status_from_exit(exit_code: Option<i32>, sandboxed: bool) -> ExecStatus {
-    if sandboxed && exit_code == Some(refact_sandbox::SANDBOX_LAUNCHER_FAILURE_EXIT_CODE) {
-        ExecStatus::SandboxLauncherFailed {
-            exit_code: refact_sandbox::SANDBOX_LAUNCHER_FAILURE_EXIT_CODE,
-        }
-    } else {
-        ExecStatus::Exited {
-            exit_code,
-        }
-    }
+fn status_from_exit(exit_code: Option<i32>) -> ExecStatus {
+    ExecStatus::Exited { exit_code }
 }
 
 impl ExecSpawnResult {
-    fn new(snapshot: ExecProcessSnapshot, observation: ObservationStatus) -> Self {
-        Self {
-            snapshot,
-            observation,
-        }
+    fn new(snapshot: ExecProcessSnapshot) -> Self {
+        Self { snapshot }
     }
 }
 
@@ -211,10 +196,9 @@ fn ensure_command_is_not_empty(request: &ExecSpawnRequest) -> Result<(), String>
 
 fn launch_parts(
     request: &ExecSpawnRequest,
-    sandbox_provider: Option<Box<dyn refact_sandbox::SandboxProvider>>,
 ) -> Result<(String, Vec<String>), String> {
     ensure_command_is_not_empty(request)?;
-    let (program, args) = if let Some(argv) = request.argv.as_ref() {
+    Ok(if let Some(argv) = request.argv.as_ref() {
         (argv[0].clone(), argv[1..].to_vec())
     } else {
         let (shell, shell_arg) = shell_parts();
@@ -222,39 +206,13 @@ fn launch_parts(
             shell.to_string(),
             vec![shell_arg.to_string(), request.command.clone()],
         )
-    };
-    let Some(spec) = request.sandbox.as_ref() else {
-        return Ok((program, args));
-    };
-    let cwd = match request.cwd.as_deref() {
-        Some(cwd) => cwd.to_path_buf(),
-        None => std::env::current_dir()
-            .map_err(|error| format!("sandbox: cannot resolve working directory: {error}"))?,
-    };
-    let spec = refact_sandbox::ExecSandboxSpec {
-        mode: match spec.mode {
-            crate::types::ExecSandboxMode::ReadOnly => refact_sandbox::SandboxMode::ReadOnly,
-            crate::types::ExecSandboxMode::WorkspaceWrite => {
-                refact_sandbox::SandboxMode::WorkspaceWrite
-            }
-            crate::types::ExecSandboxMode::FullAccess => refact_sandbox::SandboxMode::FullAccess,
-        },
-        ro_paths: spec.ro_paths.clone(),
-        rw_paths: spec.rw_paths.clone(),
-        allow_network: spec.allow_network,
-    }
-    .normalized(&cwd);
-    let provider = sandbox_provider.unwrap_or_else(|| refact_sandbox::select_provider().0);
-    provider
-        .confine(&spec, &program, &args)
-        .map_err(|error| error.to_string())
+    })
 }
 
 fn shell_command(
     request: &ExecSpawnRequest,
-    sandbox_provider: Option<Box<dyn refact_sandbox::SandboxProvider>>,
 ) -> Result<tokio::process::Command, String> {
-    let (program, args) = launch_parts(request, sandbox_provider)?;
+    let (program, args) = launch_parts(request)?;
     let mut command = tokio::process::Command::new(program);
     command.args(args);
     command.kill_on_drop(true);
@@ -270,9 +228,8 @@ fn shell_command(
 
 fn pty_command(
     request: &ExecSpawnRequest,
-    sandbox_provider: Option<Box<dyn refact_sandbox::SandboxProvider>>,
 ) -> Result<CommandBuilder, String> {
-    let (program, args) = launch_parts(request, sandbox_provider)?;
+    let (program, args) = launch_parts(request)?;
     let mut command = CommandBuilder::new(program);
     command.args(args);
     if let Some(cwd) = request.cwd.as_ref() {
@@ -564,43 +521,10 @@ async fn kill_and_reap(child: &Arc<Mutex<RuntimeChild>>) -> Result<(), String> {
     kill_reap_result(kill_result, wait_result)
 }
 
-#[cfg(target_os = "linux")]
-async fn kill_and_reap_observed(
-    child: &Arc<Mutex<RuntimeChild>>,
-    observation: &Option<ObservationHandle>,
-) -> Result<(), String> {
-    let Some(observation) = observation else {
-        return kill_and_reap(child).await;
-    };
-    let kill_result = child.lock().await.start_kill();
-    let wait_result = tokio::time::timeout(KILL_REAP_TIMEOUT, observation.wait_exit()).await;
-    kill_reap_result(kill_result, wait_result)
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn kill_and_reap_observed(
-    child: &Arc<Mutex<RuntimeChild>>,
-    _observation: &Option<()>,
-) -> Result<(), String> {
-    kill_and_reap(child).await
-}
-
 async fn retry_reap(
     process_id: &ExecProcessId,
     child: &Arc<Mutex<RuntimeChild>>,
-    #[cfg(target_os = "linux")] observation: &Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] _observation: &Option<()>,
 ) -> bool {
-    #[cfg(target_os = "linux")]
-    if let Some(observation) = observation {
-        return match observation.wait_exit().await {
-            Ok(_) => true,
-            Err(error) => {
-                tracing::warn!(%process_id, %error, "exec observer lost root exit; retaining execution guards until runtime retirement");
-                false
-            }
-        };
-    }
 
     let mut backoff = Duration::from_millis(100);
     loop {
@@ -678,13 +602,7 @@ async fn kill_unregistered_child(mut child: Box<dyn TokioChildWrapper>) {
 
 async fn wait_child(
     child: &Arc<Mutex<RuntimeChild>>,
-    #[cfg(target_os = "linux")] observation: &Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] _observation: &Option<()>,
 ) -> Result<Option<i32>, String> {
-    #[cfg(target_os = "linux")]
-    if let Some(observation) = observation {
-        return observation.wait_exit().await;
-    }
     let is_pty = {
         let child = child.lock().await;
         child.is_pty()
@@ -707,25 +625,16 @@ async fn wait_child(
 
 async fn try_wait_child(
     child: &Arc<Mutex<RuntimeChild>>,
-    #[cfg(target_os = "linux")] observation: &Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] _observation: &Option<()>,
 ) -> Result<Option<Option<i32>>, String> {
-    #[cfg(target_os = "linux")]
-    if let Some(observation) = observation {
-        return observation.try_exit().transpose();
-    }
     let mut child = child.lock().await;
     child.try_wait_exit_code()
 }
 
 async fn status_or_killed(
     child: &Arc<Mutex<RuntimeChild>>,
-    #[cfg(target_os = "linux")] observation: &Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] observation: &Option<()>,
-    sandboxed: bool,
 ) -> ExecStatus {
-    match try_wait_child(child, observation).await {
-        Ok(Some(exit_code)) => status_from_exit(exit_code, sandboxed),
+    match try_wait_child(child).await {
+        Ok(Some(exit_code)) => status_from_exit(exit_code),
         Ok(None) => ExecStatus::Killed,
         Err(message) => ExecStatus::Failed {
             message,
@@ -735,12 +644,9 @@ async fn status_or_killed(
 
 async fn status_or_timed_out(
     child: &Arc<Mutex<RuntimeChild>>,
-    #[cfg(target_os = "linux")] observation: &Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] observation: &Option<()>,
-    sandboxed: bool,
 ) -> ExecStatus {
-    match try_wait_child(child, observation).await {
-        Ok(Some(exit_code)) => status_from_exit(exit_code, sandboxed),
+    match try_wait_child(child).await {
+        Ok(Some(exit_code)) => status_from_exit(exit_code),
         Ok(None) => ExecStatus::TimedOut,
         Err(message) => ExecStatus::Failed {
             message,
@@ -761,9 +667,6 @@ async fn monitor_process(
     timeout: Option<Duration>,
     output_drain_timeout: Option<Duration>,
     abort_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    sandboxed: bool,
-    #[cfg(target_os = "linux")] observation: Option<ObservationHandle>,
-    #[cfg(not(target_os = "linux"))] observation: Option<()>,
     mut stdout_task: AbortOnDropTask,
     mut stderr_task: AbortOnDropTask,
 ) {
@@ -785,25 +688,25 @@ async fn monitor_process(
         match timeout {
             Some(timeout) => {
                 tokio::select! {
-                    result = wait_child(&child, &observation) => {
+                    result = wait_child(&child) => {
                         break (
                             match result {
-                                Ok(exit_code) => status_from_exit(exit_code, sandboxed),
+                                Ok(exit_code) => status_from_exit(exit_code),
                                 Err(message) => ExecStatus::Failed { message },
                             },
                             None,
                         );
                     }
                     _ = tokio::time::sleep(timeout) => {
-                        break (status_or_timed_out(&child, &observation, sandboxed).await, None);
+                        break (status_or_timed_out(&child).await, None);
                     }
                     _ = abort_wait => {
-                        break (status_or_killed(&child, &observation, sandboxed).await, None);
+                        break (status_or_killed(&child).await, None);
                     }
                     command = control_rx.recv() => {
                         match command {
                             Some(ExecProcessCommand::Kill { response }) => {
-                                let status = status_or_killed(&child, &observation, sandboxed).await;
+                                let status = status_or_killed(&child).await;
                                 break (status, Some(response));
                             }
                             Some(ExecProcessCommand::Finish { status, response }) => {
@@ -815,7 +718,7 @@ async fn monitor_process(
                                 continue;
                             }
                             None => {
-                                let status = status_or_killed(&child, &observation, sandboxed).await;
+                                let status = status_or_killed(&child).await;
                                 break (status, None);
                             }
                         }
@@ -824,22 +727,22 @@ async fn monitor_process(
             }
             None => {
                 tokio::select! {
-                    result = wait_child(&child, &observation) => {
+                    result = wait_child(&child) => {
                         break (
                             match result {
-                                Ok(exit_code) => status_from_exit(exit_code, sandboxed),
+                                Ok(exit_code) => status_from_exit(exit_code),
                                 Err(message) => ExecStatus::Failed { message },
                             },
                             None,
                         );
                     }
                     _ = abort_wait => {
-                        break (status_or_killed(&child, &observation, sandboxed).await, None);
+                        break (status_or_killed(&child).await, None);
                     }
                     command = control_rx.recv() => {
                         match command {
                             Some(ExecProcessCommand::Kill { response }) => {
-                                let status = status_or_killed(&child, &observation, sandboxed).await;
+                                let status = status_or_killed(&child).await;
                                 break (status, Some(response));
                             }
                             Some(ExecProcessCommand::Finish { status, response }) => {
@@ -851,7 +754,7 @@ async fn monitor_process(
                                 continue;
                             }
                             None => {
-                                let status = status_or_killed(&child, &observation, sandboxed).await;
+                                let status = status_or_killed(&child).await;
                                 break (status, None);
                             }
                         }
@@ -863,12 +766,11 @@ async fn monitor_process(
 
     if matches!(
         terminal_status,
-        ExecStatus::SandboxLauncherFailed { .. }
-            | ExecStatus::Failed { .. }
+        ExecStatus::Failed { .. }
             | ExecStatus::TimedOut
             | ExecStatus::Killed
     ) {
-        if let Err(error) = kill_and_reap_observed(&child, &observation).await {
+        if let Err(error) = kill_and_reap(&child).await {
             quiescent = false;
             tracing::warn!("exec kill/reap failed for {process_id}: {error}");
         }
@@ -876,10 +778,7 @@ async fn monitor_process(
     release_pty_master(&child).await;
 
     let terminal_status = match terminal_status {
-        ExecStatus::SandboxLauncherFailed {
-            ..
-        }
-        | ExecStatus::Failed {
+        ExecStatus::Failed {
             ..
         }
         | ExecStatus::TimedOut
@@ -891,22 +790,12 @@ async fn monitor_process(
         ExecStatus::Exited {
             ..
         } => {
-            #[cfg(target_os = "linux")]
-            let observation_ended_early = observation.as_ref().is_some_and(|observation| {
-                matches!(observation.status(), ObservationStatus::Incomplete(_))
-            });
-            #[cfg(not(target_os = "linux"))]
-            let observation_ended_early = false;
-            let drain_timeout = if observation_ended_early {
-                KILL_PUMP_DRAIN_TIMEOUT
-            } else {
-                output_drain_timeout.unwrap_or(EXIT_PUMP_DRAIN_TIMEOUT)
-            };
+            let drain_timeout = output_drain_timeout.unwrap_or(EXIT_PUMP_DRAIN_TIMEOUT);
             if wait_pumps_with_timeout(&mut stdout_task, &mut stderr_task, drain_timeout).await {
                 terminal_status
             } else {
                 // Preserve the one-time cleanup of same-group inherited output holders.
-                if let Err(error) = kill_and_reap_observed(&child, &observation).await {
+                if let Err(error) = kill_and_reap(&child).await {
                     quiescent = false;
                     tracing::warn!("exec kill/reap after output drain timeout failed for {process_id}: {error}");
                 }
@@ -916,9 +805,7 @@ async fn monitor_process(
                     KILL_PUMP_DRAIN_TIMEOUT,
                 )
                 .await;
-                if observation_ended_early {
-                    terminal_status
-                } else if child.lock().await.is_pty() {
+                if child.lock().await.is_pty() {
                     tracing::warn!(
                         "pty output drain timed out after {:.3}s for {process_id}; keeping the exit status",
                         drain_timeout.as_secs_f64()
@@ -931,18 +818,7 @@ async fn monitor_process(
         }
         ExecStatus::Starting | ExecStatus::Running => terminal_status,
     };
-    let observe = async {
-        #[cfg(target_os = "linux")]
-        if let Some(observation) = observation.as_ref() {
-            let _ = observation.wait_status().await;
-        }
-    };
-    tokio::pin!(observe);
-    let mut observation_pending = futures::poll!(&mut observe).is_pending();
-    let settled = quiescent
-        && stdout_task.0.is_finished()
-        && stderr_task.0.is_finished()
-        && !observation_pending;
+    let settled = quiescent && stdout_task.0.is_finished() && stderr_task.0.is_finished();
     let final_snapshot = match control_tx.upgrade() {
         Some(control_tx) => {
             // Registry waiters can see the terminal state before the command response.
@@ -968,14 +844,14 @@ async fn monitor_process(
     }
 
     let mut retry_pending = !quiescent;
-    let retry_reap = retry_reap(&process_id, &child, &observation);
+    let retry_reap = retry_reap(&process_id, &child);
     tokio::pin!(retry_reap);
     let mut warning_interval = INITIAL_OWNER_WARNING_INTERVAL;
     let mut next_warning = tokio::time::Instant::now() + warning_interval;
     loop {
         let stdout_pending = !stdout_task.0.is_finished();
         let stderr_pending = !stderr_task.0.is_finished();
-        if quiescent && !stdout_pending && !stderr_pending && !observation_pending {
+        if quiescent && !stdout_pending && !stderr_pending {
             if let Some(control_tx) = control_tx.upgrade() {
                 registry.monitor_quiesced(&process_id, &control_tx).await;
             }
@@ -988,7 +864,6 @@ async fn monitor_process(
             }
             _ = &mut stdout_task.0, if stdout_pending => {},
             _ = &mut stderr_task.0, if stderr_pending => {},
-            _ = &mut observe, if observation_pending => observation_pending = false,
             command = control_rx.recv() => match command {
                 Some(ExecProcessCommand::Kill { response } | ExecProcessCommand::Finish { response, .. }) => {
                     let _ = response.send(final_snapshot.clone());
@@ -1004,7 +879,6 @@ async fn monitor_process(
                     kill_reap_pending = !quiescent,
                     stdout_pending,
                     stderr_pending,
-                    observation_pending,
                     "exec monitor waiting for execution owners to quiesce"
                 );
                 warning_interval = next_owner_warning_interval(warning_interval);
@@ -1063,40 +937,11 @@ async fn wait_for_readiness(
 
 impl ExecRegistry {
     pub async fn spawn(&self, request: ExecSpawnRequest) -> Result<ExecSpawnResult, String> {
-        self.spawn_with_seams(
-            request,
-            None,
-            #[cfg(target_os = "linux")]
-            None,
-        )
-        .await
-    }
-
-    async fn spawn_with_seams(
-        &self,
-        request: ExecSpawnRequest,
-        sandbox_provider: Option<Box<dyn refact_sandbox::SandboxProvider>>,
-        #[cfg(target_os = "linux")] observation_setup: Option<Setup>,
-    ) -> Result<ExecSpawnResult, String> {
         if request.tty {
-            return self.spawn_pty(request, sandbox_provider).await;
+            return self.spawn_pty(request).await;
         }
 
-        let mut command = shell_command(&request, sandbox_provider)?;
-        #[cfg(target_os = "linux")]
-        let observation_setup = match observation_setup {
-            Some(setup) => setup,
-            None if request.observe => {
-                if request.sandbox.is_some() && refact_sandbox::sandbox_status().provider == "bwrap"
-                {
-                    Setup::unavailable("bwrap observation is unavailable")
-                } else {
-                    Setup::prepare(&mut command)
-                }
-            }
-            None => Setup::disabled(),
-        };
-        let mut command = wrap_command(command);
+        let mut command = wrap_command(shell_command(&request)?);
         let (meta, process_id) = build_process_meta(&request)?;
         let startup_wait = request.startup_wait;
         let mut child = match command.spawn() {
@@ -1117,21 +962,6 @@ impl ExecRegistry {
                 return Err("failed to capture stderr".to_string());
             }
         };
-        #[cfg(target_os = "linux")]
-        let observation = observation_setup.start(child.id());
-        #[cfg(target_os = "linux")]
-        let observation_handle = observation.handle();
-        #[cfg(target_os = "linux")]
-        let observation_reader = request.observe.then(|| observation.reader());
-        #[cfg(not(target_os = "linux"))]
-        let observation_handle = None;
-        #[cfg(not(target_os = "linux"))]
-        let observation_reader = request.observe.then(|| {
-            let ObservationStatus::Unavailable(reason) = crate::observe::status(true) else {
-                unreachable!("unsupported observer returned observed access")
-            };
-            crate::observe::ObservationReader::unavailable(reason)
-        });
         let child = Arc::new(Mutex::new(RuntimeChild::Tokio(child)));
         let (control_tx, control_rx) = mpsc::channel(8);
         let monitor_tx = control_tx.downgrade();
@@ -1149,16 +979,12 @@ impl ExecRegistry {
             )
             .await
         {
-            if let Err(cleanup_error) = kill_and_reap_observed(&child, &observation_handle).await {
+            if let Err(cleanup_error) = kill_and_reap(&child).await {
                 return Err(format!(
                     "{message}; additionally failed to cleanup spawned child: {cleanup_error}"
                 ));
             }
             return Err(message);
-        }
-        if let Some(observation_reader) = observation_reader {
-            self.set_observation_reader(&process_id, observation_reader)
-                .await?;
         }
         let stdout_task = pump_output(
             self.clone(),
@@ -1196,33 +1022,18 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
-            request.sandbox.is_some(),
-            observation_handle,
             stdout_task,
             stderr_task,
         ))
         .await;
         if request.return_after_monitor_attach {
-            #[cfg(target_os = "linux")]
-            let observation = observation.finish(false).await;
-            #[cfg(not(target_os = "linux"))]
-            let observation = crate::observe::status(request.observe);
-            return Ok(ExecSpawnResult::new(snapshot, observation));
+            return Ok(ExecSpawnResult::new(snapshot));
         }
         if matches!(request.mode, ExecMode::Foreground) {
-            #[cfg(target_os = "linux")]
-            let observation = observation.finish(true).await;
-            #[cfg(not(target_os = "linux"))]
-            let observation = crate::observe::status(request.observe);
             return Ok(ExecSpawnResult::new(
                 self.wait(&process_id).await?,
-                observation,
             ));
         }
-        #[cfg(target_os = "linux")]
-        let observation = observation.finish(false).await;
-        #[cfg(not(target_os = "linux"))]
-        let observation = crate::observe::status(request.observe);
         if let Some(readiness) = request.readiness.as_ref() {
             let startup_wait = startup_wait.unwrap_or(Duration::from_secs(10));
             if let Err(message) =
@@ -1237,29 +1048,27 @@ impl ExecRegistry {
                     )
                     .await
                 {
-                    return Ok(ExecSpawnResult::new(snapshot, observation));
+                    return Ok(ExecSpawnResult::new(snapshot));
                 }
                 let snapshot = self
                     .mark_failed(&process_id, message)
                     .await
                     .unwrap_or_else(|_| snapshot.clone());
-                return Ok(ExecSpawnResult::new(snapshot, observation));
+                return Ok(ExecSpawnResult::new(snapshot));
             }
         } else if let Some(startup_wait) = startup_wait {
             tokio::time::sleep(startup_wait).await;
         }
         Ok(ExecSpawnResult::new(
             self.get(&process_id).await.unwrap_or(snapshot),
-            observation,
         ))
     }
 
     async fn spawn_pty(
         &self,
         request: ExecSpawnRequest,
-        sandbox_provider: Option<Box<dyn refact_sandbox::SandboxProvider>>,
-    ) -> Result<ExecSpawnResult, String> {
-        let command = pty_command(&request, sandbox_provider)?;
+        ) -> Result<ExecSpawnResult, String> {
+        let command = pty_command(&request)?;
         let (meta, process_id) = build_process_meta(&request)?;
         let startup_wait = request.startup_wait;
         let (pty_handle, child) =
@@ -1295,17 +1104,6 @@ impl ExecRegistry {
             }
             return Err(message);
         }
-        if request.observe {
-            let ObservationStatus::Unavailable(reason) = crate::observe::unsupported_status(true)
-            else {
-                unreachable!("unsupported observer returned observed access")
-            };
-            self.set_observation_reader(
-                &process_id,
-                crate::observe::ObservationReader::unavailable(reason),
-            )
-            .await?;
-        }
         let stdout_task = pump_pty_output(
             self.clone(),
             process_id.clone(),
@@ -1336,8 +1134,6 @@ impl ExecRegistry {
             request.timeout,
             request.output_drain_timeout,
             request.abort_flag.clone(),
-            request.sandbox.is_some(),
-            None,
             stdout_task,
             stderr_task,
         ))
@@ -1345,13 +1141,11 @@ impl ExecRegistry {
         if request.return_after_monitor_attach {
             return Ok(ExecSpawnResult::new(
                 snapshot,
-                crate::observe::unsupported_status(request.observe),
             ));
         }
         if matches!(request.mode, ExecMode::Foreground) {
             return Ok(ExecSpawnResult::new(
                 self.wait(&process_id).await?,
-                crate::observe::unsupported_status(request.observe),
             ));
         }
         if let Some(readiness) = request.readiness.as_ref() {
@@ -1370,7 +1164,6 @@ impl ExecRegistry {
                 {
                     return Ok(ExecSpawnResult::new(
                         snapshot,
-                        crate::observe::unsupported_status(request.observe),
                     ));
                 }
                 let snapshot = self
@@ -1379,7 +1172,6 @@ impl ExecRegistry {
                     .unwrap_or_else(|_| snapshot.clone());
                 return Ok(ExecSpawnResult::new(
                     snapshot,
-                    crate::observe::unsupported_status(request.observe),
                 ));
             }
         } else if let Some(startup_wait) = startup_wait {
@@ -1387,7 +1179,6 @@ impl ExecRegistry {
         }
         Ok(ExecSpawnResult::new(
             self.get(&process_id).await.unwrap_or(snapshot),
-            crate::observe::unsupported_status(request.observe),
         ))
     }
 }
@@ -1402,8 +1193,7 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::types::ExecEnvPolicy;
-    use crate::types::{ExecProcessFilter, ExecSandboxMode, ExecSandboxSpec, ExecStatusKind};
-    use refact_sandbox::Enforcement;
+    use crate::types::{ExecProcessFilter, ExecStatusKind};
 
     fn powershell_experiment_encode(script: &str) -> String {
         const ALPHABET: &[u8; 64] =
@@ -1480,14 +1270,14 @@ mod tests {
     fn powershell_experiment_does_not_change_production_launch() {
         let script = "param($x='β')\n$x # trailing comment";
         let request = ExecSpawnRequest::foreground(script);
-        let (program, args) = launch_parts(&request, None).unwrap();
+        let (program, args) = launch_parts(&request).unwrap();
         let (shell, shell_arg) = shell_parts();
         assert_eq!(program, shell);
         assert_eq!(args, [shell_arg, script]);
         let argv = vec!["selected-program".into(), "space ' quote β".into()];
         let request = request.with_argv(argv.clone());
         assert_eq!(
-            launch_parts(&request, None).unwrap(),
+            launch_parts(&request).unwrap(),
             (argv[0].clone(), argv[1..].to_vec())
         );
         for tty in [false, true] {
@@ -1496,7 +1286,7 @@ mod tests {
             assert_eq!(request.timeout, Some(Duration::from_secs(10)));
             assert_eq!(request.tty, tty);
             assert!(request.return_after_monitor_attach);
-            assert_eq!(launch_parts(&request, None).unwrap().1, [shell_arg, script]);
+            assert_eq!(launch_parts(&request).unwrap().1, [shell_arg, script]);
         }
     }
 
@@ -1829,30 +1619,6 @@ mod tests {
         powershell_experiment_native_throw(true).await;
     }
 
-    struct UnusableSandboxProvider;
-
-    impl refact_sandbox::SandboxProvider for UnusableSandboxProvider {
-        fn name(&self) -> &'static str {
-            "injected-unusable"
-        }
-
-        fn probe(&self) -> Enforcement {
-            Enforcement::Unusable
-        }
-
-        fn confine(
-            &self,
-            _spec: &refact_sandbox::ExecSandboxSpec,
-            _program: &str,
-            _args: &[String],
-        ) -> Result<(String, Vec<String>), refact_sandbox::SandboxError> {
-            Err(refact_sandbox::SandboxError::new(
-                self.name(),
-                "forced unavailable provider",
-            ))
-        }
-    }
-
     #[cfg(unix)]
     struct ParentEnvGuard {
         key: &'static str,
@@ -2170,15 +1936,6 @@ mod tests {
         assert!(!original.is_same_live_process(Some(&other_pid)));
     }
 
-    fn workspace_write_sandbox(cwd: &std::path::Path) -> ExecSandboxSpec {
-        ExecSandboxSpec {
-            mode: ExecSandboxMode::WorkspaceWrite,
-            ro_paths: Vec::new(),
-            rw_paths: vec![cwd.to_path_buf()],
-            allow_network: true,
-        }
-    }
-
     #[cfg(unix)]
     async fn spawn_and_read_all(request: ExecSpawnRequest) -> String {
         let registry = ExecRegistry::new();
@@ -2264,7 +2021,7 @@ mod tests {
     async fn pty_master_is_released_once_process_is_terminal() {
         let registry = ExecRegistry::new();
         let request = ExecSpawnRequest::background("exit 0").with_tty(true);
-        let command = pty_command(&request, None).unwrap();
+        let command = pty_command(&request).unwrap();
         let (meta, process_id) = build_process_meta(&request).unwrap();
         let (pty_handle, pty_child) =
             crate::pty::spawn_pty(command, crate::pty::default_pty_size()).unwrap();
@@ -2309,8 +2066,6 @@ mod tests {
             monitor_tx,
             None,
             None,
-            None,
-            false,
             None,
             stdout_task,
             stderr_task,
@@ -2421,7 +2176,7 @@ mod tests {
     fn counted_group_kill(script: &str, exit_check_fails: bool) -> CountedGroupKill {
         let request = ExecSpawnRequest::background(script);
         CountedGroupKill {
-            child: wrap_command(shell_command(&request, None).unwrap())
+            child: wrap_command(shell_command(&request).unwrap())
                 .spawn()
                 .unwrap(),
             attempts: Arc::default(),
@@ -2435,7 +2190,7 @@ mod tests {
         let child = counted_group_kill("exec sleep 30", true);
         let attempts = child.attempts.clone();
         let child = Arc::new(Mutex::new(RuntimeChild::Tokio(Box::new(child))));
-        let result = kill_and_reap_observed(&child, &None).await;
+        let result = kill_and_reap(&child).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1, "{result:?}");
         result.unwrap();
     }
@@ -2447,7 +2202,7 @@ mod tests {
         assert!(Box::into_pin(child.child.wait()).await.unwrap().success());
         let attempts = child.attempts.clone();
         let child = Arc::new(Mutex::new(RuntimeChild::Tokio(Box::new(child))));
-        let result = kill_and_reap_observed(&child, &None).await;
+        let result = kill_and_reap(&child).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         result.unwrap();
     }
@@ -2500,7 +2255,7 @@ mod tests {
             master: None,
         })));
         let id = ExecProcessId::new();
-        let mut retry = Box::pin(retry_reap(&id, &child, &None));
+        let mut retry = Box::pin(retry_reap(&id, &child));
         assert!(futures::poll!(&mut retry).is_pending());
         assert_eq!(probe.polls.load(Ordering::SeqCst), 0);
 
@@ -2577,7 +2332,7 @@ mod tests {
                     let registry = ExecRegistry::new();
                     let request = ExecSpawnRequest::background("sleep 30");
                     let (meta, id) = build_process_meta(&request).unwrap();
-                    let child = wrap_command(shell_command(&request, None).unwrap())
+                    let child = wrap_command(shell_command(&request).unwrap())
                         .spawn()
                         .unwrap();
                     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2652,8 +2407,6 @@ mod tests {
                             monitor_tx,
                             None,
                             None,
-                            None,
-                            false,
                             None,
                             stdout,
                             stderr,
@@ -2854,7 +2607,7 @@ mod tests {
         let registry = ExecRegistry::new();
         let request = ExecSpawnRequest::background("exec /bin/sleep 10");
         let (meta, id) = build_process_meta(&request).unwrap();
-        let child = wrap_command(shell_command(&request, None).unwrap())
+        let child = wrap_command(shell_command(&request).unwrap())
             .spawn()
             .unwrap();
         let (control_tx, control_rx) = mpsc::channel(8);
@@ -2901,8 +2654,6 @@ mod tests {
                 None,
                 None,
                 None,
-                false,
-                None,
                 AbortOnDropTask(tokio::spawn(async {})),
                 AbortOnDropTask(tokio::spawn(async {})),
             ),
@@ -2938,7 +2689,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     async fn inherited_output_monitor_settles(
         tty: bool,
-        observe: bool,
         interrupt: bool,
         escaped: bool,
     ) {
@@ -2954,7 +2704,6 @@ mod tests {
                 "owned-monitor-test".into(), ready.to_str().unwrap().into(), release.to_str().unwrap().into(),
             ])
             .with_tty(tty)
-            .with_observe(observe)
             .with_env_policy(ExecEnvPolicy::Exact)
             .with_output_drain_timeout(Duration::from_millis(100));
         request.execution_guard = Some(guard.clone());
@@ -3017,13 +2766,6 @@ mod tests {
                 0,
                 "live command must retain its guard"
             );
-            if observe {
-                assert!(
-                    matches!(result.observation, ObservationStatus::Pending(_)),
-                    "observer prerequisite: {:?}",
-                    result.observation
-                );
-            }
             if interrupt {
                 assert_eq!(
                     unsafe { libc::kill(captured[0].pid as i32, libc::SIGKILL) },
@@ -3041,13 +2783,6 @@ mod tests {
                     terminal.status,
                     ExecStatus::Exited {
                         exit_code: Some(7)
-                    }
-                );
-            } else if observe {
-                assert_eq!(
-                    terminal.status,
-                    ExecStatus::Exited {
-                        exit_code: None
                     }
                 );
             } else {
@@ -3135,32 +2870,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn terminal_pipe_inherited_output_settles_monitor_guard() {
-        inherited_output_monitor_settles(false, false, false, false).await;
+        inherited_output_monitor_settles(false, false, false).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn terminal_pty_inherited_output_settles_monitor_guard() {
-        inherited_output_monitor_settles(true, false, false, false).await;
+        inherited_output_monitor_settles(true, false, false).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn interrupted_pipe_inherited_output_settles_monitor_guard() {
-        inherited_output_monitor_settles(false, false, true, false).await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "requires Linux ptrace"]
-    async fn interrupted_observed_pipe_inherited_output_settles_monitor_guard() {
-        inherited_output_monitor_settles(false, true, true, false).await;
+        inherited_output_monitor_settles(false, true, false).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn escaped_inherited_output_retains_monitor_guard() {
-        inherited_output_monitor_settles(false, false, false, true).await;
+        inherited_output_monitor_settles(false, false, true).await;
     }
 
     #[cfg(target_os = "linux")]
@@ -3445,52 +3173,6 @@ mod tests {
             .collect::<String>();
 
         assert_eq!(output, "3\nspace value\nsingle'quote\ndouble\"quote\n");
-    }
-
-    #[tokio::test]
-    async fn sandbox_request_fails_closed_when_provider_is_unusable() {
-        let workspace = tempfile::tempdir().unwrap();
-        let error = match ExecRegistry::new()
-            .spawn_with_seams(
-                ExecSpawnRequest::foreground("echo must-not-run")
-                    .with_cwd(workspace.path())
-                    .with_sandbox(workspace_write_sandbox(workspace.path())),
-                Some(Box::new(UnusableSandboxProvider)),
-                #[cfg(target_os = "linux")]
-                None,
-            )
-            .await
-        {
-            Ok(_) => panic!("unusable sandbox provider must fail closed"),
-            Err(error) => error,
-        };
-
-        assert_eq!(
-            error,
-            "sandbox: injected-unusable: forced unavailable provider"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn sandbox_request_fails_closed_on_host_without_provider() {
-        if refact_sandbox::sandbox_status().enforcement != Enforcement::Unusable {
-            return;
-        }
-        let workspace = tempfile::tempdir().unwrap();
-        let error = match ExecRegistry::new()
-            .spawn(
-                ExecSpawnRequest::foreground("echo must-not-run")
-                    .with_cwd(workspace.path())
-                    .with_sandbox(workspace_write_sandbox(workspace.path())),
-            )
-            .await
-        {
-            Ok(_) => panic!("unusable sandbox provider must fail closed"),
-            Err(error) => error,
-        };
-
-        assert!(error.starts_with("sandbox: noop:"), "{error}");
     }
 
     #[cfg(unix)]

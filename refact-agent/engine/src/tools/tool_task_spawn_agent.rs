@@ -996,14 +996,7 @@ async fn run_queued_board_agent(
     let initial_context_message = if initial_context_files.is_empty() {
         None
     } else {
-        match context_file_message(&gcx, initial_context_files) {
-            Ok(message) => Some(message),
-            Err(e) => {
-                crate::tasks::admission::end(&agent_chat_id).await;
-                prepared_worktree.cleanup_unlinked(gcx.clone()).await;
-                return Err(e);
-            }
-        }
+        Some(context_file_message(initial_context_files))
     };
 
     let card_id_owned = card_id.to_string();
@@ -1495,24 +1488,13 @@ async fn context_files_from_files_to_open(
     Ok(context_files)
 }
 
-fn context_file_message(
-    gcx: &Arc<GlobalContext>,
-    context_files: Vec<ContextFile>,
-) -> Result<ChatMessage, String> {
-    let records = crate::privacy::records::declared_file_records(
-        gcx,
-        context_files
-            .iter()
-            .map(|file| PathBuf::from(&file.file_name)),
-    )?;
-    let mut message = ChatMessage {
+fn context_file_message(context_files: Vec<ContextFile>) -> ChatMessage {
+    ChatMessage {
         role: "context_file".to_string(),
         content: ChatContent::ContextFiles(context_files),
         tool_call_id: "initial_files".to_string(),
         ..Default::default()
-    };
-    crate::privacy::records::merge_records(&mut message, records);
-    Ok(message)
+    }
 }
 
 struct SpawnRequest {

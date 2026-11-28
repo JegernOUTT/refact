@@ -12,7 +12,6 @@ pub mod path_scope;
 pub mod profile;
 pub mod progress_monitor;
 pub mod push;
-pub mod sandbox_contract;
 pub mod seal;
 pub mod spawn;
 pub(crate) mod tool_authority;

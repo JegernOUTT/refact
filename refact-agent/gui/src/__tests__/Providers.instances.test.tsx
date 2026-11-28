@@ -87,16 +87,13 @@ const privacyPolicy: PrivacyPolicy = {
       name: "secrets",
       patterns: [".env*"],
       send_to: ["trusted"],
-      on_shell_read: "withhold",
     },
     {
       name: "normal",
       patterns: ["*"],
       send_to: ["*"],
-      on_shell_read: "withhold",
     },
   ],
-  subagents: { report_declassifies: false },
   tool_access: { providers: {} },
 };
 

@@ -33,8 +33,6 @@ pub struct ScriptWriteScope {
     pub workspace_folders: Vec<std::path::PathBuf>,
     pub worktree: Option<refact_worktrees::types::WorktreeMeta>,
     pub privacy: Option<refact_privacy::PrivacyPolicy>,
-    #[serde(default)]
-    pub privacy_revocation: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,17 +47,6 @@ pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CAPTURE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-pub const RUN_PRIVACY_PENDING: &str = ".privacy-pending";
-
-pub fn python_run_directory(path: &std::path::Path) -> Option<&std::path::Path> {
-    path.ancestors().find(|dir| {
-        dir.parent().is_some_and(|runs| {
-            runs.file_name().is_some_and(|name| name == "runs")
-                && runs.parent().and_then(std::path::Path::parent)
-                    .and_then(std::path::Path::file_name).is_some_and(|name| name == "python")
-        })
-    })
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum KernelCommand {
     Configure {
@@ -91,10 +78,6 @@ pub enum KernelCommand {
         run_id: String,
         call_id: u32,
         allowed: bool,
-    },
-    RunOutputReady {
-        run_id: String,
-        error: Option<String>,
     },
     Abort {
         run_id: String,
@@ -332,10 +315,6 @@ pub enum KernelEvent {
     GrepRevalidate {
         run_id: String,
         call_id: u32,
-    },
-    AwaitRunOutput {
-        run_id: String,
-        path: std::path::PathBuf,
     },
     NeedResults {
         run_id: String,

@@ -76,14 +76,22 @@ async fn custom_bearer_full_request_omits_internal_config_and_subscription_mutat
 }
 
 #[tokio::test]
-async fn secondary_claude_stream_keeps_its_privacy_audit() {
+async fn secondary_claude_stream_refuses_restricted_filenames_before_dispatch() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let app = tests::app_with_privacy_policy(tests::privacy_policy("trusted")).await;
     let mut model = tests::model_record("untrusted");
     model.wire_format = WireFormat::AnthropicMessages;
+    model.endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     let params = StreamRunParams {
         recovery_budget: None,
-        llm_request: tests::request_with_secret(),
-        model_rec: model.clone(),
+        llm_request: LlmRequest::new(
+            model.id.clone(),
+            vec![
+                super::versioned_settings_tests::guarded_context_file(),
+                crate::call_validation::ChatMessage::new("user".into(), "hello".into()),
+            ],
+        ),
+        model_rec: model,
         chat_id: None,
         allow_websocket: false,
         abort_flag: None,
@@ -94,8 +102,18 @@ async fn secondary_claude_stream_keeps_its_privacy_audit() {
         supports_temperature: true,
     };
     let mut collector = ReplayCollector::default();
-    let error = run_llm_stream(app, params, &mut collector).await.err().unwrap();
-    assert!(error.message.starts_with("Request not sent: user privacy policy"));
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("restricted filename reached the provider"),
+            result = run_llm_stream(app, params, &mut collector) => {
+                result.err().expect("filename policy must refuse the send")
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error.message.starts_with("Filename privacy rules do not allow"), "{error}");
 }
 
 fn crc(bytes: &[u8]) -> u32 {
