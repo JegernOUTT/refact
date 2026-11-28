@@ -284,9 +284,11 @@ fn fit_analysis_prompt(
             return Ok(prompt);
         }
     }
-    Err("Mandatory reconstruction input and instructions exceed resolved analyzer context".into())
+    Err(ANALYSIS_INPUT_TOO_LARGE.into())
 }
 
+const ANALYSIS_INPUT_TOO_LARGE: &str =
+    "Mandatory reconstruction input and instructions exceed resolved analyzer context";
 const ANALYSIS_DEFAULT_BYTES_PER_TOKEN: f64 = 2.0;
 const ANALYSIS_CALIBRATION_MIN_TOKENS: usize = 50_000;
 const ANALYSIS_CALIBRATION_MARGIN: f64 = 1.25;
@@ -353,13 +355,18 @@ fn analysis_prompt_tokens(
 }
 
 fn is_context_rejection(error: &str) -> bool {
-    refact_core::retry_policy::classify_user_error(error)
-        == refact_core::retry_policy::UserErrorCategory::ContextTooLarge
+    error == ANALYSIS_INPUT_TOO_LARGE
+        || refact_core::retry_policy::classify_llm_error_for_retry(error).is_context_limit()
+}
+
+pub(crate) fn rebuild_input_too_large(error: &str) -> bool {
+    is_context_rejection(error)
 }
 
 async fn analyze_reconstruction(
     gcx: Arc<GlobalContext>,
     request: &ReconstructionRequest<'_>,
+    compact: bool,
 ) -> Result<(ParsedDecisions, String, TransitionContextBudget), String> {
     check_cancelled(request)?;
     if request.messages.is_empty() {
@@ -436,9 +443,11 @@ async fn analyze_reconstruction(
             non_mandatory,
             bytes_per_token,
             render: &render,
+            compact,
         };
         match analyze_with_model(gcx.clone(), request, attempt).await {
             Ok((decisions, resolved)) => return Ok((decisions, resolved, budget)),
+            Err(error) if compact && is_context_rejection(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
                     "reconstruction analysis with '{model}' failed: {}",
@@ -484,6 +493,7 @@ struct AnalysisAttempt<'a, R: Fn(AnalysisRenderStep) -> String> {
     non_mandatory: usize,
     bytes_per_token: f64,
     render: &'a R,
+    compact: bool,
 }
 
 async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
@@ -531,8 +541,9 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         .n_ctx
         .saturating_sub(config.max_new_tokens)
         .saturating_sub(1024);
-    let mut steps = analysis_render_steps(attempt.non_mandatory);
-    let mut rejections_left = ANALYSIS_CONTEXT_REJECTION_RETRIES;
+    let mut steps = analysis_render_steps(attempt.non_mandatory)
+        .take(if attempt.compact { 1 } else { usize::MAX });
+    let mut rejections_left = if attempt.compact { 0 } else { ANALYSIS_CONTEXT_REJECTION_RETRIES };
     let result = loop {
         let prompt = fit_analysis_prompt(&mut steps, input_limit, attempt.render, |prompt| {
             analysis_prompt_tokens(tokenizer.clone(), attempt.bytes_per_token, prompt)
@@ -574,6 +585,21 @@ pub async fn reconstruct_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
 ) -> Result<ReconstructionOutcome, String> {
+    reconstruct_context_inner(gcx, request, false).await
+}
+
+pub(crate) async fn reconstruct_compacted_context(
+    gcx: Arc<GlobalContext>,
+    request: ReconstructionRequest<'_>,
+) -> Result<ReconstructionOutcome, String> {
+    reconstruct_context_inner(gcx, request, true).await
+}
+
+async fn reconstruct_context_inner(
+    gcx: Arc<GlobalContext>,
+    request: ReconstructionRequest<'_>,
+    compact: bool,
+) -> Result<ReconstructionOutcome, String> {
     check_cancelled(&request)?;
     let live_before = match request.live_agents_scope {
         Some(scope) => {
@@ -599,7 +625,7 @@ pub async fn reconstruct_context(
         preserve_goal_messages: request.preserve_goal_messages,
         live_agents_scope: request.live_agents_scope,
     };
-    let (mut decisions, model, budget) = analyze_reconstruction(gcx.clone(), &request).await?;
+    let (mut decisions, model, budget) = analyze_reconstruction(gcx.clone(), &request, compact).await?;
     let live_agents = match (request.live_agents_scope, live_before) {
         (Some(scope), Some(before)) => {
             let after =
@@ -786,6 +812,7 @@ pub async fn analyze_mode_transition(
             preserve_goal_messages: false,
             live_agents_scope: None,
         },
+        false,
     )
     .await
     .map(|(decisions, _, _)| decisions)

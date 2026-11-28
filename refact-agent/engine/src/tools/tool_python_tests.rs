@@ -139,17 +139,45 @@ async fn exception_marks_tool_failed_with_traceback() {
         .is_empty());
 }
 #[tokio::test]
-async fn print_only_run_gets_the_unused_result_budget() {
+async fn routine_print_only_run_gets_the_unused_result_budget() {
     let (_dir, _app, ccx) = fixture().await;
     let m = run(ccx, "print('x' * 50000)", false).await;
     let text = m.content.content_text_only();
-    assert!(text.chars().count() <= 20_000, "{}", text.chars().count());
+    assert!(text.chars().count() <= 4_096, "{}", text.chars().count());
     assert!(
-        text.matches('x').count() >= 19_000,
+        text.matches('x').count() >= 4_000,
         "{}",
         text.matches('x').count()
     );
+    assert!(text.contains("more chars"));
 }
+#[tokio::test]
+async fn routine_read_caps_model_text_not_saved_outputs() {
+    let (dir, _app, ccx) = fixture().await;
+    let line = format!("{}\n", "é".repeat(80));
+    let body = format!("{}tail marker\n", line.repeat(160));
+    std::fs::write(dir.path().join("project/notes.txt"), &body).unwrap();
+    let m = run(
+        ccx,
+        "t = read('notes.txt', numbered=False)\nprint(t, end='')\nt",
+        false,
+    )
+    .await;
+    let python = &m.extra["python"];
+    assert_eq!(python["status"], "completed", "{python}");
+    let text = m.content.content_text_only();
+    assert!(text.chars().count() <= 4_096);
+    assert!(text.contains("Result:\n") && text.contains("Printed output:\n"));
+    assert!(text.contains("more chars") && !text.contains("tail marker"));
+    assert_eq!(python["stdout_bytes"], body.len());
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(run_dir.join("stdout.txt")).unwrap(),
+        body
+    );
+    assert_eq!(saved_result(python), json!(body));
+}
+
 #[tokio::test]
 async fn long_output_never_pushes_out_error_and_state_lines() {
     let (dir, _app, ccx) = fixture().await;

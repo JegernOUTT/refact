@@ -111,6 +111,26 @@ fn allocate(needs: [usize; 3], budget: usize) -> [usize; 3] {
     alloc
 }
 
+const ROUTINE_RESULT_CHARS: usize = 4_096;
+
+pub fn model_text_cap(extra: &Value, has_rich_output: bool, configured: usize) -> usize {
+    let routine = extra["status"] == "completed"
+        && extra["error"].is_null()
+        && extra["calls_truncated"] != true
+        && !has_rich_output
+        && extra["calls"].as_array().is_some_and(|calls| {
+            calls.iter().all(|call| {
+                call["status"] == "ok"
+                    && matches!(call["approval"].as_str(), Some("not_needed" | "auto"))
+            })
+        });
+    if routine {
+        configured.min(ROUTINE_RESULT_CHARS)
+    } else {
+        configured
+    }
+}
+
 /// The whole tool message: notices, then the error and state lines (never cut by long output),
 /// then result, printed output and the rest, all within `cap` characters.
 pub fn render(
@@ -267,6 +287,29 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn routine_cap_preserves_lower_settings_and_non_routine_budgets() {
+        let mut extra = json!({"status":"completed", "calls": [
+            {"status":"ok", "approval":"not_needed"},
+            {"status":"ok", "approval":"auto"},
+        ]});
+        assert_eq!(model_text_cap(&extra, false, 20_000), 4_096);
+        assert_eq!(model_text_cap(&extra, false, 1_000), 1_000);
+        assert_eq!(model_text_cap(&extra, true, 20_000), 20_000);
+        extra["calls"][0]["approval"] = json!("allowed_for_run");
+        assert_eq!(model_text_cap(&extra, false, 20_000), 20_000);
+        extra["calls"][0] = json!({"status":"denied", "approval":"denied"});
+        assert_eq!(model_text_cap(&extra, false, 20_000), 20_000);
+        extra["calls"] = json!([]);
+        extra["calls_truncated"] = json!(true);
+        assert_eq!(model_text_cap(&extra, false, 20_000), 20_000);
+        extra["calls_truncated"] = json!(false);
+        extra["status"] = json!("failed");
+        assert_eq!(model_text_cap(&extra, false, 20_000), 20_000);
+    }
+
     #[test]
     fn small_run_has_exact_rendering() {
         assert_eq!(

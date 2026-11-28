@@ -2084,18 +2084,32 @@ async fn start_generation_iteration(
         }
     }
 
-    if matches!(
-        crate::chat::context_rebuild::apply_context_rebuild_with_reason(
-            gcx.clone(),
-            &session_arc,
-            &thread,
-            false,
-            None,
-        )
-        .await,
-        crate::chat::context_rebuild::CompactionOutcome::LlmUnavailable
-    ) {
-        return GenerationAttemptStart::Stop;
+    ensure_session_preamble(app.clone(), session_arc.clone()).await;
+    if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
+        let abort_flag = session_arc.lock().await.abort_flag.clone();
+        return GenerationAttemptStart::Generated {
+            context: GenerationAttemptContext {
+                thread,
+                chat_id,
+                chat_label,
+                abort_flag,
+            },
+            result: Err(error.into()),
+        };
+    }
+
+    let compaction = super::context_rebuild::apply_context_rebuild_with_reason(
+        gcx.clone(), session_arc, &thread, false, None,
+    )
+    .await;
+    match compaction {
+        super::context_rebuild::CompactionOutcome::LlmUnavailable => {
+            return GenerationAttemptStart::Stop;
+        }
+        super::context_rebuild::CompactionOutcome::Applied => {
+            ensure_session_preamble(app.clone(), session_arc.clone()).await;
+        }
+        super::context_rebuild::CompactionOutcome::NothingToCompact => {}
     }
 
     let (refreshed_thread, stored_model) = {
@@ -2109,22 +2123,6 @@ async fn start_generation_iteration(
         (refreshed, session.thread.model.clone())
     };
     thread = refreshed_thread;
-
-    // Rebuilds and handoffs replace the conversation but not the preamble.
-    ensure_session_preamble(app.clone(), session_arc.clone()).await;
-
-    if let Err(error) = prepare_review_context_at_boundary(app, session_arc, &chat_id).await {
-        let abort_flag = session_arc.lock().await.abort_flag.clone();
-        return GenerationAttemptStart::Generated {
-            context: GenerationAttemptContext {
-                thread,
-                chat_id,
-                chat_label,
-                abort_flag,
-            },
-            result: Err(error.into()),
-        };
-    }
 
     if user_stop_requested(&session_arc).await {
         return GenerationAttemptStart::Stop;

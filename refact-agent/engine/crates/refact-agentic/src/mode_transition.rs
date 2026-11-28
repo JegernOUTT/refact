@@ -592,7 +592,7 @@ pub async fn assemble_reconstruction_with_mandatory(
     selected.summary.clear();
     selected.handoff_message.clear();
     selected.pending_tasks.clear();
-    let mut result = assemble_with_budget(
+    let (mut result, artifacts) = assemble_with_budget(
         messages,
         &selected,
         target_mode,
@@ -605,6 +605,7 @@ pub async fn assemble_reconstruction_with_mandatory(
     result.push(ChatMessage::new("user".into(), continuation));
     result.extend(mandatory.iter().cloned());
     result.extend(controls);
+    result.extend(artifacts);
     let size = result.iter().map(message_symbols).sum::<usize>();
     if size > budget.total_symbols {
         return Err("Reconstruction exceeded its output budget".into());
@@ -1588,7 +1589,7 @@ pub async fn assemble_new_chat(
     target_mode: &str,
     workspace_dirs: &[PathBuf],
 ) -> Result<Vec<ChatMessage>, String> {
-    assemble_with_budget(
+    let (mut messages, artifacts) = assemble_with_budget(
         original_messages,
         decisions,
         target_mode,
@@ -1597,7 +1598,9 @@ pub async fn assemble_new_chat(
         true,
         None,
     )
-    .await
+    .await?;
+    messages.extend(artifacts);
+    Ok(messages)
 }
 
 async fn assemble_with_budget(
@@ -1608,12 +1611,13 @@ async fn assemble_with_budget(
     budget: TransitionContextBudget,
     include_plan: bool,
     preloaded_files: Option<&std::collections::HashMap<String, String>>,
-) -> Result<Vec<ChatMessage>, String> {
+) -> Result<(Vec<ChatMessage>, Vec<ChatMessage>), String> {
     let metadata = extract_conversation_metadata(original_messages);
     let mut remaining_files_symbols = budget.files_symbols;
     let mut remaining_messages_symbols = budget.messages_symbols;
     let mut remaining_images = budget.max_images;
     let mut new_messages: Vec<ChatMessage> = Vec::new();
+    let mut artifacts = Vec::new();
 
     let allowed_files: HashSet<&str> = metadata
         .context_files
@@ -1645,7 +1649,7 @@ async fn assemble_with_budget(
         }
     }
     if !file_contents.is_empty() {
-        new_messages.push(ChatMessage {
+        artifacts.push(ChatMessage {
             role: "context_file".to_string(),
             content: refact_core::chat_types::ChatContent::ContextFiles(file_contents),
             ..Default::default()
@@ -1676,7 +1680,7 @@ async fn assemble_with_budget(
         }
     }
     if !memory_contents.is_empty() {
-        new_messages.push(ChatMessage {
+        artifacts.push(ChatMessage {
             role: "context_file".to_string(),
             content: refact_core::chat_types::ChatContent::ContextFiles(memory_contents),
             ..Default::default()
@@ -1854,7 +1858,7 @@ async fn assemble_with_budget(
         }
     }
 
-    Ok(new_messages)
+    Ok((new_messages, artifacts))
 }
 
 async fn assembly_file_content(
@@ -2109,6 +2113,126 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("live-agent"), "{error}");
     }
+    #[tokio::test]
+    async fn reconstruction_appends_artifacts_after_conversation_and_controls() {
+        let file = "src/main.rs";
+        let memory = "/repo/.refact/knowledge/test.md";
+        let messages = vec![
+            ChatMessage::new("user".into(), "Original request".into()),
+            assistant_tool_call("lookup-1", "knowledge"),
+            tool_result("lookup-1", &format!("Found {memory}")),
+            ChatMessage {
+                role: "context_file".into(),
+                content: ChatContent::ContextFiles(vec![ContextFile {
+                    file_name: file.into(),
+                    file_content: "old file".into(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            plan_role_message(1, "Exact plan"),
+        ];
+        let snapshot = live_agents_event("Exact live task");
+        let decisions = ParsedDecisions {
+            summary: "Task state".into(),
+            handoff_message: "Run verification".into(),
+            messages_to_preserve: vec!["MSG_ID:0".into(), "MSG_ID:1".into()],
+            tool_outputs_to_include: vec!["MSG_ID:2".into()],
+            files_to_open: vec![file.into()],
+            memories_to_include: vec![memory.into()],
+            ..Default::default()
+        };
+        let budget = TransitionContextBudget {
+            previous_symbols: 10_000,
+            total_symbols: 3_000,
+            files_symbols: 1_500,
+            messages_symbols: 1_500,
+            max_images: 0,
+        };
+        let preloaded = [
+            (file.to_string(), "fresh file".to_string()),
+            (memory.to_string(), "fresh memory".to_string()),
+        ]
+        .into();
+        let rebuilt = assemble_reconstruction_with_mandatory(
+            &messages,
+            &decisions,
+            "agent",
+            &[],
+            budget,
+            true,
+            &preloaded,
+            std::slice::from_ref(&snapshot),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rebuilt.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(),
+            ["user", "user", "event", "plan", "context_file", "context_file"]
+        );
+        let transcript = rebuilt[0].content.content_text_only();
+        let request = transcript.find("Original request").unwrap();
+        let call = transcript.find("`knowledge(").unwrap();
+        let result = transcript.find("Tool: `knowledge`").unwrap();
+        assert!(request < call && call < result);
+        assert!(transcript.contains(&format!("Found {memory}")));
+        assert!(rebuilt[1].content.content_text_only().contains("Run verification"));
+        assert_eq!(rebuilt[2].extra, snapshot.extra);
+        assert_eq!(rebuilt[3].content.content_text_only(), "Exact plan");
+        for (message, (path, content)) in rebuilt[4..]
+            .iter()
+            .zip([(file, "fresh file"), (memory, "fresh memory")])
+        {
+            let ChatContent::ContextFiles(files) = &message.content else {
+                panic!("expected reconstructed context files");
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].file_name, path);
+            assert_eq!(files[0].file_content, content);
+        }
+    }
+
+    #[tokio::test]
+    async fn reconstruction_uses_continuation_as_opening_without_selected_conversation() {
+        let file = "src/main.rs";
+        let messages = vec![ChatMessage {
+            role: "context_file".into(),
+            content: ChatContent::ContextFiles(vec![ContextFile {
+                file_name: file.into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }];
+        let decisions = ParsedDecisions {
+            summary: "Task state".into(),
+            handoff_message: "Next action".into(),
+            files_to_open: vec![file.into()],
+            ..Default::default()
+        };
+        let rebuilt = assemble_reconstruction(
+            &messages,
+            &decisions,
+            "agent",
+            &[],
+            TransitionContextBudget {
+                previous_symbols: 1_000,
+                total_symbols: 500,
+                files_symbols: 250,
+                messages_symbols: 250,
+                max_images: 0,
+            },
+            false,
+            &[(file.to_string(), "fresh file".to_string())].into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(rebuilt[0].role, "user");
+        let opening = rebuilt[0].content.content_text_only();
+        assert!(opening.contains("Task state") && opening.contains("Next action"));
+        assert_eq!(rebuilt[1].role, "context_file");
+    }
+
     #[tokio::test]
     async fn reconstruction_does_not_read_unapproved_files() {
         let messages = vec![ChatMessage {

@@ -1228,13 +1228,7 @@ impl Tool for ToolPython {
                     } else {
                         serde_json::to_string_pretty(&value).unwrap_or(repr)
                     };
-                    if truncated {
-                        result_truncated = true;
-                        result_text = format!(
-                            "{result_text}\n[the value is over the result limit ({} values, {} bytes); parts of it are shown as their repr. Return a smaller summary or write the data to a file]",
-                            value_limits.0, value_limits.1
-                        );
-                    }
+                    result_truncated = truncated;
                     result = value;
                     break "completed";
                 }
@@ -1673,13 +1667,24 @@ impl Tool for ToolPython {
         if requested_background && foreground_only {
             notices.push_str("Background runs are not available in this chat.\n");
         }
+        if result_truncated {
+            notices.push_str(&format!(
+                "[the value is over the result limit ({} values, {} bytes); parts of it are shown as their repr. Return a smaller summary or write the data to a file]\n",
+                value_limits.0, value_limits.1
+            ));
+        }
+        let display_text = displays.model_text();
         let text = crate::python_tool::render::render(
             &result_text,
             &stdout,
             &extra,
             &notices,
-            &displays.model_text(),
-            settings.python_max_result_chars,
+            &display_text,
+            crate::python_tool::render::model_text_cap(
+                &extra,
+                !display_text.is_empty() || !images.is_empty(),
+                settings.python_max_result_chars,
+            ),
         );
         let mut message = ChatMessage {
             role: "tool".into(),
