@@ -26,7 +26,6 @@ vi.mock("../../components/ChatForm/useComposerActivity", () => ({
 vi.mock("../../components/TaskProgressWidget", () => ({
   TaskProgressWidget: () => null,
 }));
-vi.mock("../../hooks/useChatActions", () => ({ useChatActions: () => ({}) }));
 vi.mock("../../hooks/useCheckpoints", () => ({ useCheckpoints: () => ({}) }));
 vi.mock("../Workspace/TerminalPanel", () => ({
   TerminalPanel: () => <div data-testid="terminal-workbench" />,

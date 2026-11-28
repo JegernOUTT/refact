@@ -1490,6 +1490,10 @@ pub enum ChatCommand {
         content: serde_json::Value,
         #[serde(default)]
         attachments: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_settings_revision: Option<String>,
     },
     SetParams {
         patch: serde_json::Value,
@@ -2087,6 +2091,18 @@ pub struct ActiveCommandContext {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retry_from_index_guard_is_optional_on_the_wire() {
+        let legacy = json!({"type":"retry_from_index", "index":2, "content":"edit", "attachments":[]});
+        let mut guarded = legacy.clone();
+        guarded["expected_message_id"] = json!("message-123");
+        guarded["expected_settings_revision"] = json!("opaque-revision");
+        for input in [legacy, guarded] {
+            let retry: ChatCommand = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(serde_json::to_value(retry).unwrap(), input);
+        }
+    }
 
     #[test]
     fn python_events_serialize_with_snake_case_tags() {

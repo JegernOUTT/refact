@@ -27,7 +27,7 @@ type AgenticToolCardsStoryProps = {
 
 const AgenticToolCardsStory = ({ messages }: AgenticToolCardsStoryProps) => (
   <ChatStoryHarness messages={messages}>
-    <ChatContent onRetry={() => ({})} onStopStreaming={() => ({})} />
+    <ChatContent onStopStreaming={() => ({})} />
   </ChatStoryHarness>
 );
 

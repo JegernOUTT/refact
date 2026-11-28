@@ -6,6 +6,8 @@ import styles from "./Chat.module.css";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useChatActions } from "../../hooks/useChatActions";
+import { useHistoryEditDraft } from "./useHistoryEditDraft";
+import { chatActivityIdentity } from "../../services/refact/trajectories";
 import { type Config } from "../../features/Config/configSlice";
 import {
   enableSend,
@@ -45,7 +47,13 @@ export type ChatProps = {
   maybeSendToSidebar: ChatFormProps["onClose"];
 };
 
-export const Chat: React.FC<ChatProps> = ({
+export const Chat: React.FC<ChatProps> = (props) => {
+  const chatId = useThreadId();
+  const identity = useAppSelector(chatActivityIdentity);
+  return <ChatSurface key={JSON.stringify([identity, chatId])} {...props} />;
+};
+
+const ChatSurface: React.FC<ChatProps> = ({
   style,
   unCalledTools,
   maybeSendToSidebar,
@@ -83,7 +91,8 @@ export const Chat: React.FC<ChatProps> = ({
   );
   const showTerminalWorkbench = !isBuddyChat && workspaceAvailability.terminal;
 
-  const { submit, abort, retryFromIndex, regenerate } = useChatActions(chatId);
+  const { submit, abort, regenerate } = useChatActions(chatId);
+  const historyEdit = useHistoryEditDraft(chatId);
 
   useEffect(() => {
     dispatch(registerVisibleChatMount({ chatId }));
@@ -117,19 +126,12 @@ export const Chat: React.FC<ChatProps> = ({
     void abort();
   }, [abort]);
 
-  const handleRetry = useCallback(
-    (index: number, content: Parameters<typeof retryFromIndex>[1]) => {
-      void retryFromIndex(index, content);
-    },
-    [retryFromIndex],
-  );
-
   const handleRetryGeneration = useCallback(() => {
     void regenerate();
   }, [regenerate]);
 
   return (
-    <DropzoneProvider asChild>
+    <DropzoneProvider asChild attachments={historyEdit.attachments}>
       <Flex
         className={styles.chatShell}
         style={{
@@ -159,7 +161,8 @@ export const Chat: React.FC<ChatProps> = ({
             }}
           >
             <ChatContent
-              onRetry={handleRetry}
+              onEditMessage={historyEdit.onEditMessage}
+              editingMessageId={historyEdit.messageId}
               onStopStreaming={handleAbort}
               onRetryGeneration={
                 isCompanionChat ? undefined : handleRetryGeneration
@@ -213,6 +216,7 @@ export const Chat: React.FC<ChatProps> = ({
                   <ChatForm
                     key={chatId}
                     embedded
+                    historyEdit={historyEdit.composer}
                     onSubmit={handleSubmit}
                     onClose={maybeSendToSidebar}
                   />

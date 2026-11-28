@@ -22,9 +22,7 @@ const act = rawAct as typeof ReactAct;
 const MESSAGE_COUNT = 60;
 const SubscribedChat = () => {
   useAllChatsSubscription();
-  return (
-    <ChatContent onRetry={() => undefined} onStopStreaming={() => undefined} />
-  );
+  return <ChatContent onStopStreaming={() => undefined} />;
 };
 
 describe("ChatContent with a chunked snapshot", () => {

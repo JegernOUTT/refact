@@ -158,9 +158,14 @@ test("Retry mixed clipboard text/caret survives editor Cancel", async ({
   page,
 }) => {
   await page.goto("/tests/e2e/image-attachments.html?retry=1");
-  const textarea = page.locator("textarea");
+  const textarea = page.getByTestId("chat-form-textarea");
+  await textarea.fill("Keep this draft");
+  await page.getByText("before OLD after", { exact: true }).click();
   await check(textarea).toHaveValue("before OLD after");
-  await check(page.getByRole("button", { name: "Add image" })).toBeVisible();
+  await check(textarea).toBeFocused();
+  await check(
+    page.getByRole("button", { name: "Attach images" }),
+  ).toBeVisible();
   await textarea.evaluate((n) => n.setSelectionRange(7, 10));
   await ingress(page, "paste", true);
   await check(page.getByRole("dialog")).toBeVisible();
@@ -173,13 +178,58 @@ test("Retry mixed clipboard text/caret survives editor Cancel", async ({
     .getByRole("button", { name: "Cancel / Discard", exact: true })
     .click();
   await check(textarea).toHaveValue("before new\ntext after");
+  const submit = page.getByRole("button", { name: "Submit", exact: true });
+  await check(submit).toBeEnabled();
+  await submit.click();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          window as unknown as { __routeShowcaseCommands: { type?: string }[] }
+        ).__routeShowcaseCommands.find(
+          (command) => command.type === "retry_from_index",
+        ),
+      ),
+    )
+    .toMatchObject({
+      expected_message_id: "edit-with-paste",
+      content: "before new\ntext after",
+    });
+});
+
+test("submits a historical image without requiring text", async ({ page }) => {
+  await page.goto("/tests/e2e/image-attachments.html?retry=image-only");
+  await check(
+    page.getByRole("button", { name: "Edit message" }),
+  ).toBeAttached();
+  await page.getByRole("button", { name: "Edit message" }).focus();
+  await page.keyboard.press("Enter");
+  const textarea = page.getByTestId("chat-form-textarea");
+  await check(textarea).toBeFocused();
+  await check(textarea).toHaveValue("");
+  await check(
+    page.getByRole("button", { name: "Preview Image 1" }),
+  ).toBeAttached();
   await page.getByRole("button", { name: "Submit", exact: true }).click();
-  expect(
-    await page.evaluate(
-      () =>
-        (window as unknown as { __retrySubmitted: unknown }).__retrySubmitted,
-    ),
-  ).toBe("before new\ntext after");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          window as unknown as { __routeShowcaseCommands: { type?: string }[] }
+        ).__routeShowcaseCommands.find(
+          (command) => command.type === "retry_from_index",
+        ),
+      ),
+    )
+    .toMatchObject({
+      expected_message_id: "edit-with-paste",
+      content: [
+        {
+          type: "image_url",
+          image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) },
+        },
+      ],
+    });
 });
 
 test("model scope change discards a pending edit without cross-thread attachment", async ({

@@ -443,7 +443,6 @@ function Showcase() {
       </div>
       <div className={styles.chat}>
         <ChatContent
-          onRetry={() => undefined}
           onStopStreaming={() => undefined}
           onRetryGeneration={
             scenario === "request-no-retry" ? undefined : () => undefined

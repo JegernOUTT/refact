@@ -23,7 +23,6 @@ function renderChat(busy = false, waiting = false) {
   );
   const view = render(
     <ChatContent
-      onRetry={() => undefined}
       onStopStreaming={() => undefined}
       onRetryGeneration={() => undefined}
     />,

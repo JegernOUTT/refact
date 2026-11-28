@@ -7,7 +7,8 @@ import styles from "./UnifiedAttachmentsTray.module.css";
 import type { ManualPreviewItem } from "../../features/Chat/Thread/types";
 
 type UnifiedAttachmentsTrayProps = {
-  attachedFiles: ReturnType<typeof useAttachedFiles>;
+  attachedFiles?: ReturnType<typeof useAttachedFiles>;
+  attachmentsLocked?: boolean;
   previewFiles?: (ChatContextFile | string)[];
   manualPreviewItems?: ManualPreviewItem[];
   onRemoveManualPreviewItem?: (index: number) => void;
@@ -54,6 +55,7 @@ function normalizeLine(line: number | null | undefined): number | undefined {
 
 export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
   attachedFiles,
+  attachmentsLocked,
   previewFiles,
   manualPreviewItems,
   onRemoveManualPreviewItem,
@@ -87,7 +89,16 @@ export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
           id: `image-${image.name}-${index}`,
           name: image.name,
           src: image.content,
-          onRemove: () => removeImage(index),
+          onRemove: attachmentsLocked ? undefined : () => removeImage(index),
+        });
+      } else {
+        result.push({
+          kind: "file",
+          id: `unavailable-image-${index}`,
+          name: image.name,
+          subtitle: "Unavailable",
+          copyText: image.name,
+          onRemove: attachmentsLocked ? undefined : () => removeImage(index),
         });
       }
     });
@@ -98,11 +109,11 @@ export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
         id: `textfile-${file.name}-${index}`,
         name: file.name,
         copyText: file.name,
-        onRemove: () => removeTextFile(index),
+        onRemove: attachmentsLocked ? undefined : () => removeTextFile(index),
       });
     });
 
-    attachedFiles.files.forEach((file, index) => {
+    attachedFiles?.files.forEach((file, index) => {
       const lineRange = formatLineRange(file.line1, file.line2);
       addedFilePaths.push(file.path);
       result.push({
@@ -161,6 +172,7 @@ export const UnifiedAttachmentsTray: React.FC<UnifiedAttachmentsTrayProps> = ({
     images,
     textFiles,
     attachedFiles,
+    attachmentsLocked,
     previewFiles,
     manualPreviewItems,
     onRemoveManualPreviewItem,

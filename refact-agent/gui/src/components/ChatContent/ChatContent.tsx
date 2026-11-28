@@ -8,7 +8,7 @@ import React, {
   useRef,
 } from "react";
 import { v4 as uuidv4 } from "uuid";
-import { ChatMessages, UserMessage } from "../../services/refact";
+import { ChatMessages } from "../../services/refact";
 import { UserInput } from "./UserInput";
 import { ScrollArea } from "../ScrollArea";
 import { Flex, Container, Box, Text } from "@radix-ui/themes";
@@ -193,14 +193,16 @@ function compressionProgressText(
 }
 
 export type ChatContentProps = {
-  onRetry: (index: number, question: UserMessage["content"]) => void;
+  onEditMessage?: (messageId: string) => void;
+  editingMessageId?: string;
   onStopStreaming: () => void;
   onRetryGeneration?: () => void;
 };
 
 export const ChatContent: React.FC<ChatContentProps> = ({
   onStopStreaming,
-  onRetry,
+  onEditMessage,
+  editingMessageId,
   onRetryGeneration,
 }) => {
   const dispatch = useAppDispatch();
@@ -419,13 +421,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       });
     },
     [renderChatId, config, apiKey],
-  );
-
-  const onRetryWrapper = useCallback(
-    (index: number, question: UserMessage["content"]) => {
-      onRetry(index, question);
-    },
-    [onRetry],
   );
 
   const handleReturnToConfigurationClick = useCallback(() => {
@@ -739,8 +734,14 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               : null;
           return (
             <UserInput
-              onRetry={
-                isCompanionChat || completion ? undefined : onRetryWrapper
+              onEdit={
+                isCompanionChat || completion !== null || switching
+                  ? undefined
+                  : onEditMessage
+              }
+              editing={
+                editingMessageId === item.message.message_id &&
+                editingMessageId !== undefined
               }
               bodyContent={
                 completion && typeof item.message.content === "string" ? (
@@ -765,7 +766,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
                   />
                 ) : undefined
               }
-              messageIndex={item.index}
               messageId={item.message.message_id}
               onBranch={isCompanionChat ? undefined : handleBranch}
               onDelete={isCompanionChat ? undefined : handleDelete}
@@ -854,7 +854,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
       handleBranch,
       handleDelete,
       handleProcessCompletedClick,
-      onRetryWrapper,
+      onEditMessage,
+      editingMessageId,
+      switching,
       collapsibleState,
       renderChatId,
       onRetryGeneration,

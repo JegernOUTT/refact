@@ -149,6 +149,75 @@ pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: S
     session.emit(snapshot);
 }
 
+pub(super) fn is_guarded_retry(command: &ChatCommand) -> bool {
+    matches!(
+        command,
+        ChatCommand::RetryFromIndex {
+            expected_message_id: Some(_), ..
+        } | ChatCommand::RetryFromIndex {
+            expected_settings_revision: Some(_), ..
+        }
+    )
+}
+
+pub(super) const RETRY_BUSY: &str = "Retry is unavailable while this chat is busy or paused.";
+
+pub(super) fn guarded_retry_blocked_at_dispatch(session: &ChatSession) -> bool {
+    session.closed
+        || session.runner_lease.is_some()
+        || session.turn_depth > 0
+        || matches!(
+            session.runtime.state,
+            SessionState::ExecutingTools | SessionState::Paused | SessionState::WaitingIde
+        )
+        || session.runtime.interruption.is_some()
+        || session.planner_paused()
+        || session.interruptible_waits > 0
+        || session.draft_message.is_some()
+        || session.draft_usage.is_some()
+        || session.stream_started_at.is_some()
+        || session.runtime.paused
+        || !session.runtime.pause_reasons.is_empty()
+        || session.confirmation_paused_at.is_some()
+        || session.planner_pause_pending_tools
+        || session.has_pending_tool_result_window()
+        || session.pending_context_rebuild.is_some()
+        || session.pending_mode_handoff.is_some()
+        || session.pending_browser_message.is_some()
+        || super::context_rebuild::compression_attempt_active(session)
+}
+
+pub(super) fn validate_retry_guard(
+    session: &ChatSession,
+    command: &ChatCommand,
+) -> Result<(), String> {
+    let ChatCommand::RetryFromIndex {
+        index,
+        expected_message_id,
+        expected_settings_revision,
+        ..
+    } = command else {
+        return Ok(());
+    };
+    let (message_id, settings_revision) = match (expected_message_id, expected_settings_revision) {
+        (None, None) => return Ok(()),
+        (Some(message_id), Some(settings_revision)) => (message_id, settings_revision),
+        _ => return Err("Retry requires both expected_message_id and expected_settings_revision".into()),
+    };
+    if session.closed
+        || message_id.is_empty()
+        || !session.messages.get(*index).is_some_and(|message| {
+            message.role == "user" && &message.message_id == message_id
+        })
+    {
+        return Err("The user message at the retry index has changed; reopen the edit.".into());
+    }
+    if settings_revision != &String::from(session.settings_revision()) {
+        return Err("Chat settings changed before retry; review the current settings and try again.".into());
+    }
+    Ok(())
+}
+
 fn reject_unappended_send(session: &mut ChatSession, request_id: &str, error: String) {
     crate::chat::app_context::release(&session.chat_id, request_id);
     if session.settings.get_mut().unwrap().sends.receipt(request_id).is_some() {
@@ -1659,6 +1728,15 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
     let mut index = 0;
     while index < session.command_queue.len() {
         let request = session.command_queue[index].clone();
+        if is_guarded_retry(&request.command)
+            && (index > 0 || guarded_retry_blocked_at_dispatch(&session))
+        {
+            session.command_queue.remove(index);
+            session.clear_queue_timestamp(&request.client_request_id);
+            reject_guard(&mut session, &request.client_request_id, RETRY_BUSY.into());
+            session.emit_queue_update();
+            continue;
+        }
         if request.supervision_guard.is_some() || request.native_approval_guard.is_some() {
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
                 session.command_queue.remove(index);
@@ -1812,7 +1890,7 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
                 }
             }
             reset_stale_abort_for_selected_turn(&mut session, &req.command);
-            if command_triggers_generation(&req.command) {
+            if command_triggers_generation(&req.command) && !is_guarded_retry(&req.command) {
                 session.set_runtime_state(SessionState::Idle, None);
             }
         }
@@ -4143,9 +4221,43 @@ mod tests {
                 index: 0,
                 content: json!("retry turn"),
                 attachments: vec![],
+                expected_message_id: None,
+                expected_settings_revision: None,
             }),
             make_request(ChatCommand::Regenerate {}),
         ]
+    }
+
+    #[tokio::test]
+    async fn guarded_retry_rejects_if_priority_command_overtakes_it() {
+        let mut live = ChatSession::new("retry-overtaken".into());
+        live.add_message(ChatMessage::new("user".into(), "original".into()));
+        let retry = make_request(ChatCommand::RetryFromIndex {
+            index: 0,
+            content: json!("new text"),
+            attachments: vec![],
+            expected_message_id: Some(live.messages[0].message_id.clone()),
+            expected_settings_revision: Some(String::from(live.settings_revision())),
+        });
+        let mut urgent = make_request(ChatCommand::Regenerate {});
+        urgent.client_request_id = "urgent".into();
+        urgent.priority = true;
+        let mut events = live.subscribe();
+        assert_eq!(live.enqueue_command(retry), EnqueueCommandOutcome::Accepted);
+        assert_eq!(live.enqueue_command(urgent), EnqueueCommandOutcome::Accepted);
+
+        let session = Arc::new(AMutex::new(live));
+        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        assert_eq!(selected.client_request_id, "urgent");
+        let live = session.lock().await;
+        assert!(live.command_queue.is_empty());
+        assert_eq!(live.messages[0].content.content_text_only(), "original");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|raw| {
+            matches!(
+                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event,
+                ChatEvent::Ack { client_request_id, accepted: false, .. } if client_request_id == "req-1"
+            )
+        }));
     }
 
     #[tokio::test]

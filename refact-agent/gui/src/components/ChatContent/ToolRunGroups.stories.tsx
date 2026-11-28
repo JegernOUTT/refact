@@ -681,7 +681,7 @@ type ToolRunStoryProps = {
 
 const ToolRunStory: React.FC<ToolRunStoryProps> = ({ messages, runtime }) => (
   <ChatStoryHarness messages={messages} runtime={runtime}>
-    <ChatContent onRetry={() => ({})} onStopStreaming={() => ({})} />
+    <ChatContent onStopStreaming={() => ({})} />
   </ChatStoryHarness>
 );
 

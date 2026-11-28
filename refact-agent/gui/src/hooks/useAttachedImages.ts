@@ -1,4 +1,10 @@
-import { useCallback, useContext, useEffect, useRef } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+} from "react";
 import { useAppSelector } from "./useAppSelector";
 import { useAppDispatch } from "./useAppDispatch";
 import {
@@ -26,13 +32,34 @@ import {
 import { ImageAttachmentEditorContext } from "../components/ImageAttachmentEditor/context";
 import { useImageAttachmentScope } from "../components/ImageAttachmentEditor/useImageAttachmentScope";
 
+export type EditAttachments = {
+  key: number;
+  locked: boolean;
+  images: ImageFile[];
+  textFiles: TextFile[];
+  insertImage: (image: ImageFile) => void;
+  removeImage: (index: number) => void;
+  insertTextFile: (file: TextFile) => void;
+  removeTextFile: (index: number) => void;
+};
+
+export const ComposerAttachmentsContext = createContext<{
+  edit?: EditAttachments;
+  preserveDraftImages?: boolean;
+}>({});
+
 export function useAttachedImages() {
+  const { edit, preserveDraftImages } = useContext(ComposerAttachmentsContext);
   const enqueue = useContext(ImageAttachmentEditorContext);
   const scope = useImageAttachmentScope();
   const scopeRef = useRef(scope);
-  const generation = useRef(0);
-  if (scopeRef.current.key !== scope.key) generation.current++;
   scopeRef.current = scope;
+  const sessionKey = JSON.stringify([scope.key, edit?.key, edit?.locked]);
+  const sessionRef = useRef({ key: sessionKey });
+  if (sessionRef.current.key !== sessionKey) {
+    sessionRef.current = { key: sessionKey };
+  }
+  const session = sessionRef.current;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -41,10 +68,10 @@ export function useAttachedImages() {
     };
   }, []);
   const chatId = useThreadId();
-  const images = useAppSelector((state) =>
+  const draftImages = useAppSelector((state) =>
     selectThreadImagesById(state, chatId),
   );
-  const textFiles = useAppSelector((state) =>
+  const draftTextFiles = useAppSelector((state) =>
     selectThreadTextFilesById(state, chatId),
   );
   const {
@@ -54,12 +81,25 @@ export function useAttachedImages() {
     data: capsData,
   } = useCapsForToolUse();
   const dispatch = useAppDispatch();
+  const {
+    locked,
+    insertImage: insertEditImage,
+    removeImage: removeEditImage,
+    insertTextFile: insertEditTextFile,
+    removeTextFile: removeEditTextFile,
+  } = edit ?? {};
+  const isCurrent = useCallback(
+    () => mounted.current && sessionRef.current === session && !locked,
+    [locked, session],
+  );
 
   const removeImage = useCallback(
     (index: number) => {
-      dispatch(removeThreadImageByIndex({ id: chatId, index }));
+      if (!isCurrent()) return;
+      if (removeEditImage) removeEditImage(index);
+      else dispatch(removeThreadImageByIndex({ id: chatId, index }));
     },
-    [dispatch, chatId],
+    [dispatch, chatId, isCurrent, removeEditImage],
   );
 
   // Async file reads can complete after the model changed to a
@@ -72,23 +112,29 @@ export function useAttachedImages() {
   const insertImage = useCallback(
     (file: ImageFile) => {
       if (multimodalityBlockedRef.current) return;
-      dispatch(addThreadImage({ id: chatId, image: file }));
+      if (!isCurrent()) return;
+      if (insertEditImage) insertEditImage(file);
+      else dispatch(addThreadImage({ id: chatId, image: file }));
     },
-    [dispatch, chatId],
+    [dispatch, chatId, isCurrent, insertEditImage],
   );
 
   const removeTextFile = useCallback(
     (index: number) => {
-      dispatch(removeThreadTextFileByIndex({ id: chatId, index }));
+      if (!isCurrent()) return;
+      if (removeEditTextFile) removeEditTextFile(index);
+      else dispatch(removeThreadTextFileByIndex({ id: chatId, index }));
     },
-    [dispatch, chatId],
+    [dispatch, chatId, isCurrent, removeEditTextFile],
   );
 
   const insertTextFile = useCallback(
     (file: TextFile) => {
-      dispatch(addThreadTextFile({ id: chatId, file }));
+      if (!isCurrent()) return;
+      if (insertEditTextFile) insertEditTextFile(file);
+      else dispatch(addThreadTextFile({ id: chatId, file }));
     },
-    [dispatch, chatId],
+    [dispatch, chatId, isCurrent, insertEditTextFile],
   );
 
   const handleError = useCallback(
@@ -109,13 +155,8 @@ export function useAttachedImages() {
 
   const processEditedImages = useCallback(
     (files: File[], recipient?: (image: ImageFile) => void) => {
-      const capturedScope = scopeRef.current.key;
-      const capturedGeneration = generation.current;
-      const valid = () =>
-        mounted.current &&
-        generation.current === capturedGeneration &&
-        scopeRef.current.key === capturedScope &&
-        !multimodalityBlockedRef.current;
+      const valid = () => isCurrent() && !multimodalityBlockedRef.current;
+      if (!valid()) return;
       if (files.length > MAX_ATTACHED_IMAGES) {
         handleError(
           `You can only upload ${MAX_ATTACHED_IMAGES} images at a time`,
@@ -136,11 +177,12 @@ export function useAttachedImages() {
         valid,
       );
     },
-    [handleError, handleWarning, insertImage],
+    [handleError, handleWarning, insertImage, isCurrent],
   );
 
   const processAndInsertImages = useCallback(
-    (files: File[], recipient?: (image: ImageFile) => void) => {
+    (files: File[]) => {
+      if (!isCurrent()) return;
       if (!scopeRef.current.allowed) {
         handleError(
           scopeRef.current.companion
@@ -165,18 +207,21 @@ export function useAttachedImages() {
       enqueue(
         validFiles.map((file) => ({
           file,
-          accept: (edited) => processEditedImages([edited], recipient),
+          accept: (edited) => processEditedImages([edited]),
         })),
       );
     },
-    [enqueue, handleError, processEditedImages],
+    [enqueue, handleError, isCurrent, processEditedImages],
   );
 
   const processAndInsertTextFiles = useCallback(
     (files: File[]) => {
-      void processTextFiles(files, insertTextFile, handleError);
+      if (!isCurrent()) return;
+      void processTextFiles(files, insertTextFile, (error) => {
+        if (isCurrent()) handleError(error);
+      });
     },
-    [handleError, insertTextFile],
+    [handleError, insertTextFile, isCurrent],
   );
 
   const resetAllTextFiles = useCallback(() => {
@@ -199,6 +244,7 @@ export function useAttachedImages() {
     if (!capsData) return;
     multimodalityBlockedRef.current = !isMultimodalitySupportedForCurrentModel;
     if (
+      !preserveDraftImages &&
       !isMultimodalitySupportedForCurrentModel &&
       !currentModelDiscoveryPending &&
       !draftModelUnconfirmed
@@ -209,14 +255,18 @@ export function useAttachedImages() {
     capsData,
     isMultimodalitySupportedForCurrentModel,
     currentModelDiscoveryPending,
+    preserveDraftImages,
     draftModelUnconfirmed,
     dispatch,
     chatId,
   ]);
 
   return {
-    images,
-    textFiles,
+    images: edit?.images ?? draftImages,
+    textFiles: edit?.textFiles ?? draftTextFiles,
+    attachmentSession: session,
+    attachmentsLocked: !!locked,
+    isCurrent,
     setError: handleError,
     setWarning: handleWarning,
     insertImage,

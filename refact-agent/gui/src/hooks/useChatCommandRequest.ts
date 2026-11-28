@@ -41,6 +41,7 @@ type Request = {
   sent: boolean;
   observing: boolean;
   requiresAppliedAck: boolean;
+  hasDurableWitness: boolean;
   initialWitness: boolean;
   witnessed: boolean;
   controller: AbortController;
@@ -192,10 +193,10 @@ export function useChatCommandRequest(
             ack.result.applied === true;
           if (
             request.sent &&
-            ack?.accepted &&
             (request.requiresAppliedAck
-              ? appliedAck && request.applied(state)
-              : request.witnessed)
+              ? ack?.accepted && appliedAck && request.applied(state)
+              : request.witnessed &&
+                (ack?.accepted === true || request.hasDurableWitness))
           ) {
             finish(true);
           } else {
@@ -251,6 +252,9 @@ export function useChatCommandRequest(
         sent: false,
         observing: false,
         requiresAppliedAck: command.type === "set_params",
+        hasDurableWitness:
+          command.type === "retry_from_index" &&
+          command.expected_message_id !== undefined,
         initialWitness: applied(store.getState()),
         witnessed: false,
         controller: new AbortController(),

@@ -287,6 +287,8 @@ const normalizeMessage = (msg: ChatMessages[number]): ChatMessages[number] => {
     msg = rest as ChatMessages[number];
   }
   const flatExtra: string[] = FLATTENED_EXTRA_KEYS.filter((key) => key in msg);
+  if (msg.role === "user" && "history_edit_request_id" in msg)
+    flatExtra.push("history_edit_request_id");
   if ("python" in msg) flatExtra.push("python");
   if (flatExtra.length > 0) {
     const keys = new Set<string>(flatExtra);

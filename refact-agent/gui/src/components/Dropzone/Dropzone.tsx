@@ -1,10 +1,18 @@
-import React, { createContext, isValidElement, useCallback } from "react";
+import React, {
+  createContext,
+  isValidElement,
+  useCallback,
+  useRef,
+} from "react";
 import { Image, X } from "lucide-react";
 import { DropzoneInputProps, FileRejection, useDropzone } from "react-dropzone";
 import { useCapsForToolUse } from "../../hooks/useCapsForToolUse";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectIsCompanionChat, useThreadId } from "../../features/Chat/Thread";
-import { useAttachedImages } from "../../hooks/useAttachedImages";
+import {
+  ComposerAttachmentsContext,
+  useAttachedImages,
+} from "../../hooks/useAttachedImages";
 import { useAttachedFiles } from "../ChatForm/useCheckBoxes";
 import { TruncateLeft } from "../Text";
 import { Button, Icon } from "../ui";
@@ -27,19 +35,35 @@ export const FileUploadContext = createContext<{
   getInputProps: () => ({}),
 });
 
-export const DropzoneProvider: React.FC<
-  React.PropsWithChildren<{ asChild?: boolean }>
-> = (props) => (
-  <ImageAttachmentEditorProvider>
-    <DropzoneRoot {...props} />
-  </ImageAttachmentEditorProvider>
+type DropzoneProviderProps = React.PropsWithChildren<{
+  asChild?: boolean;
+  attachments?: React.ContextType<typeof ComposerAttachmentsContext>;
+}>;
+
+export const DropzoneProvider: React.FC<DropzoneProviderProps> = ({
+  attachments,
+  ...props
+}) => (
+  <ComposerAttachmentsContext.Provider value={attachments ?? {}}>
+    <ImageAttachmentEditorProvider>
+      <DropzoneRoot {...props} />
+    </ImageAttachmentEditorProvider>
+  </ComposerAttachmentsContext.Provider>
 );
 
 const DropzoneRoot: React.FC<
   React.PropsWithChildren<{ asChild?: boolean }>
 > = ({ asChild, ...props }) => {
-  const { setError, processAndInsertImages, processAndInsertTextFiles } =
-    useAttachedImages();
+  const {
+    setError,
+    processAndInsertImages,
+    processAndInsertTextFiles,
+    attachmentSession,
+    attachmentsLocked,
+    isCurrent,
+  } = useAttachedImages();
+  const ingress = useRef(new WeakMap<object, object>());
+  const fileDialogSession = useRef<object>();
   const { isMultimodalitySupportedForCurrentModel } = useCapsForToolUse();
   const chatId = useThreadId();
   const textOnly = useAppSelector((state) =>
@@ -47,7 +71,13 @@ const DropzoneRoot: React.FC<
   );
 
   const onDrop = useCallback(
-    (acceptedFiles: File[], fileRejections: FileRejection[]): void => {
+    (
+      acceptedFiles: File[],
+      fileRejections: FileRejection[],
+      event: object,
+    ): void => {
+      if (!isCurrent() || ingress.current.get(event) !== attachmentSession)
+        return;
       if (textOnly) {
         if (acceptedFiles.length > 0 || fileRejections.length > 0) {
           setError("Buddy accepts text messages only");
@@ -98,6 +128,8 @@ const DropzoneRoot: React.FC<
     },
     [
       textOnly,
+      isCurrent,
+      attachmentSession,
       processAndInsertImages,
       processAndInsertTextFiles,
       setError,
@@ -110,19 +142,21 @@ const DropzoneRoot: React.FC<
     noClick: true,
     noKeyboard: true,
     onDrop,
+    onFileDialogCancel: () => {
+      fileDialogSession.current = undefined;
+    },
     maxSize: MAX_ATTACHMENT_FILE_SIZE,
   });
 
-  const rootProps = dropzone.getRootProps();
+  const rootProps = dropzone.getRootProps({
+    onDrop: (event) => ingress.current.set(event, attachmentSession),
+  });
   const children = props.children;
   const root =
     asChild && isValidElement<{ className?: string }>(children) ? (
       React.cloneElement(children, {
         ...rootProps,
         ...children.props,
-        className: [rootProps.className, children.props.className]
-          .filter(Boolean)
-          .join(" "),
       })
     ) : (
       <div {...rootProps} {...props} />
@@ -131,8 +165,24 @@ const DropzoneRoot: React.FC<
   return (
     <FileUploadContext.Provider
       value={{
-        open: dropzone.open,
-        getInputProps: dropzone.getInputProps,
+        open: () => {
+          if (!isCurrent()) return;
+          fileDialogSession.current = attachmentSession;
+          dropzone.open();
+        },
+        getInputProps: ({ onChange, ...props } = {}) =>
+          dropzone.getInputProps({
+            ...props,
+            disabled: attachmentsLocked,
+            onChange: (event) => {
+              ingress.current.set(
+                event,
+                fileDialogSession.current ?? attachmentSession,
+              );
+              fileDialogSession.current = undefined;
+              onChange?.(event);
+            },
+          }),
       }}
     >
       {root}

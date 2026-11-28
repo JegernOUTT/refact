@@ -2195,6 +2195,8 @@ fn retry_from_preview<'a>(
                     index,
                     content: json!(text),
                     attachments: Vec::new(),
+                    expected_message_id: None,
+                    expected_settings_revision: None,
                 },
                 removed,
                 carry: true,

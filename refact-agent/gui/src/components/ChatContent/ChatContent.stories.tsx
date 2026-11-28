@@ -32,7 +32,7 @@ type ChatContentStoryProps = {
 // it does inside the application shell.
 const ChatContentStory = ({ messages, thread }: ChatContentStoryProps) => (
   <ChatStoryHarness thread={thread} messages={messages ?? []}>
-    <ChatContent onRetry={() => ({})} onStopStreaming={() => ({})} />
+    <ChatContent onStopStreaming={() => ({})} />
   </ChatStoryHarness>
 );
 
@@ -213,10 +213,7 @@ export const WithQueuedMessages: Story = {
       })}
       runtime={{ queued_items: queuedItems, streaming: true }}
     >
-      <ChatContent
-        onRetry={() => undefined}
-        onStopStreaming={() => undefined}
-      />
+      <ChatContent onStopStreaming={() => undefined} />
     </ChatStoryHarness>
   ),
 };

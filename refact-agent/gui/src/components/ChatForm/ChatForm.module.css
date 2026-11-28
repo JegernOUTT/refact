@@ -1,3 +1,11 @@
+.historyEditNotice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  border-inline-start: var(--rf-hairline) solid var(--rf-color-accent);
+  margin: var(--rf-space-2) var(--rf-space-3) 0;
+  padding-inline-start: var(--rf-space-2);
+}
 .chatFormShell {
   margin-top: var(--rf-space-1);
 }

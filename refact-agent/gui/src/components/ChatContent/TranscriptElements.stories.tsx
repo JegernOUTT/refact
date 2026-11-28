@@ -23,11 +23,7 @@ type TranscriptStoryProps = {
 
 const TranscriptStory = ({ messages }: TranscriptStoryProps) => (
   <ChatStoryHarness messages={messages}>
-    <ChatContent
-      onRetry={() => ({})}
-      onStopStreaming={() => ({})}
-      onRetryGeneration={() => ({})}
-    />
+    <ChatContent onStopStreaming={() => ({})} onRetryGeneration={() => ({})} />
   </ChatStoryHarness>
 );
 

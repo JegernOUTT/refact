@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import { useDebounceCallback } from "usehooks-ts";
 
-import { Button, Flex, Text } from "@radix-ui/themes";
+import { Button as RadixButton, Flex, Text } from "@radix-ui/themes";
 import styles from "./ChatForm.module.css";
 import {
   attachmentFileError,
@@ -90,6 +90,7 @@ import { PythonApprovalBar } from "./PythonApprovalBar";
 import { ToolConfirmation } from "./ToolConfirmation";
 import { selectThreadConfirmationById } from "../../features/Chat/Thread";
 import { AttachImagesButton } from "../Dropzone";
+import { Button } from "../ui";
 import { MicrophoneButton, MicrophoneButtonRef } from "./MicrophoneButton";
 import { useAttachedImages } from "../../hooks/useAttachedImages";
 import {
@@ -101,7 +102,6 @@ import {
   selectRecoveryById,
   selectRuntimeById,
   selectIsWaitingById,
-  selectThreadImagesById,
   selectThreadModeById,
   selectTurnProgressById,
   selectManualPreviewItemsById,
@@ -161,7 +161,21 @@ const outcomeLabels: Partial<Record<TurnProgressStage, string>> = {
   blocked: "The request was blocked.",
 };
 
+export type ComposerHistoryEdit = {
+  key: number;
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  onCheckStatus?: () => void;
+  pending: boolean;
+  locked: boolean;
+  blockReason?: string;
+  error?: string;
+};
+
 export type ChatFormProps = {
+  historyEdit?: ComposerHistoryEdit;
   onSubmit:
     | ((str: string, sendPolicy?: SendPolicy) => Promise<boolean | undefined>)
     | ((str: string, sendPolicy?: SendPolicy) => void);
@@ -177,7 +191,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   className,
   embedded = false,
   onExpandedChange,
+  historyEdit,
 }) => {
+  const editingHistory = historyEdit !== undefined;
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const chatId = useThreadId();
@@ -337,9 +353,6 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const isModeDisabled = useMemo(() => isStreaming, [isStreaming]);
   const attachedFiles = useAttachedFiles();
-  const attachedImages = useAppSelector((state) =>
-    selectThreadImagesById(state, chatId),
-  );
   const microphoneRef = React.useRef<MicrophoneButtonRef>(null);
 
   const disableSend = useMemo(() => {
@@ -355,12 +368,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }, [isContextFull, isOnline]);
 
   const {
+    images: attachedImages,
     processAndInsertImages,
     processAndInsertTextFiles,
     setError,
     textFiles,
     resetAllTextFiles,
   } = useAttachedImages();
+  const pastedCaret = React.useRef<number>();
   const handlePastingFile = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (isCompanionChat) {
@@ -398,6 +413,19 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
       if (handledFile) {
         event.preventDefault();
+        if (historyEdit) {
+          if (historyEdit.locked) return;
+          const pastedText = event.clipboardData.getData("text/plain");
+          if (pastedText) {
+            const { value, selectionStart, selectionEnd } = event.currentTarget;
+            pastedCaret.current = selectionStart + pastedText.length;
+            historyEdit.onChange(
+              value.slice(0, selectionStart) +
+                pastedText +
+                value.slice(selectionEnd),
+            );
+          }
+        }
         if (imageFiles.length > 0) {
           processAndInsertImages(imageFiles);
         }
@@ -408,6 +436,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     },
     [
       isCompanionChat,
+      historyEdit,
       processAndInsertImages,
       processAndInsertTextFiles,
       isMultimodalitySupportedForCurrentModel,
@@ -438,11 +467,30 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     useInputValue(() => unCheckAll());
 
   const displayedInputValue =
-    isVoiceActive && liveTranscript
+    historyEdit?.value ??
+    (isVoiceActive && liveTranscript
       ? value.trim()
         ? `${value}\n${liveTranscript}`
         : liveTranscript
-      : value;
+      : value);
+  const historyEditKey = historyEdit?.key;
+  const composerPaused = pauseReasonsWithPause.pause;
+  useLayoutEffect(() => {
+    if (historyEditKey === undefined || composerPaused) return;
+    composerRef.current?.querySelector("textarea")?.focus();
+  }, [historyEditKey, composerPaused]);
+  useLayoutEffect(() => {
+    if (pastedCaret.current === undefined) return;
+    composerRef.current
+      ?.querySelector("textarea")
+      ?.setSelectionRange(pastedCaret.current, pastedCaret.current);
+    pastedCaret.current = undefined;
+  });
+  const draftImagesNotSupported =
+    !editingHistory &&
+    !isCompanionChat &&
+    attachedImages.length > 0 &&
+    !isMultimodalitySupportedForCurrentModel;
 
   const argumentPlaceholdersRef = React.useRef<string[]>([]);
   const latestComposer = React.useRef({
@@ -470,13 +518,18 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       displayedInputValue,
       checkboxes,
       attachedFiles.addFilesToInput,
-      !isCompanionChat && !pauseReasonsWithPause.pause,
+      !isCompanionChat && !editingHistory && !composerPaused,
     );
 
   const ignoreCompletion = useDebounceCallback(() => undefined, 500);
 
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", inputValue = value) => {
+      if (historyEdit) {
+        historyEdit.onSubmit();
+        return;
+      }
+      if (draftImagesNotSupported) return;
       const currentState = store.getState();
       const currentDraft = selectRuntimeById(currentState, chatId)
         ?.draft_settings;
@@ -568,6 +621,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       }
     },
     [
+      historyEdit,
+      draftImagesNotSupported,
       store,
       isMultimodalitySupportedForCurrentModel,
       setError,
@@ -591,7 +646,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     handleSubmit("immediate");
   }, [handleSubmit]);
 
-  const handleEnter = useOnPressedEnter(() => handleSubmit("after_flow"));
+  const handleEnter = useOnPressedEnter((event) => {
+    if (event.nativeEvent.isComposing) return;
+    if (historyEdit) event.preventDefault();
+    handleSubmit("after_flow");
+  });
 
   const handleHelpInfo = useCallback((info: React.ReactNode | null) => {
     setHelpInfo(info);
@@ -622,7 +681,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     setHelpInfo(helpText());
   }, []);
 
-  const handleChange = useCallback(
+  const handleDraftChange = useCallback(
     (command: string) => {
       setValue(command);
       const trimmedCommand = command.trim();
@@ -642,6 +701,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   );
 
   useEffect(() => {
+    if (editingHistory) return;
     if (isSendImmediately && draft?.unknown) {
       setIsSendImmediately(false);
       return;
@@ -651,6 +711,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       setIsSendImmediately(false);
     }
   }, [
+    editingHistory,
     isSendImmediately,
     isWaiting,
     isStreaming,
@@ -803,11 +864,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     manualPreviewItems.length > 0 ||
     stagedAppContexts.length > 0;
   const isComposerExpanded =
-    heldExpanded ??
-    (focusWithin ||
-      openComposerMenus > 0 ||
-      hasComposerContent ||
-      isVoiceActive);
+    editingHistory ||
+    (heldExpanded ??
+      (focusWithin ||
+        openComposerMenus > 0 ||
+        hasComposerContent ||
+        isVoiceActive));
   expandedRef.current = isComposerExpanded;
 
   useEffect(() => {
@@ -824,7 +886,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
         active.closest('[role="dialog"], form')
       )
         return;
-      if (event.ctrlKey && event.shiftKey && event.code === "Space") {
+      if (
+        !editingHistory &&
+        event.ctrlKey &&
+        event.shiftKey &&
+        event.code === "Space"
+      ) {
         event.preventDefault();
         if (
           (!isCompanionChat || isVoiceActive) &&
@@ -854,7 +921,13 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [disableMicrophone, focusComposerInput, isCompanionChat, isVoiceActive]);
+  }, [
+    disableMicrophone,
+    editingHistory,
+    focusComposerInput,
+    isCompanionChat,
+    isVoiceActive,
+  ]);
 
   const notices = (
     <div className={styles.composerNotices} data-composer-no-expand="true">
@@ -866,7 +939,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       )}
     </div>
   );
-  if (pauseReasonsWithPause.pause) {
+  if (composerPaused && !historyEdit) {
     return (
       <div className={styles.composerRoot}>
         {notices}
@@ -876,20 +949,25 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }
 
   const canShowStatus =
-    !isVoiceActive && !isInterrupted && commands.completions.length === 0;
+    !editingHistory &&
+    !isVoiceActive &&
+    !isInterrupted &&
+    commands.completions.length === 0;
   const showOutcomeInPlaceholder =
     !!outcome && canShowStatus && displayedInputValue.length === 0;
   const progressLabel =
     activity === "working"
       ? `${busyLabel ?? "Agent is working…"} type to queue a message`
       : sendLabel;
-  const placeholder = isVoiceActive
-    ? "Listening..."
-    : isInterrupted
-      ? "This chat will not resume; restart it from the owning planner"
-      : !canShowStatus
-        ? ""
-        : outcome ?? progressLabel ?? "Type @ or / for commands";
+  const placeholder = editingHistory
+    ? "Edit message"
+    : isVoiceActive
+      ? "Listening..."
+      : isInterrupted
+        ? "This chat will not resume; restart it from the owning planner"
+        : !canShowStatus
+          ? ""
+          : outcome ?? progressLabel ?? "Type @ or / for commands";
   const placeholderOverlay =
     canShowStatus && displayedInputValue.length === 0 && !outcome
       ? progressLabel
@@ -927,7 +1005,17 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           Oops, seems that connection was lost... Check your internet connection
         </Callout>
       )}
-      {draft &&
+      {composerPaused && (
+        <ToolConfirmation pauseReasons={pauseReasonsWithPause.pause_reasons} />
+      )}
+      {draftImagesNotSupported && (
+        <Callout type="info">
+          Remove the draft images or select a model that supports them before
+          sending.
+        </Callout>
+      )}
+      {!editingHistory &&
+        draft &&
         !draft.admitted &&
         (Boolean(draft.sending) ||
           Boolean(draft.error) ||
@@ -945,7 +1033,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     : " Check whether the original message arrived before copying your draft into a new chat."}
                 </Text>
                 {draft.retry && (
-                  <Button
+                  <RadixButton
                     size="1"
                     variant="soft"
                     type="button"
@@ -956,7 +1044,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     }}
                   >
                     Retry original Send
-                  </Button>
+                  </RadixButton>
                 )}
                 {draft.retry && !retryAvailable && (
                   <Text size="1">
@@ -968,7 +1056,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
               <>
                 <Text size="1">{draft.error.detail}</Text>
                 {!draft.denied && (
-                  <Button
+                  <RadixButton
                     size="1"
                     variant="soft"
                     type="button"
@@ -980,7 +1068,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     {draft.needsReview
                       ? "Review draft settings"
                       : "Retry draft settings"}
-                  </Button>
+                  </RadixButton>
                 )}
               </>
             ) : !draft.receipt || draft.active ? (
@@ -1017,7 +1105,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       )}
 
       <div className={styles.composerStack}>
-        {helpInfo && <ComposerHelp>{helpInfo}</ComposerHelp>}
+        {!editingHistory && helpInfo && <ComposerHelp>{helpInfo}</ComposerHelp>}
         <Form
           disabled={disableSend}
           className={classNames(
@@ -1032,6 +1120,26 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           )}
           onSubmit={() => handleSubmit("after_flow")}
         >
+          {historyEdit && (
+            <div className={styles.historyEditNotice}>
+              <Text size="2" weight="medium" role="status">
+                Editing a previous message
+              </Text>
+              <Text size="1" color="gray">
+                Submitting replaces this message and the conversation after it.
+              </Text>
+              {historyEdit.error && (
+                <Text size="1" color="red" role="alert">
+                  {historyEdit.error}
+                </Text>
+              )}
+              {!historyEdit.pending && historyEdit.blockReason && (
+                <Text size="1" color="gray" role="status">
+                  {historyEdit.blockReason}
+                </Text>
+              )}
+            </div>
+          )}
           <ChatInputTopControls
             checkboxes={checkboxes}
             onCheckedChange={onToggleCheckbox}
@@ -1046,9 +1154,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                   <div ref={editorRef} className={styles.textareaWrapper}>
                     <div className={styles.inputHeader}>
                       <UnifiedAttachmentsTray
-                        attachedFiles={attachedFiles}
+                        attachedFiles={
+                          editingHistory ? undefined : attachedFiles
+                        }
+                        attachmentsLocked={historyEdit?.locked}
                         previewFiles={previewFiles}
-                        manualPreviewItems={manualPreviewItems}
+                        manualPreviewItems={
+                          editingHistory ? undefined : manualPreviewItems
+                        }
                         onRemoveManualPreviewItem={
                           chatId
                             ? (index) =>
@@ -1064,12 +1177,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           Couldn’t load the context preview.
                         </Text>
                       )}
-                      <AppContextTray
-                        staged={stagedAppContexts}
-                        onRemove={(id) =>
-                          dispatch(appContextRemoved({ chatId, id }))
-                        }
-                      />
+                      {!editingHistory && (
+                        <AppContextTray
+                          staged={stagedAppContexts}
+                          onRemove={(id) =>
+                            dispatch(appContextRemoved({ chatId, id }))
+                          }
+                        />
+                      )}
                     </div>
 
                     <div
@@ -1092,10 +1207,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         onHelpClick={handleHelpCommand}
                         commands={commands}
                         requestCommandsCompletion={
-                          isCompanionChat ? ignoreCompletion : requestCompletion
+                          isCompanionChat || editingHistory
+                            ? ignoreCompletion
+                            : requestCompletion
                         }
                         value={displayedInputValue}
-                        onChange={handleChange}
+                        onChange={historyEdit?.onChange ?? handleDraftChange}
                         onSubmit={(event) => {
                           handleEnter(event);
                         }}
@@ -1103,16 +1220,41 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           argumentPlaceholdersRef.current = placeholders;
                         }}
                         placeholder={placeholder}
-                        render={(props) => (
+                        render={({
+                          onKeyDown: onComboBoxKeyDown,
+                          ...props
+                        }) => (
                           <TextAreaWithChips
                             key={inputResetKey}
                             data-testid="chat-form-textarea"
-                            required={true}
+                            required={!editingHistory}
                             {...props}
                             host={host}
                             onOpenFile={queryPathThenOpenFile}
-                            autoFocus={autoFocus}
-                            readOnly={isVoiceActive}
+                            autoFocus={autoFocus && !editingHistory}
+                            readOnly={historyEdit?.locked ?? isVoiceActive}
+                            aria-label={
+                              editingHistory
+                                ? "Edit previous message"
+                                : undefined
+                            }
+                            onKeyDown={(event) => {
+                              if (
+                                historyEdit &&
+                                event.key === "Escape" &&
+                                !event.nativeEvent.isComposing &&
+                                openComposerMenusRef.current === 0 &&
+                                !event.defaultPrevented
+                              ) {
+                                if (!historyEdit.locked) {
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  historyEdit.onCancel();
+                                }
+                                return;
+                              }
+                              onComboBoxKeyDown?.(event);
+                            }}
                             onPaste={handlePastingFile}
                           />
                         )}
@@ -1174,7 +1316,10 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         : ("right" as const),
                       pinned: pinnedDanger,
                       hidden:
-                        isBuddyChat || (!isComposerExpanded && !pinnedDanger),
+                        isBuddyChat ||
+                        (editingHistory &&
+                          (id === "selectedLines" || id === "activeFile")) ||
+                        (!isComposerExpanded && !pinnedDanger),
                     };
                   }),
                   {
@@ -1311,12 +1456,13 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     id: "wand",
                     row: "bottom",
                     side: "right",
-                    hidden: !isComposerExpanded || isCompanionChat,
+                    hidden:
+                      editingHistory || !isComposerExpanded || isCompanionChat,
                     content: (
                       <WandButton
                         currentText={value}
                         disabled={isStreaming || isWaiting}
-                        onUpdateText={handleChange}
+                        onUpdateText={handleDraftChange}
                       />
                     ),
                   },
@@ -1337,8 +1483,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     side: "right",
                     pinned: isVoiceActive,
                     hidden:
-                      !isVoiceActive &&
-                      (!isComposerExpanded || isCompanionChat),
+                      editingHistory ||
+                      (!isVoiceActive &&
+                        (!isComposerExpanded || isCompanionChat)),
                     content: (
                       <MicrophoneButton
                         ref={microphoneRef}
@@ -1385,10 +1532,50 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     row: "bottom",
                     side: "right",
                     pinned: true,
-                    content: (
+                    content: historyEdit ? (
+                      <Flex gap="2" align="center">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={historyEdit.locked}
+                          onClick={historyEdit.onCancel}
+                        >
+                          Cancel
+                        </Button>
+                        {historyEdit.onCheckStatus && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="soft"
+                            disabled={!isOnline}
+                            onClick={historyEdit.onCheckStatus}
+                          >
+                            Check status
+                          </Button>
+                        )}
+                        <Button
+                          type="submit"
+                          size="sm"
+                          variant="primary"
+                          disabled={
+                            historyEdit.locked ||
+                            !!historyEdit.blockReason ||
+                            (!historyEdit.value.trim() &&
+                              !attachedImages.length &&
+                              !textFiles.length)
+                          }
+                        >
+                          {historyEdit.pending ? "Submitting…" : "Submit"}
+                        </Button>
+                      </Flex>
+                    ) : (
                       <UnifiedSendButton
                         disabled={
-                          isVoiceActive || !isOnline || draftSendBlocked
+                          isVoiceActive ||
+                          !isOnline ||
+                          draftImagesNotSupported ||
+                          draftSendBlocked
                         }
                         isStreaming={isStreaming || isWaiting || recoveryActive}
                         hasText={

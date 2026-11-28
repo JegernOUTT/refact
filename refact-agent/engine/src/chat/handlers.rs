@@ -909,9 +909,14 @@ pub(crate) fn cancel_queued_locked(
     client_request_id: &str,
 ) -> bool {
     let initial_len = session.command_queue.len();
-    session
-        .command_queue
-        .retain(|r| r.client_request_id != client_request_id);
+    let mut guarded_retry = false;
+    session.command_queue.retain(|request| {
+        if request.client_request_id != client_request_id {
+            return true;
+        }
+        guarded_retry |= super::queue::is_guarded_retry(&request.command);
+        false
+    });
     if session.command_queue.len() < initial_len {
         let admitted_send = session.has_queued_settings_pin(client_request_id);
         session.clear_queue_timestamp(client_request_id);
@@ -921,6 +926,9 @@ pub(crate) fn cancel_queued_locked(
                 request_id: client_request_id.to_owned(),
                 reason: "cancelled_before_preparation".into(),
             });
+        }
+        if guarded_retry {
+            super::queue::reject_guard(session, client_request_id, "Retry cancelled before it was applied.".into());
         }
         session.touch();
         session.emit_queue_update();
@@ -1059,17 +1067,38 @@ pub async fn handle_v1_chat_command(
         return Err(ScratchError::new(StatusCode::FORBIDDEN, error));
     }
 
+    let guarded_retry = super::queue::is_guarded_retry(&request.command);
     if session.has_seen_request(&request.client_request_id) {
-        session.emit(ChatEvent::Ack {
-            client_request_id: request.client_request_id.clone(),
-            accepted: true,
-            result: Some(serde_json::json!({"duplicate": true})),
-        });
+        if !guarded_retry {
+            session.emit(ChatEvent::Ack {
+                client_request_id: request.client_request_id.clone(),
+                accepted: true,
+                result: Some(serde_json::json!({"duplicate": true})),
+            });
+        }
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header("Content-Type", "application/json")
             .body(Body::from(r#"{"status":"duplicate"}"#))
             .unwrap());
+    }
+
+    if guarded_retry {
+        let conflict = if !session.command_queue.is_empty()
+            || session.commands_taken > 0
+            || !session.turn_finished()
+            || super::queue::guarded_retry_blocked_at_dispatch(&session)
+        {
+            Some(("busy", super::queue::RETRY_BUSY.to_string()))
+        } else {
+            super::queue::validate_retry_guard(&session, &request.command)
+                .err()
+                .map(|error| ("stale_retry", error))
+        };
+        if let Some((code, error)) = conflict {
+            super::queue::reject_guard(&mut session, &request.client_request_id, error.clone());
+            return Ok(command_error_response(StatusCode::CONFLICT, code, error));
+        }
     }
 
     if let Err(error) = super::queue::prepare_guarded_command(&mut session, &request) {
@@ -1608,11 +1637,13 @@ pub async fn handle_v1_chat_command(
         tracing::info!(%chat_id, %advisory, "UpdateGoal accepted with advisory");
     }
     session.remember_accepted_request(&client_request_id_for_ack);
-    session.emit(ChatEvent::Ack {
-        client_request_id: client_request_id_for_ack,
-        accepted: true,
-        result: Some(serde_json::json!({"queued": true})),
-    });
+    if !guarded_retry {
+        session.emit(ChatEvent::Ack {
+            client_request_id: client_request_id_for_ack,
+            accepted: true,
+            result: Some(serde_json::json!({"queued": true})),
+        });
+    }
 
     let queue_notify = session.queue_notify.clone();
     let processor_running = session.queue_processor_running.clone();
@@ -2635,6 +2666,62 @@ mod tests {
             sink,
             recorder,
         )
+    }
+
+    #[tokio::test]
+    async fn guarded_retry_conflicts_before_enqueue_and_withholds_queued_ack() {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(root.path()).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let mut live = ChatSession::new(chat_id.clone());
+        live.add_message(ChatMessage {
+            message_id: "original".into(),
+            ..ChatMessage::new("user".into(), "original text".into())
+        });
+        live.add_message(ChatMessage::new("assistant".into(), "later".into()));
+        live.queue_processor_running.store(true, Ordering::SeqCst);
+        let mut events = live.subscribe();
+        let revision = String::from(live.settings_revision());
+        let session = Arc::new(Mutex::new(live));
+        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        let valid = json!({
+            "type":"retry_from_index", "client_request_id":"guarded", "index":0,
+            "content":"edited", "expected_message_id":"original", "expected_settings_revision":revision,
+        });
+        for (state, field, value, code) in [
+            (SessionState::Idle, "index", json!(1), "stale_retry"),
+            (SessionState::Idle, "expected_settings_revision", json!("stale"), "stale_retry"),
+            (SessionState::Idle, "expected_message_id", json!(null), "stale_retry"),
+            (SessionState::Generating, "index", json!(0), "busy"),
+            (SessionState::ExecutingTools, "index", json!(0), "busy"),
+            (SessionState::Paused, "index", json!(0), "busy"),
+        ] {
+            session.lock().await.set_runtime_state(state, None);
+            let mut body = valid.clone();
+            body[field] = value;
+            let response = handle_v1_chat_command(
+                State(app.clone()), Path(chat_id.clone()), serde_json::to_vec(&body).unwrap().into(),
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body: serde_json::Value = serde_json::from_slice(
+                &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            ).unwrap();
+            assert_eq!(body["code"], code);
+            assert!(session.lock().await.command_queue.is_empty());
+        }
+
+        session.lock().await.set_runtime_state(SessionState::Error, Some("recoverable".into()));
+        let response = handle_v1_chat_command(
+            State(app), Path(chat_id), serde_json::to_vec(&valid).unwrap().into(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let live = session.lock().await;
+        assert_eq!(live.command_queue.len(), 1);
+        assert_eq!(live.messages.len(), 2);
+        while let Ok(raw) = events.try_recv() {
+            let event = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
+            assert!(!matches!(event, ChatEvent::Ack { accepted: true, .. }));
+        }
     }
 
     #[tokio::test]

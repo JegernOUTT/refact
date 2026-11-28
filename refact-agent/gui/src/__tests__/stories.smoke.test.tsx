@@ -20,7 +20,6 @@ import * as eventRowStories from "../components/ChatContent/EventRow/EventRow.st
 import * as chatContentStories from "../components/ChatContent/ChatContent.stories";
 import * as toolRunGroupsStories from "../components/ChatContent/ToolRunGroups.stories";
 import * as chatFormStories from "../components/ChatForm/ChatForm.stories";
-import * as retryFormStories from "../components/ChatForm/RetryForm.stories";
 import * as taskProgressWidgetStories from "../components/TaskProgressWidget/TaskProgressWidget.stories";
 import * as planBannerStories from "../components/ChatContent/PlanBanner/PlanBanner.stories";
 import * as chatShieldStories from "../features/Privacy/ChatShield.stories";
@@ -56,7 +55,6 @@ const COVERED_STORY_FILES = [
   "../components/ChatForm/ChatSettingsDropdown.stories.tsx",
   "../components/ChatForm/ModeSelect.stories.tsx",
   "../components/ChatForm/ModeTransitionDialog.stories.tsx",
-  "../components/ChatForm/RetryForm.stories.tsx",
   "../components/ChatForm/TaskPlannerDialog.stories.tsx",
   "../components/ChatForm/ToolConfirmation.stories.tsx",
   "../components/DeletePopover/DeletePopover.stories.tsx",
@@ -218,7 +216,6 @@ const smokeCases: SmokeCase[] = [
     "no-crash",
   ),
   ...casesFrom("ChatForm", composeStories(chatFormStories)),
-  ...casesFrom("RetryForm", composeStories(retryFormStories)),
   ...casesFrom("TaskProgressWidget", composeStories(taskProgressWidgetStories)),
   ...casesFrom("PlanBanner", composeStories(planBannerStories)),
   ...casesFrom("ChatShield", composeStories(chatShieldStories)),

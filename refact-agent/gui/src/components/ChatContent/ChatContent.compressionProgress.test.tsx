@@ -107,12 +107,9 @@ function makeChatState({
 }
 
 function renderChatContent(preloadedState: Partial<RootState>) {
-  return render(
-    <ChatContent onRetry={() => undefined} onStopStreaming={() => undefined} />,
-    {
-      preloadedState,
-    },
-  );
+  return render(<ChatContent onStopStreaming={() => undefined} />, {
+    preloadedState,
+  });
 }
 
 describe("ChatContent compression progress", () => {
@@ -554,10 +551,7 @@ describe("ChatContent compression progress", () => {
 
     try {
       const { store } = render(
-        <ChatContent
-          onRetry={() => undefined}
-          onStopStreaming={() => undefined}
-        />,
+        <ChatContent onStopStreaming={() => undefined} />,
         { preloadedState },
       );
 
@@ -616,10 +610,7 @@ describe("ChatContent compression progress", () => {
 
     try {
       const { store } = render(
-        <ChatContent
-          onRetry={() => undefined}
-          onStopStreaming={() => undefined}
-        />,
+        <ChatContent onStopStreaming={() => undefined} />,
         { preloadedState },
       );
 

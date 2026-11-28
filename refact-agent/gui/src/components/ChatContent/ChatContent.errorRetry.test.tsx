@@ -64,7 +64,6 @@ function renderTranscript(messages: ChatMessages, recovery?: RecoveryRecord) {
   runtime.recovery = recovery;
   return render(
     <ChatContent
-      onRetry={() => undefined}
       onStopStreaming={() => undefined}
       onRetryGeneration={() => undefined}
     />,
@@ -446,7 +445,6 @@ describe("ChatContent live recovery driven by chat events", () => {
     ];
     const view = render(
       <ChatContent
-        onRetry={() => undefined}
         onStopStreaming={() => undefined}
         onRetryGeneration={() => undefined}
       />,

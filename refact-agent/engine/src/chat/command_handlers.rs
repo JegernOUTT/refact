@@ -3,7 +3,7 @@ use crate::buddy::chat_reactions::{maybe_enqueue_chat_reaction, AcceptedUserMess
 use crate::call_validation::ContextFile;
 use crate::chat::browser_context;
 use crate::chat::generation::prepare_session_preamble_and_knowledge;
-use crate::chat::handlers::instant_settings::{published_caps, verify_session_locked, SendPin};
+use crate::chat::handlers::instant_settings::{published_caps, verify_session_locked, PinnedOrdinary, SendPin};
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, PromptHookCheck, PromptHookView, run_pinned_prompt_hooks};
@@ -119,6 +119,10 @@ fn companion_command_allowed(command: &ChatCommand) -> bool {
 /// Latches who starts the turn this command starts (A2); whether a turn may raise engine change
 /// cards is decided from this latch, never from the transcript.
 pub(crate) fn latch_turn_origin(session: &mut ChatSession, request: &CommandRequest) {
+    latch_command_turn_origin(session, &request.client_request_id, &request.command);
+}
+
+fn latch_command_turn_origin(session: &mut ChatSession, request_id: &str, command: &ChatCommand) {
     let source = session.messages.iter().rev().find_map(|message| {
         message
             .extra
@@ -127,8 +131,8 @@ pub(crate) fn latch_turn_origin(session: &mut ChatSession, request: &CommandRequ
             .as_str()
     });
     if let Some(origin) = refact_chat_history::history_gates::turn_origin_of(
-        &request.client_request_id,
-        &request.command,
+        request_id,
+        command,
         session.turn_origin.as_ref(),
         source,
         crate::agents::approval::now_ms(),
@@ -177,7 +181,9 @@ pub(super) async fn handle_queue_command(
             reject_guard(&mut session, &request.client_request_id, "Companion conversations cannot change execution settings or restore another session".into());
             return QueueCommandOutcome::Continue;
         }
-        latch_turn_origin(&mut session, &request);
+        if !is_guarded_retry(&request.command) {
+            latch_turn_origin(&mut session, &request);
+        }
     }
     let board_operation = if matches!(
         &request.command,
@@ -438,18 +444,8 @@ pub(super) async fn handle_queue_command(
             ))
             .await
         }
-        ChatCommand::RetryFromIndex {
-            index,
-            content,
-            attachments,
-        } => {
-            Box::pin(handle_retry_from_index(
-                &context,
-                index,
-                content,
-                attachments,
-            ))
-            .await
+        retry @ ChatCommand::RetryFromIndex { .. } => {
+            Box::pin(handle_retry_from_index(&context, retry)).await
         }
         ChatCommand::SetParams {
             patch,
@@ -816,13 +812,31 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
 
 async fn handle_retry_from_index(
     context: &QueueCommandContext,
-    index: usize,
-    content: serde_json::Value,
-    attachments: Vec<serde_json::Value>,
+    retry: ChatCommand,
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
+    let guarded = is_guarded_retry(&retry);
+    let pin = if guarded {
+        if guarded_retry_blocked_at_dispatch(&session) {
+            reject_guard(&mut session, &context.request_id, RETRY_BUSY.into());
+            return QueueCommandOutcome::Continue;
+        }
+        if let Err(error) = validate_retry_guard(&session, &retry) {
+            reject_guard(&mut session, &context.request_id, error);
+            return QueueCommandOutcome::Continue;
+        }
+        latch_command_turn_origin(&mut session, &context.request_id, &retry);
+        session.set_runtime_state(SessionState::Idle, None);
+        session.drop_turn_settings();
+        Some(Arc::new(PinnedOrdinary::capture(&session.thread)))
+    } else {
+        None
+    };
+    let ChatCommand::RetryFromIndex { index, content, attachments, .. } = retry else {
+        unreachable!("handle_retry_from_index only accepts RetryFromIndex")
+    };
     if session.runtime.recovery.is_some() {
         session.archive_recovery();
         session.update_recovery(None);
@@ -848,8 +862,22 @@ async fn handle_retry_from_index(
         );
         user_message = delivery.stamp_messages().pop().unwrap_or(user_message);
     }
+    if guarded {
+        user_message.extra.insert(
+            "history_edit_request_id".into(),
+            serde_json::Value::String(context.request_id.clone()),
+        );
+    }
     session.add_message(user_message);
     note_user_turn_resets_goal_pursuit(&mut session);
+    if let Some(pin) = &pin {
+        session.settings.get_mut().unwrap().turn_settings = Some(pin.clone());
+        session.emit(ChatEvent::Ack {
+            client_request_id: context.request_id.clone(),
+            accepted: true,
+            result: Some(serde_json::json!({"applied": true})),
+        });
+    }
     drop(session);
 
     maybe_save_trajectory_background(
@@ -858,11 +886,22 @@ async fn handle_retry_from_index(
     );
     context.release_board_operation().await;
     prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-    if aborted_before_start_generation(&session_arc).await {
-        return QueueCommandOutcome::Continue;
+    let aborted = aborted_before_start_generation(&session_arc).await;
+    if !aborted {
+        start_generation(app.clone(), session_arc.clone()).await;
     }
-    start_generation(app.clone(), session_arc.clone()).await;
-    QueueCommandOutcome::Finished
+    if let Some(pin) = pin {
+        let mut session = session_arc.lock().await;
+        let settings = session.settings.get_mut().unwrap();
+        if settings.turn_settings.as_ref().is_some_and(|current| Arc::ptr_eq(current, &pin)) {
+            settings.turn_settings = None;
+        }
+    }
+    if aborted {
+        QueueCommandOutcome::Continue
+    } else {
+        QueueCommandOutcome::Finished
+    }
 }
 
 #[tokio::test]
@@ -3860,10 +3899,104 @@ mod recovery_acceptance_regressions {
     }
 
     #[tokio::test]
+    async fn guarded_retry_rejects_changed_target_or_settings_before_truncation() {
+        let context = context("guarded-retry-stale").await;
+        let (message_id, revision) = {
+            let session = context.session_arc.lock().await;
+            (session.messages[1].message_id.clone(), String::from(session.settings_revision()))
+        };
+        let (mut events, before) = {
+            let mut session = context.session_arc.lock().await;
+            session.add_message(ChatMessage::new("assistant".into(), "keep this".into()));
+            (session.subscribe(), serde_json::to_value(&session.messages).unwrap())
+        };
+        for (expected_message_id, expected_settings_revision) in [
+            ("wrong-id".into(), revision),
+            (message_id, "stale-revision".into()),
+        ] {
+            let outcome = handle_retry_from_index(&context, ChatCommand::RetryFromIndex {
+                index: 1,
+                content: serde_json::json!("must not replace"),
+                attachments: vec![],
+                expected_message_id: Some(expected_message_id),
+                expected_settings_revision: Some(expected_settings_revision),
+            }).await;
+            assert!(matches!(outcome, QueueCommandOutcome::Continue));
+        }
+
+        let session = context.session_arc.lock().await;
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        assert!(session.runtime.recovery.is_some());
+        assert!(session.recovery_budget.is_some());
+        let mut acknowledgements = 0;
+        while let Ok(raw) = events.try_recv() {
+            match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
+                ChatEvent::Ack { client_request_id, accepted, .. } => {
+                    assert_eq!(client_request_id, context.request_id);
+                    assert!(!accepted);
+                    acknowledgements += 1;
+                }
+                ChatEvent::MessagesTruncated { .. } => panic!("rejected retry truncated history"),
+                _ => {}
+            }
+        }
+        assert_eq!(acknowledgements, 2);
+    }
+
+    #[tokio::test]
+    async fn guarded_retry_acknowledges_only_after_replacing_message() {
+        let context = context("guarded-retry-applied").await;
+        let (mut events, retry) = {
+            let mut session = context.session_arc.lock().await;
+            session.set_runtime_state(SessionState::Generating, None);
+            let command = ChatCommand::RetryFromIndex {
+                index: 1,
+                content: serde_json::json!("updated user message"),
+                attachments: vec![],
+                expected_message_id: Some(session.messages[1].message_id.clone()),
+                expected_settings_revision: Some(String::from(session.settings_revision())),
+            };
+            (session.subscribe(), command)
+        };
+        handle_retry_from_index(&context, retry).await;
+
+        let (mut truncated, mut appended, mut applied) = (false, false, false);
+        while let Ok(raw) = events.try_recv() {
+            match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
+                ChatEvent::MessagesTruncated { from_index: 1 } => truncated = true,
+                ChatEvent::MessageAdded { message, index: 1 } if message.role == "user" => {
+                    assert!(truncated);
+                    assert_eq!(message.content.content_text_only(), "updated user message");
+                    assert_eq!(message.extra["history_edit_request_id"], context.request_id);
+                    appended = true;
+                }
+                ChatEvent::Ack { client_request_id, accepted, result } => {
+                    assert_eq!(client_request_id, context.request_id);
+                    assert!(accepted && appended && !applied);
+                    assert_eq!(result, Some(serde_json::json!({"applied": true})));
+                    applied = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(applied);
+        let session = context.session_arc.lock().await;
+        assert!(session.settings.lock().unwrap().turn_settings.is_none());
+        let snapshot = serde_json::to_value(session.snapshot()).unwrap();
+        assert_eq!(snapshot["messages"][1]["history_edit_request_id"], context.request_id);
+    }
+
+    #[tokio::test]
     async fn retry_archives_before_truncation_without_trailing_fallback() {
         for index in [2, 3] {
             let context = context(&format!("retry-recovery-{index}")).await;
-            handle_retry_from_index(&context, index, serde_json::json!("new user"), vec![]).await;
+            handle_retry_from_index(&context, ChatCommand::RetryFromIndex {
+                index,
+                content: serde_json::json!("new user"),
+                attachments: vec![],
+                expected_message_id: None,
+                expected_settings_revision: None,
+            }).await;
             let session = context.session_arc.lock().await;
             let user_index = session
                 .messages

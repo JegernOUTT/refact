@@ -146,6 +146,8 @@ export type ChatCommandBase =
       index: number;
       content?: MessageContent;
       attachments?: unknown[];
+      expected_message_id?: string;
+      expected_settings_revision?: string;
     }
   | {
       type: "set_params";
@@ -826,20 +828,6 @@ function userMessageFields(
   if (suppressAutoEnrichment) fields.suppress_auto_enrichment = true;
   if (clientMessageId !== undefined) fields.client_message_id = clientMessageId;
   return fields;
-}
-
-export async function retryFromIndex(
-  chatId: string,
-  index: number,
-  content: MessageContent,
-  connection: PortOrConnection,
-  apiKey?: string,
-): Promise<void> {
-  await sendChatCommand(chatId, connection, apiKey, {
-    type: "retry_from_index",
-    index,
-    content,
-  } as ChatCommandBase);
 }
 
 export async function regenerate(

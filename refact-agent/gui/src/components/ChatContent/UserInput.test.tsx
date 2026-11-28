@@ -6,7 +6,7 @@ import type { UserMessage } from "../../services/refact";
 
 function renderUserInput(children: UserMessage["content"]) {
   return render(
-    <UserInput messageIndex={0} onRetry={vi.fn()}>
+    <UserInput messageId="message-id" onEdit={vi.fn()}>
       {children}
     </UserInput>,
   );
@@ -36,17 +36,27 @@ describe("UserInput", () => {
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
-  test("only enters edit mode when retry is available", async () => {
-    const { user, unmount } = renderUserInput("Editable message");
+  test("opens the editor by stable ID only for editable messages", async () => {
+    const onEdit = vi.fn();
+    const { user, unmount } = render(
+      <UserInput messageId="historical-id" onEdit={onEdit}>
+        Editable message
+      </UserInput>,
+    );
     await user.click(screen.getByText("Editable message"));
-    expect(screen.getByRole("textbox")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit message" }));
+    expect(onEdit.mock.calls).toEqual([["historical-id"], ["historical-id"]]);
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     unmount();
 
     const readOnly = render(
-      <UserInput messageIndex={0}>Read-only message</UserInput>,
+      <UserInput onEdit={onEdit}>Read-only message</UserInput>,
     );
     await readOnly.user.click(screen.getByText("Read-only message"));
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(onEdit).toHaveBeenCalledTimes(2);
+    expect(
+      screen.queryByRole("button", { name: "Edit message" }),
+    ).not.toBeInTheDocument();
   });
 
   test("does not render an expand toggle for short text", () => {

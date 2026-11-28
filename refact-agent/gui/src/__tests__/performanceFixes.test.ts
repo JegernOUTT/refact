@@ -544,7 +544,6 @@ describe("selectToolResultById optimization", () => {
 
     const { container } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {
@@ -727,7 +726,6 @@ describe("chat rendering regressions", () => {
 
       const { container, unmount } = render(
         React.createElement(ChatContent, {
-          onRetry: () => undefined,
           onStopStreaming: () => undefined,
         }),
         {
@@ -751,7 +749,6 @@ describe("chat rendering regressions", () => {
 
       const settled = render(
         React.createElement(ChatContent, {
-          onRetry: () => undefined,
           onStopStreaming: () => undefined,
         }),
         {
@@ -819,7 +816,6 @@ describe("chat rendering regressions", () => {
 
     const { store, container } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {
@@ -903,7 +899,6 @@ describe("chat rendering regressions", () => {
 
     const { container, store } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {
@@ -1035,7 +1030,6 @@ describe("chat rendering regressions", () => {
 
     const { container } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {
@@ -1080,7 +1074,6 @@ describe("chat rendering regressions", () => {
 
     const { store, container } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {
@@ -1142,7 +1135,6 @@ describe("chat rendering regressions", () => {
 
     const { store, container } = render(
       React.createElement(ChatContent, {
-        onRetry: () => undefined,
         onStopStreaming: () => undefined,
       }),
       {

@@ -23,7 +23,7 @@ type ToolCardsStoryProps = {
 
 const ToolCardsStory: React.FC<ToolCardsStoryProps> = ({ messages }) => (
   <ChatStoryHarness messages={messages}>
-    <ChatContent onRetry={() => ({})} onStopStreaming={() => ({})} />
+    <ChatContent onStopStreaming={() => ({})} />
   </ChatStoryHarness>
 );
 

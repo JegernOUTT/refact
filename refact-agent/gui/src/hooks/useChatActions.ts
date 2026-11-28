@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { useStore } from "react-redux";
-import type { AppStore } from "../app/store";
+import { v4 as uuidv4 } from "uuid";
+import type { AppStore, RootState } from "../app/store";
 import { appContextsConsumed } from "../features/Apps/appsSlice";
 import {
   markAppContextsInFlight,
@@ -13,11 +14,23 @@ import { useAppDispatch } from "./useAppDispatch";
 import { selectConfig, selectApiKey } from "../features/Config/configSlice";
 import {
   selectContextRebuildRequiredById,
+  selectIsInterruptedById,
+  selectIsStreamingById,
+  selectIsWaitingById,
+  selectMessagesById,
+  selectRecoveryById,
+  selectRuntimeById,
+  selectSessionStateById,
+  selectThreadPauseById,
   selectThreadImagesById,
   selectSendImmediatelyById,
   selectManualPreviewItemsById,
   selectManualPreviewRanById,
 } from "../features/Chat/Thread/selectors";
+import {
+  selectBackendStatus,
+  selectBrowserOnline,
+} from "../features/Connection/connectionSlice";
 import { useThreadId } from "../features/Chat/Thread";
 import {
   resetThreadImages,
@@ -30,7 +43,6 @@ import {
   requestSseRefresh,
 } from "../features/Chat/Thread/actions";
 import {
-  retryFromIndex as retryFromIndexApi,
   regenerate as regenerateApi,
   setGoal as setGoalApi,
   updateGoal as updateGoalApi,
@@ -52,6 +64,7 @@ import {
   sameSettingsConnection,
   stageOrdinarySettings,
 } from "../features/Chat/Thread/versionedSettings";
+import { useChatCommandRequest } from "./useChatCommandRequest";
 
 type ContentItem =
   | { type: "text"; text: string }
@@ -90,6 +103,95 @@ function convertUserMessageContent(
 }
 
 const useAppStore = useStore.withTypes<AppStore>();
+
+export function selectHistoryEditBlockReason(state: RootState, chatId: string) {
+  if (!selectBrowserOnline(state) || selectBackendStatus(state) === "offline")
+    return "Reconnect before submitting the edit.";
+  if (selectContextRebuildRequiredById(state, chatId))
+    return "Rebuild context before retrying.";
+  if (selectIsInterruptedById(state, chatId))
+    return "Recover this chat before retrying.";
+  const recovery = selectRecoveryById(state, chatId);
+  if (
+    selectIsStreamingById(state, chatId) ||
+    selectIsWaitingById(state, chatId) ||
+    selectThreadPauseById(state, chatId) ||
+    selectSessionStateById(state, chatId) === "paused" ||
+    recovery?.state === "waiting" ||
+    recovery?.state === "attempting"
+  )
+    return "Wait for the current turn to finish before submitting the edit.";
+  const runtime = selectRuntimeById(state, chatId);
+  const settings = runtime?.settings_intent;
+  if (settings?.failure) return settings.failure.detail;
+  if (
+    !runtime?.settings_revision ||
+    (settings?.ordinary ??
+      settings?.validated ??
+      settings?.active ??
+      settings?.unresolved) !== undefined ||
+    (settings?.receipt &&
+      settings.receipt.revision !== runtime.settings_revision)
+  )
+    return "Waiting for the engine to confirm chat settings.";
+  return undefined;
+}
+
+export function useHistoryEdit(chatId: string) {
+  const store = useAppStore();
+  const chatExists = useCallback(
+    (state: RootState) => selectRuntimeById(state, chatId) !== null,
+    [chatId],
+  );
+  const { run, pending, phase, uncertain, error, checkStatus } =
+    useChatCommandRequest(chatId, "history-edit", chatExists);
+  const dispatch = useAppDispatch();
+  const retryFromIndex = useCallback(
+    async (messageId: string, newContent: UserMessage["content"]) => {
+      const state = store.getState();
+      const reason = selectHistoryEditBlockReason(state, chatId);
+      if (reason) throw new Error(reason);
+      const revision = selectRuntimeById(state, chatId)?.settings_revision;
+      if (!revision) throw new Error("Chat settings are not confirmed.");
+      const index = selectMessagesById(state, chatId).findIndex(
+        (message) =>
+          message.role === "user" && message.message_id === messageId,
+      );
+      if (index === -1)
+        throw new Error("This message is no longer in the chat.");
+      const requestId = uuidv4();
+      return run(
+        {
+          type: "retry_from_index",
+          index,
+          content: convertUserMessageContent(newContent),
+          expected_message_id: messageId,
+          expected_settings_revision: revision,
+        },
+        (current) =>
+          selectMessagesById(current, chatId).some(
+            (message) =>
+              message.role === "user" &&
+              message.extra?.history_edit_request_id === requestId,
+          ),
+        requestId,
+      );
+    },
+    [chatId, run, store],
+  );
+  const refreshStatus = useCallback(() => {
+    dispatch(requestSseRefresh({ chatId }));
+    return checkStatus();
+  }, [chatId, checkStatus, dispatch]);
+  return {
+    retryFromIndex,
+    pending,
+    phase,
+    uncertain,
+    error,
+    checkStatus: refreshStatus,
+  };
+}
 
 export function useChatActions(explicitChatId?: string) {
   const dispatch = useAppDispatch();
@@ -300,29 +402,6 @@ export function useChatActions(explicitChatId?: string) {
     [chatId, config, apiKey],
   );
 
-  /**
-   * Retry from a specific message index.
-   * This truncates all messages from the given index and sends a new user message.
-   */
-  const retryFromIndex = useCallback(
-    async (index: number, newContent: UserMessage["content"]) => {
-      if (contextRebuildRequired)
-        throw new Error("Rebuild context before retrying.");
-      if (!chatId) return;
-
-      const content = convertUserMessageContent(newContent);
-
-      await retryFromIndexApi(
-        chatId,
-        index,
-        content,
-        config,
-        apiKey ?? undefined,
-      );
-    },
-    [chatId, config, apiKey, contextRebuildRequired],
-  );
-
   const updateMessage = useCallback(
     async (
       messageId: string,
@@ -434,7 +513,6 @@ export function useChatActions(explicitChatId?: string) {
     controlGoal,
     respondToTool,
     respondToTools,
-    retryFromIndex,
     updateMessage,
     removeMessage,
     regenerate,

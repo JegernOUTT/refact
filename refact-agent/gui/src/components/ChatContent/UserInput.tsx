@@ -2,7 +2,6 @@ import { Box, Container, Flex } from "@radix-ui/themes";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { UserMessage } from "../../services/refact";
-import { RetryForm } from "../ChatForm";
 import { DialogImage } from "../DialogImage";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
 import { Markdown } from "../Markdown";
@@ -14,9 +13,9 @@ import { MessageFooter, MessageWrapper } from "./MessageFooter";
 export type UserInputProps = {
   children: UserMessage["content"];
   bodyContent?: React.ReactNode;
-  messageIndex: number;
   messageId?: string;
-  onRetry?: (index: number, question: UserMessage["content"]) => void;
+  onEdit?: (messageId: string) => void;
+  editing?: boolean;
   onBranch?: (messageId: string) => void;
   onDelete?: (messageId: string) => void;
 };
@@ -25,17 +24,16 @@ const LONG_USER_MESSAGE_MIN_CHARS = 1100;
 const LONG_USER_MESSAGE_MIN_LINES = 12;
 
 const _UserInput: React.FC<UserInputProps> = ({
-  messageIndex,
   messageId,
   children,
   bodyContent,
-  onRetry,
+  onEdit,
+  editing,
   onBranch,
   onDelete,
 }) => {
   const copyToClipboard = useCopyToClipboard();
 
-  const [showTextArea, setShowTextArea] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
   const handleCopy = useCallback(() => {
@@ -58,45 +56,18 @@ const _UserInput: React.FC<UserInputProps> = ({
     copyToClipboard(text);
   }, [children, copyToClipboard]);
 
-  const handleSubmit = useCallback(
-    (value: UserMessage["content"]) => {
-      onRetry?.(messageIndex, value);
-      setShowTextArea(false);
-    },
-    [messageIndex, onRetry],
-  );
+  const editMessage = useCallback(() => {
+    if (messageId) onEdit?.(messageId);
+  }, [messageId, onEdit]);
+  const editable = !!onEdit && !!messageId;
 
-  const handleEditClick = useCallback(
-    (event: React.MouseEvent) => {
-      if (!onRetry) return;
-      // Don't enter edit mode if user clicked on interactive elements
-      const target = event.target as HTMLElement;
-      const tagName = target.tagName.toLowerCase();
-
-      const isInteractiveElement =
-        tagName === "a" ||
-        tagName === "code" ||
-        tagName === "pre" ||
-        tagName === "button";
-      const hasInteractiveParent =
-        target.closest("a") !== null ||
-        target.closest("pre") !== null ||
-        target.closest("button") !== null;
-
-      if (isInteractiveElement || hasInteractiveParent) {
-        return;
-      }
-
-      // Skip if user is selecting text
-      const selection = window.getSelection();
-      if (selection && selection.toString().length > 0) {
-        return;
-      }
-
-      setShowTextArea(true);
-    },
-    [onRetry],
-  );
+  const handleEditClick = (event: React.MouseEvent) => {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest('a, code, pre, button, input, [role="button"]'))
+      return;
+    if (window.getSelection()?.toString()) return;
+    editMessage();
+  };
 
   // Extract text content for rendering
   const textContent = useMemo(() => {
@@ -153,23 +124,16 @@ const _UserInput: React.FC<UserInputProps> = ({
     [],
   );
 
-  if (showTextArea) {
-    return (
-      <Container pt="1">
-        <RetryForm
-          onSubmit={handleSubmit}
-          value={children}
-          onClose={() => setShowTextArea(false)}
-        />
-      </Container>
-    );
-  }
-
   return (
     <MessageWrapper>
       <Container pt="1">
         <Flex justify="end">
-          <Box className={styles.userInput} onClick={handleEditClick}>
+          <Box
+            className={styles.userInput}
+            data-editable={editable || undefined}
+            data-editing={editing ? true : undefined}
+            onClick={editable ? handleEditClick : undefined}
+          >
             {bodyContent !== undefined ? (
               bodyContent
             ) : isCompressed ? (
@@ -243,6 +207,7 @@ const _UserInput: React.FC<UserInputProps> = ({
           <MessageFooter
             messageId={messageId}
             onCopy={handleCopy}
+            onEdit={editable ? editMessage : undefined}
             onBranch={onBranch}
             onDelete={onDelete}
           />

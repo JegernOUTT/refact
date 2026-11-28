@@ -1,7 +1,7 @@
 import React, { useCallback, useLayoutEffect, useRef } from "react";
 import { Flex, Text } from "@radix-ui/themes";
 import * as HoverCard from "@radix-ui/react-hover-card";
-import { BarChart3, Copy, GitBranch, Trash2 } from "lucide-react";
+import { BarChart3, Copy, GitBranch, Pencil, Trash2 } from "lucide-react";
 import { Usage } from "../../services/refact";
 import { formatNumberToFixed } from "../../utils/formatNumberToFixed";
 import {
@@ -19,6 +19,7 @@ const FOOTER_OVERLAY_WIDTH_VAR = "--rf-footer-overlay-w";
 type MessageFooterProps = {
   messageId?: string;
   onCopy?: () => void;
+  onEdit?: () => void;
   onBranch?: (messageId: string) => void;
   onDelete?: (messageId: string) => void;
   usage?: Usage | null;
@@ -52,6 +53,7 @@ const UsdDisplay: React.FC<{ label: string; value: number | undefined }> = ({
 export const MessageFooter = React.memo(function MessageFooter({
   messageId,
   onCopy,
+  onEdit,
   onBranch,
   onDelete,
   usage,
@@ -131,6 +133,21 @@ export const MessageFooter = React.memo(function MessageFooter({
               />
             </Tooltip.Trigger>
             <Tooltip.Content>Copy message</Tooltip.Content>
+          </Tooltip>
+        )}
+        {onEdit && (
+          <Tooltip delayDuration={150}>
+            <Tooltip.Trigger asChild>
+              <IconButton
+                aria-label="Edit message"
+                className={styles.footerButton}
+                icon={Pencil}
+                onClick={onEdit}
+                size="sm"
+                variant="plain"
+              />
+            </Tooltip.Trigger>
+            <Tooltip.Content>Edit message</Tooltip.Content>
           </Tooltip>
         )}
         {onBranch && messageId && (
