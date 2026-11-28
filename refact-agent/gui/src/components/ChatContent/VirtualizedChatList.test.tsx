@@ -67,6 +67,37 @@ describe("VirtualizedChatList", () => {
     vi.useRealTimers();
   });
 
+  test("updates header and footer content without losing local state", async () => {
+    function Slot({ label }: { label: string }) {
+      const [count, setCount] = useState(0);
+      return (
+        <button onClick={() => setCount(count + 1)}>
+          {label}: {count}
+        </button>
+      );
+    }
+    const list = (label: string) => (
+      <VirtualizedChatList
+        items={items}
+        renderItem={(item) => <div>{item.text}</div>}
+        header={<Slot label={`Header ${label}`} />}
+        footer={<Slot label={`Footer ${label}`} />}
+      />
+    );
+    const view = render(list("before"));
+    const header = screen.getByRole("button", { name: "Header before: 0" });
+    const footer = screen.getByRole("button", { name: "Footer before: 0" });
+    await view.user.click(header);
+    await view.user.click(footer);
+    view.rerender(list("after"));
+    expect(screen.getByRole("button", { name: "Header after: 1" })).toBe(
+      header,
+    );
+    expect(screen.getByRole("button", { name: "Footer after: 1" })).toBe(
+      footer,
+    );
+  });
+
   test("passes per-item height estimates cached by item key", () => {
     const estimate = vi.fn((item: Item) => 40 + item.text.length);
     const { rerender } = render(

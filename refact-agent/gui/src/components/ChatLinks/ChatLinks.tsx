@@ -18,7 +18,7 @@ function maybeConcatActionAndGoToStrings(link: ChatLink): string | undefined {
   return `action: ${link.link_action}`;
 }
 
-export const ChatLinks: React.FC = () => {
+export const ChatLinks = React.memo(function ChatLinks() {
   const { linksResult, handleLinkAction, streaming } = useLinksFromLsp();
   const areFollowUpsEnabled = useAppSelector(selectAreFollowUpsEnabled);
   if (streaming || !areFollowUpsEnabled) return null;
@@ -44,7 +44,7 @@ export const ChatLinks: React.FC = () => {
   }
 
   return null;
-};
+});
 
 export const ChatLinkButton: React.FC<{
   link: ChatLink;

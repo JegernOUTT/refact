@@ -441,7 +441,19 @@ function normalizeLatexInPlainText(text: string): string {
   return result;
 }
 
+// A single ASCII paragraph with no Markdown or GFM autolink syntax. Keep the
+// whitelist intentionally small: anything ambiguous must go through the parser.
+export function plainMarkdownParagraph(source: string): string | null {
+  if (
+    !/^ {0,3}[A-Za-z]/.test(source) ||
+    /[^A-Za-z0-9 .,;:!?()'"-]|www\./i.test(source)
+  )
+    return null;
+  return source.trim();
+}
+
 export function normalizeLatexDelimiters(markdown: string): string {
+  if (!markdown.includes("\\(") && !markdown.includes("\\[")) return markdown;
   const ranges = protectedMarkdownRanges(markdown);
   let result = "";
   let index = 0;
@@ -458,6 +470,7 @@ export function normalizeLatexDelimiters(markdown: string): string {
 // Masks incomplete special code fences (mermaid/svg/html) while a message is
 // still streaming so heavyweight renderers never see partial fence bodies.
 export function maskIncompleteSpecialCodeFences(text: string): string {
+  if (!text.includes("```") && !text.includes("~~~")) return text;
   const lines = text.split(/(?<=\n)/);
   let inFence = false;
   let fenceChar = "`";

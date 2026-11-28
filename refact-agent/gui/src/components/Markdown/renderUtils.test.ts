@@ -10,6 +10,15 @@ import {
 } from "./renderUtils";
 
 describe("normalizeLatexDelimiters", () => {
+  test("keeps prose and code with lookalike characters unchanged", () => {
+    const prose = "Look at A-B & C with $y$ and [a link](https://example.com).";
+    expect(normalizeLatexDelimiters(prose)).toBe(prose);
+    const mixed = "```rust\nlet x = 1;\n```\nThen \\(y\\) outside code.";
+    expect(normalizeLatexDelimiters(mixed)).toBe(
+      "```rust\nlet x = 1;\n```\nThen $y$ outside code.",
+    );
+  });
+
   test("leaves dollar-delimited math unchanged", () => {
     expect(normalizeLatexDelimiters("Inline $x$ remains.")).toBe(
       "Inline $x$ remains.",

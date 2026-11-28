@@ -18,8 +18,10 @@ import { useLinksFromLsp } from "../../hooks/useLinksFromLsp";
 import {
   maskIncompleteSpecialCodeFences,
   normalizeLatexDelimiters,
+  plainMarkdownParagraph,
 } from "./renderUtils";
 import { DialogImage } from "../DialogImage";
+import { useStreamingMarkdownBlocks } from "./streamingMarkdownBlocks";
 import { parseArtifactLink } from "../../utils/artifactLinks";
 import { ArtifactLinkCard, ArtifactLinkChip } from "./ArtifactLink";
 import {
@@ -165,6 +167,39 @@ const MarkdownLink: React.FC<
     />
   );
 };
+
+const MarkdownChunk = React.memo(function MarkdownChunk({
+  children,
+  components,
+  streamingTail,
+  interactiveParagraphs,
+}: Pick<
+  React.ComponentProps<typeof ReactMarkdown>,
+  "children" | "components"
+> & {
+  streamingTail: boolean;
+  interactiveParagraphs: boolean;
+}) {
+  const plain =
+    streamingTail && children ? plainMarkdownParagraph(children) : null;
+  if (plain !== null) {
+    return interactiveParagraphs ? (
+      <MaybeInteractiveElement>{plain}</MaybeInteractiveElement>
+    ) : (
+      <p>{plain}</p>
+    );
+  }
+  return (
+    <ReactMarkdown
+      remarkPlugins={REMARK_PLUGINS}
+      rehypePlugins={REHYPE_PLUGINS}
+      urlTransform={transformMarkdownUrl}
+      components={components}
+    >
+      {children}
+    </ReactMarkdown>
+  );
+});
 
 const _Markdown: React.FC<MarkdownProps> = ({
   children,
@@ -349,20 +384,52 @@ const _Markdown: React.FC<MarkdownProps> = ({
       ? maskIncompleteSpecialCodeFences(normalizedChildren)
       : normalizedChildren;
 
+  const source = renderedChildren ?? "";
+  // The allowlist can filter the ReactMarkdown class wrapper itself. Keep
+  // that API on the original rendering path rather than moving its wrapper.
+  const { completed, offset } = useStreamingMarkdownBlocks(
+    source,
+    !!isStreaming && !allowedElements,
+  );
+
+  if (allowedElements) {
+    return (
+      <>
+        {linkError && <span role="alert">{linkError}</span>}
+        <ReactMarkdown
+          className={classNames(styles.markdown, styles[`variant_${variant}`])}
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          urlTransform={transformMarkdownUrl}
+          allowedElements={allowedElements}
+          unwrapDisallowed={unwrapDisallowed}
+          components={components}
+        >
+          {source}
+        </ReactMarkdown>
+      </>
+    );
+  }
+
   return (
     <>
       {linkError && <span role="alert">{linkError}</span>}
-      <ReactMarkdown
+      <div
         className={classNames(styles.markdown, styles[`variant_${variant}`])}
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        urlTransform={transformMarkdownUrl}
-        allowedElements={allowedElements}
-        unwrapDisallowed={unwrapDisallowed}
-        components={components}
       >
-        {renderedChildren}
-      </ReactMarkdown>
+        {[...completed, source.slice(offset)].map((chunk, index) => (
+          <React.Fragment key={index}>
+            {index > 0 && "\n"}
+            <MarkdownChunk
+              components={components}
+              streamingTail={!!isStreaming && index === completed.length}
+              interactiveParagraphs={!!canHaveInteractiveElements && !inert}
+            >
+              {chunk}
+            </MarkdownChunk>
+          </React.Fragment>
+        ))}
+      </div>
     </>
   );
 };

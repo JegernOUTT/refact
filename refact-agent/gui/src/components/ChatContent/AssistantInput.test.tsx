@@ -69,6 +69,42 @@ describe("AssistantInput", () => {
     mermaidMock.detectType.mockReturnValue("flowchart-v2");
   });
 
+  test("copies the latest committed text without replacing the footer", async () => {
+    const view = render(
+      <AssistantInput message="Initial response" isStreaming />,
+    );
+    const writeText = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    try {
+      const copy = screen.getByRole("button", { name: "Copy message" });
+      view.rerender(
+        <AssistantInput
+          message="Initial response with the latest delta"
+          isStreaming
+        />,
+      );
+      expect(screen.getByRole("button", { name: "Copy message" })).toBe(copy);
+      await view.user.click(copy);
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(
+        "Initial response with the latest delta",
+      );
+      view.rerender(
+        <AssistantInput
+          message="Initial response with the latest delta"
+          usage={{
+            prompt_tokens: 321,
+            completion_tokens: 2,
+            total_tokens: 323,
+          }}
+        />,
+      );
+      expect(screen.getByTestId("message-footer")).toHaveTextContent("321");
+    } finally {
+      writeText.mockRestore();
+    }
+  });
+
   test("renders streaming message content as markdown immediately", () => {
     const { rerender } = render(
       <AssistantInput message="## Streaming title" isStreaming />,

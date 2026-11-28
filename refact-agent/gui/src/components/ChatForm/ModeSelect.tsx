@@ -14,7 +14,7 @@ import {
 import { DEFAULT_MODE } from "../../features/Chat/Thread/types";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
-import { selectMessagesById, useThreadId } from "../../features/Chat/Thread";
+import { selectHasMessagesById, useThreadId } from "../../features/Chat/Thread";
 import { push, selectCurrentPage } from "../../features/Pages/pagesSlice";
 import { Icon, Popover, Skeleton } from "../ui";
 import {
@@ -61,8 +61,8 @@ export const ModeSelect: React.FC<ModeSelectProps> = ({
   const dispatch = useAppDispatch();
   const { data, isLoading } = useGetChatModesQuery(undefined);
   const currentChatId = useThreadId();
-  const messages = useAppSelector((state) =>
-    selectMessagesById(state, currentChatId),
+  const hasMessages = useAppSelector((state) =>
+    selectHasMessagesById(state, currentChatId),
   );
   const currentPage = useAppSelector(selectCurrentPage);
 
@@ -88,7 +88,6 @@ export const ModeSelect: React.FC<ModeSelectProps> = ({
   const currentTitle = currentMode?.title ?? effectiveMode;
   const toolsCount = currentMode?.tools_count ?? 0;
 
-  const hasMessages = messages.length > 0;
   const isModeDisabled = disabled ?? false;
 
   const [isOpen, setIsOpen] = useState(false);

@@ -67,6 +67,16 @@ function isWheelHandledByNestedScroller(
   return false;
 }
 
+type ChatListSlots = { header?: React.ReactNode; footer?: React.ReactNode };
+
+function Header({ context }: { context: ChatListSlots }) {
+  return <>{context.header}</>;
+}
+
+function Footer({ context }: { context: ChatListSlots }) {
+  return <>{context.footer}</>;
+}
+
 export type VirtualizedChatListProps<T extends { key: string }> = {
   items: T[];
   renderItem: (item: T) => React.ReactNode;
@@ -555,13 +565,11 @@ export function VirtualizedChatList<T extends { key: string }>({
     return ListComponent;
   }, []);
 
-  const Header = useCallback(() => <>{header}</>, [header]);
-
-  const Footer = useCallback(() => <>{footer}</>, [footer]);
-
+  // Slot content changes without replacing the component types (and their state).
+  const slots = useMemo(() => ({ header, footer }), [header, footer]);
   const components = useMemo(
     () => ({ Header, Scroller, List, Footer }),
-    [Header, Scroller, List, Footer],
+    [Scroller, List],
   );
 
   const viewportPadding = isStreaming
@@ -625,12 +633,13 @@ export function VirtualizedChatList<T extends { key: string }>({
         data-testid="chat-virtualized-list-wrapper"
       >
         {hasMeasuredHeight && (
-          <Virtuoso
+          <Virtuoso<T, ChatListSlots>
             ref={virtuosoRef}
             data={items}
             computeItemKey={computeItemKey}
             itemContent={itemContent}
             components={components}
+            context={slots}
             itemsRendered={firstPaintDone ? undefined : handleItemsRendered}
             heightEstimates={heightEstimates}
             atBottomStateChange={handleAtBottomChange}

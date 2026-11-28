@@ -121,15 +121,20 @@ function useHighlightedLines(
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
       Promise.all(
         lines.map((line) =>
-          highlight(line.line, language, appearance === "dark"),
+          highlight(
+            line.line,
+            language,
+            appearance === "dark",
+            controller.signal,
+          ),
         ),
       )
         .then((results) => {
-          if (cancelled) return;
+          if (controller.signal.aborted) return;
           const next = lines.map((line) => ({
             text: line.line,
             html: escapeHtml(line.line),
@@ -145,12 +150,12 @@ function useHighlightedLines(
           setHighlightedLines(next);
         })
         .catch(() => {
-          if (!cancelled) setHighlightedLines(null);
+          if (!controller.signal.aborted) setHighlightedLines(null);
         });
     }, 300);
 
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [

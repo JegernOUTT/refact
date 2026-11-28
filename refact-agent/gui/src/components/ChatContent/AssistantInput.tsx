@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { Markdown } from "../Markdown";
 
 import { Box, Flex, Text } from "@radix-ui/themes";
@@ -149,11 +149,15 @@ const _AssistantInput: React.FC<ChatInputProps> = ({
     return null;
   }, [reasoningContent, thinkingBlocks]);
 
+  // Keep footer controls stable across text deltas, but copy the latest
+  // committed reply (never text from a speculative render).
+  const committedMessage = useRef(message);
+  useLayoutEffect(() => {
+    committedMessage.current = message;
+  }, [message]);
   const handleCopyMessage = useCallback(() => {
-    if (message) {
-      handleCopy(message);
-    }
-  }, [message, handleCopy]);
+    if (committedMessage.current) handleCopy(committedMessage.current);
+  }, [handleCopy]);
 
   const hasMessageContent = Boolean(message?.trim());
   const showReasoning = parts.reasoning && Boolean(combinedReasoning);

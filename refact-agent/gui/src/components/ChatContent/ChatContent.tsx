@@ -568,6 +568,17 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     revealProcessOutput(processId);
   }, []);
 
+  const virtuosoHeader = useMemo(
+    () => (
+      <Flex direction="column" gap="2">
+        <ContextRebuildBanner chatId={renderChatId} />
+        <ChatShield threadId={renderChatId} />
+        <PlanBanner threadId={renderChatId} />
+      </Flex>
+    ),
+    [renderChatId],
+  );
+
   const virtuosoFooter = useMemo(
     () => (
       <>
@@ -956,13 +967,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               estimateItemHeight={estimateDisplayItemHeight}
               initialScrollIndex={initialScrollIndex}
               footer={virtuosoFooter}
-              header={
-                <Flex direction="column" gap="2">
-                  <ContextRebuildBanner chatId={renderChatId} />
-                  <ChatShield threadId={renderChatId} />
-                  <PlanBanner threadId={renderChatId} />
-                </Flex>
-              }
+              header={virtuosoHeader}
               isStreaming={isStreaming}
             />
 

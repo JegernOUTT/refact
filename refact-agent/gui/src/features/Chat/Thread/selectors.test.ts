@@ -7,6 +7,7 @@ import {
   selectAutoCompressionCap,
   selectAutoCompressionCapById,
   selectSynthesizedPlanText,
+  selectPlanBannerState,
   selectMessagesById,
 } from "./selectors";
 
@@ -60,6 +61,43 @@ describe("auto compression cap selectors", () => {
 });
 
 describe("reconstructed plan selectors", () => {
+  it("keeps plan banner state stable across prose but updates on real plan edits", () => {
+    const stateWithMessages = (messages: ChatMessages) => {
+      const state = makeState();
+      const runtime = state.chat.threads["chat-1"];
+      if (!runtime) throw new Error("Missing test thread");
+      Object.assign(runtime.thread, { messages });
+      return state;
+    };
+    const plan = { role: "plan", content: "Plan", message_id: "p" } as const;
+    const note = {
+      role: "event",
+      content: "Plan note",
+      message_id: "n",
+      subkind: "plan_delta",
+      source: "test",
+      extra: {
+        event: { subkind: "plan_delta", source: "test", payload: { seq: 1 } },
+      },
+    } as const;
+    const assistant = {
+      role: "assistant",
+      content: "Writing",
+      message_id: "a",
+    } as const;
+    const readPlan = (messages: ChatMessages) =>
+      selectPlanBannerState(stateWithMessages(messages), "chat-1");
+    const before = readPlan([plan, note, assistant]);
+    expect(before.synthesizedText).toContain("Plan note");
+    expect(
+      readPlan([plan, note, { ...assistant, content: "Writing more" }]),
+    ).toBe(before);
+    expect(
+      readPlan([plan, { ...note, content: "Revised note" }, assistant])
+        .synthesizedText,
+    ).toContain("Revised note");
+  });
+
   it("uses only the latest report plan and suffix deltas while preserving the archive", () => {
     const messages: ChatMessages = [
       {

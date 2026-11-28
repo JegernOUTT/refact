@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "../../utils/test-utils";
 import { chatModesSnapshot, server } from "../../utils/mockServer";
 import { Toolbar, type Tab } from "./Toolbar";
-import { createChatWithId, switchToThread } from "../../features/Chat/Thread";
+import {
+  applyChatEvent,
+  createChatWithId,
+  switchToThread,
+} from "../../features/Chat/Thread";
 import { push } from "../../features/Pages/pagesSlice";
 import { openTask } from "../../features/Tasks";
 import {
@@ -200,6 +204,30 @@ describe("Dropdown navigation", () => {
 });
 
 describe("Toolbar pane-only workspace navigation", () => {
+  it("keeps a draft that gained a message after the toolbar mounted", async () => {
+    useToolbarHandlers();
+    const id = "chat-late-message";
+    const view = renderToolbar({ type: "chat", id });
+    act(() => {
+      view.store.dispatch(createChatWithId({ id, title: "Draft" }));
+      view.store.dispatch(
+        applyChatEvent({
+          type: "message_added",
+          chat_id: id,
+          seq: "1",
+          index: 0,
+          message: { role: "user", message_id: "m", content: "Keep this chat" },
+        }),
+      );
+    });
+    await view.user.click(screen.getByRole("button", { name: "New Chat" }));
+    const { chat } = view.store.getState();
+    expect(chat.current_thread_id).not.toBe(id);
+    expect(chat.threads[id]?.thread.messages[0]?.content).toBe(
+      "Keep this chat",
+    );
+  });
+
   it("leaves Home navigation exclusively to the activity rail", () => {
     useToolbarHandlers();
     renderToolbar({ type: "chat", id: "chat-1" });

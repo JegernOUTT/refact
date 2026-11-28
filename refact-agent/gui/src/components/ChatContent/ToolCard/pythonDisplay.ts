@@ -1125,11 +1125,11 @@ export function useCodeTokens(
   const key = `${appearance}:${code}`;
   useEffect(() => {
     if (!isReady || code.length > MAX_HIGHLIGHT_CHARS || !code.trim()) return;
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      highlight(code, "python", appearance === "dark")
+      highlight(code, "python", appearance === "dark", controller.signal)
         .then((result) => {
-          if (cancelled) return;
+          if (controller.signal.aborted) return;
           const htmlLines = extractCodeLines(result.html);
           const tokens = lines.map((line, index) => {
             const parsed = htmlLineTokens(htmlLines[index] ?? "");
@@ -1142,7 +1142,7 @@ export function useCodeTokens(
         .catch(() => undefined);
     }, HIGHLIGHT_DELAY_MS);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [appearance, code, highlight, isReady, key, lines]);

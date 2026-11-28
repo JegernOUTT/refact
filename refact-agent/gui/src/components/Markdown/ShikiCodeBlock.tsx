@@ -76,23 +76,23 @@ const _ShikiCodeBlock: React.FC<ShikiCodeBlockProps> = ({
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      highlight(textWithOutIndent, language, isDark)
+      highlight(textWithOutIndent, language, isDark, controller.signal)
         .then((result) => {
-          if (!cancelled) {
+          if (!controller.signal.aborted) {
             setHighlightedHtml(result.html);
           }
         })
         .catch(() => {
-          if (!cancelled) {
+          if (!controller.signal.aborted) {
             setHighlightedHtml(null);
           }
         });
     }, 300);
 
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [shouldHighlight, textWithOutIndent, language, isDark, highlight]);

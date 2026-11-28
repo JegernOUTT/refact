@@ -17,6 +17,8 @@ import {
 } from "lucide-react";
 import { skipToken } from "@reduxjs/toolkit/query";
 import { forwardRef, useCallback, useId } from "react";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../../app/store";
 
 import { Badge, Button, IconButton, Tooltip } from "../../../components/ui";
 import { RefactIcon } from "../../../images/RefactIcon";
@@ -26,7 +28,6 @@ import { useGetGitStatusQuery } from "../../../services/refact/gitRead";
 import {
   closeThread,
   selectActiveBackgroundAgents,
-  selectAllThreads,
   selectChatId,
   selectRuntimeById,
 } from "../../Chat/Thread";
@@ -121,19 +122,15 @@ const countDescriptionFor = (
   return `${count} active ${count === 1 ? "agent" : "agents"}`;
 };
 
+const useAppStore = useStore.withTypes<AppStore>();
+
 export function ActivityRail() {
   const railId = useId();
   const dispatch = useAppDispatch();
-  const page = useAppSelector(selectCurrentPage);
-  const allThreads = useAppSelector(selectAllThreads);
-  const currentChatId = useAppSelector(selectChatId);
-  const workspaceTabs = useAppSelector(selectTabs);
-  const workspaceGroups = useAppSelector(selectWorkspaceGroups);
-  const hasOpenFiles =
-    workspaceTabs.some(isFileSurface) ||
-    Object.values(workspaceGroups).some((group) =>
-      group ? collectTabIds(group.root).some(isFileSurface) : false,
-    );
+  const store = useAppStore();
+  const isHome = useAppSelector(
+    (state) => selectCurrentPage(state)?.name === "history",
+  );
   const host = useAppSelector(selectHost);
   const config = useAppSelector(selectConfig);
   const daemonUrl = daemonConsoleUrl(config, window.location.href);
@@ -163,7 +160,6 @@ export function ActivityRail() {
       ? focusedChatId
       : undefined,
   );
-  const homeChatId = useAppSelector(selectWorkspaceFocusedChatId);
   const contextRoots = useAppSelector(selectFocusedChatWorkspaceRoots);
   const availability = resolveWorkspaceDockAvailability(
     host,
@@ -194,9 +190,15 @@ export function ActivityRail() {
     isDockSectionAvailable(section, availability);
 
   const goHome = useCallback(() => {
-    if (page?.name === "chat") {
-      const chatId = homeChatId ?? currentChatId;
-      const currentThread = allThreads[chatId];
+    const state = store.getState();
+    if (selectCurrentPage(state)?.name === "chat") {
+      const chatId = selectWorkspaceFocusedChatId(state) ?? selectChatId(state);
+      const currentThread = selectRuntimeById(state, chatId);
+      const hasOpenFiles =
+        selectTabs(state).some(isFileSurface) ||
+        Object.values(selectWorkspaceGroups(state)).some((group) =>
+          group ? collectTabIds(group.root).some(isFileSurface) : false,
+        );
       if (
         currentThread &&
         currentThread.thread.messages.length === 0 &&
@@ -206,7 +208,7 @@ export function ActivityRail() {
       }
     }
     dispatch(popBackTo({ name: "history" }));
-  }, [page, homeChatId, currentChatId, allThreads, hasOpenFiles, dispatch]);
+  }, [dispatch, store]);
 
   const handleSelect = useCallback(
     (section: WorkspaceDockSection) => {
@@ -249,7 +251,7 @@ export function ActivityRail() {
         <Tooltip content="Home">
           <IconButton
             aria-label="Home"
-            aria-pressed={page?.name === "history"}
+            aria-pressed={isHome}
             className={styles.button}
             icon={HomeLogo}
             onClick={goHome}

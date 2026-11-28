@@ -21,6 +21,5 @@ export function ChatThreadProvider({
 
 export function useThreadId(): string {
   const contextId = useContext(ChatThreadContext);
-  const currentThreadId = useAppSelector(selectCurrentThreadId);
-  return contextId ?? currentThreadId;
+  return useAppSelector((state) => contextId ?? selectCurrentThreadId(state));
 }

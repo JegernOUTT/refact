@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   isCommitLink,
   isPostChatLink,
@@ -15,6 +15,7 @@ import {
   selectIntegrationById,
   selectIsStreamingById,
   selectIsWaitingById,
+  selectLastMessageById,
   selectMessagesById,
   selectModelById,
   selectThreadModeById,
@@ -30,19 +31,16 @@ import { setInformation } from "../features/Errors/informationSlice";
 import { debugIntegrations, debugRefact } from "../debugConfig";
 import { isAbsolutePath } from "../utils";
 
+function hasLastAssistantToolCalls(
+  message: ReturnType<typeof selectLastMessageById>,
+) {
+  return message?.role === "assistant" && Boolean(message.tool_calls?.length);
+}
+
 export function useGetLinksFromLsp() {
   const dispatch = useAppDispatch();
   const contextId = useThreadId();
 
-  const isStreaming = useAppSelector((state) =>
-    selectIsStreamingById(state, contextId),
-  );
-  const isWaiting = useAppSelector((state) =>
-    selectIsWaitingById(state, contextId),
-  );
-  const messages = useAppSelector((state) =>
-    selectMessagesById(state, contextId),
-  );
   const maybeIntegration = useAppSelector((state) =>
     selectIntegrationById(state, contextId),
   );
@@ -58,47 +56,32 @@ export function useGetLinksFromLsp() {
     useAppSelector((state) => selectModelById(state, contextId)) ||
     caps.data?.chat_default_model;
 
-  const unCalledTools = React.useMemo(() => {
-    if (messages.length === 0) return false;
-    const last = messages[messages.length - 1];
-    //TODO: handle multiple tool calls in last assistant message
-    if (last.role !== "assistant") return false;
-    const maybeTools = last.tool_calls;
-    if (maybeTools && maybeTools.length > 0) return true;
-    return false;
-  }, [messages]);
-
-  const skipLinksRequest = useMemo(() => {
-    const lastMessageIsUserMessage =
-      messages.length > 0 && isUserMessage(messages[messages.length - 1]);
-    if (!model) return true;
-    if (!caps.data) return true;
-    return (
+  // The request needs the exact transcript once eligible, but while busy it
+  // cannot run. Return a stable null instead of subscribing to streaming text.
+  const messages = useAppSelector((state) => {
+    if (
+      !model ||
+      !caps.data ||
       !areFollowUpsEnabled ||
-      isStreaming ||
-      isWaiting ||
-      unCalledTools ||
-      lastMessageIsUserMessage
-    );
-  }, [
-    caps.data,
-    areFollowUpsEnabled,
-    isStreaming,
-    isWaiting,
-    messages,
-    model,
-    unCalledTools,
-  ]);
+      selectIsStreamingById(state, contextId) ||
+      selectIsWaitingById(state, contextId)
+    )
+      return null;
+    const last = selectLastMessageById(state, contextId);
+    if (hasLastAssistantToolCalls(last) || (last && isUserMessage(last)))
+      return null;
+    return selectMessagesById(state, contextId);
+  });
 
   const linksResult = linksApi.useGetLinksForChatQuery(
     {
       chat_id: contextId,
-      messages,
+      messages: messages ?? [],
       model: model ?? "",
       mode: threadMode ?? DEFAULT_MODE,
       current_config_file: maybeIntegration?.path,
     },
-    { skip: skipLinksRequest },
+    { skip: messages === null },
   );
 
   useEffect(() => {
@@ -129,22 +112,15 @@ export function useLinksFromLsp() {
   const isWaiting = useAppSelector((state) =>
     selectIsWaitingById(state, contextId),
   );
-  const messages = useAppSelector((state) =>
-    selectMessagesById(state, contextId),
+  const unCalledTools = useAppSelector(
+    (state) =>
+      !isStreaming &&
+      !isWaiting &&
+      hasLastAssistantToolCalls(selectLastMessageById(state, contextId)),
   );
   const maybeIntegration = useAppSelector((state) =>
     selectIntegrationById(state, contextId),
   );
-
-  const unCalledTools = React.useMemo(() => {
-    if (messages.length === 0) return false;
-    const last = messages[messages.length - 1];
-    //TODO: handle multiple tool calls in last assistant message
-    if (last.role !== "assistant") return false;
-    const maybeTools = last.tool_calls;
-    if (maybeTools && maybeTools.length > 0) return true;
-    return false;
-  }, [messages]);
 
   // TODO: think of how to avoid batching and this useless state
   const [pendingIntegrationGoto, setPendingIntegrationGoto] = useState<

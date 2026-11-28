@@ -1,12 +1,14 @@
 import { Dropdown, DropdownNavigationOptions } from "./Dropdown";
 import classNames from "classnames";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../app/store";
 
 import { newChatAction } from "../../events";
 import {
   clearThreadPauseReasons,
   closeThread,
-  selectAllThreads,
+  selectRuntimeById,
   selectChatId,
   setThreadConfirmationStatus,
   switchToThread,
@@ -21,7 +23,6 @@ import {
 import { collectTabIds } from "../../features/ChatPanes/panesTree";
 import { isFileSurface } from "../../features/Workspace/surfaceKey";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
-import { useAppSelector } from "../../hooks/useAppSelector";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import { useCreateTaskMutation } from "../../services/refact/tasks";
 import { EngineStatusChip } from "../ConnectionStatus";
@@ -57,6 +58,8 @@ export type Tab = DashboardTab | ChatTab | TaskTab | BuddyTab;
 export type ToolbarProps = {
   activeTab: Tab;
 };
+
+const useAppStore = useStore.withTypes<AppStore>();
 
 export const Toolbar = ({ activeTab }: ToolbarProps) => {
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -115,23 +118,9 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
     };
   }, []);
   const dispatch = useAppDispatch();
-  const allThreads = useAppSelector(selectAllThreads);
-  const currentChatId = useAppSelector(selectChatId);
-  const focusedWorkspaceChatId = useAppSelector(selectWorkspaceFocusedChatId);
-  const workspaceTabs = useAppSelector(selectTabs);
-  const workspaceGroups = useAppSelector(selectWorkspaceGroups);
-  const hasOpenFiles =
-    workspaceTabs.some(isFileSurface) ||
-    Object.values(workspaceGroups).some((group) =>
-      group ? collectTabIds(group.root).some(isFileSurface) : false,
-    );
+  const store = useAppStore();
   const { openSettings } = useEventsBusForIDE();
-  const toolbarChatId =
-    activeTab.type === "chat"
-      ? activeTab.id
-      : focusedWorkspaceChatId ?? currentChatId;
-  const shouldCleanToolbarChat =
-    activeTab.type === "chat" || focusedWorkspaceChatId !== null;
+  const activeChatId = activeTab.type === "chat" ? activeTab.id : null;
   const [createTask] = useCreateTaskMutation();
 
   const handleNavigation = useCallback(
@@ -160,17 +149,22 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
 
   const onCreateNewChat = useCallback(
     (mode?: string) => {
-      const currentThread = shouldCleanToolbarChat
-        ? (allThreads[toolbarChatId] as
-            | { thread: { messages: unknown[] } }
-            | undefined)
-        : undefined;
+      // These values matter only when creating a chat. Read them at click time
+      // instead of subscribing the toolbar to every streamed message.
+      const state = store.getState();
+      const currentChatId = selectChatId(state);
+      const targetChatId = activeChatId ?? selectWorkspaceFocusedChatId(state);
+      const toolbarChatId = targetChatId ?? currentChatId;
+      const currentThread =
+        targetChatId === null
+          ? undefined
+          : selectRuntimeById(state, toolbarChatId);
 
       if (currentThread && toolbarChatId !== currentChatId) {
         dispatch(switchToThread({ id: toolbarChatId, openTab: false }));
       }
 
-      if (shouldCleanToolbarChat) {
+      if (targetChatId !== null) {
         dispatch(clearThreadPauseReasons({ id: toolbarChatId }));
         dispatch(
           setThreadConfirmationStatus({
@@ -184,7 +178,10 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       if (
         currentThread &&
         currentThread.thread.messages.length === 0 &&
-        !hasOpenFiles
+        !selectTabs(state).some(isFileSurface) &&
+        !Object.values(selectWorkspaceGroups(state)).some((group) =>
+          group ? collectTabIds(group.root).some(isFileSurface) : false,
+        )
       ) {
         dispatch(closeThread({ id: toolbarChatId }));
       }
@@ -192,15 +189,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
       dispatch(newChatAction(mode ? { mode } : undefined));
       handleNavigation("chat");
     },
-    [
-      allThreads,
-      currentChatId,
-      shouldCleanToolbarChat,
-      toolbarChatId,
-      dispatch,
-      handleNavigation,
-      hasOpenFiles,
-    ],
+    [activeChatId, dispatch, handleNavigation, store],
   );
 
   const onCreateNewTask = useCallback(() => {

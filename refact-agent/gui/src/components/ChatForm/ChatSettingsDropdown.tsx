@@ -18,7 +18,7 @@ import { useGetCapsQuery } from "../../hooks/useGetCapsQuery";
 import type { CapCost } from "../../services/refact/caps";
 import {
   selectModelById,
-  selectMessagesById,
+  selectHasMessagesById,
   selectIsStreamingById,
   selectIsWaitingById,
   selectThreadBoostReasoningById,
@@ -177,7 +177,9 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     selectIsWaitingById(state, chatId),
   );
   const threadModel = useAppSelector((state) => selectModelById(state, chatId));
-  const messages = useAppSelector((state) => selectMessagesById(state, chatId));
+  const isStartedChat = useAppSelector((state) =>
+    selectHasMessagesById(state, chatId),
+  );
   const isBoostReasoningEnabled = useAppSelector((state) =>
     selectThreadBoostReasoningById(state, chatId),
   );
@@ -347,8 +349,6 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     ),
     maxCompressionTokens,
   );
-
-  const isStartedChat = messages.length > 0;
 
   useEffect(() => {
     setLocalThinkingBudget(null);

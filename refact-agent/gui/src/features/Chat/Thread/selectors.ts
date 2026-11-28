@@ -606,6 +606,23 @@ export const selectPrivacyFilesById = createSelector(
     }
     return files;
   },
+  {
+    memoizeOptions: {
+      resultEqualityCheck: (
+        left: PrivacyFileRecord[],
+        right: PrivacyFileRecord[],
+      ) =>
+        left.length === right.length &&
+        left.every((file, index) => {
+          const other = right[index];
+          return (
+            file.path === other.path &&
+            file.zone === other.zone &&
+            file.attribution === other.attribution
+          );
+        }),
+    },
+  },
 );
 
 export type PrivacyStepContext = {
@@ -681,6 +698,15 @@ export const selectMessagesCountById = createSelector(
 export const selectHasMessagesById = createSelector(
   [selectMessagesById],
   (messages) => messages.length > 0,
+);
+
+export const selectUserMessageCountById = createSelector(
+  [selectMessagesById],
+  (messages) =>
+    messages.reduce(
+      (count, message) => count + (isUserMessage(message) ? 1 : 0),
+      0,
+    ),
 );
 
 export const selectLastMessageById = createSelector(
@@ -796,7 +822,7 @@ function collectPlanDeltaEvents(messages: ChatMessages): EventMessage[] {
     const metadata = getEventMetadata(message);
     if (!metadata || metadata.subkind !== "plan_delta") continue;
     if (!deltas) deltas = [];
-    deltas.push(normalizeEventMessageMetadata(message));
+    deltas.push(message);
   }
   return deltas ?? EMPTY_EVENT_MESSAGES;
 }
@@ -825,9 +851,18 @@ export const selectCurrentPlan = (
   threadId: string,
 ): PlanMessage | undefined => selectBasePlanMessages(state, threadId)[0];
 
-export const selectPlanDeltaEvents = createSelector(
+const selectRawPlanDeltaEvents = createSelector(
   [selectActiveContextMessagesById],
-  (messages): EventMessage[] => collectPlanDeltaEvents(messages),
+  collectPlanDeltaEvents,
+  { memoizeOptions: { resultEqualityCheck: sameRefArray } },
+);
+
+export const selectPlanDeltaEvents = createSelector(
+  [selectRawPlanDeltaEvents],
+  (deltas) =>
+    deltas.length === 0
+      ? EMPTY_EVENT_MESSAGES
+      : deltas.map(normalizeEventMessageMetadata),
 );
 
 export const selectSynthesizedPlanText = (

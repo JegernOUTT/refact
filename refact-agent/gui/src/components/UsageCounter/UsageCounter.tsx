@@ -11,7 +11,8 @@ import {
   kit,
 } from "../ComposerKit";
 import classNames from "classnames";
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
+import { shallowEqual } from "react-redux";
 
 import {
   calculateUsageInputTokens,
@@ -26,6 +27,7 @@ import {
   selectThreadCurrentMessageTokensById,
   selectThreadImagesById,
   selectEffectiveMaxContextTokensById,
+  selectThreadTotalUsageById,
   useThreadId,
 } from "../../features/Chat/Thread";
 import { TokensMapContent } from "./TokensMapContent";
@@ -163,31 +165,59 @@ function contextTone(percentage: number): "warning" | "danger" | undefined {
   return undefined;
 }
 
-const ContextSummary: React.FC<{
-  currentSessionTokens: number;
-  maxContextTokens: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  totalUsd?: number;
-  usdPrompt?: number;
-  usdGenerated?: number;
-  usdCacheRead?: number;
-  usdCacheCreation?: number;
-}> = ({
+// Radix mounts the active panel on demand. Closed popovers and the
+// summary tab do not subscribe to the transcript for the token breakdown.
+function TokenBreakdown() {
+  const tokenMap = useTokenMap();
+  return <TokensMapContent tokenMap={tokenMap} />;
+}
+
+function ContextSummary({
   currentSessionTokens,
   maxContextTokens,
-  inputTokens,
-  outputTokens,
-  cacheReadTokens = 0,
-  cacheCreationTokens = 0,
-  totalUsd,
-  usdPrompt,
-  usdGenerated,
-  usdCacheRead,
-  usdCacheCreation,
-}) => {
+}: {
+  currentSessionTokens: number;
+  maxContextTokens: number;
+}) {
+  const chatId = useThreadId();
+  const { usageInput, usageOutput, usageCacheRead, usageCacheCreation } =
+    useAppSelector((state) => {
+      const usage = selectThreadTotalUsageById(state, chatId);
+      return {
+        usageInput: calculateUsageInputTokens({
+          usage,
+          keys: [
+            "prompt_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+          ],
+        }),
+        usageOutput: usage?.completion_tokens ?? 0,
+        usageCacheRead: getCacheReadTokens(usage),
+        usageCacheCreation: getCacheCreationTokens(usage),
+      };
+    }, shallowEqual);
+  const meteringTokens = useTotalTokenMeteringForChat();
+  const usdCost = useTotalUsdForChat();
+  const inputTokens = meteringTokens
+    ? meteringTokens.metering_prompt_tokens_n +
+      meteringTokens.metering_cache_creation_tokens_n +
+      meteringTokens.metering_cache_read_tokens_n
+    : usageInput;
+  const outputTokens =
+    meteringTokens?.metering_generated_tokens_n ?? usageOutput;
+  const cacheReadTokens =
+    meteringTokens?.metering_cache_read_tokens_n ?? usageCacheRead;
+  const cacheCreationTokens =
+    meteringTokens?.metering_cache_creation_tokens_n ?? usageCacheCreation;
+  const totalUsd = usdCost?.total_usd;
+  const {
+    prompt_usd: usdPrompt,
+    generated_usd: usdGenerated,
+    cache_read_usd: usdCacheRead,
+    cache_creation_usd: usdCacheCreation,
+  } = usdCost ?? {};
+
   const usdRows = [
     ["Prompt", usdPrompt],
     ["Completion", usdGenerated],
@@ -246,23 +276,13 @@ const ContextSummary: React.FC<{
       ) : null}
     </>
   );
-};
+}
 
 const DefaultHoverTriggerContent: React.FC<{
   currentSessionTokens: number;
   maxContextTokens: number;
-  totalUsd?: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  usdPrompt?: number;
-  usdGenerated?: number;
-  usdCacheRead?: number;
-  usdCacheCreation?: number;
-  tokenMap?: import("../../services/refact/chat").TokenMap | null;
   onHoldChange?: (held: boolean) => void;
-}> = ({ tokenMap, onHoldChange, ...summary }) => {
+}> = ({ onHoldChange, ...summary }) => {
   const [tab, setTab] = useState("summary");
   const hover = useHoverPopover(onHoldChange);
   const { currentSessionTokens, maxContextTokens } = summary;
@@ -318,7 +338,7 @@ const DefaultHoverTriggerContent: React.FC<{
               {
                 value: "map",
                 label: "Breakdown",
-                content: <TokensMapContent tokenMap={tokenMap} />,
+                content: <TokenBreakdown />,
               },
             ]}
           />
@@ -328,90 +348,21 @@ const DefaultHoverTriggerContent: React.FC<{
   );
 };
 
-export const UsageCounter: React.FC<UsageCounterProps> = ({
+export const UsageCounter = React.memo(function UsageCounter({
   isInline = false,
   isMessageEmpty,
   onHoldChange,
-}) => {
+}: UsageCounterProps) {
   const [open, setOpen] = useState(false);
   const chatId = useThreadId();
-  const maybeAttachedImages = useAppSelector((state) =>
-    selectThreadImagesById(state, chatId),
-  );
-  const { totalThreadUsage, isOverflown, isWarning, currentSessionTokens } =
+  const { isOverflown, isWarning, currentSessionTokens, maxContextTokens } =
     useUsageCounter();
-  const currentMessageTokens = useAppSelector((state) =>
-    selectThreadCurrentMessageTokensById(state, chatId),
-  );
-  const meteringTokens = useTotalTokenMeteringForChat();
-  const usdCost = useTotalUsdForChat();
-  const tokenMap = useTokenMap();
-
-  const messageTokens = useMemo(() => {
-    if (isMessageEmpty && maybeAttachedImages.length === 0) return 0;
-    if (!currentMessageTokens) return 0;
-    return currentMessageTokens;
-  }, [currentMessageTokens, maybeAttachedImages, isMessageEmpty]);
-
-  const inputMeteringTokens = useMemo(() => {
-    if (meteringTokens === null) return null;
-    return (
-      meteringTokens.metering_cache_creation_tokens_n +
-      meteringTokens.metering_cache_read_tokens_n +
-      meteringTokens.metering_prompt_tokens_n
-    );
-  }, [meteringTokens]);
-
-  const outputMeteringTokens = useMemo(() => {
-    if (meteringTokens === null) return null;
-    return meteringTokens.metering_generated_tokens_n;
-  }, [meteringTokens]);
-
-  const inputUsageTokens = calculateUsageInputTokens({
-    usage: totalThreadUsage,
-    keys: [
-      "prompt_tokens",
-      "cache_creation_input_tokens",
-      "cache_read_input_tokens",
-    ],
+  const messageTokens = useAppSelector((state) => {
+    if (!isInline) return 0;
+    if (isMessageEmpty && selectThreadImagesById(state, chatId).length === 0)
+      return 0;
+    return selectThreadCurrentMessageTokensById(state, chatId) ?? 0;
   });
-  const outputUsageTokens = calculateUsageInputTokens({
-    usage: totalThreadUsage,
-    keys: ["completion_tokens"],
-  });
-
-  const inputTokens = useMemo(() => {
-    return inputMeteringTokens ?? inputUsageTokens;
-  }, [inputMeteringTokens, inputUsageTokens]);
-  const outputTokens = useMemo(() => {
-    return outputMeteringTokens ?? outputUsageTokens;
-  }, [outputMeteringTokens, outputUsageTokens]);
-
-  const cacheReadTokens = useMemo(() => {
-    const meteringValue = meteringTokens?.metering_cache_read_tokens_n;
-    if (typeof meteringValue === "number") {
-      return meteringValue;
-    }
-    return getCacheReadTokens(totalThreadUsage);
-  }, [meteringTokens, totalThreadUsage]);
-
-  const cacheCreationTokens = useMemo(() => {
-    const meteringValue = meteringTokens?.metering_cache_creation_tokens_n;
-    if (typeof meteringValue === "number") {
-      return meteringValue;
-    }
-    return getCacheCreationTokens(totalThreadUsage);
-  }, [meteringTokens, totalThreadUsage]);
-
-  const maxContextTokens =
-    useAppSelector((state) =>
-      selectEffectiveMaxContextTokensById(state, chatId),
-    ) ?? 0;
-
-  const shouldUsageBeHidden = useMemo(() => {
-    if (isInline) return false;
-    return false;
-  }, [isInline]);
 
   useEffectOnce(() => {
     const handleScroll = (event: WheelEvent) => {
@@ -428,8 +379,6 @@ export const UsageCounter: React.FC<UsageCounterProps> = ({
       window.removeEventListener("wheel", handleScroll);
     };
   });
-
-  if (shouldUsageBeHidden) return null;
 
   // For non-inline (panel) usage, render borderless with individual hovercards
   if (!isInline) {
@@ -448,16 +397,6 @@ export const UsageCounter: React.FC<UsageCounterProps> = ({
         <DefaultHoverTriggerContent
           currentSessionTokens={currentSessionTokens}
           maxContextTokens={maxContextTokens}
-          totalUsd={usdCost?.total_usd}
-          inputTokens={inputTokens}
-          outputTokens={outputTokens}
-          cacheReadTokens={cacheReadTokens}
-          cacheCreationTokens={cacheCreationTokens}
-          usdPrompt={usdCost?.prompt_usd}
-          usdGenerated={usdCost?.generated_usd}
-          usdCacheRead={usdCost?.cache_read_usd}
-          usdCacheCreation={usdCost?.cache_creation_usd}
-          tokenMap={tokenMap}
           onHoldChange={onHoldChange}
         />
       </Flex>
@@ -494,4 +433,4 @@ export const UsageCounter: React.FC<UsageCounterProps> = ({
       </ScrollArea>
     </HoverCard.Root>
   );
-};
+});

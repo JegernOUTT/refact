@@ -49,14 +49,14 @@ const UsdDisplay: React.FC<{ label: string; value: number | undefined }> = ({
   </Flex>
 );
 
-export const MessageFooter: React.FC<MessageFooterProps> = ({
+export const MessageFooter = React.memo(function MessageFooter({
   messageId,
   onCopy,
   onBranch,
   onDelete,
   usage,
   overlay = false,
-}) => {
+}: MessageFooterProps) {
   const contentRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
@@ -280,7 +280,7 @@ export const MessageFooter: React.FC<MessageFooterProps> = ({
       </div>
     </div>
   );
-};
+});
 
 export const MessageWrapper: React.FC<{ children: React.ReactNode }> = ({
   children,

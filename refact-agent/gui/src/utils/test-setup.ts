@@ -14,12 +14,13 @@ type VirtuosoMockProps = {
   itemsRendered?: (
     items: { index: number; data: unknown; offset: number; size: number }[],
   ) => void;
+  context?: unknown;
   components?: {
-    Header?: React.ComponentType;
+    Header?: React.ComponentType<{ context: unknown }>;
     Scroller?: React.ComponentType<React.HTMLAttributes<HTMLDivElement>>;
     List?: React.ComponentType<React.HTMLAttributes<HTMLDivElement>>;
     Item?: React.ComponentType<React.HTMLAttributes<HTMLDivElement>>;
-    Footer?: React.ComponentType;
+    Footer?: React.ComponentType<{ context: unknown }>;
   };
 };
 
@@ -30,7 +31,10 @@ vi.mock("react-virtuoso", async () => {
 
   return {
     Virtuoso: ReactModule.forwardRef<HTMLDivElement, VirtuosoMockProps>(
-      ({ data, itemContent, components, itemsRendered, ...props }, _ref) => {
+      (
+        { data, itemContent, components, itemsRendered, context, ...props },
+        _ref,
+      ) => {
         ReactModule.useEffect(() => {
           if (!itemsRendered || !data || data.length === 0) return;
           if ((globalThis as Record<string, unknown>).__VIRTUOSO_DEFER_PAINT__)
@@ -51,7 +55,7 @@ vi.mock("react-virtuoso", async () => {
         calls.push({ ...props, itemsRendered });
         (globalThis as Record<string, unknown>).__VIRTUOSO_CALLS__ = calls;
         const header = components?.Header
-          ? ReactModule.createElement(components.Header)
+          ? ReactModule.createElement(components.Header, { context })
           : null;
         const list = ReactModule.createElement(
           components?.List ?? "div",
@@ -59,7 +63,7 @@ vi.mock("react-virtuoso", async () => {
           header,
           ...(data ?? []).map((item, i) => itemContent(i, item)),
           components?.Footer
-            ? ReactModule.createElement(components.Footer)
+            ? ReactModule.createElement(components.Footer, { context })
             : null,
         );
 

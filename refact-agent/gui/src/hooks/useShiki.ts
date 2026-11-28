@@ -1,238 +1,113 @@
-import { useEffect, useState, useCallback } from "react";
-import {
-  createHighlighter,
-  type Highlighter,
-  type BundledLanguage,
-  type BundledTheme,
-} from "shiki";
+import { bundledLanguages } from "shiki/langs";
+import type { BundledLanguage } from "shiki";
+import ShikiWorker from "./shiki.worker?worker&inline";
+import type {
+  HighlightResponse,
+  ShikiHighlightResult,
+} from "./shikiWorkerProtocol";
 
-let highlighterInstance: Highlighter | null = null;
-let highlighterPromise: Promise<Highlighter> | null = null;
+// The worker is inline so the same library works from the standalone app and
+// IDE webviews. Fetch grammars lazily from the host's regular asset origin.
+let worker: Worker | undefined;
+let disabled = false;
+let nextId = 0;
+let queue: Promise<unknown> = Promise.resolve();
+const registered = new Set<string>();
 
-// Serialization queue: ensures only one codeToHtml() WASM call runs at a time.
-// Prevents burst of concurrent WASM tokenizer invocations when switching chats
-// or mounting many code blocks simultaneously (can cause SIGSEGV/SIGILL).
-let highlightQueue = Promise.resolve();
-
-function yieldToMain(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function enqueueHighlight<T>(fn: () => T): Promise<T> {
-  const task = highlightQueue.then(
-    () => yieldToMain().then(fn),
-    () => yieldToMain().then(fn),
-  );
-  // eslint-disable-next-line @typescript-eslint/no-empty-function
-  const noop = () => {};
-  highlightQueue = task.then(noop, noop);
-  return task;
-}
-
-const INITIAL_LANGUAGES: BundledLanguage[] = [
-  "javascript",
-  "typescript",
-  "python",
-  "rust",
-  "go",
-  "java",
-  "c",
-  "cpp",
-  "csharp",
-  "html",
-  "css",
-  "json",
-  "yaml",
-  "markdown",
-  "bash",
-  "shell",
-  "sql",
-  "dockerfile",
-  "tsx",
-  "jsx",
-];
-
-const LIGHT_THEME: BundledTheme = "github-light";
-const DARK_THEME: BundledTheme = "github-dark";
-
-async function getHighlighter(): Promise<Highlighter> {
-  if (highlighterInstance) {
-    return highlighterInstance;
-  }
-
-  if (highlighterPromise) {
-    return highlighterPromise;
-  }
-
-  highlighterPromise = createHighlighter({
-    themes: [LIGHT_THEME, DARK_THEME],
-    langs: INITIAL_LANGUAGES,
-  })
-    .then((h: Highlighter) => {
-      highlighterInstance = h;
-      return h;
-    })
-    .catch((err: unknown) => {
-      highlighterPromise = null;
-      throw err;
-    });
-
-  return highlighterPromise;
-}
-
-const LANGUAGE_ALIASES: Record<string, string> = {
-  js: "javascript",
-  ts: "typescript",
-  py: "python",
-  rb: "ruby",
+const aliases: Readonly<Record<string, string>> = {
   sh: "bash",
   zsh: "bash",
-  yml: "yaml",
-  md: "markdown",
-  rs: "rust",
-  cs: "csharp",
   "c++": "cpp",
   "c#": "csharp",
-  plaintext: "plaintext",
-  plain: "plaintext",
-  text: "plaintext",
 };
 
-function normalizeLanguage(lang: string): string {
-  const lower = lang.toLowerCase();
-  const alias = LANGUAGE_ALIASES[lower] as string | undefined;
-  return alias ?? lower;
+function stopWorker() {
+  worker?.terminate();
+  worker = undefined;
+  disabled = true;
 }
 
-export type ShikiHighlightResult = {
-  html: string;
-  language: string;
-};
+async function runHighlight(
+  code: string,
+  language: string,
+  isDark: boolean,
+  signal?: AbortSignal,
+): Promise<ShikiHighlightResult> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  if (disabled || typeof Worker !== "function")
+    throw new Error("Code highlighting worker unavailable");
+
+  const lower = language.toLowerCase();
+  const candidate = Object.prototype.hasOwnProperty.call(aliases, lower)
+    ? aliases[lower]
+    : lower;
+  const hasGrammar = Object.prototype.hasOwnProperty.call(
+    bundledLanguages,
+    candidate,
+  );
+  const lang = hasGrammar ? candidate : "plaintext";
+  const grammar =
+    hasGrammar && !registered.has(lang)
+      ? await bundledLanguages[lang as BundledLanguage]().then(
+          (module) => module.default,
+        )
+      : undefined;
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+
+  try {
+    worker ??= new ShikiWorker();
+  } catch (error) {
+    stopWorker();
+    throw error;
+  }
+  const current = worker;
+  const id = ++nextId;
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      clearTimeout(timer);
+      current.removeEventListener("message", onMessage);
+      current.removeEventListener("messageerror", onError);
+      current.removeEventListener("error", onError);
+    };
+    const onMessage = ({ data }: MessageEvent<HighlightResponse>) => {
+      if (data.id !== id) return;
+      finish();
+      if ("error" in data) reject(new Error(data.error));
+      else {
+        if (hasGrammar) registered.add(lang);
+        resolve(data.result);
+      }
+    };
+    const onError = () => {
+      finish();
+      stopWorker();
+      reject(new Error("Code highlighting worker failed"));
+    };
+    const timer = setTimeout(onError, 15_000);
+    current.addEventListener("message", onMessage);
+    current.addEventListener("error", onError);
+    current.addEventListener("messageerror", onError);
+    try {
+      current.postMessage({ id, code, language: lang, grammar, isDark });
+    } catch {
+      onError();
+    }
+  });
+}
+
+function highlight(
+  code: string,
+  language: string,
+  isDark: boolean,
+  signal?: AbortSignal,
+) {
+  // Keep just one request in flight. Work that has gone offscreen can be
+  // cancelled before its grammar is loaded or it is posted to the worker.
+  const result = queue.then(() => runHighlight(code, language, isDark, signal));
+  queue = result.catch(() => undefined);
+  return result;
+}
 
 export function useShiki() {
-  const [highlighter, setHighlighter] = useState<Highlighter | null>(
-    highlighterInstance,
-  );
-  const [isLoading, setIsLoading] = useState(!highlighterInstance);
-  const [error, setError] = useState<Error | null>(null);
-
-  useEffect(() => {
-    if (highlighterInstance) {
-      setHighlighter(highlighterInstance);
-      setIsLoading(false);
-      return;
-    }
-
-    let mounted = true;
-
-    void getHighlighter()
-      .then((h: Highlighter) => {
-        if (mounted) {
-          setHighlighter(h);
-          setIsLoading(false);
-        }
-      })
-      .catch((err: unknown) => {
-        if (mounted) {
-          setError(err instanceof Error ? err : new Error(String(err)));
-          setIsLoading(false);
-        }
-      });
-
-    return () => {
-      mounted = false;
-    };
-  }, []);
-
-  const highlight = useCallback(
-    async (
-      code: string,
-      language: string,
-      isDark: boolean,
-    ): Promise<ShikiHighlightResult> => {
-      const h = highlighter ?? (await getHighlighter());
-      const normalizedLang = normalizeLanguage(language);
-      const theme = isDark ? DARK_THEME : LIGHT_THEME;
-
-      const loadedLangs = (
-        h as unknown as { getLoadedLanguages(): BundledLanguage[] }
-      ).getLoadedLanguages();
-      let finalLang = normalizedLang;
-
-      if (!loadedLangs.includes(normalizedLang as BundledLanguage)) {
-        try {
-          await (
-            h as unknown as {
-              loadLanguage(lang: BundledLanguage): Promise<void>;
-            }
-          ).loadLanguage(normalizedLang as BundledLanguage);
-        } catch {
-          finalLang = "plaintext";
-        }
-      }
-
-      const html = await enqueueHighlight(() =>
-        (
-          h as unknown as {
-            codeToHtml(
-              code: string,
-              options: { lang: string; theme: BundledTheme },
-            ): string;
-          }
-        ).codeToHtml(code, {
-          lang: finalLang,
-          theme,
-        }),
-      );
-
-      return { html, language: finalLang };
-    },
-    [highlighter],
-  );
-
-  const highlightSync = useCallback(
-    (
-      code: string,
-      language: string,
-      isDark: boolean,
-    ): ShikiHighlightResult | null => {
-      if (!highlighter) return null;
-
-      const normalizedLang = normalizeLanguage(language);
-      const theme = isDark ? DARK_THEME : LIGHT_THEME;
-      const loadedLangs = (
-        highlighter as unknown as { getLoadedLanguages(): BundledLanguage[] }
-      ).getLoadedLanguages();
-
-      const finalLang = loadedLangs.includes(normalizedLang as BundledLanguage)
-        ? normalizedLang
-        : "plaintext";
-
-      const html = (
-        highlighter as unknown as {
-          codeToHtml(
-            code: string,
-            options: { lang: string; theme: BundledTheme },
-          ): string;
-        }
-      ).codeToHtml(code, {
-        lang: finalLang,
-        theme,
-      });
-
-      return { html, language: finalLang };
-    },
-    [highlighter],
-  );
-
-  return {
-    highlighter,
-    isLoading,
-    error,
-    highlight,
-    highlightSync,
-    isReady: !!highlighter && !isLoading,
-  };
+  return { highlight, isReady: typeof Worker === "function" && !disabled };
 }
-
-export { LIGHT_THEME, DARK_THEME };

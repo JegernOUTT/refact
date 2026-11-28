@@ -108,7 +108,7 @@ import {
 import type { TurnProgressStage } from "../../services/refact/chatSubscription";
 import { useReportErrorMutation } from "../../services/refact/buddy";
 
-import { useUsageCounter } from "../UsageCounter/useUsageCounter";
+import { useContextPressure } from "../UsageCounter/useUsageCounter";
 import { ChatInputTopControls } from "./ChatInputTopControls";
 import { InterruptionBanner } from "./InterruptionBanner";
 import { ReviewReadinessBanner } from "./ReviewReadinessBanner";
@@ -266,7 +266,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   }, []);
   const editorRef = React.useRef<HTMLDivElement>(null);
   const isOnline = useIsOnline();
-  const { isContextFull, isWarning } = useUsageCounter();
+  const { isContextFull, isWarning } = useContextPressure();
   const hasMessages = useAppSelector((state) =>
     selectHasMessagesById(state, chatId),
   );
