@@ -72,7 +72,7 @@ export function useEventBusForApp() {
           );
         } else {
           dispatch(
-            payload?.integration || payload?.is_task_chat
+            Boolean(payload?.integration) || payload?.is_task_chat
               ? newChatAction(payload)
               : newOrdinaryChat({
                   mode: payload?.mode,

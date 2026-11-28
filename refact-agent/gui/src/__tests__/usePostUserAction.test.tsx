@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
-import { act, cleanup, waitFor } from "@testing-library/react";
+import { cleanup, waitFor } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 import { newChatAction } from "../features/Chat/Thread/actions";
 import { selectCurrentRuntime } from "../features/Chat/Thread/selectors";
 import { setFileInfo } from "../features/Chat/activeFile";
