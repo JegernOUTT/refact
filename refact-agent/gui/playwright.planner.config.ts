@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests/live",
-  testMatch: "planner-live.spec.ts",
+  testMatch: ["planner-live.spec.ts", "chat-settings-live.spec.ts"],
   workers: 1,
   timeout: 120_000,
   expect: { timeout: 12_000 },

@@ -197,7 +197,8 @@ async def until(label, callback, seconds=PHASE_TIMEOUT_SECONDS):
     raise AssertionError(label + ": finite timeout")
 
 
-def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int, *, model_context=32768):
+def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int, *,
+                  model_context=32768, extra_models=(), max_output_tokens=2048):
     workspace.mkdir(parents=True)
     (workspace / ".refact" / "integrations.d").mkdir(parents=True)
     (workspace / ".refact" / "integrations.d" / "cmdline_smoke.yaml").write_text(
@@ -227,12 +228,17 @@ def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int
         "decoder": None,
         "model": {"type": "WordLevel", "vocab": {"[UNK]": 0}, "unk_token": "[UNK]"},
     }))
+    models = (MODEL.split("/", 1)[1], *extra_models)
+    model_records = "".join(
+        f"  {model}:\n    n_ctx: {model_context}\n    supports_tools: true\n"
+        f"    tokenizer: {tokenizer.as_uri()}\n    max_output_tokens: {max_output_tokens}\n"
+        for model in models
+    )
     (provider_dir / "localstub.yaml").write_text(
         "base_provider: custom\ndisplay_name: Local stub smoke\nenabled: true\napi_key: local-only\n"
         f"chat_endpoint: http://127.0.0.1:{provider_port}/v1/chat/completions\n"
-        "wire_format: openai_chat_completions\nenabled_models: [foreground-smoke]\n"
-        f"custom_models:\n  foreground-smoke:\n    n_ctx: {model_context}\n    supports_tools: true\n"
-        f"    tokenizer: {tokenizer.as_uri()}\n    max_output_tokens: 2048\n")
+        f"wire_format: openai_chat_completions\nenabled_models: {json.dumps(models)}\n"
+        f"custom_models:\n{model_records}")
     (config / ".config" / "refact" / "privacy.yaml").write_text(
         "privacy_rules:\n  zones:\n    - name: local-smoke-only\n      patterns: ['*']\n"
         "      send_to: [localstub]\n      on_shell_read: withhold\n")

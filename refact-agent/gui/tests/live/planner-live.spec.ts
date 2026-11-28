@@ -1,10 +1,8 @@
-import { test, expect, type Page } from "@playwright/test";
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import { resolve } from "node:path";
+import { expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { EventBusClient } from "../../src/services/refact/eventBus/client";
 import { fetchBusTransport } from "../../src/services/refact/eventBus/transport";
+import { live } from "./ownedBrowser";
 
 type BoardSnapshot = {
   cards: {
@@ -13,37 +11,6 @@ type BoardSnapshot = {
     comments?: { body: string }[];
   }[];
 };
-
-// REFACT_TEST_BINARY, REFACT_TEST_BINARY_SHA256, REFACT_TEST_GUI_SHA256 are mandatory.
-// From gui: playwright test -c playwright.planner.config.ts
-const live = test.extend<{ origin: string }>({
-  origin: async ({ context }, use) => {
-    const child = spawn("python3", [resolve("tests/live/planner_engine.py")], {
-      stdio: ["pipe", "pipe", "inherit"],
-    });
-    const exited = new Promise<number | null>((done, reject) => {
-      child.once("error", reject);
-      child.once("exit", done);
-    });
-    try {
-      const { value, done } = await createInterface({ input: child.stdout })
-        [Symbol.asyncIterator]()
-        .next();
-      expect(done, "owned engine failed to start").toBeFalsy();
-      const { origin } = JSON.parse(value as string) as { origin: string };
-      expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-      await context.route("**/*", (route) =>
-        new URL(route.request().url()).origin === origin
-          ? route.continue()
-          : route.abort(),
-      );
-      await use(origin);
-    } finally {
-      child.stdin.end();
-      expect(await exited).toBe(0);
-    }
-  },
-});
 
 live(
   "a third physical HTTP/1.1 page hydrates without closing either sibling",
