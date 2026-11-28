@@ -3274,6 +3274,78 @@ async fn later_python_run_reads_complete_output_after_publication() {
 }
 
 #[tokio::test]
+async fn artifact_privacy_publication_capacity_is_reserved_before_writes() {
+    let (_dir, app, ccx) = fixture().await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test")
+        .await
+        .unwrap();
+    let permits: Vec<_> =
+        std::iter::from_fn(|| app.python_tool.registry.run_publication_permit()).collect();
+    assert!(!permits.is_empty());
+    let script =
+        "from pathlib import Path\n(Path(ARTIFACTS_DIR) / 'report.txt').write_text('published')";
+
+    let error = ToolPython::default()
+        .tool_execute(
+            ccx.clone(),
+            &"storage-busy".into(),
+            &HashMap::from([("code".into(), json!(script))]),
+        )
+        .await
+        .err()
+        .expect("a run without a publication permit must not start");
+    assert_eq!(
+        error,
+        "Python run storage is busy; try again after current runs publish"
+    );
+    assert!(!workspace.artifacts_dir().join("report.txt").exists());
+    assert!(!crate::python_tool::workspace::run_privacy_pending(
+        workspace.dir()
+    ));
+
+    drop(permits);
+    let accepted = run(ccx, script, false).await;
+    assert_eq!(accepted.extra["python"]["status"], "completed");
+    assert_eq!(
+        std::fs::read_to_string(workspace.artifacts_dir().join("report.txt")).unwrap(),
+        "published"
+    );
+}
+
+#[tokio::test]
+async fn artifact_privacy_publication_retries_with_fresh_clearance() {
+    use crate::python_tool::workspace::{await_run_output, arm_pause, RUN_PRIVACY_PENDING};
+
+    let (_dir, app, ccx) = fixture().await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test")
+        .await
+        .unwrap();
+    let ready_to_commit = arm_pause(workspace.dir(), "run_privacy_before_commit");
+    let message = run_live(ccx, "314159", false).await;
+    tokio::time::timeout(Duration::from_secs(10), ready_to_commit.reached())
+        .await
+        .unwrap();
+    let id = message.extra["python"]["run_id"].as_str().unwrap();
+    let dir = workspace.run_dir(id);
+    let result = dir.join("result.json");
+    assert!(dir.join(RUN_PRIVACY_PENDING).is_file());
+    let retry_ready = arm_pause(workspace.dir(), "run_privacy_before_commit");
+    crate::privacy::classification_cache::invalidate(&app.gcx);
+    ready_to_commit.release();
+
+    tokio::time::timeout(Duration::from_secs(10), retry_ready.reached())
+        .await
+        .unwrap();
+    assert!(dir.join(RUN_PRIVACY_PENDING).is_file());
+    retry_ready.release();
+    await_run_output(&app.python_tool.registry, &result)
+        .await
+        .unwrap();
+    assert!(!dir.join(RUN_PRIVACY_PENDING).exists());
+    assert_eq!(std::fs::read_to_string(result).unwrap(), "314159");
+}
+
+#[tokio::test]
 async fn a_save_without_an_answer_retires_the_worker_and_says_where_variables_come_from() {
     let (_dir, app, ccx) = fixture().await;
     run(ccx.clone(), "x = 1", false).await;

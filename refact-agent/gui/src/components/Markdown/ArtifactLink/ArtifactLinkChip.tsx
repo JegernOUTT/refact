@@ -22,7 +22,10 @@ export const ArtifactLinkChip: React.FC<ArtifactLinkChipProps> = ({
 }) => {
   const [element, setElement] = useState<HTMLButtonElement | null>(null);
   const visible = useSeenOnce(element);
-  const { currentData, isError } = useResolvedArtifact(link, visible);
+  const { currentData, isError, publicationLabel } = useResolvedArtifact(
+    link,
+    visible,
+  );
   const { canOpen, openFile } = useOpenFileInApp();
   const fileName = artifactFileName(link.relPath);
   const problem = currentData?.exists === false || (!currentData && isError);
@@ -31,7 +34,7 @@ export const ArtifactLinkChip: React.FC<ArtifactLinkChipProps> = ({
     currentData?.exists === false
       ? `File not found: ${link.relPath}`
       : !currentData && isError
-        ? `Artifact unavailable: ${link.relPath}`
+        ? `${publicationLabel ?? "Artifact unavailable"}: ${link.relPath}`
         : link.relPath;
 
   return (

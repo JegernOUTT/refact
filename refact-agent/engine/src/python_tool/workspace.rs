@@ -2052,21 +2052,63 @@ pub(crate) async fn await_run_output(
     }).await.map_err(|_| "Python output publication is still pending".to_string())?
 }
 
-pub(crate) fn run_privacy_pending(workspace: &Path) -> bool {
-    if active_run_start(&workspace.join("runs")).is_some() {
-        return true;
-    }
-    match std::fs::read_dir(workspace.join("runs")) {
-        Ok(runs) => runs.take(10_001).enumerate().any(|(index, run)| {
-            index == 10_000 || run.is_err() || run.is_ok_and(|run| {
-                match std::fs::symlink_metadata(run.path().join(RUN_PRIVACY_PENDING)) {
-                    Ok(_) => true,
-                    Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunPrivacyPublication {
+    Published,
+    Pending,
+    Failed,
+}
+
+pub(crate) fn run_privacy_publication(workspace: &Path) -> RunPrivacyPublication {
+    use RunPrivacyPublication::{Failed, Pending, Published};
+
+    let runs = workspace.join("runs");
+    let had_active_run = active_run_start(&runs).is_some();
+    let state = match std::fs::read_dir(&runs) {
+        Ok(entries) => {
+            let mut state = Published;
+            for (index, entry) in entries.take(10_001).enumerate() {
+                let Ok(entry) = entry else { return Failed };
+                if index == 10_000 {
+                    return Failed;
                 }
-            })
-        }),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                let dir = entry.path();
+                let marker = dir.join(RUN_PRIVACY_PENDING);
+                let marker_absent = || {
+                    std::fs::symlink_metadata(&marker).is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                    })
+                };
+                if marker_absent() {
+                    continue;
+                }
+                let active = ACTIVE_RUN_PATHS
+                    .get_or_init(Default::default)
+                    .lock()
+                    .unwrap()
+                    .contains_key(&dir);
+                if !active && !marker_absent() {
+                    return Failed;
+                }
+                state = Pending;
+            }
+            state
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Published,
+        Err(_) => Failed,
+    };
+    if state == Published && (had_active_run || active_run_start(&runs).is_some()) {
+        Pending
+    } else {
+        state
     }
+}
+
+pub(crate) fn run_privacy_pending(workspace: &Path) -> bool {
+    run_privacy_publication(workspace) != RunPrivacyPublication::Published
 }
 
 pub struct ActiveRunPath(PathBuf);

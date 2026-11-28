@@ -264,6 +264,11 @@ impl Tool for ToolPython {
                 .await
                 .map_err(|reason| format!("Cannot verify parent Python artifacts: {reason}"))?;
         }
+        let permit = app
+            .python_tool
+            .registry
+            .run_publication_permit()
+            .ok_or("Python run storage is busy; try again after current runs publish")?;
         let mut start = lease
             .ensure_ready_at(
                 &app,
@@ -1416,24 +1421,29 @@ impl Tool for ToolPython {
         for call in run_meta["calls"].as_array_mut().into_iter().flatten() {
             PythonCallRecord::strip_gui_only_fields(call);
         }
-        let permit = app.python_tool.registry.run_publication_permit();
-        if let Some(permit) = permit {
-            let output_app = app.clone();
-            let output_run_dir = run_dir.clone();
-            let output_workspace = workspace.clone();
-            let output_chat = chat.clone();
-            let output_run = run.clone();
-            let output_stdout = stdout.clone();
-            let paths: Vec<_> = writes.keys().map(std::path::PathBuf::from).collect();
-            let read_paths: Vec<_> = reads.iter().map(std::path::PathBuf::from).collect();
-            let quota = settings.python_disk_quota_bytes;
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _active_path = active_path;
-                let _privacy_watch = _privacy_watch;
-                let publish = async {
-                    #[cfg(test)]
-                    crate::python_tool::workspace::pause_point(output_workspace.dir(), "run_privacy_publication").await;
+        let output_app = app.clone();
+        let output_run_dir = run_dir.clone();
+        let output_workspace = workspace.clone();
+        let output_chat = chat.clone();
+        let output_run = run.clone();
+        let output_stdout = stdout.clone();
+        let paths: Vec<_> = writes.keys().map(std::path::PathBuf::from).collect();
+        let read_paths: Vec<_> = reads.iter().map(std::path::PathBuf::from).collect();
+        let quota = settings.python_disk_quota_bytes;
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _active_path = active_path;
+            let _privacy_watch = _privacy_watch;
+            #[cfg(test)]
+            crate::python_tool::workspace::pause_point(
+                output_workspace.dir(),
+                "run_privacy_publication",
+            )
+            .await;
+            let mut sidecars_saved = false;
+            let mut delays = [10, 50, 200].into_iter();
+            let publish = loop {
+                let attempt = async {
                     if _privacy_watch.is_some() {
                         crate::privacy::reload_privacy(output_app.gcx.clone(), true).await;
                     }
@@ -1442,62 +1452,76 @@ impl Tool for ToolPython {
                     }
                     let clearance = crate::privacy::classification_cache::ClearanceStamp::capture(&output_app.gcx)?;
                     let mut publication_privacy = ChatMessage::default();
-                    crate::privacy::records::merge_records(&mut publication_privacy, carried.files);
+                    crate::privacy::records::merge_records(&mut publication_privacy, carried.files.iter().cloned());
                     crate::privacy::records::merge_records(
                         &mut publication_privacy,
                         crate::privacy::records::observed_file_records_with_derived(
-                            &output_app.gcx, read_paths.into_iter().chain(paths.iter().cloned()), &derived,
+                            &output_app.gcx, read_paths.iter().chain(&paths).cloned(), &derived,
                         )?,
                     );
                     let publication_privacy: refact_privacy::PrivacyRecord = publication_privacy.extra
                         .remove("privacy").map(serde_json::from_value).transpose()
                         .map_err(|error| error.to_string())?.unwrap_or_default();
-                    for (name, bytes) in spilled_diffs {
-                        crate::python_tool::workspace::atomic_write(&output_run_dir.join(name), &bytes).await?;
-                    }
-                    let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
-                    crate::python_tool::workspace::atomic_write(&output_run_dir.join("stdout.txt"), output_stdout.as_bytes()).await?;
-                    crate::python_tool::workspace::atomic_write(&output_run_dir.join("result.json"), &data).await?;
-                    crate::python_tool::workspace::atomic_write(
-                        &output_run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
-                    ).await?;
-                    failed_run.disarm();
-                    let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
-                    let written = match summary {
-                        Ok(bytes) => crate::python_tool::workspace::atomic_write(
-                            &output_run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE), &bytes,
-                        ).await,
-                        Err(error) => Err(error.to_string()),
-                    };
-                    if let Err(error) = written {
-                        tracing::warn!(%error, run_id = %output_run, "Python run summary was not saved");
+                    if !sidecars_saved {
+                        for (name, bytes) in &spilled_diffs {
+                            crate::python_tool::workspace::atomic_write(&output_run_dir.join(name), bytes).await?;
+                        }
+                        let data = serde_json::to_vec_pretty(&result).map_err(|error| error.to_string())?;
+                        crate::python_tool::workspace::atomic_write(&output_run_dir.join("stdout.txt"), output_stdout.as_bytes()).await?;
+                        crate::python_tool::workspace::atomic_write(&output_run_dir.join("result.json"), &data).await?;
+                        crate::python_tool::workspace::atomic_write(
+                            &output_run_dir.join("run.json"), &serde_json::to_vec_pretty(&run_meta).map_err(|error| error.to_string())?,
+                        ).await?;
+                        failed_run.disarm();
+                        let summary = serde_json::to_vec(&crate::python_tool::workspace::run_summary(&run_meta));
+                        let written = match summary {
+                            Ok(bytes) => crate::python_tool::workspace::atomic_write(
+                                &output_run_dir.join(crate::python_tool::workspace::RUN_SUMMARY_FILE), &bytes,
+                            ).await,
+                            Err(error) => Err(error.to_string()),
+                        };
+                        if let Err(error) = written {
+                            tracing::warn!(%error, run_id = %output_run, "Python run summary was not saved");
+                        }
+                        sidecars_saved = true;
                     }
                     crate::python_tool::run_output::persist_run_privacy(
-                        &output_app.gcx, output_workspace.dir(), &output_run_dir, &publication_privacy.files, paths, &derived,
+                        &output_app.gcx, output_workspace.dir(), &output_run_dir, &publication_privacy.files, paths.clone(), &derived,
                     ).await?;
+                    #[cfg(test)]
+                    crate::python_tool::workspace::pause_point(output_workspace.dir(), "run_privacy_before_commit").await;
                     let _policy_io = output_app.gcx.privacy_policy_io.lock().await;
                     let gcx = output_app.gcx.clone();
+                    let write_revocation = write_revocation.clone();
+                    let privacy_marker = privacy_marker.clone();
                     tokio::task::spawn_blocking(move || {
                         let _scope = clearance.try_commit_scope(&gcx).ok_or(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED)?;
                         if write_revocation.as_ref().is_some_and(|capability| capability.delivery_failed()) {
                             return Err("Python write privacy revocation was not delivered".to_string());
                         }
                         std::fs::remove_file(privacy_marker).map_err(|error| error.to_string())
-                    }).await.map_err(|error| error.to_string())??;
-                    Ok::<(), String>(())
+                    }).await.map_err(|error| error.to_string())?
                 }.await;
-                if let Err(error) = publish {
-                    tracing::warn!(%error, run_id = %output_run, "Python run files were not published; artifact access remains blocked");
+                match (attempt, delays.next()) {
+                    (Err(error), Some(delay)) if error == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED => {
+                        tokio::select! {
+                            _ = output_app.gcx.shutdown.cancelled() => break Err(error),
+                            _ = tokio::time::sleep(Duration::from_millis(delay)) => {},
+                        }
+                    }
+                    (result, _) => break result,
                 }
-                let _ = output_workspace.enforce_quota(quota).await;
-                drop(_active_path);
-                output_app.python_tool.registry.workspace_changed(&output_chat);
-            });
-        } else {
-            failed_run.disarm();
-            extra["run_files"] = json!("not_saved");
-            tracing::warn!(run_id = %run, "Python run storage is busy; artifacts remain unavailable");
-        }
+            };
+            if let Err(error) = publish {
+                tracing::warn!(%error, run_id = %output_run, "Python run files were not published; artifact access remains blocked");
+            }
+            let _ = output_workspace.enforce_quota(quota).await;
+            drop(_active_path);
+            output_app
+                .python_tool
+                .registry
+                .workspace_changed(&output_chat);
+        });
         if !stdout_update.is_empty() {
             progress
                 .update(PythonRunUpdate::Stdout {

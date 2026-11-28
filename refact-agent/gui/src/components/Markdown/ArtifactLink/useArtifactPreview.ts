@@ -15,6 +15,7 @@ import {
   type ArtifactResolveResponse,
 } from "../../../services/refact/artifacts";
 import type { ArtifactLink } from "../../../utils/artifactLinks";
+import { isRecord } from "../../../utils/isRecord";
 import {
   parseDelimitedPreview,
   previewByteLimit,
@@ -42,10 +43,45 @@ export type ArtifactPreviewStatus =
 const EMPTY_ROOTS: string[] = [];
 const VISIBILITY_OPTIONS: IntersectionObserverInit = { rootMargin: "200px" };
 
+function publicationStatus(error: unknown): "pending" | "failed" | undefined {
+  if (!isRecord(error) || !isRecord(error.data)) return undefined;
+  if (
+    error.status === 409 &&
+    error.data.detail === "Python artifacts are awaiting privacy publication"
+  ) {
+    return "pending";
+  }
+  if (
+    error.status === 503 &&
+    error.data.detail === "Python artifact privacy publication failed"
+  ) {
+    return "failed";
+  }
+  return undefined;
+}
+
 export function useResolvedArtifact(link: ArtifactLink, visible: boolean) {
-  return useResolveArtifactQuery(visible ? link : skipToken, {
+  const result = useResolveArtifactQuery(visible ? link : skipToken, {
     refetchOnMountOrArgChange: true,
   });
+  const publication = publicationStatus(result.error);
+  const { isFetching, refetch } = result;
+  useEffect(() => {
+    if (!visible || publication !== "pending" || isFetching) return;
+    const timer = setTimeout(() => void refetch(), 1000);
+    return () => clearTimeout(timer);
+  }, [isFetching, publication, refetch, visible]);
+
+  return {
+    ...result,
+    currentData: publication ? undefined : result.currentData,
+    publicationLabel:
+      publication === "pending"
+        ? "Publishing artifact"
+        : publication === "failed"
+          ? "Artifact publication failed"
+          : undefined,
+  };
 }
 
 export function useSeenOnce(element: HTMLElement | null): boolean {

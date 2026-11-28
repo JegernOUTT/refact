@@ -11,6 +11,8 @@ import { parseDelimitedPreview } from "./artifactKind";
 import { InternalLinkProvider } from "../../../contexts/InternalLinkContext";
 import { setUpStore } from "../../../app/store";
 import { updateConfig } from "../../../features/Config/configSlice";
+import { artifactsApi } from "../../../services/refact/artifacts";
+import { act } from "react-dom/test-utils";
 import { ReportMarkdown } from "../../ChatContent/ToolCard/ReportToolCard";
 
 const ARTIFACTS_DIR = "/home/u/.refact/chats/chat-1/artifacts";
@@ -268,6 +270,78 @@ describe("artifact links in Markdown", () => {
     await user.click(within(card).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(card).toHaveAttribute("data-state", "ready"));
     expect(within(card).getByText("No preview")).toBeInTheDocument();
+  });
+
+  it("waits for publication and automatically opens up a pending artifact", async () => {
+    let calls = 0;
+    server.use(
+      http.get("*/v1/artifacts/resolve", () => {
+        calls += 1;
+        if (calls === 1) {
+          return HttpResponse.json(
+            { detail: "Python artifacts are awaiting privacy publication" },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          chat_id: "chat-1",
+          rel_path: "pending.bin",
+          path: `${ARTIFACTS_DIR}/pending.bin`,
+          artifacts_dir: ARTIFACTS_DIR,
+          exists: true,
+          bytes: 10,
+          modified_at_ms: 1,
+        });
+      }),
+    );
+    render(
+      <Markdown canHaveInteractiveElements>{link("pending.bin")}</Markdown>,
+    );
+    const card = await screen.findByTestId("artifact-card");
+    await within(card).findByText(/Publishing artifact/);
+    const open = within(card).getByRole("button", { name: "Open pending.bin" });
+    expect(open).toBeDisabled();
+    await within(card).findByText("No preview", {}, { timeout: 3000 });
+    expect(card).toHaveAttribute("data-state", "ready");
+    expect(calls).toBe(2);
+  });
+
+  it("hides a previously resolved artifact when publication fails", async () => {
+    const requests: string[] = [];
+    server.use(resolveHandler({}, requests));
+    const store = setUpStore();
+    render(
+      <Markdown canHaveInteractiveElements>
+        {`${link("ready.bin")}\n\nInline ${link("ready.bin")}.`}
+      </Markdown>,
+      { store },
+    );
+    const card = await screen.findByTestId("artifact-card");
+    await within(card).findByText("No preview");
+    expect(requests).toEqual(["chat-1:ready.bin"]);
+
+    server.use(
+      http.get("*/v1/artifacts/resolve", () =>
+        HttpResponse.json(
+          { detail: "Python artifact privacy publication failed" },
+          { status: 503 },
+        ),
+      ),
+    );
+    act(() => {
+      store.dispatch(
+        artifactsApi.util.invalidateTags([{ type: "Artifact", id: "chat-1" }]),
+      );
+    });
+    await within(card).findByText(/Artifact publication failed/);
+    expect(within(card).queryByText("No preview")).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "Open ready.bin" }),
+    ).toBeDisabled();
+    expect(screen.getByTestId("artifact-chip")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   it("rejects a resolve response that does not echo the request", async () => {
