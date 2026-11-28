@@ -20,6 +20,107 @@ use crate::{
 pub struct ToolPython {
     pub description: String,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryAction {
+    HardRestart,
+    RecoverWorkspace,
+}
+
+impl RecoveryAction {
+    fn from_args(args: &HashMap<String, Value>) -> Option<Self> {
+        match args.get("action").and_then(Value::as_str) {
+            Some("hard_restart") => Some(Self::HardRestart),
+            Some("recover_workspace") => Some(Self::RecoverWorkspace),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn is_recovery_call(call: &crate::call_validation::ChatToolCall) -> bool {
+    call.function.name == "python" && has_recovery_action(call)
+}
+
+pub(crate) fn has_recovery_action(call: &crate::call_validation::ChatToolCall) -> bool {
+    call.function.parse_args().ok().and_then(|args| RecoveryAction::from_args(&args)).is_some()
+}
+
+async fn restore_python_privacy(
+    app: &AppState,
+    chat: &str,
+    workspace: &PythonWorkspace,
+    derived: &crate::privacy::records::DerivedPrivacyZones,
+) -> Result<Option<std::path::PathBuf>, String> {
+    crate::python_tool::run_output::restore_ledger(workspace.dir(), &app.gcx, derived)
+        .await
+        .map_err(|reason| format!("Cannot restore Python privacy ledger: {reason}"))?;
+    let parent = crate::python_tool::workspace::parent_artifacts_dir(app, chat).await;
+    if let Some(parent) = &parent {
+        crate::python_tool::run_output::import_parent_ledger(parent, &app.gcx, derived)
+            .await
+            .map_err(|reason| format!("Cannot verify parent Python artifacts: {reason}"))?;
+    }
+    Ok(parent)
+}
+
+async fn recover_python(
+    app: &AppState,
+    chat: &str,
+    id: &str,
+    action: RecoveryAction,
+    root: std::path::PathBuf,
+    derived: &crate::privacy::records::DerivedPrivacyZones,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    if engine_shutting_down(app) || cancel.is_cancelled() {
+        return Err("Python recovery cancelled before restart".into());
+    }
+    let (ticket, active_call) = app.python_tool.registry.reserve_recovery(chat, id);
+    if let Some(active_call) = active_call {
+        let _ = app.python_tool.stop_run(chat, &active_call);
+    }
+    #[cfg(test)]
+    crate::python_tool::workspace::pause_point(&root, "recovery_after_stop").await;
+    let mut lease = tokio::select! {
+        biased;
+        _ = app.gcx.shutdown.cancelled() => return Err("Python recovery cancelled during shutdown".into()),
+        _ = cancel.cancelled() => return Err("Python recovery cancelled while queued".into()),
+        result = tokio::time::timeout(Duration::from_secs(10), ticket.acquire()) => {
+            result.map_err(|_| "Python run did not stop in time; recovery did not run")?
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let workspace = PythonWorkspace::for_chat(app, chat).await?;
+    let mut changes = app.python_tool.registry.workspace_changes().0.subscribe();
+    let drained = tokio::time::timeout(Duration::from_secs(10), async {
+        while workspace.has_active_run_output() {
+            match changes.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
+                Err(_) => return Err("Python output publication closed"),
+            }
+        }
+        Ok(())
+    });
+    tokio::select! {
+        biased;
+        _ = app.gcx.shutdown.cancelled() => return Err("Python recovery cancelled during shutdown".into()),
+        _ = cancel.cancelled() => return Err("Python recovery cancelled before restart".into()),
+        result = drained => result.map_err(|_| "Python output publication is still active; recovery did not run")??,
+    }
+    workspace.ensure_dirs().await?;
+    if action == RecoveryAction::RecoverWorkspace {
+        crate::python_tool::run_output::repair_ledger(workspace.dir(), workspace.signing_key_path())
+            .await?;
+    }
+    lease.stop_worker_for_recovery().await?;
+    lease.ensure_ready_at(app, true, root).await?;
+    lease.remember_reset_reason(Some("hard restart requested".into()));
+    lease.remember_restored(false);
+    restore_python_privacy(app, chat, &workspace, derived).await.map_err(|reason| {
+        format!("Python worker restarted, but script execution remains blocked: {reason}")
+    })?;
+    Ok(())
+}
 #[derive(Clone)]
 pub(crate) struct Invocation {
     pub app: AppState,
@@ -203,6 +304,10 @@ impl Tool for ToolPython {
             &json!(args),
         )
         .map_err(|e| format!("Invalid Python arguments: {e:?}"))?;
+        let recovery = RecoveryAction::from_args(args);
+        if recovery.is_some() && args.len() != 1 {
+            return Err("Python recovery accepts only the action argument".into());
+        }
         let (mut app, chat, scope, model, execution_cancellation) = {
             let c = ccx.lock().await;
             (
@@ -238,6 +343,21 @@ impl Tool for ToolPython {
                 "Python tool is disabled for this project (python_tool_enabled=false)".into(),
             );
         }
+        if let Some(action) = recovery {
+            let derived = ccx.lock().await.derived_privacy_zones.clone();
+            recover_python(&app, &chat, id, action, root, &derived, &execution_cancellation).await?;
+            let text = match action {
+                RecoveryAction::HardRestart => "Python worker restarted. Variables were cleared; artifacts and privacy records were kept.",
+                RecoveryAction::RecoverWorkspace => "Python workspace privacy ledger verified and worker restarted. Variables were cleared; artifacts were kept.",
+            };
+            return Ok((false, vec![ContextEnum::ChatMessage(ChatMessage {
+                role: "tool".into(),
+                tool_call_id: id.clone(),
+                tool_failed: Some(false),
+                content: ChatContent::SimpleText(text.into()),
+                ..Default::default()
+            })]));
+        }
         let run = format!("{:08x}", rand::random::<u32>());
         let guard = app.python_tool.register_run_with_token(&chat, id, &run, execution_cancellation.child_token());
         let cancel = guard.cancellation_token();
@@ -251,19 +371,13 @@ impl Tool for ToolPython {
             _ = cancel.cancelled() => return Err("Python turn cancelled while queued".into()),
             result = ticket.acquire() => result.map_err(|e| e.to_string())?,
         };
+        if lease.recovery_waiting() {
+            return Err("Python turn cancelled for workspace recovery".into());
+        }
         let workspace = PythonWorkspace::for_chat(&app, &chat).await?;
         workspace.ensure_dirs().await?;
         let derived = ccx.lock().await.derived_privacy_zones.clone();
-        crate::python_tool::run_output::restore_ledger(workspace.dir(), &app.gcx, &derived)
-            .await
-            .map_err(|reason| format!("Cannot restore Python privacy ledger: {reason}"))?;
-        let parent_artifacts =
-            crate::python_tool::workspace::parent_artifacts_dir(&app, &chat).await;
-        if let Some(parent) = &parent_artifacts {
-            crate::python_tool::run_output::import_parent_ledger(parent, &app.gcx, &derived)
-                .await
-                .map_err(|reason| format!("Cannot verify parent Python artifacts: {reason}"))?;
-        }
+        let parent_artifacts = restore_python_privacy(&app, &chat, &workspace, &derived).await?;
         let permit = app
             .python_tool
             .registry
@@ -620,6 +734,7 @@ impl Tool for ToolPython {
         #[cfg(test)]
         crate::python_tool::workspace::pause_point(&root, "before_privacy_feed").await;
         let feed_attempted = configure.is_ok()
+            && !cancel.is_cancelled()
             && write_revocation
                 .as_ref()
                 .is_none_or(|capability| capability.begin_feed());
@@ -718,7 +833,9 @@ impl Tool for ToolPython {
             if undelivered || stopped || timed_out {
                 cancel.cancel();
                 app.python_tool.approvals.cancel_run_requests(&chat, &run);
-                if !undelivered && suspended.is_some() {
+                if !feed_attempted {
+                    usable = feed.is_ok();
+                } else if !undelivered && suspended.is_some() {
                     let _ = lease
                         .client()
                         .send(KernelCommand::Abort {
@@ -1601,7 +1718,7 @@ impl Tool for ToolPython {
                 source_type: refact_tool_api::ToolSourceType::Builtin,
                 config_path: String::new(),
             },
-            input_schema: json!({"type":"object","additionalProperties":false,"required":["code"],"properties":{"code":{"type":"string","minLength":1,"description":"Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
+            input_schema: json!({"type":"object","additionalProperties":false,"oneOf":[{"required":["code"]},{"required":["action"]}],"properties":{"action":{"type":"string","enum":["hard_restart","recover_workspace"],"description":"Use without code, description, restart, or run_in_background. Both replace the current chat worker and clear variables. recover_workspace repairs the privacy ledger only from a verified copy. Neither action deletes artifacts."},"code":{"type":"string","minLength":1,"description":"Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
             output_schema: None,
             annotations: None,
         }

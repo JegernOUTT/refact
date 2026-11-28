@@ -75,7 +75,7 @@ async fn replace_canonical_trajectory(
     Ok(())
 }
 
-async fn lock_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
+pub(crate) async fn lock_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
     let path = path.with_extension("trajectory.lock");
     tokio::task::spawn_blocking(move || super::persistence::source_lock(&path))
         .await.map_err(|error| error.to_string())?

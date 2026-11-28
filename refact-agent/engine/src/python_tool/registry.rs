@@ -51,11 +51,19 @@ pub enum WorkerBackend {
     InThread,
 }
 
+struct QueuedTurn {
+    id: u64,
+    call: String,
+    recovery: bool,
+    ready: oneshot::Sender<Result<(), PythonBusy>>,
+}
+
 struct Queue {
     active: Option<u64>,
+    active_call: Option<String>,
     next: u64,
     background: Option<PythonBusy>,
-    waiting: VecDeque<(u64, oneshot::Sender<Result<(), PythonBusy>>)>,
+    waiting: VecDeque<QueuedTurn>,
     used: Instant,
 }
 struct Session {
@@ -375,6 +383,23 @@ impl KernelRegistry {
         result
     }
     pub fn reserve_turn(&self, chat_id: &str, tool_call_id: &str) -> TurnTicket {
+        self.reserve(chat_id, tool_call_id, false).0
+    }
+
+    pub(crate) fn reserve_recovery(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+    ) -> (TurnTicket, Option<String>) {
+        self.reserve(chat_id, tool_call_id, true)
+    }
+
+    fn reserve(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+        recovery: bool,
+    ) -> (TurnTicket, Option<String>) {
         let slot = self
             .0
             .slots
@@ -388,6 +413,7 @@ impl KernelRegistry {
                     kill: Mutex::new(None),
                     queue: Mutex::new(Queue {
                         active: None,
+                        active_call: None,
                         next: 0,
                         background: None,
                         waiting: VecDeque::new(),
@@ -419,21 +445,26 @@ impl KernelRegistry {
             })
             .clone();
         let (tx, rx) = oneshot::channel();
-        let id;
-        {
+        let (id, interrupted_call) = {
             let mut q = slot.queue.lock().unwrap();
-            id = q.next;
+            let id = q.next;
             q.next += 1;
-            if let Some(busy) = &q.background {
-                let _ = tx.send(Err(busy.clone()));
-            } else if q.active.is_none() {
+            let interrupted_call = recovery.then(|| q.active_call.clone()).flatten();
+            if q.active.is_none() {
                 q.active = Some(id);
+                q.active_call = Some(tool_call_id.into());
                 let _ = tx.send(Ok(()));
+            } else if recovery {
+                let index = q.waiting.iter().take_while(|turn| turn.recovery).count();
+                q.waiting.insert(index, QueuedTurn { id, call: tool_call_id.into(), recovery, ready: tx });
+            } else if let Some(busy) = &q.background {
+                let _ = tx.send(Err(busy.clone()));
             } else {
-                q.waiting.push_back((id, tx));
+                q.waiting.push_back(QueuedTurn { id, call: tool_call_id.into(), recovery, ready: tx });
             }
-        }
-        TurnTicket {
+            (id, interrupted_call)
+        };
+        (TurnTicket {
             registry: self.clone(),
             slot,
             chat_id: chat_id.into(),
@@ -441,7 +472,8 @@ impl KernelRegistry {
             id,
             rx: Some(rx),
             transferred: false,
-        }
+            recovery,
+        }, interrupted_call)
     }
     pub async fn reset_reason(&self, chat_id: &str) -> Option<String> {
         let slot = self.0.slots.lock().unwrap().get(chat_id).cloned()?;
@@ -510,8 +542,9 @@ impl KernelRegistry {
         {
             let mut queue = slot.queue.lock().unwrap();
             queue.active = None;
-            for (_, sender) in queue.waiting.drain(..) {
-                let _ = sender.send(Err(PythonBusy {
+            queue.active_call = None;
+            for turn in queue.waiting.drain(..) {
+                let _ = turn.ready.send(Err(PythonBusy {
                     job_id: "chat deleted".into(),
                     tool_call_id: String::new(),
                 }));
@@ -553,15 +586,17 @@ impl KernelRegistry {
 fn release(slot: &Slot, id: u64) -> bool {
     let mut q = slot.queue.lock().unwrap();
     if q.active != Some(id) {
-        q.waiting.retain(|(n, _)| *n != id);
+        q.waiting.retain(|turn| turn.id != id);
         return false;
     }
     q.active = None;
+    q.active_call = None;
     q.background = None;
     q.used = Instant::now();
-    while let Some((next, tx)) = q.waiting.pop_front() {
-        if tx.send(Ok(())).is_ok() {
-            q.active = Some(next);
+    while let Some(turn) = q.waiting.pop_front() {
+        if turn.ready.send(Ok(())).is_ok() {
+            q.active = Some(turn.id);
+            q.active_call = Some(turn.call);
             break;
         }
     }
@@ -575,6 +610,7 @@ pub struct TurnTicket {
     id: u64,
     rx: Option<oneshot::Receiver<Result<(), PythonBusy>>>,
     transferred: bool,
+    recovery: bool,
 }
 impl TurnTicket {
     pub async fn acquire(mut self) -> Result<SessionLease, PythonBusy> {
@@ -592,7 +628,7 @@ impl TurnTicket {
             });
         }
         let background = self.slot.queue.lock().unwrap().background.clone();
-        if let Some(busy) = background {
+        if let Some(busy) = background.filter(|_| !self.recovery) {
             return Err(busy);
         }
         self.transferred = true;
@@ -645,6 +681,26 @@ impl Drop for SessionLease {
     }
 }
 impl SessionLease {
+    pub(crate) fn recovery_waiting(&self) -> bool {
+        self.slot.queue.lock().unwrap().waiting.front().is_some_and(|turn| turn.recovery)
+    }
+
+    pub(crate) async fn stop_worker_for_recovery(&mut self) -> Result<(), String> {
+        let session = self.session.as_mut().unwrap();
+        if let Some(client) = session.client.as_mut() {
+            client.kill().await.map_err(|error| error.to_string())?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !matches!(client.next_event().await, ClientEvent::Exited { .. }) {}
+            })
+            .await
+            .map_err(|_| "Timed out waiting for the old Python worker to exit")?;
+        }
+        session.client = None;
+        *self.slot.kill.lock().unwrap() = None;
+        self.slot.live.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn remember_reset_reason(&self, reason: Option<String>) {
         *self.slot.last_reset.lock().unwrap() = reason;
     }
@@ -674,8 +730,12 @@ impl SessionLease {
         };
         let changed = q.background.as_ref() != Some(&busy);
         q.background = Some(busy.clone());
-        for (_, tx) in q.waiting.drain(..) {
-            let _ = tx.send(Err(busy.clone()));
+        for turn in std::mem::take(&mut q.waiting) {
+            if turn.recovery {
+                q.waiting.push_back(turn);
+            } else {
+                let _ = turn.ready.send(Err(busy.clone()));
+            }
         }
         drop(q);
         if changed {

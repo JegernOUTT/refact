@@ -1853,7 +1853,14 @@ fn python_input_schema_and_description_contract_are_pinned() {
     assert!(!description.experimental);
     assert!(description.output_schema.is_none());
     assert_eq!(description.input_schema["additionalProperties"], false);
-    assert_eq!(description.input_schema["required"], json!(["code"]));
+    let schema = &description.input_schema;
+    let validate = |value: Value| refact_tool_api::schema_validate::validate(schema, &value);
+    assert!(validate(json!({"code":"1","restart":true})).is_ok());
+    assert!(validate(json!({"action":"hard_restart"})).is_ok());
+    assert!(validate(json!({"action":"recover_workspace"})).is_ok());
+    assert!(validate(json!({})).is_err());
+    assert!(validate(json!({"action":"hard_restart","code":"1"})).is_err());
+    assert!(validate(json!({"action":"unknown"})).is_err());
     assert_eq!(
         description.input_schema["properties"]["code"]["minLength"],
         1
@@ -1868,9 +1875,97 @@ fn python_input_schema_and_description_contract_are_pinned() {
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
-        ["code", "description", "restart", "run_in_background"]
+        ["action", "code", "description", "restart", "run_in_background"]
     );
 }
+async fn python_action(
+    ccx: Arc<AMutex<AtCommandsContext>>,
+    action: &str,
+) -> Result<(bool, Vec<ContextEnum>), String> {
+    ToolPython::default().tool_execute(
+        ccx,
+        &uuid::Uuid::new_v4().to_string(),
+        &HashMap::from([("action".into(), json!(action))]),
+    ).await
+}
+
+#[tokio::test]
+async fn python_recovery_hard_restart_replaces_worker_even_when_the_ledger_is_unreadable() {
+    let (_dir, app, ccx) = fixture().await;
+    run(ccx.clone(), "previous = 41", false).await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    let ledger = workspace.dir().join("privacy_ledger.json");
+    let artifact = workspace.artifacts_dir().join("kept.txt");
+    tokio::fs::write(&artifact, b"kept").await.unwrap();
+    tokio::fs::write(&ledger, b"").await.unwrap();
+    let error = python_action(ccx.clone(), "hard_restart").await.err().unwrap();
+    assert!(error.contains("worker restarted"), "{error}");
+    assert!(error.contains("execution remains blocked"), "{error}");
+    assert!(app.python_tool.registry.session_status("python-test").live);
+    assert!(tokio::fs::read(&ledger).await.unwrap().is_empty());
+    assert_eq!(tokio::fs::read(&artifact).await.unwrap(), b"kept");
+    python_action(ccx.clone(), "recover_workspace").await.unwrap();
+    let message = run(ccx, "previous", false).await;
+    assert_eq!(message.extra["python"]["error"]["type"], "NameError");
+    assert_eq!(tokio::fs::read(&artifact).await.unwrap(), b"kept");
+}
+
+#[tokio::test]
+async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
+    let (_dir, app, ccx) = fixture().await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    let other = app.python_tool.register_run("other-chat", "same-id", "unrelated");
+    let other_cancel = other.cancellation_token();
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    let before_feed = crate::python_tool::workspace::arm_pause(&root, "before_privacy_feed");
+    let active = tokio::spawn({
+        let ccx = ccx.clone();
+        async move {
+            ToolPython::default().tool_execute(
+                ccx, &"same-id".into(), &HashMap::from([("code".into(), json!("active = 99"))]),
+            ).await.unwrap()
+        }
+    });
+    before_feed.reached().await;
+    let active_run = app.python_tool.active_run_ids("python-test");
+    assert_eq!(active_run.len(), 1);
+    let stopped = crate::python_tool::workspace::arm_pause(&root, "recovery_after_stop");
+    let restart = tokio::spawn(python_action(ccx, "hard_restart"));
+    stopped.reached().await;
+    before_feed.release();
+    stopped.release();
+    let (_, messages) = active.await.unwrap();
+    let ContextEnum::ChatMessage(message) = &messages[0] else { panic!("missing run result") };
+    assert_eq!(message.extra["python"]["status"], "cancelled");
+    restart.await.unwrap().unwrap();
+    assert!(!other_cancel.is_cancelled());
+    assert!(!workspace.run_dir(&active_run[0]).join(crate::python_tool::workspace::RUN_PRIVACY_PENDING).exists());
+}
+
+#[tokio::test]
+async fn python_recovery_requires_human_approval_even_in_auto_mode() {
+    let (_dir, app, _) = fixture().await;
+    let thread = refact_chat_api::ThreadParams {
+        id: "python-test".into(),
+        mode: "agent".into(),
+        autonomous_no_confirm: true,
+        auto_approve_dangerous_commands: true,
+        ..Default::default()
+    };
+    let calls = ["hard_restart", "recover_workspace"].map(|action| {
+        serde_json::from_value(json!({
+            "type": "function", "id": action,
+            "function": {"name":"python", "arguments":json!({"action":action}).to_string()}
+        })).unwrap()
+    });
+    let (asks, denials) = crate::chat::tools::check_tools_confirmation(
+        app, &calls, &[], &thread, None, "agent", None, &["python".into()], "",
+    ).await;
+    assert!(denials.is_empty(), "{denials:?}");
+    assert_eq!(asks.len(), 2);
+    assert!(asks.iter().all(|ask| crate::chat::tools::requires_actual_human_approval(&ask.rule)));
+}
+
 #[tokio::test]
 async fn config_contained_workspace_can_read_and_overwrite_artifacts() {
     let (_dir, app, _) = fixture().await;

@@ -282,6 +282,35 @@ async fn fork_does_not_copy_any_workspace_data_with_an_empty_ledger() {
 }
 
 #[tokio::test]
+async fn fork_skips_workspace_when_ledger_has_not_published_its_current_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = workspace(temp.path(), "src");
+    snapshot(&src).await;
+    let artifact = src.artifacts_dir().join("a");
+    fs::write(&artifact, b"derived").await.unwrap();
+    super::run_output::write_fork_ledger(
+        src.dir(),
+        vec![(
+            artifact,
+            crate::privacy::records::DerivedZone {
+                zone: "blocked".into(),
+                origin: None,
+            },
+        )],
+        src.signing_key_path(),
+    )
+    .await
+    .unwrap();
+    fs::write(src.dir().join("privacy_ledger.json"), b"[]")
+        .await
+        .unwrap();
+    let dst = workspace(temp.path(), "dst");
+    let outcome = src.fork_to(&dst).await.unwrap();
+    assert!(outcome.workspace_not_copied.is_some());
+    assert!(!dst.dir().exists());
+}
+
+#[tokio::test]
 async fn fork_copies_workspace_without_a_ledger() {
     let temp = tempfile::tempdir().unwrap();
     let src = workspace(temp.path(), "src");

@@ -468,6 +468,9 @@ impl PythonWorkspace {
     pub fn runs_dir(&self) -> PathBuf {
         self.dir.join("runs")
     }
+    pub(crate) fn has_active_run_output(&self) -> bool {
+        active_run_start(&self.runs_dir()).is_some()
+    }
     pub fn run_dir(&self, run_id: &str) -> PathBuf {
         // Encode untrusted identifiers as one path component.
         let safe: String = run_id
@@ -880,22 +883,42 @@ impl PythonWorkspace {
         tree_size(&self.dir).await
     }
     async fn key(&self) -> Result<Vec<u8>, String> {
+        Self::signing_key(&self.key_path).await
+    }
+
+    pub(crate) fn signing_key_path(&self) -> &Path {
+        &self.key_path
+    }
+
+    pub(crate) async fn read_signing_key(key_path: &Path) -> Result<Vec<u8>, String> {
+        let meta = fs::symlink_metadata(key_path).await.map_err(|e| e.to_string())?;
+        if !meta.is_file() || super::run_output::is_reparse_point(&meta) {
+            return Err("Python state signing key is not a real file".into());
+        }
+        let key = fs::read(key_path).await.map_err(|e| e.to_string())?;
+        if key.len() != 32 {
+            return Err("Invalid Python state signing key".into());
+        }
+        Ok(key)
+    }
+
+    pub(crate) async fn signing_key(key_path: &Path) -> Result<Vec<u8>, String> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         let _guard = LOCK
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await;
-        if let Ok(meta) = fs::symlink_metadata(&self.key_path).await {
+        if let Ok(meta) = fs::symlink_metadata(key_path).await {
             if !meta.is_file() || meta.file_type().is_symlink() {
                 return Err("Python state signing key is not a real file".into());
             }
         }
-        match fs::read(&self.key_path).await {
+        match fs::read(key_path).await {
             Ok(key) if key.len() == 32 => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&self.key_path, std::fs::Permissions::from_mode(0o600))
+                    fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600))
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -905,14 +928,12 @@ impl PythonWorkspace {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
-        fs::create_dir_all(self.key_path.parent().ok_or("No signing key directory")?)
+        fs::create_dir_all(key_path.parent().ok_or("No signing key directory")?)
             .await
             .map_err(|e| e.to_string())?;
         let mut key = vec![0; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        let tmp = self
-            .key_path
-            .with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        let tmp = key_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -923,7 +944,7 @@ impl PythonWorkspace {
         file.sync_all().await.map_err(|e| e.to_string())?;
         drop(file);
         // Hard-link publication avoids replacing a key created by a second engine.
-        match fs::hard_link(&tmp, &self.key_path).await {
+        match fs::hard_link(&tmp, key_path).await {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
@@ -932,7 +953,7 @@ impl PythonWorkspace {
             }
         }
         let _ = fs::remove_file(&tmp).await;
-        let key = fs::read(&self.key_path).await.map_err(|e| e.to_string())?;
+        let key = fs::read(key_path).await.map_err(|e| e.to_string())?;
         if key.len() != 32 {
             return Err("Invalid Python state signing key".into());
         }
@@ -988,7 +1009,7 @@ impl PythonWorkspace {
         let privacy_pending = run_privacy_pending(&self.dir);
         let artifacts = self.artifacts_dir();
         let canonical = fs::canonicalize(&artifacts).await.ok();
-        let entries = match read_fork_ledger(&self.dir.join("privacy_ledger.json")).await {
+        let entries = match super::run_output::read_ledger(&self.dir).await {
             Ok(entries) => entries,
             Err(_) => {
                 outcome.workspace_not_copied =
@@ -1018,11 +1039,8 @@ impl PythonWorkspace {
                     labelled.insert(relative);
                 }
             }
-            atomic_write(
-                &dst.dir.join("privacy_ledger.json"),
-                &serde_json::to_vec(&entries).map_err(|e| e.to_string())?,
-            )
-            .await?;
+            super::run_output::write_fork_ledger(dst.dir(), entries, dst.signing_key_path())
+                .await?;
         }
         outcome.artifacts_skipped =
             copy_tree(&artifacts, &dst.artifacts_dir(), |relative, meta| {
@@ -1083,36 +1101,6 @@ impl PythonWorkspace {
         }
         Err("its saved state changed while it was copied".into())
     }
-}
-
-async fn read_fork_ledger(
-    path: &Path,
-) -> std::io::Result<Option<Vec<(PathBuf, crate::privacy::records::DerivedZone)>>> {
-    use std::io::{Error, ErrorKind};
-    use tokio::io::AsyncReadExt;
-
-    let is_regular =
-        |meta: &std::fs::Metadata| meta.is_file() && !super::run_output::is_reparse_point(meta);
-    let not_regular = || Error::new(ErrorKind::InvalidData, "privacy ledger is not a regular file");
-    match fs::symlink_metadata(path).await {
-        Ok(meta) if is_regular(&meta) => {}
-        Ok(_) => return Err(not_regular()),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let mut file = options.open(path).await?;
-    if !is_regular(&file.metadata().await?) {
-        return Err(not_regular());
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await?;
-    serde_json::from_slice(&bytes).map(Some).map_err(Error::from)
 }
 
 fn taint_digest(taint: &[Value]) -> Vec<u8> {

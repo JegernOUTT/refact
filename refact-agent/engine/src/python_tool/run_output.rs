@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use serde_json::{json, Value};
+use sha2::Digest;
 use refact_python_kernel::protocol::WriteOriginal;
 use crate::{
     call_validation::{ChatMessage, DiffChunk},
@@ -58,21 +59,143 @@ pub async fn restore_ledger(
     records::merge_derived_zones(gcx, zones, spellings)
 }
 
-async fn read_ledger(
-    workspace: &Path,
-) -> Result<Option<Vec<(PathBuf, records::DerivedZone)>>, String> {
-    let path = workspace.join("privacy_ledger.json");
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let entries: Vec<(PathBuf, records::DerivedZone)> =
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+const LEDGER: &str = "privacy_ledger.json";
+const RECOVERY_LEDGERS: [&str; 2] = ["privacy_ledger_recovery.json", "privacy_ledger_recovery_alt.json"];
+const LEDGER_DIGEST: &str = "privacy_ledger_digest";
+type Ledger = Vec<(PathBuf, records::DerivedZone)>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LedgerRecovery {
+    signature: String,
+    entries: Ledger,
+}
+
+fn parse_ledger(bytes: &[u8]) -> Result<Ledger, String> {
+    let entries: Ledger = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     if entries.len() > 10000 {
         return Err("Python privacy ledger exceeds 10000 entries".into());
     }
-    Ok(Some(entries))
+    Ok(entries)
+}
+
+async fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use tokio::io::AsyncReadExt;
+
+    let is_regular = |meta: &std::fs::Metadata| meta.is_file() && !is_reparse_point(meta);
+    let not_regular = || "Python privacy ledger is not a regular file".to_string();
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if is_regular(&metadata) => (),
+        Ok(_) => return Err(not_regular()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000);
+    let mut file = options.open(path).await.map_err(|error| error.to_string())?;
+    if !is_regular(&file.metadata().await.map_err(|error| error.to_string())?) {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(Some(bytes))
+}
+
+fn ledger_digest(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+async fn ledger_identity(workspace: &Path) -> Result<Vec<u8>, String> {
+    let canonical = tokio::fs::canonicalize(workspace).await.map_err(|error| error.to_string())?;
+    serde_json::to_vec(&canonical).map_err(|error| error.to_string())
+}
+
+async fn current_ledger(workspace: &Path) -> Result<Option<(usize, String)>, String> {
+    let Some(marker) = read_optional(&workspace.join(LEDGER_DIGEST)).await? else {
+        return Ok(None);
+    };
+    let marker = std::str::from_utf8(&marker).map_err(|error| error.to_string())?;
+    let (slot, digest) = marker.split_once(':').ok_or("Invalid Python privacy ledger marker")?;
+    let slot = match slot {
+        "0" => 0,
+        "1" => 1,
+        _ => return Err("Invalid Python privacy recovery slot".into()),
+    };
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid Python privacy ledger digest".into());
+    }
+    Ok(Some((slot, digest.into())))
+}
+
+pub(crate) async fn read_ledger(workspace: &Path) -> Result<Option<Ledger>, String> {
+    let _guard = ledger_lock().lock().await;
+    read_ledger_locked(workspace).await
+}
+
+async fn read_ledger_locked(workspace: &Path) -> Result<Option<Ledger>, String> {
+    let primary = read_optional(&workspace.join(LEDGER)).await?;
+    let consistent = match current_ledger(workspace).await? {
+        Some((_, digest)) => primary.as_deref().is_some_and(|bytes| ledger_digest(bytes) == digest),
+        None => {
+            let mut legacy = true;
+            for name in RECOVERY_LEDGERS {
+                match tokio::fs::symlink_metadata(workspace.join(name)).await {
+                    Ok(_) => legacy = false,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            legacy
+        }
+    };
+    if !consistent {
+        return Err("Python privacy ledger does not match its recorded digest; run recover_workspace".into());
+    }
+    primary.as_deref().map(parse_ledger).transpose()
+}
+
+pub(crate) async fn repair_ledger(workspace: &Path, key_path: &Path) -> Result<(), String> {
+    let _guard = ledger_lock().lock().await;
+    if read_ledger_locked(workspace).await.is_ok() {
+        return Ok(());
+    }
+    let _backing = lock_ledger_backing(workspace).await?;
+    let reason = match read_ledger_locked(workspace).await {
+        Ok(_) => return Ok(()),
+        Err(reason) => reason,
+    };
+    let unavailable = || format!("No verified current Python privacy recovery copy; ledger unchanged: {reason}");
+    let (slot, digest) = current_ledger(workspace).await?.ok_or_else(unavailable)?;
+    let record = read_optional(&workspace.join(RECOVERY_LEDGERS[slot])).await?.ok_or_else(unavailable)?;
+    let record: LedgerRecovery = serde_json::from_slice(&record).map_err(|error| error.to_string())?;
+    let copy = serde_json::to_vec(&record.entries).map_err(|error| error.to_string())?;
+    let expected = ledger_digest(&copy);
+    if expected != digest {
+        return Err("Python privacy recovery copy is not the current generation; ledger unchanged".into());
+    }
+    parse_ledger(&copy)?;
+    let key = super::workspace::PythonWorkspace::read_signing_key(key_path).await?;
+    if !refact_python_kernel::snapshot::verify_with_taint(
+        &key, &expected, "python-privacy-ledger-v1", &ledger_identity(workspace).await?,
+        &record.signature,
+    ) {
+        return Err("Python privacy recovery signature did not verify; ledger unchanged".into());
+    }
+    let path = workspace.join(LEDGER);
+    read_optional(&path).await?;
+    write_synced(workspace, LEDGER, &copy).await
+}
+
+async fn write_synced(workspace: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    super::workspace::atomic_write(&workspace.join(name), bytes).await?;
+    super::workspace::sync_dir(workspace)
+        .await
+        .map_err(|error| format!("the privacy ledger is not durable: {error}"))
 }
 
 pub async fn import_parent_ledger(
@@ -569,12 +692,9 @@ mod native_artifacts_tests {
             zone: "blocked".into(),
             origin: Some("source".into()),
         };
-        tokio::fs::write(
-            workspace.join("privacy_ledger.json"),
-            serde_json::to_vec(&vec![(file.clone(), zone)]).unwrap(),
-        )
-        .await
-        .unwrap();
+        let zones = records::new_derived_privacy_zones();
+        records::merge_derived_zones(&gcx, &zones, [(file.clone(), zone)]).unwrap();
+        save_ledger(&workspace, [file.clone()], &gcx, &zones).await.unwrap();
         crate::tools::file_edit::auxiliary::write_file_with_intent(
             gcx.clone(),
             &file,
@@ -598,9 +718,13 @@ mod native_artifacts_tests {
                 .zone,
             "blocked"
         );
-        tokio::fs::remove_file(workspace.join("privacy_ledger.json"))
-            .await
-            .unwrap();
+        for name in [LEDGER, LEDGER_DIGEST].into_iter().chain(RECOVERY_LEDGERS) {
+            match tokio::fs::remove_file(workspace.join(name)).await {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => panic!("{name}: {error}"),
+            }
+        }
         tokio::fs::create_dir_all(workspace.join("runs/prior-run"))
             .await
             .unwrap();
@@ -623,6 +747,91 @@ mod native_artifacts_tests {
 }
 
 static LEDGER_WRITE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn python_recovery_repairs_an_interrupted_publication_without_losing_external_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            tmp.path().join("cache"), tmp.path().join("config"),
+        ).await;
+        let zones = records::new_derived_privacy_zones();
+        save_ledger(&workspace, [], &gcx, &zones).await.unwrap();
+        let external = tmp.path().join("external.txt");
+        tokio::fs::write(&external, b"sensitive data").await.unwrap();
+        records::merge_derived_zones(&gcx, &zones, [(external.clone(), records::DerivedZone {
+            zone: "blocked".into(), origin: None,
+        })]).unwrap();
+        super::super::workspace::arm_save_fault(&workspace, "ledger_before_primary");
+        let error = save_ledger(&workspace, [external.clone()], &gcx, &zones).await.unwrap_err();
+        assert!(error.contains("disk-full"), "{error}");
+        assert_eq!(tokio::fs::read(workspace.join(LEDGER)).await.unwrap(), b"[]");
+        let fresh = records::new_derived_privacy_zones();
+        assert!(restore_ledger(&workspace, &gcx, &fresh).await.is_err());
+        repair_ledger(&workspace, &gcx.config_dir.join("python_state.key")).await.unwrap();
+        restore_ledger(&workspace, &gcx, &fresh).await.unwrap();
+        assert_eq!(records::derived_zone_for_path(&gcx, &external, &fresh).unwrap().zone, "blocked");
+    }
+
+    #[tokio::test]
+    async fn python_recovery_rejects_missing_or_unauthenticated_recovery_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("signing.key");
+        let path = tmp.path().join(LEDGER);
+        tokio::fs::write(&path, b"").await.unwrap();
+        assert!(repair_ledger(tmp.path(), &key).await.unwrap_err().contains("No verified"));
+        assert!(!key.exists());
+        super::super::workspace::PythonWorkspace::signing_key(&key).await.unwrap();
+        let fake = LedgerRecovery { signature: "0".repeat(64), entries: Vec::new() };
+        tokio::fs::write(tmp.path().join(LEDGER_DIGEST), format!("0:{}", ledger_digest(b"[]"))).await.unwrap();
+        tokio::fs::write(tmp.path().join(RECOVERY_LEDGERS[0]), serde_json::to_vec(&fake).unwrap())
+            .await.unwrap();
+        assert!(repair_ledger(tmp.path(), &key).await.unwrap_err().contains("signature did not verify"));
+        assert!(tokio::fs::read(path).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn python_recovery_rejects_a_signed_but_stale_copy_when_primary_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path();
+        let key = workspace.join("signing.key");
+        write_fork_ledger(workspace, vec![], &key).await.unwrap();
+        let stale = tokio::fs::read(workspace.join(RECOVERY_LEDGERS[0])).await.unwrap();
+        let entries = vec![(workspace.join("external"), records::DerivedZone {
+            zone: "blocked".into(), origin: None,
+        })];
+        let _backing = lock_ledger_backing(workspace).await.unwrap();
+        write_ledger_locked(workspace, entries, &key).await.unwrap();
+        drop(_backing);
+        let backup = workspace.join(RECOVERY_LEDGERS[1]);
+        let current = tokio::fs::read(&backup).await.unwrap();
+        let primary = workspace.join(LEDGER);
+        tokio::fs::write(&backup, stale).await.unwrap();
+        tokio::fs::write(&primary, b"").await.unwrap();
+        let error = repair_ledger(workspace, &key).await.unwrap_err();
+        assert!(error.contains("not the current generation"), "{error}");
+        assert!(tokio::fs::read(&primary).await.unwrap().is_empty());
+        tokio::fs::write(backup, current).await.unwrap();
+        tokio::fs::remove_file(primary).await.unwrap();
+        repair_ledger(workspace, &key).await.unwrap();
+        assert_eq!(read_ledger(workspace).await.unwrap().unwrap()[0].1.zone, "blocked");
+    }
+}
+
+fn ledger_lock() -> &'static tokio::sync::Mutex<()> {
+    LEDGER_WRITE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn lock_ledger_backing(workspace: &Path) -> Result<std::fs::File, String> {
+    crate::chat::trajectories::lock_trajectory_backing(&workspace.join("privacy_ledger_transaction"))
+        .await
+        .map_err(|error| format!("Cannot lock Python privacy ledger: {error}"))
+}
 
 pub(crate) async fn reconcile_native_artifact_write(
     gcx: &std::sync::Arc<crate::global_context::GlobalContext>,
@@ -741,11 +950,9 @@ pub(crate) async fn reconcile_native_artifact_move(
         vec![path.to_path_buf()]
     };
     let zones = actor_zones(gcx).await;
-    let _guard = LEDGER_WRITE
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-    let ledger = workspace.join("privacy_ledger.json");
+    let _guard = ledger_lock().lock().await;
+    let _backing = lock_ledger_backing(workspace).await?;
+    let ledger = workspace.join(LEDGER);
     match tokio::fs::symlink_metadata(&ledger).await {
         Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() => {
             return Err("Native artifact privacy ledger is not a real file".into());
@@ -834,10 +1041,8 @@ pub async fn save_ledger(
     gcx: &std::sync::Arc<crate::global_context::GlobalContext>,
     zones: &records::DerivedPrivacyZones,
 ) -> Result<(), String> {
-    let _guard = LEDGER_WRITE
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
+    let _guard = ledger_lock().lock().await;
+    let _backing = lock_ledger_backing(workspace).await?;
     save_ledger_locked(workspace, paths, gcx, zones).await
 }
 
@@ -847,12 +1052,7 @@ async fn save_ledger_locked(
     gcx: &std::sync::Arc<crate::global_context::GlobalContext>,
     zones: &records::DerivedPrivacyZones,
 ) -> Result<(), String> {
-    let path = workspace.join("privacy_ledger.json");
-    let mut entries: Vec<(PathBuf, records::DerivedZone)> = match tokio::fs::read(&path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(e) => return Err(e.to_string()),
-    };
+    let mut entries = read_ledger_locked(workspace).await?.unwrap_or_default();
     for path in paths {
         if let Some(zone) = records::derived_zone_for_path(gcx, &path, zones) {
             entries.retain(|(p, _)| p != &path);
@@ -862,11 +1062,41 @@ async fn save_ledger_locked(
     if entries.len() > 10000 {
         return Err("Python privacy ledger exceeds 10000 entries".into());
     }
-    super::workspace::atomic_write(
-        &path,
-        &serde_json::to_vec(&entries).map_err(|e| e.to_string())?,
-    )
-    .await
+    write_ledger_locked(workspace, entries, &gcx.config_dir.join("python_state.key")).await
+}
+
+pub(crate) async fn write_fork_ledger(workspace: &Path, entries: Ledger, key_path: &Path) -> Result<(), String> {
+    let _guard = ledger_lock().lock().await;
+    let _backing = lock_ledger_backing(workspace).await?;
+    if read_ledger_locked(workspace).await?.is_some() {
+        return Err("Destination already has a Python privacy ledger".into());
+    }
+    write_ledger_locked(workspace, entries, key_path).await
+}
+
+async fn write_ledger_locked(workspace: &Path, entries: Ledger, key_path: &Path) -> Result<(), String> {
+    let bytes = serde_json::to_vec(&entries).map_err(|error| error.to_string())?;
+    let digest = ledger_digest(&bytes);
+    let key = super::workspace::PythonWorkspace::signing_key(key_path).await?;
+    let signature = refact_python_kernel::snapshot::sign_with_taint(
+        &key, &digest, "python-privacy-ledger-v1", &ledger_identity(workspace).await?,
+    );
+    let record = serde_json::to_vec(&LedgerRecovery { signature, entries })
+        .map_err(|error| error.to_string())?;
+    let slot = current_ledger(workspace).await?.map_or(0, |(slot, _)| 1 - slot);
+    let backup = workspace.join(RECOVERY_LEDGERS[slot]);
+    super::workspace::atomic_write(&backup, &record).await?;
+    if let Err(error) = super::workspace::sync_dir(workspace).await {
+        tokio::fs::remove_file(&backup).await.map_err(|cleanup| {
+            format!("the privacy ledger is not durable: {error}; cannot remove staged copy: {cleanup}")
+        })?;
+        return Err(format!("the privacy ledger is not durable: {error}"));
+    }
+    write_synced(workspace, LEDGER_DIGEST, format!("{slot}:{digest}").as_bytes()).await?;
+    if super::workspace::interrupted(workspace, "ledger_before_primary") {
+        return Err("Injected disk-full error before Python ledger publication".into());
+    }
+    write_synced(workspace, LEDGER, &bytes).await
 }
 
 pub async fn written_files(

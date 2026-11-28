@@ -151,6 +151,7 @@ pub(crate) enum ForcedAsk {
     HumanAutomation,
     BoardReviewPolicy,
     BoardOwnership,
+    PythonRecovery,
 }
 
 impl ForcedAsk {
@@ -159,6 +160,7 @@ impl ForcedAsk {
         ForcedAsk::HumanAutomation,
         ForcedAsk::BoardReviewPolicy,
         ForcedAsk::BoardOwnership,
+        ForcedAsk::PythonRecovery,
     ];
 
     pub(crate) fn rule(self) -> &'static str {
@@ -171,6 +173,7 @@ impl ForcedAsk {
                 "Changing the board review policy requires your approval"
             }
             ForcedAsk::BoardOwnership => "Changing board ownership requires your approval",
+            ForcedAsk::PythonRecovery => "Restarting or recovering Python requires your approval",
         }
     }
 
@@ -178,14 +181,14 @@ impl ForcedAsk {
     fn of(
         protected_edit: bool,
         forced_automation: bool,
-        board_authority: Option<ForcedAsk>,
+        explicit: Option<ForcedAsk>,
     ) -> Option<ForcedAsk> {
         if protected_edit {
             Some(ForcedAsk::ProtectedConfig)
         } else if forced_automation {
             Some(ForcedAsk::HumanAutomation)
         } else {
-            board_authority
+            explicit
         }
     }
 }
@@ -3193,6 +3196,7 @@ mod tests {
             (true, true, None),
             (false, false, Some(ForcedAsk::BoardReviewPolicy)),
             (false, false, Some(ForcedAsk::BoardOwnership)),
+            (false, false, Some(ForcedAsk::PythonRecovery)),
         ] {
             let forced = ForcedAsk::of(protected, automation, policy).unwrap();
             assert!(ForcedAsk::ALL.contains(&forced), "{forced:?}");
@@ -4340,6 +4344,7 @@ fn remove_interrupted_inline_python(
             || !calls.iter().any(|call| {
                 call.id == result.tool_call_id
                     && call.function.name == "python"
+                    && !crate::tools::tool_python::is_recovery_call(call)
                     && !python_requests_background(call)
             })
     });
@@ -4732,13 +4737,18 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     },
                 );
                 drop(context);
-                let board_authority = (resolved_tool_name == "task_board_authority")
+                let explicit_confirmation = (resolved_tool_name == "task_board_authority")
                     .then(|| {
                         [ForcedAsk::BoardReviewPolicy, ForcedAsk::BoardOwnership]
                             .into_iter()
                             .find(|rule| result.result.rule == rule.rule())
                     })
-                    .flatten();
+                    .flatten()
+                    .or_else(|| {
+                        (resolved_tool_name == "python"
+                            && crate::tools::tool_python::has_recovery_action(tool_call))
+                            .then_some(ForcedAsk::PythonRecovery)
+                    });
                 let adjust = |mut action: &'static str, auto: bool| {
                     if protected_edit && action != "deny" {
                         action = "ask";
@@ -4748,7 +4758,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     {
                         action = "allow";
                     }
-                    if (forced_automation_confirmation || board_authority.is_some())
+                    if (forced_automation_confirmation || explicit_confirmation.is_some())
                         && action != "deny"
                     {
                         action = "ask";
@@ -4775,7 +4785,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 let rule_text = if let Some(forced) = ForcedAsk::of(
                     protected_edit,
                     forced_automation_confirmation,
-                    board_authority,
+                    explicit_confirmation,
                 ) {
                     forced.rule().into()
                 } else {
@@ -5562,7 +5572,8 @@ async fn execute_admitted_tool(
     let model_id = model_id.map(str::to_owned);
     let call_for_error = tool_call.clone();
     let runtime = app.runtime.tool_jobs.clone();
-    let is_python = tool_call.function.name == "python";
+    let is_python = tool_call.function.name == "python"
+        && !crate::tools::tool_python::is_recovery_call(&tool_call);
     let force_background = python_requests_background(&tool_call);
     let (admission_abort, execution_abort) = {
         let context = ccx.lock().await;
@@ -6346,7 +6357,9 @@ async fn execute_tools_inner(
     let python_chat = ccx.lock().await.chat_id.clone();
     let mut python_reservations =
         PythonTicketCleanup::new(app.clone(), python_chat.clone(), Vec::new());
-    for call in tool_calls.iter().filter(|c| c.function.name == "python") {
+    for call in tool_calls.iter().filter(|c| {
+        c.function.name == "python" && !crate::tools::tool_python::is_recovery_call(c)
+    }) {
         let ticket = app
             .python_tool
             .registry
