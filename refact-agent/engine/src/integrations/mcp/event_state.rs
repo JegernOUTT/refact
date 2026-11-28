@@ -21,7 +21,7 @@ use crate::event_bus::{hub::Partition, project_id, project_key};
 use crate::global_context::GlobalContext;
 use crate::http::routers::v1::work;
 
-use super::mcp_auth::MCPOAuthTokens;
+use super::mcp_auth::{oauth_token_matches, MCPOAuthTokens};
 use super::mcp_interactions::PendingInteractions;
 use super::session_mcp::{MCPAuthStatus, MCPConnectionStatus, SessionMCP, PROGRESS_STALE_MS};
 
@@ -291,11 +291,10 @@ impl OAuthConfig {
         Self { auth_type, ..Self::default() }
     }
 
-    fn with_tokens(mut self, value: &Value, tokens: Option<&MCPOAuthTokens>) -> Self {
+    fn with_tokens(mut self, path: &str, value: &Value, tokens: Option<&MCPOAuthTokens>) -> Self {
         let url = value.get("url").and_then(Value::as_str).map(str::trim);
         if self.auth_type == "oauth2_pkce" {
-            if let Some(tokens) = tokens.filter(|tokens| !tokens.access_token.is_empty()
-                && tokens.bound_url.as_deref() == url && url.is_some()) {
+            if let Some(tokens) = tokens.filter(|tokens| oauth_token_matches(path, url, tokens)) {
                 self.has_bound_token = true;
                 self.expires_at = tokens.expires_at;
             }
@@ -384,7 +383,7 @@ pub(crate) async fn refresh_configured_oauth(
                 }
             }
         } else { None };
-        configured.insert(path.to_owned(), config.with_tokens(value, tokens.as_ref()));
+        configured.insert(path.to_owned(), config.with_tokens(path, value, tokens.as_ref()));
     }
     apply_configured_oauth(gcx, expected_revision, configured)
 }
@@ -439,7 +438,7 @@ pub(super) async fn configure_native(gcx: &GlobalContext, path: &str, value: &Va
     let config = OAuthConfig::from_config(value);
     let config = if config.auth_type == "oauth2_pkce" {
         match super::mcp_auth::load_private_tokens(&gcx.config_dir, path).await {
-            Ok(tokens) => config.with_tokens(value, tokens.as_ref()),
+            Ok(tokens) => config.with_tokens(path, value, tokens.as_ref()),
             Err(error) => {
                 tracing::warn!(%error, "Could not load MCP OAuth status");
                 config
@@ -902,6 +901,7 @@ mod tests {
         super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &MCPOAuthTokens {
             access_token: "secret-token".into(), expires_at: token_expiry,
             scopes: vec!["opaque-scope".into()], bound_url: Some("opaque-url".into()),
+            bound_issuer: Some("https://issuer.example".into()),
             ..Default::default()
         }).await.unwrap();
         assert!(refresh_configured_oauth(&gcx, configured_oauth_revision(&gcx), vec![(path, &config)]).await);
@@ -968,6 +968,7 @@ mod tests {
         assert_eq!(snapshot(&gcx, oauth_key(&gcx, path)).await["authenticated"], false);
         oauth_token_changed(&gcx, path, None);
         tokens.bound_url = Some("right".into());
+        tokens.bound_issuer = Some("https://issuer.example".into());
         super::super::mcp_auth::save_private_tokens(&gcx.config_dir, path, &tokens).await.unwrap();
         assert!(!refresh_configured_oauth(&gcx, stale, vec![(path, &config)]).await);
         assert_eq!(

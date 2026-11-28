@@ -5824,6 +5824,7 @@ dependencies = [
  "tokenizers",
  "tokio",
  "tokio-rusqlite",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tower 0.4.13",

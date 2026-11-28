@@ -300,10 +300,10 @@ pub async fn persist_gateway_tokens(
     };
     if auth_identity(&binding) != expected_identity
         || binding.url != expected_url
-        || tokens.bound_url.as_deref() != Some(expected_url)
     {
         return Err("LiteLLM identity or resource changed during authentication".into());
     }
+    crate::integrations::mcp::mcp_auth::gateway_oauth::validate_token_binding(tokens, &binding.url)?;
     let owner = binding.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
     crate::integrations::mcp::mcp_auth::clear_tokens_from_config(config_path).await?;
     crate::integrations::mcp::mcp_auth::save_private_tokens(&owner.config_dir, config_path, tokens).await
@@ -446,13 +446,14 @@ async fn ensure_file(
         "available":{"on_your_laptop":true,"when_isolated":true},
         "confirmation":{"ask_user":["*"],"deny":[]}, "litellm_managed_server_id": selection.server_id,
     })).expect("static MCP configuration"));
-    value
+    let mapping = value
         .as_mapping_mut()
-        .ok_or_else(|| error(StatusCode::CONFLICT, "Invalid managed configuration"))?
-        .insert(
-            serde_yaml::Value::String("litellm_managed_provider".into()),
-            serde_yaml::Value::String(instance.into()),
-        );
+        .ok_or_else(|| error(StatusCode::CONFLICT, "Invalid managed configuration"))?;
+    mapping.remove("oauth_tokens");
+    mapping.insert(
+        serde_yaml::Value::String("litellm_managed_provider".into()),
+        serde_yaml::Value::String(instance.into()),
+    );
     if value.get("url").and_then(serde_yaml::Value::as_str) != Some(url) {
         value
             .as_mapping_mut()
@@ -1189,6 +1190,12 @@ mod tests {
                 .is_err()
         );
         tokens.bound_url = Some(expected_url.into());
+        assert!(persist_gateway_tokens(&file, &identity, expected_url, &tokens)
+            .await.unwrap_err().contains("no issuer binding"));
+        tokens.bound_issuer = Some("https://gateway.example/proxy/Other".into());
+        assert!(persist_gateway_tokens(&file, &identity, expected_url, &tokens)
+            .await.unwrap_err().contains("not on the approved gateway"));
+        tokens.bound_issuer = Some("https://gateway.example/proxy".into());
         persist_gateway_tokens(&file, &identity, expected_url, &tokens)
             .await
             .unwrap();
@@ -1211,6 +1218,7 @@ mod tests {
     }
 
     fn sample_tokens(url: &str) -> crate::integrations::mcp::mcp_auth::MCPOAuthTokens {
+        let gateway = url.strip_suffix("/Slack/mcp").unwrap();
         crate::integrations::mcp::mcp_auth::MCPOAuthTokens {
             access_token: "oauth-access".into(),
             refresh_token: "oauth-refresh".into(),
@@ -1219,9 +1227,65 @@ mod tests {
             client_secret: None,
             scopes: Vec::new(),
             bound_url: Some(url.into()),
-            bound_issuer: None,
+            bound_issuer: Some(gateway.into()),
             resource_metadata_url: None,
         }
+    }
+
+    #[tokio::test]
+    async fn managed_legacy_records_are_not_used_even_with_a_fresh_access_token() {
+        use crate::integrations::mcp::mcp_auth::{gateway_oauth, save_private_tokens};
+        let (base, seen) = serve_gateway(|_, _| (404, "{}".into())).await;
+        let (gcx, file, _) = binding_fixture_at(&format!("{base}/proxy")).await;
+        let url = format!("{base}/proxy/Slack/mcp");
+        let mut tokens = sample_tokens(&url);
+        tokens.bound_issuer = None;
+        tokens.client_secret = Some("old-client-secret".into());
+        // This fixture is deliberately written via the private store, not managed persistence.
+        for expires_at in [0, 1] {
+            tokens.expires_at = expires_at;
+            save_private_tokens(&gcx.config_dir, &file, &tokens).await.unwrap();
+            let error = gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap_err();
+            assert!(error.contains("no issuer binding; sign in again"));
+            assert!(!error.contains("old-client-secret"));
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        stop(&gcx, &file, true).await;
+    }
+
+    #[tokio::test]
+    async fn managed_refresh_rechecks_issuer_and_never_falls_back_to_access_token_on_mismatch() {
+        use crate::integrations::mcp::mcp_auth::{gateway_oauth, load_private_tokens};
+        let (base, seen) = serve_gateway(|base, path| match path {
+            "/.well-known/oauth-protected-resource/proxy/Slack/mcp" => (200, format!(r#"{{"resource":"{base}/proxy/Slack/mcp","authorization_servers":["{base}/proxy/mcp"]}}"#)),
+            "/.well-known/oauth-authorization-server/proxy/mcp" => (200, format!(r#"{{"issuer":"{base}/proxy/mcp","authorization_endpoint":"{base}/proxy/authorize/mcp-session","token_endpoint":"{base}/proxy/token"}}"#)),
+            "/proxy/token" => (200, r#"{"access_token":"refreshed-access","expires_in":3600}"#.into()),
+            _ => (404, "{}".into()),
+        }).await;
+        let (gcx, file, _) = binding_fixture_at(&format!("{base}/proxy")).await;
+        let identity = gateway_identity(&file).await.unwrap().unwrap();
+        let url = format!("{base}/proxy/Slack/mcp");
+        let mut tokens = sample_tokens(&url);
+        tokens.expires_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_millis() as i64 + 180_000;
+        tokens.client_secret = Some("private-client-secret".into());
+        persist_gateway_tokens(&file, &identity, &url, &tokens).await.unwrap();
+        assert_eq!(gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap_err(),
+            "Stored managed OAuth issuer no longer matches the authorization server; sign in again");
+        assert!(seen.lock().unwrap().iter().all(|(path, _)| path != "/proxy/token"));
+        assert_eq!(load_private_tokens(&gcx.config_dir, &file).await.unwrap(), Some(tokens.clone()));
+
+        tokens.bound_issuer = Some(format!("{base}/proxy/mcp"));
+        persist_gateway_tokens(&file, &identity, &url, &tokens).await.unwrap();
+        assert_eq!(gateway_oauth::current_gateway_access_token(&file, &url).await.unwrap().as_deref(), Some("refreshed-access"));
+        let refreshed = load_private_tokens(&gcx.config_dir, &file).await.unwrap().unwrap();
+        assert_eq!(refreshed.bound_issuer, tokens.bound_issuer);
+        assert_eq!(refreshed.bound_url, tokens.bound_url);
+        assert_eq!(refreshed.refresh_token, tokens.refresh_token);
+        assert_eq!(refreshed.client_secret, tokens.client_secret);
+        assert_eq!(seen.lock().unwrap().iter().filter(|(path, key)|
+            path == "/proxy/token" && key.as_deref() == Some("Bearer private-provider-key")).count(), 1);
+        stop(&gcx, &file, true).await;
     }
 
     #[tokio::test]

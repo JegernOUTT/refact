@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,9 +14,11 @@ use tokio::sync::Notify;
 use url::Url;
 
 use super::fixture::{method, rpc_reply, SseStreams, Transport};
+use super::tls::{fixture_client, HttpsServer};
 use super::{loopback_listener, sleep, Duration, Engine, HttpServer, Instant, WAIT};
 
-const CIMD_ID: &str = "https://client-metadata.invalid/refact.json";
+const CIMD_PATH: &str = "/refact-client.json";
+const CALLBACK_PATH: &str = "/v1/mcp/oauth/callback";
 const PREREG_ID: &str = "fixture-preregistered-client";
 const DCR_ID: &str = "fixture-dynamic-client";
 const READ: &str = "mcp.read";
@@ -24,28 +27,32 @@ const GATEWAY_KEY: &str = "fixture-litellm-api-key";
 const MANAGED_PATH: &str = "/Fixture/mcp";
 type Fields = BTreeMap<String, String>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Client {
     Dynamic,
     Managed,
     Preregistered,
-    MetadataDocument,
+    MetadataDocument(String),
 }
 
 impl Client {
-    fn id(self) -> &'static str {
+    fn id(&self) -> &str {
         match self {
             Self::Dynamic | Self::Managed => DCR_ID,
             Self::Preregistered => PREREG_ID,
-            Self::MetadataDocument => CIMD_ID,
+            Self::MetadataDocument(url) => url,
         }
     }
 
-    fn settings(self) -> Value {
+    fn advertises_dynamic_registration(&self) -> bool {
+        matches!(self, Self::Dynamic | Self::Managed)
+    }
+
+    fn settings(&self) -> Value {
         match self {
             Self::Dynamic | Self::Managed => json!({}),
             Self::Preregistered => json!({"oauth2_client_id": PREREG_ID}),
-            Self::MetadataDocument => json!({"oauth2_client_metadata_url": CIMD_ID}),
+            Self::MetadataDocument(url) => json!({"oauth2_client_metadata_url": url}),
         }
     }
 }
@@ -63,6 +70,7 @@ struct Transcript {
     denied_calls: usize,
     accepted_calls: Vec<String>,
     requires_write: bool,
+    authorization_headers: Vec<String>,
     exchange_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
@@ -71,6 +79,7 @@ struct Issuer {
     base: String,
     callback: String,
     client: Client,
+    metadata_fetcher: Option<reqwest::Client>,
     mismatch: bool,
     transport: Transport,
     rotate: bool,
@@ -111,7 +120,8 @@ impl Issuer {
             base: format!("http://{}", listener.local_addr().unwrap()),
             callback: hosted_callback
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("{}/v1/mcp/oauth/callback", engine.server.base)),
+                .unwrap_or_else(|| format!("{}{CALLBACK_PATH}", engine.server.base)),
+            metadata_fetcher: matches!(&client, Client::MetadataDocument(_)).then(fixture_client),
             client,
             mismatch,
             transport,
@@ -135,7 +145,6 @@ impl Issuer {
             "/.well-known/oauth-authorization-server",
             get(issuer_metadata),
         )
-        .route("/register", post(register))
         .route("/authorize", get(authorize))
         .route("/token", post(token))
         .route("/v1/mcp/server", get(gateway_inventory))
@@ -145,9 +154,41 @@ impl Issuer {
             get(gateway_empty),
         )
         .route("/v1/mcp/server/:id/user-env-vars", get(gateway_empty))
-        .route("/v1/models", get(gateway_models))
-        .with_state(issuer.clone());
-        (HttpServer::start(router, listener), issuer)
+        .route("/v1/models", get(gateway_models));
+        let router = if issuer.client.advertises_dynamic_registration() {
+            router.route("/register", post(register))
+        } else {
+            router
+        };
+        (
+            HttpServer::start(router.with_state(issuer.clone()), listener),
+            issuer,
+        )
+    }
+
+    async fn assert_no_registration_endpoint(&self, engine: &Engine) {
+        let metadata: Value = engine
+            .client
+            .get(format!(
+                "{}/.well-known/oauth-authorization-server",
+                self.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(metadata.get("registration_endpoint").is_none());
+        let response = engine
+            .client
+            .post(format!("{}/register", self.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     }
 
     async fn configure(&self, engine: &Engine) -> String {
@@ -161,7 +202,84 @@ impl Issuer {
         config
     }
 
+    async fn validate_client_metadata(
+        &self,
+        url: &str,
+        redirect_uri: &str,
+    ) -> Result<(), &'static str> {
+        let fetcher = self.metadata_fetcher.as_ref().expect("CIMD client");
+        let response = fetcher
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| "client metadata fetch failed")?;
+        if !response.status().is_success() {
+            return Err("client metadata fetch failed");
+        }
+        let document: Value = response
+            .json()
+            .await
+            .map_err(|_| "malformed client metadata document")?;
+        if document["client_id"] != url
+            || document["token_endpoint_auth_method"] != "none"
+            || !document["redirect_uris"]
+                .as_array()
+                .is_some_and(|uris| uris.iter().any(|uri| uri == redirect_uri))
+        {
+            return Err("client metadata document does not authorize this request");
+        }
+        Ok(())
+    }
+
     async fn login(&self, engine: &Engine, config: &str, expected_scope: &str) {
+        self.login_with_browser(engine, config, expected_scope, &engine.client)
+            .await;
+    }
+
+    async fn login_with_browser(
+        &self,
+        engine: &Engine,
+        config: &str,
+        expected_scope: &str,
+        browser: &reqwest::Client,
+    ) {
+        let response = self
+            .start_browser_authorization(engine, config, expected_scope, browser)
+            .await;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::FOUND,
+            "issuer rejected authorize URL: {}",
+            response.text().await.unwrap()
+        );
+        let redirect = Url::parse(
+            response.headers()[reqwest::header::LOCATION]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut callback = redirect.clone();
+        callback.set_query(None);
+        assert_eq!(callback.as_str(), self.callback);
+        let response = browser.get(redirect).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert!(
+            body.contains("Authentication Successful"),
+            "OAuth callback failed: {body}"
+        );
+        if self.client != Client::Managed {
+            assert_private_credentials(config).await;
+        }
+    }
+
+    async fn start_browser_authorization(
+        &self,
+        engine: &Engine,
+        config: &str,
+        expected_scope: &str,
+        browser: &reqwest::Client,
+    ) -> reqwest::Response {
         let mut request = json!({"config_path": config});
         if self.client == Client::Managed {
             request["scopes"] = json!([expected_scope]);
@@ -182,35 +300,7 @@ impl Issuer {
         let query: Fields = url.query_pairs().into_owned().collect();
         assert_eq!(query["scope"], expected_scope);
 
-        let response = engine.client.get(url).send().await.unwrap();
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::FOUND,
-            "issuer rejected authorize URL: {}",
-            response.text().await.unwrap()
-        );
-        let redirect = Url::parse(
-            response.headers()[reqwest::header::LOCATION]
-                .to_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let mut callback = redirect.clone();
-        callback.set_query(None);
-        assert_eq!(callback.as_str(), self.callback);
-        let mut worker_callback = Url::parse(&engine.server.base).unwrap();
-        worker_callback.set_path(redirect.path());
-        worker_callback.set_query(redirect.query());
-        let response = engine.client.get(worker_callback).send().await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let body = response.text().await.unwrap();
-        assert!(
-            body.contains("Authentication Successful"),
-            "OAuth callback failed: {body}"
-        );
-        if self.client != Client::Managed {
-            assert_private_credentials(config).await;
-        }
+        browser.get(url).send().await.unwrap()
     }
 }
 
@@ -248,15 +338,19 @@ async fn issuer_metadata(State(issuer): State<Issuer>, headers: HeaderMap) -> Re
     if !gateway_key_matches(&issuer, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    Json(json!({
+    let mut metadata = json!({
         "issuer": if issuer.mismatch { format!("{}/wrong-issuer", issuer.base) } else { issuer.base.clone() },
         "authorization_endpoint": format!("{}/authorize", issuer.base),
         "token_endpoint": format!("{}/token", issuer.base),
-        "registration_endpoint": format!("{}/register", issuer.base),
         "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none"], "code_challenge_methods_supported": ["S256"],
         "scopes_supported": [READ, "mcp.write"], "client_id_metadata_document_supported": true,
-    })).into_response()
+        "authorization_response_iss_parameter_supported": issuer.client == Client::Managed,
+    });
+    if issuer.client.advertises_dynamic_registration() {
+        metadata["registration_endpoint"] = json!(format!("{}/register", issuer.base));
+    }
+    Json(metadata).into_response()
 }
 
 async fn register(
@@ -292,24 +386,35 @@ async fn authorize(
         )
             .into_response();
     }
+    if !is(&query, "response_type", "code")
+        || !is(&query, "client_id", issuer.client.id())
+        || !is(&query, "resource", &issuer.resource())
+        || !is(&query, "redirect_uri", &issuer.callback)
+        || !is(&query, "code_challenge_method", "S256")
+        || !query
+            .get("code_challenge")
+            .is_some_and(|value| value.len() == 43)
+        || !query.get("state").is_some_and(|value| !value.is_empty())
+    {
+        return (StatusCode::BAD_REQUEST, "unexpected authorize parameters").into_response();
+    }
+    if matches!(&issuer.client, Client::MetadataDocument(_)) {
+        if let Err(error) = issuer
+            .validate_client_metadata(&query["client_id"], &query["redirect_uri"])
+            .await
+        {
+            return (StatusCode::BAD_REQUEST, error).into_response();
+        }
+    }
     let mut transcript = issuer.transcript.lock().unwrap();
     let scope = if transcript.requires_write {
         WRITE
     } else {
         READ
     };
-    if !is(&query, "response_type", "code")
-        || !is(&query, "client_id", issuer.client.id())
-        || !is(&query, "resource", &issuer.resource())
-        || !is(&query, "redirect_uri", &issuer.callback)
-        || !is(&query, "scope", scope)
-        || !is(&query, "code_challenge_method", "S256")
-        || !query
-            .get("code_challenge")
-            .is_some_and(|value| value.len() == 43)
-        || !query.get("state").is_some_and(|value| !value.is_empty())
+    if !is(&query, "scope", scope)
         || (matches!(issuer.client, Client::Dynamic | Client::Managed)
-            && transcript.registrations.len() != 1)
+            && transcript.registrations.is_empty())
     {
         return (StatusCode::BAD_REQUEST, "unexpected authorize parameters").into_response();
     }
@@ -320,6 +425,9 @@ async fn authorize(
         .query_pairs_mut()
         .append_pair("code", &code)
         .append_pair("state", &query["state"]);
+    if issuer.client == Client::Managed {
+        redirect.query_pairs_mut().append_pair("iss", &issuer.base);
+    }
     transcript.pending_codes.insert(code, query);
     (
         StatusCode::FOUND,
@@ -416,6 +524,9 @@ fn authenticate(
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
+    transcript
+        .authorization_headers
+        .extend(auth.map(str::to_owned));
     let scope = auth
         .and_then(|auth| transcript.issued_tokens.get(auth))
         .filter(|(_, expiry)| Instant::now() < *expiry)
@@ -485,6 +596,9 @@ async fn sse_message(
 async fn browser_login(client: Client, consent: bool, transport: Transport) {
     let engine = Engine::start().await;
     let (_server, issuer) = Issuer::start(&engine, None, client, false, transport, false);
+    if issuer.client == Client::Preregistered {
+        issuer.assert_no_registration_endpoint(&engine).await;
+    }
     let config = issuer.configure(&engine).await;
     issuer.login(&engine, &config, READ).await;
     let tool = engine.echo_tool(&config, "auth-fixture").await;
@@ -535,7 +649,7 @@ async fn browser_login(client: Client, consent: bool, transport: Transport) {
     let transcript = issuer.transcript.lock().unwrap();
     assert_eq!(
         transcript.registrations.len(),
-        usize::from(client == Client::Dynamic)
+        usize::from(issuer.client == Client::Dynamic)
     );
     assert_eq!(transcript.grants.len(), if consent { 2 } else { 1 });
     if transport == Transport::Sse {
@@ -607,7 +721,105 @@ async fn invalid_access_token_prompts_reauth_without_replaying_the_tool() {
 
 #[tokio::test]
 async fn browser_pkce_client_id_metadata_document() {
-    browser_login(Client::MetadataDocument, false, Transport::Http).await;
+    let engine = Engine::start().await;
+    let listener = loopback_listener();
+    let client_id = format!("{}{CIMD_PATH}", HttpsServer::base(&listener));
+    let document = json!({
+        "client_id": client_id,
+        "client_name": "Refact CIMD Fixture",
+        "redirect_uris": [format!("{}{CALLBACK_PATH}", engine.server.base)],
+        "token_endpoint_auth_method": "none",
+    });
+    let (_document_server, fetches) =
+        serve_client_metadata(listener, StatusCode::OK, document.to_string());
+    let (_server, issuer) = Issuer::start(
+        &engine,
+        None,
+        Client::MetadataDocument(client_id.clone()),
+        false,
+        Transport::Http,
+        false,
+    );
+    issuer.assert_no_registration_endpoint(&engine).await;
+    let config = issuer.configure(&engine).await;
+    issuer.login(&engine, &config, READ).await;
+    let tool = engine.echo_tool(&config, "auth-fixture").await;
+    assert_eq!(engine.detail(&config).await["auth_status"], "authenticated");
+    engine.call_echo(&tool, "cimd-user-token").await;
+    assert_eq!(fetches.load(Ordering::Relaxed), 1);
+    let transcript = issuer.transcript.lock().unwrap();
+    assert!(transcript.registrations.is_empty(), "CIMD must not use DCR");
+    assert_eq!(transcript.authorizations.len(), 1);
+    assert_eq!(transcript.authorizations[0]["client_id"], client_id);
+    assert_eq!(transcript.grants.len(), 1);
+    assert_eq!(transcript.grants[0]["client_id"], client_id);
+    assert_eq!(transcript.denied_calls, 0);
+    assert_eq!(transcript.accepted_calls, ["Bearer fixture-user-token-1"]);
+}
+
+fn serve_client_metadata(
+    listener: std::net::TcpListener,
+    status: StatusCode,
+    body: String,
+) -> (HttpsServer, Arc<AtomicUsize>) {
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let observe = fetches.clone();
+    let router = Router::new().route(
+        CIMD_PATH,
+        get(move || async move {
+            observe.fetch_add(1, Ordering::Relaxed);
+            (status, [(header::CONTENT_TYPE, "application/json")], body)
+        }),
+    );
+    (HttpsServer::start(router, listener), fetches)
+}
+
+async fn assert_client_metadata_rejected(status: StatusCode, body: &str, expected_error: &str) {
+    let engine = Engine::start().await;
+    let listener = loopback_listener();
+    let client_id = format!("{}{CIMD_PATH}", HttpsServer::base(&listener));
+    let (_document_server, fetches) = serve_client_metadata(listener, status, body.to_owned());
+    let (_server, issuer) = Issuer::start(
+        &engine,
+        None,
+        Client::MetadataDocument(client_id),
+        false,
+        Transport::Http,
+        false,
+    );
+    let config = issuer.configure(&engine).await;
+    let response = issuer
+        .start_browser_authorization(&engine, &config, READ, &engine.client)
+        .await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(reqwest::header::LOCATION));
+    assert_eq!(response.text().await.unwrap(), expected_error);
+    assert_eq!(fetches.load(Ordering::Relaxed), 1);
+    let transcript = issuer.transcript.lock().unwrap();
+    assert!(transcript.registrations.is_empty());
+    assert!(transcript.authorizations.is_empty());
+    assert!(transcript.pending_codes.is_empty());
+    assert!(transcript.grants.is_empty());
+}
+
+#[tokio::test]
+async fn browser_pkce_rejects_malformed_client_id_metadata_document() {
+    assert_client_metadata_rejected(
+        StatusCode::OK,
+        "{invalid json",
+        "malformed client metadata document",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn browser_pkce_rejects_unavailable_client_id_metadata_document() {
+    assert_client_metadata_rejected(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "",
+        "client metadata fetch failed",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -690,24 +902,131 @@ async fn native_logout_invalidates_an_inflight_browser_callback() {
 
 #[tokio::test]
 async fn browser_pkce_hosted_https_callback_forwarded_to_worker() {
-    const CALLBACK: &str = "https://refact-callback.invalid/v1/mcp/oauth/callback";
-    let engine = Engine::start_with_callback(Some(CALLBACK)).await;
+    let listener = loopback_listener();
+    let callback = format!("{}{CALLBACK_PATH}", HttpsServer::base(&listener));
+    let engine = Engine::start_with_callback(Some(&callback)).await;
+    let worker = engine.server.base.clone();
+    let ingress_client = engine.client.clone();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let observe = received.clone();
+    let ingress = Router::new().route(
+        CALLBACK_PATH,
+        get(
+            move |OriginalUri(uri): OriginalUri, Query(query): Query<Fields>| async move {
+                observe.lock().unwrap().push(query);
+                let response = ingress_client
+                    .get(format!("{worker}{uri}"))
+                    .send()
+                    .await
+                    .unwrap();
+                let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+                (status, axum::response::Html(response.text().await.unwrap()))
+            },
+        ),
+    );
+    let _ingress = HttpsServer::start(ingress, listener);
+    assert!(engine
+        .client
+        .get(&callback)
+        .send()
+        .await
+        .unwrap_err()
+        .is_connect());
+    assert!(received.lock().unwrap().is_empty());
     let (_server, issuer) = Issuer::start(
         &engine,
-        Some(CALLBACK),
+        Some(&callback),
         Client::Preregistered,
         false,
         Transport::Http,
         false,
     );
     let config = issuer.configure(&engine).await;
-    issuer.login(&engine, &config, READ).await;
+    issuer
+        .login_with_browser(&engine, &config, READ, &fixture_client())
+        .await;
     let tool = engine.echo_tool(&config, "auth-fixture").await;
     engine.call_echo(&tool, "hosted-callback").await;
     let transcript = issuer.transcript.lock().unwrap();
-    assert_eq!(transcript.authorizations[0]["redirect_uri"], CALLBACK);
-    assert_eq!(transcript.grants[0]["redirect_uri"], CALLBACK);
+    let received = received.lock().unwrap();
+    assert_eq!(
+        received.len(),
+        1,
+        "browser must reach the HTTPS ingress exactly once"
+    );
+    assert_eq!(transcript.authorizations.len(), 1);
+    assert_eq!(transcript.grants.len(), 1);
+    assert_eq!(transcript.authorizations[0]["redirect_uri"], callback);
+    assert_eq!(transcript.grants[0]["redirect_uri"], callback);
+    assert_eq!(received[0]["state"], transcript.authorizations[0]["state"]);
+    assert_eq!(received[0]["code"], transcript.grants[0]["code"]);
     assert_eq!(transcript.accepted_calls, ["Bearer fixture-user-token-1"]);
+}
+
+#[tokio::test]
+async fn legacy_yaml_oauth_is_deleted_on_restart_and_requires_fresh_sign_in() {
+    let engine = Engine::start().await;
+    let listener = loopback_listener();
+    let callback = format!("http://{}{CALLBACK_PATH}", listener.local_addr().unwrap());
+    let (_server, issuer) = Issuer::start(
+        &engine,
+        Some(&callback),
+        Client::Preregistered,
+        false,
+        Transport::Http,
+        false,
+    );
+    let config = issuer.configure(&engine).await;
+    let original = tokio::fs::read_to_string(&config).await.unwrap();
+    let mut legacy: serde_yaml::Value = serde_yaml::from_str(&original).unwrap();
+    legacy["oauth_tokens"] = serde_yaml::to_value(json!({
+        "access_token": "discarded-access", "refresh_token": "discarded-refresh",
+        "client_secret": "discarded-secret", "bound_url": issuer.resource(),
+        "bound_issuer": issuer.base, "expires_at": 0, "scopes": ["legacy.scope"]
+    }))
+    .unwrap();
+    tokio::fs::write(&config, serde_yaml::to_string(&legacy).unwrap())
+        .await
+        .unwrap();
+    let Engine {
+        server,
+        dirs,
+        ..
+    } = engine;
+    drop(server);
+    let engine = Engine::start_with_dirs_and_listener(dirs, true, None, listener).await;
+    assert_private_credentials(&config).await;
+    engine.wait_for_admitted(&config).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let detail = engine.detail(&config).await;
+        if detail["auth_status"] == "needs_login" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected fresh sign-in: {detail}"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(issuer.transcript.lock().unwrap().grants.is_empty());
+    assert!(issuer.transcript.lock().unwrap().accepted_calls.is_empty());
+    let store = engine.dirs.path().join(".config/refact/mcp_oauth_tokens");
+    assert!(!store.exists(), "inline credentials must not be migrated");
+
+    issuer.login(&engine, &config, READ).await;
+    let tool = engine.echo_tool(&config, "auth-fixture").await;
+    engine.call_echo(&tool, "fresh-sign-in").await;
+    let transcript = issuer.transcript.lock().unwrap();
+    assert_eq!(transcript.grants.len(), 1);
+    assert!(!transcript
+        .authorization_headers
+        .iter()
+        .any(|header| header.contains("discarded")));
+    assert!(
+        store.is_dir(),
+        "fresh credentials must use the private store"
+    );
 }
 
 #[tokio::test]
@@ -862,11 +1181,65 @@ async fn managed_litellm_gateway_requires_api_key_and_user_oauth_on_tool_calls()
     assert_eq!(server["enabled"], true);
     let config = server["integration_path"].as_str().unwrap();
     engine.wait_for_admitted(config).await;
+    let wrong_issuer = issuer
+        .start_browser_authorization(&engine, config, READ, &engine.client)
+        .await;
+    assert_eq!(wrong_issuer.status(), reqwest::StatusCode::FOUND);
+    let location = wrong_issuer.headers()[reqwest::header::LOCATION]
+        .to_str()
+        .unwrap();
+    let mut wrong_callback = Url::parse(location).unwrap();
+    let fields: Fields = wrong_callback.query_pairs().into_owned().collect();
+    wrong_callback.set_query(None);
+    wrong_callback
+        .query_pairs_mut()
+        .append_pair("state", &fields["state"])
+        .append_pair("code", &fields["code"])
+        .append_pair("iss", &format!("{}/other", issuer.base));
+    let rejected = engine
+        .client
+        .get(wrong_callback)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        rejected.contains("Authentication Failed") && rejected.contains("issuer does not match"),
+        "{rejected}"
+    );
+
+    let start: Value = engine
+        .post(
+            "/v1/mcp/oauth/start",
+            json!({"config_path": config, "scopes": [READ]}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = engine
+        .post(
+            "/v1/mcp/oauth/exchange",
+            json!({"session_id": start["session_id"], "code": "unused"}),
+        )
+        .await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("missing its issuer"));
+    assert!(issuer.transcript.lock().unwrap().grants.is_empty());
+
     issuer.login(&engine, config, READ).await;
     let tool = engine.echo_tool(config, "auth-fixture").await;
     engine.call_echo(&tool, "managed-gateway-oauth").await;
     let transcript = issuer.transcript.lock().unwrap();
-    assert_eq!(transcript.registrations.len(), 1);
+    assert_eq!(transcript.registrations.len(), 3);
     assert_eq!(transcript.grants.len(), 1);
     assert_eq!(transcript.accepted_calls, ["Bearer fixture-user-token-1"]);
 }

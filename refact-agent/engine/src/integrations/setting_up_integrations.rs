@@ -681,44 +681,26 @@ const OAUTH_TOKENS_FIELD: &str = "oauth_tokens";
 const TRANSPORT_SELECTOR_FIELDS: &[&str] = &["url", "command"];
 
 fn preserve_unknown_fields(
-    config_path: &std::path::Path,
+    mcp_config: bool,
     existing_text: &str,
     new_value: &mut serde_yaml::Value,
 ) {
-    let existing_value: serde_yaml::Value = match serde_yaml::from_str(existing_text) {
-        Ok(value) => value,
-        Err(_) => return,
+    let Some(new_map) = new_value.as_mapping_mut() else {
+        return;
     };
-    let existing_map = match existing_value.as_mapping() {
-        Some(map) => map.clone(),
-        None => return,
-    };
-    let new_map = match new_value.as_mapping_mut() {
-        Some(map) => map,
-        None => return,
-    };
-    let remote_transport = new_map
-        .get(&serde_yaml::Value::String("url".to_string()))
-        .and_then(|value| value.as_str())
-        .is_some_and(|url| !url.trim().is_empty());
-
-    if !remote_transport {
-        let key = serde_yaml::Value::String(OAUTH_TOKENS_FIELD.to_string());
-        if new_map.remove(&key).is_some() {
-            tracing::info!(
-                "dropping stale {} from {}: config no longer uses a remote transport",
-                OAUTH_TOKENS_FIELD,
-                config_path.display()
-            );
-        }
+    if mcp_config {
+        new_map.remove(OAUTH_TOKENS_FIELD);
     }
+    let Ok(serde_yaml::Value::Mapping(existing_map)) = serde_yaml::from_str(existing_text) else {
+        return;
+    };
 
     for (key, value) in existing_map {
         if new_map.contains_key(&key) {
             continue;
         }
         let key_name = key.as_str().unwrap_or_default();
-        if key_name == OAUTH_TOKENS_FIELD && !remote_transport {
+        if mcp_config && key_name == OAUTH_TOKENS_FIELD {
             continue;
         }
         if TRANSPORT_SELECTOR_FIELDS.contains(&key_name) {
@@ -728,7 +710,7 @@ fn preserve_unknown_fields(
     }
 }
 
-fn leading_marketplace_comments(existing_text: &str) -> String {
+pub(crate) fn leading_marketplace_comments(existing_text: &str) -> String {
     let mut preserved = String::new();
     for line in existing_text.lines() {
         if line.starts_with("# mcp_marketplace_") {
@@ -787,7 +769,8 @@ pub async fn integration_config_save(
         .await
         .unwrap_or_default();
     let mut sanitized_yaml = serde_yaml::to_value(sanitized_json).unwrap();
-    preserve_unknown_fields(&config_path, &existing_text, &mut sanitized_yaml);
+    let mcp_config = integr_name.starts_with("mcp_");
+    preserve_unknown_fields(mcp_config, &existing_text, &mut sanitized_yaml);
 
     let config_dir = config_path
         .parent()
@@ -805,11 +788,7 @@ pub async fn integration_config_save(
     gcx.tool_catalog_generations.advance_integrations();
 
     // If it is an mcp integration, ensure we restart or reconnect to the server
-    if config_path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .is_some_and(|f| f.starts_with("mcp_"))
-    {
+    if mcp_config {
         gcx.tool_catalog_generations.advance_mcp();
         let _ = load_integrations(gcx.clone(), &["**/mcp_*".to_string()]).await;
     }
@@ -838,31 +817,31 @@ mod tests {
     }
 
     #[test]
-    fn preserve_unknown_fields_restores_omitted_tokens() {
+    fn preserve_unknown_fields_does_not_restore_old_inline_tokens() {
         let existing = "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: kept\n";
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://mcp.example.com/mcp\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
-        assert_eq!(access_token_of(&new_value).as_deref(), Some("kept"));
+        assert_eq!(access_token_of(&new_value), None);
     }
 
     #[test]
-    fn preserve_unknown_fields_respects_caller_supplied_tokens() {
+    fn preserve_unknown_fields_discards_submitted_inline_tokens() {
         let existing = "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: old\n";
         let mut new_value: serde_yaml::Value = serde_yaml::from_str(
             "url: https://mcp.example.com/mcp\noauth_tokens:\n  access_token: fresh\n",
         )
         .unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
-        assert_eq!(access_token_of(&new_value).as_deref(), Some("fresh"));
+        assert_eq!(access_token_of(&new_value), None);
     }
 
     #[test]
@@ -871,7 +850,7 @@ mod tests {
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
@@ -884,7 +863,7 @@ mod tests {
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://mcp.example.com/mcp\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
@@ -908,7 +887,7 @@ mod tests {
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("url: https://new.example.com/mcp\nextra: new\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
@@ -929,7 +908,7 @@ mod tests {
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
@@ -953,7 +932,7 @@ mod tests {
         )
         .unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );
@@ -966,7 +945,7 @@ mod tests {
         let mut new_value: serde_yaml::Value =
             serde_yaml::from_str("command: uvx mcp-server-fetch\nurl: ''\n").unwrap();
         super::preserve_unknown_fields(
-            std::path::Path::new("/tmp/x.yaml"),
+            true,
             existing,
             &mut new_value,
         );

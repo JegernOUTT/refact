@@ -489,6 +489,7 @@ chrono.workspace = true
 serial_test = "3"
 tower = { version = "0.4", features = ["util"] }
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
 
 [patch.crates-io]
 headless_chrome = { path = "vendor/headless_chrome" }

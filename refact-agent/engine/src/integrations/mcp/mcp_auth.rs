@@ -7,10 +7,6 @@ use tokio::sync::Mutex as AMutex;
 use tracing::warn;
 use uuid::Uuid;
 
-#[cfg(test)]
-use oauth2::{StandardTokenResponse, basic::BasicTokenType};
-#[cfg(test)]
-use rmcp::transport::auth::VendorExtraTokenFields;
 use crate::integrations::sessions::IntegrationSession;
 
 /// Managed LiteLLM gateway OAuth (credential-scoped broker flow). Declared here so the
@@ -74,8 +70,6 @@ pub struct MCPAuthSettings {
     pub oauth2_token_url: String,
     #[serde(default, deserialize_with = "deserialize_string_list")]
     pub oauth2_scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_tokens: Option<MCPOAuthTokens>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Default, Debug, PartialEq)]
@@ -126,79 +120,40 @@ pub(crate) async fn clear_private_tokens(
     super::oauth_token_store::clear(host_root, &path).await.map_err(|e| format!("Cannot clear private MCP OAuth credentials: {e}"))
 }
 
-#[cfg(test)]
-pub async fn save_tokens_to_config(
-    config_path: &str,
-    tokens: &MCPOAuthTokens,
-) -> Result<(), String> {
-    let path = PathBuf::from(config_path);
-    let existing = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("Failed to read config {}: {}", config_path, e))?;
-    let mut mapping: serde_yaml::Mapping = serde_yaml::from_str(&existing)
-        .map_err(|e| format!("Failed to parse config YAML {}: {}", config_path, e))?;
-    let tokens_value =
-        serde_yaml::to_value(tokens).map_err(|e| format!("serialize tokens: {}", e))?;
-    mapping.insert(
-        serde_yaml::Value::String("oauth_tokens".to_string()),
-        tokens_value,
-    );
-    let yaml_str = serde_yaml::to_string(&serde_yaml::Value::Mapping(mapping))
-        .map_err(|e| format!("serialize yaml: {}", e))?;
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, &yaml_str)
-        .await
-        .map_err(|e| format!("write {:?}: {}", tmp, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+pub(crate) fn oauth_token_matches(config_path: &str, url: Option<&str>, tokens: &MCPOAuthTokens) -> bool {
+    let Some(url) = url.filter(|url| !url.is_empty()) else { return false };
+    if tokens.access_token.is_empty() {
+        return false;
     }
-    #[cfg(target_os = "windows")]
-    if path.exists() {
-        tokio::fs::remove_file(&path)
-            .await
-            .map_err(|e| format!("remove {:?}: {}", path, e))?;
+    if crate::providers::litellm_mcp::gateway_is_managed(config_path) {
+        return gateway_oauth::validate_token_binding(tokens, url).is_ok();
     }
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .map_err(|e| format!("rename {:?} -> {:?}: {}", tmp, path, e))?;
-    Ok(())
-}
-
-pub async fn load_tokens_from_config(config_path: &str) -> Option<MCPOAuthTokens> {
-    let content = tokio::fs::read_to_string(config_path).await.ok()?;
-    let value: serde_yaml::Value = serde_yaml::from_str(&content).ok()?;
-    let tokens_value = value.get("oauth_tokens")?;
-    serde_yaml::from_value(tokens_value.clone()).ok()
+    tokens.bound_url.as_deref() == Some(url)
+        && tokens.bound_issuer.as_deref().is_some_and(|issuer| !issuer.is_empty())
 }
 
 pub async fn clear_tokens_from_config(config_path: &str) -> Result<(), String> {
+    use crate::ext::operator_service::{read_path, replace_path, version};
+    use crate::integrations::setting_up_integrations::leading_marketplace_comments;
+
     let path = PathBuf::from(config_path);
-    let existing = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(|e| format!("Failed to read config {}: {}", config_path, e))?;
-    let mut mapping: serde_yaml::Mapping = serde_yaml::from_str(&existing)
-        .map_err(|e| format!("Failed to parse config YAML {}: {}", config_path, e))?;
-    if mapping.remove(serde_yaml::Value::String("oauth_tokens".to_string())).is_none() {
-        return Ok(());
-    }
-    let yaml_str = serde_yaml::to_string(&serde_yaml::Value::Mapping(mapping))
-        .map_err(|e| format!("serialize yaml: {}", e))?;
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, &yaml_str)
-        .await
-        .map_err(|e| format!("write {:?}: {}", tmp, e))?;
-    #[cfg(target_os = "windows")]
-    if path.exists() {
-        tokio::fs::remove_file(&path)
-            .await
-            .map_err(|e| format!("remove {:?}: {}", path, e))?;
-    }
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .map_err(|e| format!("rename {:?} -> {:?}: {}", tmp, path, e))?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let original = read_path(&path).map_err(|error| format!("Cannot read MCP configuration: {error:?}"))?;
+        let bytes = original.as_deref().ok_or("MCP configuration no longer exists")?;
+        let source = std::str::from_utf8(bytes).map_err(|_| "Invalid MCP configuration encoding")?;
+        let mut value: serde_yaml::Value = serde_yaml::from_str(source)
+            .map_err(|_| "Could not parse the MCP configuration")?;
+        let Some(mapping) = value.as_mapping_mut() else {
+            return if value.is_null() { Ok(()) } else { Err("MCP configuration is not a mapping".into()) };
+        };
+        if mapping.remove("oauth_tokens").is_none() {
+            return Ok(());
+        }
+        let body = serde_yaml::to_string(&value).map_err(|_| "Could not serialize the MCP configuration")?;
+        let contents = leading_marketplace_comments(source) + &body;
+        replace_path(&path, &version(&original), &Some(contents.into_bytes()))
+            .map_err(|error| format!("Cannot remove inline MCP OAuth credentials: {error:?}"))
+    }).await.map_err(|_| "MCP OAuth cleanup task failed".to_string())?
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -526,18 +481,7 @@ impl MCPTokenManager {
                 Ok(self.settings.bearer_token.clone())
             }
             AuthType::Oauth2ClientCredentials => self.get_oauth2_token().await,
-            AuthType::Oauth2Pkce => {
-                if let Some(tokens) = &self.settings.oauth_tokens {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as i64;
-                    if tokens.expires_at > 0 && tokens.expires_at > now_ms + 30_000 {
-                        return Ok(tokens.access_token.clone());
-                    }
-                }
-                Err("OAuth2 PKCE token expired or not set; re-authentication required".to_string())
-            }
+            AuthType::Oauth2Pkce => Err("OAuth2 PKCE requires a private token provider".into()),
         }
     }
 
@@ -624,35 +568,6 @@ impl MCPTokenManager {
     }
 }
 
-#[cfg(test)]
-fn reconstruct_token_response(
-    tokens: &MCPOAuthTokens,
-) -> Result<StandardTokenResponse<VendorExtraTokenFields, BasicTokenType>, String> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-
-    let mut token_json = serde_json::json!({
-        "access_token": tokens.access_token,
-        "token_type": "Bearer",
-    });
-    if !tokens.refresh_token.is_empty() {
-        token_json["refresh_token"] = serde_json::Value::String(tokens.refresh_token.clone());
-    }
-    if tokens.expires_at > 0 {
-        let remaining_ms = tokens.expires_at - now_ms;
-        let expires_in_secs = if remaining_ms <= 0 {
-            0i64
-        } else {
-            (remaining_ms + 999) / 1000
-        };
-        token_json["expires_in"] = serde_json::Value::Number(expires_in_secs.into());
-    }
-    serde_json::from_value(token_json)
-        .map_err(|e| format!("Failed to reconstruct token response: {}", e))
-}
-
 pub(crate) async fn validate_native_config(config_path: &str, resource: &str) -> Result<(), String> {
     if gateway_oauth::managed_identity(config_path).await?.is_some() {
         return Err("MCP configuration now belongs to a managed gateway; restart sign-in".into());
@@ -681,13 +596,8 @@ impl NativeOAuthTokenProvider {
         Self::discover_bound(mcp_url, &tokens).await?;
         let _lifecycle = super::integr_mcp_common::mcp_lifecycle_lock(config_path).await;
         validate_native_config(config_path, mcp_url).await?;
-        match load_private_tokens(host_root, config_path).await? {
-            Some(current) if current == tokens => {},
-            None if load_tokens_from_config(config_path).await.as_ref() == Some(&tokens) => {
-                save_private_tokens(host_root, config_path, &tokens).await?;
-                clear_tokens_from_config(config_path).await?;
-            }
-            _ => return Err("MCP credentials changed during restore; re-authentication required".into()),
+        if load_private_tokens(host_root, config_path).await?.as_ref() != Some(&tokens) {
+            return Err("MCP credentials changed during restore; re-authentication required".into());
         }
         Ok(Self { config_path: config_path.to_string(), host_root: host_root.to_path_buf(), resource: mcp_url.to_string(), tokens: AMutex::new(tokens) })
     }
@@ -885,7 +795,7 @@ fn state_index() -> &'static AMutex<HashMap<String, String>> {
     STATE_INDEX.get_or_init(|| AMutex::new(HashMap::new()))
 }
 
-fn validate_callback_issuer(issuer: Option<&str>, expected: &str, required: bool) -> Result<(), String> {
+pub(super) fn validate_callback_issuer(issuer: Option<&str>, expected: &str, required: bool) -> Result<(), String> {
     match issuer {
         Some(issuer) if issuer != expected => Err("OAuth authorization response issuer does not match the authorization server".into()),
         None if required => Err("OAuth authorization response is missing its issuer".into()),
@@ -900,6 +810,7 @@ impl MCPOAuthSessionManager {
         mcp_url: &str,
         config_path: &str,
         auth: &MCPAuthSettings,
+        previous: Option<&MCPOAuthTokens>,
         headers: &HashMap<String, String>,
         request_scopes: &[String],
         probe: Option<&MCPAuthProbeResult>,
@@ -914,7 +825,8 @@ impl MCPOAuthSessionManager {
             None
         };
         let challenge = native_discovery::bearer_challenge(new_challenge.as_ref()).or(cached_challenge);
-        let previous = auth.oauth_tokens.as_ref().filter(|tokens| tokens.bound_url.as_deref() == Some(mcp_url));
+        let previous = previous.filter(|tokens| tokens.bound_url.as_deref() == Some(mcp_url)
+            && tokens.bound_issuer.as_deref().is_some_and(|issuer| !issuer.is_empty()));
         let metadata_url = challenge.and_then(|c| c.resource_metadata.as_deref())
             .or_else(|| previous.and_then(|t| t.resource_metadata_url.as_deref()));
         let discovery = tokio::time::timeout(Duration::from_secs(10), native_discovery::discover(mcp_url, metadata_url, None))
@@ -1105,66 +1017,14 @@ mod tests {
         assert_eq!(tokens, roundtrip);
     }
 
-    #[tokio::test]
-    async fn test_token_persistence_merge_with_existing_config() {
-        let mut tmp = NamedTempFile::new().unwrap();
-        let existing_yaml = "url: https://example.com/mcp\nauth_type: oauth2_pkce\n";
-        tmp.write_all(existing_yaml.as_bytes()).unwrap();
-        let path = tmp.path().to_str().unwrap().to_string();
-
-        let tokens = MCPOAuthTokens {
-            access_token: "my_access_token".to_string(),
-            refresh_token: "my_refresh_token".to_string(),
-            expires_at: 1700000000000,
-            client_id: "my_client".to_string(),
-            client_secret: None,
-            scopes: vec!["mcp".to_string()],
-            ..Default::default()
-        };
-
-        save_tokens_to_config(&path, &tokens).await.unwrap();
-
-        let content = tokio::fs::read_to_string(&path).await.unwrap();
-        assert!(
-            content.contains("url: https://example.com/mcp"),
-            "original fields preserved"
-        );
-        assert!(
-            content.contains("auth_type: oauth2_pkce"),
-            "original fields preserved"
-        );
-        assert!(content.contains("oauth_tokens"), "oauth_tokens key added");
-        assert!(content.contains("my_access_token"), "access token present");
-
-        let loaded = load_tokens_from_config(&path).await.unwrap();
-        assert_eq!(loaded.access_token, tokens.access_token);
-        assert_eq!(loaded.refresh_token, tokens.refresh_token);
-        assert_eq!(loaded.expires_at, tokens.expires_at);
-        assert_eq!(loaded.client_id, tokens.client_id);
-    }
-
-    #[tokio::test]
-    async fn test_token_persistence_overwrites_existing_tokens() {
-        let mut tmp = NamedTempFile::new().unwrap();
-        let existing_yaml = "url: https://example.com/mcp\noauth_tokens:\n  access_token: old_token\n  refresh_token: old_refresh\n  expires_at: 0\n  client_id: old_client\n";
-        tmp.write_all(existing_yaml.as_bytes()).unwrap();
-        let path = tmp.path().to_str().unwrap().to_string();
-
-        let new_tokens = MCPOAuthTokens {
-            access_token: "new_access_token".to_string(),
-            refresh_token: "new_refresh_token".to_string(),
-            expires_at: 1800000000000,
-            client_id: "new_client".to_string(),
-            client_secret: None,
-            scopes: vec![],
-            ..Default::default()
-        };
-
-        save_tokens_to_config(&path, &new_tokens).await.unwrap();
-
-        let loaded = load_tokens_from_config(&path).await.unwrap();
-        assert_eq!(loaded.access_token, "new_access_token");
-        assert_eq!(loaded.client_id, "new_client");
+    #[test]
+    fn old_inline_tokens_are_not_oauth_settings() {
+        let settings: MCPAuthSettings = serde_json::from_value(serde_json::json!({
+            "auth_type": "oauth2_pkce",
+            "oauth_tokens": { "access_token": "discarded" }
+        })).unwrap();
+        assert_eq!(settings.auth_type, AuthType::Oauth2Pkce);
+        assert!(serde_json::to_value(settings).unwrap().get("oauth_tokens").is_none());
     }
 
     #[tokio::test]
@@ -1276,74 +1136,6 @@ mod tests {
         let result = manager.apply_auth(&mut headers).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("oauth2_client_id is empty"));
-    }
-
-    #[test]
-    fn test_reconstruct_token_response_expired_has_zero_expires_in() {
-        use oauth2::TokenResponse;
-        let tokens = MCPOAuthTokens {
-            access_token: "access_expired".to_string(),
-            refresh_token: "refresh_xyz".to_string(),
-            expires_at: 1_000_000,
-            client_id: "client_id_1".to_string(),
-            client_secret: None,
-            scopes: vec![],
-            ..Default::default()
-        };
-        let response = reconstruct_token_response(&tokens).unwrap();
-        assert_eq!(response.access_token().secret(), "access_expired");
-        let expires_in = response
-            .expires_in()
-            .expect("expires_in should be present for expired token");
-        assert_eq!(expires_in.as_secs(), 0);
-    }
-
-    #[test]
-    fn test_reconstruct_token_response_no_refresh() {
-        use oauth2::TokenResponse;
-        let tokens = MCPOAuthTokens {
-            access_token: "access_only".to_string(),
-            refresh_token: "".to_string(),
-            expires_at: 0,
-            client_id: "client".to_string(),
-            client_secret: None,
-            scopes: vec![],
-            ..Default::default()
-        };
-        let response = reconstruct_token_response(&tokens).unwrap();
-        assert_eq!(response.access_token().secret(), "access_only");
-        assert!(response.refresh_token().is_none());
-    }
-
-    #[tokio::test]
-    async fn test_persisted_tokens_loadable_for_reconstruction() {
-        use std::io::Write;
-        use oauth2::TokenResponse;
-        let mut tmp = tempfile::NamedTempFile::new().unwrap();
-        let yaml = "auth_type: oauth2_pkce\n";
-        tmp.write_all(yaml.as_bytes()).unwrap();
-        let path = tmp.path().to_str().unwrap().to_string();
-
-        let tokens = MCPOAuthTokens {
-            access_token: "test_access".to_string(),
-            refresh_token: "test_refresh".to_string(),
-            expires_at: (SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64)
-                + 3_600_000,
-            client_id: "client_123".to_string(),
-            client_secret: None,
-            scopes: vec!["mcp".to_string()],
-            ..Default::default()
-        };
-        save_tokens_to_config(&path, &tokens).await.unwrap();
-
-        let loaded = load_tokens_from_config(&path).await.unwrap();
-        assert_eq!(loaded.access_token, "test_access");
-
-        let response = reconstruct_token_response(&loaded).unwrap();
-        assert_eq!(response.access_token().secret(), "test_access");
     }
 
     #[test]
@@ -1569,73 +1361,6 @@ mod tests {
         assert!(
             !state_index().lock().await.contains_key(&stale_state),
             "stale state should be removed from state_index by cleanup"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_save_tokens_fails_on_invalid_yaml() {
-        let mut tmp = NamedTempFile::new().unwrap();
-        tmp.write_all(b"{{{{invalid yaml").unwrap();
-        let path = tmp.path().to_str().unwrap().to_string();
-        let original_content = std::fs::read_to_string(&path).unwrap();
-
-        let tokens = MCPOAuthTokens {
-            access_token: "tok".to_string(),
-            ..Default::default()
-        };
-        let result = save_tokens_to_config(&path, &tokens).await;
-        assert!(result.is_err(), "Should fail on invalid YAML");
-
-        let after_content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            original_content, after_content,
-            "File should be unchanged on error"
-        );
-    }
-
-    #[test]
-    fn test_reconstruct_near_expiry_produces_expires_in() {
-        use oauth2::TokenResponse;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let tokens = MCPOAuthTokens {
-            access_token: "tok".to_string(),
-            refresh_token: String::new(),
-            expires_at: now_ms + 500,
-            client_id: "client".to_string(),
-            client_secret: None,
-            scopes: vec![],
-            ..Default::default()
-        };
-        let response = reconstruct_token_response(&tokens).unwrap();
-        let expires_in = response
-            .expires_in()
-            .expect("expires_in should be present for near-expiry token");
-        assert_eq!(
-            expires_in.as_secs(),
-            1,
-            "500ms remaining should ceil to 1 second"
-        );
-    }
-
-    #[test]
-    fn test_reconstruct_no_expiry_omits_expires_in() {
-        use oauth2::TokenResponse;
-        let tokens = MCPOAuthTokens {
-            access_token: "tok".to_string(),
-            refresh_token: String::new(),
-            expires_at: 0,
-            client_id: "client".to_string(),
-            client_secret: None,
-            scopes: vec![],
-            ..Default::default()
-        };
-        let response = reconstruct_token_response(&tokens).unwrap();
-        assert!(
-            response.expires_in().is_none(),
-            "non-expiring token (expires_at=0) should omit expires_in"
         );
     }
 

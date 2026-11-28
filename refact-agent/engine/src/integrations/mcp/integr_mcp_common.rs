@@ -20,7 +20,7 @@ use super::session_mcp::{
 };
 use super::mcp_auth::{
     MCPAuthSettings, MCPTokenManager, AuthType, NativeOAuthTokenProvider,
-    load_private_tokens, load_tokens_from_config, mcp_oauth_refresh_task, probe_mcp_auth,
+    load_private_tokens, mcp_oauth_refresh_task, probe_mcp_auth,
 };
 use super::tool_mcp::ToolMCP;
 
@@ -676,8 +676,7 @@ pub(crate) async fn build_auth_client_for_mcp(
     host_root: &std::path::Path,
 ) -> Option<(reqwest::Client, Arc<NativeOAuthTokenProvider>)> {
     let tokens = match load_private_tokens(host_root, config_path).await {
-        Ok(Some(tokens)) => Some(tokens),
-        Ok(None) => load_tokens_from_config(config_path).await,
+        Ok(tokens) => tokens,
         Err(error) => {
             add_log_entry(logs.clone(), error).await;
             let mut locked = session.lock().await;
@@ -825,6 +824,26 @@ pub(crate) async fn serve_streamable_http_transport(
     config.retry_config = Arc::new(retry_config);
 
     if crate::providers::litellm_mcp::gateway_is_managed(&config_path) {
+        let validation = timeout(
+            Duration::from_secs(init_timeout.min(10)),
+            super::mcp_auth::gateway_oauth::validate_restored_issuer(&config_path, url.trim()),
+        ).await;
+        if !matches!(validation, Ok(Ok(()))) {
+            let message = match validation {
+                Ok(Err(error)) => error,
+                _ => "Managed MCP OAuth issuer validation timed out".into(),
+            };
+            if message.contains("sign in again") {
+                let mut locked = session.lock().await;
+                if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
+                    if let Some(epoch) = transport_auth_epoch(&session, mcp) {
+                        mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+                    }
+                }
+            }
+            add_log_entry(logs, message).await;
+            return None;
+        }
         let mut retry_config = ExponentialBackoff::default();
         retry_config.max_times = Some(0);
         config.retry_config = Arc::new(retry_config);
@@ -2448,43 +2467,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_oauth_token_changes_and_explicit_reconnect_force_relaunch() {
+    async fn test_explicit_reconnect_forces_relaunch_without_config_changes() {
         use super::super::integr_mcp_http::SettingsMCPHttp;
-        use super::super::mcp_auth::MCPOAuthTokens;
 
         let session_arc = make_session_arc(MCPConnectionStatus::NeedsAuth);
         let mut settings = SettingsMCPHttp::default();
         settings.mcp_url = "https://mcp.example.com".to_string();
         settings.auth.auth_type = AuthType::Oauth2Pkce;
-        let without_tokens = serde_json::to_value(&settings).unwrap();
+        let config = serde_json::to_value(&settings).unwrap();
 
         let mut session_locked = session_arc.lock().await;
         let session = session_locked
             .as_any_mut()
             .downcast_mut::<SessionMCP>()
             .unwrap();
-        session.launched_cfg = without_tokens.clone();
-        assert!(should_skip_mcp_session_setup(session, &without_tokens));
-
-        settings.auth.oauth_tokens = Some(MCPOAuthTokens {
-            access_token: "access".to_string(),
-            refresh_token: "refresh".to_string(),
-            expires_at: 9999999999000,
-            client_id: "client".to_string(),
-            client_secret: None,
-            scopes: vec!["mcp.read".to_string()],
-            bound_url: None,
-            bound_issuer: None,
-            resource_metadata_url: None,
-        });
-        let with_tokens = serde_json::to_value(&settings).unwrap();
-        assert!(!should_skip_mcp_session_setup(session, &with_tokens));
-
-        session.launched_cfg = with_tokens.clone();
-        assert!(!should_skip_mcp_session_setup(session, &without_tokens));
+        session.launched_cfg = config.clone();
+        assert!(should_skip_mcp_session_setup(session, &config));
 
         session.launched_cfg = serde_json::Value::Null;
-        assert!(!should_skip_mcp_session_setup(session, &with_tokens));
+        assert!(!should_skip_mcp_session_setup(session, &config));
     }
 
     #[tokio::test]

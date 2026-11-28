@@ -15,6 +15,8 @@ mod browser;
 mod fixture;
 #[path = "mcp_auth_e2e/stateless.rs"]
 mod stateless;
+#[path = "mcp_auth_e2e/tls.rs"]
+mod tls;
 use fixture::{Auth, McpFixture, Transport};
 
 const ADMIN_TOKEN: &str = "mcp-auth-e2e-operator";
@@ -76,11 +78,19 @@ impl Engine {
     }
 
     async fn start_with_dirs(dirs: TempDir, reload: bool, callback: Option<&str>) -> Self {
+        Self::start_with_dirs_and_listener(dirs, reload, callback, loopback_listener()).await
+    }
+
+    async fn start_with_dirs_and_listener(
+        dirs: TempDir,
+        reload: bool,
+        callback: Option<&str>,
+        listener: std::net::TcpListener,
+    ) -> Self {
         let workspace = dirs.path().join("workspace");
         let config = dirs.path().join(".config/refact");
         std::fs::create_dir_all(workspace.join(".refact/integrations.d")).unwrap();
         std::fs::create_dir_all(config.join("integrations.d")).unwrap();
-        let listener = loopback_listener();
         let mut cmd = CommandLine::from_iter_safe([
             "mcp-auth-e2e",
             "--no-scheduler",

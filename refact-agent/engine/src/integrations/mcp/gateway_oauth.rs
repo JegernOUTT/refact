@@ -164,6 +164,16 @@ pub struct AuthServerMetadata {
     pub scopes_supported: Option<Vec<String>>,
     #[serde(default)]
     pub code_challenge_methods_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
+}
+
+impl AuthServerMetadata {
+    fn issuer(&self) -> Result<&str, String> {
+        self.issuer
+            .as_deref()
+            .ok_or_else(|| "Managed authorization server metadata is missing its issuer".to_string())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,6 +244,20 @@ fn issuer_in_scope(resource: &url::Url, issuer: &url::Url) -> bool {
         || (!name.is_empty() && path == format!("{prefix}/{name}"))
 }
 
+fn parse_issuer(value: &str) -> Result<url::Url, String> {
+    let issuer = url::Url::parse(value).map_err(|_| "Invalid managed OAuth issuer".to_string())?;
+    if !matches!(issuer.scheme(), "https" | "http")
+        || issuer.host().is_none()
+        || !issuer.username().is_empty()
+        || issuer.password().is_some()
+        || issuer.query().is_some()
+        || issuer.fragment().is_some()
+    {
+        return Err("Invalid managed OAuth issuer".to_string());
+    }
+    Ok(issuer)
+}
+
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     sender: &ScopedSender,
     target: &url::Url,
@@ -261,6 +285,10 @@ fn same_resource(a: &str, b: &url::Url) -> bool {
         .map(|u| {
             u.origin() == b.origin()
                 && u.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+                && u.query() == b.query()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.fragment().is_none()
         })
         .unwrap_or(false)
 }
@@ -275,6 +303,7 @@ pub async fn discover(
     issuer.set_path(if prefix.is_empty() { "/" } else { &prefix });
     issuer.set_query(None);
     issuer.set_fragment(None);
+    let mut advertised_issuer = None;
     let mut resource_scopes = None;
     let mut discovery_error = None;
     for candidate in resource_metadata_routes(mcp_url) {
@@ -294,8 +323,8 @@ pub async fn discover(
                 }
             }
             if let Some(first) = prm.authorization_servers.first() {
-                issuer = url::Url::parse(first)
-                    .map_err(|_| "Invalid authorization server in resource metadata".to_string())?;
+                issuer = parse_issuer(first)?;
+                advertised_issuer = Some(first.clone());
             }
             resource_scopes = prm.scopes_supported;
             break;
@@ -309,8 +338,6 @@ pub async fn discover(
             "Managed MCP authorization server is outside the approved gateway ingress".to_string(),
         );
     }
-    issuer.set_query(None);
-    issuer.set_fragment(None);
     for candidate in issuer_metadata_routes(mcp_url, &issuer, "oauth-authorization-server")
         .into_iter()
         .chain(issuer_metadata_routes(
@@ -327,16 +354,16 @@ pub async fn discover(
             }
         };
         if let Some(mut metadata) = metadata {
-            validate_endpoints(&metadata, &gateway)?;
-            if let Some(claimed) = metadata.issuer.as_deref() {
-                let claimed = url::Url::parse(claimed)
-                    .map_err(|_| "Invalid issuer in metadata".to_string())?;
-                if claimed.origin() != gateway {
-                    return Err(
-                        "Authorization server issuer is not the approved gateway".to_string()
-                    );
-                }
+            let claimed = metadata.issuer()?;
+            if parse_issuer(claimed)? != issuer
+                || advertised_issuer.as_deref().is_some_and(|advertised| advertised != claimed)
+            {
+                return Err(
+                    "Managed authorization server metadata issuer does not match the discovered issuer"
+                        .to_string(),
+                );
             }
+            validate_endpoints(&metadata, &gateway)?;
             if metadata.scopes_supported.as_ref().is_none_or(Vec::is_empty) {
                 metadata.scopes_supported = resource_scopes;
             }
@@ -497,6 +524,7 @@ fn into_tokens(
     old_refresh: &str,
     old_scopes: &[String],
     bound_url: &str,
+    bound_issuer: &str,
 ) -> super::MCPOAuthTokens {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -523,23 +551,24 @@ fn into_tokens(
         client_secret: None,
         scopes,
         bound_url: Some(bound_url.to_string()),
-        bound_issuer: None,
+        bound_issuer: Some(bound_issuer.to_string()),
         resource_metadata_url: None,
     }
 }
 
-pub struct CodeExchange<'a> {
-    pub token_endpoint: &'a str,
-    pub client_id: &'a str,
-    pub client_secret: Option<&'a str>,
-    pub redirect_uri: &'a str,
-    pub resource: &'a str,
-    pub code: &'a str,
-    pub verifier: &'a str,
-    pub scopes: &'a [String],
+struct CodeExchange<'a> {
+    token_endpoint: &'a str,
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    redirect_uri: &'a str,
+    resource: &'a str,
+    issuer: &'a str,
+    code: &'a str,
+    verifier: &'a str,
+    scopes: &'a [String],
 }
 
-pub async fn exchange_code(
+async fn exchange_code(
     sender: &ScopedSender,
     req: CodeExchange<'_>,
 ) -> Result<super::MCPOAuthTokens, String> {
@@ -555,21 +584,62 @@ pub async fn exchange_code(
         params.push(("client_secret", secret.to_string()));
     }
     let body = token_request(sender, req.token_endpoint, &params, "Token exchange").await?;
-    let mut tokens = into_tokens(body, req.client_id, "", req.scopes, req.resource);
+    let mut tokens = into_tokens(body, req.client_id, "", req.scopes, req.resource, req.issuer);
     tokens.client_secret = req.client_secret.map(str::to_string);
     Ok(tokens)
 }
 
-pub async fn refresh(
+pub(crate) fn validate_token_binding<'a>(
+    tokens: &'a super::MCPOAuthTokens,
+    mcp_url: &str,
+) -> Result<&'a str, String> {
+    if tokens.bound_url.as_deref() != Some(mcp_url) {
+        return Err(
+            "Stored OAuth session belongs to a different MCP resource; sign in again".to_string(),
+        );
+    }
+    let resource = url::Url::parse(mcp_url).map_err(|_| "Invalid gateway MCP URL".to_string())?;
+    let issuer = tokens.bound_issuer.as_deref().ok_or_else(|| {
+        "Stored managed OAuth session has no issuer binding; sign in again".to_string()
+    })?;
+    let parsed_issuer = parse_issuer(issuer)
+        .map_err(|_| "Stored managed OAuth session has an invalid issuer; sign in again".to_string())?;
+    if parsed_issuer.origin() != resource.origin() || !issuer_in_scope(&resource, &parsed_issuer) {
+        return Err("Stored managed OAuth issuer is not on the approved gateway; sign in again".to_string());
+    }
+    Ok(issuer)
+}
+
+pub(crate) async fn validate_restored_issuer(config_path: &str, mcp_url: &str) -> Result<(), String> {
+    let Some(tokens) = crate::providers::litellm_mcp::load_gateway_tokens(config_path).await? else {
+        return Ok(());
+    };
+    let sender = ScopedSender::new(mcp_url, registry_resolver(config_path))?;
+    discover_bound(&sender, mcp_url, &tokens).await?;
+    Ok(())
+}
+
+async fn discover_bound(
     sender: &ScopedSender,
     mcp_url: &str,
     tokens: &super::MCPOAuthTokens,
-) -> Result<super::MCPOAuthTokens, String> {
-    if tokens.refresh_token.is_empty() {
-        return Err("No refresh token; re-authentication required".to_string());
-    }
+) -> Result<AuthServerMetadata, String> {
+    let issuer = validate_token_binding(tokens, mcp_url)?;
     let resource = url::Url::parse(mcp_url).map_err(|_| "Invalid gateway MCP URL".to_string())?;
     let metadata = discover(sender, &resource).await?;
+    if metadata.issuer()? != issuer {
+        return Err("Stored managed OAuth issuer no longer matches the authorization server; sign in again".to_string());
+    }
+    Ok(metadata)
+}
+
+async fn refresh(
+    sender: &ScopedSender,
+    metadata: &AuthServerMetadata,
+    mcp_url: &str,
+    tokens: &super::MCPOAuthTokens,
+) -> Result<super::MCPOAuthTokens, String> {
+    let issuer = metadata.issuer()?;
     let mut params = vec![
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", tokens.refresh_token.clone()),
@@ -589,6 +659,7 @@ pub async fn refresh(
         &tokens.refresh_token,
         &tokens.scopes,
         mcp_url,
+        issuer,
     );
     refreshed.client_secret = tokens.client_secret.clone();
     Ok(refreshed)
@@ -637,6 +708,8 @@ struct PendingGatewayFlow {
     client_id: String,
     client_secret: Option<String>,
     token_endpoint: String,
+    issuer: String,
+    response_issuer_required: bool,
     redirect_uri: String,
     verifier: String,
     scopes: Vec<String>,
@@ -696,6 +769,7 @@ pub(crate) async fn start_flow_with(
     let resource = url::Url::parse(mcp_url).map_err(|_| "Invalid gateway MCP URL".to_string())?;
     let sender = ScopedSender::new(mcp_url, resolver)?;
     let metadata = discover(&sender, &resource).await?;
+    let issuer = metadata.issuer()?.to_string();
     let effective_scopes = if scopes.is_empty() {
         metadata.scopes_supported.clone().unwrap_or_default()
     } else {
@@ -720,6 +794,8 @@ pub(crate) async fn start_flow_with(
             client_id,
             client_secret,
             token_endpoint: metadata.token_endpoint,
+            issuer,
+            response_issuer_required: metadata.authorization_response_iss_parameter_supported,
             redirect_uri: redirect_uri.to_string(),
             verifier,
             scopes: effective_scopes,
@@ -755,13 +831,15 @@ pub async fn cancel_for_config(config_path: &str) {
 pub async fn complete_flow(
     session_id: &str,
     code: &str,
+    response_issuer: Option<&str>,
 ) -> Result<(super::MCPOAuthTokens, String), String> {
-    complete_flow_with(session_id, code, None).await
+    complete_flow_with(session_id, code, response_issuer, None).await
 }
 
 pub(crate) async fn complete_flow_with(
     session_id: &str,
     code: &str,
+    response_issuer: Option<&str>,
     test_resolver: Option<HeaderResolver>,
 ) -> Result<(super::MCPOAuthTokens, String), String> {
     let flow = pending()
@@ -778,6 +856,7 @@ pub(crate) async fn complete_flow_with(
     {
         return Err("OAuth session expired; start again".to_string());
     }
+    super::validate_callback_issuer(response_issuer, &flow.issuer, flow.response_issuer_required)?;
     let is_test = test_resolver.is_some();
     if !is_test {
         revalidate_binding(&flow.config_path, &flow.identity, &flow.mcp_url).await?;
@@ -792,6 +871,7 @@ pub(crate) async fn complete_flow_with(
             client_secret: flow.client_secret.as_deref(),
             redirect_uri: &flow.redirect_uri,
             resource: &flow.mcp_url,
+            issuer: &flow.issuer,
             code,
             verifier: &flow.verifier,
             scopes: &flow.scopes,
@@ -831,11 +911,12 @@ pub async fn current_gateway_access_token(
     let transport_url = crate::providers::litellm_mcp::gateway_transport_url(config_path)
         .await?
         .ok_or_else(|| "Managed LiteLLM connection is no longer active".to_string())?;
-    if tokens.bound_url.as_deref() != Some(transport_url.as_str()) || url != transport_url {
+    if url != transport_url {
         return Err(
             "Stored OAuth session belongs to a different MCP resource; sign in again".to_string(),
         );
     }
+    validate_token_binding(&tokens, &transport_url)?;
     if !super::needs_refresh(&tokens) {
         return Ok(Some(tokens.access_token));
     }
@@ -846,10 +927,12 @@ pub async fn current_gateway_access_token(
         .or_default()
         .clone();
     let _guard = lock.lock().await;
+    revalidate_binding(config_path, &identity, &transport_url).await?;
     let tokens = crate::providers::litellm_mcp::load_gateway_tokens(config_path)
         .await?
         .filter(|t| !t.access_token.is_empty())
         .ok_or_else(|| "OAuth session was signed out".to_string())?;
+    validate_token_binding(&tokens, &transport_url)?;
     if !super::needs_refresh(&tokens) {
         return Ok(Some(tokens.access_token));
     }
@@ -861,7 +944,9 @@ pub async fn current_gateway_access_token(
         };
     }
     let sender = ScopedSender::new(&transport_url, registry_resolver(config_path))?;
-    match refresh(&sender, &transport_url, &tokens).await {
+    let metadata = discover_bound(&sender, &transport_url, &tokens).await?;
+    revalidate_binding(config_path, &identity, &transport_url).await?;
+    match refresh(&sender, &metadata, &transport_url, &tokens).await {
         Ok(new_tokens) => {
             crate::providers::litellm_mcp::persist_gateway_tokens(
                 config_path,
@@ -1088,11 +1173,13 @@ mod tests {
             assert_eq!(query["resource"], mcp_url);
             assert_eq!(query["scope"], "openid offline");
             assert_eq!(query["code_challenge_method"], "S256");
-            let (tokens, _) = complete_flow_with(&session, "code", Some(resolver_for("gw-secret")))
+            let issuer = format!("{}{prefix}/mcp", gw.base);
+            let (tokens, _) = complete_flow_with(&session, "code", Some(&issuer), Some(resolver_for("gw-secret")))
                 .await
                 .unwrap();
             assert_eq!(tokens.access_token, "gateway-access");
             assert_eq!(tokens.bound_url.as_deref(), Some(mcp_url.as_str()));
+            assert_eq!(tokens.bound_issuer.as_deref(), Some(issuer.as_str()));
             let seen = gw.seen.lock().unwrap().clone();
             for expected in [
                 format!("/.well-known/oauth-authorization-server{prefix}/mcp"),
@@ -1238,12 +1325,13 @@ mod tests {
             Some(session_id.as_str())
         );
         let (tokens, path) =
-            complete_flow_with(&session_id, "code-1", Some(resolver_for("gw-secret")))
+            complete_flow_with(&session_id, "code-1", None, Some(resolver_for("gw-secret")))
                 .await
                 .unwrap();
         assert_eq!(path, "/tmp/managed.yaml");
         assert_eq!(tokens.access_token, "at-1");
         assert_eq!(tokens.bound_url.as_deref(), Some(mcp_url.as_str()));
+        assert_eq!(tokens.bound_issuer.as_deref(), Some(gw.base.as_str()));
         assert_eq!(
             tokens.expires_at, 0,
             "absurd expires_in must not overflow or be trusted"
@@ -1253,7 +1341,7 @@ mod tests {
             "state is one-time"
         );
         assert!(
-            complete_flow_with(&session_id, "code-1", Some(resolver_for("gw-secret")))
+            complete_flow_with(&session_id, "code-1", None, Some(resolver_for("gw-secret")))
                 .await
                 .is_err()
         );
@@ -1265,6 +1353,69 @@ mod tests {
                 "{p} missing key"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn managed_callback_requires_advertised_issuer_and_rejects_mismatches_before_exchange() {
+        let gw = serve(|base, path| {
+            let (status, body) = gateway(base, path);
+            if path == "/.well-known/oauth-authorization-server" {
+                let mut metadata: serde_json::Value = serde_json::from_str(&body).unwrap();
+                metadata["authorization_response_iss_parameter_supported"] = true.into();
+                return (status, metadata.to_string());
+            }
+            (status, body)
+        }).await;
+        let resource = format!("{}/srv/mcp", gw.base);
+        let wrong_issuer = format!("{}/mcp", gw.base);
+        for (issuer, expected) in [
+            (None, "OAuth authorization response is missing its issuer"),
+            (Some(wrong_issuer.as_str()), "OAuth authorization response issuer does not match the authorization server"),
+            (Some(""), "OAuth authorization response issuer does not match the authorization server"),
+        ] {
+            let (id, auth_url) = start_flow_with(
+                "/tmp/managed-required-issuer.yaml", "identity", &resource, &[],
+                "http://127.0.0.1:1/callback", resolver_for("gw-secret"),
+            ).await.unwrap();
+            let state = url::Url::parse(&auth_url).unwrap().query_pairs().find(|(name, _)| name == "state").unwrap().1.into_owned();
+            let error = complete_flow_with(&id, "code", issuer, Some(resolver_for("gw-secret")))
+                .await.unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!has_session(&id).await);
+            assert!(find_session_by_state(&state).await.is_none());
+        }
+        assert!(!gw.seen.lock().unwrap().iter().any(|(path, _)| path == "/srv/token"));
+        let (id, _) = start_flow_with(
+            "/tmp/managed-required-issuer.yaml", "identity", &resource, &[],
+            "http://127.0.0.1:1/callback", resolver_for("gw-secret"),
+        ).await.unwrap();
+        let (tokens, _) = complete_flow_with(&id, "code", Some(&gw.base), Some(resolver_for("gw-secret")))
+            .await.unwrap();
+        assert_eq!(tokens.bound_issuer.as_deref(), Some(gw.base.as_str()));
+        assert_eq!(gw.seen.lock().unwrap().iter().filter(|(path, _)| path == "/srv/token").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn managed_discovery_requires_metadata_to_attest_the_advertised_issuer() {
+        let gw = serve(|base, path| match path {
+            "/.well-known/oauth-protected-resource/srv/mcp" => (200, format!(r#"{{"resource":"{base}/srv/mcp","authorization_servers":["{base}/mcp"]}}"#)),
+            "/.well-known/oauth-authorization-server/mcp" => (200, format!(r#"{{"issuer":"{base}/srv","authorization_endpoint":"{base}/authorize","token_endpoint":"{base}/token"}}"#)),
+            _ => (404, "{}".into()),
+        }).await;
+        let resource = url::Url::parse(&format!("{}/srv/mcp", gw.base)).unwrap();
+        let sender = ScopedSender::new(resource.as_str(), resolver_for("gw-secret")).unwrap();
+        assert_eq!(discover(&sender, &resource).await.unwrap_err(),
+            "Managed authorization server metadata issuer does not match the discovered issuer");
+        assert_eq!(gw.seen.lock().unwrap().len(), 2);
+
+        let gw = serve(|base, path| match path {
+            "/.well-known/oauth-authorization-server" => (200, format!(r#"{{"authorization_endpoint":"{base}/authorize","token_endpoint":"{base}/token"}}"#)),
+            _ => (404, "{}".into()),
+        }).await;
+        let resource = url::Url::parse(&format!("{}/srv/mcp", gw.base)).unwrap();
+        let sender = ScopedSender::new(resource.as_str(), resolver_for("gw-secret")).unwrap();
+        assert_eq!(discover(&sender, &resource).await.unwrap_err(),
+            "Managed authorization server metadata is missing its issuer");
     }
 
     #[tokio::test]

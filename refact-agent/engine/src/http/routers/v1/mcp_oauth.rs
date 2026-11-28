@@ -295,14 +295,15 @@ pub async fn handle_v1_mcp_oauth_start(
         .transpose()
         .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid MCP headers: {e}")))?
         .unwrap_or_default();
-    let mut auth = serde_yaml::from_value::<MCPAuthSettings>(config_yaml)
+    let auth = serde_yaml::from_value::<MCPAuthSettings>(config_yaml)
         .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid MCP OAuth settings: {e}")))?;
-    auth.oauth_tokens = load_private_tokens(&gcx.config_dir, &req.config_path).await
+    let previous = load_private_tokens(&gcx.config_dir, &req.config_path).await
         .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let (session_id, authorize_url) = MCPOAuthSessionManager::start_oauth_flow(
         &mcp_url,
         &req.config_path,
         &auth,
+        previous.as_ref(),
         &config_headers,
         &req.scopes,
         probe.as_ref(),
@@ -366,9 +367,10 @@ pub async fn handle_v1_mcp_oauth_exchange(
     validate_mcp_config_path(&gcx, &path).await?;
     if gateway_oauth::has_session(&req.session_id).await {
         event_state::forget_oauth_flow(&gcx, &req.session_id);
-        let (tokens, config_path) = gateway_oauth::complete_flow(&req.session_id, &req.code)
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+        let (tokens, config_path) =
+            gateway_oauth::complete_flow(&req.session_id, &req.code, req.iss.as_deref())
+                .await
+                .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
         event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
         reload_mcp_integration(gcx, &config_path).await;
         return json_response(StatusCode::OK, &serde_json::json!({"success": true}));
@@ -515,7 +517,7 @@ pub async fn handle_v1_mcp_oauth_callback(
     }
     let exchange = if managed_session.is_some() {
         event_state::forget_oauth_flow(&gcx, &session_id);
-        gateway_oauth::complete_flow(&session_id, &code).await
+        gateway_oauth::complete_flow(&session_id, &code, query.iss.as_deref()).await
     } else {
         MCPOAuthSessionManager::exchange_code(&session_id, &code, query.iss.as_deref()).await
     };
@@ -673,26 +675,20 @@ pub(crate) async fn mcp_oauth_status(
         .and_then(|v| v.as_str())
         .unwrap_or("none")
         .to_string();
-    let config_url = config_yaml
-        .get("url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
+    let config_url = config_yaml.get("url").and_then(|v| v.as_str()).map(str::trim);
     let tokens = load_private_tokens(&gcx.config_dir, config_path).await
         .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let invalid_binding = tokens.as_ref().is_some_and(|tokens| {
+        !crate::integrations::mcp::mcp_auth::oauth_token_matches(config_path, config_url, tokens)
+    });
+    let tokens = tokens.filter(|_| !invalid_binding);
     let (authenticated, expires_at, scopes) = match &tokens {
         Some(t) => {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as i64;
-            let url_bound_ok = match (t.bound_url.as_deref(), config_url.as_deref()) {
-                (Some(bound), Some(cfg)) => bound == cfg,
-                _ => true,
-            };
-            let authenticated = !t.access_token.is_empty()
-                && (t.expires_at == 0 || t.expires_at > now_ms)
-                && url_bound_ok;
+            let authenticated = t.expires_at == 0 || t.expires_at > now_ms;
             (authenticated, t.expires_at, t.scopes.clone())
         }
         None => (false, 0, vec![]),
@@ -730,7 +726,7 @@ pub(crate) async fn mcp_oauth_status(
     };
 
     let authenticated = authenticated && !session_needs_login;
-    let needs_login = session_needs_login || (auth_type == "oauth2_pkce" && !authenticated);
+    let needs_login = invalid_binding || session_needs_login || (auth_type == "oauth2_pkce" && !authenticated);
     let oauth_available = auth_type == "oauth2_pkce" || probe_oauth_available;
     let suggested_scopes = if session_needs_login && !probe_scopes.is_empty() {
         probe_scopes
@@ -754,11 +750,6 @@ pub(crate) async fn mcp_oauth_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use tempfile::NamedTempFile;
-    use crate::integrations::mcp::mcp_auth::{
-        MCPOAuthTokens, save_tokens_to_config, load_tokens_from_config, clear_tokens_from_config,
-    };
 
     #[test]
     fn native_callback_is_loopback_by_default_and_requires_https_for_hosted_mode() {
@@ -801,7 +792,7 @@ mod tests {
                         r#"{{"resource":"{base}/srv/mcp","authorization_servers":["{base}"]}}"#
                     )),
                     "/.well-known/oauth-authorization-server" => (200, format!(
-                        r#"{{"issuer":"{base}","authorization_endpoint":"https://idp.example/authorize","token_endpoint":"{base}/srv/token","registration_endpoint":"{base}/srv/register","code_challenge_methods_supported":["S256"],"scopes_supported":["mcp"]}}"#
+                        r#"{{"issuer":"{base}","authorization_endpoint":"https://idp.example/authorize","token_endpoint":"{base}/srv/token","registration_endpoint":"{base}/srv/register","code_challenge_methods_supported":["S256"],"scopes_supported":["mcp"],"authorization_response_iss_parameter_supported":true}}"#
                     )),
                     "/srv/register" => (201, r#"{"client_id":"cid-1"}"#.to_string()),
                     _ => (404, "{}".to_string()),
@@ -856,6 +847,52 @@ mod tests {
         assert!(!body.contains("evil-code") && !body.contains("script&gt;"));
         assert!(!gateway_oauth::has_session(&session_id).await);
         assert!(gateway_oauth::find_session_by_state(&state).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn managed_callback_and_operator_exchange_reject_wrong_issuer_without_reflection() {
+        let base = fake_gateway().await;
+        let mut gcx = crate::global_context::tests::make_test_gcx().await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("operator".into());
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let path = "/tmp/managed-callback-issuer.yaml";
+        let session: Box<dyn crate::integrations::sessions::IntegrationSession> = Box::new(
+            crate::integrations::mcp::session_mcp::SessionMCP::detached(path),
+        );
+        gcx.integration_sessions.lock().await.insert(path.into(), Arc::new(tokio::sync::Mutex::new(session)));
+        event_state::admit_test_mcp_paths(&gcx, &[path]);
+
+        let wrong = format!("{base}/private-issuer-marker");
+        for browser_callback in [true, false] {
+            let resolver: gateway_oauth::HeaderResolver = Arc::new(|_| Box::pin(async { Ok(Some(Default::default())) }));
+            let (id, auth_url) = gateway_oauth::start_flow_with(
+                path, "identity", &format!("{base}/srv/mcp"), &[],
+                "https://refact.example.com/v1/mcp/oauth/callback", resolver,
+            ).await.unwrap();
+            let state = url::Url::parse(&auth_url).unwrap().query_pairs().find(|(name, _)| name == "state").unwrap().1.into_owned();
+            assert!(event_state::remember_oauth_flow(&gcx, &id, path));
+
+            let response = if browser_callback {
+                let query = McpOAuthCallbackQuery {
+                    code: Some("private-code-marker".into()), state: Some(state.clone()),
+                    error: None, iss: Some(wrong.clone()),
+                };
+                body_text(handle_v1_mcp_oauth_callback(State(app.clone()), Query(query)).await.unwrap()).await
+            } else {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::AUTHORIZATION, "Bearer operator".parse().unwrap());
+                let body = serde_json::json!({"session_id":id, "code":"private-code-marker", "iss":wrong});
+                let error = handle_v1_mcp_oauth_exchange(State(app.clone()), headers, serde_json::to_vec(&body).unwrap().into()).await.unwrap_err();
+                assert_eq!(error.status_code, StatusCode::BAD_REQUEST);
+                error.message
+            };
+            assert!(response.contains("OAuth authorization response issuer does not match the authorization server"));
+            assert!(!response.contains("private-issuer-marker"));
+            assert!(!response.contains("private-code-marker"));
+            assert!(!gateway_oauth::has_session(&id).await);
+            assert!(gateway_oauth::find_session_by_state(&state).await.is_none());
+            assert!(event_state::oauth_flow_path(&gcx, &id).is_none());
+        }
     }
 
     #[tokio::test]
@@ -925,34 +962,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_logout_clears_tokens_from_config() {
-        let mut tmp = NamedTempFile::new().unwrap();
-        let existing = "url: https://example.com\nauth_type: oauth2_pkce\n";
-        tmp.write_all(existing.as_bytes()).unwrap();
-        let path = tmp.path().to_str().unwrap().to_string();
-
-        let tokens = MCPOAuthTokens {
-            access_token: "tok".to_string(),
-            refresh_token: "ref".to_string(),
-            expires_at: 9999999999000,
-            client_id: "cid".to_string(),
-            client_secret: None,
-            scopes: vec!["read".to_string()],
-            ..Default::default()
-        };
-        save_tokens_to_config(&path, &tokens).await.unwrap();
-        assert!(load_tokens_from_config(&path).await.is_some());
-
-        clear_tokens_from_config(&path).await.unwrap();
-        assert!(
-            load_tokens_from_config(&path).await.is_none(),
-            "tokens should be cleared"
-        );
-        let content = tokio::fs::read_to_string(&path).await.unwrap();
-        assert!(
-            content.contains("url: https://example.com"),
-            "other fields preserved"
-        );
-    }
 }
