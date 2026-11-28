@@ -55,7 +55,22 @@ for (const theme of ["dark", "light"]) {
           );
         await panel.scrollIntoViewIfNeeded();
         // The whitespace-only assistant must start with tools, not a padded Markdown box.
-        const toolFooter = page.getByTestId("message-footer").last();
+        const group = page.locator(
+          '[data-chat-scroll-anchor-key="run:goal-notice"]',
+        );
+        const toolOnly = page.locator(
+          '[data-chat-scroll-anchor-key="tool-only"]',
+        );
+        await expect(group.or(toolOnly)).toBeVisible();
+        const grouped = await group.count();
+        if (grouped) {
+          const toggle = group.getByTestId("tool-run-toggle");
+          if ((await toggle.getAttribute("aria-expanded")) === "false")
+            await toggle.click();
+        }
+        const toolFooter = (
+          grouped ? group.getByTestId("tool-run-members") : toolOnly
+        ).getByTestId("message-footer");
         await expect(toolFooter).toHaveAttribute("data-overlay", "true");
         expect(
           await toolFooter.evaluate((footer) => {
@@ -83,10 +98,10 @@ for (const theme of ["dark", "light"]) {
           }
         }
         if (!standalone && scenario !== "unbroken") {
-          const titleBox = await page
-            .getByTestId("transcript-title")
-            .last()
-            .boundingBox();
+          const title = grouped
+            ? group.getByTestId("tool-run-summary")
+            : toolOnly.getByTestId("transcript-title").last();
+          const titleBox = await title.boundingBox();
           const alertBox = await panel.getByRole("alert").boundingBox();
           expect(titleBox).not.toBeNull();
           expect(Math.abs(alertBox!.x - titleBox!.x)).toBeLessThanOrEqual(1.1);

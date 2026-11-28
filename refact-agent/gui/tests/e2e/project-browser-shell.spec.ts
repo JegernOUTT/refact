@@ -349,6 +349,9 @@ test("routes keyboard find, zoom, pointer and Copy image through the real frame 
       }),
     );
 
+  await expect(
+    page.getByRole("region", { name: "Browser tab" }),
+  ).toHaveAttribute("data-spatial-input", "true");
   const double = await point(42, 54);
   await page.mouse.dblclick(double.x, double.y);
   await expect
@@ -360,7 +363,7 @@ test("routes keyboard find, zoom, pointer and Copy image through the real frame 
           events?: unknown[];
         };
         return data.kind === "pointer" &&
-          data.spatial_revision === "fixture-visible-revision"
+          /^fixture-visible-revision-\d+$/.test(data.spatial_revision ?? "")
           ? data.events ?? []
           : [];
       }),
@@ -382,7 +385,9 @@ test("routes keyboard find, zoom, pointer and Copy image through the real frame 
         body: expect.objectContaining({
           tab_id: tabId,
           menu_token: "fixture-image-token",
-          spatial_revision: "fixture-visible-revision",
+          spatial_revision: expect.stringMatching(
+            /^fixture-visible-revision-\d+$/,
+          ),
         }),
       }),
     );

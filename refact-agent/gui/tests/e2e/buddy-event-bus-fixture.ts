@@ -16,6 +16,7 @@ declare global {
       bodies: Bodies;
       controls: ControlRequest[];
       disconnect?: () => void;
+      publish?: (topic: BuddyTopic) => void;
     };
   }
 }
@@ -53,6 +54,26 @@ export async function configureBuddyFixtureBus(
       };
     },
     { bodies, previewProjectId },
+  );
+}
+
+export async function publishBuddyFixtureWorkChange(
+  page: Page,
+  workId: string,
+  changeSeq: number,
+) {
+  await page.evaluate(
+    ({ workId, changeSeq }) => {
+      const fixture = window.buddyFixtureBus;
+      if (!fixture?.publish) throw new Error("Buddy showcase bus is not ready");
+      fixture.bodies["buddy.operator"] = {
+        ...fixture.bodies["buddy.operator"],
+        change_seq: changeSeq,
+        recent_changes: [{ work_id: workId, change_seq: changeSeq }],
+      };
+      fixture.publish("buddy.operator");
+    },
+    { workId, changeSeq },
   );
 }
 

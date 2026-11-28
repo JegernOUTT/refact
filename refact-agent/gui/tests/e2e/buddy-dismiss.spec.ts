@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import {
+  configureBuddyFixtureBus,
+  publishBuddyFixtureWorkChange,
+} from "./buddy-event-bus-fixture";
 
 const project = { project_id: "showcase", canonical_root: "/workspace/refact" };
 const record = (value: unknown) => ({ value, revision: 1, change_seq: 1 });
@@ -78,6 +82,7 @@ for (const width of [360, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     const origin = new URL(baseURL ?? "http://127.0.0.1:4173").origin;
     let activeRows = [...rows];
+    await configureBuddyFixtureBus(page);
     await page.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -188,6 +193,7 @@ for (const width of [360, 1280]) {
     });
     await expect(status).toBeVisible();
     await expect(status).toHaveCount(1);
+    await publishBuddyFixtureWorkChange(page, rows[1].id, 1);
     await expect(
       page.getByRole("button", { name: "Dismissed finding" }),
     ).toHaveCount(0);

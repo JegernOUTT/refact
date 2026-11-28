@@ -1678,7 +1678,7 @@ async fn a2_te_1_deny_and_moved_state_for_ordinary_changes() {
             let p = project(&dir).join(".refact/model_defaults.yaml");
             Box::new(move || std::fs::write(&p, "chat:\n  model: zone/model-a\n").unwrap())
         }),
-        ("engine('providers.set_model_enabled', name='openai_2', model='zone-model', enabled=True)", {
+        ("engine('providers.set_model_enabled', name='openai_2', model='zone-model', enabled=False)", {
             let gcx = app.gcx.clone();
             Box::new(move || moved_model(&gcx, "zone-moved-1"))
         }),

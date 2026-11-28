@@ -423,18 +423,26 @@ async fn mcp_only(app: &AppState, allowed: &str) {
 async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
     use crate::integrations::mcp::mcp_interactions::{create_mcp_interaction, MCPInteractionKind};
     let (dir, app, _) = fixture().await;
-    let open = write_integration(&dir, "mcp_stdio_open.yaml", "command: open-server\n");
-    let hidden = write_integration(&dir, "mcp_stdio_hidden.yaml", "command: hidden-server\n");
+    let open = write_integration(
+        &dir,
+        "mcp_stdio_open.yaml",
+        "command: open-server\navailable: {when_isolated: false}\n",
+    );
+    let hidden = write_integration(
+        &dir,
+        "mcp_stdio_hidden.yaml",
+        "command: hidden-server\navailable: {when_isolated: false}\n",
+    );
     let global = dir.path().join("config/integrations.d");
     std::fs::create_dir_all(&global).unwrap();
     std::fs::write(
         global.join("mcp_stdio_hidden.yaml"),
-        "command: hidden-global\n",
+        "command: hidden-global\navailable: {when_isolated: false}\n",
     )
     .unwrap();
     std::fs::write(
         global.join("mcp_stdio_open.yaml"),
-        "command: open-global\nargs: [\"--auth-header\", \"zone-hdr-1\"]\n",
+        "command: open-global\nargs: [\"--auth-header\", \"zone-hdr-1\"]\navailable: {when_isolated: false}\n",
     )
     .unwrap();
     mcp_only(&app, "open").await;
@@ -586,6 +594,7 @@ async fn mcp_oauth_logout_removes_tokens() {
     )
     .await
     .unwrap();
+    crate::integrations::mcp::event_state::admit_test_mcp_paths(&app.gcx, &[&path]);
     let (task, request) = ask(
         &app,
         "(await engine('integrations.mcp_oauth_logout', server='zone'))['data']",

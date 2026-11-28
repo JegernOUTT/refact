@@ -902,7 +902,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn privacy_policy_post_defers_discovery_and_get_returns_complete_response() {
+    async fn privacy_policy_post_defers_discovery_and_projection_returns_complete_response() {
         let (_cache, config, app) = test_app().await;
         let secret = config.path().join("secret.env");
         let normal = config.path().join("normal.rs");
@@ -916,7 +916,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let router = crate::http::routers::make_refact_http_server(app);
+        let router = crate::http::routers::make_refact_http_server(app.clone());
 
         let (status, posted) = json_request(
             router.clone(),
@@ -942,15 +942,8 @@ mod tests {
         );
         assert_eq!(posted["has_project_overrides"], false);
 
-        let (status, loaded) = json_request(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/privacy/policy")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+        let loaded =
+            serde_json::to_value(privacy_policy_projection(&app, true).await.unwrap()).unwrap();
         assert_eq!(loaded["policy"], posted["policy"]);
         assert_eq!(loaded["discovery_deferred"], false);
         assert_eq!(loaded["match_counts"]["secrets"], 1);
@@ -1017,23 +1010,19 @@ mod tests {
         tokio::fs::write(config.path().join("privacy.yaml"), "privacy_rules: [")
             .await
             .unwrap();
-        let router = crate::http::routers::make_refact_http_server(app);
-
-        let (status, response) = json_request(
-            router,
-            Request::builder()
-                .uri("/v1/privacy/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(response["platform"], std::env::consts::OS);
-        assert!(response["config_error"]
-            .as_str()
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        assert!(app
+            .gcx
+            .privacy_policy_load
+            .read()
+            .unwrap()
+            .error
+            .as_deref()
             .unwrap()
             .contains("failed to parse"));
+        let response = serde_json::to_value(privacy_status_projection(&app)).unwrap();
+        assert_eq!(response["platform"], std::env::consts::OS);
+        assert_eq!(response["config_error"], "Privacy policy is invalid or unreadable");
         assert_eq!(
             response["observation"]["platform_supported"],
             platform_supported_for_tests()

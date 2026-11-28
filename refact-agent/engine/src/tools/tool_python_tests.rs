@@ -1100,16 +1100,26 @@ async fn nested_catalog_does_not_preapprove_mode_ask() {
     assert_eq!(task.await.unwrap()[0].tool_failed, Some(false));
 }
 
-#[tokio::test]
-async fn outer_message_merges_nested_and_direct_read_provenance() {
-    let (dir, app, ccx) = fixture().await;
+async fn restricted_python_input(dir: &tempfile::TempDir, app: &AppState) -> std::path::PathBuf {
     let file = dir.path().join("project/secret.txt");
     std::fs::write(&file, "secret").unwrap();
     let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.blocked = vec![file.to_string_lossy().into_owned()];
+    policy.zones.insert(0, refact_privacy::Zone {
+        name: "restricted-test-input".into(),
+        patterns: vec![file.to_string_lossy().into_owned()],
+        send_to: vec!["model".into()],
+        ..Default::default()
+    });
     crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
         .await
         .unwrap();
+    file
+}
+
+#[tokio::test]
+async fn outer_message_merges_nested_and_direct_read_provenance() {
+    let (dir, app, ccx) = fixture().await;
+    let file = restricted_python_input(&dir, &app).await;
     let app = with_tools(app);
     ccx.lock().await.app = app.clone();
     let message = run(
@@ -1118,6 +1128,7 @@ async fn outer_message_merges_nested_and_direct_read_provenance() {
         false,
     )
     .await;
+    assert_eq!(message.tool_failed, Some(false), "{message:?}");
     let files = message.extra["privacy"]["files"].as_array().unwrap();
     assert!(files.iter().any(|f| f["path"] == "nested.txt"));
     let expected = dunce::canonicalize(&file).unwrap();
@@ -1129,41 +1140,33 @@ async fn outer_message_merges_nested_and_direct_read_provenance() {
 #[tokio::test]
 async fn session_taint_survives_restart_via_state_json() {
     let (dir, app, ccx) = fixture().await;
-    let file = dir.path().join("project/secret.txt");
-    std::fs::write(&file, "secret").unwrap();
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.blocked = vec![file.to_string_lossy().into_owned()];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    run(
+    restricted_python_input(&dir, &app).await;
+    let initial = run(
         ccx.clone(),
         "from pathlib import Path\nx = Path('secret.txt').read_text()",
         false,
     )
     .await;
+    assert_eq!(initial.tool_failed, Some(false), "{initial:?}");
     app.python_tool.registry.drop_chat("python-test").await;
     let message = run(ccx, "x", false).await;
-    assert_eq!(message.extra["privacy"]["files"][0]["zone"], "blocked");
+    assert_eq!(message.tool_failed, Some(false), "{message:?}");
+    assert_eq!(message.extra["privacy"]["files"][0]["zone"], "restricted-test-input");
 }
 
 #[tokio::test]
 async fn direct_writes_register_derived_privacy_zones() {
     let (dir, app, ccx) = writable_fixture().await;
-    let file = dir.path().join("project/secret.txt");
-    std::fs::write(&file, "secret").unwrap();
-    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
-    policy.blocked = vec![file.to_string_lossy().into_owned()];
-    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
-        .await
-        .unwrap();
-    run(
+    restricted_python_input(&dir, &app).await;
+    let initial = run(
         ccx.clone(),
         "from pathlib import Path\nx = Path('secret.txt').read_text()",
         false,
     )
     .await;
-    run(ccx.clone(), "Path('derived.txt').write_text(x)", false).await;
+    assert_eq!(initial.tool_failed, Some(false), "{initial:?}");
+    let write = run(ccx.clone(), "Path('derived.txt').write_text(x)", false).await;
+    assert_eq!(write.tool_failed, Some(false), "{write:?}");
     let derived = ccx.lock().await.derived_privacy_zones.clone();
     assert_eq!(
         crate::privacy::records::derived_zone_for_path(
@@ -1173,7 +1176,7 @@ async fn direct_writes_register_derived_privacy_zones() {
         )
         .unwrap()
         .zone,
-        "blocked"
+        "restricted-test-input"
     );
     let workspace = PythonWorkspace::for_chat(&app, "python-test")
         .await
@@ -1206,7 +1209,7 @@ async fn direct_writes_register_derived_privacy_zones() {
                 .unwrap()
                 .1
                 .zone,
-            "blocked",
+            "restricted-test-input",
             "{}",
             path.display()
         );

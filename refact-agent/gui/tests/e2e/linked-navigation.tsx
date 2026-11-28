@@ -12,6 +12,8 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { Provider } from "react-redux";
 import { Flex } from "@radix-ui/themes";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
+import { linkedTaskBus } from "./linked-navigation-fixture";
 
 import { setUpStore, type RootState } from "../../src/app/store";
 import { Theme } from "../../src/components/Theme";
@@ -35,7 +37,21 @@ const preloadedState: Partial<RootState> = {
   },
   pages: [{ name: "history" }, { name: "task workspace", taskId }],
 };
+declare global {
+  interface Window {
+    recordLinkedSubscription: (id: string) => Promise<void>;
+  }
+}
+const bus = await linkedTaskBus((id) => {
+  void window.recordLinkedSubscription(id);
+});
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  const request = new Request(input, init);
+  return bus.handle(request) ?? nativeFetch(input, init);
+};
 const store = setUpStore(preloadedState);
+store.dispatch(startEventBus());
 store.dispatch(setBackendStatus({ status: "online" }));
 
 const Subscriptions = () => {

@@ -3,6 +3,8 @@ import "../../src/lib/render/web.css";
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { Provider } from "react-redux";
+import { fakeEventBus } from "./fakeEventBus";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
 import { setUpStore } from "../../src/app/store";
 import { Theme } from "../../src/components/Theme";
 import { AbortControllerProvider } from "../../src/contexts/AbortControllers";
@@ -12,7 +14,6 @@ import {
   makeChatThread,
 } from "../../src/__stories__/chatStoryState";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
-import { makeClientStateFixture } from "../../src/__fixtures__/msw";
 import { ChatForm } from "../../src/components/ChatForm/ChatForm";
 import { RecoveryCard } from "../../src/components/ChatContent/RecoveryCard";
 import { TaskProgressWidget } from "../../src/components/TaskProgressWidget";
@@ -157,16 +158,112 @@ const gitRoot: GitStatusRoot = {
   ahead: 3,
   behind: 1,
   staged: [],
-  unstaged: changes,
+  unstaged: params.has("huge") ? [] : changes,
   untracked_included: true,
-  changes,
-  untracked: [],
+  changes: params.has("huge") ? [] : changes,
+  untracked: params.has("huge")
+    ? Array.from({ length: changeCount }, (_, index) => ({
+        relative_path: `file-${index}`,
+        absolute_path: `/workspace/refact/file-${index}`,
+      }))
+    : [],
   conflicted: [],
   truncated: true,
   repo_state: "clean",
 };
 const commands: unknown[] = [];
 Object.assign(window, { __renderSurfaceCommands: commands });
+const caps = {
+  ...STUB_CAPS_RESPONSE,
+  chat_default_model: model,
+  chat_models: {
+    [model]: {
+      ...STUB_CAPS_RESPONSE.chat_models["gpt-4o"],
+      name: model,
+      id: model,
+      n_ctx: 872000,
+      supports_multimodality: true,
+      supports_tools: true,
+      supports_agent: true,
+    },
+  },
+};
+const providers = {
+  providers: [
+    {
+      name: "openai_codex_personal",
+      base_provider: "openai",
+      display_name: "OpenAI Codex Personal With A Very Long Display Name",
+      enabled: true,
+      readonly: false,
+      has_credentials: true,
+      status: "active",
+      model_count: 1,
+    },
+  ],
+  error_log: [],
+};
+const quota = {
+  provider_name: "openai_codex_personal",
+  base_provider: "openai",
+  source: "fixture",
+  fetched_at: new Date(now).toISOString(),
+  available: true,
+  stale: false,
+  windows: [{ id: "daily", label: "Daily usage", used_percent: 42 }],
+  facts: [],
+};
+const modes = {
+  modes: [
+    {
+      id: "agent",
+      title: "Agent",
+      description: "Autonomous coding",
+      tools_count: 86,
+      thread_defaults: {
+        include_project_info: true,
+        auto_approve_editing_tools: false,
+        auto_approve_dangerous_commands: false,
+      },
+      ui: { order: 1, tags: ["editing"] },
+    },
+    {
+      id: "ask",
+      title: "Ask",
+      description: "Discuss code",
+      tools_count: 0,
+      thread_defaults: {
+        include_project_info: true,
+        auto_approve_editing_tools: false,
+        auto_approve_dangerous_commands: false,
+      },
+      ui: { order: 2, tags: [] },
+    },
+  ],
+};
+const projectId = "render-surfaces";
+const bus = fakeEventBus(projectId, {
+  readSnapshot(key) {
+    if (key.topic !== "workspace.git" || key.scope.kind !== "project") return;
+    if (key.scope.variant && !key.scope.variant.startsWith("status-")) return;
+    return { roots: [gitRoot] };
+  },
+});
+for (const { topic, payload } of [
+  { topic: "catalog.caps", payload: { schema_version: 1, sections: { caps } } },
+  {
+    topic: "catalog.modes",
+    payload: { schema_version: 1, sections: { modes } },
+  },
+  { topic: "provider.catalog", payload: providers },
+  { topic: "provider.quota", payload: { quotas: [quota] } },
+  { topic: "worker.health", payload: { state: "ready" } },
+] as const) {
+  bus.snapshot(
+    { topic, scope: { kind: "project", project_id: projectId } },
+    payload,
+  );
+}
 const nativeFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = new URL(
@@ -178,12 +275,15 @@ window.fetch = async (input, init) => {
     location.origin,
   );
   const path = url.pathname;
+  if (path.startsWith("/v1/event-bus")) {
+    const response = bus.handle(new Request(input, init));
+    if (response) return response;
+  }
   if (!path.startsWith("/v1/")) return nativeFetch(input, init);
   const json = (value: unknown) =>
     new Response(JSON.stringify(value), {
       headers: { "Content-Type": "application/json" },
     });
-  if (path === "/v1/ping") return new Response("pong");
   if (path.includes(`/chats/${threadId}/commands`)) {
     const body = init?.body
       ? String(init.body)
@@ -193,80 +293,6 @@ window.fetch = async (input, init) => {
     commands.push(body ? JSON.parse(body) : null);
     return json({ ok: true });
   }
-  const caps = {
-    ...STUB_CAPS_RESPONSE,
-    chat_default_model: model,
-    chat_models: {
-      [model]: {
-        ...STUB_CAPS_RESPONSE.chat_models["gpt-4o"],
-        name: model,
-        id: model,
-        n_ctx: 872000,
-        supports_multimodality: true,
-        supports_tools: true,
-        supports_agent: true,
-      },
-    },
-  };
-  if (path === "/v1/caps") return json(caps);
-  if (path === "/v1/providers")
-    return json({
-      providers: [
-        {
-          name: "openai_codex_personal",
-          base_provider: "openai",
-          display_name: "OpenAI Codex Personal With A Very Long Display Name",
-          enabled: true,
-          readonly: false,
-          has_credentials: true,
-          status: "active",
-          model_count: 1,
-        },
-      ],
-      error_log: [],
-    });
-  if (path.endsWith("/quota"))
-    return json({
-      quota: {
-        provider_name: "openai_codex_personal",
-        base_provider: "openai",
-        source: "fixture",
-        fetched_at: new Date(now).toISOString(),
-        available: true,
-        stale: false,
-        windows: [{ id: "daily", label: "Daily usage", used_percent: 42 }],
-        facts: [],
-      },
-    });
-  if (path === "/v1/client-state/subscribe")
-    return makeClientStateFixture(caps, {
-      modes: [
-        {
-          id: "agent",
-          title: "Agent",
-          description: "Autonomous coding",
-          tools_count: 86,
-          thread_defaults: {
-            include_project_info: true,
-            auto_approve_editing_tools: false,
-            auto_approve_dangerous_commands: false,
-          },
-          ui: { order: 1, tags: ["editing"] },
-        },
-        {
-          id: "ask",
-          title: "Ask",
-          description: "Discuss code",
-          tools_count: 0,
-          thread_defaults: {
-            include_project_info: true,
-            auto_approve_editing_tools: false,
-            auto_approve_dangerous_commands: false,
-          },
-          ui: { order: 2, tags: [] },
-        },
-      ],
-    }).response;
   if (path === "/v1/worktrees")
     return json({
       project_hash: "render-surfaces",
@@ -275,7 +301,6 @@ window.fetch = async (input, init) => {
       source_branches: [branch, "main"],
       worktrees: [],
     });
-  if (path === "/v1/git/status") return json({ roots: [gitRoot] });
   if (path === "/v1/git/log")
     return json({ roots: [{ root: gitRoot.root, commits: [] }] });
   if (path === "/v1/git/branches")
@@ -390,6 +415,7 @@ const store = setUpStore({
     ...(view === "recovery" ? { recovery } : {}),
   }),
 });
+store.dispatch(startEventBus());
 function Surface() {
   if (view === "git")
     return (

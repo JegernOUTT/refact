@@ -85,11 +85,19 @@ test.describe("privacy surfaces", () => {
     });
   });
 
-  test("shows why runtime observation is unavailable", async ({ page }) => {
+  test("keeps retired shell runtime observation controls out of filename privacy settings", async ({
+    page,
+  }) => {
     await page.goto(privacySettingsPath);
 
-    await expect(page.getByText("Degraded attribution")).toBeVisible();
-    await expect(page.getByText("PTRACE_TRACEME is unavailable")).toBeVisible();
+    await expect(
+      page.getByRole("switch", { name: "Filter files by name or path" }),
+    ).toBeVisible();
+    await expect(page.getByText("Degraded attribution")).toHaveCount(0);
+    await expect(page.getByText("PTRACE_TRACEME is unavailable")).toHaveCount(
+      0,
+    );
+    await expect(page.getByLabel(/Shell read behavior/)).toHaveCount(0);
     await expect(page.getByText("Runtime active")).not.toBeVisible();
   });
 

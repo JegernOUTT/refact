@@ -2,15 +2,23 @@ import { createServer, type ServerResponse } from "node:http";
 import { expect, test } from "@playwright/test";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
 import type { IndexingStatus } from "../../src/services/refact/clientState";
+import {
+  topicKeyId,
+  type BusFrame,
+  type ControlRequest,
+  type TopicKey,
+} from "../../src/services/refact/eventBus/protocol";
 
-const SUBSCRIBE = "/v1/client-state/subscribe";
+const SUBSCRIBE = "/v1/event-bus";
 const STATUS_PATHS = [
   "/v1/rag-status",
   "/v1/codegraph-status",
   "/v1/ast-status",
   "/v1/client-state/indexing/refresh",
+  "/v1/indexing/refresh",
 ] as const;
-const IDLE_MS = 11_000;
+const HEARTBEAT_MS = 15_000;
+const IDLE_MS = HEARTBEAT_MS + 1_000;
 const EPOCH = "c85fa54f-1b89-4c45-9e6d-ad0dd08bf12a";
 const initial: IndexingStatus = {
   state: "indexing",
@@ -33,18 +41,8 @@ const finished: IndexingStatus = {
   eta_seconds: null,
 };
 
-function writeFrame(
-  response: ServerResponse,
-  event: "snapshot" | "change",
-  seq: number,
-  data: object,
-) {
-  response.write(
-    `id: ${EPOCH}:${seq}\nevent: ${event}\ndata: ${JSON.stringify({
-      schema_version: 1,
-      ...data,
-    })}\n\n`,
-  );
+function writeFrame(response: ServerResponse, frame: BusFrame) {
+  response.write(`data: ${JSON.stringify(frame)}\n\n`);
 }
 
 test.use({ serviceWorkers: "block" });
@@ -64,48 +62,175 @@ test("visible idle chat toolbar receives indexing updates without status polling
       elapsedMs: Math.round(performance.now() - started),
     });
   };
-  const activeStreams = new Set<ServerResponse>();
+  const activeStreams = new Map<
+    string,
+    {
+      response: ServerResponse;
+      revision: number;
+      sequences: Map<string, number>;
+      keys: TopicKey[];
+    }
+  >();
+  const providers = {
+    providers: [
+      {
+        name: "openai",
+        base_provider: "openai",
+        display_name: "Fixture provider",
+        enabled: true,
+        readonly: false,
+        has_credentials: true,
+        status: "active",
+        model_count: 1,
+      },
+    ],
+  };
+  let connectionCount = 0;
+  let indexingStatus = initial;
+  function sendProjection(
+    stream: typeof activeStreams extends Map<string, infer S> ? S : never,
+    key: TopicKey,
+    type: "snapshot" | "delta",
+    payload: object,
+  ) {
+    const id = topicKeyId(key);
+    const seq = (stream.sequences.get(id) ?? -1) + 1;
+    stream.sequences.set(id, seq);
+    writeFrame(stream.response, {
+      v: 1,
+      ...key,
+      type,
+      epoch: EPOCH,
+      seq: String(seq),
+      subscription_revision: stream.revision,
+      payload: { schema_version: 1, ...payload },
+    });
+  }
+  let heartbeats = 0;
+  const heartbeat = setInterval(() => {
+    for (const { response } of activeStreams.values()) {
+      writeFrame(response, {
+        v: 1,
+        topic: "_bus",
+        type: "heartbeat",
+        payload: {},
+      });
+      heartbeats++;
+    }
+  }, HEARTBEAT_MS);
   const server = createServer((request, response) => {
     response.setHeader("Access-Control-Allow-Origin", assets);
     const path = new URL(request.url ?? "/", assets).pathname;
     if (request.method === "GET" && path === SUBSCRIBE) {
       recordSubscription("open");
-      activeStreams.add(response);
+      const connectionId = `indexing-fixture-${++connectionCount}`;
+      activeStreams.set(connectionId, {
+        response,
+        revision: 0,
+        sequences: new Map(),
+        keys: [],
+      });
       response.on("close", () => {
-        activeStreams.delete(response);
+        activeStreams.delete(connectionId);
         recordSubscription("close");
       });
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      writeFrame(response, "snapshot", 1, {
-        sections: {
-          indexing: initial,
-          modes: { modes: [] },
-          caps: STUB_CAPS_RESPONSE,
+      writeFrame(response, {
+        v: 1,
+        topic: "_bus",
+        type: "hello",
+        payload: {
+          connection_id: connectionId,
+          identity: {
+            kind: "worker",
+            instance_id: EPOCH,
+            project_id: "indexing-fixture",
+          },
+          heartbeat_interval_ms: 15_000,
+          heartbeat_deadline_ms: 45_000,
         },
+      });
+      return;
+    }
+    if (path === `${SUBSCRIBE}/control` && request.method === "OPTIONS") {
+      response
+        .writeHead(204, {
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "content-type",
+        })
+        .end();
+      return;
+    }
+    if (path === `${SUBSCRIBE}/control` && request.method === "POST") {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const control = JSON.parse(
+          Buffer.concat(chunks).toString(),
+        ) as ControlRequest;
+        const stream = activeStreams.get(control.connection_id);
+        if (!stream) {
+          response.writeHead(404).end();
+          return;
+        }
+        const previous = new Set(stream.keys.map((key) => topicKeyId(key)));
+        if (control.replace)
+          stream.keys = control.replace.map(({ topic, scope }) => ({
+            topic,
+            scope,
+          }));
+        const ack = {
+          request_id: control.request_id,
+          subscription_revision: ++stream.revision,
+        };
+        response
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(JSON.stringify(ack));
+        writeFrame(stream.response, {
+          v: 1,
+          topic: "_bus",
+          type: "subscription_ack",
+          payload: ack,
+        });
+        const resets = new Set(
+          (control.reset ?? []).map((key) => topicKeyId(key)),
+        );
+        for (const key of stream.keys) {
+          const id = topicKeyId(key);
+          if (previous.has(id) && !resets.has(id)) continue;
+          switch (key.topic) {
+            case "workspace.indexing":
+              sendProjection(stream, key, "snapshot", {
+                sections: { indexing: indexingStatus },
+              });
+              break;
+            case "catalog.caps":
+              sendProjection(stream, key, "snapshot", {
+                sections: { caps: STUB_CAPS_RESPONSE },
+              });
+              break;
+            case "catalog.modes":
+              sendProjection(stream, key, "snapshot", {
+                sections: { modes: { modes: [] } },
+              });
+              break;
+            case "provider.catalog":
+            case "provider.readiness":
+              sendProjection(stream, key, "snapshot", providers);
+              break;
+            case "worker.health":
+              sendProjection(stream, key, "snapshot", {
+                state: "ready",
+                instance_id: EPOCH,
+              });
+              break;
+          }
+        }
       });
       return;
     }
     if (path === "/v1/ping") {
       response.writeHead(200, { "Content-Type": "text/plain" }).end("pong");
-      return;
-    }
-    if (path === "/v1/providers") {
-      response.writeHead(200, { "Content-Type": "application/json" }).end(
-        JSON.stringify({
-          providers: [
-            {
-              name: "openai",
-              base_provider: "openai",
-              display_name: "Fixture provider",
-              enabled: true,
-              readonly: false,
-              has_credentials: true,
-              status: "active",
-              model_count: 1,
-            },
-          ],
-        }),
-      );
       return;
     }
     response.writeHead(404).end();
@@ -164,8 +289,9 @@ test("visible idle chat toolbar receives indexing updates without status polling
     await expect(indexing).toBeVisible();
     expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
     await expect.poll(() => activeStreams.size).toBe(1);
-    const [stream] = activeStreams;
+    const [connectionId, stream] = [...activeStreams][0];
     const idleBaseline = requests.length;
+    const heartbeatBaseline = heartbeats;
 
     const idleStart = performance.now();
     await new Promise<void>((resolve) => setTimeout(resolve, IDLE_MS));
@@ -175,15 +301,24 @@ test("visible idle chat toolbar receives indexing updates without status polling
     const idlePings = requests
       .slice(idleBaseline)
       .filter((path) => path === "/v1/ping").length;
-    expect(idlePings).toBeGreaterThan(0);
+    expect(heartbeats - heartbeatBaseline).toBeGreaterThan(0);
+    expect(idlePings).toBe(0);
 
     expect(activeStreams.size).toBe(1);
-    expect(activeStreams.has(stream)).toBe(true);
-    writeFrame(stream, "change", 2, { section: "indexing", value: finished });
+    expect(activeStreams.has(connectionId)).toBe(true);
+    const indexingKey = stream.keys.find(
+      ({ topic }) => topic === "workspace.indexing",
+    );
+    if (!indexingKey) throw new Error("Expected an indexing subscription");
+    indexingStatus = finished;
+    sendProjection(stream, indexingKey, "delta", {
+      section: "indexing",
+      value: finished,
+    });
     await expect(working).toBeVisible();
     await expect(indexing).toHaveCount(0);
     expect(activeStreams.size).toBe(1);
-    expect(activeStreams.has(stream)).toBe(true);
+    expect(activeStreams.has(connectionId)).toBe(true);
 
     const subscriptionRequests = (paths: string[]) =>
       paths.filter((path) => path.endsWith(SUBSCRIBE)).length;
@@ -204,6 +339,7 @@ test("visible idle chat toolbar receives indexing updates without status polling
       body: JSON.stringify({
         idleMs,
         idlePings,
+        idleHeartbeats: heartbeats - heartbeatBaseline,
         subscriptionEndpoint: SUBSCRIBE,
         startupSubscriptions,
         additionalSubscriptions,
@@ -218,8 +354,10 @@ test("visible idle chat toolbar receives indexing updates without status polling
       "/v1/codegraph-status": 0,
       "/v1/ast-status": 0,
       "/v1/client-state/indexing/refresh": 0,
+      "/v1/indexing/refresh": 0,
     });
   } finally {
+    clearInterval(heartbeat);
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();

@@ -276,35 +276,13 @@ async fn resolve_task_goal_locked(
 
 async fn write_record(path: &std::path::Path, record: &TaskGoalRecord) -> Result<(), String> {
     let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-    let write = crate::file_activity::write_file_durably(
-        path,
-        &bytes,
-        crate::file_activity::ReplaceMode::Replace,
-    );
-    #[cfg(test)]
-    if let Ok((pending, resume)) = TASK_GOAL_WRITE_PAUSE.try_with(Clone::clone) {
-        use std::future::Future;
-        let mut write = std::pin::pin!(write);
-        let ready = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(match write.as_mut().poll(cx) {
-                std::task::Poll::Ready(result) => Some(result),
-                std::task::Poll::Pending => None,
-            })
-        })
-        .await;
-        if let Some(result) = ready {
-            return result.map(|_| ());
-        }
-        pending.notify_one();
-        resume.notified().await;
-        return write.await.map(|_| ());
-    }
-    write.await.map(|_| ())
+    crate::file_activity::write_file_durably(path, &bytes, crate::file_activity::ReplaceMode::Replace)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    static TASK_GOAL_WRITE_PAUSE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static TASK_GOAL_BUSY_WAIT: Arc<tokio::sync::Notify>;
 }
 
@@ -2342,14 +2320,31 @@ mod tests {
             app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
             commit_session_task_goal(app.gcx.clone(), &session).await.unwrap();
             let before = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap().unwrap();
-            session.lock().await.add_message(crate::chat::internal_roles::goal_delta(
-                "task_planner", serde_json::json!({"seq":1}), "accepted update"));
+            {
+                let mut held = session.lock().await;
+                for message in crate::chat::goal_role::prepare_goal_update(
+                    &held, Some("accepted update"), None, "chat.command.update_goal",
+                ).unwrap() {
+                    held.add_message(message);
+                }
+                assert!(crate::chat::goal_role::goal_delta_events(&held).iter().any(|event|
+                    event.content.content_text_only() == "accepted update"));
+            }
             let pending = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
             let busy = Arc::new(tokio::sync::Notify::new());
-            let mut writer = Box::pin(TASK_GOAL_WRITE_PAUSE.scope(
-                (pending.clone(), resume.clone()), TASK_GOAL_BUSY_WAIT.scope(
-                    busy.clone(), commit_session_task_goal(app.gcx.clone(), &session))));
+            let (_, board) = super::super::storage::locked_task_dir(app.gcx.clone(), &task_id).await.unwrap();
+            let target = board.dir().join("goal.json");
+            drop(board);
+            let mut writer = Box::pin(crate::file_activity::BEFORE_DURABLE_RENAME.scope(
+                crate::file_activity::DurableRenameBarrier {
+                    target,
+                    staged: pending.clone(),
+                    release: resume.clone(),
+                    fail: false,
+                },
+                TASK_GOAL_BUSY_WAIT.scope(busy.clone(), commit_session_task_goal(app.gcx.clone(), &session)),
+            ));
             tokio::select! {
                 result = &mut writer => panic!("write returned before durable pending barrier: {result:?}"),
                 _ = pending.notified() => {}
@@ -2803,9 +2798,14 @@ mod tests {
                 let gcx = app.gcx.clone();
                 let restored = restored.clone();
                 let chat_id = chat_id.clone();
-                let pause = (pending.clone(), resume.clone());
+                let pause = crate::file_activity::DurableRenameBarrier {
+                    target: goal_path.clone(),
+                    staged: pending.clone(),
+                    release: resume.clone(),
+                    fail: false,
+                };
                 async move {
-                    TASK_GOAL_WRITE_PAUSE
+                    crate::file_activity::BEFORE_DURABLE_RENAME
                         .scope(
                             pause,
                             crate::file_activity::TOOL_ACTOR.scope(
@@ -3160,9 +3160,14 @@ mod tests {
             let gcx = app.gcx.clone();
             let restored = restored.clone();
             let chat_id = chat_id.clone();
-            let pause = (pending.clone(), resume.clone());
+            let pause = crate::file_activity::DurableRenameBarrier {
+                target: goal_path.clone(),
+                staged: pending.clone(),
+                release: resume.clone(),
+                fail: false,
+            };
             async move {
-                TASK_GOAL_WRITE_PAUSE
+                crate::file_activity::BEFORE_DURABLE_RENAME
                     .scope(
                         pause,
                         crate::file_activity::TOOL_ACTOR.scope(
@@ -3319,9 +3324,14 @@ mod tests {
             let gcx = app.gcx.clone();
             let restored = restored.clone();
             let chat_id = chat_id.clone();
-            let pause = (pending.clone(), resume.clone());
+            let pause = crate::file_activity::DurableRenameBarrier {
+                target: goal_path.clone(),
+                staged: pending.clone(),
+                release: resume.clone(),
+                fail: false,
+            };
             async move {
-                TASK_GOAL_WRITE_PAUSE
+                crate::file_activity::BEFORE_DURABLE_RENAME
                     .scope(
                         pause,
                         crate::file_activity::TOOL_ACTOR.scope(

@@ -1,15 +1,20 @@
 import type { AppStore } from "../../src/app/store";
 import {
+  MAX_RECORD_BYTES,
   topicKeyId,
   type ControlRequest,
   type TopicKey,
 } from "../../src/services/refact/eventBus/protocol";
+import { chunkSnapshot } from "../../src/__tests__/snapshotChunkFixture";
 import { startEventBus } from "../../src/services/refact/eventBus/store";
 
 /** A fetch-level event bus for fixture pages: status and frames are pushed as bus snapshots. */
 export function fakeEventBus(
   projectId: string,
-  options: { onFrameInterest?: (tabId: string) => void } = {},
+  options: {
+    onFrameInterest?: (tabId: string) => void;
+    readSnapshot?: (key: TopicKey) => unknown;
+  } = {},
 ) {
   const encoder = new TextEncoder();
   const desired = new Map<string, TopicKey>();
@@ -28,15 +33,18 @@ export function fakeEventBus(
     if (!desired.has(id)) return;
     const seq = (sequences.get(id) ?? 0) + 1;
     sequences.set(id, seq);
-    send({
-      v: 1,
+    const meta = {
       ...key,
       epoch: "fixture-epoch",
       seq: String(seq),
       subscription_revision: revision,
-      type: "snapshot",
-      payload,
-    });
+    };
+    const frame = { v: 1, ...meta, type: "snapshot", payload };
+    if (encoder.encode(JSON.stringify(frame)).byteLength > MAX_RECORD_BYTES) {
+      for (const part of chunkSnapshot(payload, meta)) send(part);
+    } else {
+      send(frame);
+    }
   };
   const snapshot = (key: TopicKey, payload: unknown) => {
     snapshots.set(topicKeyId(key), payload);
@@ -121,7 +129,10 @@ export function fakeEventBus(
         options.onFrameInterest?.(key.scope.resource_id ?? "");
     for (const key of [...added, ...(body.reset ?? [])]) {
       const id = topicKeyId(key);
-      if (snapshots.has(id)) publish(key, snapshots.get(id));
+      const payload = snapshots.has(id)
+        ? snapshots.get(id)
+        : options.readSnapshot?.(key);
+      if (payload !== undefined) publish(key, payload);
     }
     return Response.json(ack);
   };
@@ -140,6 +151,7 @@ export function fakeEventBus(
     start(store: AppStore) {
       store.dispatch(startEventBus());
     },
+    snapshot,
     status: (payload: unknown) => snapshot(statusKey, payload),
     frame: (tabId: string, payload: unknown) =>
       snapshot(frameKey(tabId), payload),

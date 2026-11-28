@@ -845,7 +845,10 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
       }
     }
 
-    return Array.from(sigMap.values());
+    return Array.from(sigMap.values()).sort(
+      (left, right) =>
+        Date.parse(right.created_at) - Date.parse(left.created_at),
+    );
   }, [nowPlaying, recentDiagnostics, recentErrorNow, runtimeQueue]);
   const legacyRecentErrors = useMemo<RecentBuddyError[]>(() => {
     const collected: BuddyRuntimeEvent[] = [];

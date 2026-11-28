@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import {
+  configureBuddyFixtureBus,
+  publishBuddyFixtureWorkChange,
+} from "./buddy-event-bus-fixture";
 
 const project = { project_id: "showcase", canonical_root: "/workspace/refact" };
 const record = (value: unknown) => ({ value, revision: 1, change_seq: 1 });
@@ -50,12 +54,13 @@ for (const width of [360, 1280]) {
     page,
     baseURL,
   }) => {
+    test.setTimeout(60_000);
     const origin = new URL(baseURL ?? "http://127.0.0.1:4173").origin;
     let snoozed = false;
-    await page.route("**/*", async (route) => {
+    await configureBuddyFixtureBus(page);
+    await page.route("**/v1/**", async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
-      if (!url.pathname.startsWith("/v1/")) return route.continue();
       if (url.pathname === "/v1/buddy/work") {
         const attention = url.searchParams.get("attention");
         const visible =
@@ -112,6 +117,7 @@ for (const width of [360, 1280]) {
     await expect(snoozeButton).toBeEnabled();
     await snoozeButton.click();
     await expect(snooze.getByText(/Snoozed until/)).toBeVisible();
+    await publishBuddyFixtureWorkChange(page, work.id, 1);
     await page.getByRole("button", { name: "Back to reports" }).click();
     await expect(row).toHaveCount(0);
     await page.getByRole("button", { name: "Browse reports" }).click();

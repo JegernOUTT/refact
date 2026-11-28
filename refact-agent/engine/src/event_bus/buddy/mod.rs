@@ -22,6 +22,11 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
 }
 
 #[cfg(test)]
+pub(crate) fn start_native_for_test(gcx: &Arc<GlobalContext>) {
+    native::start(gcx);
+}
+
+#[cfg(test)]
 mod tests {
     use axum::body::{Body, BoxBody};
     use axum::extract::ConnectInfo;

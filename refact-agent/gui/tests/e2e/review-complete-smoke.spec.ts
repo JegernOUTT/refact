@@ -176,7 +176,7 @@ test("failed refresh preserves read-only review and recovers", async ({
   await page.evaluate(() => window.__reviewFixture?.fail());
   await expect(
     page
-      .getByRole("alert")
+      .getByRole("status")
       .filter({ hasText: "Showing the last loaded state read-only" }),
   ).toBeVisible();
   await expect(

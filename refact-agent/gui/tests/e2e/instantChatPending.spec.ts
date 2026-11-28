@@ -12,7 +12,8 @@ import type { ChatMessage } from "../../src/services/refact/types";
 import type {} from "./instant-chat-pending";
 
 const REVISION = "2c26744e0d724da6bd9da5c62592f246.0000000000000000";
-const PENDING_LIST = "Pending message submissions";
+const DELIVERY_WARNINGS = "Message delivery warnings";
+const SENDING = "Sending message…";
 
 const PROJECT = "pending-fixture";
 const INCARNATION = REVISION.split(".")[0];
@@ -316,7 +317,7 @@ async function startInstantChatMock(
 const readInstantChat = (page: Page, requestId: string | null = null) =>
   page.evaluate((id) => window.readInstantChatFixture(id), requestId);
 
-test("standalone Send renders the actual pending prompt before HTTP or chat SSE delivery", async ({
+test("standalone Send reports progress before HTTP or chat SSE delivery", async ({
   page,
   baseURL,
 }, testInfo) => {
@@ -342,8 +343,8 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
       name: "Send message",
       exact: true,
     });
-    const pending = page.getByRole("list", { name: PENDING_LIST });
-    const pendingPrompt = pending.getByText(prompt, { exact: true });
+    const pending = page.getByRole("list", { name: DELIVERY_WARNINGS });
+
     const canonical = page.getByTestId("chat-virtuoso-item");
     const attachedImage = page.getByRole("button", {
       name: "Preview fixture.png",
@@ -378,15 +379,17 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
         }),
       );
     });
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: "Apply", exact: true })
-      .click();
+    const editor = page.getByRole("dialog", { name: "Edit image" });
+    await expect(editor.getByText(/Original bytes unchanged/)).toBeVisible();
+    const apply = editor.getByRole("button", { name: "Apply", exact: true });
+    await expect(apply).toBeEnabled();
+    await page.keyboard.press("Enter");
+    await expect(editor).toHaveCount(0);
     await expect(attachedImage).toBeVisible();
     expect(await page.evaluate(() => document.visibilityState)).toBe("visible");
 
     const paintProxy = await send.evaluateHandle(
-      (button, { text, label }) => {
+      (button, { label }) => {
         return {
           sample: new Promise<{
             clickToFirstRenderOpportunityMs: number;
@@ -396,12 +399,10 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
               "click",
               (event) => {
                 const sampleFrame = () => {
-                  const row = [
-                    ...document.querySelectorAll(
-                      `ul[aria-label="${label}"] li > div`,
-                    ),
-                  ].find((node) => node.textContent?.trim() === text);
-                  if (!row?.checkVisibility({ checkVisibilityCSS: true })) {
+                  const input = document.querySelector(
+                    `[data-testid="chat-form-textarea"][placeholder="${label}"]`,
+                  );
+                  if (!input?.checkVisibility({ checkVisibilityCSS: true })) {
                     requestAnimationFrame(sampleFrame);
                     return;
                   }
@@ -418,15 +419,13 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
           }),
         };
       },
-      { text: prompt, label: PENDING_LIST },
+      { label: SENDING },
     );
 
     await send.click();
-    await expect(pendingPrompt).toBeVisible();
-    await expect(pending.getByRole("listitem")).toHaveCount(1);
-    await expect(pending.getByText("Sending message…")).toBeVisible();
-    await expect(pending.getByText("1 image attachment")).toBeVisible();
-    await expect(page.getByText(prompt, { exact: true })).toHaveCount(1);
+    await expect(draft).toHaveAttribute("placeholder", SENDING);
+    await expect(pending).toHaveCount(0);
+    await expect(page.getByText(prompt, { exact: true })).toHaveCount(0);
     await expect(canonical.getByText(prompt, { exact: true })).toHaveCount(0);
     expect(await readChat()).toMatchObject({
       snapshotReceived: true,
@@ -441,7 +440,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
         {
           ...sample,
           method:
-            "trusted click event.timeStamp to first requestAnimationFrame with the pending prompt visible; paint proxy, not actual paint",
+            "trusted click event.timeStamp to first requestAnimationFrame with send progress visible; paint proxy, not actual paint",
           sendHttpHeld: true,
           chatSseHeldAfterSettingsHeader: true,
           snapshotMessagesHeld: history.length,
@@ -477,7 +476,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
     await expect
       .poll(async () => (await readChat()).messages.length)
       .toBe(history.length);
-    await expect(pendingPrompt).toBeVisible();
+    await expect(draft).toHaveAttribute("placeholder", SENDING);
     const accepted = {
       status: "queued",
       client_request_id: requestId,
@@ -491,6 +490,7 @@ test("standalone Send renders the actual pending prompt before HTTP or chat SSE 
       result: accepted,
     });
     await expect(pending).toHaveCount(0);
+    await expect(draft).not.toHaveAttribute("placeholder", SENDING);
     expect((await readChat(requestId)).ack).toMatchObject({
       accepted: true,
       result: accepted,
@@ -586,7 +586,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       name: "Stop generation",
       exact: true,
     });
-    const pending = page.getByRole("list", { name: PENDING_LIST });
+    const pending = page.getByRole("list", { name: DELIVERY_WARNINGS });
     const queue = page.getByTestId("queue-list");
     const transcript = page.getByTestId("chat-virtuoso-item");
     const cancellation = page
@@ -601,7 +601,8 @@ test("Stop cancels the accepted running turn without submitting the next draft",
     await expect(stop).toHaveCount(0);
     await draft.fill(prompt);
     await send.click();
-    await expect(pending.getByText(prompt, { exact: true })).toBeVisible();
+    await expect(draft).toHaveAttribute("placeholder", SENDING);
+    await expect(transcript.getByText(prompt, { exact: true })).toHaveCount(0);
 
     const commandTypes = () => commands.map(({ command }) => command.type);
     await expect.poll(commandTypes).toEqual(["user_message"]);
@@ -750,7 +751,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       type: "turn_progress_updated",
       turn_progress: { ...turn, stage: "cancelled" },
     });
-    await expect(cancellation).toBeVisible();
+    await expect(cancellation).toHaveCount(0);
     publish({
       ...target,
       seq: "12",
@@ -809,7 +810,7 @@ test("Stop cancels the accepted running turn without submitting the next draft",
   }
 });
 
-test("fresh local draft paints pending without opening first", async ({
+test("fresh local draft shows send progress without opening first", async ({
   page,
   baseURL,
 }) => {
@@ -832,12 +833,13 @@ test("fresh local draft paints pending without opening first", async ({
     await page
       .getByRole("button", { name: "Send message", exact: true })
       .click();
-    const pending = page.getByRole("list", { name: PENDING_LIST });
-    await expect(pending.getByText(text, { exact: true })).toBeVisible();
-    await expect(pending.getByText("Sending message…")).toBeVisible();
+    await expect(draft).toHaveAttribute("placeholder", SENDING);
+    await expect(page.getByText(text, { exact: true })).toHaveCount(0);
     await expect
       .poll(() => mock.commands.map(({ command }) => command.type))
       .toEqual(["user_message"]);
+    expect(mock.commands[0].command).toMatchObject({ content: `${text}\n` });
+    expect(mock.commands[0].response.headersSent).toBe(false);
     expect(mock.commands[0].command).not.toHaveProperty("settings");
     mock.finishSend();
   } finally {

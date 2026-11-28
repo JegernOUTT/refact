@@ -94,37 +94,6 @@ test("task-associated chat identity survives reload and subsequent planner selec
       },
     });
   });
-  await page.route("**/v1/tasks/task-1", (route) =>
-    route.fulfill({ json: { meta: { id: "task-1", name: "Task" } } }),
-  );
-  await page.route("**/v1/tasks/task-1/board", (route) =>
-    route.fulfill({
-      json: {
-        columns: [],
-        cards: [
-          {
-            id: "T-1",
-            title: "Card",
-            column: "todo",
-            priority: "P1",
-            depends_on: [],
-            instructions: "Work",
-            assignee: null,
-            agent_chat_id: null,
-            status_updates: [],
-            final_report: null,
-            created_at: "",
-            started_at: null,
-            completed_at: null,
-            target_files: [],
-          },
-        ],
-      },
-    }),
-  );
-  await page.route("**/v1/tasks/task-1/trajectories/planner", (route) =>
-    route.fulfill({ json: [{ id: "planner-1" }, { id: "planner-2" }] }),
-  );
   await page.goto(`${fixture}#/chat/planner-1`);
   await expect(page.getByTestId("task-chat")).toHaveText("planner-1");
   await expect(page).toHaveURL(/#\/chat\/planner-1$/);

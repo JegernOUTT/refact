@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { configureBuddyFixtureBus } from "./buddy-event-bus-fixture";
 
 /**
  * Visual prominence must track usefulness. Measured on a live page at
@@ -102,6 +103,18 @@ function workRecord(seed: Seed) {
 }
 
 async function openBuddyWithWork(page: Page, width = 1280) {
+  await configureBuddyFixtureBus(page, {
+    "buddy.operator": {
+      home: {
+        needs_you: envelope(
+          SEEDS.filter((seed) =>
+            VIEW_STATES.needs_you.includes(seed.state),
+          ).map(workRecord),
+        ),
+        delivered: envelope([]),
+      },
+    },
+  });
   await page.route("**/v1/buddy/work*", (route) => {
     const url = new URL(route.request().url());
     const states =

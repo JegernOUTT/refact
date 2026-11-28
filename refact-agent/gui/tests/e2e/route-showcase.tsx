@@ -780,13 +780,6 @@ const buddyRuntimeEvent: BuddyRuntimeEvent = {
 };
 
 const buddyRecentErrorsFixture: BuddyRuntimeEvent[] = [
-  {
-    ...buddyRuntimeEvent,
-    id: "recent-error-title-summary",
-    title: "Model unavailable",
-    failure_summary: "Model unavailable",
-    created_at: new Date(Date.now() - 1000).toISOString(),
-  },
   ...Array.from({ length: 3 }, (_, index) => ({
     ...buddyRuntimeEvent,
     id: `recent-error-repeated-${index}`,
@@ -1160,6 +1153,7 @@ const buddyBodies: Partial<Record<BuddyTopic, Record<string, unknown>>> = {
   "buddy.operator": {
     status: buddyOperatorStatus,
     home: { needs_you: emptyBuddyWorkPage, delivered: emptyBuddyWorkPage },
+    change_seq: 0,
   },
   "buddy.supervision": {
     privileged: false,
@@ -2112,6 +2106,7 @@ const showcaseBusEnabled =
     route === "dashboard" ||
     route === "buddy" ||
     route === "settings" ||
+    route === "overlay-regression" ||
     homeActivityRoute ||
     chatRoute ||
     chatDndRoute ||
@@ -2174,7 +2169,12 @@ function publishShowcaseKey(key: TopicKey) {
     return;
   if (route === "buddy" && key.topic.startsWith("buddy.")) {
     const topic = key.topic as BuddyTopic;
-    const body = window.buddyFixtureBus?.bodies[topic] ?? buddyBodies[topic];
+    const base = buddyBodies[topic];
+    const override = window.buddyFixtureBus?.bodies[topic];
+    const body =
+      topic === "buddy.operator" && override
+        ? { ...base, ...override }
+        : override ?? base;
     if (!body) return;
     if (body.unavailable === BUDDY_TOPIC_UNAVAILABLE.unavailable) {
       sendShowcaseProjection(key, "unavailable", { code: "unavailable" });
@@ -2409,6 +2409,42 @@ function publishShowcaseKey(key: TopicKey) {
         chats: homeActivityRoute ? homeActivityChats : [],
       });
       return;
+    case "task.detail":
+      if (key.scope.resource_id === "embedded")
+        sendShowcaseProjection(key, "snapshot", {
+          meta: {
+            id: "embedded",
+            name: "Embedded width regression",
+            status: "planning",
+            created_at: "2026-06-07",
+            updated_at: "2026-06-07",
+            cards_total: 0,
+            cards_done: 0,
+            cards_failed: 0,
+            agents_active: 0,
+          },
+          planner_trajectories: [
+            {
+              id: "showcase-chat",
+              title: "Embedded loaded planner",
+              created_at: "2026-06-07",
+              updated_at: "2026-06-07",
+              mode: "task_planner",
+            },
+          ],
+          agent_trajectories: [],
+        });
+      return;
+    case "task.board":
+      if (key.scope.resource_id === "embedded")
+        sendShowcaseProjection(key, "snapshot", {
+          schema_version: 1,
+          rev: 1,
+          owner_chat_id: chatId,
+          columns: [],
+          cards: [],
+        });
+      return;
     case "tasks.list":
       sendShowcaseProjection(key, "snapshot", { type: "snapshot", tasks });
       return;
@@ -2627,7 +2663,15 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
           };
           signal?.addEventListener("abort", close, { once: true });
           window.addEventListener("pagehide", close, { once: true });
-          if (window.buddyFixtureBus) window.buddyFixtureBus.disconnect = close;
+          if (window.buddyFixtureBus) {
+            window.buddyFixtureBus.disconnect = close;
+            window.buddyFixtureBus.publish = (topic) => {
+              if (showcaseBusController !== controller) return;
+              showcaseBusKeys
+                .filter((key) => key.topic === topic)
+                .forEach(publishShowcaseKey);
+            };
+          }
           sendShowcaseBus({
             v: 1,
             topic: "_bus",
@@ -3106,6 +3150,7 @@ const preloadedState: Partial<RootState> = {
         terminal: {
           ...terminalSlice.getInitialState(),
           workbenchOpenByChat: { [chatId]: true },
+          recentlyClosedByChat: {},
         },
       }
     : {}),

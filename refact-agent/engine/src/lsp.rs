@@ -633,6 +633,7 @@ mod tests {
     async fn make_lsp_test_gcx(http_port: u16) -> Arc<GlobalContext> {
         let mut gcx = crate::global_context::tests::make_test_gcx().await;
         Arc::get_mut(&mut gcx).unwrap().cmdline.http_port = http_port;
+        gcx.http_listening.send_replace(true);
         gcx
     }
 

@@ -82,7 +82,7 @@ for (const theme of themes) {
       );
       await page
         .getByRole("button", { name: "Outside composer", exact: true })
-        .click();
+        .focus();
       await expect(input).toHaveValue(/Third line must remain available/);
       expect(
         await input.evaluate((element) => element.clientHeight),
@@ -93,7 +93,7 @@ for (const theme of themes) {
       await input.fill("");
       await page
         .getByRole("button", { name: "Outside composer", exact: true })
-        .click();
+        .focus();
       await expect(form).toHaveClass(/chatFormCollapsed/);
       await page
         .getByRole("button", { name: "Stop generation", exact: true })

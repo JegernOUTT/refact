@@ -3,6 +3,7 @@
 // the unbounded Desk only appears under Reports, and Play mounts the full
 // scene at the top of the first viewport.
 import { expect, test, type Page } from "@playwright/test";
+import { configureBuddyFixtureBus } from "./buddy-event-bus-fixture";
 
 const ROUTE = "/tests/e2e/route-showcase.html?route=buddy&operator=enabled";
 const DESK = '[data-testid="buddy-desk"]';
@@ -42,14 +43,20 @@ const NEEDS_YOU = Array.from({ length: 50 }, (_, i) =>
 );
 const DELIVERED = Array.from({ length: 50 }, (_, i) => workRow(i, "delivered"));
 
-type WorkRequest = {
-  view: string | null;
-  limit: number | null;
-  attention: string | null;
-};
+const workPage = (data: typeof NEEDS_YOU) => ({
+  schema_version: 1,
+  project,
+  data,
+  next_cursor: 50,
+});
 
 async function openBuddy(page: Page, width: number, height = 900) {
-  const workRequests: WorkRequest[] = [];
+  const workRequests: string[] = [];
+  await configureBuddyFixtureBus(page, {
+    "buddy.operator": {
+      home: { needs_you: workPage(NEEDS_YOU), delivered: workPage(DELIVERED) },
+    },
+  });
   await page.route("**/v1/buddy/operator/pending-publications", (route) =>
     route.fulfill({ json: { schema_version: 1, project, data: [] } }),
   );
@@ -58,18 +65,11 @@ async function openBuddy(page: Page, width: number, height = 900) {
   });
   await page.route("**/v1/buddy/work?**", async (route) => {
     const url = new URL(route.request().url());
-    const limitParam = url.searchParams.get("limit");
-    workRequests.push({
-      view: url.searchParams.get("view"),
-      limit: limitParam === null ? null : Number(limitParam),
-      attention: url.searchParams.get("attention"),
-    });
-    // Deliberately ignore `limit` and return the whole backlog so the UI's
-    // own bound is exercised, not only the request argument.
+    workRequests.push(url.href);
     const data =
       url.searchParams.get("view") === "delivered" ? DELIVERED : NEEDS_YOU;
     return route.fulfill({
-      json: { schema_version: 1, project, data, next_cursor: 50 },
+      json: workPage(data),
     });
   });
   await page.setViewportSize({ width, height });
@@ -135,26 +135,14 @@ test.describe("Buddy Home redesign (operator enabled, 50 saved items)", () => {
         name: "Reports that need you",
       });
       await expect(preview.getByRole("listitem").first()).toBeVisible();
-      expect(await preview.getByRole("listitem").count()).toBeLessThanOrEqual(
-        3,
-      );
+      await expect(preview.getByRole("listitem")).toHaveCount(3);
       await expect(
         saved.getByRole("button", { name: "View all reports" }),
       ).toBeVisible();
 
       // The unbounded Desk is not on Home.
       await expect(page.locator(DESK)).toHaveCount(0);
-      // Home renders only bounded queries: unsnoozed needs-you capped at 3.
-      const needsYou = workRequests.filter((r) => r.view === "needs_you");
-      expect(needsYou.length).toBeGreaterThan(0);
-      for (const request of needsYou) {
-        expect(request.limit).toBe(3);
-        expect(request.attention).toBe("unsnoozed");
-      }
-      for (const request of workRequests) {
-        expect(request.limit, JSON.stringify(request)).not.toBeNull();
-        expect(request.limit!).toBeLessThanOrEqual(10);
-      }
+      expect(workRequests).toEqual([]);
 
       // A modest real scene on Home, exactly one world mounted.
       await expect(page.getByTestId("buddy-home-hero")).toBeVisible();

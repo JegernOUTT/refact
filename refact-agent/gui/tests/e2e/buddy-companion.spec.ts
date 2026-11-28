@@ -91,7 +91,7 @@ test("sending from Buddy posts only a user message to the companion chat", async
         .map((command) => command.type),
     );
   await expect.poll(companionCommands).toContain("user_message");
-  expect(await companionCommands()).toEqual(["open_chat", "user_message"]);
+  expect(await companionCommands()).toEqual(["user_message"]);
 });
 
 test("needs-you rows open the source chat and keep the popover open", async ({

@@ -7,6 +7,7 @@ import {
   applyChatEvent,
   setIsWaitingForResponse,
 } from "../../features/Chat/Thread/actions";
+import { selectRuntimeById } from "../../features/Chat/Thread/selectors";
 import { getInformationMessage } from "../../features/Errors/informationSlice";
 import { ModeTransitionDialog } from "./ModeTransitionDialog";
 
@@ -271,7 +272,7 @@ describe("ModeTransitionDialog", () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(regenerateRequested).toHaveBeenCalledOnce();
     expect(store.getState().chat.current_thread_id).toBe("new-chat");
-    expect(store.getState().chat.threads["new-chat"].error).toBeNull();
+    expect(selectRuntimeById(store.getState(), "new-chat")?.error).toBeNull();
     expect(getInformationMessage(store.getState())).toBe(warning);
   });
 

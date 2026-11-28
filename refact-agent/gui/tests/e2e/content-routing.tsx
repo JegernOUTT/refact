@@ -14,12 +14,15 @@ import {
   selectFocusedWorkspaceSurfaceKey,
 } from "../../src/features/Workspace/workspaceSlice";
 import { Link } from "../../src/components/Link";
+import { fakeEventBus } from "./fakeEventBus";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
 
 const store = setUpStore();
 store.dispatch(
   updateConfig({
     host: "web",
     lspPort: 8001,
+    dev: true,
     capabilities: { filesPanel: true },
   }),
 );
@@ -27,6 +30,55 @@ store.dispatch(change({ name: "history" }));
 store.dispatch(
   sidebarSectionSnapshotReceived({ section: "workspace", status: "ready" }),
 );
+if (location.hash.startsWith("#/chat/planner-")) {
+  const projectId = "content-routing";
+  const bus = fakeEventBus(projectId);
+  for (const { topic, resource_id, payload } of [
+    {
+      topic: "task.detail",
+      resource_id: "task-1",
+      payload: {
+        meta: { id: "task-1", name: "Task" },
+        planner_trajectories: [{ id: "planner-1" }, { id: "planner-2" }],
+        agent_trajectories: [],
+      },
+    },
+    {
+      topic: "task.board",
+      resource_id: "task-1",
+      payload: {
+        columns: [],
+        cards: [
+          {
+            id: "T-1",
+            title: "Card",
+            column: "todo",
+            priority: "P1",
+            depends_on: [],
+            instructions: "Work",
+            assignee: null,
+            agent_chat_id: null,
+            status_updates: [],
+            final_report: null,
+            created_at: "",
+            started_at: null,
+            completed_at: null,
+            target_files: [],
+          },
+        ],
+      },
+    },
+  ] as const) {
+    bus.snapshot(
+      { topic, scope: { kind: "project", project_id: projectId, resource_id } },
+      payload,
+    );
+  }
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) =>
+    bus.handle(new Request(input, init)) ?? nativeFetch(input, init);
+  store.dispatch(startEventBus());
+}
 function Fixture() {
   const routing = useContentRouting(true, true);
   const page = useAppSelector((state) => state.pages.at(-1)?.name);

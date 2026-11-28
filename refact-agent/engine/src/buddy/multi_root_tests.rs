@@ -474,24 +474,44 @@ async fn removed_sessions_are_pruned_from_the_hint_map() {
 
 #[tokio::test]
 async fn own_root_caps_report_truncation_and_more_pages() {
+    async fn snapshot(app: &AppState, topic: Topic) -> serde_json::Value {
+        use crate::event_bus::buddy::common::test_support::Probe;
+        use refact_runtime_api::event_bus::DataType;
+
+        let mut probe = Probe::open(&app.gcx, "native-cap-test").await;
+        probe.subscribe(&app.gcx, &[topic]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = probe.next_data().await;
+                if frame.data_type == DataType::Snapshot {
+                    return frame.payload;
+                }
+            }
+        })
+        .await
+        .expect("native cap snapshot")
+    }
+
     let fixture = multi_root(true).await;
     for i in 0..201 {
         insert(&fixture.app, &format!("own-{i:03}"), &fixture.own).await;
     }
-    let approvals = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
+    crate::event_bus::buddy::start_native_for_test(&fixture.app.gcx);
+    let approvals = snapshot(&fixture.app, Topic::BuddyApprovals).await;
+    assert_eq!(approvals["status"], "ready", "{approvals}");
     assert_eq!(approvals["sessions"].as_array().unwrap().len(), 200);
     assert_eq!(approvals["truncated"], true);
-    let decisions = native_snapshot(&fixture.app, Topic::BuddyDecisions).await;
-    assert_eq!(
-        decisions["truncated"],
-        true
-    );
+    let decisions = snapshot(&fixture.app, Topic::BuddyDecisions).await;
+    assert_eq!(decisions["status"], "ready", "{decisions}");
+    assert_eq!(decisions["truncated"], true);
 
     let fixture = multi_root(true).await;
     for i in 0..101 {
         insert(&fixture.app, &format!("own-{i:03}"), &fixture.own).await;
     }
-    let work = native_snapshot(&fixture.app, Topic::BuddyWork).await;
+    crate::event_bus::buddy::start_native_for_test(&fixture.app.gcx);
+    let work = snapshot(&fixture.app, Topic::BuddyWork).await;
+    assert_eq!(work["status"], "ready", "{work}");
     assert_eq!(work["sessions"].as_array().unwrap().len(), 100);
     assert_eq!(work["next_cursor"], "own-099");
     assert_eq!(work["truncated"], true);

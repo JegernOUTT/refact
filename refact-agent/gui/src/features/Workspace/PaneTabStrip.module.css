@@ -33,7 +33,6 @@
   align-items: center;
   flex: 0 1 auto;
   min-width: 0;
-  background: var(--rf-surface-2);
   color: var(--rf-color-muted);
   max-width: calc(var(--rf-space-6) * 8);
 }
@@ -72,6 +71,7 @@
   color: var(--rf-color-fg);
 }
 
+.tab:not(.active),
 .tab:not(.active):hover {
   background: var(--rf-surface-2);
   color: var(--rf-color-muted);
@@ -98,12 +98,9 @@
   height: 100%;
   flex: 0 0 auto;
   padding-inline: 0;
-  opacity: var(--rf-motion-opacity-visible);
 }
 
-.active .close,
-.tab:hover .close,
-.tab:focus-within .close {
+.tab .close {
   opacity: var(--rf-motion-opacity-visible);
 }
 

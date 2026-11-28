@@ -28,14 +28,16 @@ test("selects real stream targets and keeps attached logs explicitly unavailable
   page,
 }) => {
   await page.goto("/tests/e2e/daemon-console.html?theme=dark&page=activity");
-  const output = page.locator("pre");
-  await expect(output).toContainText("fixture heartbeat 1");
+  const output = page.getByLabel("Engine log output", { exact: true });
+  await expect(output).toContainText("daemon console fixture connected");
+  await expect(output).toContainText(/^fixture heartbeat 1$/m);
   await page.getByRole("combobox", { name: "Choose log source" }).click();
   await page.getByRole("option", { name: "refact", exact: true }).click();
   await expect(
     page.getByRole("combobox", { name: "Choose log source" }),
   ).toContainText("refact");
-  await expect(output).toContainText("fixture heartbeat 1");
+  await expect(output).toContainText("refact worker fixture connected");
+  await expect(output).toContainText(/^fixture heartbeat 1$/m);
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   const paused = await output.textContent();
   const emitted = await page.evaluate(() => window.daemonFixtureLogLines);

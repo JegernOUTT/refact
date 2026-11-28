@@ -1766,6 +1766,10 @@ mod tests {
         root.join("cross-process-parent-done")
     }
 
+    fn cross_process_appending_marker(root: &Path) -> PathBuf {
+        root.join("cross-process-child-appending")
+    }
+
     #[tokio::test]
     async fn memory_ops_cross_process_appender_child() {
         let Ok(root) = std::env::var(CROSS_PROCESS_ROOT_ENV) else {
@@ -1795,6 +1799,9 @@ mod tests {
                 .await
                 .expect("child append must succeed");
             appended += 1;
+            if appended == 1 {
+                std::fs::write(cross_process_appending_marker(&root), b"started").unwrap();
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "parent never signalled that it had run enough compaction rounds"
@@ -1849,6 +1856,7 @@ mod tests {
 
         let ready_marker = cross_process_ready_marker(&root);
         let done_marker = cross_process_done_marker(&root);
+        let appending_marker = cross_process_appending_marker(&root);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut parent_ids = Vec::new();
         let mut round = 0usize;
@@ -1866,6 +1874,10 @@ mod tests {
             if round >= max_parent_rounds {
                 let _ = std::fs::write(&done_marker, b"stop");
                 tokio::task::yield_now().await;
+                continue;
+            }
+            if round == 0 && !appending_marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 continue;
             }
             let op_id = format!("parent-{round}");

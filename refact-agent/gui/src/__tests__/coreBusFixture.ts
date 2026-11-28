@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { MAX_RECORD_BYTES } from "../services/refact/eventBus/protocol";
-import { chunkSnapshot } from "./chatBusFixture";
+import { chunkSnapshot } from "./snapshotChunkFixture";
 import type {
   ControlRequest,
   ErrorCode,

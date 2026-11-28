@@ -49,9 +49,9 @@ async function openDesk(page: Page, width: number, height: number) {
     "**/v1/buddy/operator/pending-publications",
   );
   await page.goto(ROUTE);
-  await workList;
   expect((await recovery).ok()).toBe(true);
   await page.getByRole("tab", { name: "Reports", exact: true }).click();
+  expect((await workList).ok()).toBe(true);
   await expect(page.locator(`${DESK} ul li button`)).toHaveCount(rows.length);
   await expect(
     page.getByText(/Publication recovery is unavailable/),

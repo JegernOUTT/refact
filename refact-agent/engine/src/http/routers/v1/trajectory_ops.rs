@@ -1373,8 +1373,9 @@ mod tests {
             .await
             .insert("refresh-tools".into(), session.clone());
 
+        let (writer, locked_path) = hold_live_writer_for_test(&app, "refresh-tools").await;
+        assert_eq!(locked_path, path);
         bind_saved_live_writer_for_test(&app, &session).await;
-        let (writer, _) = hold_live_writer_for_test(&app, "refresh-tools").await;
         tokio::time::timeout(Duration::from_secs(10), refresh_session_tools(gcx.clone(), session.clone(), None))
             .await
             .expect("refresh must complete while the writer is held")

@@ -280,7 +280,12 @@ test("block question sends versioned target and replies to the same thread", asy
     .getByRole("textbox", { name: "Question about this block" })
     .fill("Why trim before conversion?");
   await block.getByRole("button", { name: "Ask", exact: true }).click();
-  await expect(block.getByText("Why trim before conversion?")).toBeVisible();
+  const thread = block.getByLabel("Comment thread", { exact: true });
+  await expect(
+    thread
+      .getByRole("paragraph")
+      .and(thread.getByText("Why trim before conversion?", { exact: true })),
+  ).toBeVisible();
   await expect
     .poll(
       async () =>
@@ -299,18 +304,22 @@ test("block question sends versioned target and replies to the same thread", asy
       block_revision: 1,
     },
   });
-  await block.getByRole("button", { name: "Reply" }).click();
-  await block
+  await thread.getByRole("button", { name: "Reply" }).click();
+  await thread
     .getByRole("textbox", { name: "Reply" })
     .fill("Please include the edge case.");
-  await block.getByRole("button", { name: "Comment", exact: true }).click();
+  await thread.getByRole("button", { name: "Comment", exact: true }).click();
   await expect
     .poll(
       async () =>
         (await page.evaluate(() => window.__reviewFixture?.comments()))?.length,
     )
     .toBe(2);
-  await expect(block.getByText("Please include the edge case.")).toBeVisible();
+  await expect(
+    thread
+      .getByRole("paragraph")
+      .and(thread.getByText("Please include the edge case.", { exact: true })),
+  ).toBeVisible();
   expect(
     (await page.evaluate(() => window.__reviewFixture?.comments()))?.[1],
   ).toMatchObject({

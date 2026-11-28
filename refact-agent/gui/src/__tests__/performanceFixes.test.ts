@@ -1,5 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
+import * as shiki from "../hooks/useShiki";
 import { fireEvent } from "@testing-library/react";
 import { applyDeltaOps, DeltaOp } from "../services/refact/chatSubscription";
 import type { ChatMessage } from "../services/refact/types";
@@ -63,18 +64,6 @@ function createTabLoadState(count: number): RootState {
   } as unknown as RootState;
 }
 
-const codeToHtmlSpy = vi.fn((code: string, options: { lang: string }) => {
-  return `<pre><code class="language-${options.lang}"><span data-token="1">${code}</span></code></pre>`;
-});
-
-const createHighlighterSpy = vi.fn(() =>
-  Promise.resolve({
-    getLoadedLanguages: () => ["typescript", "plaintext", "text"],
-    loadLanguage: () => Promise.resolve(),
-    codeToHtml: codeToHtmlSpy,
-  }),
-);
-
 function renderTooltip(toolCall: ToolCall) {
   const tooltip = ToolCallTooltip as React.FC<{
     toolCall: ToolCall;
@@ -87,10 +76,6 @@ function renderTooltip(toolCall: ToolCall) {
     React.createElement("button", { type: "button" }, "show tool"),
   );
 }
-
-vi.mock("shiki", () => ({
-  createHighlighter: createHighlighterSpy,
-}));
 
 function createTestSnapshot(chatId: string) {
   return {
@@ -720,60 +705,81 @@ describe("ToolCallTooltip", () => {
 
 describe("chat rendering regressions", () => {
   it("streaming markdown still renders immediately while deferring Shiki", async () => {
-    const streamingState = createThreadState([
-      {
-        role: "assistant",
-        message_id: "msg-stream",
-        content: "## Streaming title\n\n```ts\nconst value = 1\n```\n\n- item",
-      },
-    ]);
-    streamingState.chat.threads[MARKDOWN_ISSUE.id].streaming = true;
+    const highlight = vi
+      .fn<ReturnType<typeof shiki.useShiki>["highlight"]>()
+      .mockResolvedValue({
+        html: '<pre><code><span style="color: red">const</span> value = 1</code></pre>',
+        language: "typescript",
+      });
+    const shikiHook = vi
+      .spyOn(shiki, "useShiki")
+      .mockReturnValue({ isReady: true, highlight });
+    try {
+      const streamingState = createThreadState([
+        {
+          role: "assistant",
+          message_id: "msg-stream",
+          content:
+            "## Streaming title\n\n```ts\nconst value = 1\n```\n\n- item",
+        },
+      ]);
+      streamingState.chat.threads[MARKDOWN_ISSUE.id].streaming = true;
 
-    const { container, unmount } = render(
-      React.createElement(ChatContent, {
-        onRetry: () => undefined,
-        onStopStreaming: () => undefined,
-      }),
-      {
-        preloadedState: streamingState,
-      },
-    );
-
-    await waitFor(() => {
-      expect(container.querySelector("h2")?.textContent).toBe(
-        "Streaming title",
+      const { container, unmount } = render(
+        React.createElement(ChatContent, {
+          onRetry: () => undefined,
+          onStopStreaming: () => undefined,
+        }),
+        {
+          preloadedState: streamingState,
+        },
       );
-    });
 
-    await new Promise((resolve) => setTimeout(resolve, 450));
+      await waitFor(() => {
+        expect(container.querySelector("h2")?.textContent).toBe(
+          "Streaming title",
+        );
+      });
 
-    expect(container.textContent).toContain("const value = 1");
-    expect(container.querySelector("pre code span[style]")).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 450));
 
-    unmount();
+      expect(container.textContent).toContain("const value = 1");
+      expect(container.querySelector("pre code span[style]")).toBeNull();
+      expect(highlight).not.toHaveBeenCalled();
 
-    const settled = render(
-      React.createElement(ChatContent, {
-        onRetry: () => undefined,
-        onStopStreaming: () => undefined,
-      }),
-      {
-        preloadedState: createThreadState([
-          {
-            role: "assistant",
-            message_id: "msg-stream",
-            content:
-              "## Streaming title\n\n```ts\nconst value = 1\n```\n\n- item",
-          },
-        ]),
-      },
-    );
+      unmount();
 
-    await waitFor(() => {
-      expect(
-        settled.container.querySelector("pre code span[style]"),
-      ).not.toBeNull();
-    });
+      const settled = render(
+        React.createElement(ChatContent, {
+          onRetry: () => undefined,
+          onStopStreaming: () => undefined,
+        }),
+        {
+          preloadedState: createThreadState([
+            {
+              role: "assistant",
+              message_id: "msg-stream",
+              content:
+                "## Streaming title\n\n```ts\nconst value = 1\n```\n\n- item",
+            },
+          ]),
+        },
+      );
+
+      await waitFor(() => {
+        expect(
+          settled.container.querySelector("pre code span[style]"),
+        ).not.toBeNull();
+      });
+      expect(highlight).toHaveBeenCalledWith(
+        "const value = 1",
+        "ts",
+        true,
+        expect.any(AbortSignal),
+      );
+    } finally {
+      shikiHook.mockRestore();
+    }
   });
 
   it("incremental tail update renders appended tool context and diffs", async () => {

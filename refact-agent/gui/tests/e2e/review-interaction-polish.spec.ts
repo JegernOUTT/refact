@@ -150,7 +150,9 @@ test("synthetic canonical human comment, agent rich reply and reply composer", a
     .fill("Synthetic human follow-up");
   await thread.getByRole("button", { name: "Comment", exact: true }).click();
   await expect(
-    thread.getByText("Synthetic human follow-up", { exact: true }),
+    thread
+      .getByRole("paragraph")
+      .and(thread.getByText("Synthetic human follow-up", { exact: true })),
   ).toBeVisible();
   await expect
     .poll(
