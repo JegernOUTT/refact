@@ -944,6 +944,7 @@ pub async fn handle_mode_transition_apply(
         .or_else(|| Some(chat_id.clone()));
 
     let mut snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,
@@ -1181,6 +1182,7 @@ pub async fn handle_planner_from_transition(
     let root_chat_id = Some(new_chat_id.clone());
 
     let mut snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,
@@ -2096,6 +2098,7 @@ mod tests {
 
     fn transition_identity_snapshot(link_type: &str) -> TrajectorySnapshot {
         let mut snapshot = TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,
@@ -2761,6 +2764,7 @@ mod tests {
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         }
         let snapshot = TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,

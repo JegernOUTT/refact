@@ -57,6 +57,7 @@ async fn measure_admission(task_count: usize) -> u128 {
         suppress_auto_enrichment: true,
         client_message_id: Some("client-first-send".into()),
         app_context_ids: vec![],
+        draft_settings_token: None,
     }))
     .unwrap();
     let request = Request::post(format!("/v1/chats/{chat_id}/commands"))

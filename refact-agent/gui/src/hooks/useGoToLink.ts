@@ -10,7 +10,7 @@ import {
 } from "../features/Chat/Thread/selectors";
 import { debugIntegrations } from "../debugConfig";
 import {
-  newChatAction,
+  newOrdinaryChat,
   clearThreadPauseReasons,
   setThreadConfirmationStatus,
 } from "../features/Chat/Thread/actions";
@@ -61,7 +61,7 @@ export function useGoToLink() {
         }
 
         case "newchat": {
-          dispatch(newChatAction());
+          dispatch(newOrdinaryChat());
           dispatch(clearThreadPauseReasons({ id: chatId }));
           dispatch(
             setThreadConfirmationStatus({

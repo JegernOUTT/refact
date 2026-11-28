@@ -396,6 +396,7 @@ pub struct GlobalContext {
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
     pub(crate) provider_oauth_attempts: crate::event_bus::provider_state::OAuthAttempts,
     pub(crate) event_bus_instance_id: String,
+    pub(crate) draft_settings: crate::chat::draft_settings::DraftReceipts,
     pub(crate) event_bus_started: AtomicBool,
     pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
     pub(crate) event_bus_notifications:
@@ -952,6 +953,19 @@ fn stable_cached_caps(
     state.caps.clone()
 }
 
+pub(crate) async fn draft_model_discovery_pending(gcx: &Arc<GlobalContext>, model: &str) -> bool {
+    use refact_core::provider_types::ModelSource;
+    let Some((provider, _)) = model.split_once('/') else { return false; };
+    let can_discover = gcx.providers.read().await.get(provider).is_some_and(|provider| {
+        matches!(provider.model_source(), ModelSource::Api | ModelSource::Local)
+            && provider.build_runtime().is_ok_and(|runtime| runtime.enabled)
+    });
+    if !can_discover { return false; }
+    let probe = caps_config_probe(gcx).await;
+    let state = gcx.caps_state.read().await;
+    stable_cached_caps(gcx, &state, &probe).is_none()
+}
+
 pub(crate) fn refresh_restored_oauth_caps(gcx: Arc<GlobalContext>, provider_id: String) {
     tokio::spawn(async move {
         let generation = gcx.client_state_refresh.caps_generation();
@@ -1232,6 +1246,7 @@ pub async fn create_global_context(
         hook_catalog: Default::default(),
         provider_oauth_attempts: Default::default(),
         event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
+            draft_settings: Default::default(),
         event_bus_started: AtomicBool::new(false),
         http_listening: tokio::sync::watch::channel(false).0,
         event_bus_notifications: parking_lot::Mutex::default(),
@@ -1828,6 +1843,7 @@ pub mod tests {
             card_verifier_shutdown: CancellationToken::new(),
             card_verifier_requests: StdMutex::new(HashMap::new()),
             event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
+            draft_settings: Default::default(),
             cmdline,
             http_client,
             event_bus: Arc::new(crate::event_bus::hub::Hub::new()),

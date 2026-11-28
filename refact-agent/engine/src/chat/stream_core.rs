@@ -3355,6 +3355,10 @@ async fn admit_model_send(
         if abort_requested(abort_flag) {
             return Err(ABORT_ERROR_MESSAGE.to_owned());
         }
+        let _draft_caps = match &scope {
+            Some(scope) => scope.lock_draft_caps_for_dispatch()?,
+            None => None,
+        };
         if let (Some(fence), Some(registry)) = (&fence, &registry) {
             fence.verify_locked(registry)?;
             fence.verify_filename(session.as_deref_mut().or(unscoped_history.as_deref_mut()))?;

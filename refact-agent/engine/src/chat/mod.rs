@@ -57,6 +57,7 @@ pub mod goal_monitor;
 pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
+pub(crate) mod draft_settings;
 mod handlers;
 pub(crate) use handlers::instant_settings::{scoped_cached_caps, verify_provider_request};
 #[cfg(test)]

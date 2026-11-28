@@ -581,6 +581,7 @@ async fn begin_board_operation_inner(
 pub enum SessionOpenError {
     Closed,
     Busy,
+    DraftStale,
     SeedConflict {
         reason: &'static str,
         revision: refact_chat_api::versioned_settings::SettingsRevision,
@@ -596,7 +597,7 @@ impl SessionOpenError {
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
             Self::Closed | Self::Busy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Self::SeedConflict {
+            Self::DraftStale | Self::SeedConflict {
                 ..
             } => axum::http::StatusCode::CONFLICT,
             Self::Failed(_) => {
@@ -617,6 +618,7 @@ impl std::fmt::Display for SessionOpenError {
         match self {
             Self::Closed => f.write_str("chat is closing or the engine is shutting down; retry"),
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
+            Self::DraftStale => f.write_str("draft settings are no longer valid"),
             Self::SeedConflict { reason, .. } => f.write_str(reason),
             Self::Failed(_) => f.write_str(SESSION_OPEN_FAILED_TEXT),
         }
@@ -725,6 +727,15 @@ pub(super) async fn open_chat_session(
     .await
 }
 
+pub(super) async fn open_draft_send_session(
+    app: AppState,
+    chat_id: &str,
+    draft: super::draft_settings::DraftAdmission,
+) -> Result<OpenedSession, SessionOpenError> {
+    let sessions = app.chat.sessions.clone();
+    Box::pin(get_or_create_session(app, &sessions, chat_id, SessionOpen::Draft(draft))).await
+}
+
 async fn get_or_create_session(
     app: AppState,
     sessions: &SessionsMap,
@@ -772,6 +783,7 @@ pub(crate) async fn create_fresh_session_with_params(
 
 enum SessionOpen<'a> {
     Ordinary,
+    Draft(super::draft_settings::DraftAdmission),
     ClientOpen(Option<super::versioned_settings::OrdinaryPatch>),
     Pinned(&'a super::trajectories::TrajectoryDiskPin),
     FreshWithParams(&'a serde_json::Value),
@@ -1023,11 +1035,12 @@ async fn get_or_create_session_under_transition(
 ) -> Result<OpenedSession, SessionOpenError> {
     let gcx = app.gcx.clone();
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
-    let (expected, fresh_params, seed) = match request {
-        SessionOpen::Ordinary => (None, None, None),
-        SessionOpen::ClientOpen(seed) => (None, None, seed),
-        SessionOpen::Pinned(pin) => (Some(pin), None, None),
-        SessionOpen::FreshWithParams(params) => (None, Some(params), None),
+    let (expected, fresh_params, seed, draft) = match request {
+        SessionOpen::Ordinary => (None, None, None, None),
+        SessionOpen::ClientOpen(seed) => (None, None, seed, None),
+        SessionOpen::Pinned(pin) => (Some(pin), None, None, None),
+        SessionOpen::FreshWithParams(params) => (None, Some(params), None, None),
+        SessionOpen::Draft(draft) => (None, None, None, Some(draft)),
     };
     let maybe_existing = {
         let sessions_read = sessions.read().await;
@@ -1070,7 +1083,7 @@ async fn get_or_create_session_under_transition(
         }
     }
     let loaded = Box::pin(super::trajectories::load_trajectory_for_chat(gcx.clone(), chat_id)).await;
-    if fresh_params.is_some()
+    if (fresh_params.is_some() || draft.is_some())
         && (loaded.is_some()
             || Box::pin(super::trajectories::find_trajectory_or_buddy_path(
                 gcx.clone(),
@@ -1079,7 +1092,7 @@ async fn get_or_create_session_under_transition(
             .await
             .is_some())
     {
-        return Err(fresh_session_id_taken(chat_id));
+        return Err(if draft.is_some() { SessionOpenError::DraftStale } else { fresh_session_id_taken(chat_id) });
     }
     if let Some(pin) = expected {
         let from_pin = loaded
@@ -1252,6 +1265,26 @@ async fn get_or_create_session_under_transition(
         && super::trajectories::find_trajectory_or_buddy_path(gcx.clone(), chat_id)
             .await
             .is_none();
+    let draft_receipt = draft.as_ref().map(|draft| draft.receipt.clone());
+    let draft_open = draft_receipt.is_some();
+    if let Some(draft) = draft {
+        if !gcx.draft_settings.is_live(chat_id, &draft.receipt)
+            || !super::draft_settings::ordinary_thread(&session.thread)
+            || crate::agents::seal::seal_reason(&app, chat_id).await.is_some()
+        {
+            return Err(SessionOpenError::DraftStale);
+        }
+        let config = crate::yaml_configs::customization_registry::get_mode_config(
+            gcx.clone(), &draft.receipt.thread.mode, Some(&draft.receipt.thread.model),
+        ).await.ok_or(SessionOpenError::DraftStale)?;
+        // Ordinary fields come only from the confirmed preview. Permissions still
+        // come from trusted mode configuration, never from a client patch.
+        session.thread = draft.receipt.thread.clone();
+        session.thread.auto_approve_editing_tools = config.thread_defaults.auto_approve_editing_tools.unwrap_or(false);
+        session.thread.auto_approve_dangerous_commands = config.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false);
+        session.settings.get_mut().unwrap().draft_admission = Some(draft);
+        session.settings_revision();
+    }
     let candidate = Arc::new(AMutex::new(session));
     // Apply to the unpublished candidate under the lifecycle transition. Concurrent opens
     // and commands cannot observe it until the seed and its revision are both installed.
@@ -1261,12 +1294,19 @@ async fn get_or_create_session_under_transition(
     let thread = candidate.lock().await.thread.clone();
     let code_mode = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
     candidate.lock().await.runtime.code_mode = code_mode;
+    let draft_settings = &gcx.draft_settings;
     let insert = async move {
         let mut sessions_write = sessions.write().await;
         Ok(match sessions_write.entry(chat_id.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
+                if let Some(receipt) = &draft_receipt {
+                    if reserved_for_delete(sessions, chat_id) || !draft_settings.is_live(chat_id, receipt) {
+                        return Err(SessionOpenError::DraftStale);
+                    }
+                }
                 let arc = candidate;
                 let restoring = RestoringMark::new(sessions, &arc);
+                draft_settings.retire(chat_id);
                 e.insert(arc.clone());
                 (arc, true, Some(restoring))
             }
@@ -1284,7 +1324,7 @@ async fn get_or_create_session_under_transition(
             insert.await
         })
         .await?
-    } else if fresh_for_client {
+    } else if fresh_for_client || draft_open {
         super::trajectory_archive::with_trajectory_mutation_lock(async {
             // Staging can await model discovery. Do not publish a seeded candidate if a
             // trajectory was committed while it was still private; a retry can restore it.
@@ -1292,7 +1332,7 @@ async fn get_or_create_session_under_transition(
                 .await
                 .is_some()
             {
-                return Err(SessionOpenError::Busy);
+                return Err(if draft_open { SessionOpenError::DraftStale } else { SessionOpenError::Busy });
             }
             insert.await
         })

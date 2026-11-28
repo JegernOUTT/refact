@@ -31,6 +31,8 @@ use super::types::*;
 pub(crate) mod instant_settings;
 
 #[cfg(test)]
+mod draft_settings_tests;
+#[cfg(test)]
 mod open_chat_tests;
 #[cfg(test)]
 mod required_send_tests;
@@ -967,6 +969,21 @@ pub async fn handle_v1_chat_command(
                 }
                 refact_chat_api::TypedCommand::SetParamsVersioned(request) => {
                     Box::pin(handle_versioned_settings_command(app, chat_id, request)).await
+                }
+                refact_chat_api::TypedCommand::ResolveDraftSettings(request) => {
+                    if let Err(error) = validate_request_id(&request.client_request_id) {
+                        return Ok(command_error_response(StatusCode::BAD_REQUEST, "invalid_command", error));
+                    }
+                    if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+                        return Ok(engine_stopping_response());
+                    }
+                    Ok(match Box::pin(super::draft_settings::resolve(&app, &chat_id, request)).await {
+                        Ok(payload) => json_command_response(StatusCode::OK, payload),
+                        Err(error) => {
+                            let (status, code, detail) = error.wire();
+                            command_error_response(status, code, detail)
+                        }
+                    })
                 }
                 refact_chat_api::TypedCommand::OpenChat(request) => {
                     Box::pin(handle_open_chat(app, chat_id, request)).await
@@ -1908,9 +1925,39 @@ async fn admit_send(
     let digest = send_digest(&send);
     let request = queued_send_request(&send);
     let sessions = app.chat.sessions.clone();
-    let session_arc =
-        get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
-    use super::session_runtime::SessionOpenError;
+    use super::draft_settings::{DraftAdmission, DraftError};
+    use super::session_runtime::{SessionOpenError, open_draft_send_session};
+    let draft_error = |error: DraftError| {
+        let (status, code, detail) = error.wire();
+        send_error_response(&request_id, status, code, detail)
+    };
+    let session_arc = if let Some(token) = &send.draft_settings_token {
+        // Duplicate sends may use the normal durable receipt even if the short-
+        // lived preview receipt has expired. Never open a restored chat for a token.
+        let existing = sessions.read().await.get(&chat_id).cloned();
+        if let Some(existing) = existing {
+            existing
+        } else if let Ok(receipt) = app.gcx.draft_settings.get(&chat_id, token) {
+            if let Err(error) = super::draft_settings::verify_for_send(&app, &receipt).await {
+                return Ok(draft_error(error));
+            }
+            let draft = DraftAdmission { receipt, digest, request_id: request_id.clone() };
+            match open_draft_send_session(app.clone(), &chat_id, draft).await {
+                Ok(open) => open.session,
+                Err(SessionOpenError::DraftStale) => return Ok(draft_error(DraftError::Stale)),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            // An insertion can retire the token just before lookup; the exact
+            // request may still own the live ledger entry.
+            let Some(existing) = sessions.read().await.get(&chat_id).cloned() else {
+                return Ok(draft_error(DraftError::Stale));
+            };
+            existing
+        }
+    } else {
+        get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?
+    };
     let (owner_scope, incarnation, reconcile_pending) = {
         let session = session_arc.lock().await;
         let reconcile_pending = session.external_reload_pending.is_some()
@@ -1980,6 +2027,18 @@ async fn admit_send(
     if !instant_settings::admission_scope_open(&session) {
         return Err(SessionOpenError::Busy.into());
     }
+    let draft = session.settings.get_mut().unwrap().draft_admission.clone();
+    if send.draft_settings_token.is_some() {
+        if !draft.as_ref().is_some_and(|draft| {
+            draft.request_id == request_id && draft.digest == digest
+                && super::draft_settings::ordinary_thread(&session.thread)
+                && super::draft_settings::confirmed_fields_equal(&session.thread, &draft.receipt.thread)
+        }) {
+            return Ok(draft_error(DraftError::Stale));
+        }
+    } else if draft.is_some() {
+        return Ok(draft_error(DraftError::Stale));
+    }
     if session.command_queue_at_capacity() {
         let payload = json!({"status":"queue_full", "code":"queue_full", "error":"queue full"});
         return Ok(reject_send(
@@ -2009,6 +2068,9 @@ async fn admit_send(
         ));
     }
     let mut pin = instant_settings::SendPin::admit(&session, &request_id, digest);
+    if let Some(draft) = session.settings.get_mut().unwrap().draft_admission.take() {
+        pin.settings.draft_receipt = Some(draft.receipt);
+    }
     let revision = pin.revision;
     pin.timing = super::request_timing::RequestTiming::enabled(accepted_at);
     if let Some(timing) = &pin.timing {

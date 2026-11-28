@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo } from "react";
 import { useDebounceCallback } from "usehooks-ts";
 
-import { Flex, Text } from "@radix-ui/themes";
+import { Button, Flex, Text } from "@radix-ui/themes";
 import styles from "./ChatForm.module.css";
 import {
   attachmentFileError,
@@ -67,6 +67,14 @@ import { stripUnfilledPlaceholders } from "../ComboBox/argumentPlaceholders";
 import { useCommandCompletionAndPreviewFiles } from "./useCommandCompletionAndPreviewFiles";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../app/store";
+import {
+  canRetryDraftSend,
+  draftConnectionUsable,
+  requestDraftSettings,
+} from "../../features/Chat/Thread/draftSettings";
+import { retryDraftSend } from "../../features/Chat/Thread/actions";
 import {
   clearError,
   getRouteErrorMessage,
@@ -134,7 +142,9 @@ const ComposerHelp: React.FC<ComposerHelpProps> = ({ children }) => (
   <div className={styles.helpText}>{children}</div>
 );
 
-export type SendPolicy = "immediate" | "after_flow";
+const useAppStore = useStore.withTypes<AppStore>();
+
+type SendPolicy = "immediate" | "after_flow";
 
 const busyLabels: Partial<Record<TurnProgressStage, string>> = {
   queued: "Message accepted — waiting to start…",
@@ -152,7 +162,9 @@ const outcomeLabels: Partial<Record<TurnProgressStage, string>> = {
 };
 
 export type ChatFormProps = {
-  onSubmit: (str: string, sendPolicy?: SendPolicy) => void;
+  onSubmit:
+    | ((str: string, sendPolicy?: SendPolicy) => Promise<boolean | undefined>)
+    | ((str: string, sendPolicy?: SendPolicy) => void);
   onClose?: () => void;
   className?: string;
   embedded?: boolean;
@@ -167,6 +179,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   onExpandedChange,
 }) => {
   const dispatch = useAppDispatch();
+  const store = useAppStore();
   const chatId = useThreadId();
   const isStreaming = useAppSelector((state) =>
     selectIsStreamingById(state, chatId),
@@ -180,7 +193,22 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     return recovery?.state === "waiting" || recovery?.state === "attempting";
   });
   const caps = useCapsForToolUse();
-  const { isMultimodalitySupportedForCurrentModel } = caps;
+  const { isMultimodalitySupportedForCurrentModel, draft } = caps;
+  const hasDraftAuthority = useAppSelector(draftConnectionUsable);
+  const retryAvailable = useAppSelector((state) =>
+    canRetryDraftSend(state, chatId),
+  );
+  const draftSendBlocked = Boolean(
+    draft &&
+      (Boolean(draft.sending) ||
+        (!draft.admitted &&
+          (!hasDraftAuthority ||
+            !draft.receipt ||
+            Boolean(draft.active) ||
+            Boolean(draft.error) ||
+            Boolean(draft.unknown) ||
+            draft.needsReview))),
+  );
   const config = useConfig();
   const host = useAppSelector(selectHost);
   const { queryPathThenOpenFile } = useEventsBusForIDE();
@@ -417,6 +445,20 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       : value;
 
   const argumentPlaceholdersRef = React.useRef<string[]>([]);
+  const latestComposer = React.useRef({
+    chatId,
+    value,
+    textFiles,
+    attachedFiles,
+    checkboxes,
+  });
+  latestComposer.current = {
+    chatId,
+    value,
+    textFiles,
+    attachedFiles,
+    checkboxes,
+  };
 
   const onClearInformation = useCallback(
     () => dispatch(clearInformation()),
@@ -435,11 +477,37 @@ export const ChatForm: React.FC<ChatFormProps> = ({
 
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", inputValue = value) => {
+      const currentState = store.getState();
+      const currentDraft = selectRuntimeById(currentState, chatId)
+        ?.draft_settings;
+      if (
+        currentDraft &&
+        (Boolean(currentDraft.sending) ||
+          (!currentDraft.admitted &&
+            (!draftConnectionUsable(currentState) ||
+              !currentDraft.receipt ||
+              Boolean(currentDraft.active) ||
+              Boolean(currentDraft.error) ||
+              Boolean(currentDraft.unknown) ||
+              currentDraft.needsReview)))
+      )
+        return;
       const trimmedValue = stripUnfilledPlaceholders(
         inputValue,
         argumentPlaceholdersRef.current,
       ).trim();
       const hasImages = attachedImages.length > 0;
+      if (
+        currentDraft &&
+        !currentDraft.admitted &&
+        hasImages &&
+        !isMultimodalitySupportedForCurrentModel
+      ) {
+        setError(
+          "The confirmed model cannot send images. Remove the images or choose a model that supports them.",
+        );
+        return;
+      }
       const hasTextFiles = textFiles.length > 0;
       const appContextPlan = planAppContexts(
         stagedAppContextsRef.current,
@@ -464,20 +532,45 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           valueWithTextFiles,
           checkboxes,
         );
-        setLineSelectionInteracted(false);
-        if (outcomeKey) setSupersededOutcome(outcomeKey);
-        runWithArmedAppContexts(chatId, appContextPlan.included, () =>
-          onSubmit(valueIncludingChecks, sendPolicy),
+        const clearInput = () => {
+          setLineSelectionInteracted(false);
+          if (outcomeKey) setSupersededOutcome(outcomeKey);
+          argumentPlaceholdersRef.current = [];
+          setValue("");
+          setInputResetKey((k) => k + 1);
+          unCheckAll();
+          attachedFiles.removeAll();
+          resetAllTextFiles();
+        };
+        const capture = latestComposer.current;
+        const result = runWithArmedAppContexts(
+          chatId,
+          appContextPlan.included,
+          () => onSubmit(valueIncludingChecks, sendPolicy),
         );
-        argumentPlaceholdersRef.current = [];
-        setValue("");
-        setInputResetKey((k) => k + 1);
-        unCheckAll();
-        attachedFiles.removeAll();
-        resetAllTextFiles();
+        if (currentDraft && !currentDraft.admitted) {
+          void Promise.resolve(result).then(
+            (accepted) => {
+              const now = latestComposer.current;
+              if (
+                accepted === true &&
+                now.chatId === capture.chatId &&
+                now.value === capture.value &&
+                now.textFiles === capture.textFiles &&
+                now.checkboxes === capture.checkboxes &&
+                now.attachedFiles.files === capture.attachedFiles.files
+              )
+                clearInput();
+            },
+            () => undefined,
+          );
+        } else clearInput();
       }
     },
     [
+      store,
+      isMultimodalitySupportedForCurrentModel,
+      setError,
       value,
       chatId,
       isOnline,
@@ -549,7 +642,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   );
 
   useEffect(() => {
-    if (isSendImmediately && !isWaiting && !isStreaming) {
+    if (isSendImmediately && draft?.unknown) {
+      setIsSendImmediately(false);
+      return;
+    }
+    if (isSendImmediately && !isWaiting && !isStreaming && !draftSendBlocked) {
       handleSubmit();
       setIsSendImmediately(false);
     }
@@ -557,6 +654,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     isSendImmediately,
     isWaiting,
     isStreaming,
+    draftSendBlocked,
+    draft?.unknown,
     handleSubmit,
     setIsSendImmediately,
   ]);
@@ -828,6 +927,71 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           Oops, seems that connection was lost... Check your internet connection
         </Callout>
       )}
+      {draft &&
+        !draft.admitted &&
+        (Boolean(draft.sending) ||
+          Boolean(draft.error) ||
+          !draft.receipt ||
+          draft.active) && (
+          <Flex role="status" align="center" gap="2" wrap="wrap" px="3">
+            {draft.sending ? (
+              <Text size="1">Sending with confirmed settings…</Text>
+            ) : draft.unknown ? (
+              <>
+                <Text size="1">
+                  The first Send outcome is unknown. Your current draft is kept.
+                  {draft.retry
+                    ? " Retry the original message without your latest edits."
+                    : " Check whether the original message arrived before copying your draft into a new chat."}
+                </Text>
+                {draft.retry && (
+                  <Button
+                    size="1"
+                    variant="soft"
+                    type="button"
+                    disabled={!retryAvailable}
+                    onClick={() => {
+                      setIsSendImmediately(false);
+                      void retryDraftSend(store, chatId);
+                    }}
+                  >
+                    Retry original Send
+                  </Button>
+                )}
+                {draft.retry && !retryAvailable && (
+                  <Text size="1">
+                    Waiting for the original engine connection.
+                  </Text>
+                )}
+              </>
+            ) : draft.error ? (
+              <>
+                <Text size="1">{draft.error.detail}</Text>
+                {!draft.denied && (
+                  <Button
+                    size="1"
+                    variant="soft"
+                    type="button"
+                    disabled={!hasDraftAuthority}
+                    onClick={() =>
+                      requestDraftSettings(store, chatId, undefined, true)
+                    }
+                  >
+                    {draft.needsReview
+                      ? "Review draft settings"
+                      : "Retry draft settings"}
+                  </Button>
+                )}
+              </>
+            ) : !draft.receipt || draft.active ? (
+              <Text size="1">
+                {draft.receipt
+                  ? "Confirming settings change…"
+                  : "Resolving chat settings…"}
+              </Text>
+            ) : null}
+          </Flex>
+        )}
       {contextRebuildRequired && (
         <Flex
           role="status"
@@ -987,7 +1151,21 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                       id === "dangerousApproval" && dangerous;
                     return {
                       id,
-                      content,
+                      content:
+                        draft &&
+                        (id === "editApproval" ||
+                          id === "dangerousApproval") ? (
+                          <span title="Approval preferences are available after the chat has started.">
+                            <fieldset
+                              disabled
+                              style={{ border: 0, padding: 0, margin: 0 }}
+                            >
+                              {content}
+                            </fieldset>
+                          </span>
+                        ) : (
+                          content
+                        ),
                       row: isComposerExpanded
                         ? ("top" as const)
                         : ("bottom" as const),
@@ -1030,7 +1208,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     hidden: isBuddyChat,
                     content: (
                       <WorktreeControl
-                        disabled={isBuddyChat}
+                        disabled={isBuddyChat || Boolean(draft)}
                         onOpenChange={handleComposerMenuOpenChange}
                       />
                     ),
@@ -1209,7 +1387,9 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     pinned: true,
                     content: (
                       <UnifiedSendButton
-                        disabled={isVoiceActive || !isOnline}
+                        disabled={
+                          isVoiceActive || !isOnline || draftSendBlocked
+                        }
                         isStreaming={isStreaming || isWaiting || recoveryActive}
                         hasText={
                           value.trim().length > 0 ||

@@ -27,6 +27,8 @@ pub struct SendRequest {
     pub client_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_context_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_settings_token: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,17 +47,32 @@ pub struct OpenChatRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveDraftSettingsRequest {
+    pub client_request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_settings_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TypedCommand {
     UserMessage(SendRequest),
     SetParamsVersioned(SetParamsVersionedRequest),
     OpenChat(OpenChatRequest),
+    ResolveDraftSettings(ResolveDraftSettingsRequest),
 }
 
 pub fn is_typed_command_type(kind: &str) -> bool {
     matches!(
         kind,
-        "user_message" | "set_params_versioned" | "open_chat"
+        "user_message" | "set_params_versioned" | "open_chat" | "resolve_draft_settings"
     )
 }
 

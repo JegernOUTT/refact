@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
 
-import { newChatAction } from "../../events";
+import { newOrdinaryChat } from "../../features/Chat/Thread/actions";
 import {
   clearThreadPauseReasons,
   closeThread,
@@ -186,7 +186,7 @@ export const Toolbar = ({ activeTab }: ToolbarProps) => {
         dispatch(closeThread({ id: toolbarChatId }));
       }
 
-      dispatch(newChatAction(mode ? { mode } : undefined));
+      dispatch(newOrdinaryChat(mode ? { mode } : undefined));
       handleNavigation("chat");
     },
     [activeChatId, dispatch, handleNavigation, store],

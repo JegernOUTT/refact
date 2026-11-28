@@ -59,7 +59,44 @@ export type SettingsMutation = {
   patch: OrdinarySettingsPatch;
 };
 
+export type EffectiveGenerationSettings = {
+  model: string;
+  boost_reasoning: boolean;
+  reasoning_effort: string | null;
+  thinking_budget: number | null;
+  max_tokens: number;
+  temperature: number | null;
+  top_p: number | null;
+  frequency_penalty: number | null;
+};
+
+export type EffectiveDraftSettings = EffectiveGenerationSettings & {
+  mode: string;
+  include_project_info: boolean;
+  context_tokens_cap: number | null;
+  auto_compression_cap: number | null;
+  tool_use?: string;
+  parallel_tool_calls?: boolean | null;
+  auto_enrichment_enabled?: boolean | null;
+  code_mode_enabled?: boolean | null;
+  auto_compact_enabled?: boolean | null;
+};
+
+export type DraftSettingsRequest = {
+  mode?: string;
+  model?: string;
+  draft_settings_token?: string;
+  patch?: OrdinarySettingsPatch;
+};
+export type DraftSettingsReceipt = {
+  status: "resolved";
+  client_request_id: string;
+  draft_settings_token: string;
+  settings: EffectiveDraftSettings;
+};
+
 type UserMessageFields = {
+  draft_settings_token?: string;
   app_context_ids?: string[];
   content: MessageContent;
   attachments?: unknown[];
@@ -83,6 +120,7 @@ export type UserMessageReceipt = {
 
 export type ChatCommandBase =
   | ({ type: "user_message" } & UserMessageFields)
+  | ({ type: "resolve_draft_settings" } & DraftSettingsRequest)
   | {
       type: "python_approval_decision";
       request_id: string;
@@ -367,12 +405,26 @@ async function postChatCommand(
   clientRequestId = uuidv4(),
   signal?: AbortSignal,
 ): Promise<Response> {
-  const commandWithId = {
-    ...command,
-    client_request_id: clientRequestId,
-    priority,
-  };
+  return postChatCommandBody(
+    chatId,
+    connection,
+    apiKey,
+    JSON.stringify({
+      ...command,
+      client_request_id: clientRequestId,
+      priority,
+    }),
+    signal,
+  );
+}
 
+async function postChatCommandBody(
+  chatId: string,
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  body: string,
+  signal?: AbortSignal,
+): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -384,7 +436,7 @@ async function postChatCommand(
   const response = await fetch(commandUrl(connection, chatId), {
     method: "POST",
     headers,
-    body: JSON.stringify(commandWithId),
+    body,
     ...(signal ? { signal } : {}),
   });
 
@@ -528,27 +580,73 @@ export async function updateVersionedChatSettings(
   return payload.settings;
 }
 
-export async function sendUserMessage(
+export async function resolveDraftSettings(
   chatId: string,
-  content: MessageContent,
   connection: PortOrConnection,
-  options: {
-    apiKey?: string;
-    priority?: boolean;
-    contextFiles?: unknown[];
-    suppressAutoEnrichment?: boolean;
-    appContextIds?: string[];
-    clientMessageId: string;
-    requestId: string;
-    attachments?: unknown[];
-    signal?: AbortSignal;
-  },
-): Promise<UserMessageReceipt> {
+  apiKey: string | undefined,
+  requestId: string,
+  input: DraftSettingsRequest,
+): Promise<DraftSettingsReceipt> {
   const response = await postChatCommand(
     chatId,
     connection,
-    options.apiKey,
-    {
+    apiKey,
+    { type: "resolve_draft_settings", ...input },
+    undefined,
+    requestId,
+  );
+  const receipt = await readCommandReceipt(response);
+  const settings = receipt.settings;
+  if (
+    !("status" in receipt) ||
+    receipt.status !== "resolved" ||
+    !("client_request_id" in receipt) ||
+    receipt.client_request_id !== requestId ||
+    !("draft_settings_token" in receipt) ||
+    typeof receipt.draft_settings_token !== "string" ||
+    !receipt.draft_settings_token.trim() ||
+    !settings ||
+    typeof settings !== "object" ||
+    !("model" in settings) ||
+    typeof settings.model !== "string" ||
+    !settings.model.trim() ||
+    !("mode" in settings) ||
+    typeof settings.mode !== "string" ||
+    !settings.mode.trim() ||
+    !("boost_reasoning" in settings) ||
+    typeof settings.boost_reasoning !== "boolean" ||
+    !("max_tokens" in settings) ||
+    typeof settings.max_tokens !== "number" ||
+    settings.max_tokens <= 0 ||
+    !("include_project_info" in settings) ||
+    typeof settings.include_project_info !== "boolean"
+  )
+    throw new Error("The engine did not confirm the draft settings.");
+  return receipt as DraftSettingsReceipt;
+}
+
+type UserMessageOptions = {
+  apiKey?: string;
+  priority?: boolean;
+  contextFiles?: unknown[];
+  suppressAutoEnrichment?: boolean;
+  appContextIds?: string[];
+  clientMessageId: string;
+  requestId: string;
+  attachments?: unknown[];
+  draftSettingsToken?: string;
+  signal?: AbortSignal;
+};
+
+export type UserMessageRequest = Readonly<{ requestId: string; body: string }>;
+
+export function captureUserMessageRequest(
+  content: MessageContent,
+  options: UserMessageOptions,
+): UserMessageRequest {
+  return {
+    requestId: options.requestId,
+    body: JSON.stringify({
       type: "user_message",
       ...userMessageFields(
         content,
@@ -557,17 +655,50 @@ export async function sendUserMessage(
         options.appContextIds,
         options.clientMessageId,
       ),
+      ...(options.draftSettingsToken
+        ? { draft_settings_token: options.draftSettingsToken }
+        : {}),
       ...(options.attachments?.length
         ? { attachments: options.attachments }
         : {}),
-    },
-    options.priority ?? false,
-    options.requestId,
+      client_request_id: options.requestId,
+      priority: options.priority ?? false,
+    }),
+  };
+}
+
+export function sendUserMessage(
+  chatId: string,
+  content: MessageContent,
+  connection: PortOrConnection,
+  options: UserMessageOptions,
+): Promise<UserMessageReceipt> {
+  return sendCapturedUserMessage(
+    chatId,
+    connection,
+    options.apiKey,
+    captureUserMessageRequest(content, options),
     options.signal,
+  );
+}
+
+export async function sendCapturedUserMessage(
+  chatId: string,
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  request: UserMessageRequest,
+  signal?: AbortSignal,
+): Promise<UserMessageReceipt> {
+  const response = await postChatCommandBody(
+    chatId,
+    connection,
+    apiKey,
+    request.body,
+    signal,
   );
   const payload = await readCommandReceipt(response);
   if (
-    payload.client_request_id !== options.requestId ||
+    payload.client_request_id !== request.requestId ||
     (payload.status !== "queued" && payload.status !== "duplicate") ||
     (payload.status === "queued"
       ? response.status !== 202
@@ -579,7 +710,7 @@ export async function sendUserMessage(
   }
   return {
     status: payload.status,
-    client_request_id: options.requestId,
+    client_request_id: request.requestId,
     disposition: payload.disposition,
   };
 }

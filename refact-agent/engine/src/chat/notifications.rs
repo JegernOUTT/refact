@@ -569,6 +569,7 @@ mod tests {
 
     fn notification_test_snapshot(chat_id: &str) -> TrajectorySnapshot {
         TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,

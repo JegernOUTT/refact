@@ -665,6 +665,7 @@ pub async fn handle_v1_buddy_conversations_create(
 
     let model = crate::buddy::actor::resolve_buddy_chat_model(app.clone()).await;
     let snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,
@@ -841,6 +842,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         _ => "Setup",
     };
     let snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,

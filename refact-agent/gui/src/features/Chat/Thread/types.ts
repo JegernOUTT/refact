@@ -141,6 +141,10 @@ export type ChatThread = {
   frequency_penalty?: number | null;
   /** Maximum tokens for response. null = use backend default */
   max_tokens?: number | null;
+  top_p?: number | null;
+  generation_baseline?:
+    | import("../../../services/refact/chatCommands").EffectiveGenerationSettings
+    | null;
   auto_compression_cap?: number | null;
   /** Whether to allow parallel tool calls. null = use backend default */
   parallel_tool_calls?: boolean | null;
@@ -246,6 +250,7 @@ export type SubmissionReceipt = {
 
 export type ChatThreadRuntime = {
   locally_created?: boolean;
+  draft_settings?: import("./draftSettings").DraftSettingsState;
   submission_receipts?: Record<string, SubmissionReceipt>;
   submission_sequence?: number;
   submission_incarnation?: string;

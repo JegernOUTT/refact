@@ -146,6 +146,7 @@ impl Tool for ToolBuddyLaunchInvestigation {
         );
 
         let snapshot = TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,

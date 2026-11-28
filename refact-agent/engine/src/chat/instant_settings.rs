@@ -28,7 +28,9 @@ pub(crate) struct SettingsState {
     pub(crate) awaiting_message_id: Option<String>,
     pub(crate) sends: crate::chat::send_events::SendLedger,
     pub(crate) turn_settings: Option<Arc<PinnedOrdinary>>,
+    pub(in crate::chat) draft_admission: Option<crate::chat::draft_settings::DraftAdmission>,
     auto_enrichment_only_versions: Option<(u64, u64)>,
+    auto_enrichment_disabled_revision: Option<SettingsRevision>,
 }
 
 impl Default for SettingsState {
@@ -44,13 +46,16 @@ impl Default for SettingsState {
             awaiting_message_id: None,
             sends: Default::default(),
             turn_settings: None,
+            draft_admission: None,
             auto_enrichment_only_versions: None,
+            auto_enrichment_disabled_revision: None,
         }
     }
 }
 
 fn sampling(thread: &ThreadParams) -> Value {
     json!({
+        "generation_baseline": thread.generation_baseline,
         "boost_reasoning": thread.boost_reasoning,
         "reasoning_effort": thread.reasoning_effort,
         "thinking_budget": thread.thinking_budget,
@@ -212,6 +217,7 @@ impl ChatSession {
         let state = self.settings.get_mut().unwrap();
         state.cas = SettingsCas::new(SettingsIncarnation::fresh());
         state.observed = None;
+        state.draft_admission = None;
     }
 
     pub(crate) fn has_queued_settings_pin(&self, request_id: &str) -> bool {
@@ -326,6 +332,7 @@ impl ChatSession {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PinnedOrdinary {
     model: String,
+    generation_baseline: Option<refact_chat_api::GenerationBaseline>,
     mode: String,
     tool_use: String,
     parallel_tool_calls: Option<bool>,
@@ -346,6 +353,7 @@ impl PinnedOrdinary {
     pub(crate) fn capture(thread: &ThreadParams) -> Self {
         Self {
             model: thread.model.clone(),
+            generation_baseline: thread.generation_baseline.clone(),
             mode: thread.mode.clone(),
             tool_use: thread.tool_use.clone(),
             parallel_tool_calls: thread.parallel_tool_calls,
@@ -365,6 +373,7 @@ impl PinnedOrdinary {
 
     pub(crate) fn apply(&self, thread: &mut ThreadParams) {
         thread.model = self.model.clone();
+        thread.generation_baseline = self.generation_baseline.clone();
         thread.mode = self.mode.clone();
         thread.tool_use = self.tool_use.clone();
         thread.parallel_tool_calls = self.parallel_tool_calls;
@@ -426,6 +435,7 @@ impl SendPin {
                 caps: None,
                 caps_error: None,
                 model_id: String::new(),
+                draft_receipt: None,
             },
             ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
             hook_cancellation: Default::default(),
@@ -437,9 +447,28 @@ impl SendPin {
         session: &ChatSession,
         caps: Result<Arc<crate::caps::CodeAssistantCaps>, crate::custom_error::ScratchError>,
     ) {
-        self.ordinary = Arc::new(PinnedOrdinary::capture(&session.thread));
+        let mut prepared = session.thread.clone();
+        if let Some(receipt) = &self.settings.draft_receipt {
+            let settings = session.settings.lock().unwrap();
+            if receipt.thread.auto_enrichment_enabled == Some(true)
+                && prepared.auto_enrichment_enabled == Some(false)
+                && self.revision.checked_next() == Some(settings.cas.current())
+                && settings.auto_enrichment_disabled_revision == Some(settings.cas.current())
+            {
+                prepared.auto_enrichment_enabled = Some(true);
+            }
+        }
+        self.ordinary = Arc::new(PinnedOrdinary::capture(&prepared));
         self.settings.compression_cap = session.compression_cap_fence();
         let resolved = caps.and_then(|caps| {
+            if let Some(receipt) = &self.settings.draft_receipt {
+                if !crate::chat::draft_settings::confirmed_fields_equal(&prepared, &receipt.thread)
+                    || receipt.verify_caps(&caps).is_err()
+                {
+                    return Err(crate::custom_error::ScratchError::new(hyper::StatusCode::CONFLICT, "Draft settings changed before contacting the provider. Resolve and confirm the settings again.".into()));
+                }
+            }
+
             let model = crate::caps::resolve_chat_model(caps.clone(), &session.thread.model)
                 .map_err(|error| crate::custom_error::ScratchError::new(hyper::StatusCode::BAD_REQUEST, error))?;
             Ok((caps, model.base.id.clone()))
@@ -485,6 +514,7 @@ pub(crate) struct SettingsPin {
     pub(crate) caps: Option<Arc<crate::caps::CodeAssistantCaps>>,
     pub(crate) caps_error: Option<crate::custom_error::ScratchError>,
     pub(crate) model_id: String,
+    pub(in crate::chat) draft_receipt: Option<Arc<crate::chat::draft_settings::DraftReceipt>>,
 }
 
 impl SettingsPin {
@@ -739,6 +769,15 @@ pub(crate) fn guarded_claude_transport_allowed(config: &ClaudeTransportConfig) -
 }
 
 impl ProviderScope {
+    pub(crate) fn lock_draft_caps_for_dispatch(&self) -> Result<Option<tokio::sync::RwLockReadGuard<'_, crate::app_state::CapsState>>, String> {
+        let Some(receipt) = &self.pin.draft_receipt else { return Ok(None); };
+        let state = self.app.gcx.caps_state.try_read().map_err(|_| SETTINGS_DISPATCH_REFUSED.to_owned())?;
+        if !state.caps.as_ref().is_some_and(|caps| receipt.verify_caps(caps).is_ok()) {
+            return Err(SETTINGS_DISPATCH_REFUSED.into());
+        }
+        Ok(Some(state))
+    }
+
     pub(crate) fn commit_admission_locked(&self, session: &mut ChatSession) {
         if self.admitted.load(Ordering::Acquire) {
             return;
@@ -922,6 +961,16 @@ pub(crate) async fn published_caps_with_authority(
     gcx: &crate::global_context::GlobalContext,
 ) -> Result<(Arc<crate::caps::CodeAssistantCaps>, Arc<HashMap<String, u64>>), crate::custom_error::ScratchError> {
     let state = gcx.caps_state.read().await;
+    if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx)) {
+        if let Some(receipt) = &scope.pin.draft_receipt {
+            if !state.caps.as_ref().is_some_and(|caps| receipt.verify_caps(caps).is_ok()) {
+                return Err(crate::custom_error::ScratchError::new(
+                    hyper::StatusCode::CONFLICT,
+                    SETTINGS_DISPATCH_REFUSED.into(),
+                ));
+            }
+        }
+    }
     state.caps.clone().map(|caps| (caps, state.provider_revisions.clone())).ok_or_else(|| {
         crate::custom_error::ScratchError::new(
             hyper::StatusCode::SERVICE_UNAVAILABLE,
@@ -1012,6 +1061,7 @@ pub(crate) struct StagedSettings {
 pub(crate) struct StagedModel {
     pub(crate) caps: Arc<crate::caps::CodeAssistantCaps>,
     pub(crate) caps_generation: u64,
+    baseline: Option<refact_chat_api::GenerationBaseline>,
 }
 
 #[derive(Clone)]
@@ -1045,6 +1095,10 @@ impl StagedSettings {
     fn apply_thread(&self, thread: &mut ThreadParams, patch: &OrdinaryPatch) -> bool {
         let before = serde_json::to_value(&*thread).ok();
         let old_mode = thread.mode.clone();
+        if let Some(baseline) = self.model.as_ref().and_then(|model| model.baseline.as_ref()) {
+            crate::chat::draft_settings::clear_generation_overrides(thread);
+            thread.generation_baseline = Some(baseline.clone());
+        }
         apply_ordinary_patch(thread, patch);
         if let Some(mode) = self
             .mode
@@ -1078,7 +1132,7 @@ pub(crate) async fn stage_settings(
     patch: Option<&OrdinaryPatch>,
     require_model: bool,
 ) -> Result<StagedSettings, StageError> {
-    let (base, model, mode, include_project_info, task_meta, has_goal) = {
+    let (base, model, mode, include_project_info, task_meta, has_goal, thread) = {
         let session = session_arc.lock().await;
         (
             session.settings_revision(),
@@ -1087,6 +1141,7 @@ pub(crate) async fn stage_settings(
             session.thread.include_project_info,
             session.thread.task_meta.clone(),
             session.goal.is_some(),
+            session.thread.clone(),
         )
     };
     let proposed_model = patch
@@ -1098,9 +1153,24 @@ pub(crate) async fn stage_settings(
         let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
             .await
             .map_err(|_| StageError::Conflict("model_unavailable"))?;
-        crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
-            .map_err(|_| StageError::Conflict("model_unavailable"))?;
-        Some(StagedModel { caps, caps_generation })
+        let baseline = if require_model && model != proposed_model && crate::chat::draft_settings::ordinary_thread(&thread) {
+            let resolved = crate::chat::draft_settings::resolve_model(&caps, &proposed_model)
+                .ok_or(StageError::Conflict("model_unavailable"))?;
+            let mut proposed = thread;
+            crate::chat::draft_settings::clear_generation_overrides(&mut proposed);
+            if let Some(patch) = patch {
+                apply_ordinary_patch(&mut proposed, patch);
+            }
+            proposed.generation_baseline = Some(crate::chat::draft_settings::capture_baseline(&caps, &proposed, &resolved));
+            crate::chat::draft_settings::effective_sampling(&caps, &proposed, &resolved)
+                .map_err(|_| StageError::Conflict("draft_settings_limits"))?;
+            proposed.generation_baseline
+        } else {
+            crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
+                .map_err(|_| StageError::Conflict("model_unavailable"))?;
+            None
+        };
+        Some(StagedModel { caps, caps_generation, baseline })
     } else {
         None
     };
@@ -1232,6 +1302,11 @@ fn finish_effects(
         session.release_turn_only_state();
     }
     let mut params = patch.as_json();
+    if model_changed && staged.model.as_ref().is_some_and(|model| model.baseline.is_some()) {
+        if let (Some(params), Value::Object(sampling)) = (params.as_object_mut(), sampling(&session.thread)) {
+            params.extend(sampling);
+        }
+    }
     if mode_changed {
         if let Some(fields) = params.as_object_mut() {
             fields.insert("mode".into(), json!(session.thread.mode));
@@ -1261,6 +1336,9 @@ fn finish_effects(
             .filter(|&(_, previous_end)| previous_end == previous_version)
             .map_or(previous_version, |(start, _)| start);
         settings.auto_enrichment_only_versions = Some((start, end));
+        if session.thread.auto_enrichment_enabled == Some(false) {
+            settings.auto_enrichment_disabled_revision = Some(outcome.result_revision);
+        }
     }
     if let Some(mode) = staged
         .mode
@@ -1525,9 +1603,10 @@ fn admit_test_send(
             caps: Some(caps),
             caps_error: None,
             model_id,
+            draft_receipt: None,
         },
         ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
-        hook_cancellation: Default::default(),
+            hook_cancellation: Default::default(),
     };
     session.enqueue_admitted_send(AdmittedSend::new(request, pin, [0; 32]));
 }
@@ -1574,6 +1653,7 @@ async fn checked_provider_admission_requires_success_before_dispatch() {
         caps: Some(caps),
         caps_error: None,
         model_id: session.thread.model.clone(),
+        draft_receipt: None,
     };
     session.attach_settings_dispatch(Some(pin.clone()));
     let execution_abort = session.execution_abort.clone();

@@ -8,7 +8,10 @@ import { SYSTEM_PROMPTS } from "../../__fixtures__/prompts";
 import type { AppStore } from "../../app/store";
 import { setUpStore } from "../../app/store";
 import {
+  addThreadTextFile,
   applyChatEvent,
+  newOrdinaryChat,
+  setChatModel,
   newChatAction,
   observeChatSettingsHeader,
   submitChatMessage,
@@ -34,6 +37,7 @@ import {
   waitFor,
 } from "../../utils/test-utils";
 import { ChatForm } from "./ChatForm";
+import { Chat } from "../Chat/Chat";
 import { saveModeParams } from "../../utils/threadStorage";
 
 const PROVIDER = "gateway_work";
@@ -304,6 +308,208 @@ describe("ChatForm partial model discovery", () => {
     },
   );
 });
+
+test("unavailable ordinary model blocks Send until explicit replacement and preserves input on stale admission", async () => {
+  const posts: Record<string, unknown>[] = [];
+  catalogEventBus({
+    "catalog.caps": capsSectionSnapshot(
+      caps({ defaultModel: MISSING, pending: [] }),
+    ),
+    "catalog.modes": { schema_version: 1, sections: { modes } },
+    "catalog.customization": { system_prompts: SYSTEM_PROMPTS },
+  });
+  server.use(
+    goodUser,
+    noTools,
+    noCommandPreview,
+    noCompletions,
+    trajectorySave,
+    emptyWorktrees,
+    http.post("*/v1/chats/:id/commands", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      posts.push(body);
+      if (body.type === "resolve_draft_settings") {
+        if (body.model !== READY)
+          return HttpResponse.json(
+            {
+              code: "draft_model_unavailable",
+              error: `The chat model '${MISSING}' is unavailable.`,
+            },
+            { status: 409 },
+          );
+        return HttpResponse.json({
+          status: "resolved",
+          client_request_id: body.client_request_id,
+          draft_settings_token: "ready",
+          settings: {
+            model: READY,
+            mode: "agent",
+            boost_reasoning: false,
+            max_tokens: 4096,
+            include_project_info: true,
+          },
+        });
+      }
+      return HttpResponse.json(
+        {
+          code: "draft_settings_stale",
+          error: "Draft settings changed on the engine.",
+        },
+        { status: 409 },
+      );
+    }),
+  );
+  const store = setUpStore({
+    config: {
+      host: "web",
+      themeProps: {},
+      lspPort: 8187,
+      lspUrl: "http://127.0.0.1:8187",
+    },
+  });
+  stores.push(store);
+  store.dispatch(startEventBus());
+  store.dispatch(newOrdinaryChat());
+  const chatId = store.getState().chat.current_thread_id;
+  store.dispatch(addThreadTextFile({ id: chatId, file: textFile }));
+  const { user } = render(
+    <ChatForm
+      onSubmit={(content) => submitChatMessage(store, { chatId, content })}
+    />,
+    { store },
+  );
+  const textarea = screen.getByTestId("chat-form-textarea");
+  await user.type(textarea, draft);
+  await screen.findByText(`The chat model '${MISSING}' is unavailable.`);
+  expect(screen.getByTitle("Select model")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  expect(posts.map((post) => post.type)).toEqual(["resolve_draft_settings"]);
+  act(() => {
+    store.dispatch(setChatModel({ chatId, model: READY }));
+  });
+  const send = screen.getByRole("button", { name: "Send message" });
+  await waitFor(() => expect(send).toBeEnabled());
+  await user.click(send);
+  await screen.findByText("Draft settings changed on the engine.");
+  expect(textarea).toHaveValue(draft);
+  expect(store.getState().chat.threads[chatId]?.attached_text_files).toEqual([
+    textFile,
+  ]);
+  expect(posts.map((post) => post.type)).toEqual([
+    "resolve_draft_settings",
+    "resolve_draft_settings",
+    "user_message",
+  ]);
+  expect(posts[2]).toMatchObject({
+    draft_settings_token: "ready",
+  });
+  expect(posts[2]?.content).toContain(textFile.content);
+});
+
+test.each(["worker", "daemon"] as const)(
+  "explicitly retries the exact dropped first Send without replacing an edited composer (%s)",
+  async (kind) => {
+    const attempted: string[] = [];
+    catalogEventBus(
+      {
+        "catalog.caps": capsSectionSnapshot(caps({ pending: [] })),
+        "catalog.modes": { schema_version: 1, sections: { modes } },
+        "catalog.customization": { system_prompts: SYSTEM_PROMPTS },
+      },
+      {
+        identity: {
+          kind,
+          instance_id: `${kind}-fixture`,
+          project_id: "project-fixture",
+        },
+      },
+    );
+    server.use(
+      goodUser,
+      noTools,
+      noCommandPreview,
+      noCompletions,
+      trajectorySave,
+      emptyWorktrees,
+      http.post("*/v1/chats/:id/commands", async ({ request }) => {
+        const wire = await request.text();
+        const body = JSON.parse(wire) as Record<string, unknown>;
+        if (body.type === "resolve_draft_settings")
+          return HttpResponse.json({
+            status: "resolved",
+            client_request_id: body.client_request_id,
+            draft_settings_token: "confirmed",
+            settings: {
+              model: READY,
+              mode: "agent",
+              boost_reasoning: false,
+              max_tokens: 4096,
+              include_project_info: true,
+            },
+          });
+        if (body.type !== "user_message")
+          return new HttpResponse(null, { status: 400 });
+        attempted.push(wire);
+        if (attempted.length === 1) return HttpResponse.error();
+        return HttpResponse.json(
+          { status: "queued", client_request_id: body.client_request_id },
+          { status: 202 },
+        );
+      }),
+    );
+    const store = setUpStore({
+      config: {
+        host: "web",
+        themeProps: {},
+        lspPort: 8187,
+        lspUrl: "http://127.0.0.1:8187",
+      },
+    });
+    stores.push(store);
+    store.dispatch(startEventBus());
+    store.dispatch(newOrdinaryChat());
+    const chatId = store.getState().chat.current_thread_id;
+    store.dispatch(addThreadTextFile({ id: chatId, file: textFile }));
+    const { user } = render(
+      <Chat
+        host="web"
+        tabbed={false}
+        backFromChat={vi.fn()}
+        unCalledTools={false}
+        maybeSendToSidebar={undefined}
+      />,
+      { store },
+    );
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const send = screen.getByRole("button", { name: "Send message" });
+    await user.type(textarea, draft);
+    await waitFor(() => {
+      expect(store.getState().eventBus.status).toBe("connected");
+      expect(store.getState().eventBus.identity?.kind).toBe(kind);
+      expect(send).toBeEnabled();
+    });
+    await user.click(send);
+    await screen.findByText(/first Send outcome is unknown/i);
+    expect(attempted).toHaveLength(1);
+    expect(textarea).toHaveValue(draft);
+    await user.type(textarea, " with new edits");
+    await user.keyboard("{Enter}");
+    expect(send).toBeDisabled();
+    expect(attempted).toHaveLength(1);
+    expect(attempted[0]).toContain(textFile.content);
+    expect(attempted[0]).toContain(draft);
+    expect(attempted[0]).not.toContain("with new edits");
+    await user.click(
+      screen.getByRole("button", { name: "Retry original Send" }),
+    );
+    await waitFor(() => expect(send).toBeEnabled());
+    expect(attempted).toEqual([attempted[0], attempted[0]]);
+    expect(textarea).toHaveValue(`${draft} with new edits`);
+    expect(store.getState().chat.threads[chatId]?.attached_text_files).toEqual([
+      textFile,
+    ]);
+  },
+);
 
 describe("first Send in a new chat", () => {
   afterEach(() => localStorage.clear());

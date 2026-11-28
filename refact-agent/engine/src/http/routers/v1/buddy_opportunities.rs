@@ -1389,6 +1389,7 @@ async fn create_investigation_chat(
     )
     .await;
     let snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,

@@ -3,6 +3,11 @@ import {
   requestBusTopicReset,
   stopEventBus,
 } from "../../../services/refact/eventBus/store";
+import {
+  clearDraftSettingsAuthority,
+  loseDraftSettingsAuthority,
+  replaceDraftSettings,
+} from "./draftSettings";
 import { isAppWorkspace } from "../../Apps/appWorkspace";
 import {
   setSseStatus,
@@ -390,6 +395,8 @@ function authoritativeSnapshotSettings(
   params: import("../../../services/refact/chatSubscription").ThreadParams,
 ) {
   return {
+    generation_baseline: params.generation_baseline,
+    top_p: params.top_p,
     model: params.model.trim(),
     mode: normalizeLegacyMode(params.mode),
     tool_use: isToolUse(params.tool_use) ? params.tool_use : undefined,
@@ -829,6 +836,7 @@ const metadataActions = new Set<string>([
   setSystemPrompt.type,
   newChatAction.type,
   createChatWithId.type,
+  replaceDraftSettings.type,
   backUpMessages.type,
   setAutoApproveEditingTools.type,
   setAutoApproveDangerousCommands.type,
@@ -1010,6 +1018,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setThreadMode, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt && rt.thread.messages.length === 0) {
       rt.thread.mode = action.payload.mode;
       const defaults = action.payload.threadDefaults;
@@ -1057,7 +1066,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setChatModel, (state, action) => {
     const rt = getRuntimeForOptionalPayloadChat(state, action.payload);
-    if (!rt) return;
+    if (!rt || rt.draft_settings) return;
     rt.thread.model = action.payload.model;
     if (action.payload.modelMaxContextTokens !== undefined) {
       syncThreadContextLimitToModelMax(
@@ -1072,8 +1081,23 @@ export const chatReducer = createReducer(initialState, (builder) => {
   });
 
   builder.addCase(newChatAction, (state, action) => {
-    const currentRt = getCurrentRuntime(state);
     const mode = action.payload?.mode ?? getThreadMode({});
+    if (action.payload?.ordinaryDraft) {
+      const draft = createThreadRuntime("agent", null, action.payload.mode);
+      draft.locally_created = true;
+      draft.draft_settings = { initialMode: action.payload.mode };
+      draft.thread.title = action.payload.title ?? "";
+      draft.thread.boost_reasoning = undefined;
+      draft.thread.include_project_info = undefined;
+      draft.thread.auto_enrichment_enabled = undefined;
+      draft.thread.code_mode_enabled = undefined;
+      const id = draft.thread.id;
+      state.threads[id] = draft;
+      state.open_thread_ids.push(id);
+      state.current_thread_id = id;
+      return;
+    }
+    const currentRt = getCurrentRuntime(state);
     const lastParams = getLastThreadParams(mode);
     const newRuntime = createThreadRuntime(state.tool_use, null, mode);
     newRuntime.locally_created = true;
@@ -1224,11 +1248,13 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setAutoApproveEditingTools, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_approve_editing_tools = action.payload.value;
   });
 
   builder.addCase(setAutoApproveDangerousCommands, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_approve_dangerous_commands = action.payload.value;
   });
 
@@ -1251,6 +1277,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setBoostReasoning, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) {
       rt.thread.boost_reasoning = action.payload.value;
       // Reasoning implies temperature must be unset (treated as "None").
@@ -1262,6 +1289,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setReasoningEffort, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) {
       rt.thread.reasoning_effort = action.payload.value;
       if (action.payload.value != null) {
@@ -1272,6 +1300,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setThinkingBudget, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) {
       rt.thread.thinking_budget = action.payload.value;
       if (action.payload.value != null) {
@@ -1282,31 +1311,37 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setTemperature, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.temperature = action.payload.value;
   });
 
   builder.addCase(setFrequencyPenalty, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.frequency_penalty = action.payload.value;
   });
 
   builder.addCase(setMaxTokens, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.max_tokens = action.payload.value;
   });
 
   builder.addCase(setAutoCompressionCap, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_compression_cap = action.payload.value;
   });
 
   builder.addCase(setContextTokensCap, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.context_tokens_cap = action.payload.value ?? undefined;
   });
 
   builder.addCase(setParallelToolCalls, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.parallel_tool_calls = action.payload.value;
   });
 
@@ -1371,16 +1406,19 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setAutoEnrichmentEnabled, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_enrichment_enabled = action.payload.value;
   });
 
   builder.addCase(setCodeModeEnabled, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.code_mode_enabled = action.payload.value;
   });
 
   builder.addCase(setAutoCompactEnabled, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.auto_compact_enabled = action.payload.value;
   });
 
@@ -1649,6 +1687,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setChatMode, (state, action) => {
     const rt = getRuntimeForOptionalPayloadChat(state, action.payload);
+    if (rt?.draft_settings) return;
     if (rt) {
       rt.thread.mode =
         typeof action.payload === "string"
@@ -1688,7 +1727,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt.session_state === "generating" ||
       rt.session_state === "executing_tools" ||
       rt.session_state === "waiting_ide";
-    if (action.payload.final) rt.subscription_failure = action.payload.error;
+    if (action.payload.final) {
+      rt.subscription_failure = action.payload.error;
+      if (rt.draft_settings)
+        rt.draft_settings = loseDraftSettingsAuthority(rt.draft_settings, true);
+    }
     if (!wasBusy) return;
 
     rt.streaming = false;
@@ -1741,6 +1784,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(setIncludeProjectInfo, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
+    if (rt?.draft_settings) return;
     if (rt) rt.thread.include_project_info = action.payload.value;
   });
 
@@ -1883,6 +1927,59 @@ export const chatReducer = createReducer(initialState, (builder) => {
     },
   );
 
+  builder.addCase(clearDraftSettingsAuthority, (state, { payload }) => {
+    for (const rt of Object.values(state.threads)) {
+      const draft = rt?.draft_settings;
+      if (rt && draft && !draft.denied && !draft.admitted)
+        rt.draft_settings = loseDraftSettingsAuthority(
+          draft,
+          false,
+          payload.keepReceipt,
+        );
+    }
+  });
+
+  builder.addCase(replaceDraftSettings, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt?.draft_settings) return;
+    rt.draft_settings = payload.draft;
+    const settings = payload.draft.receipt?.settings;
+    if (!settings) {
+      rt.thread.model = "";
+      rt.thread.mode = payload.draft.initialMode;
+      rt.thread.boost_reasoning = undefined;
+      rt.thread.reasoning_effort = undefined;
+      rt.thread.thinking_budget = undefined;
+      rt.thread.max_tokens = undefined;
+      rt.thread.temperature = undefined;
+      rt.thread.top_p = undefined;
+      rt.thread.frequency_penalty = undefined;
+      rt.thread.include_project_info = undefined;
+      rt.thread.context_tokens_cap = undefined;
+      rt.thread.auto_compression_cap = undefined;
+      rt.thread.parallel_tool_calls = undefined;
+      rt.thread.auto_enrichment_enabled = undefined;
+      rt.thread.code_mode_enabled = undefined;
+      rt.thread.auto_compact_enabled = undefined;
+      return;
+    }
+    Object.assign(rt.thread, {
+      ...settings,
+      tool_use:
+        settings.tool_use && isToolUse(settings.tool_use)
+          ? settings.tool_use
+          : rt.thread.tool_use,
+      reasoning_effort: isReasoningEffort(settings.reasoning_effort)
+        ? settings.reasoning_effort
+        : undefined,
+      context_tokens_cap: settings.context_tokens_cap ?? undefined,
+      auto_compression_cap: settings.auto_compression_cap ?? undefined,
+      parallel_tool_calls: settings.parallel_tool_calls ?? undefined,
+      auto_enrichment_enabled: settings.auto_enrichment_enabled ?? undefined,
+      auto_compact_enabled: settings.auto_compact_enabled ?? undefined,
+    });
+  });
+
   builder.addCase(beginChatSettingsStream, (state, { payload }) => {
     const rt = getRuntime(state, payload.chatId);
     if (!rt) return;
@@ -1921,6 +2018,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
       !isAuthoritativeSettingsThread(payload.thread, payload.chatId)
     )
       return;
+    rt.draft_settings = undefined;
     rt.settings_profile = "versioned";
     rt.settings_baseline = "complete";
     rt.settings_revision = payload.revision;
@@ -2115,6 +2213,10 @@ export const chatReducer = createReducer(initialState, (builder) => {
           id: event.thread.id,
           messages: snapshotMessages,
           model: backendModel || (existing?.model ?? ""),
+          generation_baseline: trustedVersionedSettings
+            ? event.thread.generation_baseline
+            : undefined,
+          top_p: trustedVersionedSettings ? event.thread.top_p : undefined,
           title: useSnapshotTitle ? snapshotTitle : existingTitle,
           tool_use: isToolUse(backendToolUse)
             ? backendToolUse
@@ -2455,6 +2557,18 @@ export const chatReducer = createReducer(initialState, (builder) => {
         }
         if (hasReasoningUpdate)
           rt.thread.boost_reasoning = boostReasoning ?? undefined;
+        if ("generation_baseline" in params) {
+          rt.thread.generation_baseline =
+            params.generation_baseline as ChatThread["generation_baseline"];
+        }
+        if ("top_p" in params)
+          rt.thread.top_p =
+            typeof params.top_p === "number" ? params.top_p : undefined;
+        if ("auto_compression_cap" in params)
+          rt.thread.auto_compression_cap =
+            typeof params.auto_compression_cap === "number"
+              ? params.auto_compression_cap
+              : undefined;
         if ("tool_use" in params && typeof params.tool_use === "string") {
           rt.thread.tool_use = isToolUse(params.tool_use)
             ? params.tool_use

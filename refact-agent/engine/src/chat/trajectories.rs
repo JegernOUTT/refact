@@ -2960,6 +2960,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
         key,
         "id" | "title"
             | "model"
+            | "generation_baseline"
             | "mode"
             | "tool_use"
             | "messages"
@@ -3872,6 +3873,8 @@ async fn load_trajectory_candidate_with_delivery_view(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        generation_baseline: t.get("generation_baseline")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
         mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
             t.get("mode").and_then(|v| v.as_str()).unwrap_or("agent"),
         )
@@ -4461,6 +4464,7 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
     };
 
     let snapshot = TrajectorySnapshot {
+        generation_baseline: None,
         persistence: None,
         recovery: None,
         recovery_policy: None,
@@ -4572,6 +4576,7 @@ pub async fn save_trajectory_as_checked(
         chat_id: thread.id.clone(),
         title: thread.title.clone(),
         model: thread.model.clone(),
+        generation_baseline: thread.generation_baseline.clone(),
         mode: thread.mode.clone(),
         tool_use: thread.tool_use.clone(),
         messages: messages.to_vec(),
@@ -4979,6 +4984,9 @@ fn trajectory_value_from_snapshot(
         "autonomous_no_confirm": snapshot.autonomous_no_confirm,
     });
 
+    if let Some(baseline) = &snapshot.generation_baseline {
+        trajectory["generation_baseline"] = json!(baseline);
+    }
     if let Some(boost_reasoning) = snapshot.boost_reasoning {
         trajectory["boost_reasoning"] = json!(boost_reasoning);
     }
@@ -13254,6 +13262,7 @@ mod tests {
 
     fn test_snapshot(chat_id: &str, title: &str, messages: Vec<ChatMessage>) -> TrajectorySnapshot {
         TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,
@@ -19152,6 +19161,7 @@ mod tests {
             derived_privacy_zones: crate::privacy::records::new_derived_privacy_zones(),
             thread: ThreadParams {
                 recovery_policy: None,
+                generation_baseline: None,
                 id: "test-123".to_string(),
                 title: "Test Thread".to_string(),
                 model: "gpt-4".to_string(),
@@ -20240,6 +20250,7 @@ mod tests {
         let worktree = created.worktree.meta.clone();
         let chat_id = "wt-roundtrip".to_string();
         let snapshot = TrajectorySnapshot {
+            generation_baseline: None,
             persistence: None,
             recovery: None,
             recovery_policy: None,

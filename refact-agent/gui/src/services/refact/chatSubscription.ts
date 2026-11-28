@@ -207,6 +207,10 @@ export type ThreadParams = {
   temperature?: number | null;
   frequency_penalty?: number | null;
   max_tokens?: number | null;
+  top_p?: number | null;
+  generation_baseline?:
+    | import("./chatCommands").EffectiveGenerationSettings
+    | null;
   parallel_tool_calls?: boolean | null;
   task_meta?: {
     task_id: string;

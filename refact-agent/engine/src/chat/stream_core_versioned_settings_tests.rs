@@ -40,6 +40,7 @@ async fn scoped_chat(
         caps: Some(caps),
         caps_error: None,
         model_id: session.thread.model.clone(),
+        draft_receipt: None,
     };
     session.attach_settings_dispatch(Some(pin.clone()));
     let execution_abort = session.execution_abort.clone();
@@ -339,6 +340,45 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
 #[tokio::test]
 async fn http_transport_refuses_repointed_provider_instance_after_preparation() {
     assert_http_refuses_at_handoff(AuthorityChange::ProviderEndpoint).await;
+}
+
+#[tokio::test]
+async fn draft_http_transport_refuses_republished_model_limits_after_preparation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, params, mut scope, mut count) = http_fixture(&listener, "versioned-http", false).await;
+    let mut caps = crate::caps::CodeAssistantCaps::default();
+    let model = &params.model_rec;
+    caps.chat_models.insert(model.id.clone(), Arc::new(crate::caps::ChatModelRecord {
+        base: BaseModelRecord { enabled: true, ..model.clone() },
+        max_output_tokens: Some(4096),
+        ..Default::default()
+    }));
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps.clone()), now).await;
+    let draft_id = uuid::Uuid::new_v4().to_string();
+    let draft = crate::chat::draft_settings::resolve(&app, &draft_id, refact_chat_api::ResolveDraftSettingsRequest {
+        client_request_id: "preview".into(), model: Some(model.id.clone()),
+        mode: None, draft_settings_token: None, patch: None,
+    }).await.unwrap();
+    scope.pin.draft_receipt = Some(app.gcx.draft_settings.get(&draft_id, draft["draft_settings_token"].as_str().unwrap()).unwrap());
+    let mut prepared = with_provider_scope(
+        Some(scope.clone()), prepare_llm_stream_request(&app, &params, None, None),
+    ).await.unwrap().unwrap();
+
+    Arc::make_mut(caps.chat_models.get_mut(&model.id).unwrap()).max_output_tokens = Some(2048);
+    crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+    let send = with_provider_scope(
+        Some(scope.clone()), send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+    );
+    let error = tokio::time::timeout(DEADLINE, async {
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("changed caps reached the provider"),
+            result = send => result.err().expect("changed caps must refuse dispatch"),
+        }
+    }).await.unwrap();
+    assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED);
+    assert_not_dispatched(&scope, &mut count, &listener);
 }
 
 fn apply_benign_settings(session: &mut ChatSession) {

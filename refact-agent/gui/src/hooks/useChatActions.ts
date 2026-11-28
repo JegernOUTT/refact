@@ -197,6 +197,7 @@ export function useChatActions(explicitChatId?: string) {
           selectSendImmediatelyById(stateAfterSend, chatId) === sendImmediately
         )
           dispatch(setSendImmediately({ chatId, value: false }));
+        return true;
       } finally {
         releaseAppContexts();
       }
@@ -212,7 +213,12 @@ export function useChatActions(explicitChatId?: string) {
       manualPreviewRan,
     ],
   );
-  const submitWithPending = submit;
+  const submitWithPending = useCallback(
+    async (question: string, priority?: boolean) => {
+      await submit(question, priority);
+    },
+    [submit],
+  );
 
   /**
    * Abort the current generation.

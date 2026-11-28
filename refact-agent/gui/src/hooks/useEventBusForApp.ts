@@ -1,3 +1,4 @@
+import { newOrdinaryChat } from "../features/Chat/Thread/actions";
 import { useEffect, useRef } from "react";
 import { useAppSelector } from "./useAppSelector";
 import { useAppDispatch } from "./useAppDispatch";
@@ -70,7 +71,13 @@ export function useEventBusForApp() {
             }),
           );
         } else {
-          dispatch(newChatAction(payload));
+          dispatch(
+            Boolean(payload?.model) ||
+              Boolean(payload?.integration) ||
+              payload?.is_task_chat
+              ? newChatAction(payload)
+              : newOrdinaryChat({ mode: payload?.mode, title: payload?.title }),
+          );
         }
       }
 

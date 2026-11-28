@@ -21,11 +21,15 @@ export function useFirstSendAutoFlip() {
     selectMemoryEnrichmentUserTouchedById(state, chatId),
   );
 
-  const prevUserCountRef = useRef(0);
+  const draft = useAppSelector(
+    (state) => state.chat.threads[chatId]?.draft_settings,
+  );
+  const prev = useRef({ chatId, userCount: 0 });
 
   useEffect(() => {
     if (
-      prevUserCountRef.current === 0 &&
+      !draft &&
+      (prev.current.chatId !== chatId || prev.current.userCount === 0) &&
       userCount === 1 &&
       autoEnabled &&
       !userTouched &&
@@ -34,6 +38,6 @@ export function useFirstSendAutoFlip() {
       dispatch(setAutoEnrichmentEnabled({ chatId, value: false }));
     }
 
-    prevUserCountRef.current = userCount;
-  }, [userCount, autoEnabled, userTouched, chatId, dispatch]);
+    if (!draft) prev.current = { chatId, userCount };
+  }, [userCount, autoEnabled, userTouched, chatId, draft, dispatch]);
 }

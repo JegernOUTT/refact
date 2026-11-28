@@ -34,6 +34,9 @@ export function useCapsForToolUse() {
   const dispatch = useAppDispatch();
 
   const defaultCap = caps.data?.chat_default_model ?? "";
+  const draft = useAppSelector(
+    (state) => state.chat.threads[chatId]?.draft_settings,
+  );
   const selectedModel = useAppSelector((state) =>
     selectModelById(state, chatId),
   );
@@ -45,23 +48,25 @@ export function useCapsForToolUse() {
     () => (caps.data ? enabledChatModels(caps.data) : []),
     [caps.data],
   );
-  const resolution =
-    isNewChat && caps.data
+  const resolution = draft
+    ? { model: draft.receipt?.settings.model ?? "" }
+    : isNewChat && caps.data
       ? resolveNewChatModel(caps.data, selectedModel, usableModels)
       : { model: selectedModel || defaultCap };
   const currentModel = resolution.model;
   const providerSeparator = currentModel.indexOf("/");
   const currentModelDiscoveryPending =
-    caps.data !== undefined &&
-    providerSeparator > 0 &&
-    providerSeparator < currentModel.length - 1 &&
-    !Object.prototype.hasOwnProperty.call(
-      caps.data.chat_models,
-      currentModel,
-    ) &&
-    caps.data.metadata?.pending_model_discovery?.includes(
-      currentModel.slice(0, providerSeparator),
-    ) === true;
+    draft?.error?.code === "draft_model_discovering" ||
+    (caps.data !== undefined &&
+      providerSeparator > 0 &&
+      providerSeparator < currentModel.length - 1 &&
+      !Object.prototype.hasOwnProperty.call(
+        caps.data.chat_models,
+        currentModel,
+      ) &&
+      caps.data.metadata?.pending_model_discovery?.includes(
+        currentModel.slice(0, providerSeparator),
+      ) === true);
 
   const modeInfo = useMemo(() => {
     if (!modesQuery.data?.modes) return null;
@@ -139,6 +144,7 @@ export function useCapsForToolUse() {
   return {
     usableModels,
     usableModelsForPlan,
+    draft,
     currentModel,
     currentModelDiscoveryPending,
     setCapModel,

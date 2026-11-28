@@ -83,8 +83,7 @@ export const Chat: React.FC<ChatProps> = ({
   );
   const showTerminalWorkbench = !isBuddyChat && workspaceAvailability.terminal;
 
-  const { submit, submitWithPending, abort, retryFromIndex, regenerate } =
-    useChatActions(chatId);
+  const { submit, abort, retryFromIndex, regenerate } = useChatActions(chatId);
 
   useEffect(() => {
     dispatch(registerVisibleChatMount({ chatId }));
@@ -104,16 +103,14 @@ export const Chat: React.FC<ChatProps> = ({
   const handleSubmit = useCallback(
     (value: string, sendPolicy?: "immediate" | "after_flow") => {
       const priority = sendPolicy === "immediate";
+      if (isViewingRawJSON) setIsViewingRawJSON(false);
       if (isCompanionChat) {
         void submit(value, priority);
-      } else {
-        void submitWithPending(value, priority).catch(() => undefined);
+        return;
       }
-      if (isViewingRawJSON) {
-        setIsViewingRawJSON(false);
-      }
+      return submit(value, priority).catch(() => undefined);
     },
-    [isCompanionChat, submit, submitWithPending, isViewingRawJSON],
+    [isCompanionChat, submit, isViewingRawJSON],
   );
 
   const handleAbort = useCallback(() => {

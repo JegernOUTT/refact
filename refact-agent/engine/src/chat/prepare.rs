@@ -71,6 +71,22 @@ pub(crate) fn sampling_parameters_for_thread(
     thread: &ThreadParams,
     model_id: &str,
 ) -> SamplingParameters {
+    if let Some(baseline) = thread.generation_baseline.as_ref().filter(|baseline| {
+        baseline.model == model_id && super::draft_settings::ordinary_thread(thread)
+    }) {
+        let defaults_reasoning = thread.boost_reasoning != Some(false);
+        return SamplingParameters {
+            temperature: thread.temperature.or(baseline.temperature),
+            frequency_penalty: thread.frequency_penalty.or(baseline.frequency_penalty),
+            top_p: baseline.top_p,
+            max_new_tokens: thread.max_tokens.filter(|&n| n > 0).unwrap_or(baseline.max_tokens),
+            boost_reasoning: thread.boost_reasoning.unwrap_or(baseline.boost_reasoning),
+            reasoning_effort: thread.reasoning_effort.as_deref().or_else(|| defaults_reasoning.then_some(baseline.reasoning_effort.as_deref()).flatten())
+                .and_then(ReasoningEffort::from_str_opt),
+            thinking_budget: thread.thinking_budget.or_else(|| defaults_reasoning.then_some(baseline.thinking_budget).flatten()),
+            ..Default::default()
+        };
+    }
     let model_defaults = model_type_defaults_for_thread(user_defaults, defaults, thread, model_id);
     SamplingParameters {
         temperature: thread.temperature.or(model_defaults.temperature),
@@ -479,7 +495,9 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         effective_context_window(model_record.base.n_ctx, meta.context_tokens_cap);
 
     // 2. Adapt sampling parameters for reasoning models BEFORE history limiting
-    adapt_sampling_for_reasoning_models(sampling_parameters, model_record, effective_n_ctx);
+    let pinned = super::draft_settings::ordinary_thread(thread)
+        && thread.generation_baseline.as_ref().is_some_and(|b| b.model == model_record.base.id);
+    normalize_sampling(sampling_parameters, model_record, effective_n_ctx, pinned);
 
     // 3. System prompt injection (decoupled from allow_at_commands)
     let prompt_tool_names = if options.allow_at_commands {
@@ -805,10 +823,20 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     }))
 }
 
+#[cfg(test)]
 fn adapt_sampling_for_reasoning_models(
     sampling_parameters: &mut SamplingParameters,
     model_record: &ChatModelRecord,
     context_window: usize,
+) {
+    normalize_sampling(sampling_parameters, model_record, context_window, false);
+}
+
+pub(super) fn normalize_sampling(
+    sampling_parameters: &mut SamplingParameters,
+    model_record: &ChatModelRecord,
+    context_window: usize,
+    pinned: bool,
 ) {
     sampling_parameters.max_new_tokens = requested_output_tokens(
         sampling_parameters.max_new_tokens,
@@ -816,12 +844,25 @@ fn adapt_sampling_for_reasoning_models(
         context_window,
     );
 
-    if sampling_parameters.temperature.is_none() {
+    if !pinned && sampling_parameters.temperature.is_none() {
         sampling_parameters.temperature = model_record.default_temperature;
     }
 
-    if sampling_parameters.frequency_penalty.is_none() {
+    if !pinned && sampling_parameters.frequency_penalty.is_none() {
         sampling_parameters.frequency_penalty = model_record.default_frequency_penalty;
+    }
+
+    if pinned {
+        let openai = matches!(model_record.base.wire_format, WireFormat::OpenaiChatCompletions | WireFormat::OpenaiResponses);
+        let codex = model_record.base.wire_format == WireFormat::OpenaiResponses
+            && model_record.base.endpoint.contains("chatgpt.com/backend-api");
+        if openai && (!model_record.supports_temperature || model_record.has_reasoning_support() || codex) {
+            sampling_parameters.temperature = None;
+            sampling_parameters.top_p = None;
+        }
+        if codex {
+            sampling_parameters.frequency_penalty = None;
+        }
     }
 
     let has_reasoning_support = model_record

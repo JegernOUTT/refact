@@ -25,6 +25,7 @@ import {
   selectReasoningEffortById,
   selectThinkingBudgetById,
   selectMaxTokensById,
+  selectGenerationBaselineById,
   selectAutoCompressionCapById,
   selectContextTokensCapById,
   setReasoningEffort,
@@ -186,6 +187,9 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
   const threadMaxTokens = useAppSelector((state) =>
     selectMaxTokensById(state, chatId),
   );
+  const generationBaseline = useAppSelector((state) =>
+    selectGenerationBaselineById(state, chatId),
+  );
   const threadAutoCompressionCap = useAppSelector((state) =>
     selectAutoCompressionCapById(state, chatId),
   );
@@ -209,7 +213,19 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     areCapsInitialized,
   } = useThinking();
 
-  const isInteractionDisabled = (disabled ?? false) || isStreaming || isWaiting;
+  const isInteractionDisabled =
+    (disabled ?? false) ||
+    isStreaming ||
+    isWaiting ||
+    Boolean(
+      Boolean(caps.draft?.sending) ||
+        Boolean(caps.draft?.needsReview) ||
+        Boolean(caps.draft?.denied) ||
+        caps.draft?.unknown,
+    );
+  const isDraftSettingsPending = Boolean(
+    caps.draft && (!caps.draft.receipt || caps.draft.active),
+  );
   const isStreamingDisabled = (disabled ?? false) || isStreaming;
 
   // Model data
@@ -314,7 +330,13 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     selectedModelDetail?.maxOutputTokens ?? 16384,
     MIN_OUTPUT_TOKENS,
   );
-  const defaultMaxTokens = selectedModelDetail?.defaultMaxTokens ?? 4096;
+  const defaultMaxTokens =
+    generationBaseline?.max_tokens ??
+    selectedModelDetail?.defaultMaxTokens ??
+    4096;
+  const maxTokensOverridden = caps.draft
+    ? caps.draft.maxTokensOverridden === true
+    : threadMaxTokens != null;
   const effectiveMaxTokens = displayMaxTokens ?? defaultMaxTokens;
   const clampedMaxTokens = Math.min(
     Math.max(effectiveMaxTokens, MIN_OUTPUT_TOKENS),
@@ -499,7 +521,11 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                     label="Reasoning"
                     checked={isBoostReasoningEnabled === true}
                     onCheckedChange={handleThinkingToggle}
-                    disabled={thinkingDisabled}
+                    disabled={
+                      thinkingDisabled ||
+                      isDraftSettingsPending ||
+                      isInteractionDisabled
+                    }
                   />
                   {isStartedChat && (
                     <KitNote>
@@ -537,7 +563,10 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                                         }),
                                       )
                                     }
-                                    disabled={isInteractionDisabled}
+                                    disabled={
+                                      isInteractionDisabled ||
+                                      Boolean(caps.draft?.active)
+                                    }
                                   >
                                     {level}
                                   </button>
@@ -571,7 +600,10 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                                 );
                                 setLocalThinkingBudget(null);
                               }}
-                              disabled={isInteractionDisabled}
+                              disabled={
+                                isInteractionDisabled ||
+                                Boolean(caps.draft?.active)
+                              }
                               aria-label="Thinking tokens"
                             />
                             <span className={styles.sliderBound}>32K</span>
@@ -582,7 +614,7 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                   )}
                 </>
               )}
-              {selectedModelDetail && (
+              {selectedModelDetail && (!caps.draft || caps.draft.receipt) && (
                 <KitRow
                   icon={<Gauge aria-hidden="true" />}
                   label="Token limits"
@@ -590,12 +622,14 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                   onClick={() => setPage("limits")}
                 />
               )}
-              <KitRow
-                icon={<LifeBuoy aria-hidden="true" />}
-                label="Recovery policy"
-                trailing={<KitChevron />}
-                onClick={() => setPage("recovery")}
-              />
+              {!caps.draft && (
+                <KitRow
+                  icon={<LifeBuoy aria-hidden="true" />}
+                  label="Recovery policy"
+                  trailing={<KitChevron />}
+                  onClick={() => setPage("recovery")}
+                />
+              )}
             </div>
           </div>
         ) : page === "limits" && selectedModelDetail ? (
@@ -700,14 +734,17 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                     Max output tokens
                   </Text>
                   <Text size="1" weight="medium">
-                    {displayMaxTokens ?? `${defaultMaxTokens} (default)`}
+                    {localMaxTokens ??
+                      (maxTokensOverridden
+                        ? displayMaxTokens
+                        : `${displayMaxTokens ?? defaultMaxTokens} (default)`)}
                   </Text>
                 </div>
                 <div
                   className={classNames(
                     styles.sliderContainer,
                     styles.sliderTrack,
-                    threadMaxTokens != null && styles.sliderTrackWithReset,
+                    maxTokensOverridden && styles.sliderTrackWithReset,
                   )}
                 >
                   <Text size="1" color="gray">
@@ -723,19 +760,23 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                       dispatch(setMaxTokens({ chatId, value: values[0] }));
                       setLocalMaxTokens(null);
                     }}
-                    disabled={isInteractionDisabled}
+                    disabled={
+                      isInteractionDisabled || Boolean(caps.draft?.active)
+                    }
                     className={styles.slider}
                     aria-label="Max output tokens"
                   />
                   <Text size="1" color="gray">
                     {formatTokens(maxOutputTokens)}
                   </Text>
-                  {threadMaxTokens != null && (
+                  {maxTokensOverridden && (
                     <button
                       type="button"
                       className={styles.resetButton}
                       onClick={handleMaxTokensReset}
-                      disabled={isInteractionDisabled}
+                      disabled={
+                        isInteractionDisabled || Boolean(caps.draft?.active)
+                      }
                       aria-label="Reset max tokens"
                     >
                       <Icon icon={X} size="md" />

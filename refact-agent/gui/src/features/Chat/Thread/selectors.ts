@@ -30,6 +30,7 @@ import {
   ToolMessage,
 } from "../../../services/refact/types";
 import {
+  isReasoningEffort,
   ChatThreadRuntime,
   QueuedItem,
   ThreadConfirmation,
@@ -921,10 +922,21 @@ export const selectAutoApproveDangerousCommandsById = (
 export const selectAutoApproveDangerousCommands = (state: RootState) =>
   selectAutoApproveDangerousCommandsById(state, state.chat.current_thread_id);
 
+export const selectGenerationBaselineById = (
+  state: RootState,
+  chatId: string,
+) => {
+  const thread = state.chat.threads[chatId]?.thread;
+  const baseline = thread?.generation_baseline;
+  return baseline?.model === thread?.model ? baseline : undefined;
+};
+
 export const selectThreadBoostReasoningById = (
   state: RootState,
   chatId: string,
-) => state.chat.threads[chatId]?.thread.boost_reasoning;
+) =>
+  state.chat.threads[chatId]?.thread.boost_reasoning ??
+  selectGenerationBaselineById(state, chatId)?.boost_reasoning;
 
 export const selectThreadBoostReasoning = (state: RootState) =>
   selectThreadBoostReasoningById(state, state.chat.current_thread_id);
@@ -943,26 +955,50 @@ export const selectContextTokensCapById = (state: RootState, chatId: string) =>
 export const selectContextTokensCap = (state: RootState) =>
   selectContextTokensCapById(state, state.chat.current_thread_id);
 
-export const selectReasoningEffortById = (state: RootState, chatId: string) =>
-  state.chat.threads[chatId]?.thread.reasoning_effort;
+export const selectReasoningEffortById = (state: RootState, chatId: string) => {
+  const thread = state.chat.threads[chatId]?.thread;
+  const baseline =
+    thread?.boost_reasoning === false
+      ? undefined
+      : selectGenerationBaselineById(state, chatId)?.reasoning_effort;
+  return (
+    thread?.reasoning_effort ??
+    (isReasoningEffort(baseline) ? baseline : undefined)
+  );
+};
 
 export const selectReasoningEffort = (state: RootState) =>
   selectReasoningEffortById(state, state.chat.current_thread_id);
 
-export const selectThinkingBudgetById = (state: RootState, chatId: string) =>
-  state.chat.threads[chatId]?.thread.thinking_budget;
+export const selectThinkingBudgetById = (state: RootState, chatId: string) => {
+  const raw = state.chat.threads[chatId]?.thread.thinking_budget;
+  const baseline = selectGenerationBaselineById(state, chatId);
+  return baseline &&
+    state.chat.threads[chatId]?.thread.boost_reasoning !== false
+    ? raw ?? baseline.thinking_budget
+    : raw;
+};
 
 export const selectThinkingBudget = (state: RootState) =>
   selectThinkingBudgetById(state, state.chat.current_thread_id);
 
-export const selectTemperatureById = (state: RootState, chatId: string) =>
-  state.chat.threads[chatId]?.thread.temperature;
+export const selectTemperatureById = (state: RootState, chatId: string) => {
+  const raw = state.chat.threads[chatId]?.thread.temperature;
+  const baseline = selectGenerationBaselineById(state, chatId);
+  return baseline ? raw ?? baseline.temperature : raw;
+};
 
 export const selectTemperature = (state: RootState) =>
   selectTemperatureById(state, state.chat.current_thread_id);
 
-export const selectFrequencyPenaltyById = (state: RootState, chatId: string) =>
-  state.chat.threads[chatId]?.thread.frequency_penalty;
+export const selectFrequencyPenaltyById = (
+  state: RootState,
+  chatId: string,
+) => {
+  const raw = state.chat.threads[chatId]?.thread.frequency_penalty;
+  const baseline = selectGenerationBaselineById(state, chatId);
+  return baseline ? raw ?? baseline.frequency_penalty : raw;
+};
 
 export const selectFrequencyPenalty = (state: RootState) =>
   selectFrequencyPenaltyById(state, state.chat.current_thread_id);

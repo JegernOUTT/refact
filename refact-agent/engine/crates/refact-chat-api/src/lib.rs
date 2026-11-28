@@ -50,7 +50,7 @@ pub use app_workspace::{
 pub use notification_event::{NotificationEvent, NotificationQuestion};
 pub use seal::SealReason;
 pub use send::{
-    OpenChatRequest, PersistenceState, PreparationStage, SendEvent, SendEventTopic, SendRequest,
+    OpenChatRequest, PersistenceState, PreparationStage, ResolveDraftSettingsRequest, SendEvent, SendEventTopic, SendRequest,
     SetParamsVersionedRequest, SettingsMutationRequest, SettingsMutationStatus, StopDisposition,
     StopDurability, SubmissionProjection, SubmissionState, TypedCommand,
 };
@@ -684,10 +684,24 @@ pub struct ClaudeCodeIdentity {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenerationBaseline {
+    pub model: String,
+    pub boost_reasoning: bool,
+    pub reasoning_effort: Option<String>,
+    pub thinking_budget: Option<usize>,
+    pub max_tokens: usize,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadParams {
     #[serde(default)]
     pub recovery_policy: Option<RecoveryPolicyOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_baseline: Option<GenerationBaseline>,
     pub id: String,
     pub title: String,
     pub model: String,
@@ -820,6 +834,7 @@ impl Default for ThreadParams {
     fn default() -> Self {
         Self {
             recovery_policy: None,
+            generation_baseline: None,
             id: Uuid::new_v4().to_string(),
             title: "New Chat".to_string(),
             model: String::new(),

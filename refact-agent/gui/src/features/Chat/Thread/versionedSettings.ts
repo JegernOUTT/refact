@@ -16,6 +16,7 @@ import {
   replaceChatSettingsIntent,
   requestSseRefresh,
 } from "./actions";
+import { requestDraftSettings } from "./draftSettings";
 import { selectRuntimeById } from "./selectors";
 import { normalizeLegacyMode, type ChatThreadRuntime } from "./types";
 
@@ -114,6 +115,10 @@ export function stageOrdinarySettings(
   const rt = selectRuntimeById(store.getState(), chatId);
   patch = ordinarySettingsPatch(patch);
   if (!rt || !Object.keys(patch).length) return;
+  if (rt.draft_settings) {
+    requestDraftSettings(store, chatId, patch);
+    return;
+  }
   const current = rt.settings_intent;
   if (current?.failure) return;
   put(store, chatId, {
@@ -135,7 +140,8 @@ export function stageValidatedSettings(
   patch: Record<string, unknown>,
 ) {
   const rt = selectRuntimeById(store.getState(), chatId);
-  if (!rt || Object.keys(patch).length === 0) return;
+  if (!rt || Boolean(rt.draft_settings) || Object.keys(patch).length === 0)
+    return;
   const current = rt.settings_intent;
   if (current?.failure) return;
   put(store, chatId, {

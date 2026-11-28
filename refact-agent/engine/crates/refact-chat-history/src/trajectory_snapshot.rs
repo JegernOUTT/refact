@@ -1,6 +1,6 @@
 use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
-    BuddyThreadMeta, ClaudeCodeIdentity, FrozenRequestPrefix, GoalLedgerEntry, GoalSnapshot,
+    BuddyThreadMeta, ClaudeCodeIdentity, FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot,
     SentProviderHistory, StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
 use refact_core::chat_types::{ChatMessage, DeliveryStatusRecord, PendingDelivery};
@@ -54,6 +54,8 @@ pub struct TrajectorySnapshot {
     pub chat_id: String,
     pub title: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_baseline: Option<GenerationBaseline>,
     pub mode: String,
     pub tool_use: String,
     pub messages: Vec<ChatMessage>,
@@ -147,6 +149,7 @@ impl TrajectorySnapshot {
             chat_id,
             title: thread.title.clone(),
             model: thread.model.clone(),
+            generation_baseline: thread.generation_baseline.clone(),
             mode: thread.mode.clone(),
             tool_use: thread.tool_use.clone(),
             messages,

@@ -3,6 +3,7 @@ import { server } from "../utils/mockServer";
 import wire from "../services/refact/eventBus/event-bus-v1.fixture.json";
 import type {
   ControlRequest,
+  Identity,
   Topic,
   TopicKey,
 } from "../services/refact/eventBus/protocol";
@@ -16,7 +17,11 @@ const heartbeat = wire.records.find((frame) => frame.type === "heartbeat");
 
 export function catalogEventBus(
   overrides: Partial<Record<Topic, unknown>> = {},
-  options: { beforeReset?: () => Promise<void>; epoch?: string } = {},
+  options: {
+    beforeReset?: () => Promise<void>;
+    epoch?: string;
+    identity?: Identity;
+  } = {},
 ) {
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   let revision = 0;
@@ -57,7 +62,14 @@ export function catalogEventBus(
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           stream = controller;
-          send(hello);
+          send(
+            options.identity && hello
+              ? {
+                  ...hello,
+                  payload: { ...hello.payload, identity: options.identity },
+                }
+              : hello,
+          );
           request.signal.addEventListener(
             "abort",
             () => {

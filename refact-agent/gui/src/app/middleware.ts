@@ -44,6 +44,7 @@ import {
   setParallelToolCalls,
   setAutoCompactEnabled,
   setAutoEnrichmentEnabled,
+  setCodeModeEnabled,
   clearChatSettingsConnection,
   observeChatSettingsHeader,
   setAutoCompressionCap,
@@ -73,7 +74,16 @@ import {
   STALE_INTEGRATION_SCOPE,
 } from "../services/refact/integrations";
 import { capsApi, capsModelSnapshotReceived } from "../services/refact/caps";
-import { busProjectionReceived } from "../services/refact/eventBus/store";
+import {
+  busProjectionReceived,
+  eventBusSlice,
+  stopEventBus,
+} from "../services/refact/eventBus/store";
+import {
+  clearDraftSettingsAuthority,
+  draftConnectionUsable,
+  requestDraftSettings,
+} from "../features/Chat/Thread/draftSettings";
 import { toolsApi } from "../services/refact/tools";
 import { commandsApi, isDetailMessage } from "../services/refact/commands";
 import { pathApi } from "../services/refact/path";
@@ -976,6 +986,10 @@ startListening({
     );
     listenerApi.dispatch(clearError());
 
+    if (_action.payload?.ordinaryDraft) {
+      requestDraftSettings(listenerApi, chatId);
+      return;
+    }
     const mode = _action.payload?.mode;
     if (!mode || !hasConfiguredEngineEndpoint(state) || !chatId) return;
     void seedExplicitNewChat(listenerApi, chatId, { mode }).catch(
@@ -1722,6 +1736,64 @@ startListening({
   },
 });
 
+startListening({
+  actionCreator: setCodeModeEnabled,
+  effect: ({ payload }, api) => {
+    if (api.getState().chat.threads[payload.chatId]?.draft_settings)
+      stageOrdinarySettings(api, payload.chatId, {
+        code_mode_enabled: payload.value,
+      });
+  },
+});
+
+startListening({
+  predicate: (action, now, before) =>
+    !sameSettingsConnection(before, now) ||
+    before.config.backendReady !== now.config.backendReady ||
+    before.config.connectionStatus !== now.config.connectionStatus ||
+    before.connection.browserOnline !== now.connection.browserOnline ||
+    (before.connection.backendStatus !== now.connection.backendStatus &&
+      now.connection.backendStatus === "offline") ||
+    (before.eventBus.status !== now.eventBus.status &&
+      ["reconnecting", "failed"].includes(now.eventBus.status)) ||
+    (before.eventBus.identity?.instance_id !== undefined &&
+      before.eventBus.identity.instance_id !==
+        now.eventBus.identity?.instance_id) ||
+    eventBusSlice.actions.bindingReset.match(action) ||
+    stopEventBus.match(action),
+  effect: (action, api) => {
+    const before = api.getOriginalState();
+    const now = api.getState();
+    api.dispatch(
+      clearDraftSettingsAuthority({
+        keepReceipt:
+          sameSettingsConnection(before, now) &&
+          before.eventBus.identity?.instance_id ===
+            now.eventBus.identity?.instance_id &&
+          !eventBusSlice.actions.bindingReset.match(action),
+      }),
+    );
+  },
+});
+
+startListening({
+  predicate: (action, now, before) =>
+    (!draftConnectionUsable(before) && draftConnectionUsable(now)) ||
+    capsModelSnapshotReceived.match(action),
+  effect: (action, api) => {
+    for (const [chatId, rt] of Object.entries(api.getState().chat.threads)) {
+      const draft = rt?.draft_settings;
+      if (!draft || Boolean(draft.active) || Boolean(draft.receipt)) continue;
+      if (
+        !draft.error ||
+        (capsModelSnapshotReceived.match(action) &&
+          draft.error.code === "draft_model_discovering")
+      )
+        requestDraftSettings(api, chatId, undefined, true);
+    }
+  },
+});
+
 const isModelModeAction = isAnyOf(
   setToolUse,
   setChatMode,
@@ -1826,8 +1898,16 @@ startListening({
                 typeof _action.payload !== "number"
               ? _action.payload.chatId ?? state.chat.current_thread_id
               : state.chat.current_thread_id;
-    const runtime = state.chat.threads[chatId];
-    if (!runtime) return;
+    const actionChatId =
+      "payload" in _action &&
+      _action.payload &&
+      typeof _action.payload === "object" &&
+      "chatId" in _action.payload &&
+      typeof _action.payload.chatId === "string"
+        ? _action.payload.chatId
+        : chatId;
+    const runtime = state.chat.threads[actionChatId];
+    if (!runtime || runtime.draft_settings) return;
 
     const isUnstartedChat = runtime.thread.messages.length === 0;
     const shouldPersistForNewChats =
