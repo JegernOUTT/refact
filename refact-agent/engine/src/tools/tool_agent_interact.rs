@@ -474,6 +474,38 @@ fn overview_line(record: &BackgroundAgent, depth: usize) -> String {
     )
 }
 
+pub(crate) fn agents_overview_summary(
+    statuses: impl IntoIterator<Item = refact_agents_core::types::BgAgentStatus>,
+) -> String {
+    let statuses = statuses.into_iter().fold(HashMap::new(), |mut counts, status| {
+        *counts.entry(status.as_str()).or_insert(0usize) += 1;
+        counts
+    });
+    let ordered = [
+        ("queued", "queued"),
+        ("running", "running"),
+        ("waiting_for_approval", "waiting for approval"),
+        ("completed", "completed"),
+        ("failed", "failed"),
+        ("cancelled", "cancelled"),
+        ("interrupted", "interrupted"),
+        ("closed", "closed"),
+    ];
+    let summary = ordered
+        .into_iter()
+        .filter_map(|(status, label)| {
+            let count = statuses.get(status).copied().unwrap_or_default();
+            (count > 0).then(|| format!("{count} {label}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if summary.is_empty() {
+        "No agents".into()
+    } else {
+        summary
+    }
+}
+
 #[async_trait]
 impl Tool for ToolAgentsOverview {
     fn tool_description(&self) -> ToolDesc {
@@ -498,6 +530,7 @@ impl Tool for ToolAgentsOverview {
             .into_iter()
             .filter(|(record, _)| include_overview_record(record))
             .collect::<Vec<_>>();
+        let summary = agents_overview_summary(records.iter().map(|(record, _)| record.status));
         let mut text = String::from("# Agents Overview\n\n");
         if let Some(agent_id) = agent_id {
             text.push_str(&format!("You are agent {agent_id}.\n\n"));
@@ -510,7 +543,13 @@ impl Tool for ToolAgentsOverview {
                 text.push('\n');
             }
         }
-        Ok(output(tool_call_id, text))
+        let mut result = output(tool_call_id, text);
+        if let Some(ContextEnum::ChatMessage(message)) = result.1.first_mut() {
+            message
+                .extra
+                .insert("python_agents_overview_summary".into(), json!(summary));
+        }
+        Ok(result)
     }
 
     fn tool_depends_on(&self) -> Vec<String> {
@@ -1105,6 +1144,27 @@ mod tests {
             .0
     }
 
+    #[test]
+    fn agents_overview_summary_is_compact_and_orders_statuses() {
+        use crate::agents::types::BgAgentStatus;
+
+        assert_eq!(
+            agents_overview_summary([
+                BgAgentStatus::Failed,
+                BgAgentStatus::Running,
+                BgAgentStatus::Completed,
+                BgAgentStatus::Running,
+                BgAgentStatus::Queued,
+                BgAgentStatus::WaitingForApproval,
+                BgAgentStatus::Cancelled,
+                BgAgentStatus::Interrupted,
+                BgAgentStatus::Closed,
+            ]),
+            "1 queued · 2 running · 1 waiting for approval · 1 completed · 1 failed · 1 cancelled · 1 interrupted · 1 closed"
+        );
+        assert_eq!(agents_overview_summary([]), "No agents");
+    }
+
     #[tokio::test]
     async fn overview_counts_only_pending_questions() {
         use refact_chat_api::{QuestionContract, QuestionKind, QuestionState};
@@ -1202,14 +1262,17 @@ mod tests {
             .mark_running(&grandchild.agent_id, "visible-grandchild-chat".to_string())
             .await
             .unwrap();
-        let rendered = text(
-            ToolAgentsOverview {
-                config_path: String::new(),
-            }
-            .tool_execute(ccx, &"overview".into(), &HashMap::new())
-            .await
-            .unwrap(),
-        );
+        let overview = ToolAgentsOverview {
+            config_path: String::new(),
+        }
+        .tool_execute(ccx, &"overview".into(), &HashMap::new())
+        .await
+        .unwrap();
+        let ContextEnum::ChatMessage(message) = &overview.1[0] else {
+            panic!("expected overview tool message");
+        };
+        assert_eq!(message.extra["python_agents_overview_summary"], "2 running");
+        let rendered = text(overview);
         assert!(rendered.contains("visible-child"), "{rendered}");
         assert!(rendered.contains("visible-grandchild"), "{rendered}");
         assert!(!rendered.contains(&outsider.title), "{rendered}");

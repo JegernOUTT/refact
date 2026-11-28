@@ -866,7 +866,25 @@ const PYTHON_OUTPUTS: ChatMessages = [
   },
   pythonSummary(
     "py-report",
-    [pythonRecord(1, "glob", { pattern: "tests/it/retained_*.rs" }, "3 files")],
+    [
+      pythonRecord(1, "glob", { pattern: "tests/it/retained_*.rs" }, "3 files"),
+      pythonRecord(
+        2,
+        "git",
+        { command: "diff -- tests/it" },
+        "index..worktree: 2 files, +3 −1",
+      ),
+      pythonRecord(3, "agents_overview", {}, "2 running · 1 completed"),
+      pythonRecord(
+        4,
+        "agent_message",
+        {
+          to: "bgagent-12345678-1234-1234-1234-000000000abc",
+          text: "Please review the fixes.",
+        },
+        "Message queued for reviewer.",
+      ),
+    ],
     251,
     {
       displays: [

@@ -31,6 +31,9 @@ import {
   parseProcessArgs,
 } from "./ToolCard/execToolModel";
 import { describeToolCall, parseToolArgs } from "./ToolCard/genericToolTitle";
+import { lookupAgenticFamily } from "../Tools/AgenticTool/agenticFamilies";
+import { agentLabel } from "../Tools/AgenticTool/agenticRowShared";
+import { isAppToolName } from "./ToolCard/appToolModel";
 import { filesTarget, normalizeReadPaths } from "./ToolCard/readToolPaths";
 import { Icon } from "../ui";
 import { ArgRows, ClampedText } from "./ToolCard/PythonBlocks";
@@ -178,15 +181,99 @@ function rowText(value: unknown): string | undefined {
   );
 }
 
+const COUNT_SUMMARY =
+  /^(?:No (?:agents|matches|files|results|changes)\.?|\d+ (?:agents?|matches?|files?|definitions?|results?|items?|commits?|branches?|process(?:es)?|jobs?|cards?|entries|lines?))$/iu;
+const OVERVIEW_STATUS =
+  "(?:queued|running|waiting|waiting for approval|paused|completed|finished|failed|cancelled|interrupted|closed)";
+const OVERVIEW_SUMMARY = new RegExp(
+  `^(?:No agents\\.?|\\d+ ${OVERVIEW_STATUS}(?: · \\d+ ${OVERVIEW_STATUS})*)$`,
+  "u",
+);
+const GIT_COUNTS =
+  /\b(?:\d+ changed, \d+ untracked(?:, \d+ conflicted)?(?:, \d+ withheld)?|\d+ files?, \+\d+ [−-]\d+(?: \(truncated\))?(?:, \d+ withheld)?|\d+ (?:commits?|branches?)(?: \(scan stopped early\))?)$/u;
+const EXIT_SUMMARY =
+  /^exit -?\d+(?: · \d+(?:\.\d+)? (?:ms|s|m))?(?: · \d+ problems?)?$/u;
+
+function firstDetail(...values: unknown[]) {
+  for (const value of values) {
+    const text = rowText(value);
+    if (text) return text;
+  }
+  return undefined;
+}
+
+function compactUrl(value: unknown) {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:")
+      return rowText(url.host + url.pathname);
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function compactGitTarget(args: Record<string, unknown>) {
+  const command = firstDetail(args.command, args.subcommand);
+  const operation = /^(status|diff|log|show|branches)(?: |$)/u.exec(
+    command ?? "",
+  )?.[1];
+  if (!operation) return undefined;
+  return /:\/\/|(?:token|password|authorization|credential|api[_-]?key)\s*[:=]/iu.test(
+    command ?? "",
+  )
+    ? operation
+    : command;
+}
+
+function compactReadPaths(args: Record<string, unknown>) {
+  const paths = args.paths;
+  if (typeof paths !== "string" || !paths.startsWith("["))
+    return normalizeReadPaths(args);
+  try {
+    const parsed: unknown = JSON.parse(paths);
+    return Array.isArray(parsed) ? normalizeReadPaths({ paths: parsed }) : [];
+  } catch {
+    return [];
+  }
+}
+
 function compactCallLabel(record: PythonCallRecord, diffs: DiffChunk[]) {
-  if (isModelCall(record))
-    return { verb: "Model", target: modelCallSummary(record) };
+  if (isModelCall(record)) return { verb: "Model", target: callModel(record) };
   if (isEngineTool(record.tool))
     return { verb: "Engine", target: engineFunction(record.tool) };
   const name =
     normalizeToolName(record.native?.name ?? record.tool) ?? record.tool;
   const rawArgs = record.native?.arguments ?? record.args_preview;
   const args = parseToolArgs(rawArgs);
+  const summary = record.status === "ok" ? record.summary.trim() : "";
+  const countSummary = COUNT_SUMMARY.test(summary) ? summary : undefined;
+  if (name === "git")
+    return {
+      verb: "Git",
+      target: compactGitTarget(args),
+      meta: GIT_COUNTS.exec(summary)?.[0],
+    };
+  if (name === "agent_message") {
+    const to = rowText(args.to);
+    return {
+      verb: "Message",
+      target: to && agentLabel(to, () => null),
+      meta: summary.startsWith("Message delivered")
+        ? "Delivered"
+        : summary.startsWith("Message queued for")
+          ? "Sent"
+          : summary.startsWith("Message NOT queued")
+            ? "Not sent"
+            : undefined,
+    };
+  }
+  if (name === "agents_overview")
+    return {
+      verb: "Agents overview",
+      target: OVERVIEW_SUMMARY.test(summary) ? rowText(summary) : undefined,
+    };
   if (
     EDIT_TOOLS.has(name) ||
     name === "mv" ||
@@ -216,11 +303,13 @@ function compactCallLabel(record: PythonCallRecord, diffs: DiffChunk[]) {
     return { verb, target, meta: diffStatsMeta(diffs) };
   }
   if (name === "cat") {
-    const paths = normalizeReadPaths(args);
+    const paths = compactReadPaths(args);
     return {
       verb: "Read",
       target: filesTarget(paths, "file"),
-      meta: paths.length > 1 ? `${paths.length} files` : undefined,
+      meta:
+        countSummary ??
+        (paths.length > 1 ? `${paths.length} files` : undefined),
     };
   }
   if (isExecToolName(name)) {
@@ -231,6 +320,9 @@ function compactCallLabel(record: PythonCallRecord, diffs: DiffChunk[]) {
         rowText(args.description) ??
         rowText(args.command) ??
         rowText(args.process_id),
+      meta: EXIT_SUMMARY.test(record.summary.trim())
+        ? rowText(record.summary)
+        : countSummary,
     };
   }
   const search = COMPACT_SEARCH[name];
@@ -245,21 +337,88 @@ function compactCallLabel(record: PythonCallRecord, diffs: DiffChunk[]) {
     return {
       verb: search.verb,
       target: rowText(value),
-      meta: count > 0 ? `${count} ${search.unit}` : undefined,
+      meta: count > 0 ? `${count} ${search.unit}` : countSummary,
     };
   }
   if (name === "web" || name === "web_search")
-    return { verb: "Web", target: rowText(args.url ?? args.query) };
-  const label = describeToolCall(name, {});
-  const target = rowText(
-    args.query ??
-      args.path ??
-      args.url ??
-      args.title ??
-      args.name ??
+    return {
+      verb: "Web",
+      target: compactUrl(args.url) ?? rowText(args.query),
+      meta: countSummary,
+    };
+  if (name === "chrome") {
+    const steps = parseToolArgs(args.request).steps;
+    return {
+      verb: "Browser",
+      target: Array.isArray(steps)
+        ? compactUrl(parseToolArgs(steps[0]).url)
+        : undefined,
+      meta:
+        Array.isArray(steps) && steps.length > 0
+          ? `${steps.length} ${steps.length === 1 ? "step" : "steps"}`
+          : countSummary,
+    };
+  }
+  if (name === "knowledge" || name === "create_knowledge")
+    return {
+      verb: "Memory",
+      target: firstDetail(args.search_key, args.title),
+      meta: countSummary,
+    };
+  const agentic = lookupAgenticFamily(name);
+  const label = describeToolCall(name, {
+    label: args.label,
+    query: args.query,
+    tool_name: args.tool_name,
+  });
+  const target =
+    firstDetail(
+      args.query,
+      args.pattern,
+      args.path,
+      args.file_path,
+      args.project_path,
+      args.app_id,
+      args.file,
+      args.function,
+      args.search_key,
+      args.symbol,
+      args.symbols,
+      args.title,
+      args.label,
+      args.name,
+      args.repo,
       args.description,
+      args.card_id,
+      args.process_id,
+      args.chat_id,
+      args.trajectory_id,
+      args.thread,
+      args.slug,
+    ) ?? compactUrl(args.url);
+  const agentId = rowText(args.agent_id);
+  const selector = parseToolArgs(args.selector);
+  const action = firstDetail(
+    args.action,
+    args.kind,
+    selector.kind,
+    parseToolArgs(args.target).kind,
   );
-  return { verb: label.verb, target: label.target ?? target };
+  if (isAppToolName(name)) {
+    const target = firstDetail(args.app_id, args.view_id, args.path);
+    return { verb: "App", target, meta: action };
+  }
+  return {
+    verb: agentic?.label ?? label.verb,
+    target:
+      label.target ??
+      (agentId ? agentLabel(agentId, () => null) : target ?? action),
+    meta:
+      countSummary ??
+      (EXIT_SUMMARY.test(record.summary.trim())
+        ? rowText(record.summary)
+        : undefined),
+  };
 }
 
 function CompactDiffs({

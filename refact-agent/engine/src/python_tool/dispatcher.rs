@@ -316,9 +316,23 @@ impl NestedDispatcher {
                             passes: self.native_capture_passes.clone(),
                         })
                     });
-                let outcome = self
+                let mut outcome = self
                     .execute(&call, messages, thread, direct_result.clone())
                     .await;
+                if call.function.name == "agents_overview" {
+                    if let Ok((messages, _)) = &mut outcome {
+                        if let Some(message) = messages
+                            .iter_mut()
+                            .find(|message| message.role == "tool" && message.tool_call_id == call.id)
+                        {
+                            record.summary = message
+                                .extra
+                                .remove("python_agents_overview_summary")
+                                .and_then(|value| value.as_str().map(str::to_string))
+                                .unwrap_or_default();
+                        }
+                    }
+                }
                 if matches!(&outcome, Ok((_, false))) {
                     record.native = direct_result
                         .as_ref()
@@ -361,7 +375,13 @@ impl NestedDispatcher {
                 } else {
                     PythonCallStatus::Failed
                 };
-                record.summary = built.summary;
+                record.summary = if record.tool == "agents_overview"
+                    && !record.summary.is_empty()
+                {
+                    record.summary.clone()
+                } else {
+                    built.summary
+                };
                 self.config.sink.note_changed_files(&built.changed_files);
                 record.changed_files =
                     retain_changed_files(built.changed_files, &self.changed_files);

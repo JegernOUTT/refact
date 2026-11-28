@@ -973,6 +973,147 @@ describe("PythonTool", () => {
     expect(screen.getAllByText("@@ -1 +1,2 @@")).toHaveLength(1);
     expect(preview).toContainElement(screen.getByText("@@ -1 +1,2 @@"));
   });
+  it("shows safe compact details across nested tool families", () => {
+    const fixtures = [
+      [
+        "cat",
+        { paths: '["src/a.ts","src/b.ts"]' },
+        "",
+        "Read a.ts +1",
+        "2 files",
+      ],
+      [
+        "work_inspect",
+        { selector: '{"kind":"project_worktrees"}' },
+        "",
+        "Work inspect project_worktrees",
+      ],
+      [
+        "git",
+        { command: "diff -- src/ui.ts" },
+        "index..worktree: 2 files, +3 −1",
+        "Git diff -- src/ui.ts",
+        "2 files, +3 −1",
+      ],
+      [
+        "agents_overview",
+        {},
+        "2 running · 1 completed",
+        "Agents overview 2 running · 1 completed",
+      ],
+      ["agents_overview", {}, "# Agents Overview", "Agents overview"],
+      [
+        "git",
+        { command: "diff -- https://private-user:password@example.test/path" },
+        "",
+        "Git diff",
+      ],
+      [
+        "agent_message",
+        {
+          to: "bgagent-12345678-1234-1234-1234-000000000abc",
+          text: "private message body",
+        },
+        "Message queued for recipient.",
+        "Message …00000abc",
+        "Sent",
+      ],
+      [
+        "glob",
+        { pattern: "src/*.ts" },
+        "3 files",
+        "Find files src/*.ts",
+        "3 files",
+      ],
+      [
+        "knowledge",
+        { search_key: "transcript layout" },
+        "2 entries",
+        "Memory transcript layout",
+        "2 entries",
+      ],
+      ["board_get", { card_id: "T-4" }, "", "T-4"],
+      [
+        "cmdline_cargo_check",
+        { project_path: "refact-agent/engine" },
+        "exit 0 · 1.2 s · 0 problems",
+        "Cmdline cargo check refact-agent/engine",
+        "exit 0 · 1.2 s · 0 problems",
+      ],
+      [
+        "chrome",
+        {
+          request: JSON.stringify({
+            steps: [
+              {
+                action: "navigate",
+                url: "https://user:password@example.test/report?secret=value#fragment",
+              },
+              { action: "accessibility_snapshot" },
+            ],
+          }),
+        },
+        "",
+        "Browser example.test/report",
+        "2 steps",
+      ],
+      [
+        "app_source",
+        {
+          action: "read",
+          app_id: "build-board",
+          content: "private app source",
+        },
+        "",
+        "App build-board",
+        "read",
+      ],
+      [
+        "mcp_call",
+        {
+          tool_name: "github_search_issues",
+          args: { token: "private mcp token" },
+        },
+        "3 results",
+        "GitHub Search issues",
+        "3 results",
+      ],
+      [
+        "custom_tool",
+        { body: "private request body" },
+        "private raw result",
+        "Custom tool",
+      ],
+    ] as const;
+    render(
+      <PythonTool
+        toolCall={call}
+        result={done({
+          calls: fixtures.map(([tool, args, summary], index) => ({
+            ...pythonCall,
+            seq: index + 1,
+            call_id: `nested-${index}`,
+            tool,
+            args_preview: JSON.stringify(args),
+            summary,
+            status: "ok",
+          })),
+        })}
+      />,
+    );
+    const list = screen.getByRole("list", { name: "Script calls" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(fixtures.length);
+    fixtures.forEach((fixture, index) => {
+      for (const text of fixture.slice(3)) {
+        expect(rows[index]).toHaveTextContent(String(text));
+      }
+    });
+    expect(list).not.toHaveTextContent(
+      /private|password|secret=value|fragment|# Agents Overview|example\.test\/path/,
+    );
+    expect(screen.queryByTestId("script-code")).toBeNull();
+  });
   it("keeps compact native search and failed-edit rows separate from rich call inspection", () => {
     const calls = [
       {
@@ -1381,7 +1522,7 @@ describe("PythonTool", () => {
       expect(row).toHaveTextContent("×2 · 3.4k tokens");
       fireEvent.click(row);
       fireEvent.click(screen.getByRole("button", { name: /^Succeeded llm/ }));
-      expect(screen.getByText("gpt-5-mini")).toBeInTheDocument();
+      expect(screen.getAllByText("gpt-5-mini")).toHaveLength(2);
       expect(screen.getByText("in 3k · out 433")).toBeInTheDocument();
       expect(screen.getByText("Summarise file 2")).toBeInTheDocument();
       expect(screen.getByText("answer 2")).toBeInTheDocument();

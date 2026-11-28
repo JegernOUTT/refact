@@ -57,7 +57,12 @@ impl Tool for FixtureTool {
         message
             .extra
             .insert("tool_output".into(), json!({"answer":42}));
-        if self.name == "check_agents" {
+        if self.name == "agents_overview" {
+            message.extra.insert(
+                "python_agents_overview_summary".into(),
+                json!("2 running · 1 completed"),
+            );
+        } else if self.name == "check_agents" {
             message.extra.insert(
                 "agent_status".into(),
                 json!({"agent_id":"agent-1","card_id":"CARD-2"}),
@@ -845,6 +850,23 @@ fn exception(outcome: NestedOutcome, expected: &str) -> String {
         _ => panic!("expected exception"),
     }
 }
+#[tokio::test]
+async fn agents_overview_uses_compact_private_summary_without_changing_body() {
+    let (mut d, _) = fixture().await;
+    let function = &mut Arc::get_mut(&mut d.config.catalog).unwrap().functions[0];
+    function.py_name = "agents_overview".into();
+    function.tool_name = "agents_overview".into();
+    register_named_fixture(&mut d, "agents_overview", false);
+    let outcome = d.dispatch(1, "agents_overview", json!({"n":1}), None).await;
+
+    let HostResult::Ok(value) = outcome.result else {
+        panic!("nested call did not execute: {}", outcome.record.summary);
+    };
+    assert_eq!(outcome.record.summary, "2 running · 1 completed");
+    assert_eq!(value["text"], "fixture output");
+    assert_eq!(value["data"], json!({"answer":42}));
+}
+
 #[tokio::test]
 async fn nested_call_returns_envelope_with_structured_data() {
     let (mut d, _) = fixture().await;
