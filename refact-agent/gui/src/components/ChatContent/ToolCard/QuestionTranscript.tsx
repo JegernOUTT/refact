@@ -15,7 +15,6 @@ import styles from "./AskQuestionsTool.module.css";
 
 export type QuestionState =
   | "pending"
-  | "sent"
   | "send_failed"
   | "answered"
   | "cancelled"
@@ -41,13 +40,6 @@ function stateView(state: QuestionState, count: number): StateView {
   switch (state) {
     case "pending":
       return { status: "needs_you", meta: many, tone: "running" };
-    case "sent":
-      return {
-        status: "waiting",
-        statusLabel: "Awaiting confirmation",
-        meta: many,
-        tone: "running",
-      };
     case "send_failed":
       return {
         status: "needs_you",
@@ -72,7 +64,7 @@ function stateView(state: QuestionState, count: number): StateView {
 }
 
 function isLive(state: QuestionState): boolean {
-  return state === "pending" || state === "sent" || state === "send_failed";
+  return state === "pending" || state === "send_failed";
 }
 
 export function QuestionList({

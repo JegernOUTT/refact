@@ -130,12 +130,19 @@ describe("flexible question responses", () => {
         overall_comments: "Start small.",
       },
     });
+    const row = headerState(false);
+    expect(row).toHaveTextContent("answered");
+    await user.click(row);
     expect(
-      screen.getByRole("button", { name: "Submit response" }),
-    ).toBeDisabled();
+      screen.getByText("Custom answer: Neither; combine them."),
+    ).toBeVisible();
+    expect(screen.getByText("Keep it simple.")).toBeVisible();
+    expect(screen.getByText("None of these")).toBeVisible();
+    expect(screen.getByText("Skipped")).toBeVisible();
+    expect(screen.getByText("Start small.")).toBeVisible();
     expect(
-      screen.getByText("Response sent, awaiting confirmation."),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: "Submit response" }),
+    ).toBeNull();
   });
 
   test("skip is reversible, retains drafts, and skip remaining works without answers", async () => {
@@ -169,10 +176,11 @@ describe("flexible question responses", () => {
   });
 
   test("retry keeps the same request identity and disables Yes/No during send", async () => {
+    const post = deferredPost();
     const fetchMock = vi
       .fn()
       .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValue({ ok: true });
+      .mockReturnValue(post.promise);
     vi.stubGlobal("fetch", fetchMock);
     const { user } = setup({
       questions: [{ id: "yes", type: "yes_no", text: "Continue?" }],
@@ -190,6 +198,11 @@ describe("flexible question responses", () => {
     );
     expect(bodies[0].client_request_id).toBe(bodies[1].client_request_id);
     expect(screen.getByRole("radio", { name: "No" })).toBeDisabled();
+    await act(async () => {
+      post.resolve(new Response(null, { status: 202 }));
+      await post.promise;
+    });
+    expect(headerState(false)).toHaveTextContent("answered");
   });
 
   test("resolved responses collapse by default and reopen to human-readable values, custom text, comments and skips", async () => {
@@ -369,19 +382,49 @@ describe("question submission lifecycle", () => {
       await Promise.resolve();
     });
     expect(screen.getByRole("button", { name: "Submitting…" })).toBeDisabled();
-    expect(
-      screen.queryByText("Response sent, awaiting confirmation."),
-    ).toBeNull();
+    expect(headerState(true)).not.toHaveTextContent("answered");
     await act(async () => {
       next.resolve({ ok: true } as Response);
       await Promise.resolve();
     });
-    expect(
-      screen.getByText("Response sent, awaiting confirmation."),
-    ).toBeVisible();
+    expect(headerState(false)).toHaveTextContent("answered");
   });
 
-  test("a rejection ACK unlocks immediately and a late 2xx cannot resurrect sent", async () => {
+  test("renders the posted answer on HTTP success, then reconciles a late rejection", async () => {
+    const post = deferredPost();
+    const fetchMock = vi.fn().mockReturnValue(post.promise);
+    vi.stubGlobal("fetch", fetchMock);
+    const { user, store } = setup(yesQuestion);
+    await user.click(screen.getByRole("radio", { name: "No" }));
+    await user.click(screen.getByRole("button", { name: "Submit response" }));
+    headerState(true);
+    expect(screen.getByText("Submitting response…")).toBeVisible();
+
+    await act(async () => {
+      post.resolve(new Response(null, { status: 202 }));
+      await post.promise;
+    });
+    expect(
+      selectPendingQuestionSetsById(store.getState(), "questions-test")[0]
+        .status,
+    ).toBe("pending");
+    const answered = headerState(false);
+    expect(answered).toHaveTextContent("answered");
+    await user.click(answered);
+    expect(screen.getByText("No", { exact: true })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Submit response" }),
+    ).toBeNull();
+
+    rejectResponse(store, requestIds(fetchMock)[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent("server rejected");
+    expect(screen.getByRole("radio", { name: "No" })).toBeChecked();
+    expect(
+      screen.getByRole("button", { name: "Submit response" }),
+    ).toBeEnabled();
+  });
+
+  test("a rejection ACK unlocks immediately and a late 2xx cannot mark the question answered", async () => {
     const post = deferredPost();
     const fetchMock = vi.fn().mockReturnValue(post.promise);
     vi.stubGlobal("fetch", fetchMock);
@@ -402,9 +445,7 @@ describe("question submission lifecycle", () => {
       screen.getByRole("button", { name: "Submit response" }),
     ).toBeEnabled();
     expect(screen.getByRole("alert")).toHaveTextContent("server rejected");
-    expect(
-      screen.queryByText("Response sent, awaiting confirmation."),
-    ).toBeNull();
+    expect(headerState(true)).not.toHaveTextContent("answered");
   });
 
   test("cancellation unlocks before POST settles and stale catch/finally cannot unlock a new attempt", async () => {
@@ -444,9 +485,34 @@ describe("question submission lifecycle", () => {
       next.resolve({ ok: true } as Response);
       await Promise.resolve();
     });
+    expect(headerState(false)).toHaveTextContent("answered");
+  });
+
+  test("the engine's recorded reply replaces the locally displayed reply", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 202 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { user, store } = setup(yesQuestion);
+    await user.click(screen.getByRole("radio", { name: "No" }));
+    await user.click(screen.getByRole("button", { name: "Submit response" }));
+    await user.click(headerState(false));
+    expect(screen.getByText("No", { exact: true })).toBeVisible();
+
+    updateQuestion(store, {
+      status: "answered",
+      response: {
+        answers: [{ id: "yes", disposition: "answered", answer: true }],
+        overall_comments: "Recorded elsewhere",
+      },
+    });
+    expect(headerState(true)).toHaveTextContent("answered");
+    expect(screen.getByText("Yes", { exact: true })).toBeVisible();
+    expect(screen.getByText("Recorded elsewhere")).toBeVisible();
+    expect(screen.queryByText("No", { exact: true })).toBeNull();
     expect(
-      screen.getByText("Response sent, awaiting confirmation."),
-    ).toBeVisible();
+      screen.queryByRole("button", { name: "Check status / retry" }),
+    ).toBeNull();
   });
 
   test("authoritative answered SSE supersedes a late network error", async () => {
@@ -475,7 +541,7 @@ describe("compact protocol-v2 question responses", () => {
     vi.restoreAllMocks();
   });
 
-  test("pending compact questions start expanded and stay expanded awaiting confirmation", async () => {
+  test("pending compact questions start expanded and collapse after HTTP success", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetchMock);
     const { user, container } = setup({}, true);
@@ -535,9 +601,9 @@ describe("compact protocol-v2 question responses", () => {
         overall_comments: "Extra context",
       },
     });
-    expect(card).toHaveTextContent("Awaiting confirmation");
-    expect(card).toHaveAttribute("data-open", "true");
-    headerState(true);
+    expect(card).toHaveTextContent("answered");
+    expect(card).toHaveAttribute("data-open", "false");
+    headerState(false);
   });
 
   test.each(["answered", "cancelled"] as const)(
@@ -590,7 +656,7 @@ describe("compact protocol-v2 question responses", () => {
     },
   );
 
-  test("stays expanded through streaming and collapses only on authoritative answered state", async () => {
+  test("stays expanded through streaming and collapses when answered elsewhere", async () => {
     const { store, user, container } = setup({}, true);
     const card = container.querySelector("section");
     act(() => {
@@ -692,9 +758,12 @@ describe("compact protocol-v2 question responses", () => {
     headerState(true);
     await user.click(screen.getByRole("button", { name: "Submit response" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole("radio", { name: "No" })).toBeDisabled();
-    expect(screen.getByRole("radio", { name: "Yes" })).toBeDisabled();
-    expect(card).toHaveAttribute("data-open", "true");
+    expect(card).toHaveAttribute("data-open", "false");
+    await user.click(headerState(false));
+    expect(screen.getByText("No", { exact: true })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Submit response" }),
+    ).toBeNull();
     await user.click(
       screen.getByRole("button", { name: "Check status / retry" }),
     );
@@ -761,7 +830,7 @@ describe("compact protocol-v2 question responses", () => {
     await user.click(screen.getByRole("radio", { name: "No" }));
     await user.click(screen.getByRole("button", { name: "Submit response" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole("radio", { name: "No" })).toBeDisabled();
+    expect(headerState(false)).toHaveTextContent("answered");
     const first = requestIds(fetchMock)[0];
     act(() => {
       store.dispatch(
@@ -777,7 +846,7 @@ describe("compact protocol-v2 question responses", () => {
         }),
       );
     });
-    expect(screen.getByRole("radio", { name: "No" })).toBeDisabled();
+    expect(headerState(false)).toHaveTextContent("answered");
     act(() => {
       store.dispatch(
         markQueuedCommandCancelled({
@@ -788,9 +857,7 @@ describe("compact protocol-v2 question responses", () => {
     });
     expect(screen.getByRole("radio", { name: "No" })).toBeEnabled();
     expect(screen.getByRole("radio", { name: "No" })).toBeChecked();
-    expect(
-      screen.queryByText("Response sent, awaiting confirmation."),
-    ).toBeNull();
+    expect(headerState(true)).not.toHaveTextContent("answered");
     await user.click(screen.getByRole("button", { name: "Submit response" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(requestIds(fetchMock)[1]).not.toBe(first);
@@ -825,9 +892,7 @@ describe("compact protocol-v2 question responses", () => {
     await waitFor(() =>
       expect(screen.getByRole("radio", { name: "No" })).toBeEnabled(),
     );
-    expect(
-      screen.queryByText("Response sent, awaiting confirmation."),
-    ).toBeNull();
+    expect(headerState(true)).not.toHaveTextContent("answered");
   });
 
   test("stale cancellation of an old request cannot unlock a replacement instance", async () => {
@@ -853,10 +918,13 @@ describe("compact protocol-v2 question responses", () => {
         }),
       );
     });
-    expect(screen.getByRole("radio", { name: "Yes" })).toBeDisabled();
+    const row = headerState(false);
+    expect(row).toHaveTextContent("answered");
+    await user.click(row);
+    expect(screen.getByText("Yes", { exact: true })).toBeVisible();
     expect(
-      screen.getByText("Response sent, awaiting confirmation."),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: "Submit response" }),
+    ).toBeNull();
   });
 
   test("unrecognized historical state stays neutral, escaped and never offers live controls", async () => {

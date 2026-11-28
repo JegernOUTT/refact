@@ -268,10 +268,11 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submissionSent, setSubmissionSent] = useState(false);
-  const [submissionRequestId, setSubmissionRequestId] = useState<string | null>(
-    null,
-  );
+  const [submission, setSubmission] = useState<{
+    instance: string;
+    requestId: string;
+    answers: PendingQuestionAnswer[];
+  } | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const unrecorded = useUnrecordedResultState(toolCall.id);
@@ -288,13 +289,6 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
   const hasNativeQuestionCapability = useAppSelector((state) =>
     selectHasPendingQuestionsCapabilityById(state, threadId),
   );
-  const submissionAck = useAppSelector((state) =>
-    selectCommandAckByThreadAndId(state, threadId, submissionRequestId),
-  );
-  const submissionCancelled = useAppSelector((state) =>
-    selectCommandCancelledByThreadAndId(state, threadId, submissionRequestId),
-  );
-
   const nativeQuestionSet = useMemo(
     () => pendingQuestionSets.find((set) => set.tool_call_id === toolCall.id),
     [pendingQuestionSets, toolCall.id],
@@ -307,12 +301,19 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
   ]);
   const currentQuestionInstance = useRef(questionInstance);
   currentQuestionInstance.current = questionInstance;
-  const submissionInstance = useRef<string | null>(null);
+  const activeSubmission =
+    submission?.instance === questionInstance ? submission : null;
+  const submissionRequestId = activeSubmission?.requestId ?? null;
+  const submissionAck = useAppSelector((state) =>
+    selectCommandAckByThreadAndId(state, threadId, submissionRequestId),
+  );
+  const submissionCancelled = useAppSelector((state) =>
+    selectCommandCancelledByThreadAndId(state, threadId, submissionRequestId),
+  );
 
   useEffect(() => {
     setIsSubmitting(false);
-    setSubmissionSent(false);
-    setSubmissionRequestId(null);
+    setSubmission(null);
     setSubmitError(null);
   }, [questionInstance]);
 
@@ -377,9 +378,12 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     : !hasNativeQuestionCapability && answeredViaForm && !!parsedAnswers;
 
   const hasNextMessage = !!nextUserMessage;
+  const shouldClearDraft = nativeQuestionSet
+    ? nativeQuestionSet.status !== "pending"
+    : hasNextMessage;
 
   useEffect(() => {
-    if (nativeQuestionSet?.status === "answered" || hasNextMessage) {
+    if (shouldClearDraft) {
       clearAskQuestionsDraft(toolCall.id);
       return;
     }
@@ -391,13 +395,7 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     }
 
     saveAskQuestionsDraft(toolCall.id, answers, additionalText);
-  }, [
-    additionalText,
-    answers,
-    hasNextMessage,
-    nativeQuestionSet?.status,
-    toolCall.id,
-  ]);
+  }, [additionalText, answers, shouldClearDraft, toolCall.id]);
 
   const handleSubmit = useCallback(() => {
     if (!data) return;
@@ -415,7 +413,7 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
       !nativeQuestionSet ||
       nativeQuestionSet.status !== "pending" ||
       isSubmitting ||
-      submissionSent
+      activeSubmission
     ) {
       return;
     }
@@ -433,7 +431,6 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
       });
     setIsSubmitting(true);
     setSubmitError(null);
-    submissionInstance.current = questionInstance;
     try {
       const clientRequestId = await answerQuestions(
         threadId,
@@ -444,8 +441,11 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
         nativeQuestionSet.asked_at_ms,
       );
       if (currentQuestionInstance.current !== questionInstance) return;
-      setSubmissionRequestId(clientRequestId);
-      setSubmissionSent(true);
+      setSubmission({
+        instance: questionInstance,
+        requestId: clientRequestId,
+        answers: nativeAnswers,
+      });
     } catch (error) {
       if (currentQuestionInstance.current !== questionInstance) return;
       setSubmitError(
@@ -456,42 +456,39 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
         setIsSubmitting(false);
     }
   }, [
+    activeSubmission,
     answers,
     apiKey,
     config,
     isSubmitting,
     nativeQuestionSet,
     questionInstance,
-    submissionSent,
     threadId,
   ]);
 
   useEffect(() => {
     if (nativeQuestionSet?.status !== "pending") {
-      setSubmissionSent(false);
-      setSubmissionRequestId(null);
+      setSubmission(null);
+      setSubmitError(null);
     }
   }, [nativeQuestionSet?.status]);
 
   useEffect(() => {
     if (
+      nativeQuestionSet?.status !== "pending" ||
       !submissionAck ||
-      submissionAck.accepted ||
-      submissionInstance.current !== questionInstance
+      submissionAck.accepted
     )
       return;
-    setSubmissionSent(false);
-    setSubmissionRequestId(null);
+    setSubmission(null);
     setSubmitError("The server rejected these answers. Please try again.");
-  }, [questionInstance, submissionAck]);
+  }, [nativeQuestionSet?.status, submissionAck]);
 
   useEffect(() => {
-    if (!submissionCancelled || submissionInstance.current !== questionInstance)
-      return;
-    setSubmissionSent(false);
-    setSubmissionRequestId(null);
+    if (nativeQuestionSet?.status !== "pending" || !submissionCancelled) return;
+    setSubmission(null);
     setSubmitError(null);
-  }, [questionInstance, submissionCancelled]);
+  }, [nativeQuestionSet?.status, submissionCancelled]);
 
   if (nativeQuestionSet?.response_protocol_version === 2) {
     return (
@@ -521,27 +518,27 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     ));
 
   if (nativeQuestionSet) {
-    const isPending = nativeQuestionSet.status === "pending";
+    const showForm =
+      nativeQuestionSet.status === "pending" && !activeSubmission;
     const hasCompleteAnswers = nativeQuestionSet.questions.every((question) => {
       const answer = answers[question.id];
       if (question.type === "multi_select") return Array.isArray(answer);
       return typeof answer === "string" && answer.trim().length > 0;
     });
     const submittedAnswers = new Map(
-      nativeQuestionSet.answers?.map((answer) => [answer.id, answer.answer]) ??
-        [],
+      (nativeQuestionSet.status === "pending"
+        ? activeSubmission?.answers
+        : nativeQuestionSet.answers
+      )?.map((answer) => [answer.id, answer.answer]),
     );
-    const state: QuestionState = isPending
-      ? submitError
-        ? "send_failed"
-        : submissionSent
-          ? "sent"
-          : "pending"
-      : nativeQuestionSet.status === "answered"
-        ? "answered"
-        : nativeQuestionSet.status === "cancelled"
-          ? "cancelled"
-          : "unknown";
+    const state: QuestionState =
+      nativeQuestionSet.status === "pending"
+        ? activeSubmission
+          ? "answered"
+          : submitError
+            ? "send_failed"
+            : "pending"
+        : nativeQuestionSet.status;
     const entries: AnswerEntry[] = nativeQuestionSet.questions.map((q) => {
       const answer = submittedAnswers.get(q.id);
       return {
@@ -561,33 +558,25 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     return (
       <QuestionTranscript
         actions={
-          isPending ? (
+          showForm ? (
             <Flex direction="column" gap="2">
-              {widgets(
-                nativeQuestionSet.questions,
-                isSubmitting || submissionSent,
-              )}
-              {submissionSent && (
-                <Text color="gray" size="2">
-                  Answers sent, awaiting confirmation.
-                </Text>
-              )}
+              {widgets(nativeQuestionSet.questions, isSubmitting)}
               <Button
                 onClick={() => void handleNativeSubmit()}
-                disabled={isSubmitting || submissionSent || !hasCompleteAnswers}
+                disabled={isSubmitting || !hasCompleteAnswers}
               >
                 {isSubmitting ? "Submitting…" : "Submit Answers"}
               </Button>
             </Flex>
           ) : null
         }
-        error={submitError}
+        error={showForm ? submitError : null}
         input={
-          isPending ? null : (
+          showForm ? null : (
             <QuestionList questions={questions} instance={instance} />
           )
         }
-        output={isPending ? null : <AnswerList answers={entries} />}
+        output={showForm ? null : <AnswerList answers={entries} />}
         questions={questions}
         state={state}
         toolCall={toolCall}

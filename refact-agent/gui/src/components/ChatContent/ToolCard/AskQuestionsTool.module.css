@@ -171,10 +171,3 @@
   min-width: 0;
   gap: var(--rf-space-1);
 }
-
-.sentStatus {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--rf-space-2);
-}

@@ -142,7 +142,7 @@ describe("AskQuestionsTool", () => {
     expect(radios[1]).not.toBeChecked();
   });
 
-  test("submits native pending answers and waits for the authoritative snapshot", async () => {
+  test("renders native answers after a successful send without a snapshot", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetchMock);
     const chat = createDefaultChatState();
@@ -186,12 +186,12 @@ describe("AskQuestionsTool", () => {
         { id: "scope", answer: "GUI" },
       ],
     });
-    expect(
-      screen.getByText("Answers sent, awaiting confirmation."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Submit Answers" }),
-    ).toBeDisabled();
+    const row = headerState(false);
+    expect(row).toHaveTextContent("answered");
+    await user.click(row);
+    expect(screen.getByText("Yes", { exact: true })).toBeVisible();
+    expect(screen.getAllByText("GUI", { exact: true })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Submit Answers" })).toBeNull();
   });
 
   test("legacy native answers unlock with kept draft after confirmed queue cancellation only", async () => {
@@ -231,7 +231,7 @@ describe("AskQuestionsTool", () => {
         markQueuedCommandCancelled({ chatId, clientRequestId: "unrelated" }),
       );
     });
-    expect(screen.getByRole("radio", { name: "GUI" })).toBeDisabled();
+    expect(headerState(false)).toHaveTextContent("answered");
     act(() => {
       store.dispatch(
         markQueuedCommandCancelled({ chatId, clientRequestId: first }),
@@ -239,9 +239,7 @@ describe("AskQuestionsTool", () => {
     });
     expect(screen.getByRole("radio", { name: "GUI" })).toBeEnabled();
     expect(screen.getByRole("radio", { name: "GUI" })).toBeChecked();
-    expect(
-      screen.queryByText("Answers sent, awaiting confirmation."),
-    ).toBeNull();
+    expect(headerState(true)).not.toHaveTextContent("answered");
     await user.click(screen.getByRole("radio", { name: "Engine" }));
     await user.click(screen.getByRole("button", { name: "Submit Answers" }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
@@ -324,7 +322,7 @@ describe("AskQuestionsTool", () => {
     );
     await user.click(screen.getByRole("radio", { name: "Engine" }));
     await user.click(screen.getByRole("button", { name: "Submit Answers" }));
-    await screen.findByText("Answers sent, awaiting confirmation.");
+    expect(headerState(false)).toHaveTextContent("answered");
     await act(async () => {
       resolveOld({ ok: true });
       await Promise.resolve();
@@ -337,10 +335,11 @@ describe("AskQuestionsTool", () => {
         }),
       );
     });
-    expect(screen.getByRole("radio", { name: "Engine" })).toBeDisabled();
-    expect(
-      screen.getByText("Answers sent, awaiting confirmation."),
-    ).toBeVisible();
+    const row = headerState(false);
+    expect(row).toHaveTextContent("answered");
+    await user.click(row);
+    expect(screen.getAllByText("Engine", { exact: true })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Submit Answers" })).toBeNull();
   });
 
   test("renders answered and cancelled native questions without a submit button", () => {
@@ -367,7 +366,7 @@ describe("AskQuestionsTool", () => {
     expect(screen.queryByRole("button", { name: "Submit Answers" })).toBeNull();
   });
 
-  test("compact pending questions stay expanded through submission and collapse only once answered", async () => {
+  test("compact native questions collapse after send and reconcile with recorded answers", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetchMock);
     const chat = createDefaultChatState();
@@ -402,27 +401,24 @@ describe("AskQuestionsTool", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     await user.click(submit);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(card).toHaveTextContent("Awaiting confirmation");
-    expect(
-      screen.getByText("Answers sent, awaiting confirmation."),
-    ).toBeInTheDocument();
-    expect(card).toHaveAttribute("data-open", "true");
-    headerState(true);
+    expect(card).toHaveTextContent("answered");
+    expect(card).toHaveAttribute("data-open", "false");
+    await user.click(headerState(false));
+    expect(screen.getAllByText("GUI", { exact: true })).toHaveLength(2);
     act(() => {
       store.dispatch(
         snapshot(chat.current_thread_id, [
           {
             ...pendingSet,
             status: "answered",
-            answers: [{ id: "scope", answer: "GUI" }],
+            answers: [{ id: "scope", answer: "Engine" }],
           },
         ]),
       );
     });
-    const row = await waitFor(() => headerState(false));
-    expect(row).toHaveTextContent("answered");
-    await user.click(row);
-    expect(row).toHaveAttribute("aria-expanded", "true");
+    expect(headerState(true)).toHaveTextContent("answered");
+    expect(screen.getAllByText("Engine", { exact: true })).toHaveLength(2);
+    expect(screen.getAllByText("GUI", { exact: true })).toHaveLength(1);
   });
 
   test("pending native questions ignore a persisted closed state without persisting forced open", () => {

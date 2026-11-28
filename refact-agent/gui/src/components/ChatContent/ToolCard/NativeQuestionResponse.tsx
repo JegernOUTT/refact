@@ -86,7 +86,9 @@ function ResponseInstance({
     () => loadAskQuestionsDraft(instance)?.additionalText ?? "",
   );
   const [sending, setSending] = useState(false);
-  const [sent, setSent] = useState(false);
+  const [sentResponse, setSentResponse] = useState<QuestionResponse | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const lock = useRef(false);
@@ -124,6 +126,7 @@ function ResponseInstance({
     if (pending) return;
     stopWaiting();
     setSending(false);
+    setSentResponse(null);
     setError(null);
   }, [pending, stopWaiting]);
 
@@ -133,7 +136,7 @@ function ResponseInstance({
     setSending(false);
     setRequestId(null);
     lock.current = false;
-    setSent(false);
+    setSentResponse(null);
     setError(
       "The server rejected this response. Your draft is kept; try again.",
     );
@@ -146,7 +149,7 @@ function ResponseInstance({
     setSending(false);
     lock.current = false;
     retry.current = null;
-    setSent(false);
+    setSentResponse(null);
     setError(null);
     setRequestId(null);
   }, [cancelled, pending, stopWaiting]);
@@ -170,9 +173,9 @@ function ResponseInstance({
           stopWaiting();
           lock.current = false;
           setSending(false);
-          setSent(false);
+          setSentResponse(null);
           setError(
-            "Timed out waiting for confirmation. The server outcome is unknown. Your draft is kept; check status before retrying.",
+            "Timed out sending your response. The server outcome is unknown. Your draft is kept; check status before retrying.",
           );
         }, QUESTION_RESPONSE_WAIT_MS),
       };
@@ -189,7 +192,7 @@ function ResponseInstance({
           controller.signal,
         );
         if (active.current !== attempt) return;
-        setSent(true);
+        setSentResponse(response);
       } catch (e) {
         if (active.current !== attempt) return;
         lock.current = false;
@@ -217,19 +220,19 @@ function ResponseInstance({
     ],
   );
 
+  const showForm = pending && !sentResponse;
+  const displayedResponse = pending ? sentResponse : set.response;
   const submitted =
-    set.response?.answers ??
+    displayedResponse?.answers ??
     set.answers?.map((answer) => ({
       ...answer,
       disposition: "answered" as const,
     }));
-  const state: QuestionState = pending
+  const state: QuestionState = showForm
     ? error
       ? "send_failed"
-      : sent
-        ? "sent"
-        : "pending"
-    : set.status === "answered"
+      : "pending"
+    : pending || set.status === "answered"
       ? "answered"
       : set.status === "cancelled"
         ? "cancelled"
@@ -255,30 +258,10 @@ function ResponseInstance({
           : undefined,
     };
   });
-  const status = (
-    <>
-      {sending && <p role="status">Submitting response…</p>}
-      {sent && pending && (
-        <div role="status" className={styles.sentStatus}>
-          <p>Response sent, awaiting confirmation.</p>
-          <Button
-            size="sm"
-            onClick={() => {
-              lock.current = false;
-              setSent(false);
-              dispatch(requestSseRefresh({ chatId: threadId }));
-            }}
-          >
-            Check status / retry
-          </Button>
-        </div>
-      )}
-    </>
-  );
   return (
     <QuestionTranscript
       actions={
-        pending ? (
+        showForm ? (
           <div className={styles.responseForm}>
             <QuestionResponseForm
               questions={set.questions}
@@ -287,26 +270,37 @@ function ResponseInstance({
               comments={comments}
               onDrafts={setDrafts}
               onComments={setComments}
-              disabled={sending || sent}
+              disabled={sending}
               submitting={sending}
               approval={set.tool_call_id.startsWith("agent-approval:")}
               onSubmit={(r) => void submit(r)}
             />
-            {status}
+            {sending && <p role="status">Submitting response…</p>}
           </div>
+        ) : pending ? (
+          <Button
+            size="sm"
+            onClick={() => {
+              lock.current = false;
+              setSentResponse(null);
+              dispatch(requestSseRefresh({ chatId: threadId }));
+            }}
+          >
+            Check status / retry
+          </Button>
         ) : null
       }
       error={error}
       input={
-        pending ? null : (
+        showForm ? null : (
           <QuestionList questions={set.questions} instance={instance} />
         )
       }
       output={
-        pending ? null : (
+        showForm ? null : (
           <AnswerList
             answers={answers}
-            comments={set.response?.overall_comments}
+            comments={displayedResponse?.overall_comments}
           />
         )
       }

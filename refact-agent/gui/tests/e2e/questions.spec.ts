@@ -161,9 +161,8 @@ test("compact native protocol keeps decisions draft-only after explicit opening 
   await expect(page.getByRole("alert").first()).toBeVisible();
   await expect(row).toContainText("send failed");
   await page.getByRole("button", { name: "Submit response" }).click();
-  await expect(
-    page.getByText("Response sent, awaiting confirmation."),
-  ).toBeVisible();
+  await expect(row).toContainText("answered");
+  await expect(row).toHaveAttribute("aria-expanded", "false");
   expect(commands).toHaveLength(2);
   expect(commands[0].client_request_id).toBe(commands[1].client_request_id);
   expect(commands[1]).toMatchObject({
@@ -182,15 +181,17 @@ test("compact native protocol keeps decisions draft-only after explicit opening 
       overall_comments: "Keep the full history",
     },
   });
+  await row.click();
+  await expect(page.getByText("Custom answer: Combine both")).toBeVisible();
+  await expect(page.getByText("A deliberate choice")).toBeVisible();
+  await expect(page.getByText("Custom answer: Mint layout")).toBeVisible();
+  await expect(page.getByText("Keep the full history")).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Submit response" }),
-  ).toBeDisabled();
+  ).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Check status / retry" }),
   ).toBeVisible();
-  await expect(page.getByTestId("transcript-status-pill").first()).toHaveText(
-    "Awaiting confirmation",
-  );
 });
 
 for (const status of ["answered", "cancelled"] as const) {
@@ -242,9 +243,10 @@ test("compact native permission dismissal remains an explicit skipped response, 
   await page.getByRole("button", { name: "Skip remaining" }).click();
   expect(commands).toEqual([]);
   await page.getByRole("button", { name: "Submit response" }).click();
-  await expect(
-    page.getByText("Response sent, awaiting confirmation."),
-  ).toBeVisible();
+  const row = page.getByTestId("transcript-toggle").first();
+  await expect(row).toContainText("answered");
+  await row.click();
+  await expect(page.getByText("Skipped", { exact: true })).toHaveCount(3);
   expect(commands).toHaveLength(1);
   expect(
     commands[0].response.answers.every(
