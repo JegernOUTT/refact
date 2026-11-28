@@ -1227,9 +1227,50 @@ fn mandatory_request_tokens(
     let count = |text: &str| -> Result<usize, String> {
         crate::tokens::count_text_tokens(tokenizer.clone(), text)
     };
-    Ok(count(system)?
-        .saturating_add(count(&tools)?)
-        .saturating_add(1024))
+    Ok(count(system)?.saturating_add(tool_request_tokens(&tools, tokenizer)?))
+}
+
+fn tool_request_tokens(
+    serialized: &str,
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+) -> Result<usize, String> {
+    Ok(crate::tokens::count_text_tokens(tokenizer, serialized)?.saturating_add(1024))
+}
+
+pub(super) fn estimate_request_input_tokens(
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
+    image_token_mode: refact_core::provider_types::ImageTokenMode,
+) -> Result<usize, String> {
+    let mut counts = MessageTokenCost::default();
+    for message in messages {
+        let mut cost = message_token_cost(message, &tokenizer);
+        if matches!(
+            message.content,
+            crate::call_validation::ChatContent::Multimodal(_)
+        ) {
+            cost.structural =
+                refact_chat_history::trajectory_ops::approx_token_count_for_image_mode(
+                    std::slice::from_ref(message),
+                    image_token_mode,
+                );
+        }
+        counts.add(cost);
+    }
+    let tool_tokens = if tools.is_empty() {
+        0
+    } else {
+        tool_request_tokens(
+            &serde_json::to_string(tools).map_err(|e| e.to_string())?,
+            tokenizer,
+        )?
+    };
+    Ok(counts.total().saturating_add(tool_tokens))
+}
+
+fn compression_output_reserve(desired: usize, context_window: usize, mandatory: usize) -> usize {
+    desired.min((context_window.saturating_sub(mandatory) / 2).max(1))
 }
 
 fn payload_request_cap(
@@ -1239,13 +1280,16 @@ fn payload_request_cap(
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
 ) -> Result<usize, String> {
     let mandatory = mandatory_request_tokens(thread, tokenizer)?;
-    thread
-        .context_tokens_cap
-        .filter(|v| *v > 0)
-        .unwrap_or(n_ctx)
-        .min(n_ctx)
-        .checked_sub(output_reserve)
-        .and_then(|v| v.checked_sub(mandatory))
+    let window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
+    window
+        .checked_sub(mandatory)
+        .and_then(|room| {
+            room.checked_sub(compression_output_reserve(
+                output_reserve,
+                window,
+                mandatory,
+            ))
+        })
         .filter(|v| *v > 0)
         .ok_or_else(|| "Mandatory system/tools and output reserve exceed request cap".into())
 }
@@ -1771,13 +1815,21 @@ async fn rebuild_session_reserved(
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
         .map_err(|e| e.message)?;
-    let record = crate::caps::resolve_chat_model(caps, &target_model).map_err(|e| e.to_string())?;
-    let output_reserve = thread
-        .max_tokens
-        .or(record.default_max_tokens)
-        .or(record.max_output_tokens)
-        .unwrap_or(4096)
-        .max(output_boost);
+    let record =
+        crate::caps::resolve_chat_model(caps.clone(), &target_model).map_err(|e| e.to_string())?;
+    let request_window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
+    let requested = super::prepare::sampling_parameters_for_thread(
+        &caps.user_defaults,
+        &caps.defaults,
+        &thread,
+        &target_model,
+    )
+    .max_new_tokens;
+    let output_reserve = super::prepare::requested_output_tokens(
+        requested.max(output_boost),
+        &record,
+        request_window,
+    );
     // Rebuild clears the persisted prefix. Prepare a local-only replacement when
     // absent or incomplete (first-use, legacy, and repaired transition chats),
     // using the reserved catalog.
@@ -1850,8 +1902,12 @@ async fn rebuild_session_reserved(
             tools_canonical: Some(serde_json::Value::Array(canonical.tools)),
         });
     }
-    let request_cap =
-        payload_request_cap(&budget_thread, n_ctx, output_reserve, tokenizer.clone())?;
+    let request_cap = payload_request_cap(
+        &budget_thread,
+        request_window,
+        output_reserve,
+        tokenizer.clone(),
+    )?;
     let live_agents =
         crate::agents::compression_context::collect_live_agents(gcx.clone(), &thread.id).await?;
     let rebuild_input = crate::agentic::mode_transition::replace_live_agents_context(
@@ -2054,7 +2110,7 @@ pub async fn apply_context_rebuild_with_reason(
             return CompactionOutcome::NothingToCompact;
         };
         let previous = cached_history_counts(session);
-        let (input, fence, output, version) = {
+        let (input, fence, output, boosted_output, version) = {
             let s = session.lock().await;
             let fence = AutoBudgetFence {
                 thread: checked_thread,
@@ -2067,14 +2123,17 @@ pub async fn apply_context_rebuild_with_reason(
             {
                 return CompactionOutcome::NothingToCompact;
             }
-            let output = thread
-                .max_tokens
-                .or(record.default_max_tokens)
-                .or(record.max_output_tokens)
-                .unwrap_or(4096);
+            let requested = super::prepare::sampling_parameters_for_thread(
+                &caps.user_defaults, &caps.defaults, thread, &record.base.id,
+            ).max_new_tokens;
+            let request_window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
+            let output = super::prepare::requested_output_tokens(requested, &record, request_window);
+            let boosted_output = super::prepare::requested_output_tokens(
+                requested.max(s.pending_max_new_tokens_boost.unwrap_or(0)), &record, request_window,
+            );
             if let Some(mandatory) = fallback_mandatory {
-                let boosted_output = output.max(s.pending_max_new_tokens_boost.unwrap_or(0));
-                let budget = cap.saturating_sub(mandatory.saturating_add(boosted_output));
+                let reserve = compression_output_reserve(boosted_output, cap, mandatory);
+                let budget = cap.saturating_sub(mandatory.saturating_add(reserve));
                 if auto_compaction_token_upper_bound(&s.messages, None, !s.provider_usage_stale)
                     .is_some_and(|bound| bound < budget)
                 {
@@ -2086,7 +2145,7 @@ pub async fn apply_context_rebuild_with_reason(
             else {
                 return CompactionOutcome::NothingToCompact;
             };
-            (input, fence, output, s.trajectory_version)
+            (input, fence, output, boosted_output, s.trajectory_version)
         };
         let (history, mandatory) = {
             let tokenizer = tokenizer.clone();
@@ -2119,15 +2178,15 @@ pub async fn apply_context_rebuild_with_reason(
             }
             cache_history_counts(session, history.clone());
             let fresh_usage = !fence.provider_usage_stale;
-            let used = |reserve: usize| match mandatory {
-                Some(mandatory) => history.counts.request(fresh_usage, mandatory, reserve),
-                None => history.counts.history(fresh_usage).saturating_add(reserve),
+            let used = |desired: usize| {
+                let reserve = compression_output_reserve(desired, cap, mandatory.unwrap_or(0));
+                match mandatory {
+                    Some(mandatory) => history.counts.request(fresh_usage, mandatory, reserve),
+                    None => history.counts.history(fresh_usage).saturating_add(reserve),
+                }
             };
             if !at_auto_cap(used(output), cap) {
-                if fence
-                    .output_boost
-                    .is_some_and(|boost| boost > output && at_auto_cap(used(boost), cap))
-                {
+                if boosted_output > output && at_auto_cap(used(boosted_output), cap) {
                     s.pending_max_new_tokens_boost = None;
                 }
                 return CompactionOutcome::NothingToCompact;
@@ -2436,6 +2495,41 @@ mod tests {
         let output = vec![ChatMessage::new("user".into(), "x".repeat(9000))];
         assert!(validate_output(&source, &output, 4096, None).is_ok());
         assert!(validate_output(&source, &output, cap, None).is_err());
+    }
+
+    #[test]
+    fn compression_does_not_reserve_the_inherited_grok_output_ceiling() {
+        let mut thread = ThreadParams::default();
+        thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
+            schema_version: 1,
+            system_prompt: Some("prompt ".repeat(5_000)),
+            tools_canonical: Some(serde_json::json!([{"description": "tool ".repeat(6_000)}])),
+            ..Default::default()
+        });
+        let model = crate::caps::ChatModelRecord {
+            max_output_tokens: Some(500_000),
+            ..Default::default()
+        };
+        let window = 256_000;
+        let mandatory = mandatory_request_tokens(&thread, None).unwrap();
+        let automatic = super::super::prepare::requested_output_tokens(0, &model, window);
+        assert_eq!(automatic, 4096);
+        let expected = window - mandatory - automatic;
+        assert_eq!(
+            payload_request_cap(&thread, window, automatic, None),
+            Ok(expected)
+        );
+        assert_eq!(
+            payload_request_cap(&thread, window, 8192, None),
+            Ok(expected - 4096)
+        );
+        let room = window - mandatory;
+        for desired in [room - 1, room, room + 1, 500_000] {
+            assert_eq!(
+                payload_request_cap(&thread, window, desired, None),
+                Ok(room - room / 2)
+            );
+        }
     }
 
     #[test]

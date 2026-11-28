@@ -231,7 +231,11 @@ impl LlmWireAdapter for AnthropicAdapter {
                     body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
                     let current_max = req.params.max_tokens;
                     if current_max <= budget {
-                        let adjusted_max = budget + std::cmp::max(current_max, 1024);
+                        let adjusted_max = budget.saturating_add(current_max.max(1024));
+                        let adjusted_max = req.output_token_room.map_or(adjusted_max, |room| room.min(adjusted_max));
+                        if adjusted_max <= budget {
+                            return Err(format!("Thinking budget of {budget} tokens leaves no output room in the context window"));
+                        }
                         body["max_tokens"] = json!(adjusted_max);
                         tracing::debug!(
                             "Adjusted max_tokens from {} to {} (thinking budget: {})",
@@ -2950,6 +2954,23 @@ mod tests {
         assert_eq!(tool_uses[0]["id"], "call_answered");
         assert_eq!(msgs[2]["content"][0]["tool_use_id"], "call_answered");
         assert_tool_results_follow_tool_uses(&msgs);
+    }
+
+    #[test]
+    fn thinking_adjustment_respects_prepared_output_room() {
+        let mut req = LlmRequest::new(
+            "claude".into(),
+            vec![ChatMessage::new("user".into(), "test".into())],
+        );
+        req.params.max_tokens = 4096;
+        req.reasoning = crate::params::ReasoningIntent::BudgetTokens(5000);
+        req.output_token_room = Some(6000);
+        let http = AnthropicAdapter.build_http(&req, &settings()).unwrap();
+        assert_eq!(http.body["max_tokens"], 6000);
+        assert_eq!(http.body["thinking"]["budget_tokens"], 5000);
+
+        req.output_token_room = Some(5000);
+        assert!(AnthropicAdapter.build_http(&req, &settings()).is_err());
     }
 
     #[test]

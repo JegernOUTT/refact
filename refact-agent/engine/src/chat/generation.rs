@@ -517,11 +517,31 @@ pub(crate) fn refresh_code_mode_mcp_hint(
 }
 
 pub(super) fn provider_history_started(session: &ChatSession) -> bool {
-    session.thread.sent_provider_history.is_some()
-        || session.messages.iter().any(|message| message.role == "assistant" && message.usage.is_some())
-        || session.messages.iter().skip_while(|message| message.role != "user").any(|message| {
-            message.role == "assistant" && !refact_core::chat_types::is_never_model_visible(message)
-        })
+    if session.thread.sent_provider_history.is_some() {
+        return true;
+    }
+    let has_reply = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.usage.is_some())
+            || messages
+                .iter()
+                .skip_while(|message| message.role != "user")
+                .any(|message| {
+                    message.role == "assistant"
+                        && !refact_core::chat_types::is_never_model_visible(message)
+                })
+    };
+    if session
+        .messages
+        .iter()
+        .any(refact_core::active_context::is_boundary_candidate)
+    {
+        refact_core::active_context::active_context(&session.messages)
+            .map_or(true, |active| has_reply(&active.messages))
+    } else {
+        has_reply(&session.messages)
+    }
 }
 
 fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
@@ -5160,7 +5180,7 @@ mod tests {
                     id: model.into(),
                     name: model.into(),
                     tokenizer: "fake".into(),
-                    n_ctx: 32_000,
+                    n_ctx: 128_000,
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     ..Default::default()
                 },
@@ -5734,7 +5754,7 @@ mod tests {
                     name: "review-iteration".into(),
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     tokenizer: "fake".into(),
-                    n_ctx: 32768,
+                    n_ctx: 128_000,
                     ..Default::default()
                 },
                 supports_tools: true,
@@ -7002,8 +7022,17 @@ mod tests {
     #[test]
     fn preamble_lands_at_the_head_of_a_reconstructed_context() {
         let mut session = handed_off_session();
-        let archive = serde_json::to_value(&session.messages[0]).unwrap();
-        let report_id = session.messages[1].message_id.clone();
+        let mut reply = ChatMessage::new("assistant".into(), "archived answer".into());
+        reply.usage = Some(ChatUsage::default());
+        session.messages.insert(
+            1,
+            identified("archived-user", make_user_msg("archived question")),
+        );
+        session
+            .messages
+            .insert(2, identified("archived-reply", reply));
+        let archive = serde_json::to_value(&session.messages[..3]).unwrap();
+        let report_id = session.messages[3].message_id.clone();
         let mut events = session.subscribe();
         let active = refact_core::active_context::active_context(&session.messages)
             .unwrap()
@@ -7039,8 +7068,11 @@ mod tests {
             crate::chat::system_context::PROJECT_CONTEXT_MARKER
         );
         assert_eq!(active[2].tool_call_id, "memories_context");
-        assert_eq!(session.messages.len(), 2);
-        assert_eq!(serde_json::to_value(&session.messages[0]).unwrap(), archive);
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(
+            serde_json::to_value(&session.messages[..3]).unwrap(),
+            archive
+        );
         assert_eq!(
             session
                 .messages
@@ -7070,6 +7102,44 @@ mod tests {
         assert_eq!(updated_report, 3);
 
         assert_eq!(persist_preamble_messages(&mut session, &with_preamble), 0);
+    }
+
+    #[test]
+    fn reconstructed_preamble_cannot_rewrite_sent_provider_history() {
+        let mut session = handed_off_session();
+        let before = serde_json::to_value(&session.messages).unwrap();
+        let mut with_preamble = vec![ChatMessage::new("system".into(), "fresh prompt".into())];
+        with_preamble.extend(
+            refact_core::active_context::active_context(&session.messages)
+                .unwrap()
+                .messages,
+        );
+        session.thread.sent_provider_history = Some(refact_chat_api::SentProviderHistory {
+            route: "route".into(),
+            len: 1,
+            digest: "digest".into(),
+        });
+        let checkpoint = session.thread.sent_provider_history.clone();
+
+        assert_eq!(persist_preamble_messages(&mut session, &with_preamble), 0);
+        assert!(session
+            .insert_initial_context(0, with_preamble.remove(0))
+            .is_err());
+        assert_eq!(session.thread.sent_provider_history, checkpoint);
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+    }
+
+    #[test]
+    fn preamble_cannot_rewrite_checkpoint_free_active_replies() {
+        for mut session in [handed_off_session(), ChatSession::new("legacy".into())] {
+            session.add_message(make_user_msg("question"));
+            session.add_message(ChatMessage::new("assistant".into(), "answer".into()));
+            let before = serde_json::to_value(&session.messages).unwrap();
+            assert!(session
+                .insert_initial_context(0, ChatMessage::new("system".into(), "new prompt".into()),)
+                .is_err());
+            assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
+        }
     }
 
     #[tokio::test]

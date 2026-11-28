@@ -97,6 +97,34 @@ pub(crate) fn sampling_parameters_for_thread(
     }
 }
 
+pub(super) fn effective_context_window(model_n_ctx: usize, cap: Option<usize>) -> usize {
+    let model_n_ctx = if model_n_ctx > 0 {
+        model_n_ctx
+    } else {
+        tokens().default_n_ctx
+    };
+    cap.filter(|cap| *cap > 0)
+        .map_or(model_n_ctx, |cap| cap.min(model_n_ctx))
+}
+
+pub(super) fn requested_output_tokens(
+    requested: usize,
+    model: &ChatModelRecord,
+    context_window: usize,
+) -> usize {
+    let model_limit = model.max_output_tokens.filter(|limit| *limit > 0);
+    let requested = if requested > 0 {
+        requested
+    } else {
+        model
+            .default_max_tokens
+            .filter(|limit| *limit > 0)
+            .or(model_limit.filter(|limit| *limit < context_window))
+            .unwrap_or_else(|| CommonParams::default().max_tokens)
+    };
+    requested.min(model_limit.unwrap_or(usize::MAX))
+}
+
 pub struct CanonicalOpenAiTools {
     pub tools: Vec<Value>,
     pub alias_registry: ToolAliasRegistry,
@@ -447,23 +475,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
 
     let filename_policy = crate::privacy::filename_filter::policy(&gcx)?;
 
-    let model_n_ctx = if model_record.base.n_ctx > 0 {
-        model_record.base.n_ctx
-    } else {
-        tokens().default_n_ctx
-    };
-    let effective_n_ctx = if let Some(cap) = meta.context_tokens_cap {
-        if cap == 0 {
-            model_n_ctx
-        } else {
-            cap.min(model_n_ctx)
-        }
-    } else {
-        model_n_ctx
-    };
+    let effective_n_ctx =
+        effective_context_window(model_record.base.n_ctx, meta.context_tokens_cap);
 
     // 2. Adapt sampling parameters for reasoning models BEFORE history limiting
-    adapt_sampling_for_reasoning_models(sampling_parameters, model_record);
+    adapt_sampling_for_reasoning_models(sampling_parameters, model_record, effective_n_ctx);
 
     // 3. System prompt injection (decoupled from allow_at_commands)
     let prompt_tool_names = if options.allow_at_commands {
@@ -681,10 +697,12 @@ pub(super) async fn prepare_chat_passthrough_with_model(
 
     // OpenAI Responses API stateful multi-turn: when we chain with previous_response_id,
     // we should send only the new tail items (tool outputs and/or new user message).
-    if !companion
+    let stateful = !companion
         && model_record.base.wire_format == WireFormat::OpenaiResponses
-        && previous_response_id.as_ref().is_some_and(|s| !s.is_empty())
-    {
+        && previous_response_id.as_ref().is_some_and(|s| !s.is_empty());
+    let full_history = stateful
+        .then(|| apply_frozen_system_prompt(limited_adapted_msgs.clone(), matching_frozen_prefix));
+    if stateful {
         let tail = responses_stateful_tail(limited_adapted_msgs.clone());
         let mut stitched = Vec::new();
         if let Some(sys) = last_system_message(&limited_adapted_msgs) {
@@ -699,6 +717,20 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         limited_adapted_msgs,
         refact_core::image_policy::OUTBOUND_IMAGE_BASE64_BUDGET,
     )?;
+
+    let input_tokens = super::context_rebuild::estimate_request_input_tokens(
+        full_history.as_deref().unwrap_or(&limited_adapted_msgs),
+        &openai_tools,
+        t.tokenizer.clone(),
+        model_record.base.image_token_mode,
+    )?;
+    let remaining = effective_n_ctx.saturating_sub(input_tokens);
+    if remaining == 0 {
+        return Err(format!(
+            "Estimated input of {input_tokens} tokens leaves no output room in the context window of {effective_n_ctx} tokens"
+        ));
+    }
+    sampling_parameters.max_new_tokens = sampling_parameters.max_new_tokens.min(remaining);
 
     // 10. Build LlmRequest
     // Enforce n=1 for chat - multi-choice not supported in streaming accumulation
@@ -739,6 +771,14 @@ pub(super) async fn prepare_chat_passthrough_with_model(
 
     llm_request.native_web_search_enabled = native_web_search_enabled;
     llm_request.append_only_history = options.append_only_history;
+    llm_request.output_token_room = Some(
+        remaining.min(
+            model_record
+                .max_output_tokens
+                .filter(|limit| *limit > 0)
+                .unwrap_or(remaining),
+        ),
+    );
 
     if !companion && model_record.base.wire_format == WireFormat::OpenaiResponses {
         llm_request = llm_request.with_previous_response_id(previous_response_id);
@@ -768,21 +808,13 @@ pub(super) async fn prepare_chat_passthrough_with_model(
 fn adapt_sampling_for_reasoning_models(
     sampling_parameters: &mut SamplingParameters,
     model_record: &ChatModelRecord,
+    context_window: usize,
 ) {
-    let user_set_max_tokens = sampling_parameters.max_new_tokens > 0;
-
-    if !user_set_max_tokens {
-        sampling_parameters.max_new_tokens = model_record
-            .default_max_tokens
-            .or(model_record.max_output_tokens)
-            .unwrap_or(4096);
-    }
-
-    if let Some(max_output) = model_record.max_output_tokens {
-        if sampling_parameters.max_new_tokens > max_output {
-            sampling_parameters.max_new_tokens = max_output;
-        }
-    }
+    sampling_parameters.max_new_tokens = requested_output_tokens(
+        sampling_parameters.max_new_tokens,
+        model_record,
+        context_window,
+    );
 
     if sampling_parameters.temperature.is_none() {
         sampling_parameters.temperature = model_record.default_temperature;
@@ -1059,6 +1091,96 @@ mod tests {
 
     fn plan_message(mode: &str, version: u32, content: &str) -> ChatMessage {
         crate::chat::internal_roles::plan(mode, version, content, None)
+    }
+
+    #[tokio::test]
+    async fn request_output_fits_grok_context_with_frozen_prompt_and_tools() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "xai_oauth/grok-4.7";
+        let model = ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: id.into(),
+                n_ctx: 256_000,
+                wire_format: WireFormat::OpenaiResponses,
+                ..Default::default()
+            },
+            max_output_tokens: Some(500_000),
+            supports_tools: true,
+            ..Default::default()
+        };
+        let thread = ThreadParams {
+            model: id.into(),
+            ..Default::default()
+        };
+        let meta = ChatMeta {
+            chat_id: "grok-budget-test".into(),
+            context_tokens_cap: Some(12_000),
+            ..Default::default()
+        };
+        let system = "system prompt ".repeat(700);
+        let schema = json!({"type":"function","function":{"name":"test_tool","description":"description ".repeat(900)}});
+        let options = ChatPrepareOptions {
+            prepend_system_prompt: false,
+            allow_at_commands: false,
+            allow_tool_prerun: false,
+            append_only_history: true,
+            frozen_request_prefix: Some(FrozenRequestPrefix {
+                schema_version: 1,
+                system_prompt: Some(system.clone()),
+                tools_canonical: Some(json!([schema.clone()])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (requested, expected) in [(0, 4096), (1_000, 1_000), (500_000, 0)] {
+            let messages = vec![ChatMessage::new("user".into(), "hello".into())];
+            let ccx = AtCommandsContext::new_from_app(
+                app.clone(),
+                12_000,
+                1,
+                false,
+                messages.clone(),
+                meta.chat_id.clone(),
+                None,
+                id.into(),
+                None,
+                None,
+            )
+            .await;
+            let mut sampling = SamplingParameters {
+                max_new_tokens: requested,
+                ..Default::default()
+            };
+            let prepared = prepare_chat_passthrough_with_model(
+                gcx.clone(),
+                Arc::new(AMutex::new(ccx)),
+                &HasTokenizerAndEot::new(None),
+                messages,
+                &thread,
+                id,
+                &model,
+                "agent",
+                vec![],
+                &meta,
+                &mut sampling,
+                &options,
+            )
+            .await
+            .unwrap();
+            let PrepareOutcome::Ready(prepared) = prepared else {
+                panic!("unexpected pending request")
+            };
+            let req = prepared.llm_request;
+            assert_eq!(req.params.n_ctx, Some(12_000));
+            assert_eq!(req.messages[0].content.content_text_only(), system);
+            assert_eq!(req.tools.as_deref(), Some(std::slice::from_ref(&schema)));
+            if expected == 0 {
+                assert!((4_096..5_200).contains(&req.params.max_tokens));
+            } else {
+                assert_eq!(req.params.max_tokens, expected);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1757,7 +1879,7 @@ mod thread_sampling_tests {
             &thread,
             "plain/model",
         );
-        adapt_sampling_for_reasoning_models(&mut sampling, &ChatModelRecord::default());
+        adapt_sampling_for_reasoning_models(&mut sampling, &ChatModelRecord::default(), 8192);
         assert_eq!(sampling.reasoning_effort, None);
         assert_eq!(sampling.thinking_budget, None);
     }

@@ -17,6 +17,8 @@ pub struct LlmRequest {
     pub codex_developer_instructions: bool,
     pub messages: Vec<ChatMessage>,
     pub params: CommonParams,
+    #[serde(skip)]
+    pub output_token_room: Option<usize>,
     #[serde(default)]
     pub reasoning: ReasoningIntent,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +71,7 @@ impl LlmRequest {
             codex_developer_instructions: false,
             messages,
             params: CommonParams::default(),
+            output_token_room: None,
             reasoning: ReasoningIntent::Off,
             tools: None,
             tool_choice: None,
