@@ -27,6 +27,55 @@ async function anchoredWheel(page: Page, deltaY: number) {
   console.log(JSON.stringify({ deltaY, pointer, before, after, actual }));
 }
 
+test("pans an overflowing image with the left mouse button", async ({
+  page,
+}) => {
+  await page.goto("/tests/e2e/image-zoom.html");
+  const viewport = page.getByTestId("image-preview-viewport");
+  await expect(page.getByLabel("Zoom level")).toHaveText("38%");
+  const box = await viewport.boundingBox();
+  if (!box) throw new Error("Missing viewport");
+  const scroll = () =>
+    viewport.evaluate((element) => [element.scrollLeft, element.scrollTop]);
+  await page.mouse.move(box.x + 180, box.y + 150);
+  await page.mouse.down({ button: "left" });
+  await expect(viewport).not.toHaveCSS("cursor", "grabbing");
+  await page.mouse.up({ button: "left" });
+  await page.getByRole("button", { name: "Actual size" }).click();
+
+  await page.mouse.move(box.x + 180, box.y + 150);
+  await page.mouse.down({ button: "right" });
+  await expect(viewport).toHaveCSS("cursor", "grab");
+  await page.mouse.move(box.x + 160, box.y + 130);
+  await page.mouse.up({ button: "right" });
+  expect(await scroll()).toEqual([0, 0]);
+
+  await page.mouse.move(box.x + 180, box.y + 150);
+  await page.mouse.down({ button: "left" });
+  await page.mouse.move(box.x + 100, box.y + 90);
+  await expect.poll(scroll).toEqual([80, 60]);
+  await expect(viewport).toHaveCSS("cursor", "grabbing");
+
+  await page.mouse.move(box.x - 10, box.y - 10);
+  await expect.poll(scroll).toEqual([190, 160]);
+  await page.mouse.up({ button: "left" });
+  await page.mouse.move(box.x + 120, box.y + 100);
+  await expect(viewport).toHaveCSS("cursor", "grab");
+  expect(await scroll()).toEqual([190, 160]);
+
+  await page.mouse.down({ button: "left" });
+  await page.mouse.wheel(0, -100);
+  await expect(page.getByLabel("Zoom level")).toHaveText("125%");
+  const zoomedScroll = await scroll();
+  await page.mouse.move(box.x + 100, box.y + 85);
+  await expect
+    .poll(scroll)
+    .toEqual(
+      zoomedScroll.map((offset, axis) => offset + (axis === 0 ? 20 : 15)),
+    );
+  await page.mouse.up({ button: "left" });
+});
+
 for (const deviceScaleFactor of [1, 2]) {
   test.describe(`image wheel zoom DPR ${deviceScaleFactor}`, () => {
     test.use({ deviceScaleFactor, viewport: { width: 1000, height: 800 } });

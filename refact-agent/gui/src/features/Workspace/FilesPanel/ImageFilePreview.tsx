@@ -50,6 +50,12 @@ function ImageFilePreviewContent({
     clientY: number;
   } | null>(null);
   const dragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const panRef = useRef<{
+    pointerId: number;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+  const [panning, setPanning] = useState(false);
   const [natural, setNatural] = useState<Size | null>(null);
   const [viewport, setViewport] = useState<Size | null>(null);
   const [zoom, setZoom] = useSurfaceSessionState<number | "fit">(
@@ -211,6 +217,46 @@ function ImageFilePreviewContent({
     }
   };
 
+  const onPanPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== "mouse" || event.button !== 0 || panRef.current)
+      return;
+    const element = event.currentTarget;
+    if (
+      element.scrollWidth <= element.clientWidth &&
+      element.scrollHeight <= element.clientHeight
+    )
+      return;
+    element.setPointerCapture(event.pointerId);
+    panRef.current = {
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    };
+    setPanning(true);
+  };
+
+  const onPanPointerEnd = (event: PointerEvent<HTMLDivElement>) => {
+    if (panRef.current?.pointerId !== event.pointerId) return;
+    panRef.current = null;
+    setPanning(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const onPanPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const pan = panRef.current;
+    if (!pan || pan.pointerId !== event.pointerId) return;
+    if ((event.buttons & 1) === 0) {
+      onPanPointerEnd(event);
+      return;
+    }
+    event.currentTarget.scrollLeft += pan.clientX - event.clientX;
+    event.currentTarget.scrollTop += pan.clientY - event.clientY;
+    pan.clientX = event.clientX;
+    pan.clientY = event.clientY;
+  };
+
   if (failed) {
     return (
       <ErrorState
@@ -224,6 +270,11 @@ function ImageFilePreviewContent({
   const stageSize = rotated
     ? { width: rotated.width * scale, height: rotated.height * scale }
     : undefined;
+  const pannable =
+    stageSize &&
+    viewport &&
+    (Math.round(stageSize.width) > viewport.width ||
+      Math.round(stageSize.height) > viewport.height);
   const imageSize = natural
     ? { width: natural.width * scale, height: natural.height * scale }
     : undefined;
@@ -305,7 +356,14 @@ function ImageFilePreviewContent({
         <div
           aria-label={`${alt} preview`}
           className={styles.viewport}
+          data-pannable={pannable ? true : undefined}
+          data-panning={panning || undefined}
           data-testid="image-preview-viewport"
+          onLostPointerCapture={onPanPointerEnd}
+          onPointerCancel={onPanPointerEnd}
+          onPointerDown={onPanPointerDown}
+          onPointerMove={onPanPointerMove}
+          onPointerUp={onPanPointerEnd}
           ref={viewportRef}
           role="region"
           data-resized={height !== null}
