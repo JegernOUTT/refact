@@ -19,7 +19,7 @@ use crate::agentic::mode_transition::{
 use crate::agentic::mode_transition::transfer_goal_ownership;
 use crate::chat::types::{ChatSession, SessionState};
 use crate::chat::trajectories::transitioned_task_meta;
-use crate::tools::tool_handoff_to_mode::{
+use crate::agentic::mode_transition_persistence::{
     persist_transition, transition_goal, transition_report, TransitionCommitError, TransitionPin,
 };
 
@@ -31,7 +31,7 @@ struct TransitionReservation {
     abort: Arc<std::sync::atomic::AtomicBool>,
 }
 
-use crate::tools::tool_handoff_to_mode::transition_fingerprint;
+use crate::agentic::mode_transition_persistence::transition_fingerprint;
 
 impl TransitionReservation {
     async fn acquire(
@@ -96,7 +96,7 @@ use crate::custom_error::ScratchError;
 use crate::yaml_configs::customization_registry::map_legacy_mode_to_id;
 
 fn transition_source_goal(session: &crate::chat::types::ChatSession) -> Option<GoalSnapshot> {
-    crate::tools::tool_handoff_to_mode::transition_source_goal(session)
+    crate::agentic::mode_transition_persistence::transition_source_goal(session)
 }
 
 fn canonical_transition_mode(raw_mode: &str) -> String {
@@ -2597,7 +2597,7 @@ mod tests {
             ).await.is_err());
             owner_tx.send(transfer_to_concurrent_planner(race_app, race_task).await).unwrap();
         });
-        let error = crate::tools::tool_handoff_to_mode::AFTER_PLANNER_STAGED
+        let error = crate::agentic::mode_transition_persistence::AFTER_PLANNER_STAGED
             .scope(
                 std::cell::RefCell::new(Some(staged_race)),
                 PLANNER_RECONSTRUCTION.scope(

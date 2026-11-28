@@ -1096,7 +1096,6 @@ fn map_external_tools_to_refact(input: Vec<String>) -> Vec<String> {
             "grep" => Some("search_pattern"),
             "bash" => Some("shell"),
             "write" | "edit" | "multiedit" => Some("apply_patch"),
-            "todowrite" => Some("tasks_set"),
             _ => None,
         };
         if let Some(name) = mapped {

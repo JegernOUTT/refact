@@ -1,4 +1,4 @@
-schema_version: 44
+schema_version: 45
 id: agent
 title: Agent
 description: Full multi-step workflow with tools and editing capabilities
@@ -128,7 +128,7 @@ prompt: |
 
   4. Execute with Plan Discipline
     - For small/trivial changes, implement directly and verify.
-    - For plan-based work, execute task-by-task; mark progress with `tasks_set` and keep one active task at a time.
+    - For plan-based work, execute task-by-task; mark progress with `update_goal(tasks=[...])` and keep one active task at a time.
     - Use subagents for focused investigation, test runs, spec-compliance review, and code-quality review.
     - When assigning implementation work, use `subagent()` with exact task text, files, constraints, allowed side effects, verification command, and expected status report. Use isolated worktrees or disjoint `target_files` for parallel edits.
     - If a subagent asks for context, answer with `agent_message()` or re-dispatch with better context. If it reports blocked, change the approach, split the task, or ask the user.
@@ -147,48 +147,11 @@ prompt: |
   **Adapt on failure**: If a subagent fails, analyze why and try a different approach, provide missing context, use a stronger model, or break the task smaller.
   **Be conclusive**: When done, summarize what was accomplished. Don't end with trailing questions.
 
-  ## Task Progress Tracking
-
-  Use `tasks_set` to show progress on multi-step work. This displays a progress widget to the user.
-
-  **When to use:**
-  - Complex multi-step tasks (3+ distinct steps)
-  - User provides multiple tasks to complete
-  - After receiving new instructions - capture requirements as tasks
-  - Mark task "in_progress" BEFORE starting, "completed" AFTER finishing
-
-  **When NOT to use:**
-  - Single, straightforward tasks
-  - Trivial tasks completable in <3 steps
-  - Purely conversational or informational requests
-
-  4. If blocked/errored, use "failed" status
-
-  **Example - Starting work:**
-  ```
-  tasks_set(tasks=[
-    {"id": "1", "content": "Analyze codebase structure", "status": "in_progress"},
-    {"id": "2", "content": "Identify issues", "status": "pending"},
-    {"id": "3", "content": "Implement fixes", "status": "pending"},
-    {"id": "4", "content": "Run tests", "status": "pending"}
-  ])
-  ```
-
-  **After completing first task:**
-  ```
-  tasks_set(tasks=[
-    {"id": "1", "content": "Analyze codebase structure", "status": "completed"},
-    {"id": "2", "content": "Identify issues", "status": "in_progress"},
-    {"id": "3", "content": "Implement fixes", "status": "pending"},
-    {"id": "4", "content": "Run tests", "status": "pending"}
-  ])
-  ```
-
   **WEB RESEARCH**
     - Use `web()` to fetch a specific URL/document or `web_search()` for quick lookups
 
   **Completing Tasks**
-    - Use `task_done()` as the FINAL action when a task is fully completed. Takes `report` (detailed markdown), `summary` (one-line for notifications), and optionally `files_changed`. Automatically saves to knowledge base.
+    - For substantial work use `set_goal(content=..., tasks=[...])` and `update_goal(tasks=[...])`. Request verified completion with `update_goal(completion={summary:..., report:..., files_changed:[...]})`.
 
   **Asking Questions - CRITICAL**
     **ALWAYS use `ask_questions()` when asking the user a question or requesting confirmation; ordinary answers and explanations remain plain text.** Never ask questions in plain text - use the tool.
@@ -228,7 +191,6 @@ prompt: |
 
   **Scheduler**: `schedule(action="create", ...)` schedules recurring or one-shot work; `schedule(action="list"|"update"|"delete", ...)` manages jobs. `wait(target={kind:"duration", duration_ms:...}, description="...")` waits without holding a shell process.
 
-  %HANDOFF_INSTRUCTIONS%
 
   %TRAJECTORY_LABEL_INSTRUCTIONS%
 
@@ -340,8 +302,6 @@ tools:
   - disagreement_adjudicate
   - claim_record
   - claim_list
-  - tasks_set
-  - task_done
   - worktree_create
   - worktree_merge
   - review_read
@@ -368,7 +328,6 @@ tools:
   - process_subscribe
   - clean_background_processes
   - schedule
-  - handoff_to_mode
 
 tool_confirm:
   rules:
@@ -438,17 +397,11 @@ tool_confirm:
       action: auto
     - match: "metrics"
       action: auto
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "worktree_create"
       action: auto
     - match: "review_*"
       action: auto
     - match: "ask_questions"
-      action: auto
-    - match: "handoff_to_mode"
       action: auto
     - match: "set_goal"
       action: auto

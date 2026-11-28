@@ -164,8 +164,6 @@ pub const CC_TOOL_RENAMES: &[(&str, &str)] = &[
     // Orchestration
     ("subagent", "subagent"),
     // General task management
-    ("tasks_set", "set_tasks"),
-    ("task_done", "finish"),
     ("ask_questions", "ask"),
     // Buddy tools
     ("buddy_render_controls", "render_controls"),
@@ -179,8 +177,6 @@ pub const CC_TOOL_RENAMES: &[(&str, &str)] = &[
     ("buddy_say", "say"),
     // Worktree / project operations
     ("worktree_merge", "merge_worktree"),
-    // Mode transitions
-    ("handoff_to_mode", "switch_mode"),
     // Knowledge / memory
     ("create_knowledge", "save_knowledge"),
     ("search_trajectories", "hist_search"),
@@ -267,11 +263,7 @@ const CC_SYSTEM_REPLACEMENTS: &[(&str, &str)] = &[
     // Orchestration
     ("subagent",                 "subagent"),
     // Task management
-    ("tasks_set",                "set_tasks"),
-    ("task_done",                "finish"),
     ("ask_questions",            "ask"),
-    // Mode transitions
-    ("handoff_to_mode",          "switch_mode"),
     // Knowledge / memory
     ("create_knowledge",         "save_knowledge"),
     ("search_trajectories",      "hist_search"),
@@ -621,10 +613,10 @@ mod tests {
     #[test]
     fn instruction_tool_names_respect_identifier_and_path_boundaries() {
         assert_eq!(
-            sanitize_system_text("use update_textdoc, `apply_patch` and handoff_to_mode."),
-            "use patch, `apply` and switch_mode."
+            sanitize_system_text("use update_textdoc, `apply_patch` and ask_questions."),
+            "use patch, `apply` and ask."
         );
-        let unchanged = "tool_handoff_to_mode.rs my_apply_patch_helper update_textdoc_extra \
+        let unchanged = "tool_ask_questions.rs my_apply_patch_helper update_textdoc_extra \
             /tools/apply_patch tools\\apply_patch apply_patch.rs apply_patch/helper \
             préapply_patch apply_patché";
         assert_eq!(sanitize_system_text(unchanged), unchanged);
@@ -804,9 +796,7 @@ mod tests {
         );
         assert_eq!(cc_resolve_tool_name("t_undo"), "undo_textdoc");
         assert_eq!(cc_resolve_tool_name("t_apply"), "apply_patch");
-        assert_eq!(cc_resolve_tool_name("t_finish"), "task_done");
         assert_eq!(cc_resolve_tool_name("t_ask"), "ask_questions");
-        assert_eq!(cc_resolve_tool_name("t_set_tasks"), "tasks_set");
         assert_eq!(cc_resolve_tool_name("t_say"), "buddy_say");
         assert_eq!(cc_resolve_tool_name("t_merge_worktree"), "worktree_merge");
         assert_eq!(cc_resolve_tool_name("t_review"), "review");
@@ -814,6 +804,5 @@ mod tests {
         assert_eq!(cc_resolve_tool_name("t_hist_search"), "search_trajectories");
         assert_eq!(cc_resolve_tool_name("t_hist_get"), "get_trajectory_context");
         assert_eq!(cc_resolve_tool_name("t_load_skill"), "activate_skill");
-        assert_eq!(cc_resolve_tool_name("t_switch_mode"), "handoff_to_mode");
     }
 }

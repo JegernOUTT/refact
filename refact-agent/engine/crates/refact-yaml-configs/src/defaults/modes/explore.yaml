@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: explore
 title: Explore
 description: Read-only exploration for context gathering without editing
@@ -62,7 +62,6 @@ prompt: |
 
   %CD_INSTRUCTIONS%
 
-  %HANDOFF_INSTRUCTIONS%
 
   %TRAJECTORY_LABEL_INSTRUCTIONS%
 
@@ -143,7 +142,6 @@ tools:
   - agent_result
   - agent_cancel
   - ask_questions
-  - handoff_to_mode
 
   - agent_lifecycle
 tool_confirm:
@@ -167,8 +165,6 @@ tool_confirm:
     - match: "pr_blast"
       action: auto
     - match: "code_map"
-      action: auto
-    - match: "handoff_to_mode"
       action: auto
     - match: "subagent"
       action: auto

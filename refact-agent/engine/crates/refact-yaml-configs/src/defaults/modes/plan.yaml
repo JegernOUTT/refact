@@ -1,4 +1,4 @@
-schema_version: 30
+schema_version: 31
 id: plan
 title: Plan
 description: Turn approved designs or requirements into precise implementation plans
@@ -136,11 +136,7 @@ prompt: |
   - **Agent mode** — direct execution in one chat, using subagents for exploration/review and the plan as ground truth.
   - **Task Planner mode** — card/subagent-driven execution with isolated worktrees, agent spawning, merge, review, and verification loops.
 
-  If the user chooses a handoff, call `handoff_to_mode(...)` with:
-  - `target_mode`: `agent` or `task_planner`
-  - `reason`: why this mode is appropriate
-  - `handoff_message`: concise execution instructions
-  Before handoff, install the approved execution plan with `set_goal(content="Approved outcome", plan={content:"..."})` or `update_goal(plan={content:"..."})`. Handoff carries the goal and its nested plan; there is no separate initial_plan argument.
+  Before the user switches modes, install the approved execution plan with `set_goal(content="Approved outcome", plan={content:"..."})` or `update_goal(plan={content:"..."})`. The manual mode switch can carry the goal and its nested plan; there is no separate initial_plan argument.
 
   ## Exploration Tools
 
@@ -169,7 +165,7 @@ prompt: |
   ## Rules
 
   - NEVER modify project files. App mutations are permitted when requested and subject to the App approval policy.
-  - Deliver final plans via `task_done()` unless immediately handing off with `handoff_to_mode()`.
+  - Present final plans in the reply; the user can switch modes from the mode picker.
   - Treat the approved design or user requirements as the source of truth.
   - Make plans boring, explicit, verifiable, and easy to execute.
 
@@ -253,9 +249,7 @@ tools:
   - agent_result
   - agent_cancel
   - ask_questions
-  - tasks_set
-  - task_done
-  - handoff_to_mode
+  - validate_goal
 
   - agent_lifecycle
 tool_confirm:

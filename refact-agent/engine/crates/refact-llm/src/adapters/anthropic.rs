@@ -1909,10 +1909,10 @@ mod tests {
 
     #[test]
     fn claude_code_preserves_non_instruction_content() {
-        let text = "switch_mode: \"handoff_to_mode\"\ntool_handoff_to_mode.rs\napply_patch\nmcp_tool_search 💿 Refact Agent\n\n";
+        let text = "ask: \"ask_questions\"\ntool_ask_questions.rs\napply_patch\nmcp_tool_search 💿 Refact Agent\n\n";
         let messages = vec![
             ChatMessage::new("system".into(), "use update_textdoc".into()),
-            context_file_message("", "tool_handoff_to_mode.rs", text),
+            context_file_message("", "tool_ask_questions.rs", text),
             context_file_message("", "AGENTS.md", text),
             plain_text_message(text),
             event_message(

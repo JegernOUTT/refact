@@ -11,7 +11,6 @@ const ALL_CANONICAL_TOOLS: &[&str] = &[
     "search_pattern",
     "shell",
     "apply_patch",
-    "tasks_set",
     "web",
     "web_search",
 ];
@@ -32,7 +31,6 @@ pub fn map_known_tool_alias(input: &str) -> Option<&'static str> {
         "search_pattern" | "grep" | "search" | "search_files" => Some("search_pattern"),
         "shell" | "bash" | "execute_command" => Some("shell"),
         "apply_patch" | "write" | "edit" | "multiedit" | "patch" => Some("apply_patch"),
-        "tasks_set" | "todowrite" | "todo_write" => Some("tasks_set"),
         "web" | "webfetch" => Some("web"),
         "web_search" | "websearch" => Some("web_search"),
         _ => None,
@@ -180,12 +178,14 @@ mod tests {
                 "search_pattern",
                 "shell",
                 "apply_patch",
-                "tasks_set",
                 "web",
                 "web_search",
             ])
         );
-        assert_eq!(result.unknown, strings(&["unknown_tool"]));
+        assert_eq!(
+            result.unknown,
+            strings(&["todowrite", "todo_write", "unknown_tool"])
+        );
     }
 
     #[test]

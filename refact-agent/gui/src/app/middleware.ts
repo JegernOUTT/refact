@@ -23,7 +23,6 @@ import {
   resetThreadImages,
   switchToThread,
   ideToolRequired,
-  setIsWaitingForResponse,
   saveTitle,
   setBoostReasoning,
   setIncludeProjectInfo,
@@ -58,8 +57,6 @@ import {
   removeChatFromCache,
   closeThread,
   reorderOpenThreads,
-  requestSseRefresh,
-  type TaskMeta,
 } from "../features/Chat/Thread";
 import { saveLastThreadParams } from "../utils/threadStorage";
 import {
@@ -106,16 +103,9 @@ import { tasksApi } from "../services/refact/tasks";
 import {
   closeTask,
   openTask,
-  addPlannerChat,
-  setTaskActiveChat,
-  selectTaskActiveChat,
   taskSseEventReceived,
 } from "../features/Tasks/tasksSlice";
-import {
-  popBackTo,
-  push,
-  selectCurrentPage,
-} from "../features/Pages/pagesSlice";
+import { popBackTo, selectCurrentPage } from "../features/Pages/pagesSlice";
 import { cronFireReceived } from "../features/Scheduler";
 import {
   processCompletionsRecovered,
@@ -195,7 +185,6 @@ import {
   toggleDock,
   toggleDrawer,
   clearWorkspaceChatState,
-  selectFocusedWorkspaceChatId,
   selectWorkspaceContextChatIds,
   selectWorkspaceFocusedChatId,
   selectLiveEditsForChat,
@@ -1527,25 +1516,9 @@ interface AskQuestionsContent {
   questions: { id: string; type: string; text: string; options?: string[] }[];
 }
 
-interface HandoffToModeContent {
-  type: "handoff_to_mode";
-  new_chat_id: string;
-  status?: string;
-  target_mode?: string;
-  reason?: string;
-  messages_count?: number;
-  task_meta?: TaskMeta | null;
-  root_chat_id?: string | null;
-  parent_id?: string | null;
-  link_type?: string | null;
-  initial_plan_document?: string | null;
-  initial_plan_error?: string | null;
-}
-
 type ToolMessageContent =
   | TaskDoneContent
   | AskQuestionsContent
-  | HandoffToModeContent
   | { type: string };
 
 function isTaskDoneContent(
@@ -1562,17 +1535,6 @@ function isAskQuestionsContent(
     "questions" in content &&
     Array.isArray(content.questions)
   );
-}
-
-function isHandoffToModeContent(
-  content: ToolMessageContent,
-): content is HandoffToModeContent {
-  if (content.type !== "handoff_to_mode" || !("new_chat_id" in content)) {
-    return false;
-  }
-  if ("status" in content && content.status !== "completed") return false;
-  const id = content.new_chat_id;
-  return typeof id === "string" && id.length > 0;
 }
 
 let cachedPostMessage: ((message: Record<string, unknown>) => void) | null =
@@ -1668,167 +1630,6 @@ startListening({
       };
       if (announceHostDecision(payload, scope))
         postToIde(ideAskQuestions(payload));
-    }
-  },
-});
-
-const MAX_PROCESSED_HANDOFFS = 1024;
-const processedHandoffIds = new Set<string>();
-const inFlightHandoffs = new Set<string>();
-
-export function resetHandoffSets(): void {
-  processedHandoffIds.clear();
-  inFlightHandoffs.clear();
-}
-
-export function handoffSetsSize(): { processed: number; inFlight: number } {
-  return {
-    processed: processedHandoffIds.size,
-    inFlight: inFlightHandoffs.size,
-  };
-}
-
-startListening({
-  actionCreator: applyChatEvent,
-  effect: async (action, listenerApi) => {
-    const event = action.payload;
-    if (event.type !== "message_added" && event.type !== "message_updated")
-      return;
-
-    const msg = event.message;
-    if (!isToolMessage(msg) || msg.tool_failed) return;
-    if (typeof msg.content !== "string") return;
-
-    const toolCallId = msg.tool_call_id;
-    const key = `${event.chat_id}:${toolCallId}`;
-    if (processedHandoffIds.has(key) || inFlightHandoffs.has(key)) return;
-    inFlightHandoffs.add(key);
-
-    const parsed = safeParseJson(msg.content);
-    if (!parsed || typeof parsed !== "object") {
-      inFlightHandoffs.delete(key);
-      return;
-    }
-
-    const content = parsed as ToolMessageContent;
-    if (!isHandoffToModeContent(content)) {
-      inFlightHandoffs.delete(key);
-      return;
-    }
-
-    const { new_chat_id } = content;
-    const state = listenerApi.getState();
-    const currentPage = selectCurrentPage(state);
-    const isForeground =
-      currentPage?.name === "task workspace"
-        ? selectTaskActiveChat(state, currentPage.taskId)?.chatId ===
-          event.chat_id
-        : currentPage?.name === "chat" &&
-          selectFocusedWorkspaceChatId(state) === event.chat_id;
-
-    const apiKey = state.config.apiKey;
-
-    // Preserve task/browser metadata from the source thread so the new chat
-    // inherits the correct context (planner, task agent, browser session, etc.)
-    const sourceRuntime = state.chat.threads[event.chat_id];
-    const taskMeta = content.task_meta ?? sourceRuntime?.thread.task_meta;
-    const isTaskChat = Boolean(taskMeta?.task_id);
-    const worktree = sourceRuntime?.thread.worktree;
-    const targetMode = content.target_mode ?? sourceRuntime?.thread.mode;
-    const parentId = content.parent_id ?? event.chat_id;
-    const linkType = content.link_type ?? "handoff";
-    const rootChatId = content.root_chat_id ?? undefined;
-
-    listenerApi.dispatch(
-      createChatWithId({
-        id: new_chat_id,
-        openTab: isForeground,
-        activate: isForeground,
-        isTaskChat,
-        taskMeta,
-        parentId,
-        linkType,
-        rootChatId,
-        worktree,
-        mode: targetMode,
-      }),
-    );
-    // Optimistically mark as waiting so the UI shows a generating state
-    // immediately before the first SSE event arrives
-    listenerApi.dispatch(
-      setIsWaitingForResponse({ id: new_chat_id, value: true }),
-    );
-    if (isForeground) {
-      listenerApi.dispatch(requestSseRefresh({ chatId: new_chat_id }));
-
-      if (
-        (taskMeta?.role === "planner" || taskMeta?.role === "linked") &&
-        taskMeta.task_id
-      ) {
-        const taskId = taskMeta.task_id;
-        const now = new Date().toISOString();
-        const taskName =
-          state.tasksUI.list?.find((t) => t.id === taskId)?.name ?? "";
-        listenerApi.dispatch(openTask({ id: taskId, name: taskName }));
-        listenerApi.dispatch(
-          addPlannerChat({
-            taskId,
-            planner: {
-              id: new_chat_id,
-              title: "",
-              createdAt: now,
-              updatedAt: now,
-              mode: targetMode,
-            },
-          }),
-        );
-        listenerApi.dispatch(
-          setTaskActiveChat({
-            taskId,
-            activeChat: { type: "planner", chatId: new_chat_id },
-          }),
-        );
-        if (
-          currentPage?.name !== "task workspace" ||
-          currentPage.taskId !== taskId
-        ) {
-          listenerApi.dispatch(push({ name: "task workspace", taskId }));
-        }
-      } else {
-        listenerApi.dispatch(push({ name: "chat" }));
-      }
-    }
-
-    if (hasConfiguredEngineEndpoint(state)) {
-      const { regenerate } = await import("../services/refact/chatCommands");
-      try {
-        await regenerate(new_chat_id, state.config, apiKey ?? undefined);
-        if (processedHandoffIds.size >= MAX_PROCESSED_HANDOFFS) {
-          const arr = Array.from(processedHandoffIds);
-          arr
-            .slice(0, MAX_PROCESSED_HANDOFFS / 2)
-            .forEach((k) => processedHandoffIds.delete(k));
-        }
-        processedHandoffIds.add(key);
-      } catch {
-        listenerApi.dispatch(
-          setIsWaitingForResponse({ id: new_chat_id, value: false }),
-        );
-      } finally {
-        inFlightHandoffs.delete(key);
-      }
-    } else {
-      listenerApi.dispatch(
-        setIsWaitingForResponse({ id: new_chat_id, value: false }),
-      );
-      if (processedHandoffIds.size >= MAX_PROCESSED_HANDOFFS) {
-        const arr = Array.from(processedHandoffIds);
-        arr
-          .slice(0, MAX_PROCESSED_HANDOFFS / 2)
-          .forEach((k) => processedHandoffIds.delete(k));
-      }
-      processedHandoffIds.add(key);
-      inFlightHandoffs.delete(key);
     }
   },
 });

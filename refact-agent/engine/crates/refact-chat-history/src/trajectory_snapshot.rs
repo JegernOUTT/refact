@@ -211,6 +211,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship the card".to_string(),
             version: 1,
             active: true,

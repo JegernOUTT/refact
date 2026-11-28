@@ -596,6 +596,23 @@ pub struct GoalPlanHistoryEntry {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalTaskStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GoalTask {
+    pub id: String,
+    pub content: String,
+    pub status: GoalTaskStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GoalSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +621,8 @@ pub struct GoalSnapshot {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<GoalPlanSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<Vec<GoalTask>>,
     pub content: String,
     pub version: u32,
     pub active: bool,
@@ -2226,6 +2245,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "Ship the frog pond".to_string(),
             version: 2,
             active: true,

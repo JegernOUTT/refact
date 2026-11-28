@@ -19,7 +19,6 @@ fn path_contains_component(path: &Path, component: &str) -> bool {
     path.components().any(|c| c.as_os_str() == component)
 }
 
-use crate::at_commands::at_commands::AtCommandsContext;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::knowledge_index::{KnowledgeIndex, KnowledgeSearchFilters};
 use crate::file_filter::KNOWLEDGE_FOLDER_NAME;
@@ -1795,12 +1794,10 @@ pub struct EnrichmentParams {
 }
 
 pub async fn memories_add_enriched(
-    ccx: Arc<AMutex<AtCommandsContext>>,
+    gcx: Arc<GlobalContext>,
     content: &str,
     params: EnrichmentParams,
 ) -> Result<PathBuf, String> {
-    let gcx = ccx.lock().await.global_context.clone();
-
     let exact_duplicate = {
         let signature = refact_buddy_core::memory_dedup::content_signature(content);
         let idx = gcx.knowledge_index.lock().await;

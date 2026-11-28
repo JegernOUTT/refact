@@ -2204,25 +2204,13 @@ pub async fn drain_pending(
     gcx: Arc<GlobalContext>,
     session_arc: &Arc<Mutex<ChatSession>>,
 ) -> Result<bool, String> {
-    let (rebuild, handoff) = {
+    let rebuild = {
         let mut s = session_arc.lock().await;
-        if !idle(&s)
-            || s.pending_mode_handoff
-                .as_ref()
-                .is_some_and(|marker| marker.get("http_transition").is_some())
-        {
+        if !idle(&s) || s.pending_mode_handoff.is_some() {
             return Ok(false);
         }
-        (
-            s.pending_context_rebuild.take(),
-            s.pending_mode_handoff.take(),
-        )
+        s.pending_context_rebuild.take()
     };
-    if let Some(payload) = handoff {
-        crate::tools::tool_handoff_to_mode::finalize_pending_handoff(gcx, session_arc, payload)
-            .await?;
-        return Ok(true);
-    }
     if let Some(request) = rebuild {
         let trigger = request.trigger.clone();
         if let Err(error) = rebuild_session(gcx, session_arc, request, None, true).await {
@@ -3147,7 +3135,7 @@ mod tests {
                 trigger: "manual".into(),
             };
             if handoff {
-                s.pending_mode_handoff = Some(serde_json::json!({"target_mode":"agent"}));
+                s.pending_mode_handoff = Some(serde_json::json!({"http_transition":"test"}));
             } else {
                 s.pending_context_rebuild = Some(request.clone());
             }

@@ -217,6 +217,34 @@ const tasks: TodoItem[] = [
 ];
 
 describe("TaskProgressWidget", () => {
+  test("prefers the goal checklist over a successful archived task call", () => {
+    renderWidget(
+      makeRuntime({
+        goal: makeGoal({
+          tasks: [{ id: "new", content: "Goal task", status: "pending" }],
+        }),
+        messages: taskMessages(tasks),
+        expanded: true,
+      }),
+    );
+    expect(screen.getByText("Goal task")).toBeInTheDocument();
+    expect(screen.queryByText("Write fixtures")).not.toBeInTheDocument();
+  });
+
+  test("an empty goal checklist does not revive archived tasks", () => {
+    renderWidget(
+      makeRuntime({
+        goal: makeGoal({ tasks: [] }),
+        messages: taskMessages(tasks),
+        expanded: true,
+      }),
+    );
+    expect(screen.queryByText("Write fixtures")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("1 of 3 tasks completed"),
+    ).not.toBeInTheDocument();
+  });
+
   test("collapsed header shows headline and task count without goal controls", () => {
     renderWidget(
       makeRuntime({ goal: makeGoal(), messages: taskMessages(tasks) }),

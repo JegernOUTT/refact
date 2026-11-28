@@ -1265,6 +1265,9 @@ fn handle_update_goal_command(
     note: Option<String>,
     plan: Option<refact_chat_api::GoalPlanMutation>,
 ) -> Result<serde_json::Value, String> {
+    if note.is_none() && plan.is_none() {
+        return Err("provide at least one of note or plan".into());
+    }
     let messages = crate::chat::goal_role::prepare_goal_update(
         session,
         note.as_deref(),
@@ -2823,7 +2826,7 @@ async fn execute_regular_tool_calls(
         }
 
         // Determine tool-requested final state before checking abort.
-        // Some tools (ask_questions/task_done/agent_finish) set abort_flag=true as part of
+        // Some tools (ask_questions/agent_finish) set abort_flag=true as part of
         // normal operation to stop further LLM generation.
         let mut final_state = SessionState::Idle;
         let mut completion_trigger: Option<String> = None;
@@ -2846,10 +2849,6 @@ async fn execute_regular_tool_calls(
                 {
                     final_state = SessionState::WaitingUserInput
                 }
-                "task_done" | "finish" => {
-                    final_state = SessionState::Completed;
-                    completion_trigger = Some(tool_name.to_string());
-                }
                 "agent_finish" => {
                     final_state = SessionState::Completed;
                     completion_trigger = Some(tool_name.to_string());
@@ -2871,6 +2870,7 @@ async fn execute_regular_tool_calls(
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
 
+        let request_id = super::goal_completion::request_id(&tool_calls_to_execute, &tool_results);
         let mut verify_completion = false;
         {
             let mut session = session_arc.lock().await;
@@ -2897,8 +2897,19 @@ async fn execute_regular_tool_calls(
             }
         }
 
+        if let Some(id) = request_id.as_deref() {
+            session_arc.lock().await.drain_pending_deliveries();
+            let outcome = super::goal_verifier::verify_goal_before_completion_with_request(
+                app.clone(), session_arc.clone(), super::goal_completion::TRIGGER, Some(id),
+            ).await;
+            if !matches!(outcome, GoalCompletionGateOutcome::Passthrough | GoalCompletionGateOutcome::VerificationUnavailable) {
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
+                return;
+            }
+        }
+
         if verify_completion {
-            let trigger = completion_trigger.as_deref().unwrap_or("task_done");
+            let trigger = completion_trigger.as_deref().unwrap_or("agent_finish");
             match verify_goal_before_completion(app.clone(), session_arc.clone(), trigger).await {
                 GoalCompletionGateOutcome::Passthrough => {
                     let mut session = session_arc.lock().await;

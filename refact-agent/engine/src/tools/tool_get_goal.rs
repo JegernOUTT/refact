@@ -68,6 +68,9 @@ fn goal_value(
         "latest_verdict": latest.map(|attempt| &attempt.verdict),
         "gaps": latest.map(|attempt| attempt.gaps.as_slice()).unwrap_or_default(),
     });
+    if let Some(tasks) = goal.tasks {
+        value["tasks"] = json!(tasks);
+    }
     if include_history {
         if !value["plan"].is_null() {
             let legacy_base = session
@@ -102,13 +105,13 @@ fn goal_value(
             super::role_history::archived_delta_history(
                 &archive
                     .iter()
-                    .filter(|m| !goal_role::is_plan_delta(m))
+                    .filter(|m| !goal_role::is_plan_delta(m) && !goal_role::is_task_delta(m))
                     .cloned()
                     .collect::<Vec<_>>(),
                 &session
                     .messages
                     .iter()
-                    .filter(|m| !goal_role::is_plan_delta(m))
+                    .filter(|m| !goal_role::is_plan_delta(m) && !goal_role::is_task_delta(m))
                     .cloned()
                     .collect::<Vec<_>>(),
                 &message.message_id,
@@ -146,7 +149,7 @@ impl Tool for ToolGetGoal {
             },
             experimental: false,
             allow_parallel: true,
-            description: "Read the current goal installed on this chat. Returns the bounded goal projection, checkpoint provenance, status, version, delta count, budget counters, latest verifier verdict, and gaps.".to_string(),
+            description: "Read the current goal installed on this chat. Returns the bounded goal projection, checkpoint provenance, status, version, delta count, budget counters, task list, latest verifier verdict, and gaps.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

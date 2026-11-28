@@ -136,7 +136,7 @@ pub fn build_canonical_openai_tools_from_aliases(
 }
 
 pub async fn build_canonical_openai_tools(
-    gcx: Arc<GlobalContext>,
+    _gcx: Arc<GlobalContext>,
     tools: &[ToolDesc],
     mode_supports_strict: bool,
     supports_tools: bool,
@@ -148,7 +148,7 @@ pub async fn build_canonical_openai_tools(
     };
     let tool_names: Vec<String> = filtered_tools.iter().map(|t| t.name.clone()).collect();
     let alias_registry = build_registry_from_names(&tool_names);
-    let mut openai_tools: Vec<Value> = filtered_tools
+    let openai_tools: Vec<Value> = filtered_tools
         .iter()
         .map(|tool| {
             let alias = alias_registry
@@ -165,80 +165,9 @@ pub async fn build_canonical_openai_tools(
         })
         .collect();
 
-    if supports_tools {
-        enrich_handoff_schema(gcx, &mut openai_tools, &alias_registry).await;
-    }
     CanonicalOpenAiTools {
         tools: openai_tools,
         alias_registry,
-    }
-}
-
-pub(crate) async fn enrich_handoff_schema(
-    gcx: Arc<GlobalContext>,
-    openai_tools: &mut [Value],
-    alias_registry: &ToolAliasRegistry,
-) {
-    let handoff_alias = alias_registry
-        .get_alias("handoff_to_mode")
-        .unwrap_or("handoff_to_mode");
-    if let Some(idx) = openai_tools.iter().position(|t| {
-        t.get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(|n| n.as_str())
-            .map(|n| n == handoff_alias)
-            .unwrap_or(false)
-    }) {
-        if let Some(registry) =
-            crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await
-        {
-            let mut mode_lines = Vec::new();
-            let mut mode_ids = Vec::new();
-            let mut modes: Vec<_> = registry.modes.values().collect();
-            modes.sort_by(|a, b| a.id.cmp(&b.id));
-            for mode in modes {
-                if mode.specific {
-                    continue;
-                }
-                let title = if mode.title.is_empty() {
-                    mode.id.clone()
-                } else {
-                    mode.title.clone()
-                };
-                let mut desc = mode.description.clone();
-                if desc.len() > 120 {
-                    desc = format!("{}...", desc.chars().take(120).collect::<String>());
-                }
-                mode_lines.push(format!(
-                    "- {}: {}",
-                    mode.id,
-                    if desc.is_empty() { title } else { desc }
-                ));
-                mode_ids.push(mode.id.clone());
-            }
-            let mode_list = mode_lines.join("\n");
-            if let Some(func) = openai_tools[idx].get_mut("function") {
-                if let Some(desc_val) = func.get_mut("description") {
-                    let desc = desc_val.as_str().unwrap_or("");
-                    let enriched = format!("{}\n\nAvailable modes:\n{}", desc, mode_list);
-                    *desc_val = serde_json::Value::String(enriched);
-                }
-                if let Some(params) = func.get_mut("parameters") {
-                    if let Some(props) = params.get_mut("properties") {
-                        if let Some(target_mode) = props.get_mut("target_mode") {
-                            let desc = format!("Target mode ID. Available modes:\n{}", mode_list);
-                            target_mode["description"] = serde_json::Value::String(desc);
-                            target_mode["enum"] = serde_json::Value::Array(
-                                mode_ids
-                                    .into_iter()
-                                    .map(serde_json::Value::String)
-                                    .collect(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -342,6 +271,15 @@ impl Default for ChatPrepareOptions {
     }
 }
 
+pub(super) fn frozen_has_retired_tools(prefix: &FrozenRequestPrefix) -> bool {
+    prefix.tools_canonical.as_ref().and_then(Value::as_array).is_some_and(|tools| {
+        tools.iter().any(|tool| matches!(
+            tool.pointer("/function/name").and_then(Value::as_str),
+            Some("handoff_to_mode" | "tasks_set" | "task_done")
+        ))
+    })
+}
+
 fn frozen_openai_tools(prefix: Option<&FrozenRequestPrefix>) -> Option<Vec<Value>> {
     prefix
         .and_then(|prefix| prefix.tools_canonical.as_ref())
@@ -358,7 +296,9 @@ async fn select_canonical_openai_tools(
     code_mode: bool,
     execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
-    let prefix = frozen_request_prefix.filter(|prefix| prefix.code_mode == code_mode);
+    let prefix = frozen_request_prefix.filter(|prefix| {
+        prefix.code_mode == code_mode && !frozen_has_retired_tools(prefix)
+    });
     if code_mode {
         let alias_registry = build_registry_from_names(
             &execution_tools
@@ -366,16 +306,12 @@ async fn select_canonical_openai_tools(
                 .map(|tool| tool.name.clone())
                 .collect::<Vec<_>>(),
         );
-        let mut canonical = build_canonical_openai_tools_from_aliases(
+        return build_canonical_openai_tools_from_aliases(
             tools,
             alias_registry,
             mode_supports_strict,
             supports_tools,
         );
-        if supports_tools {
-            enrich_handoff_schema(gcx, &mut canonical.tools, &canonical.alias_registry).await;
-        }
-        return canonical;
     }
     if let Some(openai_tools) = frozen_openai_tools(prefix).filter(|frozen| {
         supports_tools
@@ -1400,29 +1336,6 @@ mod tests {
                 "{case}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn code_mode_enriches_handoff_schema_for_unfrozen_requests() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), "agent", None)
-            .await
-            .into_iter()
-            .map(|tool| tool.tool_description())
-            .filter(|tool| tool.name == "handoff_to_mode")
-            .collect::<Vec<_>>();
-        let canonical =
-            select_canonical_openai_tools(gcx, &tools, false, true, None, true, &tools).await;
-        let handoff = &canonical.tools[0]["function"];
-        assert!(handoff["description"]
-            .as_str()
-            .unwrap()
-            .contains("Available modes:"));
-        assert!(handoff["parameters"]["properties"]["target_mode"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|mode| mode == "agent"));
     }
 
     #[tokio::test]

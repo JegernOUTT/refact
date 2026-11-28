@@ -2093,7 +2093,7 @@ mod accepted_launch_tests {
         let seed: PreparedLaunch = bytes.decode().unwrap();
         assert!(seed.config.auto_approve_dangerous_commands);
         assert!(seed.config.tools.allows_tool("shell"));
-        assert!(!seed.config.tools.allows_tool("tasks_set"));
+        assert!(!seed.config.tools.allows_tool("update_goal"));
         let req = super::super::tests::subagent_spawn_request("narrow-parent", "src/a.rs");
         for source in [None, Some(foreign.path().to_path_buf())] {
             parent.lock().await.work_project_root = source;
@@ -2103,7 +2103,7 @@ mod accepted_launch_tests {
                 .is_err());
         }
         parent.lock().await.work_project_root = Some(root);
-        parent.lock().await.active_command.allowed_tools = vec!["cat".into(), "tasks_set".into()];
+        parent.lock().await.active_command.allowed_tools = vec!["cat".into(), "update_goal".into()];
         parent.lock().await.thread.auto_approve_dangerous_commands = false;
         drop(blocker);
         let record = tokio::time::timeout(Duration::from_secs(5), handle.completion_rx)
@@ -2118,7 +2118,7 @@ mod accepted_launch_tests {
         assert!(!dangerous);
         assert!(policy.allows_tool("cat"));
         assert!(!policy.allows_tool("shell"));
-        assert!(!policy.allows_tool("tasks_set"));
+        assert!(!policy.allows_tool("update_goal"));
         let unchanged = app
             .agents
             .accepted_launch("narrow-parent", &handle.agent_id, 1024 * 1024)
@@ -2131,7 +2131,7 @@ mod accepted_launch_tests {
         assert!(!recovered.authority_migrated);
         assert!(!recovered.config.auto_approve_dangerous_commands);
         assert!(!recovered.config.tools.allows_tool("shell"));
-        assert!(!recovered.config.tools.allows_tool("tasks_set"));
+        assert!(!recovered.config.tools.allows_tool("update_goal"));
         parent.lock().await.work_project_root = None;
         assert!(recover_run_config(&app, "narrow-parent", &handle.agent_id)
             .await

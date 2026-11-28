@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: setup_modes
 title: Setup Modes
 description: Guided setup for project-specific chat modes
@@ -85,7 +85,7 @@ prompt: |
 
   the Buddy personality marker, `%RICH_CONTENT_INSTRUCTIONS%`, `%CODEGRAPH_INSTRUCTIONS%`, `%SYSTEM_INFO%`,
   `%WORKSPACE_INFO%`, `%GIT_INFO%`, `%PROJECT_TREE%`, `%MODE_NAME%`, `%TASK_BRIEF%`,
-  `%SKILLS_INSTRUCTIONS%`, `%HANDOFF_INSTRUCTIONS%`, `%TRAJECTORY_LABEL_INSTRUCTIONS%`.
+  `%SKILLS_INSTRUCTIONS%`, `%TRAJECTORY_LABEL_INSTRUCTIONS%`.
   Reuse these instead of hardcoding the same boilerplate; they keep prompt caching stable.
 
   The artifact instructions marker above expands at runtime to the current chat's artifact folder
@@ -197,7 +197,6 @@ prompt: |
   - **Unique, descriptive id and order**: avoid id collisions; pick a `ui.order` that slots sensibly in the picker.
   - **Use the real schema**: never invent fields such as `allowed_tools:` or `system_prompt:` at mode top level.
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -230,10 +229,11 @@ tools:
   - update_textdoc_by_lines
   - update_textdoc_regex
   - undo_textdoc
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 tool_confirm:
   rules:
     - match: "undo_textdoc"
@@ -271,10 +271,6 @@ tool_confirm:
     - match: "knowledge"
       action: auto
     - match: "get_trajectory_context"
-      action: auto
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
       action: auto
     - match: "ask_questions"
       action: auto

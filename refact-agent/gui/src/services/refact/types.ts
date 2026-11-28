@@ -1,4 +1,5 @@
 import { LspChatMode } from "../../features/Chat";
+import type { TodoItem } from "../../features/Chat/Thread/types";
 import { Usage } from "./chat";
 import { MCPArgs, MCPEnvs } from "./integrations";
 
@@ -1246,6 +1247,7 @@ export type GoalSnapshot = {
   owner?: { kind: "chat" | "task"; id: string };
   revision?: number;
   plan?: GoalPlanSnapshot | null;
+  tasks?: TodoItem[];
   content: string;
   version: number;
   active: boolean;

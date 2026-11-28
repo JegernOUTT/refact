@@ -319,7 +319,9 @@ pub fn fold_role_messages(
             *index > base_index
                 && checkpoint_index.map_or(true, |checkpoint_index| *index > checkpoint_index)
                 && is_delta_kind(message, role.delta_subkind())
-                && (role != ProjectedRole::Goal || !crate::goal_role::is_plan_delta(message))
+                && (role != ProjectedRole::Goal
+                    || !(crate::goal_role::is_plan_delta(message)
+                        || crate::goal_role::is_task_delta(message)))
                 && checkpoint_provenance(message).is_none()
         })
         .map(|(index, _)| index)

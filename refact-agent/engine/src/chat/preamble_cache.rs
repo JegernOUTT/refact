@@ -150,7 +150,7 @@ mod tests {
             let mut mode = registry.modes["agent"].clone();
             mode.id = id.to_owned();
             mode.prompt =
-                format!("{prompt}\n%TRAJECTORY_LABEL_INSTRUCTIONS%\n%HANDOFF_INSTRUCTIONS%");
+                format!("{prompt}\n%TRAJECTORY_LABEL_INSTRUCTIONS%\n%CODEGRAPH_INSTRUCTIONS%");
             registry.modes.insert(mode.id.clone(), mode);
         }
         gcx.project_registry_cache
@@ -215,11 +215,11 @@ mod tests {
         )
         .await;
         assert!(writer.contains("writer-authority-v1") && writer.contains("set_trajectory_label"));
-        assert!(!writer.contains("reader-authority") && !writer.contains("handoff_to_mode"));
+        assert!(!writer.contains("reader-authority") && !writer.contains("codegraph_overview"));
         assert!(shared.contains("shared-discovery-v1"));
         let (reader, shared) =
-            assemble(&app, &hit, "reader-chat", "cache_reader", "handoff_to_mode").await;
-        assert!(reader.contains("reader-authority") && reader.contains("handoff_to_mode"));
+            assemble(&app, &hit, "reader-chat", "cache_reader", "codegraph_overview").await;
+        assert!(reader.contains("reader-authority") && reader.contains("codegraph_overview"));
         assert!(!reader.contains("writer-authority") && !reader.contains("set_trajectory_label"));
         assert!(shared.contains("shared-discovery-v1"));
 
@@ -241,10 +241,10 @@ mod tests {
             &fresh,
             "reader-chat",
             "cache_reader",
-            "handoff_to_mode",
+            "codegraph_overview",
         )
         .await;
-        assert!(reader.contains("reader-authority") && reader.contains("handoff_to_mode"));
+        assert!(reader.contains("reader-authority") && reader.contains("codegraph_overview"));
         assert!(!reader.contains("writer-authority") && !reader.contains("set_trajectory_label"));
         assert!(shared.contains("shared-discovery-v2"));
         assert!(!shared.contains("shared-discovery-v1"));

@@ -1,4 +1,4 @@
-schema_version: 28
+schema_version: 29
 id: setup_knowledge
 title: Seed Knowledge
 description: Guided seeding of durable project knowledge and memory
@@ -97,7 +97,6 @@ prompt: |
   - **No secrets**: never store credentials, tokens, or private data in knowledge.
   - **Right home**: must-follow rules -> AGENTS.md; reusable workflow -> skill; recall -> knowledge.
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -123,10 +122,11 @@ tools:
   - get_trajectory_context
   - knowledge
   - create_knowledge
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 tool_confirm:
   rules:
     - match: "codegraph_overview"
@@ -160,10 +160,6 @@ tool_confirm:
     - match: "knowledge"
       action: auto
     - match: "get_trajectory_context"
-      action: auto
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
       action: auto
     - match: "ask_questions"
       action: auto

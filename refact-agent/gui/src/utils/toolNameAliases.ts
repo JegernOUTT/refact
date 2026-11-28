@@ -28,7 +28,6 @@ const CC_TOOL_ALIASES: Partial<Record<string, string>> = {
   merge_worktree: "worktree_merge",
   ctx_probe: "compress_chat_probe",
   ctx_apply: "compress_chat_apply",
-  switch_mode: "handoff_to_mode",
   save_knowledge: "create_knowledge",
   hist_search: "search_trajectories",
   hist_get: "get_trajectory_context",

@@ -435,6 +435,7 @@ type DisplayItemSystem = {
 
 type DisplayItemPlainText = {
   type: "plain_text";
+  goalCompletion?: boolean;
   key: string;
   messageIndex: number;
   content: string;
@@ -1010,6 +1011,7 @@ function buildDisplayItemsFromIndex(
       if (isBlankText(head.content)) continue;
       items.push({
         type: "plain_text",
+        goalCompletion: head.extra?.goal_completion === true,
         key: getMessageKey(head, i),
         messageIndex: i,
         content: head.content,

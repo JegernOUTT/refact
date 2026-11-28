@@ -1,4 +1,4 @@
-schema_version: 39
+schema_version: 40
 id: review
 title: Review
 description: Investigate a change together in a chat-led annotated Review Canvas
@@ -220,8 +220,6 @@ tools:
   - disagreement_adjudicate
   - claim_record
   - claim_list
-  - tasks_set
-  - task_done
   - worktree_create
   - worktree_merge
   - ask_questions
@@ -239,7 +237,6 @@ tools:
   - process_subscribe
   - clean_background_processes
   - schedule
-  - handoff_to_mode
 
   - review_open
   - review_read
@@ -324,15 +321,9 @@ tool_confirm:
       action: auto
     - match: "metrics"
       action: auto
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "worktree_create"
       action: auto
     - match: "ask_questions"
-      action: auto
-    - match: "handoff_to_mode"
       action: auto
     - match: "set_goal"
       action: auto

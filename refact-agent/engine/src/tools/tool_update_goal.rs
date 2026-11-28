@@ -10,6 +10,7 @@ use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::chat::goal_role;
 use crate::chat::internal_roles;
 use crate::chat::types::{ChatSession, PendingDelivery, PushMode};
+use crate::tools::tool_set_goal::{goal_tasks_schema, parse_goal_tasks};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 
 pub struct ToolUpdateGoal {
@@ -28,9 +29,11 @@ impl Tool for ToolUpdateGoal {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Update the goal outcome, its execution plan, or both atomically. Provide note, plan.content to install an absent plan, or plan.note to append a plan update. Existing approved bases are not rewritten.".to_string(),
+            description: "Update the goal outcome, plan, or tasks atomically. Submit completion to request verification. Completion does not bypass the goal verifier.".to_string(),
             input_schema: json!({"type":"object", "properties": {
                 "note":{"type":"string"}, "push":PushMode::schema(),
+                "tasks": goal_tasks_schema(),
+                "completion": crate::chat::goal_completion::schema(),
                 "plan":{"oneOf":[
                     {"type":"object","properties":{"content":{"type":"string"}},"required":["content"],"additionalProperties":false},
                     {"type":"object","properties":{"note":{"type":"string"}},"required":["note"],"additionalProperties":false}
@@ -58,8 +61,13 @@ impl Tool for ToolUpdateGoal {
                     .map_err(|e| format!("argument `plan` is malformed: {e}"))
             })
             .transpose()?;
-        if note.is_none() && plan.is_none() {
-            return Err("provide at least one of note or plan".into());
+        let tasks = parse_goal_tasks(args)?;
+        let completion = crate::chat::goal_completion::parse(args.get("completion"))?;
+        if note.is_none() && plan.is_none() && tasks.is_none() && completion.is_none() {
+            return Err("provide at least one of note, plan, tasks, or completion".into());
+        }
+        if completion.is_some() && push != PushMode::Append {
+            return Err("completion must use the append delivery mode".into());
         }
         if note.as_ref().is_some_and(|n| n.trim().is_empty()) {
             return Err("argument `note` must be non-empty".into());
@@ -78,14 +86,36 @@ impl Tool for ToolUpdateGoal {
 
         crate::tasks::goal::hydrate_session_task_goal_for_mutation(gcx.clone(), &session_arc)
             .await?;
-        let (seq, result_truncation, advisory) = {
+        let (seq, result_truncation, advisory, completion) = {
             let mut session = session_arc.lock().await;
-            let messages = goal_role::prepare_goal_update(
+            let mut messages = goal_role::prepare_goal_update(
                 &session,
                 note.as_deref(),
                 plan.as_ref(),
                 "tool.update_goal",
             )?;
+            let projection = session.try_accepted_control_projection()?;
+            let base = goal_role::current_base_goal(&projection).ok_or("no goal to update")?;
+            let goal_id = base.message_id.clone();
+            if let Some(tasks) = tasks {
+                messages.push(internal_roles::goal_delta(
+                    "tool.update_goal",
+                    json!({"target": "tasks", "goal_id": goal_id, "tasks": tasks}),
+                    "",
+                ));
+            }
+            let completion = completion.map(|report| {
+                if !crate::chat::goal_verifier::should_verify_goal_on_done(&session) {
+                    return Err("completion requires an active goal");
+                }
+                let mut proposed = projection.messages.clone();
+                proposed.extend(messages.iter().cloned());
+                Ok(crate::chat::goal_completion::Request {
+                    goal_id,
+                    revision: goal_role::goal_revision_from_messages(&proposed),
+                    report,
+                })
+            }).transpose()?;
             let seq = goal_delta_count_including_queued(&session)? + usize::from(note.is_some());
             let result_truncation = messages.iter().find_map(|m| {
                 let payload = m.extra.get("event")?.get("payload")?;
@@ -97,11 +127,13 @@ impl Tool for ToolUpdateGoal {
                     }
                 })
             });
-            let mut delivery = PendingDelivery::new(messages, push, "tool.update_goal", false);
-            delivery.after_tool_call_id = Some(tool_call_id.clone());
-            session.enqueue_delivery(delivery)?;
+            if !messages.is_empty() {
+                let mut delivery = PendingDelivery::new(messages, push, "tool.update_goal", false);
+                delivery.after_tool_call_id = Some(tool_call_id.clone());
+                session.enqueue_delivery(delivery)?;
+            }
             let advisory = crate::chat::evidence::unverifiable_goal_criteria(&session, &policy);
-            (seq, result_truncation, advisory)
+            (seq, result_truncation, advisory, completion)
         };
         if let Err(error) =
             crate::tasks::goal::commit_session_task_goal(gcx.clone(), &session_arc).await
@@ -127,6 +159,11 @@ impl Tool for ToolUpdateGoal {
                     json!({"seq":plan.delta_count,"truncated":result_truncation.is_some()});
             }
         }
+        let mut extra = serde_json::Map::new();
+        if let Some(completion) = completion {
+            result["completion"] = json!("verification_requested");
+            extra.insert(crate::chat::goal_completion::REQUEST_KEY.into(), json!(completion));
+        }
         let mut result = result.to_string();
         if !advisory.is_empty() {
             result.push_str(&format!("\n\nAdvisory:\n- {}", advisory.join("\n- ")));
@@ -138,6 +175,7 @@ impl Tool for ToolUpdateGoal {
                 role: "tool".to_string(),
                 content: ChatContent::SimpleText(result),
                 tool_call_id: tool_call_id.clone(),
+                extra,
                 ..Default::default()
             })],
         ))
@@ -389,7 +427,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err, "provide at least one of note or plan");
+        assert_eq!(err, "provide at least one of note, plan, tasks, or completion");
     }
 
     #[tokio::test]

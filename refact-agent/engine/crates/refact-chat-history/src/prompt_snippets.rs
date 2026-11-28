@@ -59,7 +59,7 @@ pub const AGENT_EXECUTION_INSTRUCTIONS: &str = r#"3. Plan or Execute a Plan
 
 4. Execute with Plan Discipline
   - For small/trivial changes, implement directly and verify.
-  - For plan-based work, execute task-by-task; mark progress with `tasks_set` and keep one active task at a time.
+  - For plan-based work, execute task-by-task; mark progress with `update_goal(tasks=[...])` where goal tools are available and keep one active task at a time.
   - Use subagents for focused investigation, test runs, spec-compliance review, and code-quality review.
   - When delegating implementation work, provide exact task text, files, constraints, allowed side effects, verification command, and expected status report. Never dispatch multiple editing subagents against overlapping files.
   - If a subagent asks for context, answer or re-dispatch with better context. If it reports blocked, change the approach, split the task, or ask the user.
@@ -82,10 +82,6 @@ pub const RICH_CONTENT_INSTRUCTIONS: &str = r#"The chat window renders rich visu
 - ` ```html ` — the user sees a live interactive preview in a sandboxed iframe (HTML + CSS + JS). You can load CDN libraries via <script src="https://cdn.jsdelivr.net/npm/..."> for charts (Chart.js, D3), 3D (Three.js), or any web framework.
 
 Prefer these over plain text descriptions when visual representation would be clearer: architecture diagrams, flowcharts, data visualizations, interactive demos, UI prototypes."#;
-
-pub const HANDOFF_ONLY_INSTRUCTIONS: &str = r#"## Chat Management Tools
-
-**handoff_to_mode(target_mode, reason, ...)** — Transition to a different mode when the workflow changes (e.g., brainstorming/design, implementation planning, task-board execution, explore-only, or quick Q&A). When handing a complete plan to Task Planner, pass the full plan in `initial_plan`."#;
 
 pub const ARTIFACTS_INSTRUCTIONS_FULL: &str = r#"## Artifacts for the user
 

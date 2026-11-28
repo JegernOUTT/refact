@@ -249,6 +249,7 @@ fn synthesized_goal_content(messages: &[ChatMessage], base: &ChatMessage) -> Str
         .filter(|message| {
             event_subkind(message) == Some("goal_delta")
                 && !crate::chat::goal_role::is_plan_delta(message)
+                && !crate::chat::goal_role::is_task_delta(message)
         })
         .map(|message| message.content.content_text_only())
         .collect::<Vec<_>>();
@@ -264,6 +265,7 @@ fn goal_events_from_messages(messages: &[ChatMessage]) -> Vec<GoalEvent> {
         .iter()
         .filter_map(|message| {
             if crate::chat::goal_role::is_plan_delta(message)
+                || crate::chat::goal_role::is_task_delta(message)
                 || checkpoint_provenance(message).is_some()
                 || message
                     .extra
@@ -399,6 +401,7 @@ pub(crate) fn goal_snapshot_from_messages(
             crate::runtime_settings::plan_projection_limits(),
             false,
         ),
+        tasks: crate::chat::goal_role::current_goal_tasks(messages),
         content: synthesized_goal_content(messages, base),
         version,
         active,
@@ -2945,6 +2948,9 @@ impl ChatSession {
         if message.message_id.is_empty() {
             message.message_id = Uuid::new_v4().to_string();
         }
+        let affects_goal_tasks = crate::chat::goal_role::is_task_delta(&message)
+            || (message.role == GOAL_ROLE
+                && message.extra.get("goal").and_then(|goal| goal.get("tasks")).is_some());
         let affects_goal = message_affects_goal_projection(&message);
         if affects_goal {
             if let Some(controls) = &mut self.task_goal_messages {
@@ -2971,6 +2977,10 @@ impl ChatSession {
         });
         self.increment_version();
         self.touch();
+        if affects_goal_tasks {
+            let snapshot = self.snapshot();
+            self.emit(snapshot);
+        }
     }
 
     pub fn queue_post_tool_side_effect(&mut self, message: ChatMessage) {
@@ -7597,6 +7607,7 @@ mod tests {
                 owner: None,
                 revision: 0,
                 plan: None,
+                tasks: None,
                 content: "ship it".to_string(),
                 version: 1,
                 active: true,
@@ -8636,6 +8647,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "persisted content".to_string(),
             version: 1,
             active: true,

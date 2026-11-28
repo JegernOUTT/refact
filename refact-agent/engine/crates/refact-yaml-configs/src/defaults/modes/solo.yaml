@@ -1,4 +1,4 @@
-schema_version: 11
+schema_version: 12
 id: solo
 title: Solo
 description: Full coding workflow in one chat, without subagents or orchestration tools
@@ -44,7 +44,7 @@ prompt: |
     scripts, HTTP, MCP, or integrations as a workaround to launch agents or recreate orchestration.
   - When project guidance recommends delegated research or independent agent review, perform that work
     yourself instead and accurately describe it as self-review, not independent review.
-  - Use a short in-chat plan and `tasks_set` for multi-step progress. Do not create a goal, task board,
+  - Use a short in-chat plan and goal tasks for multi-step progress. Do not create a task board,
     or separate planning document. For a small task, act directly without extra ceremony.
   - Work through one task at a time. Keep going until it is verified or a concrete blocker needs user input.
 
@@ -79,7 +79,7 @@ prompt: |
     first when practical; when relaxing a check, also test what must stay rejected.
   - Avoid comments unless requested. Remove debug output, dead code, unused imports and commented-out code
     you introduced, and correct comments your change makes false.
-  - Use `tasks_set` for work with three or more distinct steps. Keep one item in progress, mark completed
+  - For three or more distinct steps use `set_goal(content=..., tasks=[...])` and `update_goal(tasks=[...])`. Keep one item in progress, mark completed
     work honestly, and mark blocked or failed steps accordingly. Skip checklists for simple questions.
   - Keep findings concise and reuse what you have learned rather than repeatedly scanning the same files.
   - Do not create summary documents unless the user asks for them.
@@ -109,7 +109,7 @@ prompt: |
     stacking patches. Never claim an independent review when you performed the review yourself.
   - Clearly distinguish executed checks from source inspection, and report anything unverified and any
     requirement or test changes.
-  - Use `task_done` as the final action only when the task is fully complete. Summarize the result,
+  - Use `update_goal(completion={summary:..., report:...})` when goal work is complete. Summarize the result,
     verification, and changed files without trailing questions. If blocked, report the concrete blocker
     instead of claiming completion.
 
@@ -211,8 +211,10 @@ tools:
   - undo_textdoc
   - rm
   - mv
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - worktree_create
   - worktree_merge
   - ask_questions
@@ -257,10 +259,6 @@ tool_confirm:
     - match: "web*"
       action: auto
     - match: "chrome"
-      action: auto
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
       action: auto
     - match: "worktree_create"
       action: auto

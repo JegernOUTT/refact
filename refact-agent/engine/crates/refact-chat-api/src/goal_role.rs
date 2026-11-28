@@ -95,6 +95,7 @@ pub fn goal_delta_events<S: GoalRoleSession + ?Sized>(session: &S) -> Vec<&ChatM
                     .and_then(|subkind| subkind.as_str())
                     == Some("goal_delta")
                 && !is_plan_delta(message)
+                && !is_task_delta(message)
         })
         .collect()
 }
@@ -237,6 +238,28 @@ pub fn is_plan_delta(message: &ChatMessage) -> bool {
         .and_then(|v| v.get("target"))
         .and_then(|v| v.as_str())
         == Some("plan")
+}
+
+pub fn is_task_delta(message: &ChatMessage) -> bool {
+    message.role == EVENT_ROLE
+        && message.extra.get("event").is_some_and(|event| {
+            event["subkind"] == "goal_delta" && event["payload"]["target"] == "tasks"
+        })
+}
+
+pub fn current_goal_tasks(messages: &[ChatMessage]) -> Option<Vec<crate::GoalTask>> {
+    let view = MessageGoals(messages);
+    let base = current_base_goal(&view)?;
+    let index = messages.iter().position(|message| std::ptr::eq(message, base))?;
+    let value = messages[index + 1..]
+        .iter()
+        .rev()
+        .filter(|message| is_task_delta(message))
+        .map(|message| &message.extra["event"]["payload"])
+        .find(|payload| payload["goal_id"].as_str() == Some(base.message_id.as_str()))
+        .and_then(|payload| payload.get("tasks"))
+        .or_else(|| base.extra.get("goal")?.get("tasks"))?;
+    serde_json::from_value(value.clone()).ok()
 }
 
 struct MessageGoals<'a>(&'a [ChatMessage]);

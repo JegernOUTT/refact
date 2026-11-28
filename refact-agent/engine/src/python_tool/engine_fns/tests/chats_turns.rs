@@ -105,6 +105,7 @@ async fn regenerate_is_risky_for_a_chat_that_runs_tools_without_asking_and_refus
     let (_dir, app, _) = fixture().await;
     install(&app).await;
     other(&app, "zone-rg-auto", |s| {
+        s.thread.mode = "agent".into();
         hold_queue(s);
         s.thread.auto_approve_dangerous_commands = true;
     })
@@ -771,21 +772,20 @@ async fn goal_control_of_a_working_chat_and_of_a_saved_chat_is_applied() {
     assert_eq!(out[2]["opened"], true, "{out}");
 }
 
-/// T11: the A5 risk test reads the tools that chat has: an automatic handoff_to_mode makes a
-/// turn start risky, an approval flag without a tool it approves does not.
+/// T11: the A5 risk test reads the tools that chat has, not just its approval flags.
 #[tokio::test]
 async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
-    other(&app, "zone-rk-handoff", hold_queue).await;
+    other(&app, "zone-rk-explore", hold_queue).await;
     let card = deny(
         &app,
-        "await engine('chats.regenerate', chat_id='zone-rk-handoff')",
+        "await engine('chats.regenerate', chat_id='zone-rk-explore')",
     )
     .await
     .engine
     .unwrap();
-    assert_eq!(card.class, Class::Risky, "explore hands off without asking");
+    assert_eq!(card.class, Class::Change, "explore cannot change modes on its own");
     other(&app, "zone-rk-flag", |s| {
         hold_queue(s);
         s.thread.mode = "ask".into();

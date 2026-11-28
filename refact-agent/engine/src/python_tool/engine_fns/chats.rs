@@ -3992,8 +3992,8 @@ async fn turn_card(
 
 /// Whether a chat with these settings runs a tool that changes something without asking (A5),
 /// judged on its effective tool catalog: an approval flag counts only when a tool it approves is
-/// there, an `auto` rule only for a tool that changes something, `handoff_to_mode` always (it is
-/// approved automatically), and an external tool counts as one that changes something. A mode
+/// there, an `auto` rule only for a tool that changes something, and an external tool counts as
+/// one that changes something. A mode
 /// that cannot be read counts.
 async fn acts_unasked(ctx: &EngineCtx, thread: &crate::chat::types::ThreadParams) -> bool {
     use crate::yaml_configs::customization_registry::{
@@ -4020,9 +4020,6 @@ async fn acts_unasked(ctx: &EngineCtx, thread: &crate::chat::types::ThreadParams
         let rule = match_tool_confirm_action(&mode.tool_confirm.rules, name);
         if rule.as_deref() == Some("deny") {
             return false;
-        }
-        if name == "handoff_to_mode" {
-            return true;
         }
         let changes = crate::chat::tools::is_file_mutation_tool(name)
             || matches!(name, "shell" | "process_start")

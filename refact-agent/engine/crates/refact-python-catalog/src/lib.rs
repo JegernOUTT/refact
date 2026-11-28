@@ -8,13 +8,10 @@ pub const PYTHON_TOOL_NAME: &str = "python";
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "python",
     "ask_questions",
-    "task_done",
-    "handoff_to_mode",
     "set_goal",
     "update_goal",
     "get_goal",
     "validate_goal",
-    "tasks_set",
     "tool_job",
     "wait",
     "worktree_create",
@@ -22,7 +19,6 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "review_open",
     "mcp_tool_search",
     "mcp_call",
-    "finish",
     "agent_finish",
 ];
 const CONSTANTS: &[&str] = &[

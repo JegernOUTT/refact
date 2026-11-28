@@ -1146,7 +1146,7 @@ fn synthesized_goal_content(messages: &[ChatMessage], base: &ChatMessage) -> Str
     let base = base.content.content_text_only();
     let notes = messages
         .iter()
-        .filter(|message| is_goal_delta_event(message))
+        .filter(|message| is_goal_delta_event(message) && !refact_chat_api::goal_role::is_task_delta(message))
         .map(|message| message.content.content_text_only())
         .collect::<Vec<_>>();
     if notes.is_empty() {
@@ -1201,6 +1201,7 @@ fn goal_snapshot_for_transfer(
         owner: existing.and_then(|goal| goal.owner.clone()),
         revision: existing.map(|goal| goal.revision).unwrap_or(0),
         plan: refact_chat_api::goal_role::current_goal_plan(messages, Default::default(), false),
+        tasks: refact_chat_api::goal_role::current_goal_tasks(messages),
         content: synthesized_goal_content(messages, base),
         version,
         active,
@@ -1255,6 +1256,9 @@ fn set_goal_message_metadata(
     meta.insert("progress".to_string(), serde_json::json!(goal.progress));
     meta.insert("attempts".to_string(), serde_json::json!(goal.attempts));
     meta.insert("events".to_string(), serde_json::json!(goal.events));
+    if let Some(tasks) = &goal.tasks {
+        meta.insert("tasks".to_string(), serde_json::json!(tasks));
+    }
     meta.insert(
         "transferred_from".to_string(),
         serde_json::json!(goal.transferred_from),

@@ -189,6 +189,7 @@ async fn send_delivers_with_run_records_and_is_risky_for_autonomous_chats() {
     let (dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-send", |s| {
+        s.thread.mode = "agent".into();
         s.thread.auto_approve_editing_tools = true
     })
     .await;

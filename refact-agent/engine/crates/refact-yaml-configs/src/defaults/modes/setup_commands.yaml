@@ -1,4 +1,4 @@
-schema_version: 30
+schema_version: 31
 id: setup_commands
 title: Setup Commands
 description: Create project-specific slash commands, toolbox prompts, and cmdline/service configs
@@ -144,7 +144,6 @@ prompt: |
   - **Descriptive names**: `cmdline_test_changed_files` is better than `cmdline_tc`
   - **Secret hygiene**: use `$VARIABLE` placeholders, never hardcode tokens or passwords
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -190,10 +189,11 @@ tools:
   - agent_message
   - agent_mailbox
   - agent_peer_grant
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 
   - agent_list
   - agent_status
@@ -248,10 +248,6 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "ask_questions"
       action: auto
     - match: "shell"

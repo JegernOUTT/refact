@@ -5700,7 +5700,7 @@ async fn prepare_normal_snapshot_event(
     };
     let metrics = metrics.unwrap_or_default();
     let (total_lines_added, total_lines_removed) = metrics.line_changes;
-    let (tasks_total, tasks_done, tasks_failed) = metrics.task_progress;
+    let (tasks_total, tasks_done, tasks_failed) = goal_task_progress(snapshot.goal.as_ref()).unwrap_or(metrics.task_progress);
     let token_totals = metrics.token_totals;
     TrajectoryEvent {
         event_type: "updated".to_string(),
@@ -9021,6 +9021,19 @@ fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMe
     metrics
 }
 
+fn goal_task_progress(goal: Option<&GoalSnapshot>) -> Option<(i32, i32, i32)> {
+    let tasks = goal?.tasks.as_ref()?;
+    Some((tasks.len() as i32,
+        tasks.iter().filter(|task| task.status == refact_chat_api::GoalTaskStatus::Completed).count() as i32,
+        tasks.iter().filter(|task| task.status == refact_chat_api::GoalTaskStatus::Failed).count() as i32,
+    ))
+}
+
+fn goal_task_progress_from_data(goal: Option<&serde_json::Value>) -> Option<(i32, i32, i32)> {
+    let goal = serde_json::from_value::<GoalSnapshot>(goal?.clone()).ok()?;
+    goal_task_progress(Some(&goal))
+}
+
 fn task_progress_from_tasks_set_arguments(arguments: &str) -> Option<(i32, i32, i32)> {
     let args = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
     let tasks = args.get("tasks")?.as_array()?;
@@ -9175,7 +9188,7 @@ fn trajectory_data_to_meta(data: &TrajectoryData) -> TrajectoryMeta {
     let (total_lines_added, total_lines_removed) =
         calculate_line_changes_from_messages(&data.messages);
     let (tasks_total, tasks_done, tasks_failed) =
-        calculate_task_progress_from_messages(&data.messages);
+        goal_task_progress_from_data(data.extra.get("goal")).unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
     let token_totals = calculate_token_totals_from_messages(&data.messages);
 
     TrajectoryMeta {
@@ -9271,7 +9284,7 @@ fn loaded_trajectory_to_meta(loaded: &LoadedTrajectory, task_roots: &[PathBuf]) 
         task_context_from_task_meta(loaded.thread.task_meta.as_ref());
     let metrics = scan_trajectory_metrics(&loaded.messages);
     let (total_lines_added, total_lines_removed) = metrics.line_changes;
-    let (tasks_total, tasks_done, tasks_failed) = metrics.task_progress;
+    let (tasks_total, tasks_done, tasks_failed) = goal_task_progress(loaded.goal.as_ref()).unwrap_or(metrics.task_progress);
     let token_totals = metrics.token_totals;
 
     let mut meta = TrajectoryMeta {
@@ -10297,7 +10310,7 @@ pub async fn handle_v1_trajectories_save(
     let (total_lines_added, total_lines_removed) =
         calculate_line_changes_from_messages(&data.messages);
     let (tasks_total, tasks_done, tasks_failed) =
-        calculate_task_progress_from_messages(&data.messages);
+        goal_task_progress_from_data(data.extra.get("goal")).unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
     let token_totals = calculate_token_totals_from_messages(&data.messages);
     let (task_id, task_role, agent_id, card_id) = data
         .extra
@@ -19635,6 +19648,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship legacy".to_string(),
             version: 1,
             active: true,
@@ -19667,6 +19681,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship it".to_string(),
             version: 1,
             active: true,
@@ -19692,6 +19707,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship it".to_string(),
             version: 1,
             active: false,
@@ -19720,6 +19736,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship it".to_string(),
             version: 1,
             active: true,
@@ -19752,6 +19769,7 @@ mod tests {
             owner: None,
             revision: 0,
             plan: None,
+            tasks: None,
             content: "ship explicit".to_string(),
             version: 1,
             active: true,

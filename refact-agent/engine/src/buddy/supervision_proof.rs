@@ -1233,6 +1233,7 @@ pub(crate) mod tests {
             owner: None,
             revision: 1,
             plan: None,
+            tasks: None,
             version: 2,
             active: false,
             status: GoalStatus::Completed,

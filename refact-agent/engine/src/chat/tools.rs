@@ -4153,8 +4153,8 @@ pub async fn process_tool_calls_once(
         return ToolStepOutcome::Paused;
     }
 
-    // Determine tool-requested final state before checking abort, since ask_questions,
-    // task_done, and agent_finish set abort_flag=true as part of their normal operation to prevent
+    // Determine tool-requested final state before checking abort, since ask_questions
+    // and agent_finish set abort_flag=true as part of their normal operation to prevent
     // further LLM generation — but they still need their state transition applied.
     // Only apply stop state if the tool actually succeeded (tool_failed != Some(true)), otherwise
     // let the loop continue so the LLM can see the error and retry with correct arguments.
@@ -4183,15 +4183,10 @@ pub async fn process_tool_calls_once(
                 {
                     final_state = SessionState::WaitingUserInput
                 }
-                "task_done" | "finish" => {
-                    final_state = SessionState::Completed;
-                    completion_trigger = Some(tool_name.to_string());
-                }
                 "agent_finish" => {
                     final_state = SessionState::Completed;
                     completion_trigger = Some(tool_name.to_string());
                 }
-                "handoff_to_mode" => final_state = SessionState::Completed,
                 _ => {}
             }
         }
@@ -4222,6 +4217,7 @@ pub async fn process_tool_calls_once(
         entered.notify_one();
         release.notified().await;
     }
+    let request_id = super::goal_completion::request_id(&tools_to_execute, &tool_results);
     let mut verify_completion = false;
     {
         let mut session = session_arc.lock().await;
@@ -4263,8 +4259,19 @@ pub async fn process_tool_calls_once(
     }
     session_merge_span.finish_tool(PerfOutcome::Success, 1, tools_to_execute.len() as u64, None);
 
+    if let Some(id) = request_id.as_deref() {
+        session_arc.lock().await.drain_pending_deliveries();
+        let outcome = super::goal_verifier::verify_goal_before_completion_with_request(
+            app.clone(), session_arc.clone(), super::goal_completion::TRIGGER, Some(id),
+        ).await;
+        if !matches!(outcome, GoalCompletionGateOutcome::Passthrough | GoalCompletionGateOutcome::VerificationUnavailable) {
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
+            return ToolStepOutcome::Stop;
+        }
+    }
+
     if verify_completion {
-        let trigger = completion_trigger.as_deref().unwrap_or("task_done");
+        let trigger = completion_trigger.as_deref().unwrap_or("agent_finish");
         match verify_goal_before_completion(app.clone(), session_arc.clone(), trigger).await {
             GoalCompletionGateOutcome::Passthrough => {
                 let mut session = session_arc.lock().await;
@@ -4382,9 +4389,6 @@ pub(crate) fn compute_final_action(
     }
     if tool_name == "manage_mcp" && *tool_result == MatchConfirmDenyResult::CONFIRMATION {
         return "ask";
-    }
-    if tool_name == "handoff_to_mode" {
-        return "auto";
     }
     match mode_action {
         Some("deny") => "deny",
@@ -5114,12 +5118,10 @@ fn tool_url_scrubbing_preserves_json_keys_and_metadata() {
 /// goes through owned admission; an unknown authority scope is an explicit error.
 fn tool_job_foreground_reason(name: &str) -> Option<&'static str> {
     match name {
-        "ask_questions" | "task_done" | "handoff_to_mode" => Some("interactive_turn_control"),
+        "ask_questions" => Some("interactive_turn_control"),
         "wait" | "tool_job" => Some("interruptible_job_control"),
         "shell" | "shell_service" | "process_start" => Some("shell_privacy_confirmation"),
-        "set_goal" | "update_goal" | "get_goal" | "validate_goal" | "tasks_set" => {
-            Some("goal_control")
-        }
+        "set_goal" | "update_goal" | "get_goal" | "validate_goal" => Some("goal_control"),
         "pause" | "resume" | "agent_cancel" | "agent_lifecycle" | "agent_approval"
         | "agent_peer_grant" | "team_role_grant" => Some("authority_writer"),
         "worktree_create"

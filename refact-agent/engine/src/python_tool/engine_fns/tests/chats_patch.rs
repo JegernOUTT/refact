@@ -813,6 +813,7 @@ async fn short_forms_plan_a_saved_chat_without_opening_it() {
     save(
         &app,
         &build("zone-sa", |s| {
+            s.thread.mode = "agent".into();
             s.thread.auto_approve_dangerous_commands = true
         }),
     )

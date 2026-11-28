@@ -1,5 +1,4 @@
 pub(crate) const SUBAGENT_FORCE_TOOLS: &[&str] = &[
-    "tasks_set",
     "progress_report",
     "agents_overview",
     "agent_message",
@@ -341,7 +340,7 @@ mod tests {
                         "agent",
                         Some("model"),
                         "denied",
-                        "t_set_tasks",
+                        "t_update_goal",
                         serde_json::json!({"tasks":[]}).as_object().unwrap().clone(),
                     )
                     .await;

@@ -18,14 +18,13 @@ use crate::knowledge_index::format_related_memories_section;
 use refact_core::string_utils::redact_sensitive;
 
 fn spawn_memory_enrichment_task(
-    ccx: Arc<AMutex<AtCommandsContext>>,
     gcx: Arc<GlobalContext>,
     content: String,
     params: EnrichmentParams,
 ) {
     tokio::spawn(async move {
         tokio::select! {
-            outcome = memories_add_enriched(ccx, &content, params) => match outcome {
+            outcome = memories_add_enriched(gcx.clone(), &content, params) => match outcome {
                 Ok(knowledge_path) => {
                     info!(
                         "save_knowledge: knowledge saved to {}",
@@ -133,7 +132,7 @@ impl Tool for ToolCreateKnowledge {
             format_related_memories_section(&cards, &memory_reader)
         };
 
-        spawn_memory_enrichment_task(ccx.clone(), gcx, content, enrichment_params);
+        spawn_memory_enrichment_task(gcx, content, enrichment_params);
 
         let result_msg = format!(
             "Knowledge entry queued. Metadata enrichment and indexing run in the background, and a \

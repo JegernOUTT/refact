@@ -1,4 +1,4 @@
-schema_version: 30
+schema_version: 31
 id: setup_skills
 title: Setup Skills
 description: Guided setup for project-specific skills
@@ -174,7 +174,6 @@ prompt: |
   - **Hidden knowledge is allowed**: consider `user-invocable: false` for background-only skills
   - **Never overwrite existing skills without explicit confirmation**
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -220,10 +219,11 @@ tools:
   - agent_message
   - agent_mailbox
   - agent_peer_grant
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 
   - agent_list
   - agent_status
@@ -278,10 +278,6 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "ask_questions"
       action: auto
     - match: "shell"

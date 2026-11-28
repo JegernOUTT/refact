@@ -170,6 +170,15 @@ pub async fn verify_goal_before_completion(
     session_arc: Arc<AMutex<ChatSession>>,
     trigger: &str,
 ) -> GoalCompletionGateOutcome {
+    verify_goal_before_completion_with_request(app, session_arc, trigger, None).await
+}
+
+pub(crate) async fn verify_goal_before_completion_with_request(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    trigger: &str,
+    request_id: Option<&str>,
+) -> GoalCompletionGateOutcome {
     match crate::tasks::goal::hydrate_session_task_goal_for_pursuit(app.gcx.clone(), &session_arc)
         .await
     {
@@ -186,6 +195,9 @@ pub async fn verify_goal_before_completion(
     }
     let (begin, fork) = {
         let mut session = session_arc.lock().await;
+        if request_id.is_some_and(|id| super::goal_completion::current_request(&session, id).is_none()) {
+            return GoalCompletionGateOutcome::Passthrough;
+        }
         let now_ms = epoch_ms_now();
         if session
             .goal_verification_blocked_until_ms
@@ -252,7 +264,7 @@ pub async fn verify_goal_before_completion(
         reply,
         fork,
         PushMode::Append,
-        None,
+        request_id,
     )
     .await;
     if outcome == GoalVerificationApplyOutcome::Waiting {
@@ -1517,22 +1529,53 @@ pub async fn apply_goal_verdict_for_chat(
             return GoalVerificationApplyOutcome::Superseded;
         }
     }
-    let outcome = {
+    let (outcome, completion) = {
         let mut session = session_arc.lock().await;
-        apply_goal_verdict_guarded_with_delivery(
+        let completion = if trigger == super::goal_completion::TRIGGER {
+            match tool_call_id.and_then(|id| super::goal_completion::current_request(&session, id)) {
+                Some(request) => Some(request.report),
+                None => {
+                    crate::buddy::supervision_proof::discard_pending(&session.chat_id, &reply.verifier_reply);
+                    if session.goal_status == Some(GoalStatus::Verifying) {
+                        session.goal_set_status(GoalStatus::Active);
+                    }
+                    return GoalVerificationApplyOutcome::Superseded;
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = apply_goal_verdict_guarded_with_delivery(
             &mut session,
             trigger,
             reply,
             fork,
             push,
             tool_call_id,
-        )
+        );
+        (outcome, completion)
     };
     if crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), session_arc)
         .await
         .is_err()
     {
         return GoalVerificationApplyOutcome::Superseded;
+    }
+    if let (GoalVerificationApplyOutcome::Finalized, Some(report), Some(call_id)) = (outcome, completion, tool_call_id) {
+        let root_id = {
+            let mut session = session_arc.lock().await;
+            session.add_message(report.message());
+            session.thread.root_chat_id.clone().or_else(|| Some(chat_id.clone()))
+        };
+        super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        let gcx = app.gcx.clone();
+        let call_id = call_id.to_string();
+        tokio::select! {
+            _ = report.publish(gcx.clone(), chat_id, root_id, call_id) => {},
+            _ = crate::background_tasks::wait_for_shutdown(gcx) => {
+                tracing::warn!("Verified goal report publication interrupted by shutdown");
+            },
+        }
     }
     outcome
 }
@@ -1789,6 +1832,41 @@ mod tests {
                 "{case}"
             );
             assert!(readiness_allowed_tool_result(&session, "unrelated-nonce").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_request_only_emits_report_for_current_met_verdict() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        for (verdict, stale, expected) in [
+            (GoalVerdict::Unmet(vec!["missing evidence".into()]), false, false),
+            (GoalVerdict::Met, true, false),
+            (GoalVerdict::Met, false, true),
+        ] {
+            let mut session = session_with_goal();
+            let goal_id = super::super::goal_role::current_base_goal(&session).unwrap().message_id;
+            let revision = super::super::goal_role::goal_revision(&session);
+            let mut result = ChatMessage::new("tool".into(), "verification_requested".into());
+            result.tool_call_id = "complete".into();
+            result.extra.insert(super::super::goal_completion::REQUEST_KEY.into(), json!({
+                "goal_id": goal_id, "revision":revision,
+                "report":{"summary":"Done", "report":"Verified work"},
+            }));
+            session.add_message(result);
+            session.goal_set_status(GoalStatus::Verifying);
+            let fork = GoalVerificationFork::capture(&session);
+            if stale {
+                session.add_message(ChatMessage::new("user".into(), "Stop and reconsider".into()));
+            }
+            let session = Arc::new(AMutex::new(session));
+            let outcome = apply_goal_verdict_for_chat(
+                &app, &session, super::super::goal_completion::TRIGGER,
+                GoalVerifierReply {verdict, verifier_reply: "evaluation".into(), tokens:0, criteria_verdicts:vec![]},
+                fork, PushMode::Append, Some("complete"),
+            ).await;
+            assert_eq!(outcome == GoalVerificationApplyOutcome::Finalized, expected);
+            let session = session.lock().await;
+            assert_eq!(session.messages.iter().filter(|message| message.extra.get("goal_completion").and_then(serde_json::Value::as_bool) == Some(true)).count(), usize::from(expected));
         }
     }
 

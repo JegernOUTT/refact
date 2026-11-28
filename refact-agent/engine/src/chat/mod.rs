@@ -52,6 +52,7 @@ pub(crate) mod evidence_cache;
 pub(crate) mod evidence_revision;
 #[cfg(test)]
 mod goal_checkpoint_snapshot_tests;
+pub(crate) mod goal_completion;
 pub mod goal_monitor;
 pub mod goal_role;
 pub mod goal_verifier;

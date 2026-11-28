@@ -1415,7 +1415,7 @@ fn build_subagent_prompt(
         handoff_limits,
     ));
     prompt.push_str("\n\n");
-    prompt.push_str("# Rules\n- Complete the task and expected result as stated; an installed plan and goal are ground truth. Report what you could not meet instead of narrowing or reinterpreting it.\n- Check `agents_overview` before touching files that peers target; surface conflict markers and overlapping work instead of overwriting another agent's changes.\n- You may run tests, builds and linters when your tools allow it.\n- Publish meaningful progress with `tasks_set` and `progress_report`.\n- Sibling digest notices arrive automatically. Ask the parent precise questions with `agent_message(to=\"parent\", text=\"...\", expects_reply=true)` and watch for `[message from parent/user]` notices.\n");
+    prompt.push_str("# Rules\n- Complete the task and expected result as stated; an installed plan and goal are ground truth. Report what you could not meet instead of narrowing or reinterpreting it.\n- Check `agents_overview` before touching files that peers target; surface conflict markers and overlapping work instead of overwriting another agent's changes.\n- You may run tests, builds and linters when your tools allow it.\n- Publish meaningful progress with `progress_report`.\n- Sibling digest notices arrive automatically. Ask the parent precise questions with `agent_message(to=\"parent\", text=\"...\", expects_reply=true)` and watch for `[message from parent/user]` notices.\n");
     if goal_installed {
         prompt.push_str("- An installed goal is ground truth: call `validate_goal` before finishing and report unmet criteria.\n");
     }

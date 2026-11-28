@@ -1,4 +1,4 @@
-schema_version: 30
+schema_version: 31
 id: setup_agents_md
 title: Setup AGENTS.md
 description: Guided creation or update of AGENTS.md project instructions
@@ -179,7 +179,6 @@ prompt: |
   - **No schema dumps**: do not paste raw config schemas or long vendor docs into AGENTS
   - **Scope-aware splitting**: create nested AGENTS only when the subtree meaningfully differs
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -225,10 +224,11 @@ tools:
   - agent_message
   - agent_mailbox
   - agent_peer_grant
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 
   - agent_list
   - agent_status
@@ -283,10 +283,6 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "ask_questions"
       action: auto
     - match: "shell"

@@ -1,4 +1,4 @@
-schema_version: 17
+schema_version: 18
 id: brainstorming
 title: Brainstorming
 description: Turn rough ideas into approved designs before planning or implementation
@@ -59,7 +59,7 @@ prompt: |
 
   7. **Handoff to planning**
      - Once the user approves the design, offer to switch to Plan mode to create the implementation plan.
-     - If the user agrees, call `handoff_to_mode(target_mode="plan", ...)` and include the complete approved design in the handoff message/context.
+     - Present the complete approved design and direct the user to Plan mode in the mode picker.
 
   ## Visuals
 
@@ -84,7 +84,7 @@ prompt: |
 
   ## Final Output
 
-  When the design is approved and the user does not want an immediate handoff, use `task_done()` with:
+  Present the approved design in your reply with:
   - **Approved design**
   - **Key decisions and rationale**
   - **Non-goals**
@@ -175,9 +175,6 @@ tools:
   - agent_result
   - agent_cancel
   - ask_questions
-  - tasks_set
-  - task_done
-  - handoff_to_mode
 
   - agent_lifecycle
 tool_confirm:

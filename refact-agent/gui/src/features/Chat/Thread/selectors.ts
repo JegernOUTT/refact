@@ -1674,9 +1674,10 @@ export const selectCurrentTasks = (() => {
   let prev = EMPTY_TASKS;
 
   return createSelector(
-    [selectMessages, toolMessagesSelector],
-    (messages, toolMessages): TodoItem[] => {
-      const next = deriveTasksFromMessages(messages, toolMessages);
+    [selectGoal, selectMessages, toolMessagesSelector],
+    (goal, messages, toolMessages): TodoItem[] => {
+      const next =
+        goal?.tasks ?? deriveTasksFromMessages(messages, toolMessages);
       if (sameTodoItems(prev, next)) {
         return prev;
       }
@@ -1688,8 +1689,9 @@ export const selectCurrentTasks = (() => {
 })();
 
 export const selectCurrentTasksById = createSelector(
-  [(state: RootState, chatId: string) => selectMessagesById(state, chatId)],
-  (messages) =>
+  [selectGoalById, selectMessagesById],
+  (goal, messages) =>
+    goal?.tasks ??
     deriveTasksFromMessages(messages, messages.filter(isToolMessage)),
 );
 
@@ -1725,13 +1727,18 @@ function tasksEverUsedInMessages(
 }
 
 export const selectTasksEverUsed = createSelector(
-  [selectMessages, toolMessagesSelector],
-  tasksEverUsedInMessages,
+  [selectGoal, selectMessages, toolMessagesSelector],
+  (goal, messages, toolMessages) =>
+    goal?.tasks !== undefined ||
+    tasksEverUsedInMessages(messages, toolMessages),
 );
 
 export const selectTasksEverUsedById = (state: RootState, chatId: string) => {
   const messages = selectMessagesById(state, chatId);
-  return tasksEverUsedInMessages(messages, messages.filter(isToolMessage));
+  return (
+    selectGoalById(state, chatId)?.tasks !== undefined ||
+    tasksEverUsedInMessages(messages, messages.filter(isToolMessage))
+  );
 };
 
 function deriveTaskProgress(tasks: TodoItem[]): TaskProgress {

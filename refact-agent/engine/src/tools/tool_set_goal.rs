@@ -14,6 +14,48 @@ use crate::chat::types::{ChatSession, PendingDelivery, PushMode};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::yaml_configs::customization_registry::map_legacy_mode_to_id;
 
+pub(crate) fn goal_tasks_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Replace the complete task list; an empty list clears it.",
+        "maxItems": 100,
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "id": {"type": "string", "minLength": 1, "maxLength": 50},
+                "content": {"type": "string", "minLength": 1, "maxLength": 500},
+                "status": {"enum": ["pending", "in_progress", "completed", "failed"]}
+            },
+            "required": ["id", "content", "status"]
+        }
+    })
+}
+
+pub(crate) fn parse_goal_tasks(
+    args: &HashMap<String, Value>,
+) -> Result<Option<Vec<refact_chat_api::GoalTask>>, String> {
+    let Some(value) = args.get("tasks") else { return Ok(None) };
+    let tasks: Vec<refact_chat_api::GoalTask> = serde_json::from_value(value.clone())
+        .map_err(|error| format!("argument `tasks` is malformed: {error}"))?;
+    if tasks.len() > 100 {
+        return Err("Too many tasks (max 100)".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for (index, task) in tasks.iter().enumerate() {
+        if task.id.trim().is_empty() || task.id.len() > 50 {
+            return Err(format!("Task {index} has invalid id (max 50 bytes)"));
+        }
+        if task.content.trim().is_empty() || task.content.len() > 500 {
+            return Err(format!("Task {index} has invalid content (max 500 bytes)"));
+        }
+        if !ids.insert(&task.id) {
+            return Err(format!("Duplicate task id: {}", task.id));
+        }
+    }
+    Ok(Some(tasks))
+}
+
 pub struct ToolSetGoal {
     pub config_path: String,
 }
@@ -30,11 +72,12 @@ impl Tool for ToolSetGoal {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Install the current owner's goal with optional success criteria and execution plan. Task-planning goals start paused until the user approves pursuit. Fails if a goal already exists — use update_goal to evolve it.".to_string(),
+            description: "Install the current owner's goal with optional success criteria, execution plan, and task list. Task-planning goals start paused until the user approves pursuit. Fails if a goal already exists — use update_goal to evolve it.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "push": PushMode::schema(),
+                    "tasks": goal_tasks_schema(),
                     "plan": {"type":"object", "properties":{"content":{"type":"string"}}, "required":["content"], "additionalProperties":false},
                     "content": {"type": "string", "description": "Full goal body. Required."},
                     "criteria": {
@@ -66,6 +109,7 @@ impl Tool for ToolSetGoal {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let push = PushMode::from_args(args)?;
+        let tasks = parse_goal_tasks(args)?;
         let content = string_arg(args, "content")?;
         if content.trim().is_empty() {
             return Err("argument `content` must be non-empty".to_string());
@@ -114,6 +158,7 @@ impl Tool for ToolSetGoal {
                 push,
                 tool_call_id,
                 plan_meta,
+                tasks,
                 previous.as_ref(),
             )?;
             report
@@ -155,6 +200,7 @@ fn queue_goal_side_effect(
     push: PushMode,
     tool_call_id: &str,
     plan: Option<Value>,
+    tasks: Option<Vec<refact_chat_api::GoalTask>>,
     previous: Option<&ChatMessage>,
 ) -> Result<GoalInstallReport, String> {
     let version = previous
@@ -180,6 +226,7 @@ fn queue_goal_side_effect(
     }
     message.extra["goal"]["owner"] = json!({"kind":"chat", "id":session.chat_id});
     message.extra["goal"]["revision"] = json!(1);
+    message.extra["goal"]["tasks"] = json!(tasks.unwrap_or_default());
     if let Some(plan) = plan {
         message.extra["goal"]["plan"] = plan;
     }
@@ -473,7 +520,7 @@ mod tests {
             refact_chat_api::GoalStatus::Paused
         );
         assert_eq!(
-            crate::tools::tool_handoff_to_mode::transition_source_goal(&session)
+            crate::agentic::mode_transition_persistence::transition_source_goal(&session)
                 .unwrap()
                 .status,
             refact_chat_api::GoalStatus::Paused

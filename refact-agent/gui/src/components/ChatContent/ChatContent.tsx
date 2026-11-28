@@ -1,3 +1,4 @@
+import { ReportMarkdown } from "./ToolCard/ReportToolCard";
 import { ContextRebuildBanner } from "./ContextRebuildBanner";
 import React, {
   useCallback,
@@ -636,7 +637,11 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     (item: DisplayItem): React.ReactNode => {
       switch (item.type) {
         case "plain_text":
-          return <PlainText>{item.content}</PlainText>;
+          return item.goalCompletion ? (
+            <ReportMarkdown key={item.key} markdown={item.content} />
+          ) : (
+            <PlainText key={item.key}>{item.content}</PlainText>
+          );
 
         case "error": {
           const staticCard = (errors: ErrorMessage[]) =>

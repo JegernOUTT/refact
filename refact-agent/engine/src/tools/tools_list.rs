@@ -577,9 +577,6 @@ async fn get_builtin_tools(
         Box::new(crate::tools::tool_subagent::ToolSubagent {
             config_path: config_path.clone(),
         }),
-        Box::new(crate::tools::tool_tasks::ToolTasksSet {
-            config_path: config_path.clone(),
-        }),
     ];
 
     let knowledge_tools: Vec<Box<dyn Tool + Send>> = vec![
@@ -602,9 +599,6 @@ async fn get_builtin_tools(
                 config_path: config_path.clone(),
             },
         ),
-        Box::new(crate::tools::tool_task_done::ToolTaskDone {
-            config_path: config_path.clone(),
-        }),
     ];
 
     let interaction_tools: Vec<Box<dyn Tool + Send>> = vec![
@@ -709,9 +703,6 @@ async fn get_builtin_tools(
             config_path: config_path.clone(),
         }),
         Box::new(crate::tools::tool_validate_goal::ToolValidateGoal {
-            config_path: config_path.clone(),
-        }),
-        Box::new(crate::tools::tool_handoff_to_mode::ToolHandoffToMode {
             config_path: config_path.clone(),
         }),
     ];
@@ -1679,7 +1670,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_catalog_excludes_retired_compression_tools() {
+    async fn builtin_catalog_excludes_retired_tools() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let availability = ToolAvailability::from_gcx(gcx.clone()).await;
         let descriptions = get_builtin_tools(gcx, &availability, None)
@@ -1696,13 +1687,16 @@ mod tests {
             "compress_chat_apply",
             "ctx_probe",
             "ctx_apply",
+            "handoff_to_mode",
+            "tasks_set",
+            "task_done",
         ] {
             assert!(!descriptions.iter().any(|desc| desc.name == name));
             assert!(!subagent_config.contains(name));
         }
-        assert!(descriptions
-            .iter()
-            .any(|desc| desc.name == "handoff_to_mode"));
+        for name in ["set_goal", "update_goal", "get_goal", "validate_goal"] {
+            assert!(descriptions.iter().any(|desc| desc.name == name));
+        }
     }
 
     struct TestTool(ToolDesc);
@@ -3205,7 +3199,7 @@ mod code_mode_tests {
         let mut tools = exclusions.iter().map(|name| tool(name)).collect::<Vec<_>>();
         tools.push(tool("cat"));
         let (projected, status) =
-            project_code_mode_tools(&tools, |name| name != "task_done", None, None);
+            project_code_mode_tools(&tools, |name| name != "update_goal", None, None);
         assert_eq!(
             projected
                 .iter()
@@ -3214,7 +3208,7 @@ mod code_mode_tests {
             exclusions
                 .iter()
                 .copied()
-                .filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call" | "task_done"))
+                .filter(|name| !matches!(*name, "mcp_tool_search" | "mcp_call" | "update_goal"))
                 .collect::<Vec<_>>()
         );
         assert_eq!(

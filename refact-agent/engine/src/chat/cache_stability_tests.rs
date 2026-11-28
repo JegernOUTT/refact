@@ -26,27 +26,27 @@ use crate::llm::{CacheControl, CommonParams, LlmRequest, WireFormat};
 use crate::scratchpad_abstract::HasTokenizerAndEot;
 use crate::yaml_configs::customization_types::{ModeConfig, ProjectRegistry};
 
-fn handoff_tool_desc() -> ToolDesc {
+fn goal_tool_desc() -> ToolDesc {
     ToolDesc {
-        name: "handoff_to_mode".to_string(),
-        display_name: "Handoff To Mode".to_string(),
+        name: "update_goal".to_string(),
+        display_name: "Update Goal".to_string(),
         source: ToolSource {
             source_type: ToolSourceType::Builtin,
             config_path: String::new(),
         },
         experimental: false,
         allow_parallel: false,
-        description: "Create a new chat in another mode using the current conversation context."
+        description: "Update the active goal."
             .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "target_mode": {
+                "note": {
                     "type": "string",
-                    "description": "Target mode ID to hand off to."
+                    "description": "Goal note."
                 }
             },
-            "required": ["target_mode"]
+            "required": ["note"]
         }),
         output_schema: None,
         annotations: None,
@@ -451,7 +451,7 @@ async fn cache_stability_reasoning_toggle_preserves_prefix_and_strips_stale_thin
         gcx.clone(),
         model_id,
         messages.clone(),
-        vec![handoff_tool_desc()],
+        vec![goal_tool_desc()],
         Some(prefix.clone()),
         true,
     )
@@ -460,7 +460,7 @@ async fn cache_stability_reasoning_toggle_preserves_prefix_and_strips_stale_thin
         gcx,
         model_id,
         messages,
-        vec![handoff_tool_desc()],
+        vec![goal_tool_desc()],
         Some(prefix),
         false,
     )

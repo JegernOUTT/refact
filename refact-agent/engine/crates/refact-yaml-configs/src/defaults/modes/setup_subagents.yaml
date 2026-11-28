@@ -1,4 +1,4 @@
-schema_version: 28
+schema_version: 29
 id: setup_subagents
 title: Setup Subagents
 description: Guided setup for project-specific subagents
@@ -196,7 +196,6 @@ prompt: |
   - **Prefer read-only tools**: editing, shell, or network-side-effect tools need explicit justification
   - **Use the real schema**: do not invent `prompt:` or `allowed_tools:` fields
 
-  %HANDOFF_INSTRUCTIONS%
 
 tools:
   - python
@@ -234,10 +233,11 @@ tools:
   - agent_message
   - agent_mailbox
   - agent_peer_grant
-  - tasks_set
-  - task_done
+  - set_goal
+  - update_goal
+  - get_goal
+  - validate_goal
   - ask_questions
-  - handoff_to_mode
 
   - agent_list
   - agent_status
@@ -293,10 +293,6 @@ tool_confirm:
       action: auto
     - match: "agent_peer_grant"
       action: ask
-    - match: "tasks_set"
-      action: auto
-    - match: "task_done"
-      action: auto
     - match: "ask_questions"
       action: auto
     - match: "create_textdoc"

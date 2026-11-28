@@ -49,6 +49,7 @@ pub fn goal_delta_events(
                     .and_then(|event| event.get("subkind"))
                     .and_then(serde_json::Value::as_str)
                     == Some("goal_delta")
+                && !is_task_delta(message)
         })
         .collect()
 }
@@ -105,9 +106,6 @@ pub fn prepare_goal_update(
 ) -> Result<Vec<crate::call_validation::ChatMessage>, String> {
     use refact_chat_api::GoalPlanMutation;
     use serde_json::json;
-    if note.is_none() && plan.is_none() {
-        return Err("provide at least one of note or plan".into());
-    }
     let projection = session.try_accepted_control_projection()?;
     let base = refact_chat_api::goal_role::current_base_goal(&projection)
         .ok_or("no goal to update; call set_goal first")?;
@@ -209,6 +207,31 @@ mod tests {
     use super::*;
     use crate::chat::types::ChatSession;
     use refact_core::active_context::{make_reconstruction_report, ReconstructionMetadata};
+
+    #[test]
+    fn goal_task_updates_replace_and_clear_without_changing_notes() {
+        let mut session = ChatSession::new("task-list".into());
+        session.install_goal("agent", "Ship safely", true, Default::default());
+        let id = current_base_goal(&session).unwrap().message_id.clone();
+        for tasks in [
+            serde_json::json!([{"id":"run", "content":"Run tests", "status":"completed"}]),
+            serde_json::json!([]),
+        ] {
+            session.add_message(crate::chat::internal_roles::goal_delta(
+                "tool.update_goal",
+                serde_json::json!({"target":"tasks", "goal_id":id, "tasks":tasks}),
+                "",
+            ));
+            let wire = serde_json::to_value(session.goal.as_ref().unwrap()).unwrap();
+            assert_eq!(wire["tasks"], tasks);
+            assert_eq!(wire["content"], "Ship safely");
+            let restored: Vec<crate::call_validation::ChatMessage> =
+                serde_json::from_value(serde_json::to_value(&session.messages).unwrap()).unwrap();
+            let rebuilt = crate::chat::goal_snapshot_from_messages(&restored, None).unwrap();
+            assert_eq!(serde_json::to_value(rebuilt.tasks).unwrap(), tasks);
+        }
+        assert!(goal_delta_events(&session).is_empty());
+    }
 
     #[test]
     fn rebuilt_legacy_goal_update_does_not_replay_imported_controls() {

@@ -3345,20 +3345,12 @@ async fn run_llm_generation_with_progress(
         }
         (messages, session.thread.frozen_request_prefix.clone())
     };
-    let mut canonical_tools = build_canonical_openai_tools_from_aliases(
+    let canonical_tools = build_canonical_openai_tools_from_aliases(
         &tools,
         catalog.aliases.clone(),
         model_rec.supports_strict_tools,
         model_rec.supports_tools,
     );
-    if code_mode_active {
-        super::prepare::enrich_handoff_schema(
-            gcx.clone(),
-            &mut canonical_tools.tools,
-            &canonical_tools.alias_registry,
-        )
-        .await;
-    }
     let old_system_prompt = first_system_prompt(&messages);
     super::prompts::refresh_code_mode_prompt(
         &app,
@@ -3374,7 +3366,8 @@ async fn run_llm_generation_with_progress(
     let system_prompt = first_system_prompt(&messages);
     let canonical_value = serde_json::Value::Array(canonical_tools.tools);
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
-        prefix.code_mode != code_mode_active
+        super::prepare::frozen_has_retired_tools(prefix)
+            || prefix.code_mode != code_mode_active
             || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
             || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)
     });
@@ -4990,12 +4983,12 @@ mod tests {
             .await;
             assert!(tools
                 .iter()
-                .any(|tool| tool["function"]["name"] == "handoff_to_mode"));
+                .any(|tool| tool["function"]["name"] == "update_goal"));
             assert!(!fresh
                 .index
                 .tools
                 .iter()
-                .any(|tool| tool.name == "handoff_to_mode"));
+                .any(|tool| tool.name == "update_goal"));
         }
         let context = EngineCtx {
             app: introspection_app,
@@ -5280,21 +5273,8 @@ mod tests {
                     .any(|tool| tool["function"]["name"].as_str() == Some(name))
             };
             assert!(has_tool("python"));
+            assert!(!has_tool("handoff_to_mode"));
             assert_eq!(has_tool("cat"), !enabled);
-            if enabled && !restricted {
-                let handoff = tools
-                    .iter()
-                    .find(|tool| tool["function"]["name"] == "handoff_to_mode")
-                    .unwrap();
-                assert!(handoff["function"]["description"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Available modes:"));
-                assert!(
-                    handoff["function"]["parameters"]["properties"]["target_mode"]["enum"]
-                        .is_array()
-                );
-            }
             let system = body["messages"][0]["content"].as_str().unwrap();
             assert_eq!(system.contains("The only direct tools are"), enabled);
             if enabled && !restricted {
@@ -5333,21 +5313,6 @@ mod tests {
             let live = session.lock().await;
             let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
             assert_eq!(prefix.code_mode, enabled);
-            if enabled && !restricted {
-                let frozen_handoff = prefix
-                    .tools_canonical
-                    .as_ref()
-                    .unwrap()
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|tool| tool["function"]["name"] == "handoff_to_mode")
-                    .unwrap();
-                assert!(
-                    frozen_handoff["function"]["parameters"]["properties"]["target_mode"]["enum"]
-                        .is_array()
-                );
-            }
             if turn == 1 {
                 assert!(live.thread.previous_response_id.is_none());
                 active_prefix = Some(prefix.clone());
