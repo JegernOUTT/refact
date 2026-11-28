@@ -6,6 +6,7 @@ import type { Chat } from "./types";
 import {
   newChatAction,
   applyChatEvent,
+  prependChatHistory,
   beginChatSettingsStream,
   observeChatSettingsHeader,
   restoreChat,
@@ -31,6 +32,192 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
     const emptyState = chatReducer(undefined, { type: "@@INIT" });
     initialState = chatReducer(emptyState, newChatAction(undefined));
     chatId = initialState.current_thread_id;
+  });
+
+  describe("paged transcript", () => {
+    function user(id: string) {
+      return { role: "user" as const, message_id: id, content: id };
+    }
+
+    function snapshot(
+      start: number,
+      ids: string[],
+      seq = "1",
+      revision = "r1",
+    ): ChatEventEnvelope {
+      return {
+        type: "snapshot",
+        chat_id: chatId,
+        seq,
+        history: { start, revision },
+        thread: {
+          id: chatId,
+          title: "Long chat",
+          model: "some-model",
+          mode: "agent",
+          tool_use: "agent",
+          context_tokens_cap: null,
+          include_project_info: true,
+          is_title_generated: false,
+          auto_approve_editing_tools: false,
+          auto_approve_dangerous_commands: false,
+        },
+        runtime: {
+          state: "idle",
+          paused: false,
+          error: null,
+          queue_size: 0,
+          pause_reasons: [],
+          queued_items: [],
+        },
+        messages: ids.map(user),
+        background_agents: [],
+      };
+    }
+
+    test("prepends older rows without losing or replaying a live append, then keeps them on reconnect", () => {
+      let state = chatReducer(
+        initialState,
+        applyChatEvent(snapshot(2, ["m2", "m3"])),
+      );
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "message_added",
+          chat_id: chatId,
+          seq: "2",
+          index: 4,
+          message: user("m4"),
+        }),
+      );
+      const page = prependChatHistory({
+        chatId,
+        before: 2,
+        start: 0,
+        revision: "r1",
+        messages: [user("m0"), user("m1")],
+      });
+      state = chatReducer(state, page);
+      state = chatReducer(state, page);
+      state = chatReducer(
+        state,
+        applyChatEvent(snapshot(3, ["m3", "m4"], "3")),
+      );
+      const runtime = state.threads[chatId];
+      expect(runtime?.history).toEqual({ start: 0, revision: "r1" });
+      expect(runtime?.thread.messages.map((m) => m.message_id)).toEqual([
+        "m0",
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+      ]);
+      expect(runtime?.message_index_by_id?.m4).toBe(4);
+    });
+
+    test("structural updates and removals reconcile a positional placeholder only at the given index", () => {
+      const initial = snapshot(8, ["old", "neighbor"]);
+      if (initial.type !== "snapshot") throw new Error("Expected snapshot");
+      initial.messages[0] = {
+        role: "plain_text",
+        content: "",
+        deferred_history_row: true,
+      };
+      const state = chatReducer(initialState, applyChatEvent(initial));
+      const updated = chatReducer(
+        state,
+        applyChatEvent({
+          chat_id: chatId,
+          seq: "2",
+          type: "message_updated",
+          index: 8,
+          message_id: "short-id",
+          history_revision: "r2",
+          message: user("short-id"),
+        }),
+      );
+      expect(
+        updated.threads[chatId]?.thread.messages.map((m) => m.message_id),
+      ).toEqual(["short-id", "neighbor"]);
+      const removed = chatReducer(
+        state,
+        applyChatEvent({
+          chat_id: chatId,
+          seq: "2",
+          type: "message_removed",
+          index: 8,
+          message_id: "short-id",
+          history_revision: "r2",
+        }),
+      );
+      expect(
+        removed.threads[chatId]?.thread.messages.map((m) => m.message_id),
+      ).toEqual(["neighbor"]);
+      const unrelated = chatReducer(
+        state,
+        applyChatEvent({
+          chat_id: chatId,
+          seq: "2",
+          type: "message_removed",
+          index: 9,
+          message_id: "not-neighbor",
+          history_revision: "r2",
+        }),
+      );
+      expect(unrelated.threads[chatId]?.thread.messages).toEqual(
+        initial.messages,
+      );
+    });
+
+    test("translates prefix removal and truncation while refusing an older revision", () => {
+      let state = chatReducer(
+        initialState,
+        applyChatEvent(snapshot(3, ["m3", "m4"])),
+      );
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "message_removed",
+          chat_id: chatId,
+          seq: "2",
+          index: 1,
+          message_id: "m1",
+          history_revision: "r2",
+        }),
+      );
+      state = chatReducer(
+        state,
+        prependChatHistory({
+          chatId,
+          before: 2,
+          start: 0,
+          revision: "r1",
+          messages: [user("m0"), user("m1")],
+        }),
+      );
+      expect(
+        state.threads[chatId]?.thread.messages.map((m) => m.message_id),
+      ).toEqual(["m3", "m4"]);
+      expect(state.threads[chatId]?.history).toEqual({
+        start: 2,
+        revision: "r2",
+      });
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "messages_truncated",
+          chat_id: chatId,
+          seq: "3",
+          from_index: 1,
+          history_revision: "r3",
+        }),
+      );
+      expect(state.threads[chatId]?.thread.messages).toEqual([]);
+      expect(state.threads[chatId]?.history).toEqual({
+        start: 1,
+        revision: "r3",
+      });
+    });
   });
 
   describe("inherited reasoning settings", () => {

@@ -352,6 +352,8 @@ pub struct ChatSession {
     pub command_queue: VecDeque<CommandRequest>,
     pub event_seq: u64,
     pub event_tx: broadcast::Sender<Arc<String>>,
+    pub(super) ui_event_tx: broadcast::Sender<Arc<serde_json::Value>>,
+    pub(super) ui_history_revision: String,
     pub(crate) delivery_capacity: Arc<Notify>,
     pub(crate) state_changed: Arc<Notify>,
     pub trajectory_events_tx: Option<broadcast::Sender<super::trajectories::TrajectoryEvent>>,

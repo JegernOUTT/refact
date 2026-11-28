@@ -6626,8 +6626,7 @@ fn apply_external_delete_to_session(
     session.set_goal_projection(None);
     session.reset_compaction_runtime_state();
     session.external_reload_pending = None;
-    let snapshot = session.snapshot();
-    session.emit(snapshot);
+    session.emit_snapshot();
 }
 
 fn apply_loaded_external_update_to_session(
@@ -6679,8 +6678,7 @@ fn apply_loaded_external_update_to_session(
     if transition_identity_repaired {
         session.increment_version();
     }
-    let snapshot = session.snapshot();
-    session.emit(snapshot);
+    session.emit_snapshot();
     transition_identity_repaired.then_some(session.trajectory_version)
 }
 fn session_is_passive_child_view(session: &ChatSession) -> bool {
@@ -19228,6 +19226,8 @@ mod tests {
             delivery_wake_sources: Default::default(),
             event_seq: 0,
             event_tx: tx,
+            ui_event_tx: tokio::sync::broadcast::channel(16).0,
+            ui_history_revision: uuid::Uuid::new_v4().to_string(),
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
             filename_history: Default::default(),
@@ -19407,6 +19407,8 @@ mod tests {
             delivery_wake_sources: Default::default(),
             event_seq: 0,
             event_tx: tx,
+            ui_event_tx: tokio::sync::broadcast::channel(16).0,
+            ui_history_revision: uuid::Uuid::new_v4().to_string(),
             recent_request_ids: VecDeque::new(),
             recent_request_ids_set: std::collections::HashSet::new(),
             filename_history: Default::default(),

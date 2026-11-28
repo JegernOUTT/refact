@@ -73,6 +73,10 @@ import {
   extractPrivacyShellMetadata,
   isPrivacyRefusalContent,
 } from "../../services/refact/privacy";
+import { useDeferredToolOutput } from "./useDeferredChatMessages";
+import { LoadedToolResult } from "./ToolCard/useToolCallActivity";
+import { Button } from "../ui";
+import { Flex, Text } from "@radix-ui/themes";
 
 const EXEC_TOOL_NAMES = new Set([
   "process_start",
@@ -455,6 +459,68 @@ const _ToolContent: React.FC<ToolContentProps> = ({
 
 export const ToolContent = React.memo(_ToolContent);
 
+function DeferredToolOutput({
+  chatId,
+  call,
+  compact,
+  renderCard,
+}: {
+  chatId: string;
+  call: ToolCall;
+  compact: ToolResult;
+  renderCard: (result: ToolResult) => React.ReactNode;
+}) {
+  const { enabled, canToggle, result, error, toggle, retry } =
+    useDeferredToolOutput(chatId, compact);
+  const name = call.function.name;
+  return (
+    <Flex direction="column" align="start" gap="2">
+      {canToggle && (
+        <Button variant="soft" onClick={toggle}>
+          {enabled ? `Unload ${name} output` : `Load ${name} output`}
+        </Button>
+      )}
+      {enabled &&
+        !result &&
+        (error ? (
+          <>
+            <Text role="alert">{error}</Text>
+            <Button onClick={retry}>Retry</Button>
+          </>
+        ) : (
+          <Text role="status">Loading {name} output…</Text>
+        ))}
+      {enabled &&
+        result &&
+        (call.id &&
+        (extractPrivacyShellMetadata(result.extra) !== null ||
+          isPrivacyRefusalContent(result.content)) ? (
+          <PrivacyToolResult
+            threadId={chatId}
+            toolCallId={call.id}
+            result={result}
+          />
+        ) : (
+          <>
+            <LoadedToolResult.Provider value={result}>
+              {renderCard(result)}
+            </LoadedToolResult.Provider>
+            <details>
+              <summary>{name} full output</summary>
+              <Flex asChild width="100%" overflow="auto">
+                <pre>
+                  {typeof result.content === "string"
+                    ? result.content
+                    : JSON.stringify(result.content, null, 2)}
+                </pre>
+              </Flex>
+            </details>
+          </>
+        ))}
+    </Flex>
+  );
+}
+
 function processToolCalls(
   toolCalls: ToolCall[],
   toolResults: ToolResult[],
@@ -477,6 +543,40 @@ function processToolCalls(
   const contextFiles = head.id ? contextFilesByToolId[head.id] : undefined;
   const diffs = head.id ? diffsByToolId[head.id] : undefined;
   const isActiveTool = head.id === activeToolCallId;
+  if (result?.deferred_output === true && result.message_id && threadId) {
+    const elem = (
+      <DeferredToolOutput
+        key={result.message_id}
+        chatId={threadId}
+        call={normalizedHead}
+        compact={result}
+        renderCard={(loaded) =>
+          processToolCalls(
+            [head],
+            [loaded],
+            features,
+            [],
+            contextFilesByToolId,
+            diffsByToolId,
+            activeToolCallId,
+            onOpenTrajectory,
+            threadId,
+          )
+        }
+      />
+    );
+    return processToolCalls(
+      tail,
+      toolResults,
+      features,
+      [...processed, elem],
+      contextFilesByToolId,
+      diffsByToolId,
+      activeToolCallId,
+      onOpenTrajectory,
+      threadId,
+    );
+  }
   if (
     result &&
     head.id &&

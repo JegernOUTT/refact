@@ -230,6 +230,8 @@ export function isToolContent(json: unknown): json is ToolContent {
   return false;
 }
 export interface BaseToolResult extends BackgroundAgentToolFields {
+  message_id?: string;
+  deferred_output?: boolean;
   tool_call_id: string;
   finish_reason?: string;
   content: ToolContent;
@@ -642,6 +644,8 @@ export function isSingleModelToolResult(toolResult: ToolResult) {
 
 interface BaseMessage {
   role: ChatRole;
+  deferred_output?: boolean;
+  deferred_history_row?: boolean;
   message_id?: string;
   content:
     | string
@@ -653,7 +657,10 @@ interface BaseMessage {
   extra?: Record<string, unknown>;
 }
 
-type MessageEnvelope = Pick<BaseMessage, "message_id" | "extra">;
+type MessageEnvelope = Pick<
+  BaseMessage,
+  "message_id" | "extra" | "deferred_output" | "deferred_history_row"
+>;
 
 export interface ChatContextFileMessage extends BaseMessage {
   role: "context_file";

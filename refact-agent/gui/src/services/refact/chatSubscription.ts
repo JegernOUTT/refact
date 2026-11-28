@@ -472,6 +472,8 @@ export type EventEnvelope =
       background_agents: BackgroundAgentSummary[];
       settings_revision?: string;
       engine_instance_id?: string;
+      history?: ChatHistoryCursor;
+      context_rebuild_reason?: ContextRebuildReason | null;
       snapshot_chunked?: boolean;
       chunk_count?: number;
       message_count?: number;
@@ -532,6 +534,8 @@ export type EventEnvelope =
       type: "message_added";
       message: ChatMessage;
       index: number;
+      history_revision?: string;
+      context_rebuild_reason?: ContextRebuildReason | null;
     }
   | {
       chat_id: string;
@@ -549,18 +553,26 @@ export type EventEnvelope =
       type: "message_updated";
       message_id: string;
       message: ChatMessage;
+      index?: number;
+      history_revision?: string;
+      context_rebuild_reason?: ContextRebuildReason | null;
     }
   | {
       chat_id: string;
       seq: string;
       type: "message_removed";
       message_id: string;
+      history_revision?: string;
+      context_rebuild_reason?: ContextRebuildReason | null;
+      index?: number;
     }
   | {
       chat_id: string;
       seq: string;
       type: "messages_truncated";
       from_index: number;
+      history_revision?: string;
+      context_rebuild_reason?: ContextRebuildReason | null;
     }
   | {
       chat_id: string;
@@ -705,6 +717,29 @@ export type EventEnvelope =
 
 export type ChatEventEnvelope = EventEnvelope;
 
+export type ContextRebuildReason =
+  | "legacy_rebuild_required"
+  | "unsupported_schema_version"
+  | "malformed_payload";
+
+export type ChatHistoryCursor = { start: number; revision: string };
+
+export function isChatHistoryCursor(
+  value: unknown,
+): value is ChatHistoryCursor {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "start" in value &&
+    typeof value.start === "number" &&
+    Number.isSafeInteger(value.start) &&
+    value.start >= 0 &&
+    "revision" in value &&
+    typeof value.revision === "string" &&
+    value.revision.length > 0
+  );
+}
+
 export type ChatEventType = EventEnvelope["type"];
 
 export type DecodedChatEvent = {
@@ -728,6 +763,7 @@ export function decodeChatThreadEvent(
   if (
     isSnapshot &&
     (wire.snapshot_chunked === true ||
+      (wire.history !== undefined && !isChatHistoryCursor(wire.history)) ||
       !Array.isArray(wire.messages) ||
       !wire.thread ||
       typeof wire.thread !== "object" ||

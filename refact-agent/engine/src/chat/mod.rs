@@ -120,6 +120,7 @@ pub mod trajectory_index;
 pub mod trajectory_ops;
 pub mod trajectory_search;
 pub mod types;
+pub(crate) mod ui_history;
 pub mod verifier;
 mod verifier_diff;
 #[cfg(test)]

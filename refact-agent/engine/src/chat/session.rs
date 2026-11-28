@@ -938,6 +938,7 @@ impl ChatSession {
 
     pub fn new(chat_id: String) -> Self {
         let (event_tx, _) = broadcast::channel(limits().event_channel_capacity);
+        let (ui_event_tx, _) = broadcast::channel(limits().event_channel_capacity);
         Self {
             #[cfg(test)]
             test_queue_capacity: None,
@@ -993,6 +994,8 @@ impl ChatSession {
             command_queue: VecDeque::new(),
             event_seq: 0,
             event_tx,
+            ui_event_tx,
+            ui_history_revision: Uuid::new_v4().to_string(),
             trajectory_events_tx: None,
             recent_request_ids: VecDeque::with_capacity(limits().recent_request_ids_capacity),
             recent_request_ids_set: HashSet::new(),
@@ -1110,6 +1113,7 @@ impl ChatSession {
         runtime.goal_tokens_used = goal_tokens_used;
         runtime.goal_no_progress_turns = goal_no_progress_turns;
         let (event_tx, _) = broadcast::channel(limits().event_channel_capacity);
+        let (ui_event_tx, _) = broadcast::channel(limits().event_channel_capacity);
         let enrichment_identities = messages
             .iter()
             .filter_map(|message| {
@@ -1177,6 +1181,8 @@ impl ChatSession {
             command_queue: VecDeque::new(),
             event_seq: 0,
             event_tx,
+            ui_event_tx,
+            ui_history_revision: Uuid::new_v4().to_string(),
             trajectory_events_tx: None,
             recent_request_ids: VecDeque::with_capacity(limits().recent_request_ids_capacity),
             recent_request_ids_set: HashSet::new(),
@@ -1317,16 +1323,21 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_persistence_history(&mut self) {
+        self.invalidate_ui_history();
         self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
     }
 
     pub(crate) fn remove_persistence_message(&mut self, index: usize) {
+        self.invalidate_ui_history();
         self.filename_history.invalidate_from(index);
         self.persistence_history.remove(index);
     }
 
     pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
+        if index < self.messages.len() {
+            self.invalidate_ui_history();
+        }
         self.filename_history.invalidate_from(index);
         self.persistence_history.insert(index, message);
     }
@@ -2116,6 +2127,7 @@ impl ChatSession {
     }
 
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.invalidate_ui_history();
         self.thread.sent_provider_history = None;
         self.thread.codex_developer_instructions = true;
         self.invalidate_instant_enrichment();
@@ -2387,6 +2399,11 @@ impl ChatSession {
                 }
             }
         }
+        let append_only = messages.len() >= self.messages.len()
+            && self.messages.iter().zip(&messages).all(|(old, new)| super::ui_history::same_row(old, new));
+        if !append_only {
+            self.invalidate_ui_history();
+        }
         self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
@@ -2395,8 +2412,7 @@ impl ChatSession {
         }
         self.rebuild_goal_projection_from_messages();
         self.touch();
-        let snapshot = self.snapshot();
-        self.emit(snapshot);
+        self.emit_snapshot();
     }
 
     pub fn close_event_channel(&mut self) {
@@ -2427,6 +2443,7 @@ impl ChatSession {
         }
         let (new_tx, _) = broadcast::channel(limits().event_channel_capacity);
         self.event_tx = new_tx;
+        self.ui_event_tx = broadcast::channel(limits().event_channel_capacity).0;
         self.queue_notify.notify_waiters();
     }
 
@@ -2453,7 +2470,20 @@ impl ChatSession {
         );
     }
 
-    pub fn emit(&mut self, mut event: ChatEvent) {
+    pub fn emit(&mut self, event: ChatEvent) {
+        self.emit_with_history_change(event, Default::default());
+    }
+
+    fn invalidate_ui_history(&mut self) {
+        self.ui_history_revision = Uuid::new_v4().to_string();
+    }
+
+    fn emit_history_change(&mut self, event: ChatEvent, index: Option<usize>) {
+        self.invalidate_ui_history();
+        self.emit_with_history_change(event, super::ui_history::Change { index, structural: true });
+    }
+
+    fn emit_with_history_change(&mut self, mut event: ChatEvent, change: super::ui_history::Change) {
         if let ChatEvent::ThreadUpdated {
             params,
         } = &mut event
@@ -2495,7 +2525,9 @@ impl ChatSession {
         ) {
             self.publish_work_metadata();
         }
-        if self.event_tx.receiver_count() == 0 {
+        let legacy = self.event_tx.receiver_count() > 0;
+        let thread = self.ui_event_tx.receiver_count() > 0;
+        if !legacy && !thread {
             if perf_diagnostics::is_enabled() {
                 perf_diagnostics::record(
                     PerfComponent::SseBroadcast,
@@ -2509,8 +2541,17 @@ impl ChatSession {
             }
             return;
         }
-        let serialize_started_at = perf_diagnostics::is_enabled().then(Instant::now);
         self.event_seq += 1;
+        if thread {
+            match super::ui_history::event_payload(self, self.event_seq, &mut event, change) {
+                Ok(payload) => { let _ = self.ui_event_tx.send(Arc::new(payload)); }
+                Err(e) => tracing::error!(chat_id = %self.chat_id, error = %e, "Failed to serialize chat thread event"),
+            }
+        }
+        if !legacy {
+            return;
+        }
+        let serialize_started_at = perf_diagnostics::is_enabled().then(Instant::now);
         let envelope = EventEnvelope {
             chat_id: self.chat_id.clone(),
             seq: self.event_seq,
@@ -2614,6 +2655,23 @@ impl ChatSession {
         }
     }
 
+    pub(crate) fn ui_checkpoint(&self) -> serde_json::Result<serde_json::Value> {
+        super::ui_history::checkpoint(self, self.event_seq)
+    }
+
+    pub(crate) fn subscribe_ui_thread(&self) -> broadcast::Receiver<Arc<serde_json::Value>> {
+        self.ui_event_tx.subscribe()
+    }
+
+    pub(crate) fn emit_snapshot(&mut self) {
+        let snapshot = if self.event_tx.receiver_count() > 0 {
+            self.snapshot()
+        } else {
+            self.snapshot_without_messages()
+        };
+        self.emit(snapshot);
+    }
+
     pub fn snapshot(&self) -> ChatEvent {
         let mut background_agents: Vec<_> = self.background_agents.values().cloned().collect();
         background_agents.sort_by(|a, b| {
@@ -2644,15 +2702,16 @@ impl ChatSession {
         self.snapshot_with_background_agents_and_messages(background_agents, Vec::new())
     }
 
+    pub(super) fn visible_history_draft(&self) -> Option<&ChatMessage> {
+        if self.runtime.state != SessionState::Generating {
+            return None;
+        }
+        self.draft_message.as_ref().filter(|draft| has_displayable_assistant_content(draft))
+    }
+
     pub(crate) fn snapshot_messages(&self) -> Vec<ChatMessage> {
         let mut messages = self.messages.clone();
-        if self.runtime.state == SessionState::Generating {
-            if let Some(ref draft) = self.draft_message {
-                if has_displayable_assistant_content(draft) {
-                    messages.push(draft.clone());
-                }
-            }
-        }
+        messages.extend(self.visible_history_draft().cloned());
         messages
     }
 
@@ -2980,8 +3039,7 @@ impl ChatSession {
         self.increment_version();
         self.touch();
         if affects_goal_tasks {
-            let snapshot = self.snapshot();
-            self.emit(snapshot);
+            self.emit_snapshot();
         }
     }
 
@@ -3995,19 +4053,21 @@ impl ChatSession {
             MessageOrigin::Stored {
                 message_index,
             } => {
-                self.emit(ChatEvent::MessageAdded {
-                    message,
-                    index: message_index,
-                });
+                let event = ChatEvent::MessageAdded { message, index: message_index };
+                if message_index + 1 < self.messages.len() {
+                    self.emit_history_change(event, None);
+                } else {
+                    self.emit(event);
+                }
             }
             MessageOrigin::ReportPayload {
                 report_index, ..
             } => {
                 let report = self.messages[report_index].clone();
-                self.emit(ChatEvent::MessageUpdated {
+                self.emit_history_change(ChatEvent::MessageUpdated {
                     message_id: report.message_id.clone(),
                     message: report,
-                });
+                }, Some(report_index));
             }
         }
         self.increment_version();
@@ -4053,10 +4113,10 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit(ChatEvent::MessageUpdated {
+            self.emit_history_change(ChatEvent::MessageUpdated {
                 message_id: message_id.to_string(),
                 message,
-            });
+            }, Some(idx));
             self.goal_reset_no_progress();
             self.increment_version();
             self.touch();
@@ -4098,9 +4158,9 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit(ChatEvent::MessageRemoved {
+            self.emit_history_change(ChatEvent::MessageRemoved {
                 message_id: message_id.to_string(),
-            });
+            }, Some(idx));
 
             if role == "assistant" && !tool_call_ids.is_empty() {
                 let tool_indices: Vec<usize> = self
@@ -4115,9 +4175,9 @@ impl ChatSession {
                 for tool_idx in tool_indices.into_iter().rev() {
                     self.persistence_history.remove(tool_idx);
                     let message = self.messages.remove(tool_idx);
-                    self.emit(ChatEvent::MessageRemoved {
+                    self.emit_history_change(ChatEvent::MessageRemoved {
                         message_id: message.message_id,
-                    });
+                    }, Some(tool_idx));
                 }
             }
 
@@ -4140,9 +4200,7 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit(ChatEvent::MessagesTruncated {
-                from_index,
-            });
+            self.emit_history_change(ChatEvent::MessagesTruncated { from_index }, None);
             self.increment_version();
             self.touch();
         }
@@ -5021,10 +5079,10 @@ impl ChatSession {
             self.refresh_persistence_message(index);
             let message = self.messages[index].clone();
             self.increment_version();
-            self.emit(ChatEvent::MessageUpdated {
+            self.emit_history_change(ChatEvent::MessageUpdated {
                 message_id: message.message_id.clone(),
                 message,
-            });
+            }, Some(index));
             self.touch();
         } else if let Some(message) = self.messages.pop() {
             self.add_message(message);

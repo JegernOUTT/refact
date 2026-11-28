@@ -285,6 +285,10 @@ export type ChatThreadRuntime = {
   confirmation: ThreadConfirmation;
   /** Whether the initial snapshot has been received from the backend */
   snapshot_received: boolean;
+  history?: { start: number; revision: string };
+  context_rebuild_reason?:
+    | import("../../../services/refact/chatSubscription").ContextRebuildReason
+    | null;
   /** Reason the subscription ended for good before any snapshot arrived */
   subscription_failure?: string | null;
   sse_status_authoritative?: boolean;

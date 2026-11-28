@@ -149,7 +149,7 @@ export function isGenerationGatedByContext(context: ActiveContext): boolean {
 }
 
 export function describeActiveContextGate(
-  context: ActiveContext,
+  context: Pick<ActiveContext, "status" | "reason">,
 ): string | null {
   switch (context.status) {
     case "blocked":

@@ -32,6 +32,7 @@ import {
   selectIsStreamingById,
   selectIsWaitingById,
   selectMessagesById,
+  selectChatHistoryById,
   selectSnapshotReceivedById,
   selectSubscriptionFailureById,
   selectThreadModeById,
@@ -71,6 +72,8 @@ import { revealProcessOutput } from "./revealProcessOutput";
 import { selectSseStatusForChat } from "../../features/Connection";
 import { LogoAnimation } from "../LogoAnimation/LogoAnimation.tsx";
 import { ChatLoading } from "./ChatLoading";
+import { LoadChatHistory } from "./LoadChatHistory";
+import { DeferredHistoryMessage } from "./DeferredHistoryMessage";
 import { ChatShield } from "../../features/Privacy/ChatShield";
 import {
   removeMessage,
@@ -221,6 +224,9 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const switching = chatId !== renderChatId;
 
   const messages = useAppSelector((s) => selectMessagesById(s, renderChatId));
+  const hasOlderHistory = useAppSelector(
+    (state) => (selectChatHistoryById(state, renderChatId)?.start ?? 0) > 0,
+  );
   const queuedItems = useAppSelector((s) =>
     selectQueuedItemsById(s, renderChatId),
   );
@@ -569,6 +575,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         <ContextRebuildBanner chatId={renderChatId} />
         <ChatShield threadId={renderChatId} />
         <PlanBanner threadId={renderChatId} />
+        <LoadChatHistory key={renderChatId} chatId={renderChatId} />
       </Flex>
     ),
     [renderChatId],
@@ -642,6 +649,17 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const renderDisplayItem = useCallback(
     (item: DisplayItem): React.ReactNode => {
       switch (item.type) {
+        case "deferred":
+          return (
+            <DeferredHistoryMessage
+              key={item.key}
+              chatId={renderChatId}
+              message={item.message}
+              messageIndex={item.messageIndex}
+              render={renderDisplayItem}
+            />
+          );
+
         case "plain_text":
           return item.goalCompletion ? (
             <ReportMarkdown key={item.key} markdown={item.content} />
@@ -934,6 +952,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
 
   if (
     messages.length === 0 &&
+    !hasOlderHistory &&
     !visibleCompression &&
     (!recovery || recovery.state === "succeeded")
   ) {

@@ -758,6 +758,9 @@ fn trajectories_routes() -> Router<AppState> {
 fn chats_routes() -> Router<AppState> {
     Router::new()
         .route("/chats/:chat_id/commands", post(handle_v1_chat_command))
+        .route("/chats/:chat_id/history", get(crate::chat::ui_history::get_history))
+        .route("/chats/:chat_id/history/message", get(crate::chat::ui_history::get_history_message))
+        .route("/chats/:chat_id/messages/:message_id", get(crate::chat::ui_history::get_message))
         .route(
             "/chats/:chat_id/app-workspace",
             post(crate::chat::handle_v1_chat_app_workspace)

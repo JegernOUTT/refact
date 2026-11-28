@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use refact_chat_api::EventEnvelope;
 use refact_runtime_api::event_bus::payload::{
     ChatSkillsPayload, HistoryListPayload, HistoryPagination, WorkspaceRootsPayload,
 };
@@ -486,7 +485,7 @@ async fn forward_chat(
             return ForwardExit::Shutdown;
         };
         let dirs = crate::files_correction::get_unscoped_project_dirs(context.clone()).await;
-        let (snapshot, skills, closed) = {
+        let (mut payload, snapshot_seq, skills, closed) = {
             let locked = session.lock().await;
             if locked.closed {
                 return ForwardExit::Unloaded;
@@ -494,11 +493,10 @@ async fn forward_chat(
             if !in_project(&locked, &dirs) {
                 return ForwardExit::Revoked;
             }
-            let snapshot = EventEnvelope {
-                chat_id: id.to_owned(),
-                seq: locked.event_seq,
-                event: locked.snapshot(),
+            let Ok(snapshot) = locked.ui_checkpoint() else {
+                return ForwardExit::Unloaded;
             };
+            let snapshot_seq = locked.event_seq;
             let skills = ChatSkillsPayload {
                 skills_available: locked.skills_available_count,
                 skills_enabled: locked.skills_available_count > 0,
@@ -506,19 +504,14 @@ async fn forward_chat(
                 active_skill: locked.thread.active_skill.clone(),
             };
             if first {
-                stream = Some(locked.subscribe());
-                expected_inner = snapshot.seq;
+                stream = Some(locked.subscribe_ui_thread());
+                expected_inner = snapshot_seq;
                 cuts.clear();
                 repair.clear();
                 unavailable.clear();
                 pending_thread_cut = None;
             }
-            (snapshot, skills, locked.closed_flag.clone())
-        };
-        let snapshot_seq = snapshot.seq;
-        let payload = tokio::task::spawn_blocking(move || serde_json::to_value(snapshot)).await;
-        let Ok(Ok(mut payload)) = payload else {
-            return ForwardExit::Unloaded;
+            (snapshot, snapshot_seq, skills, locked.closed_flag.clone())
         };
         prepare_thread_snapshot(&mut payload);
         for topic in [
@@ -631,10 +624,7 @@ async fn forward_chat(
             let Some(context) = gcx.upgrade() else {
                 return ForwardExit::Shutdown;
             };
-            let Ok(mut event) = serde_json::from_str::<Value>(&raw) else {
-                first = true;
-                break;
-            };
+            let mut event = raw.as_ref().clone();
             let seq = event["seq"].as_str().and_then(|s| s.parse::<u64>().ok());
             if seq != expected_inner.checked_add(1) || event["chat_id"].as_str() != Some(id) {
                 for topic in [
@@ -929,6 +919,68 @@ mod tests {
         assert!(payload["thread"].get("frozen_request_prefix").is_none());
     }
 
+    #[tokio::test]
+    async fn oversized_transcript_opens_and_delivers_live_tool_rows_and_ack_in_order() {
+        const MIB: usize = 1024 * 1024;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let key = chat_key(&gcx, Topic::ChatThread, &id);
+        let mut locked = ChatSession::new(id.clone());
+        for index in 0..130 {
+            let mut row = ChatMessage::new("tool".into(), "x".repeat(MIB / 2));
+            row.message_id = format!("tool-{index}");
+            row.tool_call_id = format!("call-{index}");
+            locked.messages.push(row);
+        }
+        assert!(130 * (MIB / 2) > 64 * MIB);
+        let session = Arc::new(tokio::sync::Mutex::new(locked));
+        gcx.chat_sessions.write().await.insert(id.clone(), session.clone());
+        let mut conn = subscribe(&gcx, vec![(key, None)], true).await;
+        let _worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(chat_forward(
+            Arc::downgrade(&gcx), id, session.clone(),
+        )));
+        let initial = data(&mut conn).await;
+        assert_eq!(initial.data_type, DataType::Snapshot);
+        assert_eq!(initial.payload["history"]["start"], 30);
+        let revision = initial.payload["history"]["revision"].as_str().unwrap();
+        let tail = initial.payload["messages"].as_array().unwrap();
+        assert_eq!(tail.len(), 100);
+        assert_eq!(tail[0]["message_id"], "tool-30");
+        assert_eq!(tail[99]["message_id"], "tool-129");
+        assert!(tail.iter().all(|row| row["content"] == "" && row["deferred_output"] == true));
+        {
+            let mut live = session.lock().await;
+            let mut tool = ChatMessage::new("tool".into(), "y".repeat(MIB));
+            tool.message_id = "live-tool".into();
+            tool.tool_call_id = "live-call".into();
+            tool.tool_failed = Some(true);
+            live.add_message(tool);
+            live.emit(ChatEvent::Ack {
+                client_request_id: "after-large-tool".into(), accepted: true, result: None,
+            });
+        }
+        let message = data(&mut conn).await;
+        assert_eq!(message.data_type, DataType::Delta);
+        assert_eq!(message.epoch, initial.epoch);
+        assert_eq!(message.seq.0, initial.seq.0 + 1);
+        assert_eq!(message.payload["index"], 130);
+        assert_eq!(message.payload["message"]["message_id"], "live-tool");
+        assert_eq!(message.payload["message"]["tool_call_id"], "live-call");
+        assert_eq!(message.payload["message"]["tool_failed"], true);
+        assert_eq!(message.payload["message"]["deferred_output"], true);
+        assert_eq!(message.payload["message"]["content"], "");
+        assert!(message.payload.get("history_revision").is_none());
+        let ack = data(&mut conn).await;
+        assert_eq!(ack.data_type, DataType::Delta);
+        assert_eq!(ack.epoch, initial.epoch);
+        assert_eq!(ack.seq.0, message.seq.0 + 1);
+        assert_eq!(ack.payload["seq"], "2");
+        assert_eq!(ack.payload["client_request_id"], "after-large-tool");
+        let live = session.lock().await;
+        assert_eq!(live.ui_checkpoint().unwrap()["history"]["revision"], revision);
+        assert_eq!(live.messages.last().unwrap().content.content_text_only().len(), MIB);
+    }
+
     async fn question_checkpoint(chunked: bool) {
         use crate::chat::trajectories::{find_trajectory_path, wait_live_writer_for_test};
         use tokio_util::task::AbortOnDropHandle;
@@ -1000,12 +1052,10 @@ mod tests {
             tool_call.tool_calls = Some(serde_json::from_value(json!([{
                 "id":"call_question", "type":"function", "function":{"name":"ask_questions", "arguments":"{}"}
             }])).unwrap());
-            // The history is part of the source snapshot in both cases. In the chunked case
-            // the *public* projection alone exceeds a record even after prefix removal.
             if chunked {
-                locked
-                    .messages
-                    .push(ChatMessage::new("user".into(), "x".repeat(264 * 1024)));
+                let mut large = ChatMessage::new("user".into(), "x".repeat(264 * 1024));
+                large.message_id = "giant-user".into();
+                locked.messages.push(large);
             }
             locked.messages.push(tool_call);
             let pending: PendingQuestionSet = serde_json::from_value(json!({
@@ -1013,6 +1063,15 @@ mod tests {
                 "asked_at_ms":1, "status":"pending"
             })).unwrap();
             locked.register_pending_questions(pending).unwrap();
+            if chunked {
+                // Large non-message state still uses the existing chunk protocol.
+                let mut large_set: PendingQuestionSet = serde_json::from_value(json!({
+                    "tool_call_id":"large_question", "questions":[{"id":"large", "type":"yes_no", "text":"x".repeat(264 * 1024)}],
+                    "asked_at_ms":1, "status":"pending"
+                })).unwrap();
+                large_set.tool_call_id = "large_question".into();
+                locked.register_pending_questions(large_set).unwrap();
+            }
         }
         wait_live_writer_for_test(&app, &session).await;
         let path = find_trajectory_path(gcx.clone(), &id)
@@ -1066,7 +1125,12 @@ mod tests {
             let end = data(&mut positioned).await;
             assert_eq!(cursor(&end), cut);
             assert_eq!(end.data_type, DataType::SnapshotEnd);
-            assert_question(&serde_json::from_slice(&bytes).unwrap(), 1);
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_question(&payload, 1);
+            assert_eq!(payload["history"]["start"], 0);
+            assert_eq!(payload["messages"][1]["message_id"], "giant-user");
+            assert_eq!(payload["messages"][1]["deferred_output"], true);
+            assert_eq!(payload["messages"][1]["content"], "");
         } else {
             assert_eq!(first.data_type, DataType::Snapshot);
             assert_question(&first.payload, 1);

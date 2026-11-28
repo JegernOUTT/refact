@@ -1,4 +1,6 @@
 import React from "react";
+import { http, HttpResponse } from "msw";
+import { server } from "../../utils/mockServer";
 import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -166,6 +168,83 @@ afterEach(() => {
 });
 
 describe("ToolRunGroup", () => {
+  it("keeps the collapsed summary, fetches full output on open, and fetches again after unload", async () => {
+    const chat = createDefaultChatState();
+    const threadId = chat.current_thread_id;
+    const first = call("large-run", "shell", { command: "ls" });
+    const second = call("small-run", "shell", { command: "pwd" });
+    const text = `full output start ${"x".repeat(40_001)} full output end`;
+    const messages: ChatMessages = [
+      { role: "user", content: "Run tools", message_id: "prompt" },
+      {
+        role: "assistant",
+        content: "",
+        message_id: "tool-owner",
+        tool_calls: [first, second],
+      },
+      {
+        role: "tool",
+        content: "",
+        message_id: "large-output",
+        tool_call_id: "large-run",
+        deferred_output: true,
+      },
+      tool("small-run", "ok"),
+      { role: "assistant", content: "Done", message_id: "answer" },
+    ];
+    chat.threads[threadId].thread.messages = messages;
+    const requested = vi.fn();
+    server.use(
+      http.get("*/v1/chats/:chatId/messages/:messageId", ({ params }) => {
+        requested({ chatId: params.chatId, messageId: params.messageId });
+        return HttpResponse.json({
+          role: "tool",
+          message_id: "large-output",
+          tool_call_id: "large-run",
+          content: text,
+        });
+      }),
+    );
+    const { user, store } = render(
+      <ToolRunGroup
+        group={toolRunOf(messages)}
+        threadId={threadId}
+        renderMember={(item) =>
+          item.type === "assistant" ? (
+            <ToolContent
+              toolCalls={item.view?.toolCalls ?? []}
+              threadId={threadId}
+            />
+          ) : null
+        }
+      />,
+      {
+        preloadedState: {
+          chat,
+          config: { host: "vscode", lspPort: 8001, themeProps: {} },
+        },
+      },
+    );
+    const toggle = screen.getByTestId("tool-run-toggle");
+    expect(toggle).toHaveTextContent("Ran 2 commands");
+    expect(requested).not.toHaveBeenCalled();
+    await user.click(toggle);
+    const raw = await screen.findByText("shell full output");
+    expect(raw.parentElement?.querySelector("pre")?.textContent).toBe(text);
+    expect(requested).toHaveBeenCalledExactlyOnceWith({
+      chatId: threadId,
+      messageId: "large-output",
+    });
+    expect(
+      store.getState().chat.threads[threadId]?.thread.messages[2]?.content,
+    ).toBe("");
+    await user.click(toggle);
+    expect(screen.queryByText("shell full output")).not.toBeInTheDocument();
+    await user.click(toggle);
+    await screen.findByText("shell full output");
+    expect(requested).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["live", "completed", "delivery"] as const)(
     "pins only explicit Python displays while collapsed (%s)",
     async (kind) => {

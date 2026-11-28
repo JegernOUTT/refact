@@ -534,6 +534,7 @@ export function useAllChatsSubscription() {
           "invalid_scope",
           "unsupported_topic",
           "open_failed",
+          "unavailable",
         ].includes(code);
         dispatch(markThreadSseError({ id: chatId, error, final }));
         dispatch(setSseStatus({ chatId, status: "disconnected", error }));

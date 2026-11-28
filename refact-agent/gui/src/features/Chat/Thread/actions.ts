@@ -104,6 +104,14 @@ function toMessageContent(
   return out.length ? out : "";
 }
 
+export const prependChatHistory = createAction<{
+  chatId: string;
+  before: number;
+  start: number;
+  revision: string;
+  messages: ChatMessages;
+}>("chatThread/prependChatHistory");
+
 export const newChatAction = createAction<
   (Partial<ChatThread> & { ordinaryDraft?: true }) | undefined
 >("chatThread/new");

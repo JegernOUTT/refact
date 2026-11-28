@@ -95,10 +95,12 @@ async function startInstantChatMock(
   baseURL: string | undefined,
   chunks: ChatMessage[][] = [],
   fresh = false,
+  older: ChatMessage[] = [],
 ) {
   const assets = new URL(baseURL ?? "").origin;
   const chatId = randomUUID();
   const commandPath = `/v1/chats/${chatId}/commands`;
+  const historyRevision = "fixture-history";
   let opened = !fresh;
   const subscriptions: { url: URL; response: ServerResponse }[] = [];
   const commands: {
@@ -194,6 +196,14 @@ async function startInstantChatMock(
                   queued_items: [],
                 },
                 messages: chunks.flat(),
+                ...(older.length > 0
+                  ? {
+                      history: {
+                        start: older.length,
+                        revision: historyRevision,
+                      },
+                    }
+                  : {}),
                 background_agents: [],
               });
             else if (topic === "catalog.caps")
@@ -236,6 +246,15 @@ async function startInstantChatMock(
           replace: [0, 0],
           is_cmd_executable: false,
         });
+      case `/v1/chats/${chatId}/history`:
+        return url.searchParams.get("before") === String(older.length) &&
+          url.searchParams.get("revision") === historyRevision
+          ? json(response, {
+              start: 0,
+              revision: historyRevision,
+              messages: older,
+            })
+          : json(response, {}, 409);
       case commandPath: {
         if (request.method !== "POST") break;
         const body: Buffer[] = [];
@@ -316,6 +335,66 @@ async function startInstantChatMock(
 
 const readInstantChat = (page: Page, requestId: string | null = null) =>
   page.evaluate((id) => window.readInstantChatFixture(id), requestId);
+
+test("opens paged history and preserves a live send while loading older messages", async ({
+  page,
+  baseURL,
+}) => {
+  const older: ChatMessage = {
+    role: "user",
+    message_id: "older",
+    content: "Older history",
+  };
+  const recent: ChatMessage = {
+    role: "assistant",
+    message_id: "recent",
+    content: "Latest available message",
+  };
+  const { chatId, subscriptions, commands, open, close, finishSend } =
+    await startInstantChatMock(baseURL, [[recent]], false, [older]);
+  try {
+    await open(page);
+    await expect(
+      page.getByText("Latest available message", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Older history", { exact: true })).toHaveCount(
+      0,
+    );
+    await page
+      .getByTestId("chat-form-textarea")
+      .fill("A new message from the browser");
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
+    await expect.poll(() => commands.length).toBe(1);
+    const command = commands[0].command;
+    if (command.type !== "user_message") throw new Error("Expected Send");
+    finishSend();
+    frame(subscriptions[0].response, {
+      chat_id: chatId,
+      type: "message_added",
+      seq: "2",
+      index: 2,
+      message: {
+        role: "user",
+        content: "A new message from the browser",
+        message_id: "live",
+        client_message_id: command.client_message_id,
+      },
+    });
+    await expect(
+      page.getByText("A new message from the browser", { exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Load older messages" }).click();
+    await expect
+      .poll(async () =>
+        (await readInstantChat(page)).messages.map((m) => m.message_id),
+      )
+      .toEqual(["older", "recent", "live"]);
+  } finally {
+    await close();
+  }
+});
 
 test("standalone Send reports progress before HTTP or chat SSE delivery", async ({
   page,

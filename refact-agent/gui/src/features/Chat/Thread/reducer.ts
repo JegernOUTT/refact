@@ -91,6 +91,7 @@ import {
   removeThreadTextFileByIndex,
   resetThreadTextFiles,
   applyChatEvent,
+  prependChatHistory,
   observeChatSettingsHeader,
   observeSubmissionReceipt,
   observeSubmissionSnapshot,
@@ -271,7 +272,9 @@ function carriesFlattenedPython(msg: ChatMessages[number]): boolean {
   return "python" in msg && (msg.role === "tool" || "tool_job_result" in msg);
 }
 
-const normalizeMessage = (msg: ChatMessages[number]): ChatMessages[number] => {
+export const normalizeMessage = (
+  msg: ChatMessages[number],
+): ChatMessages[number] => {
   if ("tool_job" in msg) {
     const { tool_job, ...rest } = msg;
     // ChatMessage.extra is flattened by serde on the wire. Keep the canonical
@@ -507,6 +510,17 @@ function rebuildMessageIndexById(
     }
   }
   return index;
+}
+
+function findHistoryMutationIndex(
+  rt: Draft<ChatThreadRuntime>,
+  messageId: string,
+  absoluteIndex?: number,
+) {
+  const index = findMessageIndexById(rt, messageId);
+  if (index >= 0 || !rt.history || absoluteIndex === undefined) return index;
+  const local = absoluteIndex - rt.history.start;
+  return rt.thread.messages[local]?.deferred_history_row === true ? local : -1;
 }
 
 function setIndexedMessage(
@@ -1718,6 +1732,23 @@ export const chatReducer = createReducer(initialState, (builder) => {
     if (rt) rt.waiting_for_response = action.payload.value;
   });
 
+  builder.addCase(prependChatHistory, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (
+      !rt?.history ||
+      rt.history.start !== payload.before ||
+      rt.history.revision !== payload.revision ||
+      payload.start + payload.messages.length !== payload.before
+    )
+      return;
+    rt.thread.messages = [
+      ...payload.messages.map(normalizeMessage),
+      ...rt.thread.messages,
+    ];
+    rt.history.start = payload.start;
+    rt.message_index_by_id = rebuildMessageIndexById(rt.thread.messages);
+  });
+
   builder.addCase(markThreadSseError, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
     if (!rt) return;
@@ -2158,9 +2189,24 @@ export const chatReducer = createReducer(initialState, (builder) => {
       case "snapshot": {
         const existingRuntime = rt;
         const existing = existingRuntime?.thread;
-        const snapshotMessages = (event.messages as ChatMessages).map(
-          normalizeMessage,
-        );
+        let snapshotMessages = event.messages.map(normalizeMessage);
+        const priorHistory = existingRuntime?.history;
+        let history = event.history;
+        if (
+          history &&
+          priorHistory?.revision === history.revision &&
+          priorHistory.start < history.start &&
+          existing
+        ) {
+          const prefixLength = history.start - priorHistory.start;
+          if (prefixLength <= existing.messages.length) {
+            snapshotMessages = [
+              ...existing.messages.slice(0, prefixLength),
+              ...snapshotMessages,
+            ];
+            history = { ...history, start: priorHistory.start };
+          }
+        }
         const backgroundAgents = {
           ...(existingRuntime?.background_agents ?? {}),
         };
@@ -2410,6 +2456,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
             },
           },
           snapshot_received: true,
+          history,
+          context_rebuild_reason: event.context_rebuild_reason,
           sse_status_authoritative: true,
           is_compressing:
             typeof event.runtime.is_compressing === "boolean"
@@ -2678,6 +2726,10 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
+        if (rt.history && event.history_revision) {
+          rt.history.revision = event.history_revision;
+          rt.context_rebuild_reason = event.context_rebuild_reason;
+        }
         const msg = normalizeMessage(event.message);
         const messageId = "message_id" in msg ? msg.message_id : null;
         if (messageId) {
@@ -2709,9 +2761,15 @@ export const chatReducer = createReducer(initialState, (builder) => {
             break;
           }
         }
+        const start = rt.history?.start ?? 0;
+        if (rt.history && event.index < start) {
+          rt.history.start++;
+          rt.last_applied_seq = event.seq;
+          break;
+        }
         const clampedIndex = Math.max(
           0,
-          Math.min(event.index, rt.thread.messages.length),
+          Math.min(event.index - start, rt.thread.messages.length),
         );
         if (clampedIndex === rt.thread.messages.length) {
           appendIndexedMessage(rt, msg);
@@ -2748,7 +2806,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
-        const idx = findMessageIndexById(rt, event.message_id);
+        if (rt.history && event.history_revision) {
+          rt.history.revision = event.history_revision;
+          rt.context_rebuild_reason = event.context_rebuild_reason;
+        }
+        const idx = findHistoryMutationIndex(rt, event.message_id, event.index);
         if (idx >= 0) {
           setIndexedMessage(rt, idx, normalizeMessage(event.message));
           prunePythonRuns(rt);
@@ -2767,9 +2829,19 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
-        const idx = findMessageIndexById(rt, event.message_id);
+        if (rt.history && event.history_revision) {
+          rt.history.revision = event.history_revision;
+          rt.context_rebuild_reason = event.context_rebuild_reason;
+        }
+        const idx = findHistoryMutationIndex(rt, event.message_id, event.index);
         if (idx >= 0) {
           removeIndexedMessage(rt, idx);
+        } else if (
+          rt.history &&
+          event.index !== undefined &&
+          event.index < rt.history.start
+        ) {
+          rt.history.start--;
         }
         rt.last_applied_seq = event.seq;
         break;
@@ -2785,9 +2857,16 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
+        if (rt.history && event.history_revision) {
+          rt.history.revision = event.history_revision;
+          rt.context_rebuild_reason = event.context_rebuild_reason;
+        }
+        const start = rt.history?.start ?? 0;
+        if (rt.history && event.from_index < start)
+          rt.history.start = Math.max(0, event.from_index);
         const clampedIndex = Math.max(
           0,
-          Math.min(event.from_index, rt.thread.messages.length),
+          Math.min(event.from_index - start, rt.thread.messages.length),
         );
         for (const message of rt.thread.messages.slice(clampedIndex)) {
           if (isToolCallMessage(message)) {

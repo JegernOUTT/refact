@@ -163,7 +163,8 @@ export function useHistoryEdit(chatId: string) {
       return run(
         {
           type: "retry_from_index",
-          index,
+          index:
+            index + (selectRuntimeById(state, chatId)?.history?.start ?? 0),
           content: convertUserMessageContent(newContent),
           expected_message_id: messageId,
           expected_settings_revision: revision,

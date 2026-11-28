@@ -1,3 +1,5 @@
+import { createContext, useContext } from "react";
+import type { ToolResult } from "../../../services/refact/types";
 import type { RootState } from "../../../app/store";
 import { useThreadId } from "../../../features/Chat/Thread";
 import {
@@ -37,7 +39,12 @@ export function selectIsToolCallInFlight(
   return false;
 }
 
+export const LoadedToolResult = createContext<ToolResult | undefined>(
+  undefined,
+);
+
 export function useToolCallActivity(toolCallId?: string, threadId?: string) {
+  const loaded = useContext(LoadedToolResult);
   const contextThreadId = useThreadId();
   const resolvedThreadId = threadId ?? contextThreadId;
   const result = useAppSelector((state) =>
@@ -48,5 +55,9 @@ export function useToolCallActivity(toolCallId?: string, threadId?: string) {
       !selectToolResultByThreadAndId(state, resolvedThreadId, toolCallId) &&
       selectIsToolCallInFlight(state, resolvedThreadId, toolCallId),
   );
-  return { result, isRunning, threadId: resolvedThreadId };
+  return {
+    result: toolCallId && loaded?.tool_call_id === toolCallId ? loaded : result,
+    isRunning,
+    threadId: resolvedThreadId,
+  };
 }

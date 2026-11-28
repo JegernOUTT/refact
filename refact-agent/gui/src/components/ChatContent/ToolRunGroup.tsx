@@ -49,6 +49,7 @@ import {
   revealProcessOutput,
 } from "./revealProcessOutput";
 import styles from "./ToolRunGroup.module.css";
+import { ToolRunExpandedProvider } from "./useDeferredChatMessages";
 
 type CallFlags = ToolRunCallState & { attention: boolean };
 
@@ -391,11 +392,13 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
         >
           <div className={styles.panelShell}>
             <div className={styles.members} data-testid="tool-run-members">
-              {group.members.map((member) => (
-                <div className={styles.member} key={member.key}>
-                  {renderMember(member)}
-                </div>
-              ))}
+              <ToolRunExpandedProvider value={isOpen}>
+                {group.members.map((member) => (
+                  <div className={styles.member} key={member.key}>
+                    {renderMember(member)}
+                  </div>
+                ))}
+              </ToolRunExpandedProvider>
             </div>
           </div>
         </div>

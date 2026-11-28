@@ -1,5 +1,6 @@
 import {
   AssistantMessage,
+  type ChatMessage,
   ChatContextFile,
   ChatMessages,
   DiffChunk,
@@ -745,6 +746,12 @@ function isEmptyUserMessage(message: UserMessage): boolean {
 }
 
 export type DisplayItem =
+  | {
+      type: "deferred";
+      key: string;
+      messageIndex: number;
+      message: ChatMessage;
+    }
   | DisplayItemToolJobResult
   | DisplayItemAssistant
   | DisplayItemUser
@@ -943,6 +950,16 @@ function buildDisplayItemsFromIndex(
     }
 
     if (isToolMessage(head)) continue;
+
+    if (head.deferred_output === true || head.deferred_history_row === true) {
+      items.push({
+        type: "deferred",
+        key: getMessageKey(head, i),
+        messageIndex: i,
+        message: head,
+      });
+      continue;
+    }
 
     if (isCompressedAssistantPairedWithReport(messages, i)) continue;
 

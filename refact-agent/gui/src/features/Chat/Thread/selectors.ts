@@ -58,7 +58,6 @@ import {
 } from "../../../services/refact/privacy";
 import {
   computeActiveContext,
-  isGenerationGatedByContext,
   describeActiveContextGate,
   type ActiveContext,
 } from "../../../utils/activeContext";
@@ -501,6 +500,9 @@ export const selectModelById = (state: RootState, chatId: string) =>
 export const selectMessagesById = (state: RootState, chatId: string) =>
   state.chat.threads[chatId]?.thread.messages ?? EMPTY_MESSAGES;
 
+export const selectChatHistoryById = (state: RootState, chatId: string) =>
+  selectRuntimeById(state, chatId)?.history;
+
 export const selectMessages = (state: RootState) =>
   selectMessagesById(state, state.chat.current_thread_id);
 
@@ -576,8 +578,7 @@ export const selectActiveContextStatusById = (
 export const selectContextRebuildRequiredById = (
   state: RootState,
   chatId: string,
-): boolean =>
-  isGenerationGatedByContext(selectActiveContextById(state, chatId));
+): boolean => selectContextRebuildMessageById(state, chatId) !== null;
 
 export const selectContextRebuildRequired = (state: RootState): boolean =>
   selectContextRebuildRequiredById(state, state.chat.current_thread_id);
@@ -585,8 +586,16 @@ export const selectContextRebuildRequired = (state: RootState): boolean =>
 export const selectContextRebuildMessageById = (
   state: RootState,
   chatId: string,
-): string | null =>
-  describeActiveContextGate(selectActiveContextById(state, chatId));
+): string | null => {
+  const reason = selectRuntimeById(state, chatId)?.context_rebuild_reason;
+  if (reason === undefined)
+    return describeActiveContextGate(selectActiveContextById(state, chatId));
+  return describeActiveContextGate(
+    reason === "legacy_rebuild_required"
+      ? { status: "legacy_rebuild_required", reason: null }
+      : { status: reason ? "blocked" : "none", reason },
+  );
+};
 
 export const selectContextRebuildMessage = (state: RootState): string | null =>
   selectContextRebuildMessageById(state, state.chat.current_thread_id);
