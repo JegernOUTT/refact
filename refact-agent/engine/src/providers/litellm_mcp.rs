@@ -236,9 +236,11 @@ pub async fn gateway_identity(config_path: &str) -> Result<Option<String>, Strin
 
 pub async fn logout_gateway(config_path: &str) -> Result<bool, String> {
     let _guard = operation_lock().lock().await;
-    if active_binding(config_path).await?.is_none() {
+    let Some((active, _)) = active_binding(config_path).await? else {
         return Ok(false);
-    }
+    };
+    let owner = active.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
+    crate::integrations::mcp::mcp_auth::clear_private_tokens(&owner.config_dir, config_path).await?;
     if let Some(binding) = bindings()
         .lock()
         .map_err(|_| "MCP binding unavailable".to_string())?
@@ -251,6 +253,12 @@ pub async fn logout_gateway(config_path: &str) -> Result<bool, String> {
         .await
         .map_err(|_| "Cannot clear managed OAuth session".to_string())?;
     Ok(true)
+}
+
+pub(crate) async fn load_gateway_tokens(config_path: &str) -> Result<Option<crate::integrations::mcp::mcp_auth::MCPOAuthTokens>, String> {
+    let Some((binding, _)) = active_binding(config_path).await? else { return Ok(None) };
+    let owner = binding.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
+    crate::integrations::mcp::mcp_auth::load_private_tokens(&owner.config_dir, config_path).await
 }
 
 pub async fn gateway_transport_url(config_path: &str) -> Result<Option<String>, String> {
@@ -296,9 +304,9 @@ pub async fn persist_gateway_tokens(
     {
         return Err("LiteLLM identity or resource changed during authentication".into());
     }
-    crate::integrations::mcp::mcp_auth::save_tokens_to_config(config_path, tokens)
-        .await
-        .map_err(|_| "Cannot save managed OAuth session".to_string())
+    let owner = binding.gcx.upgrade().ok_or("LiteLLM provider is no longer active")?;
+    crate::integrations::mcp::mcp_auth::clear_tokens_from_config(config_path).await?;
+    crate::integrations::mcp::mcp_auth::save_private_tokens(&owner.config_dir, config_path, tokens).await
 }
 
 pub async fn gateway_headers(
@@ -1172,6 +1180,8 @@ mod tests {
             client_secret: None,
             scopes: Vec::new(),
             bound_url: Some("https://other.example/mcp".into()),
+            bound_issuer: None,
+            resource_metadata_url: None,
         };
         assert!(
             persist_gateway_tokens(&file, &identity, expected_url, &tokens)
@@ -1182,10 +1192,15 @@ mod tests {
         persist_gateway_tokens(&file, &identity, expected_url, &tokens)
             .await
             .unwrap();
-        assert!(tokio::fs::read_to_string(&file)
-            .await
-            .unwrap()
-            .contains("oauth-access"));
+        assert_eq!(
+            crate::integrations::mcp::mcp_auth::load_private_tokens(&gcx.config_dir, &file)
+                .await
+                .unwrap(),
+            Some(tokens.clone())
+        );
+        let yaml = tokio::fs::read_to_string(&file).await.unwrap();
+        assert!(!yaml.contains("oauth-access"));
+        assert!(!yaml.contains("oauth-refresh"));
         stop(&gcx, &file, true).await;
         assert!(
             persist_gateway_tokens(&file, &identity, expected_url, &tokens)
@@ -1204,12 +1219,14 @@ mod tests {
             client_secret: None,
             scopes: Vec::new(),
             bound_url: Some(url.into()),
+            bound_issuer: None,
+            resource_metadata_url: None,
         }
     }
 
     #[tokio::test]
     async fn managed_logout_fences_stale_flows_and_clears_tokens() {
-        let (_gcx, file, _) = binding_fixture().await;
+        let (gcx, file, _) = binding_fixture().await;
         let url = "https://gateway.example/proxy/Slack/mcp";
         let old_identity = gateway_identity(&file).await.unwrap().unwrap();
         let tokens = sample_tokens(url);
@@ -1218,8 +1235,9 @@ mod tests {
             .unwrap();
         assert!(logout_gateway(&file).await.unwrap());
         assert!(
-            crate::integrations::mcp::mcp_auth::load_tokens_from_config(&file)
+            crate::integrations::mcp::mcp_auth::load_private_tokens(&gcx.config_dir, &file)
                 .await
+                .unwrap()
                 .is_none()
         );
         assert!(
@@ -1285,8 +1303,9 @@ mod tests {
         assert_eq!(view["removed"], false);
         assert_eq!(view["access"], "unknown");
         assert!(
-            crate::integrations::mcp::mcp_auth::load_tokens_from_config(&file)
+            crate::integrations::mcp::mcp_auth::load_private_tokens(&gcx.config_dir, &file)
                 .await
+                .unwrap()
                 .is_some()
         );
         assert!(check_dispatch(&gcx, &file).await.is_err());

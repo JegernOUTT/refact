@@ -276,13 +276,19 @@ pub async fn delete_integration_config(
 ) -> Result<(), ScratchError> {
     let roots = configured_integration_roots(gcx.clone()).await;
     validate_integration_path(path, &roots)?;
+    let config_path = path.to_string_lossy();
+    let lifecycle = super::integr_mcp_common::mcp_lifecycle_lock(&config_path).await;
+    super::mcp_auth::clear_private_tokens(&gcx.config_dir, &config_path)
+        .await
+        .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     std::fs::remove_file(path).map_err(|_| {
         ScratchError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "failed to delete integration config".into(),
         )
     })?;
-    super::integr_mcp_common::remove_mcp_session_for_config(gcx, &path.to_string_lossy()).await;
+    drop(lifecycle);
+    super::integr_mcp_common::remove_mcp_session_if_config_missing(gcx, &config_path).await;
     Ok(())
 }
 

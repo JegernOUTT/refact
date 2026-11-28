@@ -213,6 +213,8 @@ pub struct CommandLine {
     pub daemon_endpoint: String,
     #[arg(skip = daemon_auth_token_from_env())]
     pub daemon_auth_token: Option<String>,
+    #[arg(skip = std::env::var_os("REFACT_MCP_OAUTH_CALLBACK_URL"))]
+    pub mcp_oauth_callback_url: Option<std::ffi::OsString>,
     #[arg(
         long,
         default_value = "",
@@ -1825,6 +1827,7 @@ pub mod tests {
             no_scheduler: false,
             daemon_endpoint: String::new(),
             daemon_auth_token: None,
+            mcp_oauth_callback_url: None,
             project_id: String::new(),
         };
 

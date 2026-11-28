@@ -76,6 +76,10 @@ impl MCPTransportInitializer for IntegrationMCPSse {
             return Some(client);
         }
 
+        if handler.oauth_login_pending().await {
+            return None;
+        }
+
         let remaining = init_timeout.saturating_sub(started.elapsed().as_secs());
         if remaining < 5 {
             let msg =

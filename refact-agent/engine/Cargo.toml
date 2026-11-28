@@ -465,8 +465,8 @@ petgraph.workspace = true
 
 # There you can use a local copy
 # rmcp = { path = "../../../rust-sdk/crates/rmcp/", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
-# Pinned to a known-good rmcp rev because upstream main drifts; the engine Cargo.lock is tracked.
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "63583b164f54ec6ed2f17c98450487c747d34aeb", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+# Official rmcp 3.12.0 release revision (engine lockfile is tracked).
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 oauth2 = { version = "5.0", default-features = false }
 dirs.workspace = true
 tokenizers.workspace = true
@@ -479,7 +479,7 @@ refact-agents-core = { path = "crates/refact-agents-core", features = ["test-sup
 refact-exec = { path = "crates/refact-exec", features = ["test-support"] }
 # Same pinned rev as the main dependency; integration tests drive the MCP
 # client stack directly (tests/mcp_stdio_e2e.rs).
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "63583b164f54ec6ed2f17c98450487c747d34aeb", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 serde_json.workspace = true
 tempfile.workspace = true
 proptest = "1.4"

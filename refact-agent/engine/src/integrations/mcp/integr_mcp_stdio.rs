@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use tokio::sync::Mutex as AMutex;
 use tokio::time::timeout;
 use tokio::time::Duration;
-use rmcp::serve_client;
+use rmcp::{RoleClient, service::serve_client_with_lifecycle};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, DiscoverRequestMethod, ErrorData, RequestId, ServerJsonRpcMessage};
+use rmcp::transport::Transport;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -14,7 +16,62 @@ use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::{IntegrationTrait, IntegrationCommon};
 use super::session_mcp::{McpClientHandler, McpRunningService, SessionMCP, add_log_entry};
 use super::mcp_path_resolution;
-use super::integr_mcp_common::{CommonMCPSettings, MCPTransportInitializer, impl_mcp_integration_trait};
+use super::integr_mcp_common::{CommonMCPSettings, MCPTransportInitializer, impl_mcp_integration_trait, discovery_budget, modern_client_lifecycle};
+
+struct DiscoveryDeadline<T> {
+    inner: T,
+    budget: Duration,
+    probe: Option<(RequestId, tokio::time::Instant)>,
+    expired: Option<RequestId>,
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for DiscoveryDeadline<T> {
+    type Error = T::Error;
+
+    fn send(&mut self, message: ClientJsonRpcMessage) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        if let ClientJsonRpcMessage::Request(request) = &message {
+            if matches!(&request.request, ClientRequest::DiscoverRequest(_)) {
+                self.probe = Some((request.id.clone(), tokio::time::Instant::now() + self.budget));
+            }
+        }
+        self.inner.send(message)
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        loop {
+            let message = if let Some((id, deadline)) = self.probe.clone() {
+                match tokio::time::timeout_at(deadline, self.inner.receive()).await {
+                    Ok(message) => message?,
+                    Err(_) => {
+                        self.probe = None;
+                        self.expired = Some(id.clone());
+                        return Some(ServerJsonRpcMessage::error(
+                            ErrorData::method_not_found::<DiscoverRequestMethod>(), Some(id),
+                        ));
+                    }
+                }
+            } else {
+                self.inner.receive().await?
+            };
+            let response_id = match &message {
+                ServerJsonRpcMessage::Response(response) => Some(&response.id),
+                ServerJsonRpcMessage::Error(error) => error.id.as_ref(),
+                _ => None,
+            };
+            if response_id.is_some() && response_id == self.expired.as_ref() {
+                continue;
+            }
+            if response_id.is_some() && response_id == self.probe.as_ref().map(|(id, _)| id) {
+                self.probe = None;
+            }
+            return Some(message);
+        }
+    }
+
+    fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Default, Debug)]
 pub struct SettingsMCPStdio {
@@ -151,9 +208,18 @@ impl MCPTransportInitializer for IntegrationMCPStdio {
             }
         }
 
+        let lifecycle = if handler.restricted {
+            rmcp::service::ClientLifecycleMode::Initialize
+        } else {
+            modern_client_lifecycle()
+        };
         match timeout(
             Duration::from_secs(init_timeout),
-            serve_client(handler, transport),
+            serve_client_with_lifecycle(
+                handler,
+                DiscoveryDeadline { inner: transport, budget: discovery_budget(init_timeout), probe: None, expired: None },
+                lifecycle,
+            ),
         )
         .await
         {

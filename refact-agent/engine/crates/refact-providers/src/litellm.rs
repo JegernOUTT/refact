@@ -82,7 +82,7 @@ impl std::fmt::Debug for LiteLLMProvider {
                 &self
                     .oauth_callback_url
                     .as_deref()
-                    .and_then(|raw| validate_explicit_callback_url(raw).ok()),
+                    .and_then(|raw| validate_mcp_oauth_callback_url(raw).ok()),
             )
             .finish_non_exhaustive()
     }
@@ -1612,7 +1612,7 @@ impl LiteLLMProvider {
 
     pub fn validated_callback_url(&self, http_port: u16) -> Result<String, LiteLLMFailure> {
         match explicit_callback_url(self.oauth_callback_url.as_deref()) {
-            Some(raw) => validate_explicit_callback_url(raw),
+            Some(raw) => validate_mcp_oauth_callback_url(raw),
             None => Ok(format!(
                 "http://127.0.0.1:{http_port}{MCP_OAUTH_CALLBACK_PATH}"
             )),
@@ -1810,7 +1810,7 @@ fn validate_mcp_gateway_url(raw: &str) -> Result<String, LiteLLMFailure> {
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-fn validate_explicit_callback_url(raw: &str) -> Result<String, LiteLLMFailure> {
+pub fn validate_mcp_oauth_callback_url(raw: &str) -> Result<String, LiteLLMFailure> {
     let invalid = || {
         LiteLLMFailure::new(
             LiteLLMFeatureState::NotConfigured,
@@ -2036,7 +2036,7 @@ available:
                     .ok_or_else(|| "oauth_callback_url must be a string".to_string())?;
                 match explicit_callback_url(Some(raw)) {
                     Some(raw) => Some(
-                        validate_explicit_callback_url(raw).map_err(|failure| failure.message)?,
+                        validate_mcp_oauth_callback_url(raw).map_err(|failure| failure.message)?,
                     ),
                     None => None,
                 }

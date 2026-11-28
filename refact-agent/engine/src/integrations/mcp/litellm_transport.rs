@@ -2,16 +2,20 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::stream::BoxStream;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+    StreamableHttpResponseLimits,
 };
-use rmcp::model::ClientJsonRpcMessage;
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
 use sse_stream::Sse;
 
 use crate::global_context::GlobalContext;
+use super::mcp_auth::{MCPTokenManager, NativeOAuthTokenProvider};
+use super::session_mcp::RuntimeOAuthChallenge;
 
 pub trait GatewayCredentialSource: Clone + Send + Sync + 'static {
     fn headers(
@@ -88,6 +92,15 @@ pub struct GatewayClient<C, S> {
     inner: C,
     config_path: Arc<str>,
     source: S,
+    credential: Option<RequestCredential>,
+    oauth_challenge: Option<RuntimeOAuthChallenge>,
+    discovery_budget: Option<Duration>,
+}
+
+#[derive(Clone)]
+enum RequestCredential {
+    Machine(Arc<MCPTokenManager>),
+    Interactive(Arc<NativeOAuthTokenProvider>),
 }
 
 impl<C, S> GatewayClient<C, S> {
@@ -96,7 +109,30 @@ impl<C, S> GatewayClient<C, S> {
             inner,
             config_path: Arc::from(config_path),
             source,
+            credential: None,
+            oauth_challenge: None,
+            discovery_budget: None,
         }
+    }
+
+    pub(super) fn with_discovery_budget(mut self, budget: Duration) -> Self {
+        self.discovery_budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn with_client_credentials(mut self, manager: MCPTokenManager) -> Self {
+        self.credential = Some(RequestCredential::Machine(Arc::new(manager)));
+        self
+    }
+
+    pub(super) fn with_interactive_oauth(
+        mut self,
+        provider: Arc<NativeOAuthTokenProvider>,
+        challenge: Option<RuntimeOAuthChallenge>,
+    ) -> Self {
+        self.credential = Some(RequestCredential::Interactive(provider));
+        self.oauth_challenge = challenge;
+        self
     }
 }
 
@@ -108,6 +144,7 @@ async fn merged<S: GatewayCredentialSource, E: std::error::Error + Send + Sync +
     source: &S,
     config_path: &str,
     uri: &str,
+    credential: Option<&RequestCredential>,
     mut custom: HashMap<HeaderName, HeaderValue>,
 ) -> Result<HashMap<HeaderName, HeaderValue>, StreamableHttpError<E>> {
     if let Some(trusted) = resolve_request_headers(source, config_path, uri)
@@ -115,6 +152,15 @@ async fn merged<S: GatewayCredentialSource, E: std::error::Error + Send + Sync +
         .map_err(refused)?
     {
         custom.extend(trusted);
+    } else if let Some(credential) = credential {
+        let token = match credential {
+            RequestCredential::Machine(manager) => manager.get_token().await,
+            RequestCredential::Interactive(provider) => provider.get_token().await,
+        }.map_err(refused)?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| refused("Invalid MCP OAuth access token".into()))?;
+        value.set_sensitive(true);
+        custom.insert(reqwest::header::AUTHORIZATION, value);
     }
     Ok(custom)
 }
@@ -136,17 +182,74 @@ where
     ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
            + Send
            + '_ {
+        self.post_message_with_response_limits(
+            uri, message, session_id, auth_header, custom_headers,
+            StreamableHttpResponseLimits::default(),
+        )
+    }
+
+    fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
+           + Send
+           + '_ {
         async move {
-            let h = merged::<S, C::Error>(&self.source, &self.config_path, &uri, custom_headers)
-                .await?;
+            let h = merged::<S, C::Error>(
+                &self.source,
+                &self.config_path,
+                &uri,
+                self.credential.as_ref(),
+                custom_headers,
+            )
+            .await?;
             let auth_header = if h.contains_key(&HeaderName::from_static("authorization")) {
                 None
             } else {
                 auth_header
             };
-            self.inner
-                .post_message(uri, message, session_id, auth_header, h)
-                .await
+            let discovery = match &message {
+                ClientJsonRpcMessage::Request(request)
+                    if matches!(&request.request, ClientRequest::DiscoverRequest(_)) =>
+                {
+                    self.discovery_budget.map(|budget| (request.id.clone(), budget))
+                }
+                _ => None,
+            };
+            let post = self.inner
+                .post_message_with_response_limits(uri, message, session_id, auth_header, h, limits);
+            let result = if let Some((id, budget)) = discovery {
+                match tokio::time::timeout(budget, async {
+                    let (message, session_id) = post.await?.expect_initialized().await?;
+                    Ok(StreamableHttpPostResponse::Json(message, session_id))
+                }).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::error(
+                            ErrorData::method_not_found::<rmcp::model::DiscoverRequestMethod>(),
+                            Some(id),
+                        ),
+                        None,
+                    )),
+                }
+            } else {
+                post.await
+            };
+            if let Some(challenge) = &self.oauth_challenge {
+                match &result {
+                    Err(StreamableHttpError::AuthRequired(error)) =>
+                        challenge.observe(401, Some(&error.www_authenticate_header)).await,
+                    Err(StreamableHttpError::InsufficientScope(error)) =>
+                        challenge.observe(403, Some(&error.www_authenticate_header)).await,
+                    _ => {}
+                }
+            }
+            result
         }
     }
 
@@ -158,8 +261,14 @@ where
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> impl Future<Output = Result<(), StreamableHttpError<Self::Error>>> + Send + '_ {
         async move {
-            let h = merged::<S, C::Error>(&self.source, &self.config_path, &uri, custom_headers)
-                .await?;
+            let h = merged::<S, C::Error>(
+                &self.source,
+                &self.config_path,
+                &uri,
+                self.credential.as_ref(),
+                custom_headers,
+            )
+            .await?;
             let auth_header = if h.contains_key(&HeaderName::from_static("authorization")) {
                 None
             } else {
@@ -174,7 +283,7 @@ where
     fn get_stream(
         &self,
         uri: Arc<str>,
-        session_id: Arc<str>,
+        session_id: Option<Arc<str>>,
         last_event_id: Option<String>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
@@ -185,16 +294,45 @@ where
         >,
     > + Send
            + '_ {
+        self.get_stream_with_max_sse_event_size(
+            uri, session_id, last_event_id, auth_header, custom_headers,
+            StreamableHttpResponseLimits::default().max_sse_event_size,
+        )
+    }
+
+    fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<
+        Output = Result<
+            BoxStream<'static, Result<Sse, SseError>>,
+            StreamableHttpError<Self::Error>,
+        >,
+    > + Send
+           + '_ {
         async move {
-            let h = merged::<S, C::Error>(&self.source, &self.config_path, &uri, custom_headers)
-                .await?;
+            let h = merged::<S, C::Error>(
+                &self.source,
+                &self.config_path,
+                &uri,
+                self.credential.as_ref(),
+                custom_headers,
+            )
+            .await?;
             let auth_header = if h.contains_key(&HeaderName::from_static("authorization")) {
                 None
             } else {
                 auth_header
             };
             self.inner
-                .get_stream(uri, session_id, last_event_id, auth_header, h)
+                .get_stream_with_max_sse_event_size(
+                    uri, session_id, last_event_id, auth_header, h, max_sse_event_size,
+                )
                 .await
         }
     }
@@ -319,7 +457,7 @@ mod tests {
         async fn get_stream(
             &self,
             _: Arc<str>,
-            _: Arc<str>,
+            _: Option<Arc<str>>,
             _: Option<String>,
             _: Option<String>,
             _: HashMap<HeaderName, HeaderValue>,

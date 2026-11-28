@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 /// Maximum bytes of text content returned from a single MCP tool call.
 /// Prevents runaway context window growth from excessively large tool responses.
 const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024; // 200 KB
-use rmcp::model::{RawContent, CallToolRequestParams, Tool as McpTool};
+use rmcp::model::{ContentBlock, CallToolRequestParams, Tool as McpTool};
 use tokio::sync::Mutex as AMutex;
 use tokio::time::timeout;
 use tokio::time::Duration;
@@ -22,7 +22,7 @@ use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
 use crate::integrations::integr_abstract::{IntegrationCommon, IntegrationConfirmation};
 use crate::privacy::destinations::clear_for_mcp;
 use super::session_mcp::{
-    McpRunningService, MCPConnectionStatus, add_log_entry, mcp_session_wait_startup_bounded,
+    McpClientSlot, MCP_MRTR_MAX_ROUNDS, MCPConnectionStatus, add_log_entry, mcp_session_wait_startup_bounded,
     redact_sensitive_json,
 };
 
@@ -262,7 +262,7 @@ pub struct ToolMCP {
     pub model_name: String,
     pub common: IntegrationCommon,
     pub config_path: String,
-    pub mcp_client: Arc<AMutex<Option<McpRunningService>>>,
+    pub mcp_client: McpClientSlot,
     pub mcp_tool: McpTool,
     pub request_timeout: u64,
     pub init_timeout: u64,
@@ -419,10 +419,9 @@ impl Tool for ToolMCP {
             &producing_messages,
             |call_params| call_params,
         )?;
-        let peer = {
-            let mcp_client_locked = self.mcp_client.lock().await;
-            match &*mcp_client_locked {
-                Some(client) => client.peer().clone(),
+        let client = self.mcp_client.lock().await.clone();
+        let client = match client {
+                Some(client) => client,
                 None => {
                     let msg = format!("MCP client for '{}' is not available", self.mcp_tool.name);
                     crate::buddy::actor::report_error_persisted(
@@ -435,7 +434,6 @@ impl Tool for ToolMCP {
                     .await;
                     return Err(msg);
                 }
-            }
         };
 
         let call_start = session_metrics.lock().await.record_call_start();
@@ -445,7 +443,7 @@ impl Tool for ToolMCP {
             .unwrap_or_default();
         let result_probably = match timeout(
             Duration::from_secs(self.request_timeout),
-            peer.call_tool(call_params),
+            client.call_tool_with_mrtr_max_rounds(call_params, MCP_MRTR_MAX_ROUNDS),
         )
         .await
         {
@@ -481,8 +479,8 @@ impl Tool for ToolMCP {
                 let mut elements = Vec::new();
                 let mut total_text_bytes: usize = 0;
                 for content in result.content {
-                    match content.raw {
-                        RawContent::Text(text_content) => {
+                    match content {
+                        ContentBlock::Text(text_content) => {
                             let text = truncate_to_byte_limit(
                                 text_content.text,
                                 MAX_TOOL_OUTPUT_BYTES,
@@ -493,7 +491,7 @@ impl Tool for ToolMCP {
                                 m_content: text,
                             });
                         }
-                        RawContent::Image(image_content) => {
+                        ContentBlock::Image(image_content) => {
                             if model_supports_multimodality {
                                 let mime_type = if image_content.mime_type.starts_with("image/") {
                                     image_content.mime_type
@@ -511,7 +509,7 @@ impl Tool for ToolMCP {
                                 })
                             }
                         }
-                        RawContent::Audio(audio_content) => elements.push(MultimodalElement {
+                        ContentBlock::Audio(audio_content) => elements.push(MultimodalElement {
                             m_type: "text".to_string(),
                             m_content: format!(
                                 "[Audio content: {}, {} bytes - audio playback not supported]",
@@ -519,7 +517,7 @@ impl Tool for ToolMCP {
                                 audio_content.data.len(),
                             ),
                         }),
-                        RawContent::Resource(embedded) => {
+                        ContentBlock::Resource(embedded) => {
                             let raw_text = match &embedded.resource {
                                 rmcp::model::ResourceContents::TextResourceContents {
                                     uri,
@@ -548,6 +546,7 @@ impl Tool for ToolMCP {
                                         blob.len(),
                                     )
                                 }
+                                _ => "[unsupported resource]".to_owned(),
                             };
                             let text = truncate_to_byte_limit(
                                 raw_text,
@@ -559,12 +558,16 @@ impl Tool for ToolMCP {
                                 m_content: text,
                             });
                         }
-                        RawContent::ResourceLink(resource) => {
+                        ContentBlock::ResourceLink(resource) => {
                             elements.push(MultimodalElement {
                                 m_type: "text".to_string(),
                                 m_content: format!("[Resource link: {}]", resource.uri),
                             });
                         }
+                        _ => elements.push(MultimodalElement {
+                            m_type: "text".to_string(),
+                            m_content: "[unsupported content]".to_string(),
+                        }),
                     }
                 }
 
@@ -765,6 +768,7 @@ fn attach_observation_unavailable(message: &mut ChatMessage, reason: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrations::mcp::session_mcp::McpRunningService;
     use refact_privacy::{Attribution, PrivacyPolicy, PrivacyRecord, Zone};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -938,7 +942,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            *tool.mcp_client.lock().await = Some(client);
+            *tool.mcp_client.lock().await = Some(Arc::new(client));
             let ccx = AtCommandsContext::new_with_abort(
                 crate::app_state::AppState::from_gcx(gcx.clone()).await,
                 4096,
@@ -983,7 +987,7 @@ mod tests {
                 assert_eq!(recorded.metrics.successful_calls, 0);
                 assert_eq!(recorded.metrics.reconnect_count, 0);
             }
-            let client = tool.mcp_client.lock().await.take().unwrap();
+            let client = Arc::try_unwrap(tool.mcp_client.lock().await.take().unwrap()).ok().unwrap();
             let _ = timeout(Duration::from_secs(2), client.cancel())
                 .await
                 .unwrap();

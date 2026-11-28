@@ -523,6 +523,8 @@ fn into_tokens(
         client_secret: None,
         scopes,
         bound_url: Some(bound_url.to_string()),
+        bound_issuer: None,
+        resource_metadata_url: None,
     }
 }
 
@@ -820,8 +822,8 @@ pub async fn current_gateway_access_token(
     let Some(identity) = managed_identity(config_path).await? else {
         return Ok(None);
     };
-    let Some(tokens) = super::load_tokens_from_config(config_path)
-        .await
+    let Some(tokens) = crate::providers::litellm_mcp::load_gateway_tokens(config_path)
+        .await?
         .filter(|t| !t.access_token.is_empty())
     else {
         return Ok(None);
@@ -844,8 +846,8 @@ pub async fn current_gateway_access_token(
         .or_default()
         .clone();
     let _guard = lock.lock().await;
-    let tokens = super::load_tokens_from_config(config_path)
-        .await
+    let tokens = crate::providers::litellm_mcp::load_gateway_tokens(config_path)
+        .await?
         .filter(|t| !t.access_token.is_empty())
         .ok_or_else(|| "OAuth session was signed out".to_string())?;
     if !super::needs_refresh(&tokens) {

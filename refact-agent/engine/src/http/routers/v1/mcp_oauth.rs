@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,8 +13,8 @@ use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::integrations::mcp::{event_state, mcp_auth::gateway_oauth};
 use crate::integrations::mcp::mcp_auth::{
-    MCPOAuthSessionManager, clear_tokens_from_config, ensure_oauth2_pkce_auth_type,
-    load_tokens_from_config, save_tokens_to_config,
+    MCPAuthSettings, MCPOAuthSessionManager, clear_tokens_from_config, ensure_oauth2_pkce_auth_type,
+    load_private_tokens, save_private_tokens, clear_private_tokens, validate_native_config,
 };
 
 fn html_escape(s: &str) -> String {
@@ -114,7 +115,33 @@ async fn validate_mcp_config_path(
     Ok(config_path.to_string())
 }
 
+async fn persist_native_tokens(
+    gcx: &Arc<GlobalContext>,
+    config_path: &str,
+    session_id: &str,
+    tokens: &crate::integrations::mcp::mcp_auth::MCPOAuthTokens,
+) -> Result<(), String> {
+    let _lifecycle = crate::integrations::mcp::integr_mcp_common::mcp_lifecycle_lock(config_path).await;
+    if event_state::oauth_flow_path(gcx, session_id).as_deref() != Some(config_path) {
+        return Err("OAuth sign-in expired or was cancelled; start again".into());
+    }
+    event_state::forget_oauth_flows_for_config(gcx, config_path);
+    let resource = tokens.bound_url.as_deref().ok_or("Missing MCP resource binding")?;
+    validate_native_config(config_path, resource).await?;
+    clear_tokens_from_config(config_path).await?;
+    save_private_tokens(&gcx.config_dir, config_path, tokens).await?;
+    event_state::oauth_token_changed(gcx, config_path, Some(tokens));
+    Ok(())
+}
+
 async fn reload_mcp_integration(gcx: Arc<GlobalContext>, config_path: &str) {
+    let session = gcx.integration_sessions.lock().await.get(config_path).cloned();
+    if let Some(session) = session {
+        let mut guard = session.lock().await;
+        if let Some(mcp) = guard.as_any_mut().downcast_mut::<crate::integrations::mcp::session_mcp::SessionMCP>() {
+            mcp.launched_cfg = serde_json::Value::Null;
+        }
+    }
     let config_filename = std::path::Path::new(config_path)
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
@@ -169,7 +196,7 @@ pub async fn handle_v1_mcp_oauth_start(
                     "Managed LiteLLM connection is no longer active".to_string(),
                 )
             })?,
-        None => format!("http://127.0.0.1:{}/v1/mcp/oauth/callback", http_port),
+        None => native_callback_url(gcx.cmdline.mcp_oauth_callback_url.as_deref(), http_port)?,
     };
 
     let config_content = tokio::fs::read_to_string(&req.config_path)
@@ -195,9 +222,10 @@ pub async fn handle_v1_mcp_oauth_start(
                 "Config has no 'url' field; stdio transport does not support OAuth".to_string(),
             )
         })?
+        .trim()
         .to_string();
 
-    let probe_scopes: Vec<String> = {
+    let probe = {
         let session_opt = {
             let sessions = gcx.integration_sessions.lock().await;
             sessions.get(&req.config_path).cloned()
@@ -208,10 +236,9 @@ pub async fn handle_v1_mcp_oauth_start(
                 session_locked
                     .as_any_mut()
                     .downcast_mut::<crate::integrations::mcp::session_mcp::SessionMCP>()
-                    .and_then(|s| s.oauth_probe.as_ref().map(|p| p.suggested_scopes.clone()))
-                    .unwrap_or_default()
+                    .and_then(|s| s.oauth_probe.clone())
             }
-            None => vec![],
+            None => None,
         }
     };
 
@@ -227,22 +254,17 @@ pub async fn handle_v1_mcp_oauth_start(
         event_state::oauth_login_started(&gcx, &req.config_path);
     }
 
-    let effective_scopes: Vec<String> = if !req.scopes.is_empty() {
-        req.scopes.clone()
-    } else {
-        let config_scopes = serde_yaml::from_value::<
-            crate::integrations::mcp::mcp_auth::MCPAuthSettings,
-        >(config_yaml.clone())
-        .map(|a| a.oauth2_scopes)
-        .unwrap_or_default();
-        if !config_scopes.is_empty() {
+    if let Some(identity) = managed_identity {
+        let config_scopes = serde_yaml::from_value::<MCPAuthSettings>(config_yaml.clone())
+            .map(|auth| auth.oauth2_scopes)
+            .unwrap_or_default();
+        let effective_scopes = if !req.scopes.is_empty() {
+            req.scopes.clone()
+        } else if !config_scopes.is_empty() {
             config_scopes
         } else {
-            probe_scopes
-        }
-    };
-
-    if let Some(identity) = managed_identity {
+            probe.map(|probe| probe.suggested_scopes).unwrap_or_default()
+        };
         gateway_oauth::revalidate_binding(&req.config_path, &identity, &mcp_url)
             .await
             .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
@@ -268,11 +290,22 @@ pub async fn handle_v1_mcp_oauth_start(
         );
     }
 
-    let scopes: Vec<&str> = effective_scopes.iter().map(|s| s.as_str()).collect();
+    let config_headers = config_yaml.get("headers").cloned()
+        .map(serde_yaml::from_value::<HashMap<String, String>>)
+        .transpose()
+        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid MCP headers: {e}")))?
+        .unwrap_or_default();
+    let mut auth = serde_yaml::from_value::<MCPAuthSettings>(config_yaml)
+        .map_err(|e| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("Invalid MCP OAuth settings: {e}")))?;
+    auth.oauth_tokens = load_private_tokens(&gcx.config_dir, &req.config_path).await
+        .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let (session_id, authorize_url) = MCPOAuthSessionManager::start_oauth_flow(
         &mcp_url,
         &req.config_path,
-        &scopes,
+        &auth,
+        &config_headers,
+        &req.scopes,
+        probe.as_ref(),
         &redirect_uri,
     )
     .await
@@ -291,10 +324,26 @@ pub async fn handle_v1_mcp_oauth_start(
     )
 }
 
+fn native_callback_url(value: Option<&std::ffi::OsStr>, http_port: u16) -> Result<String, ScratchError> {
+    let Some(value) = value else {
+        return Ok(format!("http://127.0.0.1:{http_port}/v1/mcp/oauth/callback"));
+    };
+    let invalid = || ScratchError::new(StatusCode::SERVICE_UNAVAILABLE,
+        "REFACT_MCP_OAUTH_CALLBACK_URL must be an HTTPS URL ending in /v1/mcp/oauth/callback".into());
+    let value = value.to_str().ok_or_else(invalid)?;
+    let url = refact_providers::litellm::validate_mcp_oauth_callback_url(value).map_err(|_| invalid())?;
+    if !url.starts_with("https://") {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
 #[derive(Deserialize)]
 pub struct McpOAuthExchangeRequest {
     pub session_id: String,
     pub code: String,
+    #[serde(default)]
+    pub iss: Option<String>,
 }
 
 pub async fn handle_v1_mcp_oauth_exchange(
@@ -325,12 +374,11 @@ pub async fn handle_v1_mcp_oauth_exchange(
         return json_response(StatusCode::OK, &serde_json::json!({"success": true}));
     }
 
-    let (tokens, config_path) = MCPOAuthSessionManager::exchange_code(&req.session_id, &req.code)
+    let (tokens, config_path) = MCPOAuthSessionManager::exchange_code(&req.session_id, &req.code, req.iss.as_deref())
         .await
         .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
 
-    event_state::forget_oauth_flow(&gcx, &req.session_id);
-    save_tokens_to_config(&config_path, &tokens)
+    persist_native_tokens(&gcx, &config_path, &req.session_id, &tokens)
         .await
         .map_err(|e| {
             ScratchError::new(
@@ -339,7 +387,6 @@ pub async fn handle_v1_mcp_oauth_exchange(
             )
         })?;
 
-    event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
     reload_mcp_integration(gcx, &config_path).await;
 
     json_response(StatusCode::OK, &serde_json::json!({"success": true}))
@@ -372,18 +419,20 @@ async fn callback_provider_error(
     err: &str,
 ) -> Result<Response<Body>, ScratchError> {
     let code = sanitized_oauth_error_code(err);
-    let managed_session = match state.filter(|s| !s.is_empty()) {
-        Some(state) => gateway_oauth::find_session_by_state(state).await,
-        None => None,
-    };
-    match managed_session {
-        Some(session_id) if event_state::oauth_flow_path(gcx, &session_id).is_some() => {
-            event_state::forget_oauth_flow(gcx, &session_id);
-            gateway_oauth::cancel(&session_id).await;
-            warn!("Managed LiteLLM MCP OAuth sign-in failed at the authorization server ({code}); pending sign-in cancelled");
+    if let Some(state) = state.filter(|state| !state.is_empty()) {
+        if let Some(id) = gateway_oauth::find_session_by_state(state).await {
+            if event_state::oauth_flow_path(gcx, &id).is_some() {
+                event_state::forget_oauth_flow(gcx, &id);
+                gateway_oauth::cancel(&id).await;
+            }
+        } else if let Some(id) = MCPOAuthSessionManager::find_session_id_by_state(state).await {
+            if event_state::oauth_flow_path(gcx, &id).is_some() {
+                event_state::forget_oauth_flow(gcx, &id);
+                MCPOAuthSessionManager::cancel_oauth_flow(&id).await;
+            }
         }
-        _ => warn!("MCP OAuth sign-in failed at the authorization server ({code})"),
     }
+    warn!("MCP OAuth sign-in failed at the authorization server ({code})");
     html_response(
         "Authentication Failed",
         "✗ Authentication Failed",
@@ -402,6 +451,8 @@ pub struct McpOAuthCallbackQuery {
     pub state: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub iss: Option<String>,
 }
 
 pub async fn handle_v1_mcp_oauth_callback(
@@ -466,13 +517,10 @@ pub async fn handle_v1_mcp_oauth_callback(
         event_state::forget_oauth_flow(&gcx, &session_id);
         gateway_oauth::complete_flow(&session_id, &code).await
     } else {
-        MCPOAuthSessionManager::exchange_code(&session_id, &code).await
+        MCPOAuthSessionManager::exchange_code(&session_id, &code, query.iss.as_deref()).await
     };
     let (tokens, config_path) = match exchange {
-        Ok(result) => {
-            event_state::forget_oauth_flow(&gcx, &session_id);
-            result
-        },
+        Ok(result) => result,
         Err(e) => {
             warn!("MCP OAuth exchange failed: {}", e);
             return html_response(
@@ -485,7 +533,7 @@ pub async fn handle_v1_mcp_oauth_callback(
     };
 
     if managed_session.is_none() {
-        if let Err(e) = save_tokens_to_config(&config_path, &tokens).await {
+        if let Err(e) = persist_native_tokens(&gcx, &config_path, &session_id, &tokens).await {
             warn!("MCP OAuth: failed to save tokens: {}", e);
             return html_response(
                 "Authentication Failed",
@@ -494,9 +542,9 @@ pub async fn handle_v1_mcp_oauth_callback(
                 "Tokens received but failed to save. Please try again.",
             );
         }
+    } else {
+        event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
     }
-
-    event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
     reload_mcp_integration(gcx, &config_path).await;
 
     html_response(
@@ -528,15 +576,20 @@ pub(crate) async fn mcp_oauth_logout(
             )
         })?;
     if !managed {
+        let _lifecycle = crate::integrations::mcp::integr_mcp_common::mcp_lifecycle_lock(config_path).await;
+        event_state::forget_oauth_flows_for_config(&gcx, config_path);
+        clear_private_tokens(&gcx.config_dir, config_path).await
+            .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
         clear_tokens_from_config(config_path).await.map_err(|e| {
             ScratchError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Clear tokens: {}", e),
             )
         })?;
+        event_state::oauth_token_changed(&gcx, config_path, None);
+    } else {
+        event_state::oauth_token_changed(&gcx, config_path, None);
     }
-
-    event_state::oauth_token_changed(&gcx, config_path, None);
     reload_mcp_integration(gcx, config_path).await;
     Ok(())
 }
@@ -625,7 +678,8 @@ pub(crate) async fn mcp_oauth_status(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let tokens = load_tokens_from_config(config_path).await;
+    let tokens = load_private_tokens(&gcx.config_dir, config_path).await
+        .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let (authenticated, expires_at, scopes) = match &tokens {
         Some(t) => {
             let now_ms = SystemTime::now()
@@ -675,9 +729,12 @@ pub(crate) async fn mcp_oauth_status(
         }
     };
 
+    let authenticated = authenticated && !session_needs_login;
     let needs_login = session_needs_login || (auth_type == "oauth2_pkce" && !authenticated);
     let oauth_available = auth_type == "oauth2_pkce" || probe_oauth_available;
-    let suggested_scopes = if !scopes.is_empty() {
+    let suggested_scopes = if session_needs_login && !probe_scopes.is_empty() {
+        probe_scopes
+    } else if !scopes.is_empty() {
         scopes.clone()
     } else {
         probe_scopes
@@ -702,6 +759,24 @@ mod tests {
     use crate::integrations::mcp::mcp_auth::{
         MCPOAuthTokens, save_tokens_to_config, load_tokens_from_config, clear_tokens_from_config,
     };
+
+    #[test]
+    fn native_callback_is_loopback_by_default_and_requires_https_for_hosted_mode() {
+        use std::ffi::OsStr;
+        assert_eq!(native_callback_url(None, 1234).unwrap(), "http://127.0.0.1:1234/v1/mcp/oauth/callback");
+        let hosted = "https://refact.example.com/project/v1/mcp/oauth/callback";
+        assert_eq!(native_callback_url(Some(OsStr::new(hosted)), 1234).unwrap(), hosted);
+        for invalid in [
+            "http://refact.example.com/v1/mcp/oauth/callback",
+            "http://127.0.0.1:1234/v1/mcp/oauth/callback",
+            "https://refact.example.com/v1/other",
+            "https://refact.example.com/v1/mcp/oauth/callback?state=x",
+            "https://refact.example.com/project/../v1/mcp/oauth/callback",
+            "https://user@refact.example.com/v1/mcp/oauth/callback",
+        ] {
+            assert!(native_callback_url(Some(OsStr::new(invalid)), 1234).is_err());
+        }
+    }
 
     async fn body_text(response: Response<Body>) -> String {
         String::from_utf8(
@@ -842,7 +917,7 @@ mod tests {
     async fn test_exchange_code_rejects_unknown_session_id() {
         use crate::integrations::mcp::mcp_auth::MCPOAuthSessionManager;
         let result =
-            MCPOAuthSessionManager::exchange_code("unknown-session-id-12345", "some_code").await;
+            MCPOAuthSessionManager::exchange_code("unknown-session-id-12345", "some_code", None).await;
         assert!(result.is_err(), "exchange with unknown session should fail");
         assert!(
             result.unwrap_err().contains("No pending OAuth session"),
@@ -864,7 +939,7 @@ mod tests {
             client_id: "cid".to_string(),
             client_secret: None,
             scopes: vec!["read".to_string()],
-            bound_url: None,
+            ..Default::default()
         };
         save_tokens_to_config(&path, &tokens).await.unwrap();
         assert!(load_tokens_from_config(&path).await.is_some());

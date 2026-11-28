@@ -246,7 +246,8 @@ async fn integrations_mcp_get_oauth_status_interactions_and_export() {
             crate::integrations::mcp::session_mcp::SessionMCP::detached(&path),
         ))),
     );
-    crate::integrations::mcp::mcp_auth::save_tokens_to_config(
+    crate::integrations::mcp::mcp_auth::save_private_tokens(
+        &app.gcx.config_dir,
         &path,
         &crate::integrations::mcp::mcp_auth::MCPOAuthTokens {
             access_token: "zone-access-789".into(),
@@ -256,6 +257,8 @@ async fn integrations_mcp_get_oauth_status_interactions_and_export() {
             client_secret: None,
             scopes: vec!["read".into()],
             bound_url: None,
+            bound_issuer: None,
+            resource_metadata_url: None,
         },
     )
     .await

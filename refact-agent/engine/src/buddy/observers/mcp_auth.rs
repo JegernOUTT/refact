@@ -109,7 +109,10 @@ impl BuddyObserver for McpAuthObserver {
             };
             let failed_calls = metrics_arc.lock().await.metrics.failed_calls;
             let tokens =
-                crate::integrations::mcp::mcp_auth::load_tokens_from_config(&config_path).await;
+                match crate::integrations::mcp::mcp_auth::load_private_tokens(&gcx.gcx.config_dir, &config_path).await {
+                    Ok(tokens) => tokens,
+                    Err(error) => { tracing::warn!(%error, "Could not inspect MCP OAuth credentials"); continue; }
+                };
             let expires_at_ms = tokens
                 .as_ref()
                 .filter(|tokens| tokens.expires_at > 0)

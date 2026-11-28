@@ -14,14 +14,13 @@ use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::IntegrationCommon;
 use crate::integrations::sessions::IntegrationSession;
 use crate::integrations::utils::{serialize_num_to_str, deserialize_str_to_num};
-use rmcp::transport::auth::AuthClient;
 use super::session_mcp::{
-    SessionMCP, McpClientHandler, McpRunningService, MCPConnectionStatus, MCPAuthStatus,
+    SessionMCP, McpClientHandler, McpClientSlot, McpRunningService, MCPConnectionStatus, MCPAuthStatus,
     add_log_entry, cancel_mcp_client, redact_sensitive_value,
 };
 use super::mcp_auth::{
-    MCPAuthSettings, MCPTokenManager, AuthType, create_auth_manager_from_tokens,
-    load_tokens_from_config, mcp_oauth_refresh_task, probe_mcp_auth, save_tokens_to_config,
+    MCPAuthSettings, MCPTokenManager, AuthType, NativeOAuthTokenProvider,
+    load_private_tokens, load_tokens_from_config, mcp_oauth_refresh_task, probe_mcp_auth,
 };
 use super::tool_mcp::ToolMCP;
 
@@ -398,7 +397,7 @@ fn build_mcp_tool_boxes(
     config_path: &str,
     common: &IntegrationCommon,
     mcp_common: &CommonMCPSettings,
-    mcp_client: Arc<AMutex<Option<McpRunningService>>>,
+    mcp_client: McpClientSlot,
     request_timeout: u64,
 ) -> Vec<Box<dyn crate::tools::tools_description::Tool + Send>> {
     let server_prefix = tool_name_server_prefix(config_path);
@@ -582,7 +581,7 @@ pub async fn mcp_integr_tools(
                             describe_connection_status(&session_downcasted.connection_status)
                         );
                     }
-                    let placeholder_client: Arc<AMutex<Option<McpRunningService>>> =
+                    let placeholder_client: McpClientSlot =
                         session_downcasted
                             .mcp_client
                             .clone()
@@ -623,9 +622,9 @@ pub(crate) async fn build_reqwest_client_for_mcp(
     }
 
     let mut effective_headers = headers.clone();
-    let token_manager = MCPTokenManager::new(auth.clone());
-    if let Err(e) = token_manager.apply_auth(&mut effective_headers).await {
-        if auth.auth_type != AuthType::None {
+    if auth.auth_type == AuthType::Bearer {
+        let token_manager = MCPTokenManager::new(auth.clone());
+        if let Err(e) = token_manager.apply_auth(&mut effective_headers).await {
             let msg = format!("Auth failed: {}", e);
             tracing::error!("{msg} for {debug_name}");
             add_log_entry(logs, msg).await;
@@ -674,9 +673,23 @@ pub(crate) async fn build_auth_client_for_mcp(
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: &str,
     session: Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>,
-) -> Option<AuthClient<reqwest::Client>> {
-    let tokens = load_tokens_from_config(config_path).await;
-    let mut tokens = match tokens {
+    host_root: &std::path::Path,
+) -> Option<(reqwest::Client, Arc<NativeOAuthTokenProvider>)> {
+    let tokens = match load_private_tokens(host_root, config_path).await {
+        Ok(Some(tokens)) => Some(tokens),
+        Ok(None) => load_tokens_from_config(config_path).await,
+        Err(error) => {
+            add_log_entry(logs.clone(), error).await;
+            let mut locked = session.lock().await;
+            if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
+                if let Some(epoch) = transport_auth_epoch(&session, mcp) {
+                    mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+                }
+            }
+            return None;
+        }
+    };
+    let tokens = match tokens {
         Some(t) if !t.access_token.is_empty() => t,
         _ => {
             let msg = format!(
@@ -707,20 +720,8 @@ pub(crate) async fn build_auth_client_for_mcp(
         }
     };
 
-    if tokens.bound_url.is_none() {
-        tokens.bound_url = Some(url.to_string());
-        if let Err(e) = save_tokens_to_config(config_path, &tokens).await {
-            tracing::warn!(
-                "Failed to bind legacy OAuth tokens to '{}' for {}: {}",
-                url,
-                debug_name,
-                e
-            );
-        }
-    }
-
-    let auth_manager = match create_auth_manager_from_tokens(url, &tokens).await {
-        Ok(m) => m,
+    let auth_manager = match NativeOAuthTokenProvider::restore(url, config_path, host_root, tokens).await {
+        Ok(provider) => Arc::new(provider),
         Err(e) => {
             let msg = format!(
                 "Failed to restore OAuth session for {} transport: {}",
@@ -728,44 +729,19 @@ pub(crate) async fn build_auth_client_for_mcp(
             );
             tracing::error!("{msg} for {debug_name}");
             add_log_entry(logs, msg).await;
+            let mut locked = session.lock().await;
+            if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
+                if let Some(epoch) = transport_auth_epoch(&session, mcp) {
+                    mcp.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), Some(MCPAuthStatus::NeedsReauth));
+                }
+            }
             return None;
         }
     };
 
-    let mut header_map = reqwest::header::HeaderMap::new();
-    for (k, v) in headers {
-        match (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            (Ok(name), Ok(value)) => {
-                header_map.insert(name, value);
-            }
-            _ => {
-                let msg = format!("Invalid header: {}: {}", k, redact_sensitive_value(k, v));
-                tracing::warn!("{msg} for {debug_name}");
-                add_log_entry(logs.clone(), msg).await;
-            }
-        }
-    }
-
-    let base_client = match reqwest::Client::builder()
-        .default_headers(header_map)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let msg = format!("Failed to build reqwest client: {}", e);
-            tracing::error!("{msg} for {debug_name}");
-            add_log_entry(logs, msg).await;
-            return None;
-        }
-    };
-
-    let auth_client = AuthClient::new(base_client, auth_manager);
-    let auth_manager_arc = auth_client.auth_manager.clone();
+    let base_client = build_reqwest_client_for_mcp(
+        url, headers, &MCPAuthSettings::default(), transport_name, logs, debug_name,
+    ).await?;
     {
         let mut session_locked = session.lock().await;
         let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
@@ -778,10 +754,10 @@ pub(crate) async fn build_auth_client_for_mcp(
             }
         };
         let epoch = transport_auth_epoch(&session, mcp_session)?;
-        mcp_session.auth_manager = Some(auth_manager_arc);
+        mcp_session.auth_manager = Some(auth_manager.clone());
         mcp_session.set_status(epoch, None, Some(MCPAuthStatus::Authenticated));
     }
-    Some(auth_client)
+    Some((base_client, auth_manager))
 }
 
 pub(crate) async fn serve_client_with_timeout<Fut, E>(
@@ -810,6 +786,17 @@ where
             None
         }
     }
+}
+
+pub(super) fn modern_client_lifecycle() -> rmcp::service::ClientLifecycleMode {
+    rmcp::service::ClientLifecycleMode::Auto {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
+pub(super) fn discovery_budget(init_timeout: u64) -> Duration {
+    (Duration::from_secs(init_timeout) / 2).min(Duration::from_secs(5))
 }
 
 /// Connects to a remote MCP server over the modern Streamable HTTP transport.
@@ -855,9 +842,11 @@ pub(crate) async fn serve_streamable_http_transport(
             &config_path,
             super::litellm_transport::ProviderGatewaySource,
         );
-        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let transport = StreamableHttpClientTransport::with_client(
+            client.with_discovery_budget(discovery_budget(init_timeout)), config,
+        );
         return serve_client_with_timeout(
-            rmcp::serve_client(handler, transport),
+            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
             init_timeout,
             transport_name,
             logs,
@@ -867,7 +856,8 @@ pub(crate) async fn serve_streamable_http_transport(
     }
 
     if auth.auth_type == AuthType::Oauth2Pkce {
-        let auth_client = build_auth_client_for_mcp(
+        let owner = handler.gcx.upgrade()?;
+        let (client, provider) = build_auth_client_for_mcp(
             url.trim(),
             &headers,
             &config_path,
@@ -875,16 +865,19 @@ pub(crate) async fn serve_streamable_http_transport(
             logs.clone(),
             &debug_name,
             session,
+            &owner.config_dir,
         )
         .await?;
         let auth_client = super::litellm_transport::GatewayClient::new(
-            auth_client,
+            client,
             &config_path,
             super::litellm_transport::ProviderGatewaySource,
+        ).with_interactive_oauth(provider, handler.runtime_oauth_challenge());
+        let transport = StreamableHttpClientTransport::with_client(
+            auth_client.with_discovery_budget(discovery_budget(init_timeout)), config,
         );
-        let transport = StreamableHttpClientTransport::with_client(auth_client, config);
         serve_client_with_timeout(
-            rmcp::serve_client(handler, transport),
+            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
             init_timeout,
             transport_name,
             logs,
@@ -908,9 +901,16 @@ pub(crate) async fn serve_streamable_http_transport(
             &config_path,
             super::litellm_transport::ProviderGatewaySource,
         );
-        let transport = StreamableHttpClientTransport::with_client(client, config);
+        let client = if auth.auth_type == AuthType::Oauth2ClientCredentials {
+            client.with_client_credentials(MCPTokenManager::for_resource(auth, url.trim()))
+        } else {
+            client
+        };
+        let transport = StreamableHttpClientTransport::with_client(
+            client.with_discovery_budget(discovery_budget(init_timeout)), config,
+        );
         serve_client_with_timeout(
-            rmcp::serve_client(handler, transport),
+            rmcp::service::serve_client_with_lifecycle(handler, transport, modern_client_lifecycle()),
             init_timeout,
             transport_name,
             logs,
@@ -933,19 +933,28 @@ pub(crate) async fn serve_legacy_sse_transport(
     session: Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>,
     handler: McpClientHandler,
 ) -> Option<McpRunningService> {
+    let is_interactive = auth.auth_type == AuthType::Oauth2Pkce;
+    let owner = handler.gcx.upgrade();
     let client = super::mcp_sse_transport::build_legacy_sse_client(
         url.trim(),
         &headers,
-        &auth,
+        auth,
         &config_path,
         logs.clone(),
         &debug_name,
         session,
+        owner.as_ref().map(|ctx| ctx.config_dir.as_path()),
     )
     .await?;
+    let oauth_challenge = if is_interactive {
+        handler.runtime_oauth_challenge()
+    } else {
+        None
+    };
     let transport = match super::mcp_sse_transport::connect_legacy_sse(
         client,
         url.trim(),
+        oauth_challenge,
         logs.clone(),
         &debug_name,
     )
@@ -1116,7 +1125,7 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
         remove_mcp_session_locked(gcx, &config_path).await;
         return;
     }
-    super::event_state::configure_native(&gcx, &config_path, &new_cfg_value);
+    super::event_state::configure_native(&gcx, &config_path, &new_cfg_value).await;
     let session_key = format!("{}", config_path);
 
     let session_arc = {
@@ -1383,17 +1392,19 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                         Some(s) if s.accepts_status_epoch(epoch) => s,
                         _ => return,
                     };
-                    mcp_session.set_status(
-                        epoch,
-                        Some(MCPConnectionStatus::Failed {
-                            message: format!("Failed to list tools: {:?}", tools_error),
-                        }),
-                        None,
-                    );
+                    if !matches!(mcp_session.connection_status, MCPConnectionStatus::NeedsAuth) {
+                        mcp_session.set_status(
+                            epoch,
+                            Some(MCPConnectionStatus::Failed {
+                                message: format!("Failed to list tools: {:?}", tools_error),
+                            }),
+                            None,
+                        );
+                    }
                     drop(session_locked);
                     cancel_mcp_client(
                         &debug_name,
-                        Arc::new(AMutex::new(Some(client))),
+                        Arc::new(AMutex::new(Some(Arc::new(client)))),
                         logs.clone(),
                     )
                     .await;
@@ -1436,7 +1447,7 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                     drop(session_locked);
                     cancel_mcp_client(
                         &debug_name,
-                        Arc::new(AMutex::new(Some(client))),
+                        Arc::new(AMutex::new(Some(Arc::new(client)))),
                         logs.clone(),
                     )
                     .await;
@@ -1619,7 +1630,7 @@ async fn spawn_initial_recovery<T: MCPTransportInitializer + Clone + Send + Sync
 async fn install_health_monitor<T: MCPTransportInitializer + Clone + Send + Sync + 'static>(
     session: SessionArc,
     initializer: T,
-    client: Arc<AMutex<Option<McpRunningService>>>,
+    client: McpClientSlot,
     logs: Arc<AMutex<Vec<String>>>,
     name: String,
     init_timeout: u64,
@@ -1659,7 +1670,7 @@ async fn install_health_monitor<T: MCPTransportInitializer + Clone + Send + Sync
 /// OAuth refresh task. Returns false when the session moved on.
 async fn publish_connected_client(
     session: &SessionArc,
-    client_arc: &Arc<AMutex<Option<McpRunningService>>>,
+    client_arc: &McpClientSlot,
     client: McpRunningService,
     peer_arc: &Arc<AMutex<Option<Peer<RoleClient>>>>,
     tools: Vec<rmcp::model::Tool>,
@@ -1718,7 +1729,10 @@ async fn publish_connected_client(
         vec![]
     };
 
-    *client_arc.lock().await = Some(client);
+    let previous = client_arc.lock().await.replace(Arc::new(client));
+    if let Some(previous) = previous {
+        previous.cancellation_token().cancel();
+    }
     let metrics = {
         let mut locked = session.lock().await;
         let mcp = match locked.as_any_mut().downcast_mut::<SessionMCP>() {
@@ -1764,7 +1778,7 @@ async fn publish_connected_client(
 async fn mcp_health_monitor<T: MCPTransportInitializer + Clone>(
     session_arc: Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>,
     transport_initializer: T,
-    client_arc: Arc<AMutex<Option<McpRunningService>>>,
+    client_arc: McpClientSlot,
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: String,
     init_timeout: u64,
@@ -1861,7 +1875,7 @@ async fn mcp_health_monitor<T: MCPTransportInitializer + Clone>(
 async fn reconnect_with_backoff<T: MCPTransportInitializer>(
     session_arc: Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>,
     transport_initializer: &T,
-    client_arc: Arc<AMutex<Option<McpRunningService>>>,
+    client_arc: McpClientSlot,
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: &str,
     init_timeout: u64,
@@ -2019,7 +2033,7 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
                 .await;
                 cancel_mcp_client(
                     debug_name,
-                    Arc::new(AMutex::new(Some(new_client))),
+                    Arc::new(AMutex::new(Some(Arc::new(new_client)))),
                     logs.clone(),
                 )
                 .await;
@@ -2029,7 +2043,7 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
                 add_log_entry(logs.clone(), "Reconnect: list tools timed out".to_string()).await;
                 cancel_mcp_client(
                     debug_name,
-                    Arc::new(AMutex::new(Some(new_client))),
+                    Arc::new(AMutex::new(Some(Arc::new(new_client)))),
                     logs.clone(),
                 )
                 .await;
@@ -2460,6 +2474,8 @@ mod tests {
             client_secret: None,
             scopes: vec!["mcp.read".to_string()],
             bound_url: None,
+            bound_issuer: None,
+            resource_metadata_url: None,
         });
         let with_tokens = serde_json::to_value(&settings).unwrap();
         assert!(!should_skip_mcp_session_setup(session, &with_tokens));
@@ -2686,7 +2702,7 @@ mod tests {
                     assert_eq!(status.borrow().connection, NativeMcpConnection::Connected);
                     assert_eq!(session.mcp_tools[0].name, "read");
                     assert_eq!(
-                        session.server_info.as_ref().unwrap().server_info.name,
+                        session.server_info.as_ref().unwrap().server_info.as_ref().unwrap().name,
                         "fixture"
                     );
                     assert_eq!(session.mcp_resources[0].uri, "file:///fixture.txt");
@@ -3167,6 +3183,7 @@ mod tests {
                 logs,
                 "test_server",
                 session_arc.clone(),
+                tmp.path().parent().unwrap(),
             ),
         )
         .await;

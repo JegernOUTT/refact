@@ -1,8 +1,8 @@
 //! Minimal stdio MCP server used by the e2e test suite (`tests/mcp_stdio_e2e.rs`).
 //!
 //! Speaks newline-delimited JSON-RPC over stdin/stdout and implements just
-//! enough of the 2024-11-05 MCP revision to exercise the client stack:
-//! `initialize`, `tools/list`, `tools/call` (echo), `prompts/list`,
+//! enough of the modern and legacy MCP revisions to exercise the client stack:
+//! `server/discover`, `initialize`, `tools/list`, `tools/call` (echo), `prompts/list`,
 //! `resources/list`, `resources/read`, and `ping`. Not shipped to users.
 use std::io::{BufRead, Write};
 
@@ -16,9 +16,24 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn handle_request(method: &str, params: &Value, id: Value) -> Value {
+fn handle_request(method: &str, params: &Value, id: Value, legacy: bool) -> Value {
+    let modern = !legacy;
+    if modern && params["_meta"]["io.modelcontextprotocol/protocolVersion"] != "2026-07-28" {
+        return error_response(id, -32602, "missing modern protocol metadata");
+    }
     match method {
-        "initialize" => response(
+        "server/discover" if modern => response(
+            id,
+            json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
+                "ttlMs": 0,
+                "cacheScope": "private",
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "refact-mcp-echo-server", "version": "1.0.0"}},
+            }),
+        ),
+        "initialize" if legacy => response(
             id,
             json!({
                 "protocolVersion": "2024-11-05",
@@ -98,6 +113,8 @@ fn handle_request(method: &str, params: &Value, id: Value) -> Value {
 }
 
 fn main() {
+    let mode = std::env::args().nth(1);
+    let legacy = matches!(mode.as_deref(), Some("--legacy" | "--legacy-silent"));
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -116,7 +133,15 @@ fn main() {
         match message.get("id") {
             Some(id) if !id.is_null() => {
                 let params = message.get("params").cloned().unwrap_or(json!({}));
-                let reply = handle_request(method, &params, id.clone());
+                if mode.as_deref() == Some("--legacy-silent") && method == "server/discover" {
+                    continue;
+                }
+                let mut reply = handle_request(method, &params, id.clone(), legacy);
+                if !legacy {
+                    if let Some(result) = reply.get_mut("result").and_then(Value::as_object_mut) {
+                        result.entry("resultType").or_insert(json!("complete"));
+                    }
+                }
                 let mut out = stdout.lock();
                 if serde_json::to_writer(&mut out, &reply).is_ok() {
                     let _ = out.write_all(b"\n");

@@ -22,17 +22,32 @@ use sse_stream::SseStream;
 use tokio::sync::Mutex as AMutex;
 use tokio::time::{timeout, Duration};
 
-use super::mcp_auth::{AuthType, MCPAuthSettings};
-use super::session_mcp::add_log_entry;
+use super::mcp_auth::{AuthType, MCPAuthSettings, MCPTokenManager, NativeOAuthTokenProvider};
+use super::session_mcp::{add_log_entry, RuntimeOAuthChallenge};
 
 const POSTER_CHANNEL_CAPACITY: usize = 64;
 const ENDPOINT_WAIT_SECS: u64 = 30;
 const POST_TIMEOUT_SECS: u64 = 30;
-const PKCE_CONNECT_TIMEOUT_SECS: u64 = 15;
 const SSE_HEADER_TIMEOUT_SECS: u64 = 30;
 
 pub type LegacySseMessageStream = futures::stream::BoxStream<'static, ServerJsonRpcMessage>;
 pub type LegacySseTransport = SinkStreamTransport<LegacySseSink, LegacySseMessageStream>;
+
+pub(super) enum LegacySseClient {
+    Static(reqwest::Client),
+    Machine(reqwest::Client, MCPTokenManager),
+    Interactive(reqwest::Client, Arc<NativeOAuthTokenProvider>),
+}
+
+impl LegacySseClient {
+    async fn request(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder, String> {
+        match self {
+            Self::Static(client) => Ok(client.request(method, url)),
+            Self::Machine(client, manager) => Ok(client.request(method, url).bearer_auth(manager.get_token().await?)),
+            Self::Interactive(client, provider) => Ok(client.request(method, url).bearer_auth(provider.get_token().await?)),
+        }
+    }
+}
 
 /// Sink half of the legacy SSE transport: forwards client messages to a
 /// background poster task that POSTs them to the discovered message endpoint.
@@ -98,19 +113,16 @@ pub fn resolve_message_endpoint(base_url: &str, endpoint_data: &str) -> Result<S
 
 /// Opens the legacy SSE connection: performs the GET, waits for the `endpoint`
 /// event, and returns a ready-to-serve transport.
-pub async fn connect_legacy_sse(
-    client: reqwest::Client,
+pub(super) async fn connect_legacy_sse(
+    client: LegacySseClient,
     url: &str,
+    oauth_challenge: Option<RuntimeOAuthChallenge>,
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: &str,
 ) -> Result<LegacySseTransport, String> {
-    let response = timeout(
-        Duration::from_secs(SSE_HEADER_TIMEOUT_SECS),
-        client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send(),
-    )
+    let request = client.request(reqwest::Method::GET, url).await?
+        .header(reqwest::header::ACCEPT, "text/event-stream");
+    let response = timeout(Duration::from_secs(SSE_HEADER_TIMEOUT_SECS), request.send())
     .await
     .map_err(|_| {
         format!(
@@ -122,6 +134,7 @@ pub async fn connect_legacy_sse(
 
     let status = response.status();
     if !status.is_success() {
+        observe_oauth_challenge(oauth_challenge.as_ref(), &response).await;
         return Err(format!("SSE GET {} returned HTTP {}", url, status));
     }
 
@@ -160,7 +173,7 @@ pub async fn connect_legacy_sse(
     let (tx, mut rx) = mpsc::channel::<ClientJsonRpcMessage>(POSTER_CHANNEL_CAPACITY);
     let poster_logs = logs.clone();
     let poster_endpoint = endpoint.clone();
-    let poster_client = client.clone();
+    let poster_client = client;
     // The poster ends deterministically when the sink (tx) is dropped together
     // with the transport; LegacySseSink also aborts it on drop.
     let poster = tokio::spawn(async move {
@@ -176,16 +189,21 @@ pub async fn connect_legacy_sse(
                     continue;
                 }
             };
-            match poster_client
-                .post(&poster_endpoint)
+            let request = match poster_client.request(reqwest::Method::POST, &poster_endpoint).await {
+                Ok(request) => request,
+                Err(error) => {
+                    add_log_entry(poster_logs.clone(), error).await;
+                    break;
+                }
+            };
+            let request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .timeout(Duration::from_secs(POST_TIMEOUT_SECS))
-                .body(body)
-                .send()
-                .await
-            {
+                .body(body);
+            match request.send().await {
                 Ok(resp) if resp.status().is_success() => {}
                 Ok(resp) => {
+                    observe_oauth_challenge(oauth_challenge.as_ref(), &resp).await;
                     add_log_entry(
                         poster_logs.clone(),
                         format!(
@@ -249,93 +267,41 @@ pub async fn connect_legacy_sse(
     ))
 }
 
-/// Builds the reqwest client used for the legacy SSE connection. OAuth2 PKCE
-/// tokens are injected as a static bearer header for the connection lifetime;
-/// the health monitor reconnects (rebuilding the client with a fresh token)
-/// when the connection drops after token expiry.
-pub async fn build_legacy_sse_client(
+async fn observe_oauth_challenge(challenge: Option<&RuntimeOAuthChallenge>, response: &reqwest::Response) {
+    if let Some(challenge) = challenge {
+        let header = response.headers().get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok());
+        challenge.observe(response.status().as_u16(), header).await;
+    }
+}
+
+pub(super) async fn build_legacy_sse_client(
     url: &str,
     headers: &HashMap<String, String>,
-    auth: &MCPAuthSettings,
+    auth: MCPAuthSettings,
     config_path: &str,
     logs: Arc<AMutex<Vec<String>>>,
     debug_name: &str,
     session: Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>,
-) -> Option<reqwest::Client> {
-    if auth.auth_type != AuthType::Oauth2Pkce {
-        return super::integr_mcp_common::build_reqwest_client_for_mcp(
-            url,
-            headers,
-            auth,
-            "legacy SSE",
-            logs,
-            debug_name,
+    host_root: Option<&std::path::Path>,
+) -> Option<LegacySseClient> {
+    if auth.auth_type == AuthType::Oauth2Pkce {
+        return super::integr_mcp_common::build_auth_client_for_mcp(
+            url, headers, config_path, "legacy SSE", logs, debug_name, session, host_root?,
         )
-        .await;
+        .await
+        .map(|(client, provider)| LegacySseClient::Interactive(client, provider));
     }
 
-    let auth_client = super::integr_mcp_common::build_auth_client_for_mcp(
-        url,
-        headers,
-        config_path,
-        "legacy SSE",
-        logs.clone(),
-        debug_name,
-        session,
+    let client = super::integr_mcp_common::build_reqwest_client_for_mcp(
+        url, headers, &auth, "legacy SSE", logs, debug_name,
     )
     .await?;
-    let token = match auth_client
-        .auth_manager
-        .lock()
-        .await
-        .get_access_token()
-        .await
-    {
-        Ok(token) => token,
-        Err(e) => {
-            let msg = format!("legacy SSE: cannot obtain OAuth access token: {}", e);
-            tracing::error!("{msg} for {debug_name}");
-            add_log_entry(logs, msg).await;
-            return None;
-        }
-    };
-
-    let mut header_map = reqwest::header::HeaderMap::new();
-    for (k, v) in headers {
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-            reqwest::header::HeaderValue::from_str(v),
-        ) {
-            header_map.insert(name, value);
-        }
-    }
-    match reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
-        Ok(mut value) => {
-            value.set_sensitive(true);
-            header_map.insert(reqwest::header::AUTHORIZATION, value);
-        }
-        Err(e) => {
-            let msg = format!("legacy SSE: invalid bearer token: {}", e);
-            tracing::error!("{msg} for {debug_name}");
-            add_log_entry(logs, msg).await;
-            return None;
-        }
-    }
-
-    match reqwest::Client::builder()
-        .default_headers(header_map)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(PKCE_CONNECT_TIMEOUT_SECS))
-        .build()
-    {
-        Ok(client) => Some(client),
-        Err(e) => {
-            let msg = format!("legacy SSE: failed to build HTTP client: {}", e);
-            tracing::error!("{msg} for {debug_name}");
-            add_log_entry(logs, msg).await;
-            None
-        }
-    }
+    Some(if auth.auth_type == AuthType::Oauth2ClientCredentials {
+        LegacySseClient::Machine(client, MCPTokenManager::for_resource(auth, url))
+    } else {
+        LegacySseClient::Static(client)
+    })
 }
 
 #[cfg(test)]
@@ -453,8 +419,9 @@ mod tests {
         let logs = Arc::new(AMutex::new(Vec::new()));
 
         let mut transport = connect_legacy_sse(
-            reqwest::Client::new(),
+            LegacySseClient::Static(reqwest::Client::new()),
             &format!("{}/sse", base),
+            None,
             logs.clone(),
             "test_server",
         )
@@ -538,8 +505,9 @@ mod tests {
 
         let logs = Arc::new(AMutex::new(Vec::new()));
         let result = connect_legacy_sse(
-            reqwest::Client::new(),
+            LegacySseClient::Static(reqwest::Client::new()),
             &format!("http://{}/sse", addr),
+            None,
             logs,
             "test_server",
         )

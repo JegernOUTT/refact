@@ -580,7 +580,8 @@ async fn mcp_oauth_logout_removes_tokens() {
             crate::integrations::mcp::session_mcp::SessionMCP::detached(&path),
         ))),
     );
-    crate::integrations::mcp::mcp_auth::save_tokens_to_config(
+    crate::integrations::mcp::mcp_auth::save_private_tokens(
+        &app.gcx.config_dir,
         &path,
         &crate::integrations::mcp::mcp_auth::MCPOAuthTokens {
             access_token: "zone-access-1".into(),
@@ -590,6 +591,8 @@ async fn mcp_oauth_logout_removes_tokens() {
             client_secret: None,
             scopes: vec![],
             bound_url: None,
+            bound_issuer: None,
+            resource_metadata_url: None,
         },
     )
     .await
@@ -614,8 +617,9 @@ async fn mcp_oauth_logout_removes_tokens() {
         .unwrap();
     assert_eq!(result(&finish(task).await)["signed_out"], true);
     assert!(
-        crate::integrations::mcp::mcp_auth::load_tokens_from_config(&path)
+        crate::integrations::mcp::mcp_auth::load_private_tokens(&app.gcx.config_dir, &path)
             .await
+            .unwrap()
             .is_none()
     );
 }

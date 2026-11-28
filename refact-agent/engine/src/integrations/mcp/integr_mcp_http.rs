@@ -79,7 +79,9 @@ impl MCPTransportInitializer for IntegrationMCPHttp {
             return Some(client);
         }
 
-        if crate::providers::litellm_mcp::gateway_is_managed(&self.config_path) {
+        if crate::providers::litellm_mcp::gateway_is_managed(&self.config_path)
+            || handler.oauth_login_pending().await
+        {
             return None;
         }
 

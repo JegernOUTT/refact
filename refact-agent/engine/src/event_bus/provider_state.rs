@@ -261,8 +261,9 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) -> JoinHandle<()> {
                         .filter(|row| {
                             row.integr_config_exists && row.integr_name.starts_with("mcp_")
                         })
-                        .map(|row| (row.integr_config_path.as_str(), &row.config_unparsed)),
-                ) {
+                        .map(|row| (row.integr_config_path.as_str(), &row.config_unparsed))
+                        .collect(),
+                ).await {
                     wake.notify_one();
                 } else {
                     event_state::refresh_admitted_sessions(&gcx).await;

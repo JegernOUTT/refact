@@ -989,8 +989,8 @@ fn logout_preview<'a>(
         require_root_chat(ctx, "integrations.mcp_oauth_logout").await?;
         let record = record(ctx, args).await?;
         let tokens =
-            crate::integrations::mcp::mcp_auth::load_tokens_from_config(&record.integr_config_path)
-                .await;
+            crate::integrations::mcp::mcp_auth::load_private_tokens(&ctx.app.gcx.config_dir, &record.integr_config_path)
+                .await.map_err(EngineError::Failed)?;
         let Some(tokens) = tokens else {
             return Ok(Preview {
                 title: "sign out of an MCP server".into(),
@@ -1023,8 +1023,8 @@ fn logout<'a>(
     Box::pin(async move {
         let record = record(ctx, args).await?;
         let signed_in =
-            crate::integrations::mcp::mcp_auth::load_tokens_from_config(&record.integr_config_path)
-                .await
+            crate::integrations::mcp::mcp_auth::load_private_tokens(&ctx.app.gcx.config_dir, &record.integr_config_path)
+                .await.map_err(EngineError::Failed)?
                 .is_some();
         previewed::take(ctx, "integrations.mcp_oauth_logout", &json!(signed_in))?;
         crate::http::routers::v1::mcp_oauth::mcp_oauth_logout(

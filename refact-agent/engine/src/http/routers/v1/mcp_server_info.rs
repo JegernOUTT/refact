@@ -200,8 +200,8 @@ pub(crate) async fn mcp_server_info(
     let (server_name, server_version, protocol_version, capabilities_json) =
         if let Some(ref info) = server_info {
             (
-                Some(info.server_info.name.clone()),
-                Some(info.server_info.version.clone()),
+                info.server_info.as_ref().map(|server| server.name.clone()),
+                info.server_info.as_ref().map(|server| server.version.clone()),
                 Some(info.protocol_version.to_string()),
                 serde_json::json!({
                     "tools": info.capabilities.tools.is_some(),

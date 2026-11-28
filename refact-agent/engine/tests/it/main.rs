@@ -7,6 +7,7 @@ mod buddy_operator_soak;
 mod daemon_e2e;
 #[path = "e2e_helpers/mod.rs"]
 mod e2e_helpers;
+mod mcp_auth_e2e;
 mod mcp_stdio_e2e;
 mod python_worker;
 mod sandbox_exec;

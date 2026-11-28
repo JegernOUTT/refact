@@ -1,7 +1,7 @@
 use std::sync::Weak;
 use rmcp::model::{
     CreateMessageRequestParams, CreateMessageResult, Role, SamplingMessage, SamplingContent,
-    SamplingMessageContent,
+    SamplingMessageContentBlock,
 };
 use rmcp::ErrorData as McpError;
 
@@ -9,26 +9,30 @@ use crate::call_validation::{ChatContent, ChatMessage, MultimodalElement};
 use crate::global_context::GlobalContext;
 use crate::subchat::{run_subchat_once, TraceParent};
 
-fn content_to_multimodal(c: &SamplingMessageContent) -> MultimodalElement {
+fn content_to_multimodal(c: &SamplingMessageContentBlock) -> MultimodalElement {
     match c {
-        SamplingMessageContent::Text(t) => MultimodalElement {
+        SamplingMessageContentBlock::Text(t) => MultimodalElement {
             m_type: "text".to_string(),
             m_content: t.text.clone(),
         },
-        SamplingMessageContent::Image(image) => MultimodalElement {
+        SamplingMessageContentBlock::Image(image) => MultimodalElement {
             m_type: image.mime_type.clone(),
             m_content: image.data.clone(),
         },
-        SamplingMessageContent::Audio(_) => MultimodalElement {
+        SamplingMessageContentBlock::Audio(_) => MultimodalElement {
             m_type: "text".to_string(),
             m_content: "[audio content not supported]".to_string(),
         },
-        SamplingMessageContent::ToolResult(_) | SamplingMessageContent::ToolUse(_) => {
+        SamplingMessageContentBlock::ToolResult(_) | SamplingMessageContentBlock::ToolUse(_) => {
             MultimodalElement {
                 m_type: "text".to_string(),
                 m_content: "[tool content not supported]".to_string(),
             }
         }
+        _ => MultimodalElement {
+            m_type: "text".to_string(),
+            m_content: "[content not supported]".to_string(),
+        },
     }
 }
 

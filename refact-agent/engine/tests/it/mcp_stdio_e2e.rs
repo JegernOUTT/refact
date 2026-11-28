@@ -2,9 +2,10 @@
 //! in-repo `mcp_echo_server` binary (`src/bin/mcp_echo_server.rs`).
 //!
 //! Covers the full protocol path our integrations use — child process spawn,
-//! initialize handshake, tool listing/calls, prompts, resources — plus
+//! discovery and legacy initialize, tool listing/calls, prompts, resources — plus
 //! recovery behavior when the server process dies.
-use rmcp::model::{CallToolRequestParams, ClientInfo};
+use rmcp::model::{CallToolRequestParams, ClientConfig, ProtocolVersion};
+use rmcp::service::{serve_client_with_lifecycle, ClientLifecycleMode};
 use rmcp::transport::TokioChildProcess;
 use rmcp::{serve_client, ClientHandler};
 
@@ -12,13 +13,14 @@ use rmcp::{serve_client, ClientHandler};
 struct TestClientHandler;
 
 impl ClientHandler for TestClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }
 }
 
-fn echo_server_command() -> tokio::process::Command {
+fn echo_server_command(legacy: bool) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_mcp_echo_server"));
+    if legacy { cmd.arg("--legacy"); }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -26,15 +28,19 @@ fn echo_server_command() -> tokio::process::Command {
 }
 
 #[tokio::test]
-async fn test_stdio_e2e_initialize_list_and_call() {
+async fn test_stdio_e2e_discover_list_and_call() {
     let transport =
-        TokioChildProcess::new(echo_server_command()).expect("failed to spawn echo server");
-    let client = serve_client(TestClientHandler, transport)
+        TokioChildProcess::new(echo_server_command(false)).expect("failed to spawn echo server");
+    let client = serve_client_with_lifecycle(TestClientHandler, transport, ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    })
         .await
-        .expect("initialize handshake must succeed");
+        .expect("discovery must succeed without initialize");
 
     let server_info = client.peer_info().expect("server info must be present");
-    assert_eq!(server_info.server_info.name, "refact-mcp-echo-server");
+    assert_eq!(server_info.protocol_version, ProtocolVersion::V_2026_07_28);
+    assert_eq!(server_info.server_info.as_ref().unwrap().name, "refact-mcp-echo-server");
 
     let tools = client
         .list_all_tools()
@@ -70,7 +76,7 @@ async fn test_stdio_e2e_initialize_list_and_call() {
         .await
         .expect("resources/list must succeed");
     assert_eq!(resources.len(), 1);
-    assert_eq!(resources[0].raw.uri, "echo://readme");
+    assert_eq!(resources[0].uri, "echo://readme");
 
     let _ = client.cancel().await;
 }
@@ -80,7 +86,7 @@ async fn test_stdio_e2e_fresh_connection_after_shutdown() {
     // First connection: verify it works, then shut the service down cleanly
     // (which terminates the child process).
     let transport =
-        TokioChildProcess::new(echo_server_command()).expect("failed to spawn echo server");
+        TokioChildProcess::new(echo_server_command(true)).expect("failed to spawn echo server");
     let client = serve_client(TestClientHandler, transport)
         .await
         .expect("first connection must succeed");
@@ -96,7 +102,7 @@ async fn test_stdio_e2e_fresh_connection_after_shutdown() {
     // A fresh connection must come up cleanly afterwards — this is the
     // transport-level guarantee the reconnect_with_backoff loop builds on.
     let transport =
-        TokioChildProcess::new(echo_server_command()).expect("failed to respawn echo server");
+        TokioChildProcess::new(echo_server_command(true)).expect("failed to respawn echo server");
     let client = serve_client(TestClientHandler, transport)
         .await
         .expect("reconnection must succeed");

@@ -6,6 +6,7 @@ pub mod integr_mcp_stdio;
 pub mod litellm_transport;
 pub mod management;
 pub mod mcp_auth;
+mod oauth_token_store;
 pub mod mcp_metrics;
 pub mod mcp_naming;
 pub mod mcp_path_resolution;

@@ -22,14 +22,19 @@ fields:
     f_extra: {"password": true}
   oauth2_client_id:
     f_type: string_short
-    f_desc: "Advanced OAuth2 client ID override for auth_type=oauth2_client_credentials."
+    f_desc: "Pre-registered client ID for browser OAuth or client credentials."
     f_default: ""
     f_extra: true
   oauth2_client_secret:
     f_type: string_long
-    f_desc: "Advanced OAuth2 client secret override for auth_type=oauth2_client_credentials."
+    f_desc: "OAuth client secret, if the registered client requires one."
     f_default: ""
     f_extra: {"password": true}
+  oauth2_client_metadata_url:
+    f_type: string_long
+    f_desc: "HTTPS URL of the client metadata document for browser OAuth (used if the authorization server advertises support and no client ID is configured)."
+    f_default: ""
+    f_extra: true
   oauth2_token_url:
     f_type: string_long
     f_desc: "Advanced OAuth2 token endpoint override for auth_type=oauth2_client_credentials."

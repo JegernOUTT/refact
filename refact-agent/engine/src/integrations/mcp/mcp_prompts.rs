@@ -23,8 +23,8 @@ pub fn sanitize_name(s: &str) -> String {
 }
 
 pub fn server_name_from_session(session: &SessionMCP) -> String {
-    if let Some(info) = &session.server_info {
-        let name = sanitize_name(&info.server_info.name);
+    if let Some(info) = session.server_info.as_ref().and_then(|info| info.server_info.as_ref()) {
+        let name = sanitize_name(&info.name);
         if !name.is_empty() {
             return name;
         }
@@ -228,17 +228,11 @@ pub async fn execute_mcp_prompt(
         rmcp::model::GetPromptRequestParams::new(parsed.prompt_name)
     };
 
-    let peer = {
-        let client_locked = client_arc.lock().await;
-        match &*client_locked {
-            Some(c) => c.peer().clone(),
-            None => return Err("MCP client disconnected".to_string()),
-        }
-    }; // lock released before the network call
+    let client = client_arc.lock().await.clone().ok_or("MCP client disconnected")?;
 
     let result = match timeout(
         Duration::from_secs(request_timeout),
-        peer.get_prompt(params),
+        client.get_prompt_with_mrtr_max_rounds(params, super::session_mcp::MCP_MRTR_MAX_ROUNDS),
     )
     .await
     {
@@ -253,30 +247,22 @@ pub async fn execute_mcp_prompt(
 fn format_prompt_result(result: rmcp::model::GetPromptResult) -> String {
     let mut parts = Vec::new();
     for msg in result.messages {
+        use rmcp::model::{ContentBlock, ResourceContents};
         let text = match &msg.content {
-            rmcp::model::PromptMessageContent::Text {
-                text,
-            } => text.clone(),
-            rmcp::model::PromptMessageContent::Image {
-                ..
-            } => "[image]".to_string(),
-            rmcp::model::PromptMessageContent::Resource {
-                resource,
-            } => match &resource.resource {
-                rmcp::model::ResourceContents::TextResourceContents {
-                    text, ..
-                } => text.clone(),
-                rmcp::model::ResourceContents::BlobResourceContents {
-                    ..
-                } => "[blob resource]".to_string(),
+            ContentBlock::Text(text) => text.text.clone(),
+            ContentBlock::Image(_) => "[image]".to_owned(),
+            ContentBlock::Audio(_) => "[audio]".to_owned(),
+            ContentBlock::Resource(resource) => match &resource.resource {
+                ResourceContents::TextResourceContents { text, .. } => text.clone(),
+                ResourceContents::BlobResourceContents { .. } => "[blob resource]".to_owned(),
+                _ => "[unsupported resource]".to_owned(),
             },
-            rmcp::model::PromptMessageContent::ResourceLink {
-                ..
-            } => "[resource link]".to_string(),
+            ContentBlock::ResourceLink(_) => "[resource link]".to_owned(),
+            _ => "[unsupported content]".to_owned(),
         };
         match msg.role {
-            rmcp::model::PromptMessageRole::User => parts.push(text),
-            rmcp::model::PromptMessageRole::Assistant => {
+            rmcp::model::Role::User => parts.push(text),
+            rmcp::model::Role::Assistant => {
                 parts.push(format!("[assistant]: {}", text));
             }
         }

@@ -294,16 +294,14 @@ impl McpSessionOwner {
             .filter(|t| scope.iter().any(|n| n == t.name.as_ref()))
             .collect();
         native.server_info = client.peer_info().as_deref().cloned();
-        native.mcp_client = Some(std::sync::Arc::new(tokio::sync::Mutex::new(Some(client))));
+        native.mcp_client = Some(std::sync::Arc::new(tokio::sync::Mutex::new(Some(std::sync::Arc::new(client)))));
         native.connection_status = MCPConnectionStatus::Connected;
         native.last_successful_connection = Some(std::time::Instant::now());
     }
 
     async fn client_slot(
         session: &super::operator_probe::Session,
-    ) -> Option<
-        std::sync::Arc<tokio::sync::Mutex<Option<super::mcp::session_mcp::McpRunningService>>>,
-    > {
+    ) -> Option<super::mcp::session_mcp::McpClientSlot> {
         session
             .lock()
             .await
@@ -418,7 +416,10 @@ impl McpSessionOwner {
         super::mcp::integr_mcp_common::tool_catalog_cache_remove(&prepared.path);
         sessions.insert(prepared.path, candidate.session.clone());
         candidate.disarm();
-        let retired = old_client.as_mut().and_then(|slot| slot.take());
+        let retired = old_client.as_mut().and_then(|slot| slot.take()).and_then(|client| {
+            client.cancellation_token().cancel();
+            std::sync::Arc::try_unwrap(client).ok()
+        });
         drop(old_client);
         drop(sessions);
         if let Some(previous) = previous {
@@ -590,7 +591,10 @@ impl McpSessionOwner {
             sessions.remove(&path);
         }
         super::mcp::integr_mcp_common::tool_catalog_cache_remove(&path);
-        let retired = old_client.as_mut().and_then(|slot| slot.take());
+        let retired = old_client.as_mut().and_then(|slot| slot.take()).and_then(|client| {
+            client.cancellation_token().cancel();
+            std::sync::Arc::try_unwrap(client).ok()
+        });
         drop(old_client);
         drop(sessions);
         self.retire(active, retired).await;
