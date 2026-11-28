@@ -34,7 +34,7 @@ describe("explicit tool refresh", () => {
       screen.getByRole("button", { name: "Refresh tools for next turn" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Unable to refresh tools",
+      "Unable to refresh tools. Try again.",
     );
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
@@ -149,10 +149,12 @@ describe("explicit tool refresh", () => {
     },
   );
 
-  it("shows refusal without a success acknowledgement", async () => {
+  it("shows the engine's refusal detail without a success acknowledgement", async () => {
+    const detail =
+      "The chat has a pending external reload. Resolve it before refreshing tools.";
     server.use(
       http.post("*/v1/trajectory/refresh-tools", () =>
-        HttpResponse.json({ detail: "busy" }, { status: 409 }),
+        HttpResponse.json({ detail }, { status: 409 }),
       ),
     );
     const chat = createDefaultChatState();
@@ -167,9 +169,7 @@ describe("explicit tool refresh", () => {
     await user.click(
       screen.getByRole("button", { name: "Refresh tools for next turn" }),
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Unable to refresh tools",
-    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
     await waitFor(() =>
       expect(screen.queryByRole("status")).not.toBeInTheDocument(),
     );

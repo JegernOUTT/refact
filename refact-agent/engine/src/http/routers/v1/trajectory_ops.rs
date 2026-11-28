@@ -185,15 +185,16 @@ fn validate_tool_refresh(
     session: &ChatSession,
     expected_version: Option<u64>,
 ) -> Result<(), String> {
+    if compression_attempt_active(session)
+        || session.pending_mode_handoff.is_some()
+        || session.pending_context_rebuild.is_some()
+    {
+        return Err("Another context operation is pending. Refresh tools after it finishes.".into());
+    }
     if !matches!(
         session.runtime.state,
         SessionState::Idle | SessionState::Completed | SessionState::Error
     ) || !crate::chat::context_rebuild::explicit_context_ready(session)
-        || compression_attempt_active(session)
-        || session.pending_mode_handoff.is_some()
-        || session.pending_context_rebuild.is_some()
-        || !live_tool_call_ids(session).is_empty()
-        || session.pending_browser_message.is_some()
         || !session.command_queue.is_empty()
         || session
             .queue_processor_running
@@ -202,10 +203,19 @@ fn validate_tool_refresh(
             .native_commands_in_flight
             .load(std::sync::atomic::Ordering::SeqCst)
             != 0
-        || session.external_reload_pending.is_some()
-        || expected_version.is_some_and(|version| version != session.trajectory_version)
     {
-        return Err("Chat changed or is busy; resolve pending tools and retry when idle".into());
+        return Err("The chat is busy. Refresh tools after the current work finishes.".into());
+    }
+    if !live_tool_call_ids(session).is_empty() || session.pending_browser_message.is_some() {
+        return Err(
+            "A tool call or browser decision is pending. Resolve it before refreshing tools.".into(),
+        );
+    }
+    if session.external_reload_pending.is_some() {
+        return Err("The chat has a pending external reload. Resolve it before refreshing tools.".into());
+    }
+    if expected_version.is_some_and(|version| version != session.trajectory_version) {
+        return Err("The chat changed before tools could be refreshed. Try again.".into());
     }
     Ok(())
 }
@@ -465,6 +475,8 @@ pub struct ModeTransitionApplyResponse {
     pub messages_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root_chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_workspace_warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -734,7 +746,7 @@ async fn commit_transition_snapshot(
     snapshot: TrajectorySnapshot,
     transferred_goal: &GoalTransferResult,
     reservation: Option<&TransitionReservation>,
-) -> Result<(), TransitionCommitError> {
+) -> Result<Option<String>, TransitionCommitError> {
     let session = session_arc.lock().await;
     if session.trajectory_version != source_version
         || !crate::chat::context_rebuild::explicit_context_ready(&session)
@@ -761,10 +773,11 @@ async fn commit_transition_snapshot(
         crate::python_tool::workspace::PythonWorkspace::fork(&app, &source_id, &snapshot.chat_id)
             .await
             .map_err(TransitionCommitError::Failed)?;
-    if let Some(summary) = outcome.summary() {
+    let summary = outcome.summary();
+    if let Some(summary) = &summary {
         tracing::warn!("Python workspace mode transition: {summary}");
     }
-    Ok(())
+    Ok(summary.filter(|_| outcome.workspace_not_copied.is_some()))
 }
 
 fn transition_commit_failure(error: TransitionCommitError) -> ScratchError {
@@ -995,7 +1008,7 @@ pub async fn handle_mode_transition_apply(
     };
     reset_transition_snapshot_identity(&mut snapshot);
 
-    commit_transition_snapshot(
+    let python_workspace_warning = commit_transition_snapshot(
         gcx.clone(),
         session_arc,
         source_version,
@@ -1010,6 +1023,7 @@ pub async fn handle_mode_transition_apply(
         new_chat_id,
         messages_count: new_messages.len(),
         root_chat_id,
+        python_workspace_warning,
     };
 
     let body = serde_json::to_vec(&response)
@@ -1236,7 +1250,7 @@ pub async fn handle_planner_from_transition(
     reset_transition_snapshot_identity(&mut snapshot);
 
     // task_meta is set, so this saves into the task's planner directory
-    commit_transition_snapshot(
+    let python_workspace_warning = commit_transition_snapshot(
         gcx.clone(),
         session_arc,
         source_version,
@@ -1251,6 +1265,7 @@ pub async fn handle_planner_from_transition(
         new_chat_id,
         messages_count: new_messages.len(),
         root_chat_id,
+        python_workspace_warning,
     };
 
     let body = serde_json::to_vec(&response)
@@ -1451,12 +1466,22 @@ mod tests {
             StatusCode::CONFLICT
         );
         drop(transition);
+        let stale = refresh_session_tools(gcx.clone(), session.clone(), Some(u64::MAX))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.status_code, StatusCode::CONFLICT);
         assert_eq!(
-            refresh_session_tools(gcx, session.clone(), Some(u64::MAX))
-                .await
-                .unwrap_err()
-                .status_code,
-            StatusCode::CONFLICT
+            stale.message,
+            "The chat changed before tools could be refreshed. Try again."
+        );
+        session.lock().await.pending_mode_handoff = Some(json!({"http_transition":"in-flight"}));
+        let handoff = refresh_session_tools(gcx, session.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(handoff.status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            handoff.message,
+            "Another context operation is pending. Refresh tools after it finishes."
         );
         assert!(session.lock().await.thread.frozen_request_prefix.is_some());
     }
@@ -1762,6 +1787,50 @@ mod tests {
             panic!("a stale source is not a planner ownership conflict");
         };
         assert!(error.contains("Source trajectory changed"));
+    }
+
+    #[tokio::test]
+    async fn mode_transition_keeps_the_new_chat_when_the_python_ledger_is_empty() {
+        use crate::python_tool::workspace::PythonWorkspace;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let source = PythonWorkspace::for_chat(&app, "source-chat").await.unwrap();
+        source.ensure_dirs().await.unwrap();
+        tokio::fs::write(source.dir().join("privacy_ledger.json"), b"")
+            .await
+            .unwrap();
+        tokio::fs::write(source.artifacts_dir().join("source.txt"), b"do not copy")
+            .await
+            .unwrap();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(
+            "source-chat".into(),
+        )));
+        let version = session.lock().await.trajectory_version;
+        let mut snapshot = transition_identity_snapshot("mode_transition");
+        snapshot.mode = "agent".into();
+        let new_chat_id = snapshot.chat_id.clone();
+        let transfer =
+            transfer_goal_ownership(&[], None, &[], "source-chat", &new_chat_id, "agent", 1);
+        let warning =
+            commit_transition_snapshot(gcx.clone(), session, version, snapshot, &transfer, None)
+                .await
+                .unwrap()
+                .expect("the workspace skip must not be silent");
+        assert!(warning.contains("privacy ledger"), "{warning}");
+        let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, &new_chat_id)
+            .await
+            .unwrap();
+        assert_eq!(saved.thread.parent_id.as_deref(), Some("source-chat"));
+        assert_eq!(saved.messages[0].content.content_text_only(), "hello");
+        let destination = PythonWorkspace::for_chat(&app, &new_chat_id).await.unwrap();
+        assert!(!destination.artifacts_dir().join("source.txt").exists());
     }
 
     #[tokio::test]
@@ -2357,12 +2426,14 @@ mod tests {
             new_chat_id: "planner-chat".to_string(),
             messages_count: 3,
             root_chat_id: Some("planner-chat".to_string()),
+            python_workspace_warning: None,
         };
 
         let raw = serde_json::to_value(response).unwrap();
         assert_eq!(raw["new_chat_id"], "planner-chat");
         assert_eq!(raw["messages_count"], 3);
         assert_eq!(raw["root_chat_id"], "planner-chat");
+        assert!(raw.get("python_workspace_warning").is_none());
     }
 
     #[tokio::test]

@@ -420,6 +420,7 @@ fn token_cap_scales_down_when_characters_cost_multiple_tokens() {
 #[tokio::test]
 async fn preview_checks_model_without_consuming_runtime_owned_calls() {
     let gcx = crate::global_context::tests::make_test_gcx().await;
+    gcx.caps_state.write().await.caps = Some(Arc::new(crate::caps::CodeAssistantCaps::default()));
     let mut s = ChatSession::new("preview-owned".into());
     for message in field_shape() {
         s.add_message(message);
@@ -432,15 +433,44 @@ async fn preview_checks_model_without_consuming_runtime_owned_calls() {
         &s.messages,
         &live_ids,
         &s.thread,
-        None,
+        Some("missing-preview-model"),
     )
     .await;
     assert!(!preview.eligible);
-    assert_ne!(
-        preview.reason.unwrap(),
-        "Rebuild requires a non-streaming session and completed context prefix"
-    );
+    assert!(preview.reason.unwrap().contains("missing-preview-model"));
     assert!(preview.resolved_model.is_none());
+}
+
+#[tokio::test]
+async fn preview_distinguishes_a_context_operation_from_an_unfinished_tool() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let messages = [
+        msg("u", "user", "task"),
+        assistant_calls("a", "", vec![call("pending", "shell")]),
+    ];
+    for (operation_active, expected) in [
+        (
+            true,
+            "Another context operation is pending. Try again after it finishes.",
+        ),
+        (
+            false,
+            "A tool call in the current context has no result yet. Resolve the pending tool call before rebuilding.",
+        ),
+    ] {
+        let preview = preview_manual_context_rebuild(
+            gcx.clone(),
+            SessionState::Idle,
+            operation_active,
+            &messages,
+            &HashSet::new(),
+            &Default::default(),
+            None,
+        )
+        .await;
+        assert!(!preview.eligible);
+        assert_eq!(preview.reason.as_deref(), Some(expected));
+    }
 }
 
 #[tokio::test]

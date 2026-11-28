@@ -235,7 +235,7 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
         .unwrap();
     fs::create_dir_all(src.run_dir("run")).await.unwrap();
     let dst = workspace(temp.path(), "dst");
-    src.fork_to(&dst).await.unwrap();
+    assert_eq!(src.fork_to(&dst).await.unwrap(), ForkOutcome::default());
     assert!(dst.verify_state().await.is_ok());
     assert_ne!(
         src.read_state_meta().await.unwrap().hmac,
@@ -245,6 +245,86 @@ async fn fork_copies_state_and_artifacts_and_resigns_hmac() {
     assert!(dst.dir().join("privacy_ledger.json").exists());
     assert!(!dst.run_dir("run").exists());
 }
+
+#[tokio::test]
+async fn fork_does_not_copy_any_workspace_data_with_an_empty_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = workspace(temp.path(), "src");
+    let generation = snapshot(&src).await;
+    let manifest = src.dir().join("state.json");
+    let manifest_before = fs::read(&manifest).await.unwrap();
+    let artifact = src.artifacts_dir().join("a");
+    fs::write(&artifact, b"artifact").await.unwrap();
+    let ledger = src.dir().join("privacy_ledger.json");
+    fs::write(&ledger, b"").await.unwrap();
+    let dst = workspace(temp.path(), "dst");
+
+    let outcome = src.fork_to(&dst).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        ForkOutcome {
+            workspace_not_copied: Some(
+                "the source privacy ledger is invalid or unreadable".into()
+            ),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        outcome.summary().as_deref(),
+        Some("Python workspace was not copied (the source privacy ledger is invalid or unreadable).")
+    );
+    assert!(!fs::try_exists(dst.dir()).await.unwrap());
+    assert_eq!(fs::read(&manifest).await.unwrap(), manifest_before);
+    assert_eq!(fs::read(&generation).await.unwrap(), b"trusted dump");
+    assert_eq!(fs::read(&artifact).await.unwrap(), b"artifact");
+    assert!(fs::read(&ledger).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fork_copies_workspace_without_a_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = workspace(temp.path(), "src");
+    snapshot(&src).await;
+    fs::write(src.artifacts_dir().join("a"), b"artifact")
+        .await
+        .unwrap();
+    let dst = workspace(temp.path(), "dst");
+
+    assert_eq!(src.fork_to(&dst).await.unwrap(), ForkOutcome::default());
+    let state = dst.verify_state().await.unwrap();
+    assert_eq!(fs::read(&state.path).await.unwrap(), b"trusted dump");
+    assert_eq!(
+        fs::read(dst.artifacts_dir().join("a")).await.unwrap(),
+        b"artifact"
+    );
+    assert!(!fs::try_exists(dst.dir().join("privacy_ledger.json"))
+        .await
+        .unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_refuses_dangling_or_valid_target_symlinked_ledgers() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = workspace(temp.path(), "src");
+    snapshot(&src).await;
+    let ledger = src.dir().join("privacy_ledger.json");
+    let target = temp.path().join("other-ledger.json");
+    std::os::unix::fs::symlink(&target, &ledger).unwrap();
+
+    for id in ["dangling", "valid_target"] {
+        if id == "valid_target" {
+            fs::write(&target, b"[]").await.unwrap();
+        }
+        let dst = workspace(temp.path(), id);
+        let outcome = src.fork_to(&dst).await.unwrap();
+        assert!(outcome.workspace_not_copied.is_some(), "{id}");
+        assert!(!fs::try_exists(dst.dir()).await.unwrap(), "{id}");
+        assert_eq!(fs::read_link(&ledger).await.unwrap(), target);
+    }
+}
+
 #[tokio::test]
 async fn delete_for_chat_removes_workspace() {
     let temp = tempfile::tempdir().unwrap();
@@ -497,7 +577,7 @@ async fn fork_carries_signed_taint_and_remaps_artifact_ledger() {
     .await
     .unwrap();
     let dst = workspace(temp.path(), "dst");
-    src.fork_to(&dst).await.unwrap();
+    assert_eq!(src.fork_to(&dst).await.unwrap(), ForkOutcome::default());
     assert!(dst.verify_state().await.is_ok());
     assert_eq!(dst.read_state_meta().await.unwrap().taint, taint);
     let copied: serde_json::Value = serde_json::from_slice(
@@ -510,6 +590,7 @@ async fn fork_carries_signed_taint_and_remaps_artifact_ledger() {
         copied[0][0],
         dst.artifacts_dir().join("a").to_string_lossy().as_ref()
     );
+    assert_eq!(copied[0][1], ledger[0][1]);
 }
 
 #[tokio::test]

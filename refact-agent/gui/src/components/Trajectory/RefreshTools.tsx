@@ -6,6 +6,7 @@ import {
 } from "../../features/Chat/Thread/selectors";
 import { useRefreshToolsMutation } from "../../services/refact/trajectory";
 import { getEngineEndpointIdentity } from "../../services/refact/apiUrl";
+import { isRTKResponseErrorWithDetailMessage } from "../../utils/isDetailMessage";
 import { KitButton, KitNote } from "../ComposerKit";
 
 export const RefreshTools: React.FC<{
@@ -33,6 +34,10 @@ const RefreshToolsForChat: React.FC<{ chatId: string; busy: boolean }> = ({
 }) => {
   const runtime = useAppSelector((state) => selectRuntimeById(state, chatId));
   const [refresh, result] = useRefreshToolsMutation();
+  const errorResponse = { error: result.error };
+  const errorDetail = isRTKResponseErrorWithDetailMessage(errorResponse)
+    ? errorResponse.error.data.detail.trim()
+    : "";
   const disabled =
     busy ||
     result.isLoading ||
@@ -71,8 +76,7 @@ const RefreshToolsForChat: React.FC<{ chatId: string; busy: boolean }> = ({
       {result.isError ? (
         <div role="alert">
           <KitNote>
-            Unable to refresh tools. Wait until the chat is idle and any tool
-            approvals are resolved, then try again.
+            {errorDetail || "Unable to refresh tools. Try again."}
           </KitNote>
         </div>
       ) : null}

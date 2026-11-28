@@ -223,13 +223,13 @@ export const TrajectoryPopoverContent: React.FC<
             />
           ) : null}
           {llmCompressPreview.reason ? (
-            <KitStaticRow tone="danger" label={llmCompressPreview.reason} />
+            <KitNote>{llmCompressPreview.reason}</KitNote>
           ) : null}
         </>
       ) : null}
       {llmCompressError ? (
         <div role="alert">
-          <KitStaticRow tone="danger" label={llmCompressError} />
+          <KitNote>{llmCompressError}</KitNote>
         </div>
       ) : null}
       <KitDivider />

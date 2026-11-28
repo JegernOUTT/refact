@@ -7,6 +7,7 @@ import {
   applyChatEvent,
   setIsWaitingForResponse,
 } from "../../features/Chat/Thread/actions";
+import { getInformationMessage } from "../../features/Errors/informationSlice";
 import { ModeTransitionDialog } from "./ModeTransitionDialog";
 
 function deferred<T = void>() {
@@ -228,6 +229,50 @@ describe("ModeTransitionDialog", () => {
     commandGate.resolve();
 
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+
+  test("reports a workspace warning without blocking a successful restart", async () => {
+    const warning = "The Python workspace could not be copied to the new chat.";
+    const onOpenChange = vi.fn();
+    const regenerateRequested = vi.fn();
+    server.use(
+      http.post("*/v1/chats/source-chat/trajectory/mode-transition/apply", () =>
+        HttpResponse.json({
+          new_chat_id: "new-chat",
+          messages_count: 1,
+          python_workspace_warning: warning,
+        }),
+      ),
+      http.post("*/v1/chats/new-chat/commands", () => {
+        regenerateRequested();
+        return HttpResponse.json({ status: "queued" });
+      }),
+    );
+    const { user, store } = render(
+      <ModeTransitionDialog
+        open
+        onOpenChange={onOpenChange}
+        chatId="source-chat"
+        currentMode="agent"
+        targetMode="agent"
+        targetModeTitle="Agent"
+        targetModeDescription="Make changes"
+      />,
+      {
+        preloadedState: {
+          chat: chatStateWithSourceThread(),
+          config: testConfig,
+        },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: "Restart Mode" }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(regenerateRequested).toHaveBeenCalledOnce();
+    expect(store.getState().chat.current_thread_id).toBe("new-chat");
+    expect(store.getState().chat.threads["new-chat"].error).toBeNull();
+    expect(getInformationMessage(store.getState())).toBe(warning);
   });
 
   test("closes on the new chat when starting the assistant fails", async () => {

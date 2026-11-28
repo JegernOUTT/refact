@@ -1561,13 +1561,19 @@ pub async fn preview_manual_context_rebuild(
     preview.approximate_source_tokens = crate::chat::trajectory_ops::approx_token_count(&input);
     let (prefix, _) = split_live_suffix(&input, live_ids);
     let (normalized, _) = normalize_rebuild_input(&prefix, live_ids);
-    if state == SessionState::Generating
-        || compression_active
-        || pending_tools(&normalized)
-        || prefix.is_empty()
-    {
-        preview.reason =
-            Some("Rebuild requires a non-streaming session and completed context prefix".into());
+    let blocker = if state == SessionState::Generating {
+        Some("The chat must be open with no active assistant response to rebuild context.")
+    } else if compression_active {
+        Some("Another context operation is pending. Try again after it finishes.")
+    } else if prefix.is_empty() {
+        Some("There is no completed context to rebuild before the pending turn.")
+    } else if pending_tools(&normalized) {
+        Some("A tool call in the current context has no result yet. Resolve the pending tool call before rebuilding.")
+    } else {
+        None
+    };
+    if let Some(blocker) = blocker {
+        preview.reason = Some(blocker.into());
         return preview;
     }
     match resolve_model(gcx, thread, requested_model).await {

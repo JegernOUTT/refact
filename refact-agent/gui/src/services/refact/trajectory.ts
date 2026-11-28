@@ -73,6 +73,7 @@ export type ModeTransitionApplyResponse = {
   root_chat_id?: string | null;
   initial_plan_document?: string | null;
   initial_plan_error?: string | null;
+  python_workspace_warning?: string;
 };
 
 function buildPath(template: string, chatId: string): string {

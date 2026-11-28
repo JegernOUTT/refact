@@ -20,6 +20,7 @@ import {
   selectThreadById,
   selectThreadPauseById,
 } from "../../features/Chat/Thread/selectors";
+import { setInformation } from "../../features/Errors/informationSlice";
 import { push } from "../../features/Pages/pagesSlice";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useAppSelector } from "../../hooks/useAppSelector";
@@ -184,6 +185,9 @@ export const ModeTransitionDialog: React.FC<ModeTransitionDialogProps> = ({
       }
       await waitForNextFrame();
       onOpenChange(false);
+      if (result.python_workspace_warning) {
+        dispatch(setInformation(result.python_workspace_warning));
+      }
     } catch (err) {
       const errorMessage = extractErrorMessage(err);
       setError(errorMessage);

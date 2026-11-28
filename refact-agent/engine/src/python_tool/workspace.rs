@@ -149,6 +149,8 @@ pub struct PersistOutcome {
 /// What a fork did not copy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForkOutcome {
+    /// Why no Python workspace data was copied.
+    pub workspace_not_copied: Option<String>,
     /// Why the variables were not copied, when the source has saved state.
     pub variables_not_copied: Option<String>,
     /// Artifacts a running script of the source changed before their privacy labels were saved.
@@ -157,6 +159,11 @@ pub struct ForkOutcome {
 impl ForkOutcome {
     fn notes(&self, src_chat_id: &str) -> Vec<String> {
         let mut notes = vec![];
+        if let Some(reason) = &self.workspace_not_copied {
+            notes.push(format!(
+                "Python workspace was not copied from chat {src_chat_id}: {reason}"
+            ));
+        }
         if let Some(reason) = &self.variables_not_copied {
             notes.push(format!(
                 "variables were not copied from chat {src_chat_id}: {reason}"
@@ -173,6 +180,9 @@ impl ForkOutcome {
     /// One sentence for the caller of a fork, when something was not copied.
     pub fn summary(&self) -> Option<String> {
         let mut parts = vec![];
+        if let Some(reason) = &self.workspace_not_copied {
+            parts.push(format!("Python workspace was not copied ({reason})"));
+        }
         if let Some(reason) = &self.variables_not_copied {
             parts.push(format!("Python variables were not copied ({reason})"));
         }
@@ -973,43 +983,26 @@ impl PythonWorkspace {
         if !fs::try_exists(&self.dir).await.map_err(|e| e.to_string())? {
             return Ok(outcome);
         }
+        let pinned = self.pinned_bytes().await;
+        let busy_since = active_run_start(&self.runs_dir());
+        let privacy_pending = run_privacy_pending(&self.dir);
+        let artifacts = self.artifacts_dir();
+        let canonical = fs::canonicalize(&artifacts).await.ok();
+        let entries = match read_fork_ledger(&self.dir.join("privacy_ledger.json")).await {
+            Ok(entries) => entries,
+            Err(_) => {
+                outcome.workspace_not_copied =
+                    Some("the source privacy ledger is invalid or unreadable".into());
+                return Ok(outcome);
+            }
+        };
         dst.ensure_dirs().await?;
         if dst.has_manifest().await {
             outcome.variables_not_copied = Some("this chat already has saved Python state".into());
             return Ok(outcome);
         }
-        match self.pinned_bytes().await {
-            Ok(None) => {}
-            Ok(Some((meta, data))) => {
-                let generation = dst.new_generation_path();
-                write_new_file(&generation, &data).await?;
-                dst.record_snapshot(
-                    NewState {
-                        generation,
-                        sha256: meta.sha256,
-                        bytes: meta.bytes,
-                        last_run_id: meta.last_run_id,
-                        taint: meta.taint,
-                        variables: meta.variables,
-                        variables_truncated: meta.variables_truncated,
-                        variables_total: meta.variables_total,
-                        variables_unknown: meta.variables_unknown,
-                    },
-                    u64::MAX,
-                )
-                .await?;
-            }
-            Err(reason) => outcome.variables_not_copied = Some(reason),
-        }
-        let busy_since = active_run_start(&self.runs_dir());
-        let privacy_pending = run_privacy_pending(&self.dir);
-        let artifacts = self.artifacts_dir();
-        let canonical = fs::canonicalize(&artifacts).await.ok();
         let mut labelled = std::collections::HashSet::new();
-        let ledger = self.dir.join("privacy_ledger.json");
-        if let Ok(data) = fs::read(ledger).await {
-            let mut entries: Vec<(PathBuf, crate::privacy::records::DerivedZone)> =
-                serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        if let Some(mut entries) = entries {
             for (path, _) in &mut entries {
                 let relative = path
                     .strip_prefix(&artifacts)
@@ -1041,6 +1034,29 @@ impl PythonWorkspace {
                 })
             })
             .await?;
+        match pinned {
+            Ok(None) => {}
+            Ok(Some((meta, data))) => {
+                let generation = dst.new_generation_path();
+                write_new_file(&generation, &data).await?;
+                dst.record_snapshot(
+                    NewState {
+                        generation,
+                        sha256: meta.sha256,
+                        bytes: meta.bytes,
+                        last_run_id: meta.last_run_id,
+                        taint: meta.taint,
+                        variables: meta.variables,
+                        variables_truncated: meta.variables_truncated,
+                        variables_total: meta.variables_total,
+                        variables_unknown: meta.variables_unknown,
+                    },
+                    u64::MAX,
+                )
+                .await?;
+            }
+            Err(reason) => outcome.variables_not_copied = Some(reason),
+        }
         Ok(outcome)
     }
     /// The published generation's manifest and bytes, read once and checked against each
@@ -1067,6 +1083,36 @@ impl PythonWorkspace {
         }
         Err("its saved state changed while it was copied".into())
     }
+}
+
+async fn read_fork_ledger(
+    path: &Path,
+) -> std::io::Result<Option<Vec<(PathBuf, crate::privacy::records::DerivedZone)>>> {
+    use std::io::{Error, ErrorKind};
+    use tokio::io::AsyncReadExt;
+
+    let is_regular =
+        |meta: &std::fs::Metadata| meta.is_file() && !super::run_output::is_reparse_point(meta);
+    let not_regular = || Error::new(ErrorKind::InvalidData, "privacy ledger is not a regular file");
+    match fs::symlink_metadata(path).await {
+        Ok(meta) if is_regular(&meta) => {}
+        Ok(_) => return Err(not_regular()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let mut file = options.open(path).await?;
+    if !is_regular(&file.metadata().await?) {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
+    serde_json::from_slice(&bytes).map(Some).map_err(Error::from)
 }
 
 fn taint_digest(taint: &[Value]) -> Vec<u8> {
