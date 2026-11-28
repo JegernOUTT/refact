@@ -69,7 +69,8 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         insert_extra_headers(&mut headers, &settings.extra_headers);
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
-        let (input, instructions) = convert_to_responses_format(&req.messages, req.append_only_history);
+        let (mut input, mut instructions) =
+            convert_to_responses_format(&req.messages, req.append_only_history);
         let mut body = json!({
             "model": settings.model_name,
             "stream": req.stream,
@@ -103,6 +104,21 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
 
             if let Some(freq_penalty) = req.params.frequency_penalty {
                 body["frequency_penalty"] = json!(freq_penalty);
+            }
+        }
+
+        if is_chatgpt_backend && req.append_only_history && req.codex_developer_instructions {
+            if let Some(text) = instructions.take().filter(|text| !text.trim().is_empty()) {
+                if input.is_null() {
+                    input = json!([]);
+                }
+                if let Some(items) = input.as_array_mut() {
+                    items.insert(0, json!({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": text}],
+                    }));
+                }
             }
         }
 

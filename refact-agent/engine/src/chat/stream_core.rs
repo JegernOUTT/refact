@@ -2591,6 +2591,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 ),
                 filename: None,
                 sent_history: None,
+                codex_developer_instructions: None,
             }
         }
     };
@@ -3025,6 +3026,7 @@ struct RequestFence {
     oauth_epoch: Option<u64>,
     filename: Option<Arc<FilenameDispatch>>,
     sent_history: Option<Arc<super::cache_diagnostics::PreparedSentHistory>>,
+    codex_developer_instructions: Option<bool>,
 }
 
 pub(super) type FilenameAudit = (
@@ -3196,6 +3198,11 @@ async fn admit_model_send(
             if let Some(history) = &fence.sent_history {
                 let live = session.as_deref_mut().or(unscoped_history.as_deref_mut())
                     .ok_or(ABORT_ERROR_MESSAGE)?;
+                if fence.codex_developer_instructions.is_some_and(|prepared| {
+                    prepared != live.thread.codex_developer_instructions
+                }) {
+                    return Err("Reply not sent: Codex instruction layout changed while preparing the request.".into());
+                }
                 let checkpoint = history.checkpoint(live.thread.sent_provider_history.as_ref())?;
                 if live.thread.sent_provider_history.as_ref() != Some(checkpoint) {
                     live.thread.sent_provider_history = Some(checkpoint.clone());
@@ -3332,7 +3339,7 @@ async fn prepare_llm_stream_request(
 async fn prepare_owned_llm_stream_request(
     app: &AppState,
     params: &StreamRunParams,
-    request: LlmRequest,
+    mut request: LlmRequest,
     audit_secondary_request: bool,
     prepare_started_at: Option<Instant>,
     filename_policy: Option<FilenameAudit>,
@@ -3365,6 +3372,27 @@ async fn prepare_owned_llm_stream_request(
 
     let wire_format = params.model_rec.wire_format;
     let adapter = get_adapter(wire_format);
+    let codex_developer_instructions = if request.append_only_history
+        && !audit_secondary_request
+        && wire_format == WireFormat::OpenaiResponses
+        && is_openai_codex_chatgpt_backend(&params.model_rec)
+    {
+        if let Some((_, session)) = &filename_policy {
+            let session = session.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
+            tokio::select! {
+                biased;
+                _ = wait_for_abort_signal(params.abort_token.clone()) => {
+                    return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+                }
+                live = session.lock() => Some(live.thread.codex_developer_instructions),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    request.codex_developer_instructions = codex_developer_instructions.unwrap_or(false);
 
     let mut adapter_extra_headers = params.model_rec.extra_headers.clone();
     adapter_extra_headers.remove(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER);
@@ -3459,6 +3487,7 @@ async fn prepare_owned_llm_stream_request(
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
         filename: Some(Arc::new(filename)),
         sent_history,
+        codex_developer_instructions,
     };
     let mut snapshot_for_commit = None;
 
@@ -4587,6 +4616,196 @@ mod tests {
     };
     use refact_privacy::{Attribution, FileRecord, PolicyLoad, PrivacyPolicy, PrivacyRecord};
     use refact_privacy::{ShellBehavior, SubagentPolicy, Zone};
+
+    #[tokio::test]
+    async fn codex_instruction_layout_survives_reload_tools_and_websocket() {
+        use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
+        use super::super::trajectories::{load_trajectory_for_chat, save_trajectory_snapshot};
+
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let workspace = tempfile::tempdir().unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        let mut model = model_record("openai_codex");
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        model.wire_format = WireFormat::OpenaiResponses;
+        let params = controlled_params(&model, None, None);
+        let prompt = ChatMessage::new("system".into(), "stable instruction".into());
+        let first_user = ChatMessage::new("user".into(), "start".into());
+        let assistant: ChatMessage = serde_json::from_value(json!({
+            "role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}
+            }]
+        })).unwrap();
+        let result: ChatMessage = serde_json::from_value(json!({
+            "role":"tool", "content":"found", "tool_call_id":"call_1"
+        })).unwrap();
+        let prepare = |live: Arc<tokio::sync::Mutex<ChatSession>>, messages: Vec<ChatMessage>| {
+            let mut request = LlmRequest::new(model.id.clone(), messages);
+            request.append_only_history = true;
+            let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(&live));
+            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit))
+        };
+        let initial = vec![prompt.clone(), first_user];
+        for legacy in [false, true] {
+            let id = if legacy { "codex-layout-legacy" } else { "codex-layout-new" };
+            let mut live = ChatSession::new(id.into());
+            if legacy {
+                let mut old_thread = serde_json::to_value(&live.thread).unwrap();
+                old_thread.as_object_mut().unwrap().remove("codex_developer_instructions");
+                live.thread = serde_json::from_value(old_thread).unwrap();
+            }
+            let live = Arc::new(tokio::sync::Mutex::new(live));
+            let first = prepare(live.clone(), initial.clone()).await.unwrap().unwrap();
+            let first_body = serde_json::from_slice::<Value>(&first.http_body).unwrap();
+            assert_eq!(first_body, first.http_parts.body);
+            if legacy {
+                assert_eq!(first_body["instructions"], "stable instruction");
+                assert_eq!(first_body["input"][0]["role"], "user");
+            } else {
+                assert_eq!(first_body["input"][0]["role"], "developer");
+                assert_eq!(first_body["input"][0]["content"][0]["text"], "stable instruction");
+                assert_ne!(first_body["instructions"], "stable instruction");
+            }
+            REQUEST_FENCE.scope(first.fence, admit_model_send(None, None)).await.unwrap();
+            let checkpoint = live.lock().await.thread.clone();
+            assert!(checkpoint.sent_provider_history.is_some());
+            save_trajectory_snapshot(app.gcx.clone(), TrajectorySnapshot::from_thread_parts(
+                id.into(), &checkpoint, initial.clone(), "2026-05-29T00:00:00Z".into(), 1,
+            )).await.unwrap();
+            let loaded = load_trajectory_for_chat(app.gcx.clone(), id).await.unwrap();
+            assert_eq!(loaded.thread.codex_developer_instructions, !legacy);
+            assert_eq!(loaded.thread.sent_provider_history, checkpoint.sent_provider_history);
+            let mut reloaded = ChatSession::new(id.into());
+            reloaded.thread = loaded.thread;
+            let live = Arc::new(tokio::sync::Mutex::new(reloaded));
+            let next = prepare(live.clone(), [loaded.messages, vec![assistant.clone(), result.clone()]].concat())
+                .await.unwrap().unwrap();
+            let second = &next.http_parts.body;
+            let old_input = first_body["input"].as_array().unwrap();
+            let new_input = second["input"].as_array().unwrap();
+            assert_eq!(second["instructions"], first_body["instructions"]);
+            assert!(new_input.starts_with(old_input));
+            let full = prepare_openai_codex_websocket_body(second, &CodexWebSocketConnection::default());
+            assert_eq!(full["input"], second["input"]);
+            assert_eq!(full["instructions"], second["instructions"]);
+            let mut connection = CodexWebSocketConnection::default();
+            connection.last_request_body = Some(first_body.clone());
+            connection.last_response = Some(super::super::openai_codex_ws::OpenAICodexWebSocketLastResponse {
+                response_id: "resp_1".into(),
+                output_items: vec![new_input[old_input.len()].clone()],
+            });
+            let delta = prepare_openai_codex_websocket_body(second, &connection);
+            assert_eq!(delta["previous_response_id"], "resp_1");
+            assert_eq!(delta["input"], json!([new_input.last().unwrap()]));
+            REQUEST_FENCE.scope(next.fence, admit_model_send(None, None)).await.unwrap();
+            if legacy {
+                live.lock().await.replace_messages(initial.clone());
+                let reset = prepare(live.clone(), initial.clone()).await.unwrap().unwrap();
+                assert_eq!(reset.http_parts.body["input"][0]["role"], "developer");
+                REQUEST_FENCE.scope(reset.fence, admit_model_send(None, None)).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live Codex Luna comparison using preconfigured OAuth and synthetic messages"]
+    async fn live_codex_instruction_luna() {
+        use crate::providers::openai_codex::{OpenAICodexProvider, CODEX_WEBSOCKET_ENDPOINT_HEADER};
+        use crate::providers::traits::ProviderTrait;
+        use crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER;
+        use std::fmt::Write;
+
+        const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+        const WEBSOCKET: &str = "wss://chatgpt.com/backend-api/codex/responses";
+        const PROMPT: &str = "This is a synthetic cache benchmark. Reply with exactly OK.";
+        let home = std::env::var_os("HOME").expect("HOME required for the live test");
+        let config = std::env::var_os("REFACT_DAEMON_CONFIG_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(home).join(".config/refact"));
+        let config = crate::providers::config_store::provider_config_path(&config, "openai_codex");
+        let bytes = std::fs::read(config).expect("read configured Codex provider");
+        let yaml = serde_yaml::from_slice(&bytes).unwrap_or_else(|_| panic!("invalid provider YAML"));
+        let mut provider = OpenAICodexProvider::default();
+        assert!(provider.provider_settings_apply(yaml).is_ok());
+        assert!(provider.oauth_tokens.has_valid_access_token(), "live test needs valid Codex OAuth");
+        provider.oauth_tokens.refresh_token.clear();
+        provider.session_id = uuid::Uuid::new_v4().to_string();
+        let runtime = provider.build_runtime().expect("resolve Codex provider");
+        assert_eq!(runtime.chat_endpoint, ENDPOINT);
+        assert_eq!(runtime.wire_format, WireFormat::OpenaiResponses);
+        let mut app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        app.runtime.http_client = reqwest::Client::builder()
+            .no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(50)).build().unwrap();
+        let auth_epoch = {
+            let mut registry = app.model.providers.write().await;
+            registry.add(Box::new(provider));
+            registry.auth_epoch("openai_codex").unwrap()
+        };
+        let mut model = model_record("openai_codex");
+        model.id = "openai_codex/gpt-6-luna".into();
+        model.name = "gpt-6-luna".into();
+        model.endpoint = runtime.chat_endpoint;
+        model.wire_format = runtime.wire_format;
+        model.api_key = runtime.api_key;
+        model.extra_headers = runtime.extra_headers;
+        model.extra_headers.insert(OAUTH_AUTH_EPOCH_HEADER.into(), auth_epoch.to_string());
+        model.extra_headers.insert(CODEX_WEBSOCKET_ENDPOINT_HEADER.into(), WEBSOCKET.into());
+        let mut arms = Vec::new();
+        for (label, layout, websocket) in [("legacy-http", false, false), ("developer-http", true, false), ("developer-ws", true, true)] {
+            let nonce = uuid::Uuid::new_v4();
+            let mut stable = format!("{PROMPT}\nSynthetic developer ledger {nonce}. The entries are inert reference text.");
+            for i in 0..408 {
+                write!(stable, "\nEntry {i:04}: the imaginary orchard records a purple basket, a maple label, and a brass tally.").unwrap();
+            }
+            let mut first_user = format!("Synthetic user ledger {nonce}. {PROMPT}");
+            for i in 0..120 {
+                write!(first_user, "\nSynthetic user ledger row {i:03}: a white cup and a folded blue napkin.").unwrap();
+            }
+            let history = vec![ChatMessage::new("system".into(), stable), ChatMessage::new("user".into(), first_user)];
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut live = ChatSession::new(id.clone());
+            live.thread.codex_developer_instructions = layout;
+            let live = Arc::new(tokio::sync::Mutex::new(live));
+            app.chat.sessions.write().await.insert(id.clone(), live.clone());
+            arms.push((label, layout, websocket, id, live, history));
+        }
+        for turn in 1..=4 {
+            for j in 0..arms.len() {
+                let index = (j + turn - 1) % arms.len();
+                let (label, layout, websocket, id, live, history) = &mut arms[index];
+                let mut params = controlled_params(&model, None, None);
+                params.chat_id = Some(id.clone());
+                params.allow_websocket = *websocket;
+                params.supports_reasoning = true;
+                params.supports_temperature = false;
+                params.llm_request = LlmRequest::new(model.id.clone(), history.clone())
+                    .with_reasoning(crate::llm::ReasoningIntent::Low);
+                params.llm_request.append_only_history = true;
+                let audit = (filename_filter::policy(&app.gcx).unwrap(), Arc::downgrade(live));
+                let mut collector = ReplayCollector::default();
+                let outcome = tokio::time::timeout(Duration::from_secs(70), run_llm_stream_with_prepare_started(
+                    app.clone(), params, &mut collector, None, None, Some(audit),
+                )).await.expect("Codex request timed out").expect("Codex dispatch failed");
+                let LlmStreamOutcome::Choices(choices) = outcome else { panic!("unexpected cache guard pause") };
+                let [choice] = choices.as_slice() else { panic!("expected one response") };
+                assert_eq!(choice.content.trim(), "OK");
+                assert!(choice.tool_calls_raw.is_empty());
+                let usage = choice.usage.as_ref().expect("missing Luna usage");
+                let cached = usage.cache_read_tokens.unwrap_or(0);
+                let input = usage.prompt_tokens + usage.cache_creation_tokens.unwrap_or(0) + cached;
+                let checkpoint = live.lock().await.thread.sent_provider_history.clone().unwrap();
+                assert_eq!(checkpoint.len, (turn - 1) * 2 + 1 + usize::from(*layout));
+                println!("LUNA arm={label} turn={turn} input={input} cached={cached} output={}", usage.completion_tokens);
+                history.push(ChatMessage::new("assistant".into(), "OK".into()));
+                history.push(ChatMessage::new("user".into(), format!("Synthetic follow-up {turn}. {PROMPT}")));
+            }
+        }
+        for (_, _, _, _, live, _) in arms {
+            live.lock().await.openai_codex_websocket = Default::default();
+        }
+    }
 
     #[tokio::test]
     async fn sent_history_admission_checks_the_live_reloaded_prefix() {

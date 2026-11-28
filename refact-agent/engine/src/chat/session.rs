@@ -2112,6 +2112,7 @@ impl ChatSession {
 
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
         self.thread.sent_provider_history = None;
+        self.thread.codex_developer_instructions = true;
         self.invalidate_instant_enrichment();
         self.filename_history = Default::default();
         self.persistence_history = super::persistence::history::History::from_slice(&messages);
@@ -4037,6 +4038,7 @@ impl ChatSession {
             }
             self.thread.previous_response_id = None;
             self.thread.sent_provider_history = None;
+            self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessageUpdated {
@@ -4081,6 +4083,7 @@ impl ChatSession {
             }
             self.thread.previous_response_id = None;
             self.thread.sent_provider_history = None;
+            self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessageRemoved {
@@ -4122,6 +4125,7 @@ impl ChatSession {
             self.rebuild_goal_projection_from_messages();
             self.thread.previous_response_id = None;
             self.thread.sent_provider_history = None;
+            self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
             self.emit(ChatEvent::MessagesTruncated {

@@ -1450,6 +1450,7 @@ async fn create_investigation_chat(
         parallel_tool_calls: None,
         previous_response_id: None,
         sent_provider_history: None,
+        codex_developer_instructions: true,
         active_skill: None,
         auto_enrichment_enabled: Some(true),
         code_mode_enabled: Some(true),

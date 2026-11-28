@@ -13,6 +13,8 @@ pub struct LlmRequest {
     pub native_web_search_enabled: bool,
     #[serde(skip)]
     pub append_only_history: bool,
+    #[serde(skip)]
+    pub codex_developer_instructions: bool,
     pub messages: Vec<ChatMessage>,
     pub params: CommonParams,
     #[serde(default)]
@@ -64,6 +66,7 @@ impl LlmRequest {
             model_id,
             native_web_search_enabled: false,
             append_only_history: false,
+            codex_developer_instructions: false,
             messages,
             params: CommonParams::default(),
             reasoning: ReasoningIntent::Off,

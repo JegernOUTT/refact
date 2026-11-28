@@ -543,6 +543,7 @@ pub fn apply_setparams_patch(
         if thread.model != model {
             thread.model = model.to_string();
             thread.sent_provider_history = None;
+            thread.codex_developer_instructions = true;
             // Clear provider-specific state that's invalid across models.
             // OpenAI Responses API previous_response_id is tied to a specific
             // model+endpoint; switching models makes it invalid.
@@ -559,6 +560,7 @@ pub fn apply_setparams_patch(
         if thread.mode != normalized_mode {
             thread.mode = normalized_mode.to_string();
             thread.sent_provider_history = None;
+            thread.codex_developer_instructions = true;
             changed = true;
         }
     }
@@ -751,6 +753,7 @@ pub fn apply_setparams_patch(
             if thread.code_mode_enabled != enabled {
                 thread.code_mode_enabled = enabled;
                 thread.sent_provider_history = None;
+                thread.codex_developer_instructions = true;
                 changed = true;
             }
         }

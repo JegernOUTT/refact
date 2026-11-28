@@ -606,6 +606,7 @@ mod tests {
             parallel_tool_calls: None,
             previous_response_id: None,
             sent_provider_history: None,
+            codex_developer_instructions: true,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,

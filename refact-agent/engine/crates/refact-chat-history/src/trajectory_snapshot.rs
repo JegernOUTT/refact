@@ -85,6 +85,8 @@ pub struct TrajectorySnapshot {
     pub previous_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_provider_history: Option<SentProviderHistory>,
+    #[serde(default)]
+    pub codex_developer_instructions: bool,
     pub active_skill: Option<String>,
     pub auto_enrichment_enabled: Option<bool>,
     pub code_mode_enabled: Option<bool>,
@@ -174,6 +176,7 @@ impl TrajectorySnapshot {
             parallel_tool_calls: thread.parallel_tool_calls,
             previous_response_id: thread.previous_response_id.clone(),
             sent_provider_history: thread.sent_provider_history.clone(),
+            codex_developer_instructions: thread.codex_developer_instructions,
             active_skill: thread.active_skill.clone(),
             auto_enrichment_enabled: thread.auto_enrichment_enabled,
             code_mode_enabled: thread.code_mode_enabled,

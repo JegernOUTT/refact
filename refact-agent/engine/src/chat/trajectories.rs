@@ -2982,6 +2982,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "max_tokens"
             | "previous_response_id"
             | "sent_provider_history"
+            | "codex_developer_instructions"
             | "parallel_tool_calls"
             | "active_skill"
             | "auto_enrichment_enabled"
@@ -3951,6 +3952,8 @@ async fn load_trajectory_candidate_with_delivery_view(
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
         },
 
+        codex_developer_instructions: transition_prefix_repaired
+            || t.get("codex_developer_instructions").and_then(|v| v.as_bool()) == Some(true),
         browser_meta: t
             .get("browser_meta")
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -4503,6 +4506,7 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
         parallel_tool_calls: None,
         previous_response_id: None,
         sent_provider_history: None,
+        codex_developer_instructions: true,
         active_skill: None,
         buddy_meta: None,
         auto_compact_enabled: None,
@@ -4596,6 +4600,7 @@ pub async fn save_trajectory_as_checked(
         parallel_tool_calls: thread.parallel_tool_calls,
         previous_response_id: thread.previous_response_id.clone(),
         sent_provider_history: thread.sent_provider_history.clone(),
+        codex_developer_instructions: thread.codex_developer_instructions,
         active_skill: thread.active_skill.clone(),
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
@@ -4997,6 +5002,9 @@ fn trajectory_value_from_snapshot(
     }
     if let Some(ref history) = snapshot.sent_provider_history {
         trajectory["sent_provider_history"] = json!(history);
+    }
+    if snapshot.codex_developer_instructions {
+        trajectory["codex_developer_instructions"] = json!(true);
     }
     if let Some(parallel) = snapshot.parallel_tool_calls {
         trajectory["parallel_tool_calls"] = json!(parallel);
@@ -6328,6 +6336,7 @@ pub(crate) async fn persist_loaded_trajectory_repair_raw(
 
     trajectory_object.remove("previous_response_id");
     trajectory_object.remove("sent_provider_history");
+    trajectory_object.insert("codex_developer_instructions".into(), json!(true));
     trajectory_object.remove("claude_code_identity");
     match &repair.frozen_request_prefix {
         Some(frozen_request_prefix) => {
@@ -11422,6 +11431,7 @@ mod tests {
             "frequency_penalty": 0.5,
             "max_tokens": 4096,
             "previous_response_id": "response-1",
+            "codex_developer_instructions": true,
             "parallel_tool_calls": true,
             "active_skill": "skill-1",
             "auto_enrichment_enabled": false,
@@ -13272,6 +13282,7 @@ mod tests {
             parallel_tool_calls: None,
             previous_response_id: None,
             sent_provider_history: None,
+            codex_developer_instructions: true,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,
@@ -19155,6 +19166,7 @@ mod tests {
                 root_chat_id: Some("root-chat-id".to_string()),
                 previous_response_id: None,
                 sent_provider_history: None,
+                codex_developer_instructions: true,
                 browser_meta: None,
                 active_skill: None,
                 auto_enrichment_enabled: None,
@@ -20249,6 +20261,7 @@ mod tests {
             parallel_tool_calls: None,
             previous_response_id: None,
             sent_provider_history: None,
+            codex_developer_instructions: true,
             active_skill: None,
             auto_enrichment_enabled: None,
             code_mode_enabled: None,

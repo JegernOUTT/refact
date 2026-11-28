@@ -715,6 +715,8 @@ pub struct ThreadParams {
     pub previous_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_provider_history: Option<SentProviderHistory>,
+    #[serde(default)]
+    pub codex_developer_instructions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_meta: Option<BrowserMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -824,6 +826,7 @@ impl Default for ThreadParams {
             root_chat_id: None,
             previous_response_id: None,
             sent_provider_history: None,
+            codex_developer_instructions: true,
             browser_meta: None,
             active_skill: None,
             auto_enrichment_enabled: None,

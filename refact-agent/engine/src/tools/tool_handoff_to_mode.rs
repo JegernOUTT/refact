@@ -945,6 +945,7 @@ async fn finalize_handoff_inner(
         parallel_tool_calls: thread.parallel_tool_calls,
         previous_response_id: None,
         sent_provider_history: None,
+        codex_developer_instructions: true,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
         code_mode_enabled: thread.code_mode_enabled,
