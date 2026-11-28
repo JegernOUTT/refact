@@ -1,13 +1,37 @@
-import { memo, useContext, useId, useMemo, useState } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+} from "react";
 import classNames from "classnames";
 import { ChevronRight } from "lucide-react";
 import type {
+  DiffChunk,
   DiffMessage,
   PythonCallRecord,
   ToolCall,
   ToolMessage,
 } from "../../services/refact/types";
+import { useOpenFileInApp } from "../../hooks/useOpenFileInApp";
+import { normalizeToolName } from "../../utils/toolNameAliases";
+import { EDIT_TOOLS } from "./ChatContentDisplayItems";
 import { GroupedDiffs } from "./DiffContent";
+import { DiffBlock } from "./ToolCard/DiffBlock";
+import {
+  diffStatsMeta,
+  editToolFilePaths,
+  fileListTarget,
+} from "./ToolCard/DiffBlockStats";
+import {
+  execVerb,
+  isExecToolName,
+  parseProcessArgs,
+} from "./ToolCard/execToolModel";
+import { describeToolCall, parseToolArgs } from "./ToolCard/genericToolTitle";
+import { filesTarget, normalizeReadPaths } from "./ToolCard/readToolPaths";
 import { Icon } from "../ui";
 import { ArgRows, ClampedText } from "./ToolCard/PythonBlocks";
 import { visibleText } from "./ToolCard/safeText";
@@ -20,8 +44,10 @@ import {
   orderedArgEntries,
   readPythonArgs,
   summarizePythonArgs,
+  splitDisplayPath,
   truncateText,
   type CallStatusKey,
+  type ScriptChange,
   type WorkspaceRoots,
 } from "./ToolCard/pythonDisplay";
 import {
@@ -44,6 +70,8 @@ import {
   renderDedicatedToolCard,
 } from "./renderDedicatedToolCard";
 import styles from "./ToolCard/PythonTool.module.css";
+
+export const PythonCodeCallDetails = createContext(false);
 
 /** Long lists keep the newest calls visible; earlier ones expand on demand. */
 const VISIBLE_CALLS = 20;
@@ -123,6 +151,269 @@ export function NestedToolCalls({
     </ol>
   );
 }
+
+const CREATE_ACTIONS = new Set(["new", "add", "create"]);
+const DELETE_ACTIONS = new Set(["remove", "delete"]);
+
+const COMPACT_SEARCH: Readonly<
+  Partial<Record<string, { verb: string; key: string; unit: string }>>
+> = {
+  search_pattern: { verb: "Search", key: "pattern", unit: "matches" },
+  search_symbol_definition: {
+    verb: "Find symbol",
+    key: "symbols",
+    unit: "definitions",
+  },
+  glob: { verb: "Find files", key: "pattern", unit: "files" },
+  tree: { verb: "Tree", key: "path", unit: "lines" },
+};
+
+function rowText(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  return (
+    truncateText(
+      visibleText(value.slice(0, 240).replace(/\s+/g, " ").trim()),
+      120,
+    ) || undefined
+  );
+}
+
+function compactCallLabel(record: PythonCallRecord, diffs: DiffChunk[]) {
+  if (isModelCall(record))
+    return { verb: "Model", target: modelCallSummary(record) };
+  if (isEngineTool(record.tool))
+    return { verb: "Engine", target: engineFunction(record.tool) };
+  const name =
+    normalizeToolName(record.native?.name ?? record.tool) ?? record.tool;
+  const rawArgs = record.native?.arguments ?? record.args_preview;
+  const args = parseToolArgs(rawArgs);
+  if (
+    EDIT_TOOLS.has(name) ||
+    name === "mv" ||
+    diffs.length > 0 ||
+    record.changed_files?.length
+  ) {
+    const files = record.changed_files?.length ? record.changed_files : diffs;
+    const paths =
+      files.length > 0
+        ? [...new Set(files.map((file) => file.file_name))]
+        : editToolFilePaths(rawArgs);
+    let verb = "Edit";
+    if (name === "mv") verb = "Move";
+    else if (files.length === 0) {
+      if (name === "create_textdoc") verb = "Create";
+      if (name === "rm") verb = "Delete";
+    } else if (files.every((file) => CREATE_ACTIONS.has(file.file_action)))
+      verb = "Create";
+    else if (files.every((file) => DELETE_ACTIONS.has(file.file_action)))
+      verb = "Delete";
+    const destination = rowText(args.destination);
+    const source = rowText(args.source);
+    const target =
+      name === "mv" && source && destination
+        ? `${fileListTarget([source])} → ${fileListTarget([destination])}`
+        : fileListTarget(paths.length ? paths : normalizeReadPaths(args));
+    return { verb, target, meta: diffStatsMeta(diffs) };
+  }
+  if (name === "cat") {
+    const paths = normalizeReadPaths(args);
+    return {
+      verb: "Read",
+      target: filesTarget(paths, "file"),
+      meta: paths.length > 1 ? `${paths.length} files` : undefined,
+    };
+  }
+  if (isExecToolName(name)) {
+    const args = parseProcessArgs(rawArgs);
+    return {
+      verb: execVerb(name),
+      target:
+        rowText(args.description) ??
+        rowText(args.command) ??
+        rowText(args.process_id),
+    };
+  }
+  const search = COMPACT_SEARCH[name];
+  if (search) {
+    const content = record.native?.content;
+    const count =
+      record.status === "ok" && typeof content === "string"
+        ? content.split("\n").filter((line) => line.trim()).length
+        : 0;
+    const value =
+      args[search.key] ?? (name === "tree" ? args.scope : undefined);
+    return {
+      verb: search.verb,
+      target: rowText(value),
+      meta: count > 0 ? `${count} ${search.unit}` : undefined,
+    };
+  }
+  if (name === "web" || name === "web_search")
+    return { verb: "Web", target: rowText(args.url ?? args.query) };
+  const label = describeToolCall(name, {});
+  const target = rowText(
+    args.query ??
+      args.path ??
+      args.url ??
+      args.title ??
+      args.name ??
+      args.description,
+  );
+  return { verb: label.verb, target: label.target ?? target };
+}
+
+function CompactDiffs({
+  diffs,
+  roots,
+}: {
+  diffs: readonly DiffChunk[];
+  roots: WorkspaceRoots;
+}) {
+  const { canOpen, openFile } = useOpenFileInApp();
+  return (
+    <div className={styles.compactDiffs}>
+      {diffs.map((diff, index) => {
+        const path = diff.file_name_rename ?? diff.file_name;
+        const { name, dir } = splitDisplayPath(path, roots);
+        return (
+          <DiffBlock
+            key={`${path}:${index}`}
+            diff={diff}
+            fileName={path}
+            displayFileName={dir ? `${dir}/${name}` : name}
+            onOpenFile={
+              canOpen ? () => openFile({ path, line: diff.line2 }) : undefined
+            }
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+export function PythonCompactCalls({
+  calls,
+  changes,
+  roots,
+  waitingCallIds,
+}: {
+  calls: readonly PythonCallRecord[];
+  changes: readonly ScriptChange[];
+  roots: WorkspaceRoots;
+  waitingCallIds: ReadonlySet<string>;
+}) {
+  const { rows, looseDiffs } = useMemo(() => {
+    const remaining = new Set(changes.flatMap((change) => change.chunks));
+    const rows = [...calls]
+      .sort((a, b) => a.seq - b.seq)
+      .map((record) => {
+        const chunks = diffMessagesFor(record)[0].content;
+        return {
+          record,
+          chunks,
+          diffs: chunks.filter((diff) => remaining.delete(diff)),
+        };
+      });
+    return { rows, looseDiffs: [...remaining] };
+  }, [calls, changes]);
+  const [showAll, setShowAll] = useState(false);
+  const preview = rows.filter(
+    ({ record, diffs }, index) =>
+      showAll ||
+      index >= rows.length - VISIBLE_CALLS ||
+      diffs.length > 0 ||
+      record.status !== "ok" ||
+      waitingCallIds.has(record.call_id),
+  );
+  const hidden = rows.length - preview.length;
+  return (
+    <>
+      {rows.length > 0 && (
+        <ol className={styles.compactCalls} aria-label="Script calls">
+          {hidden > 0 && (
+            <li>
+              <button
+                type="button"
+                className={styles.linkButton}
+                onClick={() => setShowAll(true)}
+              >
+                Show {hidden} more {hidden === 1 ? "call" : "calls"}
+              </button>
+            </li>
+          )}
+          {preview.map(({ record, chunks, diffs }) => (
+            <li key={record.seq} className={styles.call}>
+              <CompactCallRow
+                record={record}
+                chunks={chunks}
+                waiting={waitingCallIds.has(record.call_id)}
+              />
+              {diffs.length > 0 && <CompactDiffs diffs={diffs} roots={roots} />}
+            </li>
+          ))}
+        </ol>
+      )}
+      {looseDiffs.length > 0 && (
+        <CompactDiffs diffs={looseDiffs} roots={roots} />
+      )}
+    </>
+  );
+}
+
+const CompactCallRow = memo(function CompactCallRow({
+  record,
+  chunks,
+  waiting,
+}: {
+  record: PythonCallRecord;
+  chunks: DiffChunk[];
+  waiting: boolean;
+}) {
+  const status: CallStatusKey =
+    waiting && record.status === "running" ? "waiting" : record.status;
+  const view = CALL_STATUS[status];
+  const label = compactCallLabel(record, chunks);
+  const title = [rowText(label.verb) ?? "Tool", rowText(label.target)];
+  const tokens = isModelCall(record) ? callTokens(record) : undefined;
+  const meta = [
+    label.meta,
+    APPROVAL_LABEL[record.approval],
+    tokens !== undefined ? `${compactCount(tokens)} tokens` : undefined,
+    record.duration_ms !== null &&
+    !label.meta &&
+    label.verb !== "Read" &&
+    !COMPACT_SEARCH[normalizeToolName(record.tool) ?? record.tool]
+      ? formatCallDuration(record.duration_ms)
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <div className={styles.compactCallRow} data-status={status}>
+      <span
+        className={styles.compactCallTitle}
+        title={title.filter(Boolean).join(" ")}
+      >
+        <span className={styles.compactCallVerb}>{title[0]}</span>
+        {title[1] && <> {title[1]}</>}
+      </span>
+      {status !== "ok" && (
+        <span
+          className={
+            status === "waiting" ? styles.callWaiting : styles.callMeta
+          }
+        >
+          {status === "waiting" ? "Waiting for your approval" : view.label}
+        </span>
+      )}
+      {meta && (
+        <span className={styles.compactCallMeta} title={visibleText(meta)}>
+          {visibleText(meta)}
+        </span>
+      )}
+    </div>
+  );
+});
 
 const NestedCallRow = memo(function NestedCallRow({
   record,
@@ -348,6 +639,7 @@ export function CallDetails({
   args: ReturnType<typeof readPythonArgs>;
   root?: WorkspaceRoots;
 }) {
+  const previewed = useContext(PythonCodeCallDetails);
   const card = renderNativeCard(record);
   if (card) return card;
   if (isModelCall(record)) return <ModelCallDetails record={record} />;
@@ -368,11 +660,15 @@ export function CallDetails({
       )}
       {record.summary && (
         <div className={styles.callResult}>
-          <span className={styles.sectionLabel}>Result</span>
+          <span className={styles.sectionLabel}>
+            {record.status === "failed" || record.status === "denied"
+              ? "Error"
+              : "Result"}
+          </span>
           <ClampedText text={record.summary} lines={DETAIL_LINES} />
         </div>
       )}
-      {diffs[0].content.length > 0 && (
+      {!previewed && diffs[0].content.length > 0 && (
         <div className={styles.diffScroll}>
           <GroupedDiffs diffs={diffs} />
         </div>

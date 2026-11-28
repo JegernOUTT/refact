@@ -6,6 +6,10 @@ import {
   type ThreadRuntime,
 } from "../../__stories__/chatStoryState";
 import type { ChatMessages, DiffChunk, ToolCall } from "../../services/refact";
+import type {
+  PythonCallRecord,
+  PythonRunExtra,
+} from "../../services/refact/types";
 import { ChatContent } from "./ChatContent";
 
 const T0 = 1_763_400_000_000;
@@ -749,4 +753,190 @@ export const AllCases: Story = {
       ...MULTI_STEP,
     ],
   },
+};
+
+function pythonRecord(
+  seq: number,
+  tool: string,
+  args: object,
+  summary: string,
+  diffs: DiffChunk[] = [],
+  status: PythonCallRecord["status"] = "ok",
+): PythonCallRecord {
+  return {
+    seq,
+    call_id: `python-nested-${tool}-${seq}`,
+    tool,
+    args_preview: JSON.stringify(args),
+    status,
+    summary,
+    started_at_ms: T0 + seq * 50,
+    duration_ms: 45,
+    approval: "not_needed",
+    diffs,
+  };
+}
+
+function pythonSummary(
+  id: string,
+  calls: PythonCallRecord[],
+  end: number,
+  fields: Partial<PythonRunExtra> = {},
+): ChatMessages[number] {
+  const python: PythonRunExtra = {
+    schema: 1,
+    run_id: id,
+    status: "completed",
+    background: false,
+    started_at_ms: T0,
+    finished_at_ms: T0 + end,
+    workspace_dir: "/workspace",
+    run_dir: "/workspace/python",
+    calls,
+    calls_total: calls.length,
+    calls_truncated: false,
+    stdout_preview: "",
+    stdout_bytes: 0,
+    result_preview: "",
+    result_bytes: 0,
+    error: null,
+    files_read: [],
+    files_written: [],
+    artifacts: [],
+    state: { restored: false, reset_reason: null, persisted: true, bytes: 0 },
+    ...fields,
+  };
+  return result(id, "", { python }, python.status === "failed");
+}
+
+const WAIT_DIFF = {
+  ...chunk(
+    "tests/it/retained_waits.rs",
+    "    wait_for_ready(&runtime).await?;\n",
+    "    wait_for_ready(&runtime);\n",
+  ),
+  line1: 42,
+  line2: 42,
+  lines_before: "    let state = fixture.state();\n",
+  lines_after: "    assert!(state.is_ready());\n",
+};
+const PYTHON_OUTPUTS: ChatMessages = [
+  {
+    role: "user",
+    content:
+      "Summarize the retained fixtures, then fix the missing await and run the check.",
+    message_id: "py-user",
+  },
+  {
+    role: "assistant",
+    content: "",
+    message_id: "py-a1",
+    tool_calls: calls([
+      {
+        id: "py-report",
+        name: "python",
+        args: {
+          description: "Summarize retained test fixtures",
+          code: 'files = await glob(pattern="tests/it/retained_*.rs")\nshow(rows, title="Retained test fixtures")',
+        },
+        at: [0, 251],
+      },
+      {
+        id: "py-edit",
+        name: "python",
+        args: {
+          description: "Repair the missing await and check test targets",
+          code: 'await cat(paths="tests/it/retained_waits.rs")\nawait apply_patch(patch=wait_fix)\nawait cmdline_cargo_check(project_path="refact-agent/engine", additional_params="--tests")',
+        },
+        at: [251, 2351],
+      },
+      {
+        id: "py-wait",
+        name: "wait",
+        args: {
+          target: {
+            kind: "duration",
+            duration_ms: 250,
+            description: "Wait for the check result",
+          },
+        },
+        at: [2351, 2601],
+      },
+    ]),
+  },
+  pythonSummary(
+    "py-report",
+    [pythonRecord(1, "glob", { pattern: "tests/it/retained_*.rs" }, "3 files")],
+    251,
+    {
+      displays: [
+        {
+          index: 1,
+          kind: "table",
+          title: "Retained test fixtures",
+          columns: ["Fixture", "Module", "Waits checked", "Missing await"],
+          rows: [
+            ["retained_waits.rs", "Runtime", 4, 1],
+            ["retained_restore.rs", "History", 3, 0],
+            ["retained_startup.rs", "Session", 2, 0],
+          ],
+          rows_total: 3,
+          truncated: false,
+          path: "/workspace/python/displays/1.json",
+        },
+      ],
+    },
+  ),
+  pythonSummary(
+    "py-edit",
+    [
+      pythonRecord(1, "cat", { paths: "tests/it/retained_waits.rs" }, "1 file"),
+      pythonRecord(
+        2,
+        "apply_patch",
+        { patch: "*** Update File: tests/it/retained_waits.rs\n@@" },
+        "Updated 1 file",
+        [WAIT_DIFF],
+      ),
+      pythonRecord(
+        3,
+        "cmdline_cargo_check",
+        { project_path: "refact-agent/engine", additional_params: "--tests" },
+        "Exited with code 101",
+        [],
+        "failed",
+      ),
+    ],
+    2351,
+    {
+      status: "failed",
+      error: {
+        type: "RuntimeError",
+        message: "Build check exited with code 101",
+        traceback: "",
+        line: 3,
+      },
+      files_written: [
+        { path: WAIT_DIFF.file_name, bytes: 128, diffs: [WAIT_DIFF] },
+      ],
+    },
+  ),
+  result(
+    "py-wait",
+    JSON.stringify({
+      target: "duration",
+      outcome: "completed",
+      elapsed_ms: 250,
+    }),
+  ),
+  {
+    role: "assistant",
+    content:
+      "**The missing await is fixed.** The build check still fails; the edit is in place.",
+    message_id: "py-a2",
+  },
+];
+
+export const PythonOutputs: Story = {
+  args: { messages: PYTHON_OUTPUTS },
 };

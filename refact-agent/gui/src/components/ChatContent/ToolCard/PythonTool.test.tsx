@@ -603,7 +603,11 @@ describe("PythonTool", () => {
     );
     expect(screen.getByRole("region", { name: "Result" })).toBeInTheDocument();
     expect(screen.queryByText("RAW TEXT")).toBeNull();
-    expect(screen.getByText("Approval unknown")).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("transcript-preview")).getByText(
+        "Approval unknown",
+      ),
+    ).toBeInTheDocument();
   });
   it("formats long durations and hides a stale time for a finished run without metadata", () => {
     const view = render(
@@ -652,7 +656,7 @@ describe("PythonTool", () => {
       within(card()).queryByTestId("script-code") !== null ||
       within(card()).queryByTestId("transcript-panel") !== null;
 
-    it("shows only the header for a finished run", () => {
+    it("shows the header and compact calls for a finished run, not its code or result", () => {
       render(
         <PythonTool
           toolCall={withCode("print(42)", "Count the answer")}
@@ -670,6 +674,9 @@ describe("PythonTool", () => {
       expect(screen.queryByRole("region", { name: "Result" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
       expect(screen.queryByTestId("transcript-panel")).toBeNull();
+      expect(
+        screen.getByRole("list", { name: "Script calls" }),
+      ).toHaveTextContent("Run");
     });
     it("keeps the Failed status pill on a collapsed failed run", () => {
       render(
@@ -848,7 +855,7 @@ describe("PythonTool", () => {
     expect(rowRenders.get(2)).toBe((before.get(2) ?? 0) + 1);
     live.calls = [];
   });
-  it("shows a line's call status, annotation and details with diffs", () => {
+  it("shows an edit diff once before script disclosure and preserves its line annotation", () => {
     const code = 'x = 1\nawait update_textdoc(path="/file")\nprint(x)';
     const edited = {
       calls: [
@@ -874,6 +881,11 @@ describe("PythonTool", () => {
       ],
     };
     render(<PythonTool toolCall={withCode(code)} result={done(edited)} />);
+    const preview = screen.getByTestId("transcript-preview");
+    expect(preview).toHaveTextContent("Edit file");
+    expect(preview).toHaveTextContent("+2 −1");
+    expect(within(preview).getByText("@@ -1 +1,2 @@")).toBeVisible();
+    expect(screen.queryByTestId("script-code")).toBeNull();
     openCard();
     const row = lineEl(2);
 
@@ -887,7 +899,62 @@ describe("PythonTool", () => {
     expect(screen.queryByRole("region", { name: "Tool calls" })).toBeNull();
     fireEvent.click(row);
     expect(row).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getAllByTestId("diff-content").length).toBeGreaterThan(1);
+    expect(screen.getAllByText("@@ -1 +1,2 @@")).toHaveLength(1);
+    expect(preview).toContainElement(screen.getByText("@@ -1 +1,2 @@"));
+  });
+  it("keeps compact native search and failed-edit rows separate from rich call inspection", () => {
+    const calls = [
+      {
+        ...pythonCall,
+        tool: "search_pattern",
+        call_id: "nested-search",
+        line: 1,
+        status: "ok" as const,
+        duration_ms: 500,
+        native: {
+          name: "search_pattern",
+          arguments: '{"pattern":"widget"}',
+          tool_call_id: "nested-search",
+          content: "src/a.ts:1:widget\nsrc/b.ts:2:widget\n",
+          extra: null,
+          tool_failed: false,
+        },
+      },
+      {
+        ...pythonCall,
+        seq: 2,
+        call_id: "edit-failed",
+        tool: "apply_patch",
+        line: 2,
+        status: "failed" as const,
+        args_preview: '{"patch":"secret patch body"}',
+        summary: "Patch could not be applied",
+      },
+    ];
+    render(
+      <PythonTool
+        toolCall={withCode(
+          'await search_pattern(pattern="widget")\nawait apply_patch(patch=p)',
+        )}
+        result={done({ calls })}
+      />,
+    );
+    const list = screen.getByRole("list", { name: "Script calls" });
+    const [search, edit] = within(list).getAllByRole("listitem");
+    expect(search).toHaveTextContent("Search widget");
+    expect(search).toHaveTextContent("2 matches");
+    expect(search).not.toHaveTextContent("500 ms");
+    expect(search.querySelector("svg")).toBeNull();
+    expect(edit).toHaveTextContent("Edit file");
+    expect(edit).toHaveTextContent("Failed");
+    expect(edit).not.toHaveTextContent("secret patch body");
+    expect(screen.queryByTestId("search-tool")).not.toBeInTheDocument();
+    openCard();
+    fireEvent.click(lineEl(1));
+    expect(screen.getAllByTestId("search-tool")).toHaveLength(1);
+    expect(list).not.toContainElement(screen.getByTestId("search-tool"));
+    fireEvent.click(lineEl(2));
+    expect(screen.getByText("Patch could not be applied")).toBeVisible();
   });
   it("aggregates several calls of one line and lists them in the detail", () => {
     const calls = [1, 2, 3].map((seq) => ({
@@ -1361,14 +1428,14 @@ describe("PythonTool", () => {
       truncated: false,
       path: `/d/${index}.json`,
     });
-    it("renders a live run's displays between the code and the output, then the stored ones", () => {
+    it("keeps live displays in the preview before the optional code, then uses stored ones", () => {
       live.displays = [display(1)];
       const view = render(<PythonTool toolCall={withCode("show(x)")} />);
       openCard();
       const shown = screen.getByTestId("script-displays");
       expect(shown).toHaveTextContent("Table 1");
       expect(
-        screen.getByTestId("script-code").compareDocumentPosition(shown) &
+        shown.compareDocumentPosition(screen.getByTestId("script-code")) &
           Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
       live.status = undefined;
@@ -1431,14 +1498,18 @@ describe("PythonTool", () => {
         }
       },
     );
-    it("moves the displays into the body when the card opens", () => {
+    it("keeps the same display mounted when the card opens", () => {
       collapsedWithDisplays();
-      openCard();
-      expect(inCard().getAllByTestId("script-displays")).toHaveLength(1);
-      expect(inCard().queryByTestId("transcript-preview")).toBeNull();
       const shown = inCard().getByTestId("script-displays");
-      expect(inCard().getByTestId("transcript-panel")).toContainElement(shown);
-      expect(follows(inCard().getByTestId("script-code"), shown)).toBe(true);
+      openCard();
+      expect(inCard().getAllByTestId("script-displays")).toEqual([shown]);
+      expect(inCard().getByTestId("transcript-preview")).toContainElement(
+        shown,
+      );
+      expect(inCard().getByTestId("transcript-panel")).not.toContainElement(
+        shown,
+      );
+      expect(follows(shown, inCard().getByTestId("script-code"))).toBe(true);
       expect(
         follows(shown, inCard().getByRole("region", { name: "Result" })),
       ).toBe(true);
@@ -1461,8 +1532,13 @@ describe("PythonTool", () => {
       );
       expect(inCard().queryByTestId("script-code")).toBeNull();
     });
-    it("has no preview slot on a collapsed card without displays", () => {
-      render(<PythonTool toolCall={call} result={done({})} />);
+    it("has no preview slot on a collapsed card without calls, diffs or displays", () => {
+      render(
+        <PythonTool
+          toolCall={call}
+          result={done({ calls: [], calls_total: 0 })}
+        />,
+      );
       expect(toggle()).toHaveAttribute("aria-expanded", "false");
       expect(inCard().queryByTestId("transcript-preview")).toBeNull();
       expect(inCard().queryByTestId("script-displays")).toBeNull();

@@ -37,10 +37,7 @@ import {
   setDockSection,
 } from "../../../features/Workspace/workspaceSlice";
 import {
-  normalizePythonRunExtra,
-  type DiffMessage,
   type PythonCallRecord,
-  type PythonDisplay,
   type PythonLlmTotals,
   type PythonRunExtra,
   type ToolCall,
@@ -63,11 +60,15 @@ import {
   type TranscriptRawBlock,
 } from "../TranscriptItem";
 import { useUnrecordedResultState } from "../TranscriptItem/useUnrecordedResultState";
-import { useCollapsibleStore, useStoredOpen } from "../useStoredOpen";
-import { GroupedDiffs } from "../DiffContent";
-import { NestedToolCalls } from "../NestedToolCalls";
+import { useStoredOpen } from "../useStoredOpen";
+import {
+  NestedToolCalls,
+  PythonCompactCalls,
+  PythonCodeCallDetails,
+} from "../NestedToolCalls";
 import { ClampedText, ScriptCodeView } from "./PythonBlocks";
 import { ScriptDisplays } from "./ScriptDisplays";
+import { pythonDisplayProps, pythonRunResult } from "./pythonRunResult";
 import {
   HELPER_CALLEES,
   callCounts,
@@ -113,7 +114,6 @@ const LIVE_STDOUT_TAIL_NEAR = LIVE_STDOUT_TAIL_BYTES - 3;
 const MAX_CHANGED_FILES = 5;
 const HIDDEN_LABELS = { output: "", actions: "" };
 const EMPTY_CALLS: PythonCallRecord[] = [];
-const EMPTY_DISPLAYS: PythonDisplay[] = [];
 
 export const BACKGROUND_NOTE =
   "Running in the background. The result appears here when the run finishes.";
@@ -121,29 +121,6 @@ export const WAITING_NOTE =
   "A call is waiting for your approval in the bar below.";
 /** A Stop request re-enables the button if the run is still going after this. */
 export const STOP_RETRY_MS = 10_000;
-
-function deliveredExtra(
-  jobs: React.ContextType<typeof ToolJobResultsContext>,
-  toolCallId: string,
-  result: ToolResult | undefined,
-) {
-  const delivered = (jobs[toolCallId] ?? [])
-    .map((job) => job.message)
-    .filter((message) => message.role === "tool")
-    .reverse();
-  for (const message of delivered) {
-    const normalized = normalizePythonRunExtra(message.extra?.python);
-    if (normalized)
-      return {
-        extra: normalized,
-        rawContent: typeof message.content === "string" ? message.content : "",
-      };
-  }
-  return {
-    extra: normalizePythonRunExtra(result?.extra?.python),
-    rawContent: typeof result?.content === "string" ? result.content : "",
-  };
-}
 
 export function PythonTool({
   toolCall,
@@ -170,7 +147,7 @@ export function PythonTool({
   const unrecorded = useUnrecordedResultState(toolCall.id, chatId);
   const result = suppliedResult ?? activity.result;
   const { extra, rawContent } = useMemo(
-    () => deliveredExtra(jobs, toolCallId, result),
+    () => pythonRunResult(jobs, toolCallId, result),
     [jobs, toolCallId, result],
   );
   const receipt = parseToolJobReceipt(result?.extra?.tool_job);
@@ -288,17 +265,12 @@ export function PythonTool({
   );
   const callsTotal = extra?.calls_total ?? calls.length;
   const counts = callCounts(calls, callsTotal, extra?.llm?.calls);
-  const displays = extra ? extra.displays ?? EMPTY_DISPLAYS : run?.displays;
-  const shownDisplays = displays ?? EMPTY_DISPLAYS;
-  const scriptDisplays =
-    shownDisplays.length > 0 || (extra?.displays_total ?? 0) > 0 ? (
-      <ScriptDisplays
-        displays={shownDisplays}
-        total={extra?.displays_total}
-        baseDir={extra?.workspace_dir ? extra.workspace_dir : undefined}
-        runKey={toolCallId || undefined}
-      />
-    ) : null;
+  const displayProps = pythonDisplayProps(toolCallId, extra, run?.displays);
+  const scriptDisplays = displayProps && <ScriptDisplays {...displayProps} />;
+  const plainChanges = useMemo(
+    () => changes.filter((change) => change.chunks.length === 0),
+    [changes],
+  );
   const started =
     extra?.started_at_ms ??
     (run && run.status !== "finished" ? run.started_at_ms : undefined);
@@ -428,7 +400,21 @@ export function PythonTool({
       }
       open={open}
       onOpenChange={setOpen}
-      preview={open ? null : scriptDisplays}
+      preview={
+        calls.length > 0 ||
+        changes.length > plainChanges.length ||
+        scriptDisplays ? (
+          <div className={styles.scriptPreview}>
+            <PythonCompactCalls
+              calls={calls}
+              changes={changes}
+              roots={roots}
+              waitingCallIds={waitingCallIds}
+            />
+            {scriptDisplays}
+          </div>
+        ) : null
+      }
       sectionLabels={HIDDEN_LABELS}
       output={
         <ScriptBody
@@ -448,13 +434,11 @@ export function PythonTool({
           busy={busy}
           backgroundLive={busy && run.status === "background"}
           stopError={stopError}
-          changes={changes}
+          changes={plainChanges}
           artifactsDir={artifactsDir}
           roots={roots}
           expanded={expanded}
           onToggleExpanded={toggleExpanded}
-          toolCallId={toolCallId}
-          displays={open ? scriptDisplays : null}
         />
       }
       actions={
@@ -619,8 +603,6 @@ type BodyProps = {
   roots: WorkspaceRoots;
   expanded: boolean;
   onToggleExpanded: () => void;
-  toolCallId: string;
-  displays: React.ReactNode;
 };
 
 function ScriptBody({
@@ -645,8 +627,6 @@ function ScriptBody({
   roots,
   expanded,
   onToggleExpanded,
-  toolCallId,
-  displays,
 }: BodyProps) {
   const lineCount = useMemo(() => splitCodeLines(code).length, [code]);
   const unplaced = useMemo(
@@ -674,123 +654,123 @@ function ScriptBody({
     !extra && !receipt && !waiting && !busy && rawContent ? rawContent : "";
   return (
     <EngineChangesContext.Provider value={extra?.engine_changes}>
-      <div className={styles.body} id={id}>
-        {stopError && (
-          <p role="alert" className={styles.stateDanger}>
-            {stopError}
-          </p>
-        )}
-        <StateLine
-          extra={extra}
-          waiting={waiting}
-          receipt={receipt}
-          receiptPending={receiptPending}
-          busy={busy}
-          backgroundLive={backgroundLive}
-          announce={announce}
-        />
-        {extra && <StateNotes extra={extra} />}
-        {code.trim() ? (
-          <ScriptCodeView
-            code={code}
-            calls={calls}
-            waitingCallIds={waitingCallIds}
-            toolNames={toolNames}
-            errorLine={stopped ? undefined : extra?.error?.line}
-            expanded={expanded}
-            onToggleExpanded={onToggleExpanded}
-            root={roots}
+      <PythonCodeCallDetails.Provider value={true}>
+        <div className={styles.body} id={id}>
+          {stopError && (
+            <p role="alert" className={styles.stateDanger}>
+              {stopError}
+            </p>
+          )}
+          <StateLine
+            extra={extra}
+            waiting={waiting}
+            receipt={receipt}
+            receiptPending={receiptPending}
+            busy={busy}
+            backgroundLive={backgroundLive}
+            announce={announce}
           />
-        ) : null}
-        {codeCut && (
-          <p className={styles.stateMuted}>
-            Code truncated · the arguments were cut before the end.
-          </p>
-        )}
-        {extra?.calls_truncated && (
-          <p className={styles.stateMuted}>
-            Showing {extra.calls.length} of {extra.calls_total} calls
-          </p>
-        )}
-        {unplaced.length > 0 && (
-          <section className={styles.block} aria-label={unplacedLabel}>
-            <span className={styles.label}>
-              {unplacedLabel} · {unplaced.length}
-            </span>
-            <NestedToolCalls
-              calls={unplaced}
+          {extra && <StateNotes extra={extra} />}
+          {code.trim() ? (
+            <ScriptCodeView
+              code={code}
+              calls={calls}
               waitingCallIds={waitingCallIds}
+              toolNames={toolNames}
+              errorLine={stopped ? undefined : extra?.error?.line}
+              expanded={expanded}
+              onToggleExpanded={onToggleExpanded}
               root={roots}
             />
-          </section>
-        )}
-        {displays}
-        {expanded && extra?.error?.traceback && !stopped && (
-          <details className={styles.details}>
-            <summary>Traceback</summary>
-            <ClampedText text={extra.error.traceback} lines={TRACEBACK_LINES} />
-          </details>
-        )}
-        {result !== undefined && (
-          <OutcomePreview
-            label="Result"
-            text={result}
-            totalBytes={extra?.result_bytes}
-            cutByEngine={extra?.result_truncated === true}
-            expanded={expanded}
-            onShowMore={onToggleExpanded}
-          />
-        )}
-        {stdout && (result === undefined || expanded) && (
-          <OutcomePreview
-            label="Output"
-            text={stdout}
-            totalBytes={extra?.stdout_bytes}
-            liveTail={!extra && byteLength(stdout) >= LIVE_STDOUT_TAIL_NEAR}
-            expanded={expanded}
-            onShowMore={onToggleExpanded}
-          />
-        )}
-        {stdout && result !== undefined && !expanded && (
-          <button
-            type="button"
-            className={styles.hiddenOutput}
-            aria-expanded={false}
-            onClick={onToggleExpanded}
-          >
-            Printed output hidden ·{" "}
-            {plural(stdout.replace(/\n+$/, "").split("\n").length, "line")}
-          </button>
-        )}
-        {fallbackText && (
-          <OutcomePreview
-            label="Result"
-            text={fallbackText}
-            expanded={expanded}
-            onShowMore={onToggleExpanded}
-          />
-        )}
-        {extra?.engine_changes && (
-          <EngineChangesSection
-            changes={extra.engine_changes}
-            total={extra.engine_changes_total}
-          />
-        )}
-        {changes.length > 0 && (
-          <ChangesList
-            changes={changes}
-            roots={roots}
-            toolCallId={toolCallId}
-          />
-        )}
-        {artifacts.length > 0 && (
-          <ArtifactList
-            artifacts={artifacts}
-            roots={artifactsDir ? [artifactsDir] : roots}
-          />
-        )}
-        {expanded && extra && <RunFacts extra={extra} />}
-      </div>
+          ) : null}
+          {codeCut && (
+            <p className={styles.stateMuted}>
+              Code truncated · the arguments were cut before the end.
+            </p>
+          )}
+          {extra?.calls_truncated && (
+            <p className={styles.stateMuted}>
+              Showing {extra.calls.length} of {extra.calls_total} calls
+            </p>
+          )}
+          {unplaced.length > 0 && (
+            <section className={styles.block} aria-label={unplacedLabel}>
+              <span className={styles.label}>
+                {unplacedLabel} · {unplaced.length}
+              </span>
+              <NestedToolCalls
+                calls={unplaced}
+                waitingCallIds={waitingCallIds}
+                root={roots}
+              />
+            </section>
+          )}
+          {expanded && extra?.error?.traceback && !stopped && (
+            <details className={styles.details}>
+              <summary>Traceback</summary>
+              <ClampedText
+                text={extra.error.traceback}
+                lines={TRACEBACK_LINES}
+              />
+            </details>
+          )}
+          {result !== undefined && (
+            <OutcomePreview
+              label="Result"
+              text={result}
+              totalBytes={extra?.result_bytes}
+              cutByEngine={extra?.result_truncated === true}
+              expanded={expanded}
+              onShowMore={onToggleExpanded}
+            />
+          )}
+          {stdout && (result === undefined || expanded) && (
+            <OutcomePreview
+              label="Output"
+              text={stdout}
+              totalBytes={extra?.stdout_bytes}
+              liveTail={!extra && byteLength(stdout) >= LIVE_STDOUT_TAIL_NEAR}
+              expanded={expanded}
+              onShowMore={onToggleExpanded}
+            />
+          )}
+          {stdout && result !== undefined && !expanded && (
+            <button
+              type="button"
+              className={styles.hiddenOutput}
+              aria-expanded={false}
+              onClick={onToggleExpanded}
+            >
+              Printed output hidden ·{" "}
+              {plural(stdout.replace(/\n+$/, "").split("\n").length, "line")}
+            </button>
+          )}
+          {fallbackText && (
+            <OutcomePreview
+              label="Result"
+              text={fallbackText}
+              expanded={expanded}
+              onShowMore={onToggleExpanded}
+            />
+          )}
+          {extra?.engine_changes && (
+            <EngineChangesSection
+              changes={extra.engine_changes}
+              total={extra.engine_changes_total}
+            />
+          )}
+          {changes.length > 0 && (
+            <ChangesList changes={changes} roots={roots} />
+          )}
+          {artifacts.length > 0 && (
+            <ArtifactList
+              artifacts={artifacts}
+              roots={artifactsDir ? [artifactsDir] : roots}
+            />
+          )}
+          {expanded && extra && <RunFacts extra={extra} />}
+        </div>
+      </PythonCodeCallDetails.Provider>
     </EngineChangesContext.Provider>
   );
 }
@@ -951,11 +931,9 @@ function PathText({ path, roots }: { path: string; roots: WorkspaceRoots }) {
 function ChangesList({
   changes,
   roots,
-  toolCallId,
 }: {
   changes: ScriptChange[];
   roots: WorkspaceRoots;
-  toolCallId: string;
 }) {
   const [all, setAll] = useState(false);
   const repeated = useMemo(
@@ -978,7 +956,6 @@ function ChangesList({
             change={change}
             roots={roots}
             repeated={repeated}
-            diffKey={`script:${toolCallId}:${index}`}
           />
         ))}
       </ul>
@@ -999,31 +976,14 @@ function ChangeRow({
   change,
   roots,
   repeated,
-  diffKey,
 }: {
   change: ScriptChange;
   roots: WorkspaceRoots;
   repeated: ReadonlySet<string>;
-  diffKey: string;
 }) {
   const { canOpen, openFile } = useOpenFileInApp();
-  const store = useCollapsibleStore();
-  const storeKey = `diff:${diffKey}`;
-  if (store && store.get(storeKey) === undefined) store.set(storeKey, false);
-  const diffs = useMemo(
-    (): DiffMessage[] => [
-      { role: "diff", tool_call_id: diffKey, content: change.chunks },
-    ],
-    [change.chunks, diffKey],
-  );
   const { name } = splitDisplayPath(change.path, roots);
   const label = fileLabel(change.path, roots, repeated.has(name));
-  if (change.chunks.length > 0)
-    return (
-      <li className={styles.diffScroll}>
-        <GroupedDiffs diffs={diffs} />
-      </li>
-    );
   return (
     <li className={styles.fileRow}>
       <PathText path={change.path} roots={roots} />

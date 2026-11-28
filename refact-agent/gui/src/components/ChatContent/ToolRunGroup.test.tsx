@@ -9,7 +9,13 @@ import {
   waitFor,
   within,
 } from "../../utils/test-utils";
-import type { ChatMessages, ToolCall } from "../../services/refact";
+import type {
+  ChatMessages,
+  PythonRunExtra,
+  ToolCall,
+} from "../../services/refact";
+import { pythonCall } from "../../__tests__/pythonFixtures";
+import { ToolContent } from "./ToolsContent";
 import { buildDisplayItems, type DisplayItem } from "./ChatContentDisplayItems";
 import { groupToolRuns, type DisplayItemToolRun } from "./toolRunGroups";
 import { ToolRunGroup } from "./ToolRunGroup";
@@ -160,6 +166,187 @@ afterEach(() => {
 });
 
 describe("ToolRunGroup", () => {
+  it.each(["live", "completed", "delivery"] as const)(
+    "pins only explicit Python displays while collapsed (%s)",
+    async (kind) => {
+      const chat = createDefaultChatState();
+      const threadId = chat.current_thread_id;
+      const runtime = chat.threads[threadId];
+      const script = call("script", "t_python", {
+        code: "await update_textdoc()",
+        description: "My script",
+      });
+      const silent = call("silent", "python", {
+        code: "print(1)",
+        description: "Silent script",
+      });
+      const diff = {
+        file_name: "/project/index.ts",
+        file_action: "edit",
+        line1: 1,
+        line2: 1,
+        lines_remove: "old-line\n",
+        lines_add: "new-line\n",
+      };
+      const calls = [
+        {
+          ...pythonCall,
+          tool: "update_textdoc",
+          args_preview: '{"path":"/project/index.ts"}',
+          status: "ok" as const,
+          diffs: [diff],
+        },
+      ];
+      const displays: NonNullable<PythonRunExtra["displays"]> = [
+        {
+          index: 1,
+          kind: "table",
+          title: "Explicit table",
+          columns: ["A"],
+          rows: [[42]],
+          truncated: false,
+          path: "",
+        },
+      ];
+      const python: PythonRunExtra = {
+        schema: 1,
+        run_id: "r",
+        status: "completed",
+        background: kind === "delivery",
+        started_at_ms: 1,
+        finished_at_ms: 1001,
+        workspace_dir: "",
+        run_dir: "",
+        calls,
+        calls_total: 1,
+        calls_truncated: false,
+        stdout_preview: "print only",
+        stdout_bytes: 10,
+        result_preview: "return only",
+        result_bytes: 11,
+        error: null,
+        files_read: [],
+        files_written: [],
+        artifacts: [{ path: "/project/artifact.txt", bytes: 6 }],
+        state: {
+          restored: false,
+          reset_reason: null,
+          persisted: true,
+          bytes: 0,
+        },
+        displays,
+      };
+      if (kind === "live") {
+        const run = {
+          run_id: "r",
+          status: "background" as const,
+          background: true,
+          started_at_ms: Date.now(),
+          calls,
+          stdout: "print only",
+        };
+        runtime.pythonRuns = {
+          script: { ...run, displays },
+          silent: { ...run, run_id: "silent", calls: [] },
+        };
+      }
+      const messages: ChatMessages = [
+        {
+          role: "assistant",
+          content: "",
+          message_id: "a1",
+          tool_calls: [script, silent],
+        },
+        ...(kind === "completed"
+          ? [tool("script", "return only", { python })]
+          : []),
+        ...(kind === "delivery"
+          ? [
+              tool("script", "accepted", {
+                tool_job: {
+                  job_id: "j",
+                  chat_id: threadId,
+                  tool_name: "t_python",
+                  tool_call_id: "script",
+                  turn_id: "turn",
+                  model: "model",
+                  status: "accepted",
+                },
+              }),
+            ]
+          : []),
+        { role: "assistant", content: "Done", message_id: "a2" },
+      ];
+      if (kind === "delivery") {
+        messages.push({
+          role: "event",
+          content: "return only",
+          message_id: "tool_job:j:1:0",
+          source: "tool_job.completed",
+          subkind: "system_notice",
+          payload: { actor: "tool_completion", job_id: "j" },
+          extra: {
+            tool_job_result: {
+              actor: "tool_completion",
+              job_id: "j",
+              tool_name: "t_python",
+              tool_call_id: "script",
+              revision: 1,
+              original_role: "tool",
+            },
+            delivery: { source: "tool_job.completed", id: "tool_job:j:1" },
+            python,
+          },
+        });
+      }
+      runtime.thread.messages = messages;
+      const group = toolRunOf(messages);
+      const { user } = render(
+        <ToolRunGroup
+          group={group}
+          threadId={threadId}
+          renderMember={(item) =>
+            item.type === "assistant" ? (
+              <ToolContent
+                toolCalls={item.view?.toolCalls ?? []}
+                jobResultsByToolId={item.jobResultsByToolId}
+                threadId={threadId}
+              />
+            ) : null
+          }
+        />,
+        { preloadedState: { chat } },
+      );
+      const toggle = screen.getByTestId("tool-run-toggle");
+      const pinned = screen.getByTestId("tool-run-pinned");
+      expect(pinned).toContainElement(screen.getByTestId("script-displays"));
+      expect(pinned).toHaveTextContent("Explicit table");
+      expect(pinned).not.toHaveTextContent(
+        /My script|Silent script|index\.ts|new-line|print only|return only|artifact/,
+      );
+      expect(screen.queryByTestId("script-card")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+      await user.click(toggle);
+      expect(screen.queryByTestId("tool-run-pinned")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("script-card")).toHaveLength(2);
+      expect(screen.getAllByTestId("script-displays")).toHaveLength(1);
+      expect(screen.getByText("@@ -1 +1 @@")).toBeVisible();
+      expect(screen.queryByTestId("script-code")).toBeNull();
+      if (kind === "live")
+        expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(2);
+      await user.click(toggle);
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("tool-run-members"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(screen.getByTestId("tool-run-pinned")).toContainElement(
+        screen.getByTestId("script-displays"),
+      );
+      expect(screen.queryByText("@@ -1 +1 @@")).toBeNull();
+    },
+  );
+
   it("starts collapsed with a summary row and no member rows", () => {
     renderGroup("exited");
     const toggle = screen.getByTestId("tool-run-toggle");

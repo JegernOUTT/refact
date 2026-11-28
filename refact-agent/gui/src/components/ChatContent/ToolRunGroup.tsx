@@ -7,10 +7,15 @@ import { useAppSelector } from "../../hooks/useAppSelector";
 import { useReducedMotion } from "../../hooks/useReducedMotion";
 import {
   selectManyToolResultsByThreadAndIds,
+  selectPythonRun,
   selectThreadConfirmationById,
 } from "../../features/Chat/Thread/selectors";
 import type { EventMessage, ToolResult } from "../../services/refact";
 import { normalizeToolName } from "../../utils/toolNameAliases";
+import {
+  extractPrivacyShellMetadata,
+  isPrivacyRefusalContent,
+} from "../../services/refact/privacy";
 import { agentTranscriptStatus } from "../BackgroundAgentCard/backgroundAgentPresentation";
 import { useStoredOpen } from "./useStoredOpen";
 import {
@@ -22,6 +27,11 @@ import { useTranscriptAnchoredToggle } from "./TranscriptItem/useTranscriptAncho
 import { useCollapsedFocusGuard } from "./TranscriptItem/useCollapsedFocusGuard";
 import { selectFoldedEventIndexById } from "./foldedEventSelectors";
 import { processIdFromStartResult } from "./ToolCard/execToolModel";
+import {
+  pythonDisplayProps,
+  pythonRunResult,
+} from "./ToolCard/pythonRunResult";
+import { ScriptDisplays } from "./ToolCard/ScriptDisplays";
 import type { DisplayItem } from "./ChatContentDisplayItems";
 import {
   formatToolRunDuration,
@@ -160,18 +170,59 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
     () => summarizeToolRun(calls, flags, group.diffsByToolId, group.cards),
     [calls, flags, group.diffsByToolId, group.cards],
   );
-  const pinned = React.useMemo(
-    () =>
-      group.owners
-        .filter(
-          ({ call }) =>
-            call.id !== undefined && flags.get(call.id)?.attention === true,
-        )
-        .map(({ call, owner }) => pinnedToolRunItem(owner, call)),
-    [flags, group.owners],
-  );
-
   const collapse = useTranscriptCollapse(isOpen);
+  const resultsById = React.useMemo(
+    () => new Map(results.map((result) => [result.tool_call_id, result])),
+    [results],
+  );
+  const livePythonDisplays = useAppSelector(
+    (state) =>
+      group.owners.map(({ call }) =>
+        !collapse.mounted &&
+        call.id &&
+        normalizeToolName(call.function.name) === "python"
+          ? selectPythonRun(state, threadId, call.id)?.displays
+          : undefined,
+      ),
+    shallowEqual,
+  );
+  const pinned = collapse.mounted
+    ? []
+    : group.owners.flatMap<{ key: string; content: React.ReactNode }>(
+        ({ call, owner }, index) => {
+          if (normalizeToolName(call.function.name) === "python") {
+            const id = call.id ?? "";
+            const result = resultsById.get(id);
+            if (
+              extractPrivacyShellMetadata(result?.extra) !== null ||
+              isPrivacyRefusalContent(result?.content)
+            )
+              return [];
+            const { extra } = pythonRunResult(
+              owner.jobResultsByToolId,
+              id,
+              result,
+            );
+            const displays = pythonDisplayProps(
+              id,
+              extra,
+              livePythonDisplays[index],
+            );
+            return displays
+              ? [
+                  {
+                    key: `${owner.key}:display:${call.id ?? call.index}`,
+                    content: <ScriptDisplays {...displays} />,
+                  },
+                ]
+              : [];
+          }
+          if (call.id === undefined || flags.get(call.id)?.attention !== true)
+            return [];
+          const item = pinnedToolRunItem(owner, call);
+          return [{ key: item.key, content: renderMember(item) }];
+        },
+      );
   const [panelNode, setPanelNode] = React.useState<HTMLDivElement | null>(null);
   const panelRef = collapse.panelRef;
   const setPanelRef = React.useCallback(
@@ -323,7 +374,7 @@ const _ToolRunGroup: React.FC<ToolRunGroupProps> = ({
         <div className={styles.pinned} data-testid="tool-run-pinned">
           {pinned.map((item) => (
             <div className={styles.member} key={item.key}>
-              {renderMember(item)}
+              {item.content}
             </div>
           ))}
         </div>

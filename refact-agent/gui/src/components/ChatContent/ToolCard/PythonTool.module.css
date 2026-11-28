@@ -113,6 +113,51 @@
   cursor: pointer;
 }
 
+.scriptPreview,
+.compactDiffs {
+  display: grid;
+  gap: var(--rf-space-2);
+  min-width: 0;
+}
+.compactCalls {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.compactCallRow {
+  display: flex;
+  align-items: center;
+  gap: var(--rf-space-2);
+  min-width: 0;
+  min-height: var(--rf-transcript-row-h);
+  padding-inline: var(--rf-space-1);
+  font-size: var(--rf-transcript-meta-size);
+}
+.compactCallTitle,
+.compactCallMeta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compactCallTitle {
+  flex: 1;
+  color: var(--rf-color-fg);
+}
+.compactCallVerb {
+  font-weight: var(--rf-weight-semibold);
+}
+.compactCallMeta {
+  max-width: 48%;
+  color: var(--rf-color-muted);
+  font-variant-numeric: tabular-nums;
+}
+.compactCalls .compactDiffs {
+  margin: var(--rf-space-1) 0 var(--rf-space-2) var(--rf-space-4);
+}
+
 /* Nested calls */
 .calls {
   display: grid;
