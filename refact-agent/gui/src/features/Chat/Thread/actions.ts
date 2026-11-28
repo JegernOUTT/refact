@@ -29,11 +29,11 @@ import {
 import {
   applyValidatedChatSettings,
   captureUserMessageRequest,
-  ChatCommandHttpError,
+  createFreshChat,
   sendCapturedUserMessage,
-  type UserMessageReceipt,
+  type UserMessageRequest,
+  ChatCommandHttpError,
   openChatSession,
-  sendUserMessage,
   updateVersionedChatSettings,
   type MessageContent,
   type OrdinarySettingsPatch,
@@ -43,9 +43,12 @@ import {
   pendingSubmissionStore,
 } from "../PendingSubmission/state";
 import {
-  canRetryDraftSend,
+  adoptFreshChat,
   draftConnectionUsable,
-  finishDraftSend,
+  draftSettingsError,
+  finishFreshChatSend,
+  isLocalDraftChatId,
+  setFreshSendUnknown,
   replaceDraftSettings,
 } from "./draftSettings";
 import { sameSettingsConnection } from "./versionedSettings";
@@ -117,7 +120,7 @@ export const newChatAction = createAction<
 >("chatThread/new");
 
 export const newOrdinaryChat = (
-  options?: Pick<Partial<ChatThread>, "mode" | "title">,
+  options?: Pick<Partial<ChatThread>, "mode" | "title" | "model">,
 ) => newChatAction({ ...options, ordinaryDraft: true });
 
 export interface TaskMeta {
@@ -280,33 +283,122 @@ function isDefiniteCommandRejection(error: unknown): boolean {
   }
 }
 
+function isDefiniteCreationRejection(error: unknown): boolean {
+  if (isDefiniteCommandRejection(error)) return true;
+  if (!(error instanceof ChatCommandHttpError) || error.status !== 503)
+    return false;
+  const code = draftSettingsError(error).code;
+  return code === "chat_settings_not_ready" || code === "chat_storage_closing";
+}
+
 export async function submitChatMessage(
   store: AppStore,
   input: SubmitChatMessage,
+) {
+  const state = store.getState();
+  const runtime = selectRuntimeById(state, input.chatId);
+  if (Boolean(runtime?.fresh_send_pending) || runtime?.fresh_send_unknown)
+    return false;
+  if (isLocalDraftChatId(input.chatId) && !runtime?.draft_settings)
+    return false;
+  const draft = runtime?.draft_settings;
+  if (!draft) return submitToChat(store, input);
+  if (
+    Boolean(draft.creating) ||
+    Boolean(draft.unknown) ||
+    !draftConnectionUsable(state) ||
+    Boolean(input.initialSettings) ||
+    input.validatedScope
+  )
+    return false;
+
+  const creationId = uuidv4();
+  const { chatId: draftId } = input;
+  const currentDraft = () =>
+    store.getState().chat.threads[draftId]?.draft_settings;
+  store.dispatch(
+    replaceDraftSettings({
+      chatId: draftId,
+      draft: { seed: draft.seed, creating: creationId },
+    }),
+  );
+  let created: Awaited<ReturnType<typeof createFreshChat>>;
+  try {
+    created = await createFreshChat(
+      state.config,
+      selectApiKey(state) ?? undefined,
+      creationId,
+      {
+        seed: Object.keys(draft.seed).length ? draft.seed : undefined,
+        title: runtime.thread.title === "" ? undefined : runtime.thread.title,
+      },
+    );
+    const now = store.getState();
+    if (currentDraft()?.creating !== creationId) return false;
+    if (!sameSettingsConnection(state, now) || !draftConnectionUsable(now))
+      throw new Error(
+        "The engine connection changed while creating this chat.",
+      );
+    if (now.chat.threads[created.chat_id])
+      throw new Error(
+        "The engine returned a chat identity already present in this workspace.",
+      );
+  } catch (cause) {
+    if (currentDraft()?.creating === creationId) {
+      const unknown = !isDefiniteCreationRejection(cause);
+      store.dispatch(
+        replaceDraftSettings({
+          chatId: draftId,
+          draft: {
+            seed: draft.seed,
+            unknown,
+            error: unknown
+              ? {
+                  detail:
+                    "Chat creation was not confirmed. Your message was not sent. Copy your draft to a new chat to try again.",
+                }
+              : draftSettingsError(cause),
+          },
+        }),
+      );
+    }
+    return false;
+  }
+
+  const chatId = created.chat_id;
+  store.dispatch(
+    adoptFreshChat({
+      draftId,
+      chatId,
+      creationId,
+      revision: created.settings_revision,
+    }),
+  );
+  try {
+    if (
+      !sameSettingsConnection(state, store.getState()) ||
+      !draftConnectionUsable(store.getState())
+    )
+      return false;
+    return await submitToChat(
+      store,
+      { ...input, chatId },
+      created.settings_revision,
+    );
+  } finally {
+    store.dispatch(finishFreshChatSend({ chatId }));
+  }
+}
+
+async function submitToChat(
+  store: AppStore,
+  input: SubmitChatMessage,
+  freshRevision?: string,
 ) {
   const { chatId, content } = input;
   const state = store.getState();
   const config = selectConfig(state);
   const apiKey = selectApiKey(state) ?? undefined;
-  const draft = selectRuntimeById(state, chatId)?.draft_settings;
-  if (
-    Boolean(draft?.sending) ||
-    (draft &&
-      !draft.admitted &&
-      (!draftConnectionUsable(state) ||
-        Boolean(draft.denied) ||
-        Boolean(draft.active) ||
-        Boolean(draft.error) ||
-        Boolean(draft.unknown) ||
-        Boolean(draft.needsReview) ||
-        !draft.receipt ||
-        Boolean(input.initialSettings) ||
-        input.validatedScope))
-  )
-    return false;
-  const draftToken = draft?.admitted
-    ? undefined
-    : draft?.receipt?.draft_settings_token;
   const preview = {
     text:
       typeof content === "string"
@@ -323,16 +415,18 @@ export async function submitChatMessage(
   const stillCurrent = () =>
     pending.isCurrentConnection() &&
     sameSettingsConnection(state, store.getState());
-  const cold = !selectRuntimeById(state, chatId)?.snapshot_received;
+  const cold =
+    !freshRevision && !selectRuntimeById(state, chatId)?.snapshot_received;
   const resetAfterAdmission = cold
     ? store.dispatch(captureChatOpenReset(chatId))
     : undefined;
   let attemptedPost = false;
-  if (draft && draftToken)
-    store.dispatch(
-      replaceDraftSettings({ chatId, draft: { ...draft, sending: true } }),
-    );
   try {
+    if (freshRevision) {
+      const incarnation = freshRevision.split(".")[0];
+      if (!pending.bindIncarnation(incarnation)) return false;
+      store.dispatch(bindSubmissionIncarnation({ chatId, incarnation }));
+    }
     const explicitStart = getExplicitChatStart(store, chatId);
     if (explicitStart) await explicitStart;
     if (
@@ -389,14 +483,7 @@ export async function submitChatMessage(
       store.dispatch(bindSubmissionIncarnation({ chatId, incarnation }));
       resetAfterAdmission?.reset();
     }
-    const currentDraft = selectRuntimeById(store.getState(), chatId)
-      ?.draft_settings;
-    if (
-      !stillCurrent() ||
-      (draftToken &&
-        (!currentDraft?.sending ||
-          currentDraft.receipt?.draft_settings_token !== draftToken))
-    )
+    if (!stillCurrent())
       throw new Error("The engine connection changed before sending.");
     const requestId = uuidv4();
     pending.sending(requestId);
@@ -410,58 +497,53 @@ export async function submitChatMessage(
       attachments: input.attachments,
       suppressAutoEnrichment: input.suppressAutoEnrichment,
       appContextIds: input.appContextIds,
-      draftSettingsToken: draftToken,
     };
-    let receipt: UserMessageReceipt;
-    if (draftToken && currentDraft) {
-      const request = captureUserMessageRequest(content, options);
-      store.dispatch(
-        replaceDraftSettings({
-          chatId,
-          draft: {
-            ...currentDraft,
-            retry: { ...preview, clientMessageId: pending.id, request },
-          },
-        }),
-      );
-      attemptedPost = true;
+    attemptedPost = true;
+    const request = captureUserMessageRequest(content, options);
+    if (freshRevision)
+      freshSendRetries(store).set(chatId, {
+        state,
+        revision: freshRevision,
+        request,
+        clientMessageId: pending.id,
+        preview,
+      });
+    let receipt;
+    try {
       receipt = await sendCapturedUserMessage(chatId, config, apiKey, request);
-    } else {
-      attemptedPost = true;
-      receipt = await sendUserMessage(chatId, content, config, options);
+    } catch (cause) {
+      if (
+        freshRevision &&
+        !isDefiniteCommandRejection(cause) &&
+        stillCurrent()
+      ) {
+        store.dispatch(setFreshSendUnknown({ chatId, unknown: true }));
+      } else freshSendRetries(store).delete(chatId);
+      throw cause;
     }
+    if (
+      freshRevision &&
+      stillCurrent() &&
+      receipt.disposition === "outcome_unknown"
+    )
+      store.dispatch(setFreshSendUnknown({ chatId, unknown: true }));
+    else freshSendRetries(store).delete(chatId);
     if (stillCurrent()) {
       resetAfterAdmission?.reset();
       if (receipt.status === "duplicate")
         store.dispatch(requestSseRefresh({ chatId }));
       if (receipt.disposition === "rejected") {
         const cause = new Error("The engine rejected this message.");
-        if (draftToken)
-          finishDraftSend(store, chatId, draftToken, {
-            accepted: false,
-            cause,
-          });
         pending.fail(cause.message, false);
         return false;
       }
       if (receipt.disposition === "outcome_unknown") {
-        if (draftToken)
-          finishDraftSend(store, chatId, draftToken, {
-            accepted: false,
-            unknown: true,
-            terminal: true,
-            cause: new Error("The previous Send outcome is unknown."),
-          });
         pending.fail(
-          draftToken
-            ? FIRST_SEND_UNKNOWN
-            : "The previous Send outcome is unknown. Resend explicitly to try again.",
+          "The previous Send outcome is unknown. Resend explicitly to try again.",
           true,
         );
         return false;
       }
-      if (draftToken)
-        finishDraftSend(store, chatId, draftToken, { accepted: true });
       pending.accepted();
     }
     return stillCurrent();
@@ -470,19 +552,8 @@ export async function submitChatMessage(
       isDefiniteCommandRejection(error) && !isUnknownSendOutcome(error);
     if (attemptedPost && !definiteRejection && stillCurrent())
       resetAfterAdmission?.reset();
-    if (draftToken && stillCurrent())
-      finishDraftSend(store, chatId, draftToken, {
-        accepted: false,
-        cause: error,
-        unknown: attemptedPost && !definiteRejection,
-        terminal: isUnknownSendOutcome(error),
-      });
     pending.fail(
-      draftToken && attemptedPost && !definiteRejection
-        ? FIRST_SEND_UNKNOWN
-        : error instanceof Error
-          ? error.message
-          : "Could not send message.",
+      error instanceof Error ? error.message : "Could not send message.",
       attemptedPost && !definiteRejection,
     );
     throw error;
@@ -491,72 +562,80 @@ export async function submitChatMessage(
   }
 }
 
-const FIRST_SEND_UNKNOWN = "The first Send was not confirmed.";
+type FreshSendRetry = {
+  state: RootState;
+  revision: string;
+  request: UserMessageRequest;
+  clientMessageId: string;
+  preview: { text: string; imageCount: number };
+};
+const retryStore = new WeakMap<AppStore, Map<string, FreshSendRetry>>();
+function freshSendRetries(store: AppStore) {
+  let entries = retryStore.get(store);
+  if (!entries) {
+    entries = new Map();
+    retryStore.set(store, entries);
+  }
+  return entries;
+}
 
-export async function retryDraftSend(store: AppStore, chatId: string) {
-  const state = store.getState();
-  const draft = state.chat.threads[chatId]?.draft_settings;
-  const retry = draft?.retry;
-  const token = draft?.receipt?.draft_settings_token;
-  if (!draft || !retry || !token || !canRetryDraftSend(state, chatId))
+export async function retryFreshSend(store: AppStore, chatId: string) {
+  const now = store.getState();
+  const rt = now.chat.threads[chatId];
+  const retries = freshSendRetries(store);
+  const retry = retries.get(chatId);
+  if (
+    !rt?.fresh_send_unknown ||
+    !retry ||
+    rt.fresh_settings_revision !== retry.revision ||
+    !draftConnectionUsable(now) ||
+    !sameSettingsConnection(retry.state, now) ||
+    (retry.state.eventBus.identity &&
+      retry.state.eventBus.identity.instance_id !==
+        now.eventBus.identity?.instance_id)
+  )
     return false;
-
+  store.dispatch(
+    setFreshSendUnknown({ chatId, unknown: false, retrying: true }),
+  );
   const pending = beginPendingSubmission(
     store,
     chatId,
-    { text: retry.text, imageCount: retry.imageCount },
+    retry.preview,
     retry.clientMessageId,
   );
-  const reset = store.dispatch(captureChatOpenReset(chatId));
-  const stillCurrent = () =>
+  const current = () =>
     pending.isCurrentConnection() &&
-    sameSettingsConnection(state, store.getState());
-  store.dispatch(
-    replaceDraftSettings({ chatId, draft: { ...draft, sending: true } }),
-  );
-  pending.sending(retry.request.requestId);
+    sameSettingsConnection(now, store.getState());
   try {
+    if (!pending.bindIncarnation(retry.revision.split(".")[0])) return false;
+    pending.sending(retry.request.requestId);
     const receipt = await sendCapturedUserMessage(
       chatId,
-      state.config,
-      selectApiKey(state) ?? undefined,
+      now.config,
+      selectApiKey(now) ?? undefined,
       retry.request,
     );
-    if (!stillCurrent()) return false;
-    reset?.reset();
-    if (receipt.status === "duplicate")
-      store.dispatch(requestSseRefresh({ chatId }));
     if (
-      receipt.disposition === "outcome_unknown" ||
-      receipt.disposition === "rejected"
+      !current() ||
+      receipt.disposition === "rejected" ||
+      receipt.disposition === "outcome_unknown"
     ) {
-      finishDraftSend(store, chatId, token, {
-        accepted: false,
-        cause: new Error(FIRST_SEND_UNKNOWN),
-        unknown: true,
-        terminal: true,
-      });
-      pending.fail(FIRST_SEND_UNKNOWN, true);
+      pending.fail("The first Send outcome is unknown.", true);
       return false;
     }
-    finishDraftSend(store, chatId, token, { accepted: true });
+    retries.delete(chatId);
     pending.accepted();
+    if (receipt.status === "duplicate")
+      store.dispatch(requestSseRefresh({ chatId }));
     return true;
-  } catch (cause) {
-    if (stillCurrent()) {
-      reset?.reset();
-      // A rejection of this attempt is not a fence against the original POST.
-      finishDraftSend(store, chatId, token, {
-        accepted: false,
-        cause,
-        unknown: true,
-        terminal:
-          isDefiniteCommandRejection(cause) || isUnknownSendOutcome(cause),
-      });
-      pending.fail(FIRST_SEND_UNKNOWN, true);
-    }
+  } catch {
+    pending.fail("The first Send outcome is unknown.", true);
     return false;
   } finally {
+    if (retries.has(chatId))
+      store.dispatch(setFreshSendUnknown({ chatId, unknown: true }));
+    store.dispatch(finishFreshChatSend({ chatId }));
     pending.release();
   }
 }
@@ -742,9 +821,9 @@ export const newChatWithInitialMessages = createAsyncThunk(
     },
     api,
   ) => {
-    api.dispatch(newChatAction({ title: arg.title, mode: arg.mode }));
+    api.dispatch(newOrdinaryChat({ title: arg.title, mode: arg.mode }));
     const state = api.getState() as RootState;
-    const chatId = state.chat.current_thread_id;
+    let chatId = state.chat.current_thread_id;
     if (!chatId) return;
     const store = pendingSubmissionStore(api.getState as () => RootState);
 
@@ -765,6 +844,13 @@ export const newChatWithInitialMessages = createAsyncThunk(
           priority: arg.priority,
         });
         if (!current) break;
+        if (!store.getState().chat.threads[chatId]) {
+          const adoptedId: string | undefined = Object.values(
+            store.getState().chat.threads,
+          ).find((runtime) => runtime?.client_draft_id === chatId)?.thread.id;
+          if (!adoptedId) break;
+          chatId = adoptedId;
+        }
       } catch (error) {
         failures.push(error);
       }

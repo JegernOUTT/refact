@@ -72,11 +72,13 @@ export function useEventBusForApp() {
           );
         } else {
           dispatch(
-            Boolean(payload?.model) ||
-              Boolean(payload?.integration) ||
-              payload?.is_task_chat
+            payload?.integration || payload?.is_task_chat
               ? newChatAction(payload)
-              : newOrdinaryChat({ mode: payload?.mode, title: payload?.title }),
+              : newOrdinaryChat({
+                  mode: payload?.mode,
+                  model: payload?.model,
+                  title: payload?.title,
+                }),
           );
         }
       }

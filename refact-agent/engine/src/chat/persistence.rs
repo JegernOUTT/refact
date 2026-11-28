@@ -173,6 +173,13 @@ impl Registry {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) async fn block_writers(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let capacity = self.0.capacity.available_permits();
+        assert!(capacity > 0);
+        self.0.capacity.clone().acquire_many_owned(capacity as u32).await.unwrap()
+    }
+
     pub(super) fn bind(
         &self,
         key: SourceKey,

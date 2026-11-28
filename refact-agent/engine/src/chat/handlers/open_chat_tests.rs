@@ -174,11 +174,14 @@ async fn open_chat_refuses_unsafe_ids_without_creating_sessions() {
 async fn seed_model(app: &AppState) -> &'static str {
     let id = "test/open-chat";
     let mut caps = crate::caps::CodeAssistantCaps::default();
+    caps.defaults.chat_default_model = id.into();
     caps.chat_models.insert(
         id.into(),
         Arc::new(crate::caps::ChatModelRecord {
             base: crate::caps::BaseModelRecord {
                 id: id.into(),
+                enabled: true,
+                n_ctx: 32_768,
                 ..Default::default()
             },
             ..Default::default()
@@ -191,6 +194,154 @@ async fn seed_model(app: &AppState) -> &'static str {
     )
     .await;
     id
+}
+
+async fn create(app: &AppState, body: Value) -> (StatusCode, Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::post("/v1/chats")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = crate::http::routers::make_refact_http_server(app.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn create_chat_publishes_and_updates_while_storage_and_archive_are_blocked() {
+    use refact_runtime_api::event_bus::payload::ChatPersistenceState;
+    use tokio::time::{Duration, timeout};
+
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    let writers = app.chat.sessions.3.block_writers().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let archive = tokio::spawn(crate::chat::trajectory_archive::with_trajectory_mutation_lock(async {
+        entered_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+    }));
+    let bound = Duration::from_secs(2);
+    timeout(bound, entered_rx).await.unwrap().unwrap();
+
+    let (status, created) = timeout(bound, create(&app, json!({
+        "client_request_id": "correlation-only",
+        "title": "Seeded ordinary chat",
+        "seed": {"model": model, "mode": "ask", "temperature": 0.25},
+    }))).await.expect("creation must not wait for storage or the archive lock");
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let created: refact_chat_api::CreateChatResponse = serde_json::from_value(created).unwrap();
+    assert_eq!(created.status, refact_chat_api::CreateChatStatus::Created);
+    assert_eq!(created.client_request_id, "correlation-only");
+    let chat_id = created.chat_id;
+    assert_eq!(uuid::Uuid::parse_str(&chat_id).unwrap().get_version_num(), 4);
+    assert_eq!(thread_admission(&app, &chat_id).await, Admission::Visible);
+    let session = app.chat.sessions.read().await[&chat_id].clone();
+    let (source, initial_version) = {
+        let session = session.lock().await;
+        assert_eq!(session.thread.id, chat_id);
+        assert_eq!(session.thread.title, "Seeded ordinary chat");
+        assert_eq!(session.thread.model, model);
+        assert_eq!(session.thread.mode, "ask");
+        assert_eq!(session.thread.temperature, Some(0.25));
+        assert_eq!(session.settings_revision(), created.settings_revision);
+        assert!(session.trajectory_dirty);
+        let source = session.persistence_source.clone().expect("writer registered before reply");
+        assert_eq!(source.status().live_version, session.trajectory_version);
+        assert_eq!(source.status().state, ChatPersistenceState::Pending);
+        assert!(session.trajectory_version > 0);
+        (source, session.trajectory_version)
+    };
+    let expected = workspace.path().join(".refact/trajectories").join(&chat_id).join(format!("{chat_id}.json"));
+    assert!(!expected.exists(), "writer capacity is blocked");
+
+    let applied = timeout(bound, handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()), json!({
+        "type": "set_params_versioned",
+        "client_request_id": "live-update",
+        "mutation": {"expected_revision": created.settings_revision, "mutation_id": uuid::Uuid::new_v4(), "patch": {"temperature": 0.5}},
+    }).to_string().into())).await.expect("live SetParams must not wait for storage").unwrap();
+    let status = applied.status();
+    let applied = hyper::body::to_bytes(applied.into_body()).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&applied));
+    let updated_version = session.lock().await.trajectory_version;
+    assert!(updated_version > initial_version);
+    assert_eq!(source.status().live_version, updated_version);
+    assert_eq!(session.lock().await.settings_revision(), created.settings_revision.checked_next().unwrap());
+
+    session.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+    let queued = timeout(bound, handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()), json!({
+        "type": "user_message", "client_request_id": "first-send", "content": "hello from the new chat",
+    }).to_string().into())).await.expect("first Send must not wait for storage").unwrap();
+    assert_eq!(queued.status(), StatusCode::ACCEPTED);
+    assert!(session.lock().await.has_queued_settings_pin("first-send"));
+    let latest = session.lock().await.trajectory_version;
+    assert!(latest > updated_version);
+    assert_eq!(source.status().live_version, latest);
+
+    release_tx.send(()).unwrap();
+    archive.await.unwrap();
+    drop(writers);
+    timeout(bound, source.subscribe().wait_for(|status| status.saved_version == Some(latest)))
+        .await.unwrap().unwrap();
+    assert!(expected.is_file());
+    let loaded = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat_id)
+        .await.expect("ordinary restore finds the fresh writer's snapshot");
+    assert_eq!(loaded.thread.title, "Seeded ordinary chat");
+    assert_eq!(loaded.thread.mode, "ask");
+    assert_eq!(loaded.thread.temperature, Some(0.5));
+}
+
+#[tokio::test]
+async fn create_chat_reports_async_conflict_without_overwriting_destination() {
+    use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
+    use tokio::time::{Duration, timeout};
+
+    let (_workspace, app) = app_with_workspace().await;
+    seed_model(&app).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    let writers = app.chat.sessions.3.block_writers().await;
+    let (status, body) = create(&app, json!({"client_request_id": "correlation"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let created: refact_chat_api::CreateChatResponse = serde_json::from_value(body).unwrap();
+    let session = app.chat.sessions.read().await[&created.chat_id].clone();
+    let (path, source) = {
+        let session = session.lock().await;
+        (session.persistence_binding.as_ref().unwrap().0.clone(), session.persistence_source.clone().unwrap())
+    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let external_snapshot = br#"{"untouched":true}"#;
+    std::fs::write(&path, external_snapshot).unwrap();
+    drop(writers);
+    timeout(Duration::from_secs(2), source.subscribe().wait_for(|status| matches!(status.state, ChatPersistenceState::Failed { reason: ChatPersistenceFailure::SourceConflict })
+    )).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), external_snapshot);
+    assert_eq!(session.lock().await.settings_revision(), created.settings_revision);
+    assert!(session.lock().await.trajectory_dirty);
+}
+
+#[tokio::test]
+async fn create_chat_rejects_unready_and_invalid_seed_without_publishing() {
+    let (_workspace, app) = app_with_workspace().await;
+    let (status, body) = create(&app, json!({"client_request_id":"before-publication"})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "chat_settings_not_ready");
+    let model = seed_model(&app).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    for (payload, expected) in [
+        (json!({"client_request_id":"id", "chat_id":"client-cannot-supply-identity"}), StatusCode::BAD_REQUEST),
+        (json!({"client_request_id":"permission", "seed":{"auto_approve_dangerous_commands":true}}), StatusCode::FORBIDDEN),
+        (json!({"client_request_id":"bad-mode", "seed":{"model":model, "mode":"not-a-real-mode"}}), StatusCode::CONFLICT),
+        (json!({"client_request_id":"bad-limit", "seed":{"model":model, "context_tokens_cap":65536}}), StatusCode::CONFLICT),
+    ] {
+        let (status, body) = create(&app, payload).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert!(app.chat.sessions.read().await.is_empty());
 }
 
 async fn seeded_open(app: &AppState, id: &str, request: &str, seed: Value) -> Value {

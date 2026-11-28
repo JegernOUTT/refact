@@ -759,6 +759,106 @@ async fn get_or_create_session(
     Box::pin(open_session_owned(app, sessions, chat_id, request)).await
 }
 
+pub(super) enum FreshChatError {
+    NotReady,
+    Invalid(super::draft_settings::DraftError),
+    Closing,
+}
+
+pub(super) async fn create_fresh_ordinary_chat(
+    app: &AppState,
+    seed: Option<&super::versioned_settings::OrdinaryPatch>,
+    title: Option<String>,
+) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+    use std::collections::hash_map::Entry;
+
+    let refresh = &app.gcx.client_state_refresh;
+    let (mode_generation, modes) = refresh.fresh_chat_modes().ok_or(FreshChatError::NotReady)?;
+    let caps_generation = refresh.caps_generation();
+    let caps = app.gcx.caps_state.try_read().map_err(|_| FreshChatError::NotReady)?;
+    if !app.gcx.caps_config_probe.lock().unwrap().as_ref()
+        .is_some_and(|probe| probe.generation == caps_generation) || !caps.last_error.is_empty() {
+        return Err(FreshChatError::NotReady);
+    }
+    let caps_snapshot = caps.caps.as_ref().ok_or(FreshChatError::NotReady)?.clone();
+    drop(caps);
+    let mut candidate = ChatSession::new(String::new());
+    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &caps_snapshot, &modes.registry, seed)
+        .map_err(FreshChatError::Invalid)?;
+    if let Some(title) = title {
+        candidate.thread.title = title;
+    }
+
+    let sessions = &app.chat.sessions;
+    let mut map = sessions.fresh_entries().await;
+    let caps = app.gcx.caps_state.try_read().map_err(|_| FreshChatError::NotReady)?;
+    if !caps.caps.as_ref().is_some_and(|current| Arc::ptr_eq(current, &caps_snapshot))
+        || !caps.last_error.is_empty()
+    {
+        return Err(FreshChatError::NotReady);
+    }
+    let (chat_id, slot) = loop {
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        if reserved_for_delete(sessions, &chat_id) {
+            continue;
+        }
+        if let Entry::Vacant(slot) = map.entry(chat_id.clone()) {
+            break (chat_id, slot);
+        }
+    };
+    candidate.chat_id.clone_from(&chat_id);
+    candidate.thread.id.clone_from(&chat_id);
+    candidate.work_project_root = modes.has_workspace.then(|| dunce::simplified(&modes.storage_root).to_path_buf());
+    candidate.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
+    candidate.task_monitor_changed = Some(app.gcx.task_monitor_changed.clone());
+    candidate.increment_version();
+    let revision = candidate.settings_revision();
+    let session = Arc::new(AMutex::new(candidate));
+    let mut unpublished = session.try_lock().expect("fresh session is private");
+    let mut result = Err(FreshChatError::NotReady);
+    refresh.with_current_modes(mode_generation, || {
+        refresh.with_current_caps(caps_generation, || {
+            result = super::trajectories::bind_fresh_writer(
+                app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,
+            ).map_err(|error| {
+                warn!(%chat_id, %error, "Could not queue the initial trajectory snapshot");
+                FreshChatError::Closing
+            });
+            if result.is_ok() {
+                app.gcx.draft_settings.retire(&chat_id);
+                slot.insert(session.clone());
+                sessions.publish_fresh_entry(&mut unpublished);
+            }
+        });
+    });
+    result?;
+    let thread = unpublished.thread.clone();
+    drop(unpublished);
+    drop(map);
+    drop(caps);
+
+    let hook_app = app.clone();
+    let hook_id = chat_id.clone();
+    tokio::spawn(async move {
+        let project_dir = get_project_dir_string(hook_app.clone()).await;
+        let payload = HookPayload::new(&HookEvent::SessionStart, hook_id, project_dir);
+        run_observation_hooks(hook_app, HookEvent::SessionStart, payload).await;
+    });
+    let app = app.clone();
+    let setup_id = chat_id.clone();
+    tokio::spawn(async move {
+        session.lock().await.signal_task_monitor();
+        let _ = app.runtime.tool_jobs.delivery_destinations.send(setup_id.clone());
+        schedule_idle_session(&app, setup_id, &session).await;
+        let status = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
+        let mut owner = session.lock().await;
+        if !owner.closed && owner.messages.is_empty() && owner.settings_revision() == revision {
+            owner.set_code_mode_status(status);
+        }
+    });
+    Ok((chat_id, revision))
+}
+
 pub(crate) async fn create_fresh_session_with_params(
     app: AppState,
     sessions: &SessionsMap,

@@ -6,50 +6,23 @@ import { server } from "../../../utils/mockServer";
 import { saveModeParams } from "../../../utils/threadStorage";
 import { setBackendStatus } from "../../Connection";
 import {
-  newChatAction,
+  addThreadTextFile,
   newOrdinaryChat,
+  observeChatSettingsHeader,
+  setChatModel,
   setMaxTokens,
+  setTemperature,
   submitChatMessage,
 } from "./actions";
-import { requestDraftSettings } from "./draftSettings";
+
+const chatId = "4de488c9-6ecc-420b-811f-48c7bd16e099";
+const revision = "12345678901234567890123456789012.0000000000000001";
+const baseUrl = "http://127.0.0.1:8187";
+const textFile = { name: "draft.txt", content: "attached text" };
 
 function setup() {
   return setUpStore({
-    config: {
-      host: "web",
-      themeProps: {},
-      lspPort: 8187,
-      lspUrl: "http://127.0.0.1:8187",
-    },
-  });
-}
-const projection = {
-  model: "configured/model",
-  mode: "ask",
-  boost_reasoning: true,
-  reasoning_effort: "high",
-  thinking_budget: null,
-  max_tokens: 8192,
-  temperature: null,
-  top_p: 0.85,
-  frequency_penalty: 0.2,
-  include_project_info: false,
-  context_tokens_cap: null,
-  auto_compression_cap: null,
-  tool_use: "agent",
-  auto_enrichment_enabled: true,
-};
-
-function resolved(
-  body: Record<string, unknown>,
-  token: string,
-  settings = projection,
-) {
-  return HttpResponse.json({
-    status: "resolved",
-    client_request_id: body.client_request_id,
-    draft_settings_token: token,
-    settings,
+    config: { host: "web", themeProps: {}, lspPort: 8187, lspUrl: baseUrl },
   });
 }
 
@@ -61,137 +34,210 @@ function gate() {
   return { ready, release };
 }
 
-test("ordinary draft ignores last-used/current settings, blocks Send during edits, and sends only the latest confirmed token", async () => {
-  saveModeParams("ask", {
-    model: "local/model",
-    max_tokens: 2048,
-    boost_reasoning: false,
+function creationReceipt(body: Record<string, unknown>) {
+  return HttpResponse.json({
+    status: "created",
+    client_request_id: body.client_request_id,
+    chat_id: chatId,
+    settings_revision: revision,
   });
-  const store = setup();
-  const posts: Record<string, unknown>[] = [];
-  const change = gate();
-  server.use(
-    http.post("*/v1/chats/:id/commands", async ({ request }) => {
-      const body = (await request.json()) as Record<string, unknown>;
-      posts.push(body);
-      if (body.type === "user_message")
-        return HttpResponse.json(
-          { status: "queued", client_request_id: body.client_request_id },
-          { status: 202 },
-        );
-      if (body.type !== "resolve_draft_settings")
-        return new HttpResponse(null, { status: 400 });
-      if (body.draft_settings_token === "baseline") {
-        await change.ready;
-        return resolved(body, "edited", { ...projection, max_tokens: 4096 });
-      }
-      if (body.draft_settings_token === "edited")
-        return resolved(body, "reset");
-      return resolved(body, "baseline");
-    }),
-  );
-  store.dispatch(newChatAction());
-  store.dispatch(newOrdinaryChat({ mode: "ask" }));
-  const chatId = store.getState().chat.current_thread_id;
-  const runtime = () => store.getState().chat.threads[chatId];
-  expect(runtime()?.thread.model).toBe("");
-  expect(runtime()?.thread.max_tokens).toBeUndefined();
-  await waitFor(() =>
-    expect(runtime()?.draft_settings?.receipt?.draft_settings_token).toBe(
-      "baseline",
-    ),
-  );
-  const initial = posts.find((post) => post.type === "resolve_draft_settings");
-  expect(initial).toEqual({
-    type: "resolve_draft_settings",
-    mode: "ask",
-    client_request_id: initial?.client_request_id,
-  });
-  expect(typeof initial?.client_request_id).toBe("string");
-  store.dispatch(setMaxTokens({ chatId, value: 4096 }));
-  await expect(
-    submitChatMessage(store, { chatId, content: "test" }),
-  ).resolves.toBe(false);
-  expect(runtime()?.thread.max_tokens).toBe(8192);
-  change.release();
-  await waitFor(() => expect(runtime()?.thread.max_tokens).toBe(4096));
-  expect(
-    posts.find((post) => post.draft_settings_token === "baseline"),
-  ).toMatchObject({ patch: { max_tokens: 4096 } });
-  store.dispatch(setMaxTokens({ chatId, value: null }));
-  await waitFor(() =>
-    expect(runtime()?.draft_settings?.receipt?.draft_settings_token).toBe(
-      "reset",
-    ),
-  );
-  expect(runtime()?.thread.max_tokens).toBe(8192);
-  expect(
-    posts.find((post) => post.draft_settings_token === "edited"),
-  ).toMatchObject({ patch: { max_tokens: null } });
-  await expect(
-    submitChatMessage(store, { chatId, content: "first" }),
-  ).resolves.toBe(true);
-  const sent = posts.filter((post) => post.type === "user_message");
-  expect(sent).toEqual([
-    expect.objectContaining({
-      content: "first",
-      draft_settings_token: "reset",
-    }),
-  ]);
-  expect(sent[0]).not.toHaveProperty("settings");
-});
+}
 
-test("ignores a pre-disconnect edit receipt, revalidates the confirmed baseline and blocks an explicitly stale first Send", async () => {
+test("New Chat and edits are local; Send creates with the exact seed and rekeys before one canonical POST", async () => {
+  saveModeParams("ask", { model: "local/last-used", max_tokens: 2048 });
   const store = setup();
-  const late = gate();
-  const posts: Record<string, unknown>[] = [];
+  const posts: { path: string; body: Record<string, unknown> }[] = [];
+  const create = gate();
   server.use(
+    http.post("*/v1/chats", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      posts.push({ path: new URL(request.url).pathname, body });
+      await create.ready;
+      return creationReceipt(body);
+    }),
     http.post("*/v1/chats/:id/commands", async ({ request }) => {
       const body = (await request.json()) as Record<string, unknown>;
-      posts.push(body);
-      if (body.type === "user_message")
-        return HttpResponse.json(
-          { code: "draft_settings_stale", error: "Settings no longer valid" },
-          { status: 409 },
-        );
-      if (body.patch) {
-        await late.ready;
-        return resolved(body, "too-late", { ...projection, max_tokens: 4096 });
-      }
-      return resolved(
-        body,
-        body.draft_settings_token ? "reconfirmed" : "baseline",
+      posts.push({ path: new URL(request.url).pathname, body });
+      return HttpResponse.json(
+        { status: "queued", client_request_id: body.client_request_id },
+        { status: 202 },
       );
     }),
   );
-  store.dispatch(newOrdinaryChat());
-  const chatId = store.getState().chat.current_thread_id;
-  const settings = () => store.getState().chat.threads[chatId]?.draft_settings;
-  await waitFor(() =>
-    expect(settings()?.receipt?.draft_settings_token).toBe("baseline"),
-  );
-  store.dispatch(setMaxTokens({ chatId, value: 4096 }));
-  await waitFor(() => expect(posts.some((post) => post.patch)).toBe(true));
-  store.dispatch(setBackendStatus({ status: "offline" }));
-  store.dispatch(setBackendStatus({ status: "online" }));
+  store.dispatch(newOrdinaryChat({ mode: "ask", title: "Seeded chat" }));
+  const draftId = store.getState().chat.current_thread_id;
+  expect(draftId).not.toBe(chatId);
+  expect(store.getState().chat.threads[draftId]?.draft_settings?.seed).toEqual({
+    mode: "ask",
+  });
+  store.dispatch(addThreadTextFile({ id: draftId, file: textFile }));
+  store.dispatch(setChatModel({ chatId: draftId, model: "chosen/model" }));
+  store.dispatch(setMaxTokens({ chatId: draftId, value: 1024 }));
+  store.dispatch(setTemperature({ chatId: draftId, value: 0.25 }));
+  expect(store.getState().chat.threads[draftId]?.thread).toMatchObject({
+    mode: "ask",
+    model: "chosen/model",
+    max_tokens: 1024,
+    temperature: 0.25,
+  });
+  expect(posts).toEqual([]);
+  const input = {
+    chatId: draftId,
+    content: "original",
+    attachments: [textFile],
+  };
+  const sent = submitChatMessage(store, input);
+  await waitFor(() => expect(posts).toHaveLength(1));
+  expect(posts[0]).toEqual({
+    path: "/v1/chats",
+    body: {
+      client_request_id: posts[0]?.body.client_request_id,
+      seed: {
+        mode: "ask",
+        model: "chosen/model",
+        max_tokens: 1024,
+        temperature: 0.25,
+      },
+      title: "Seeded chat",
+    },
+  });
+  expect(typeof posts[0]?.body.client_request_id).toBe("string");
+  expect(posts[0]?.body.client_request_id).not.toBe(draftId);
   await expect(
-    submitChatMessage(store, { chatId, content: "blocked" }),
+    submitChatMessage(store, { chatId: draftId, content: "duplicate" }),
   ).resolves.toBe(false);
-  requestDraftSettings(store, chatId, undefined, true);
-  await waitFor(() =>
-    expect(settings()?.receipt?.draft_settings_token).toBe("reconfirmed"),
+  store.dispatch(setChatModel({ chatId: draftId, model: "unexpected/model" }));
+  create.release();
+  await expect(sent).resolves.toBe(true);
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toMatchObject({
+    path: `/v1/chats/${chatId}/commands`,
+    body: {
+      type: "user_message",
+      content: "original",
+      attachments: [textFile],
+    },
+  });
+  expect(posts[1]?.body).not.toHaveProperty("draft_settings_token");
+  const adopted = store.getState();
+  expect(adopted.chat.threads[draftId]).toBeUndefined();
+  expect(adopted.chat.threads[chatId]?.attached_text_files).toEqual([textFile]);
+  expect(adopted.chat.current_thread_id).toBe(chatId);
+  expect(adopted.chat.open_thread_ids).toContain(chatId);
+  expect(adopted.workspace.tabs).toContain(`chat:${chatId}`);
+  expect(adopted.workspace.tabs).not.toContain(`chat:${draftId}`);
+  expect(adopted.chat.threads[chatId]?.settings_baseline).toBeUndefined();
+  expect(adopted.chat.threads[chatId]?.fresh_settings_revision).toBe(revision);
+  store.dispatch(
+    observeChatSettingsHeader({
+      chatId,
+      revision,
+      thread: {
+        id: chatId,
+        title: "Seeded chat",
+        is_title_generated: false,
+        context_tokens_cap: null,
+        model: "canonical/model",
+        mode: "agent",
+        tool_use: "agent",
+        include_project_info: true,
+        auto_approve_editing_tools: false,
+        auto_approve_dangerous_commands: false,
+        temperature: 0.5,
+        max_tokens: 4096,
+      },
+    }),
   );
   expect(
-    posts.filter((post) => post.type === "resolve_draft_settings").at(-1),
-  ).toMatchObject({ draft_settings_token: "baseline" });
-  late.release();
-  await expect(
-    submitChatMessage(store, { chatId, content: "stale" }),
-  ).rejects.toThrow("Settings no longer valid");
-  expect(settings()?.receipt).toBeUndefined();
-  expect(settings()?.error?.code).toBe("draft_settings_stale");
-  await expect(
-    submitChatMessage(store, { chatId, content: "do not replay" }),
-  ).resolves.toBe(false);
-  expect(posts.filter((post) => post.type === "user_message")).toHaveLength(1);
+    store.getState().chat.threads[chatId]?.fresh_settings_revision,
+  ).toBeUndefined();
+  expect(store.getState().chat.threads[chatId]).toMatchObject({
+    settings_baseline: "complete",
+    settings_revision: revision,
+    thread: {
+      model: "canonical/model",
+      mode: "agent",
+      temperature: 0.5,
+      max_tokens: 4096,
+    },
+  });
+});
+
+test("a connection transition ignores a pending create receipt and never sends or retries the local draft", async () => {
+  const store = setup();
+  const create = gate();
+  const paths: string[] = [];
+  server.use(
+    http.post("*/v1/chats", async ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      const body = (await request.json()) as Record<string, unknown>;
+      await create.ready;
+      return creationReceipt(body);
+    }),
+    http.post("*/v1/chats/:id/commands", ({ request }) => {
+      paths.push(new URL(request.url).pathname);
+      return new HttpResponse(null, { status: 400 });
+    }),
+  );
+  store.dispatch(newOrdinaryChat({ model: "chosen/model" }));
+  const draftId = store.getState().chat.current_thread_id;
+  store.dispatch(addThreadTextFile({ id: draftId, file: textFile }));
+  const input = { chatId: draftId, content: "keep my message" };
+  const sent = submitChatMessage(store, input);
+  await waitFor(() => expect(paths).toEqual(["/v1/chats"]));
+  store.dispatch(setBackendStatus({ status: "offline" }));
+  store.dispatch(setBackendStatus({ status: "online" }));
+  create.release();
+  await expect(sent).resolves.toBe(false);
+  await expect(submitChatMessage(store, input)).resolves.toBe(false);
+  expect(paths).toEqual(["/v1/chats"]);
+  expect(store.getState().chat.threads[chatId]).toBeUndefined();
+  expect(store.getState().chat.threads[draftId]).toMatchObject({
+    attached_text_files: [textFile],
+    draft_settings: { unknown: true, seed: { model: "chosen/model" } },
+  });
+});
+
+test("an explicit pre-publication 503 keeps local intent and permits only a user-initiated retry", async () => {
+  const store = setup();
+  const requests: unknown[] = [];
+  server.use(
+    http.post("*/v1/chats", async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      requests.push(body);
+      if (requests.length === 1)
+        return HttpResponse.json(
+          {
+            code: "chat_settings_not_ready",
+            error: "Chat settings are not ready.",
+          },
+          { status: 503 },
+        );
+      return creationReceipt(body);
+    }),
+    http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
+      const body = (await request.json()) as Record<string, unknown>;
+      requests.push(body);
+      return HttpResponse.json(
+        { status: "queued", client_request_id: body.client_request_id },
+        { status: 202 },
+      );
+    }),
+  );
+  store.dispatch(newOrdinaryChat({ model: "chosen/model" }));
+  const draftId = store.getState().chat.current_thread_id;
+  const input = { chatId: draftId, content: "try again" };
+  await expect(submitChatMessage(store, input)).resolves.toBe(false);
+  expect(requests).toHaveLength(1);
+  expect(store.getState().chat.threads[draftId]?.draft_settings).toMatchObject({
+    unknown: false,
+    error: { code: "chat_settings_not_ready" },
+  });
+  await expect(submitChatMessage(store, input)).resolves.toBe(true);
+  expect(requests).toHaveLength(3);
+  expect(requests[1]).toMatchObject({ seed: { model: "chosen/model" } });
+  expect(requests[2]).toMatchObject({
+    type: "user_message",
+    content: input.content,
+  });
 });

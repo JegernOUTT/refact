@@ -1,4 +1,5 @@
 import { createSelector, createSlice, PayloadAction } from "@reduxjs/toolkit";
+import { adoptFreshChat } from "../Chat/Thread/draftSettings";
 import {
   closeLeaf,
   collectLeafIds,
@@ -2758,6 +2759,48 @@ export const workspaceSlice = createSlice({
     },
   },
   extraReducers: (builder) => {
+    builder.addCase(
+      adoptFreshChat,
+      (state, { payload: { draftId, chatId } }) => {
+        const oldKey: SurfaceKey = `chat:${draftId}`;
+        const newKey: SurfaceKey = `chat:${chatId}`;
+        const rekey = (node: PaneNode): PaneNode =>
+          node.kind === "split"
+            ? { ...node, children: node.children.map(rekey) }
+            : {
+                ...node,
+                tabIds: node.tabIds.map((id) => (id === oldKey ? newKey : id)),
+                activeTabId:
+                  node.activeTabId === oldKey ? newKey : node.activeTabId,
+              };
+        state.tabs = state.tabs.map((id) => (id === oldKey ? newKey : id));
+        if (state.activeTabId === oldKey) state.activeTabId = newKey;
+        for (const [key, group] of Object.entries(state.groups)) {
+          if (!group || !collectTabIds(group.root).includes(oldKey)) continue;
+          if (key === oldKey) Reflect.deleteProperty(state.groups, oldKey);
+          state.groups[key === oldKey ? newKey : key] = {
+            ...group,
+            root: rekey(group.root),
+          };
+        }
+        if (state.contextChatByTab) {
+          const context = state.contextChatByTab;
+          for (const [key, id] of Object.entries(context)) {
+            if (key === oldKey) Reflect.deleteProperty(context, oldKey);
+            context[key === oldKey ? newKey : key] =
+              id === draftId ? chatId : id;
+          }
+        }
+        if (state.liveEditsByChat?.[draftId] !== undefined) {
+          state.liveEditsByChat[chatId] = state.liveEditsByChat[draftId];
+          Reflect.deleteProperty(state.liveEditsByChat, draftId);
+        }
+        if (state.browserLeafByChat?.[draftId] !== undefined) {
+          state.browserLeafByChat[chatId] = state.browserLeafByChat[draftId];
+          Reflect.deleteProperty(state.browserLeafByChat, draftId);
+        }
+      },
+    );
     builder.addMatcher(
       (action: { type: string }) => action.type.startsWith("workspace/"),
       rememberFocusedBrowserLeaves,

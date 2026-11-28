@@ -574,7 +574,9 @@ pub async fn get_project_registry(gcx: Arc<GlobalContext>) -> Option<ProjectRegi
         .ok()
 }
 
-pub(crate) async fn load_unscoped_modes(gcx: &Arc<GlobalContext>) -> std::io::Result<ProjectRegistry> {
+pub(crate) async fn load_unscoped_modes(
+    gcx: &Arc<GlobalContext>,
+) -> std::io::Result<(ProjectRegistry, Option<PathBuf>)> {
     let project_root = get_project_dirs(gcx.clone()).await.into_iter().next();
     let config_dir = gcx.config_dir.clone();
     tokio::task::spawn_blocking(move || {
@@ -596,7 +598,7 @@ pub(crate) async fn load_unscoped_modes(gcx: &Arc<GlobalContext>) -> std::io::Re
             }
             registry
         };
-        let local = match project_root {
+        let local = match project_root.as_ref() {
             Some(root) => match read_config_yaml_dir(&root.join(".refact"), "modes", |_| true) {
                 Ok(files) => parse(files, true),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectRegistry::default(),
@@ -604,7 +606,7 @@ pub(crate) async fn load_unscoped_modes(gcx: &Arc<GlobalContext>) -> std::io::Re
             },
             None => ProjectRegistry::default(),
         };
-        Ok(merge_registries(parse(global, false), local))
+        Ok((merge_registries(parse(global, false), local), project_root))
     }).await.map_err(std::io::Error::other)?
 }
 

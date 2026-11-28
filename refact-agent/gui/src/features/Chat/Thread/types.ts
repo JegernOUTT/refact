@@ -251,6 +251,10 @@ export type SubmissionReceipt = {
 export type ChatThreadRuntime = {
   locally_created?: boolean;
   draft_settings?: import("./draftSettings").DraftSettingsState;
+  client_draft_id?: string;
+  fresh_settings_revision?: string;
+  fresh_send_pending?: boolean;
+  fresh_send_unknown?: boolean;
   submission_receipts?: Record<string, SubmissionReceipt>;
   submission_sequence?: number;
   submission_incarnation?: string;

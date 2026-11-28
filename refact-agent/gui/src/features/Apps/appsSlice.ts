@@ -1,3 +1,4 @@
+import { adoptFreshChat } from "../Chat/Thread/draftSettings";
 import {
   createAction,
   createSlice,
@@ -114,6 +115,16 @@ export const appsSlice = createSlice({
     appContextsCleared(state, action: PayloadAction<string>) {
       state.stagedByChat[action.payload] = undefined;
     },
+  },
+  extraReducers: (builder) => {
+    builder.addCase(
+      adoptFreshChat,
+      (state, { payload: { draftId, chatId } }) => {
+        const staged = state.stagedByChat[draftId];
+        if (staged) state.stagedByChat[chatId] = staged;
+        state.stagedByChat[draftId] = undefined;
+      },
+    );
   },
 });
 export const {

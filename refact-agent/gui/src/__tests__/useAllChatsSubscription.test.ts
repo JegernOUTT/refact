@@ -17,6 +17,8 @@ import { selectAgentRosterSource } from "../features/AgentsPanel/agentsPanelSlic
 import {
   createChatWithId,
   newChatAction,
+  newOrdinaryChat,
+  setChatModel,
   openChatForSubscription,
   requestSseRefresh,
   restoreChat,
@@ -617,6 +619,83 @@ describe("chat.thread adapter", () => {
       ).not.toContainEqual(busKey(draft));
       expect(f.runtime(draft)?.snapshot_received).toBe(false);
     } finally {
+      f.close();
+    }
+  });
+
+  it("keeps all draft topics and commands off the wire until first Send adopts the canonical id", async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(ReduxProvider, { store: f.store }, children);
+    const receipts = renderHook(() => useSubmissionReceiptSubscriptions(), {
+      wrapper,
+    });
+    const canonicalId = "b72af69a-5064-4864-b75e-aead53b18ce8";
+    const revision = "12345678123442348223123456789abc.0000000000000001";
+    const postUrls: string[] = [];
+    const original = f.bus.fetchMock.getMockImplementation();
+    f.bus.fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/chats") || url.endsWith("/commands")) {
+        postUrls.push(url);
+        const body = JSON.parse(String(init?.body)) as {
+          client_request_id: string;
+          type?: string;
+        };
+        return Promise.resolve(
+          url.endsWith("/v1/chats")
+            ? Response.json({
+                status: "created",
+                chat_id: canonicalId,
+                settings_revision: revision,
+                client_request_id: body.client_request_id,
+              })
+            : Response.json(
+                { status: "queued", client_request_id: body.client_request_id },
+                { status: 202 },
+              ),
+        );
+      }
+      if (!original) throw new Error("Missing mock fetch");
+      return original(input, init);
+    });
+    try {
+      await f.settle();
+      syncAct(() => f.store.dispatch(newOrdinaryChat()));
+      const draftId = f.store.getState().chat.current_thread_id;
+      syncAct(() => {
+        f.store.dispatch(registerVisibleChatMount({ chatId: draftId }));
+        f.store.dispatch(
+          setChatModel({ chatId: draftId, model: "chosen/model" }),
+        );
+        f.store.dispatch(
+          requestBusTopicReset({ topic: "chat.skills", chat_id: draftId }),
+        );
+      });
+      await f.settle();
+      expect(postUrls).toEqual([]);
+      expect(JSON.stringify(f.bus.controls)).not.toContain(draftId);
+      await asyncAct(async () => {
+        await expect(
+          submitChatMessage(f.store, { chatId: draftId, content: "hello" }),
+        ).resolves.toBe(true);
+      });
+      syncAct(() => {
+        f.store.dispatch(unregisterVisibleChatMount({ chatId: draftId }));
+        f.store.dispatch(registerVisibleChatMount({ chatId: canonicalId }));
+      });
+      await f.settle();
+      expect(postUrls.map((url) => new URL(url).pathname)).toEqual([
+        "/v1/chats",
+        `/v1/chats/${canonicalId}/commands`,
+      ]);
+      expect(JSON.stringify(f.bus.controls)).not.toContain(draftId);
+      expect(
+        f.bus.controls.flatMap(({ replace }) => replace ?? []),
+      ).toContainEqual(busKey(canonicalId));
+    } finally {
+      receipts.unmount();
       f.close();
     }
   });

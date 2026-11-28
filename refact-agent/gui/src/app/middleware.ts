@@ -80,9 +80,9 @@ import {
   stopEventBus,
 } from "../services/refact/eventBus/store";
 import {
-  clearDraftSettingsAuthority,
-  draftConnectionUsable,
-  requestDraftSettings,
+  adoptFreshChat,
+  invalidateDraftCreation,
+  isLocalDraftChatId,
 } from "../features/Chat/Thread/draftSettings";
 import { toolsApi } from "../services/refact/tools";
 import { commandsApi, isDetailMessage } from "../services/refact/commands";
@@ -364,10 +364,15 @@ function hasConfiguredEngineEndpoint(state: RootState): boolean {
 
 function persistOpenChatTabs(state: RootState): void {
   syncProjectStorageNamespace(state);
+  const openThreadIds = state.chat.open_thread_ids.filter(
+    (id) => !isLocalDraftChatId(id),
+  );
   savePersistedChatTabs({
-    openThreadIds: state.chat.open_thread_ids,
-    currentThreadId: state.chat.current_thread_id,
-    tabs: state.chat.open_thread_ids.map((id) => {
+    openThreadIds,
+    currentThreadId: isLocalDraftChatId(state.chat.current_thread_id)
+      ? openThreadIds.at(-1) ?? ""
+      : state.chat.current_thread_id,
+    tabs: openThreadIds.map((id) => {
       const runtime = state.chat.threads[id];
       const historyItem = state.history.chats[id] as
         | (typeof state.history.chats)[string]
@@ -509,6 +514,7 @@ function closeRemovedWorkspaceChats(
 
 startListening({
   matcher: isAnyOf(
+    adoptFreshChat,
     newChatAction,
     restoreChat,
     newIntegrationChat,
@@ -571,6 +577,7 @@ startListening({
     clearWorkspaceChatState,
     hydrateWorkspace,
     reconcileWorkspace,
+    adoptFreshChat,
     newChatAction,
     restoreChat,
     newIntegrationChat,
@@ -986,10 +993,7 @@ startListening({
     );
     listenerApi.dispatch(clearError());
 
-    if (_action.payload?.ordinaryDraft) {
-      requestDraftSettings(listenerApi, chatId);
-      return;
-    }
+    if (_action.payload?.ordinaryDraft) return;
     const mode = _action.payload?.mode;
     if (!mode || !hasConfiguredEngineEndpoint(state) || !chatId) return;
     void seedExplicitNewChat(listenerApi, chatId, { mode }).catch(
@@ -1709,7 +1713,12 @@ startListening({
   effect: (action, listenerApi) => {
     if (!isValidatedSettingsAction(action)) return;
     const { chatId, value } = action.payload;
-    if (!hasConfiguredEngineEndpoint(listenerApi.getState()) || !chatId) return;
+    if (
+      !chatId ||
+      (!listenerApi.getState().chat.threads[chatId]?.draft_settings &&
+        !hasConfiguredEngineEndpoint(listenerApi.getState()))
+    )
+      return;
     const field = setAutoCompressionCap.match(action)
       ? "auto_compression_cap"
       : setAutoApproveEditingTools.match(action)
@@ -1761,36 +1770,8 @@ startListening({
         now.eventBus.identity?.instance_id) ||
     eventBusSlice.actions.bindingReset.match(action) ||
     stopEventBus.match(action),
-  effect: (action, api) => {
-    const before = api.getOriginalState();
-    const now = api.getState();
-    api.dispatch(
-      clearDraftSettingsAuthority({
-        keepReceipt:
-          sameSettingsConnection(before, now) &&
-          before.eventBus.identity?.instance_id ===
-            now.eventBus.identity?.instance_id &&
-          !eventBusSlice.actions.bindingReset.match(action),
-      }),
-    );
-  },
-});
-
-startListening({
-  predicate: (action, now, before) =>
-    (!draftConnectionUsable(before) && draftConnectionUsable(now)) ||
-    capsModelSnapshotReceived.match(action),
-  effect: (action, api) => {
-    for (const [chatId, rt] of Object.entries(api.getState().chat.threads)) {
-      const draft = rt?.draft_settings;
-      if (!draft || Boolean(draft.active) || Boolean(draft.receipt)) continue;
-      if (
-        !draft.error ||
-        (capsModelSnapshotReceived.match(action) &&
-          draft.error.code === "draft_model_discovering")
-      )
-        requestDraftSettings(api, chatId, undefined, true);
-    }
+  effect: (_action, api) => {
+    api.dispatch(invalidateDraftCreation());
   },
 });
 
@@ -1805,14 +1786,18 @@ startListening({
   effect: (action, listenerApi) => {
     if (!isModelModeAction(action)) return;
     const state = listenerApi.getState();
-    if (!hasConfiguredEngineEndpoint(state)) return;
     const current = state.chat.current_thread_id;
     const chatId =
       typeof action.payload === "string"
         ? current
         : action.payload.chatId ?? current;
     const rt = state.chat.threads[chatId];
-    if (!chatId || !rt) return;
+    if (
+      !chatId ||
+      !rt ||
+      (!rt.draft_settings && !hasConfiguredEngineEndpoint(state))
+    )
+      return;
     if (setChatModel.match(action)) {
       stageOrdinarySettings(listenerApi, chatId, {
         model: action.payload.model,

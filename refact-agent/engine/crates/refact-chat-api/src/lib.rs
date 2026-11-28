@@ -50,7 +50,8 @@ pub use app_workspace::{
 pub use notification_event::{NotificationEvent, NotificationQuestion};
 pub use seal::SealReason;
 pub use send::{
-    OpenChatRequest, PersistenceState, PreparationStage, ResolveDraftSettingsRequest, SendEvent, SendEventTopic, SendRequest,
+    CreateChatRequest, CreateChatResponse, CreateChatStatus, OpenChatRequest, PersistenceState,
+    PreparationStage, ResolveDraftSettingsRequest, SendEvent, SendEventTopic, SendRequest,
     SetParamsVersionedRequest, SettingsMutationRequest, SettingsMutationStatus, StopDisposition,
     StopDurability, SubmissionProjection, SubmissionState, TypedCommand,
 };

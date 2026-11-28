@@ -48,10 +48,11 @@ export function useCapsForToolUse() {
     () => (caps.data ? enabledChatModels(caps.data) : []),
     [caps.data],
   );
-  const resolution = draft
-    ? { model: draft.receipt?.settings.model ?? "" }
-    : isNewChat && caps.data
-      ? resolveNewChatModel(caps.data, selectedModel, usableModels)
+  const resolution =
+    isNewChat && caps.data
+      ? draft?.seed.model
+        ? { model: draft.seed.model }
+        : resolveNewChatModel(caps.data, selectedModel, usableModels)
       : { model: selectedModel || defaultCap };
   const currentModel = resolution.model;
   const providerSeparator = currentModel.indexOf("/");

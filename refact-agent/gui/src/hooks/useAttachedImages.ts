@@ -228,14 +228,10 @@ export function useAttachedImages() {
     dispatch(resetThreadTextFiles({ id: chatId }));
   }, [dispatch, chatId]);
 
-  const draftModelUnconfirmed = Boolean(
-    draft &&
-      !draft.admitted &&
-      (!draft.receipt ||
-        Boolean(draft.unknown) ||
-        Boolean(draft.needsReview) ||
-        Boolean(draft.denied)),
+  const freshSendPending = useAppSelector(
+    (state) => state.chat.threads[chatId]?.fresh_send_pending,
   );
+  const draftModelUnconfirmed = Boolean(Boolean(draft) || freshSendPending);
 
   useEffect(() => {
     // Only reset once caps have resolved: while they load the multimodality

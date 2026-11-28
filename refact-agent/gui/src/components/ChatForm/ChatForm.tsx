@@ -69,12 +69,8 @@ import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
-import {
-  canRetryDraftSend,
-  draftConnectionUsable,
-  requestDraftSettings,
-} from "../../features/Chat/Thread/draftSettings";
-import { retryDraftSend } from "../../features/Chat/Thread/actions";
+import { retryFreshSend } from "../../features/Chat/Thread/actions";
+import { draftConnectionUsable } from "../../features/Chat/Thread/draftSettings";
 import {
   clearError,
   getRouteErrorMessage,
@@ -210,20 +206,18 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   });
   const caps = useCapsForToolUse();
   const { isMultimodalitySupportedForCurrentModel, draft } = caps;
-  const hasDraftAuthority = useAppSelector(draftConnectionUsable);
-  const retryAvailable = useAppSelector((state) =>
-    canRetryDraftSend(state, chatId),
+  const hasDraftConnection = useAppSelector(draftConnectionUsable);
+  const freshSendPending = useAppSelector(
+    (state) => state.chat.threads[chatId]?.fresh_send_pending,
+  );
+  const freshSendUnknown = useAppSelector(
+    (state) => state.chat.threads[chatId]?.fresh_send_unknown,
   );
   const draftSendBlocked = Boolean(
-    draft &&
-      (Boolean(draft.sending) ||
-        (!draft.admitted &&
-          (!hasDraftAuthority ||
-            !draft.receipt ||
-            Boolean(draft.active) ||
-            Boolean(draft.error) ||
-            Boolean(draft.unknown) ||
-            draft.needsReview))),
+    Boolean(freshSendUnknown) ||
+      Boolean(freshSendPending) ||
+      (draft &&
+        (!hasDraftConnection || Boolean(draft.creating) || draft.unknown)),
   );
   const config = useConfig();
   const host = useAppSelector(selectHost);
@@ -534,15 +528,12 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       const currentDraft = selectRuntimeById(currentState, chatId)
         ?.draft_settings;
       if (
-        currentDraft &&
-        (Boolean(currentDraft.sending) ||
-          (!currentDraft.admitted &&
-            (!draftConnectionUsable(currentState) ||
-              !currentDraft.receipt ||
-              Boolean(currentDraft.active) ||
-              Boolean(currentDraft.error) ||
-              Boolean(currentDraft.unknown) ||
-              currentDraft.needsReview)))
+        Boolean(currentState.chat.threads[chatId]?.fresh_send_pending) ||
+        Boolean(currentState.chat.threads[chatId]?.fresh_send_unknown) ||
+        (currentDraft &&
+          (!draftConnectionUsable(currentState) ||
+            Boolean(currentDraft.creating) ||
+            currentDraft.unknown))
       )
         return;
       const trimmedValue = stripUnfilledPlaceholders(
@@ -552,12 +543,11 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       const hasImages = attachedImages.length > 0;
       if (
         currentDraft &&
-        !currentDraft.admitted &&
         hasImages &&
         !isMultimodalitySupportedForCurrentModel
       ) {
         setError(
-          "The confirmed model cannot send images. Remove the images or choose a model that supports them.",
+          "The selected model cannot send images. Remove the images or choose a model that supports them.",
         );
         return;
       }
@@ -601,13 +591,15 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           appContextPlan.included,
           () => onSubmit(valueIncludingChecks, sendPolicy),
         );
-        if (currentDraft && !currentDraft.admitted) {
+        if (currentDraft) {
           void Promise.resolve(result).then(
             (accepted) => {
               const now = latestComposer.current;
               if (
                 accepted === true &&
-                now.chatId === capture.chatId &&
+                (now.chatId === capture.chatId ||
+                  store.getState().chat.threads[now.chatId]?.client_draft_id ===
+                    capture.chatId) &&
                 now.value === capture.value &&
                 now.textFiles === capture.textFiles &&
                 now.checkboxes === capture.checkboxes &&
@@ -1014,70 +1006,32 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           sending.
         </Callout>
       )}
+      {!editingHistory && freshSendUnknown && (
+        <Flex role="status" align="center" gap="2" wrap="wrap" px="3">
+          <Text size="1">
+            The first Send outcome is unknown. Retry the original message
+            without your latest edits.
+          </Text>
+          <RadixButton
+            type="button"
+            size="1"
+            variant="soft"
+            disabled={!hasDraftConnection}
+            onClick={() => void retryFreshSend(store, chatId)}
+          >
+            Retry original Send
+          </RadixButton>
+        </Flex>
+      )}
       {!editingHistory &&
-        draft &&
-        !draft.admitted &&
-        (Boolean(draft.sending) ||
-          Boolean(draft.error) ||
-          !draft.receipt ||
-          draft.active) && (
+        (Boolean(draft?.creating) ||
+          Boolean(draft?.error) ||
+          freshSendPending) && (
           <Flex role="status" align="center" gap="2" wrap="wrap" px="3">
-            {draft.sending ? (
-              <Text size="1">Sending with confirmed settings…</Text>
-            ) : draft.unknown ? (
-              <>
-                <Text size="1">
-                  The first Send outcome is unknown. Your current draft is kept.
-                  {draft.retry
-                    ? " Retry the original message without your latest edits."
-                    : " Check whether the original message arrived before copying your draft into a new chat."}
-                </Text>
-                {draft.retry && (
-                  <RadixButton
-                    size="1"
-                    variant="soft"
-                    type="button"
-                    disabled={!retryAvailable}
-                    onClick={() => {
-                      setIsSendImmediately(false);
-                      void retryDraftSend(store, chatId);
-                    }}
-                  >
-                    Retry original Send
-                  </RadixButton>
-                )}
-                {draft.retry && !retryAvailable && (
-                  <Text size="1">
-                    Waiting for the original engine connection.
-                  </Text>
-                )}
-              </>
-            ) : draft.error ? (
-              <>
-                <Text size="1">{draft.error.detail}</Text>
-                {!draft.denied && (
-                  <RadixButton
-                    size="1"
-                    variant="soft"
-                    type="button"
-                    disabled={!hasDraftAuthority}
-                    onClick={() =>
-                      requestDraftSettings(store, chatId, undefined, true)
-                    }
-                  >
-                    {draft.needsReview
-                      ? "Review draft settings"
-                      : "Retry draft settings"}
-                  </RadixButton>
-                )}
-              </>
-            ) : !draft.receipt || draft.active ? (
-              <Text size="1">
-                {draft.receipt
-                  ? "Confirming settings change…"
-                  : "Resolving chat settings…"}
-              </Text>
-            ) : null}
+            <Text size="1">
+              {draft?.error?.detail ??
+                (draft?.creating ? "Creating chat…" : "Sending first message…")}
+            </Text>
           </Flex>
         )}
       {contextRebuildRequired && (

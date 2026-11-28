@@ -950,6 +950,53 @@ fn command_kind(body: &[u8]) -> Option<String> {
         .map(|kind| kind.kind)
 }
 
+pub async fn handle_v1_create_chat(
+    State(app): State<AppState>,
+    body_bytes: Bytes,
+) -> Response<Body> {
+    use refact_chat_api::{CreateChatRequest, CreateChatResponse, CreateChatStatus};
+    use super::session_runtime::{FreshChatError, create_fresh_ordinary_chat};
+    use super::versioned_settings::OrdinaryPatch;
+
+    if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+        return engine_stopping_response();
+    }
+    let request = match serde_json::from_slice::<CreateChatRequest>(&body_bytes) {
+        Ok(request) => request,
+        Err(_) => return command_error_response(
+            StatusCode::BAD_REQUEST, "invalid_command", "Invalid create chat request".into(),
+        ),
+    };
+    if let Err(error) = validate_request_id(&request.client_request_id) {
+        return command_error_response(StatusCode::BAD_REQUEST, "invalid_command", error);
+    }
+    if request.title.as_ref().is_some_and(|title| title.len() > 1024 || title.contains('\0')) {
+        return command_error_response(StatusCode::BAD_REQUEST, "invalid_title", "Invalid chat title".into());
+    }
+    let seed = match request.seed.as_ref().map(OrdinaryPatch::normalize).transpose() {
+        Ok(seed) => seed,
+        Err(error) => {
+            let (status, code, message) = super::draft_settings::DraftError::Patch(error).wire();
+            return command_error_response(status, code, message);
+        }
+    };
+    match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title).await {
+        Ok((chat_id, settings_revision)) => json_command_response(StatusCode::OK, serde_json::json!(CreateChatResponse {
+            status: CreateChatStatus::Created, chat_id, settings_revision, client_request_id: request.client_request_id,
+        })),
+        Err(FreshChatError::NotReady) => command_error_response(
+            StatusCode::SERVICE_UNAVAILABLE, "chat_settings_not_ready", "Published chat settings are not ready yet.".into(),
+        ),
+        Err(FreshChatError::Closing) => command_error_response(
+            StatusCode::SERVICE_UNAVAILABLE, "chat_storage_closing", "Chat storage is closing.".into(),
+        ),
+        Err(FreshChatError::Invalid(error)) => {
+            let (status, code, message) = error.wire();
+            command_error_response(status, code, message)
+        }
+    }
+}
+
 pub async fn handle_v1_chat_command(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,

@@ -484,6 +484,19 @@ pub struct SessionStore(
 );
 
 impl SessionStore {
+    pub(super) async fn fresh_entries(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<String, Arc<AMutex<ChatSession>>>> {
+        self.0.write().await
+    }
+
+    pub(super) fn publish_fresh_entry(&self, session: &mut ChatSession) {
+        session.work_catalog_publisher = Arc::downgrade(&self.1);
+        self.1.activity.publish(session);
+        self.1.record_source_root(&session.chat_id, crate::coordination::scope::session_source_root(session));
+        self.1.publish(&session.chat_id);
+    }
+
     pub fn try_read(
         &self,
     ) -> Result<

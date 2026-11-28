@@ -280,26 +280,37 @@ export function useChatActions(explicitChatId?: string) {
         const stateAfterSend = store.getState();
         if (!current || !sameSettingsConnection(stateAtSend, stateAfterSend))
           return;
+        const sentChatId = stateAfterSend.chat.threads[chatId]
+          ? chatId
+          : Object.values(stateAfterSend.chat.threads).find(
+              (rt) => rt?.client_draft_id === chatId,
+            )?.thread.id;
+        if (!sentChatId) return;
         const consumedIds = sentAppContextIds(
-          selectStagedAppContextsById(stateAfterSend, chatId),
+          selectStagedAppContextsById(stateAfterSend, sentChatId),
           frozenAppContexts,
         );
         if (consumedIds.length)
-          dispatch(appContextsConsumed({ chatId, ids: consumedIds }));
+          dispatch(
+            appContextsConsumed({ chatId: sentChatId, ids: consumedIds }),
+          );
         if (
-          selectManualPreviewItemsById(stateAfterSend, chatId) ===
+          selectManualPreviewItemsById(stateAfterSend, sentChatId) ===
             manualPreviewItems &&
-          selectManualPreviewRanById(stateAfterSend, chatId) ===
+          selectManualPreviewRanById(stateAfterSend, sentChatId) ===
             manualPreviewRan
         ) {
-          dispatch(clearManualPreviewItems({ chatId }));
+          dispatch(clearManualPreviewItems({ chatId: sentChatId }));
         }
-        if (selectThreadImagesById(stateAfterSend, chatId) === attachedImages)
-          dispatch(resetThreadImages({ id: chatId }));
         if (
-          selectSendImmediatelyById(stateAfterSend, chatId) === sendImmediately
+          selectThreadImagesById(stateAfterSend, sentChatId) === attachedImages
         )
-          dispatch(setSendImmediately({ chatId, value: false }));
+          dispatch(resetThreadImages({ id: sentChatId }));
+        if (
+          selectSendImmediatelyById(stateAfterSend, sentChatId) ===
+          sendImmediately
+        )
+          dispatch(setSendImmediately({ chatId: sentChatId, value: false }));
         return true;
       } finally {
         releaseAppContexts();

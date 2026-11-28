@@ -215,10 +215,25 @@ function LeafView({
   const surfaceKey =
     leaf.activeTabId ?? (leaf.tabIds.length > 0 ? leaf.tabIds[0] : null);
 
-  const visited = useRef(new Set<SurfaceKey>());
-  if (surfaceKey) visited.current.add(surfaceKey);
+  const draftKeys = useAppSelector((state) =>
+    leaf.tabIds
+      .map((key) =>
+        key.startsWith("chat:")
+          ? state.chat.threads[key.slice(5)]?.client_draft_id
+          : undefined,
+      )
+      .join("|"),
+  );
+  const stableKeys = new Map(
+    leaf.tabIds.map((key, index) => {
+      const draftId = draftKeys.split("|")[index];
+      return [key, draftId ? `chat:${draftId}` : key];
+    }),
+  );
+  const visited = useRef(new Set<string>());
+  if (surfaceKey) visited.current.add(stableKeys.get(surfaceKey) ?? surfaceKey);
   for (const key of visited.current) {
-    if (!leaf.tabIds.includes(key)) visited.current.delete(key);
+    if (![...stableKeys.values()].includes(key)) visited.current.delete(key);
   }
 
   const handleFocusPane = useCallback(() => {
@@ -460,14 +475,14 @@ function LeafView({
         ) : null}
         {leaf.tabIds.map((key) => (
           <div
-            key={key}
+            key={stableKeys.get(key) ?? key}
             className={styles.paneBody}
             hidden={key !== surfaceKey}
             role="tabpanel"
             id={panePanelId(leaf.id, key)}
             aria-label={resolveDisplay(key).title}
           >
-            {visited.current.has(key) ? (
+            {visited.current.has(stableKeys.get(key) ?? key) ? (
               <PaneSurfaceActivityProvider
                 active={key === surfaceKey}
                 focused={focused && key === surfaceKey}

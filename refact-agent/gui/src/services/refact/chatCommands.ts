@@ -53,6 +53,13 @@ export type OrdinarySettingsPatch = {
   max_tokens?: number | null;
 };
 
+export type FreshChatReceipt = {
+  status: "created";
+  chat_id: string;
+  settings_revision: string;
+  client_request_id: string;
+};
+
 export type SettingsMutation = {
   expected_revision: string;
   mutation_id: string;
@@ -475,6 +482,54 @@ async function sendRawChatCommand(
     signal,
   );
   return clientRequestId;
+}
+
+export async function createFreshChat(
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  clientRequestId: string,
+  input: { seed?: OrdinarySettingsPatch; title?: string },
+): Promise<FreshChatReceipt> {
+  const response = await fetch(
+    buildApiUrl(normalizeConnection(connection), "/v1/chats"),
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify({ client_request_id: clientRequestId, ...input }),
+    },
+  );
+  if (!response.ok) {
+    const body = await response.text();
+    throw new ChatCommandHttpError(
+      response.status,
+      `Could not create chat: ${response.status} ${response.statusText}`,
+      body,
+    );
+  }
+  const receipt: unknown = await response.json();
+  if (
+    typeof receipt !== "object" ||
+    !receipt ||
+    !("status" in receipt) ||
+    receipt.status !== "created" ||
+    !("chat_id" in receipt) ||
+    typeof receipt.chat_id !== "string" ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(receipt.chat_id) ||
+    !("settings_revision" in receipt) ||
+    !isSettingsRevision(receipt.settings_revision) ||
+    !("client_request_id" in receipt) ||
+    receipt.client_request_id !== clientRequestId
+  )
+    throw new Error("The engine did not confirm the new chat identity.");
+  return {
+    status: "created",
+    chat_id: receipt.chat_id,
+    settings_revision: receipt.settings_revision,
+    client_request_id: clientRequestId,
+  };
 }
 
 export function isSettingsRevision(value: unknown): value is string {

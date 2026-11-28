@@ -1,6 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
-import { cleanup, waitFor } from "@testing-library/react";
+import { act, cleanup, waitFor } from "@testing-library/react";
+import { newChatAction } from "../features/Chat/Thread/actions";
+import { selectCurrentRuntime } from "../features/Chat/Thread/selectors";
 import { setFileInfo } from "../features/Chat/activeFile";
 import { setSelectedSnippet } from "../features/Chat/selectedSnippet";
 import { useEventBusForApp } from "../hooks/useEventBusForApp";
@@ -30,6 +32,18 @@ function HookHarness() {
     </button>
   );
 }
+
+it("opens an IDE ordinary chat with a supplied model as a local draft", () => {
+  const { store } = render(<EventBusHarness />, {
+    preloadedState: CONFIG_STATE,
+  });
+  act(() => {
+    postMessage(newChatAction({ mode: "ask", model: "local/model" }));
+  });
+  const runtime = selectCurrentRuntime(store.getState());
+  expect(runtime?.draft_settings).toBeDefined();
+  expect(runtime?.thread.model).toBe("local/model");
+});
 
 describe("usePostUserAction", () => {
   it("usePostUserAction_called_on_setFileInfo", async () => {

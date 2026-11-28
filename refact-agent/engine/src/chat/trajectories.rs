@@ -6056,7 +6056,7 @@ async fn persist_trajectory_snapshot(
 }
 
 pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) -> Result<(), String> {
-    use super::persistence::{SourceKey, SourceKind, SnapshotView};
+    use super::persistence::{SourceKey, SourceKind};
     if session_arc.lock().await.persistence_source.is_some() {
         return Ok(());
     }
@@ -6092,13 +6092,44 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
     if session.closed || session.persistence_binding != open_binding || session.persistence_source.is_some() {
         return Ok(());
     }
+    register_live_writer(app, &mut session, weak, key, relative, path, pin, existing_metadata)
+}
+
+pub(super) fn bind_fresh_writer(
+    app: &AppState,
+    session: &mut ChatSession,
+    owner: std::sync::Weak<AMutex<ChatSession>>,
+    storage_root: &Path,
+    has_workspace: bool,
+) -> Result<(), String> {
+    use super::persistence::{SourceKey, SourceKind};
+    let chat_id = session.chat_id.clone();
+    let mut relative = if has_workspace { PathBuf::from(".refact") } else { PathBuf::new() };
+    relative.extend(["trajectories", &chat_id, &format!("{chat_id}.json")]);
+    let path = storage_root.join(&relative);
+    let key = SourceKey { root: storage_root.to_path_buf(), kind: SourceKind::Normal, chat_id };
+    register_live_writer(app, session, owner, key, relative, path, None, None)
+}
+
+fn register_live_writer(
+    app: &AppState,
+    session: &mut ChatSession,
+    weak: std::sync::Weak<AMutex<ChatSession>>,
+    key: super::persistence::SourceKey,
+    relative: PathBuf,
+    path: PathBuf,
+    pin: super::persistence::FilePin,
+    existing_metadata: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+) -> Result<(), String> {
+    use super::persistence::SnapshotView;
     if session.persistence_history.len() != session.messages.len() {
         session.refresh_persistence_history();
     }
     let incarnation = uuid::Uuid::new_v4();
     let generation = incarnation.simple().to_string();
+    let capture_owner = weak.clone();
     let source = app.chat.sessions.3.bind(key, incarnation, relative, pin, session.trajectory_version, !session.trajectory_dirty, move || {
-        let weak = weak.clone();
+        let weak = capture_owner.clone();
         let generation = generation.clone();
         let existing_metadata = existing_metadata.clone();
         Box::pin(async move {
@@ -6129,7 +6160,6 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
     let chat_id = session.chat_id.clone();
     session.persistence_binding = Some((path.clone(), pin));
     session.persistence_source = Some(source);
-    let weak = Arc::downgrade(session_arc);
     tokio::spawn(async move {
         use crate::event_bus::{chat_key, hub::Partition};
         use refact_runtime_api::event_bus::Topic;

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +10,13 @@ use tokio::sync::Notify;
 use super::{CapsMetadata, ModesMetadata, Section, SectionUpdate};
 use crate::caps::CodeAssistantCaps;
 use crate::global_context::{CAPS_BACKGROUND_RELOAD, CAPS_RELOAD_BACKOFF, GlobalContext};
+use crate::yaml_configs::customization_types::ProjectRegistry;
+
+pub(crate) struct FreshChatModes {
+    pub(crate) registry: ProjectRegistry,
+    pub(crate) storage_root: PathBuf,
+    pub(crate) has_workspace: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct MetadataRefresh {
@@ -19,6 +27,7 @@ pub(crate) struct MetadataRefresh {
     pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
     provider_files: RefreshSection,
     modes: RefreshSection,
+    fresh_chat_modes: RwLock<Option<(u64, Arc<FreshChatModes>)>>,
     pub(crate) privacy_matches_changed: Notify,
     pub(crate) project_projections: tokio::sync::Notify,
     pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
@@ -68,6 +77,17 @@ impl RefreshSection {
 impl MetadataRefresh {
     pub(crate) fn provider_files_changed(&self) {
         self.provider_files.update();
+    }
+
+    pub(crate) fn fresh_chat_modes(&self) -> Option<(u64, Arc<FreshChatModes>)> {
+        let generation = self.modes.generation.read();
+        self.fresh_chat_modes.read().as_ref()
+            .filter(|(published, _)| published == &*generation)
+            .cloned()
+    }
+
+    pub(crate) fn with_current_modes(&self, generation: u64, f: impl FnOnce()) -> bool {
+        self.modes.with_current(generation, f)
     }
 
     pub(crate) fn request_caps_refresh(&self, max_age_seconds: u64) {
@@ -333,17 +353,42 @@ async fn refresh_local_caps(
 async fn refresh_modes(gcx: &Arc<GlobalContext>) {
     let mut seen = None;
     loop {
-        let section = &gcx.client_state_refresh.modes;
-        let generation = section.next(seen).await;
+        let generation = gcx.client_state_refresh.modes.next(seen).await;
         seen = Some(generation);
-        let metadata = crate::yaml_configs::customization_registry::load_unscoped_modes(gcx)
-            .await
-            .map(|registry| ModesMetadata::from_modes(registry.modes.values()));
-        section.with_current(generation, || match metadata {
-            Ok(metadata) => gcx.client_state.publish(SectionUpdate::Modes(metadata)),
-            Err(_) => gcx.client_state.invalidate(Section::Modes),
-        });
+        publish_modes(gcx, generation).await;
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn publish_current_modes_for_test(gcx: &Arc<GlobalContext>) {
+    publish_modes(gcx, gcx.client_state_refresh.modes.current()).await;
+}
+
+async fn publish_modes(gcx: &Arc<GlobalContext>, generation: u64) {
+    let section = &gcx.client_state_refresh.modes;
+    let loaded = crate::yaml_configs::customization_registry::load_unscoped_modes(gcx).await;
+    let (metadata, authority) = match loaded {
+        Ok((registry, workspace)) => {
+            let metadata = ModesMetadata::from_modes(registry.modes.values());
+            let authority = tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&gcx.config_dir))
+                .await
+                .ok()
+                .map(|storage_root| Arc::new(FreshChatModes {
+                    registry,
+                    storage_root,
+                    has_workspace: workspace.is_some(),
+                }));
+            (Some(metadata), authority)
+        }
+        Err(_) => (None, None),
+    };
+    section.with_current(generation, || {
+        *gcx.client_state_refresh.fresh_chat_modes.write() = authority.map(|modes| (generation, modes));
+        match metadata {
+            Some(metadata) => gcx.client_state.publish(SectionUpdate::Modes(metadata)),
+            None => gcx.client_state.invalidate(Section::Modes),
+        }
+    });
 }
 
 #[cfg(test)]

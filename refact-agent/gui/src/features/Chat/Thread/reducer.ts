@@ -4,9 +4,11 @@ import {
   stopEventBus,
 } from "../../../services/refact/eventBus/store";
 import {
-  clearDraftSettingsAuthority,
-  loseDraftSettingsAuthority,
+  adoptFreshChat,
+  finishFreshChatSend,
+  invalidateDraftCreation,
   replaceDraftSettings,
+  setFreshSendUnknown,
 } from "./draftSettings";
 import { isAppWorkspace } from "../../Apps/appWorkspace";
 import {
@@ -30,7 +32,10 @@ import { v4 as uuidv4 } from "uuid";
 import { getLastThreadParams } from "../../../utils/threadStorage";
 import { MAX_ATTACHED_IMAGES } from "../../../utils/attachmentFiles";
 import { normalizeRecoveryErrorMetadata } from "../../../services/refact/recoveryPresentation";
-import { isSettingsRevision } from "../../../services/refact/chatCommands";
+import {
+  isSettingsRevision,
+  revisionPrecedes,
+} from "../../../services/refact/chatCommands";
 import { parseToolJobReceipt } from "../../../services/refact/toolJobs";
 import type { ReviewReadiness } from "../../../services/refact/chatSubscription";
 import {
@@ -346,6 +351,12 @@ function normalizeReviewReadiness(
   // A completion for an older turn must not clear a newer preparation banner.
   if (previous && previous.turn_nonce !== fields.turn_nonce) return previous;
   return { status: fields.status, turn_nonce: fields.turn_nonce };
+}
+
+function matchesFreshRevision(expected: string, revision?: string) {
+  return Boolean(
+    revision && (expected === revision || revisionPrecedes(expected, revision)),
+  );
 }
 
 function isAuthoritativeSettingsThread(
@@ -847,6 +858,7 @@ const metadataActions = new Set<string>([
   setChatModel.type,
   setSystemPrompt.type,
   newChatAction.type,
+  adoptFreshChat.type,
   createChatWithId.type,
   replaceDraftSettings.type,
   backUpMessages.type,
@@ -1097,13 +1109,20 @@ export const chatReducer = createReducer(initialState, (builder) => {
     if (action.payload?.ordinaryDraft) {
       const draft = createThreadRuntime("agent", null, action.payload.mode);
       draft.locally_created = true;
-      draft.draft_settings = { initialMode: action.payload.mode };
+      draft.draft_settings = {
+        seed: {
+          ...(action.payload.mode ? { mode: action.payload.mode } : {}),
+          ...(action.payload.model ? { model: action.payload.model } : {}),
+        },
+      };
+      if (action.payload.model) draft.thread.model = action.payload.model;
       draft.thread.title = action.payload.title ?? "";
       draft.thread.boost_reasoning = undefined;
       draft.thread.include_project_info = undefined;
       draft.thread.auto_enrichment_enabled = undefined;
       draft.thread.code_mode_enabled = undefined;
-      const id = draft.thread.id;
+      const id = `draft:${draft.thread.id}`;
+      draft.thread.id = id;
       state.threads[id] = draft;
       state.open_thread_ids.push(id);
       state.current_thread_id = id;
@@ -1758,8 +1777,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt.session_state === "waiting_ide";
     if (action.payload.final) {
       rt.subscription_failure = action.payload.error;
-      if (rt.draft_settings)
-        rt.draft_settings = loseDraftSettingsAuthority(rt.draft_settings, true);
     }
     if (!wasBusy) return;
 
@@ -1956,57 +1973,79 @@ export const chatReducer = createReducer(initialState, (builder) => {
     },
   );
 
-  builder.addCase(clearDraftSettingsAuthority, (state, { payload }) => {
+  builder.addCase(invalidateDraftCreation, (state) => {
     for (const rt of Object.values(state.threads)) {
-      const draft = rt?.draft_settings;
-      if (rt && draft && !draft.denied && !draft.admitted)
-        rt.draft_settings = loseDraftSettingsAuthority(
-          draft,
-          false,
-          payload.keepReceipt,
-        );
+      if (rt?.draft_settings?.creating) {
+        rt.draft_settings = {
+          seed: rt.draft_settings.seed,
+          unknown: true,
+          error: {
+            detail:
+              "The engine connection changed during chat creation. Your message was not sent. Copy your draft to a new chat to try again.",
+          },
+        };
+      }
     }
   });
 
   builder.addCase(replaceDraftSettings, (state, { payload }) => {
     const rt = getRuntime(state, payload.chatId);
     if (!rt?.draft_settings) return;
+    const previous = rt.draft_settings.seed;
+    const seed = payload.draft.seed;
     rt.draft_settings = payload.draft;
-    const settings = payload.draft.receipt?.settings;
-    if (!settings) {
-      rt.thread.model = "";
-      rt.thread.mode = payload.draft.initialMode;
-      rt.thread.boost_reasoning = undefined;
-      rt.thread.reasoning_effort = undefined;
-      rt.thread.thinking_budget = undefined;
-      rt.thread.max_tokens = undefined;
-      rt.thread.temperature = undefined;
-      rt.thread.top_p = undefined;
-      rt.thread.frequency_penalty = undefined;
-      rt.thread.include_project_info = undefined;
-      rt.thread.context_tokens_cap = undefined;
-      rt.thread.auto_compression_cap = undefined;
-      rt.thread.parallel_tool_calls = undefined;
-      rt.thread.auto_enrichment_enabled = undefined;
-      rt.thread.code_mode_enabled = undefined;
-      rt.thread.auto_compact_enabled = undefined;
-      return;
-    }
-    Object.assign(rt.thread, {
-      ...settings,
+    Object.assign(rt.thread, seed, {
       tool_use:
-        settings.tool_use && isToolUse(settings.tool_use)
-          ? settings.tool_use
+        seed.tool_use && isToolUse(seed.tool_use)
+          ? seed.tool_use
           : rt.thread.tool_use,
-      reasoning_effort: isReasoningEffort(settings.reasoning_effort)
-        ? settings.reasoning_effort
+      reasoning_effort: isReasoningEffort(seed.reasoning_effort)
+        ? seed.reasoning_effort
         : undefined,
-      context_tokens_cap: settings.context_tokens_cap ?? undefined,
-      auto_compression_cap: settings.auto_compression_cap ?? undefined,
-      parallel_tool_calls: settings.parallel_tool_calls ?? undefined,
-      auto_enrichment_enabled: settings.auto_enrichment_enabled ?? undefined,
-      auto_compact_enabled: settings.auto_compact_enabled ?? undefined,
+      context_tokens_cap: seed.context_tokens_cap ?? undefined,
+      auto_compression_cap: seed.auto_compression_cap ?? undefined,
+      parallel_tool_calls: seed.parallel_tool_calls ?? undefined,
+      auto_enrichment_enabled: seed.auto_enrichment_enabled ?? undefined,
+      auto_compact_enabled: seed.auto_compact_enabled ?? undefined,
     });
+    if (previous.model !== seed.model && seed.max_tokens === undefined)
+      rt.thread.max_tokens = undefined;
+  });
+
+  builder.addCase(adoptFreshChat, (state, { payload }) => {
+    const { draftId, chatId, creationId, revision } = payload;
+    const rt = getRuntime(state, draftId);
+    if (rt?.draft_settings?.creating !== creationId || state.threads[chatId])
+      return;
+    rt.thread.id = chatId;
+    rt.draft_settings = undefined;
+    rt.client_draft_id = draftId;
+    rt.fresh_settings_revision = revision;
+    rt.fresh_send_pending = true;
+    rt.locally_created = false;
+    rt.settings_profile = "versioned";
+    rt.submission_incarnation = revision.split(".")[0];
+    state.threads[chatId] = rt;
+    Reflect.deleteProperty(state.threads, draftId);
+    state.open_thread_ids = state.open_thread_ids.map((id) =>
+      id === draftId ? chatId : id,
+    );
+    if (state.current_thread_id === draftId) state.current_thread_id = chatId;
+  });
+
+  builder.addCase(setFreshSendUnknown, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt?.fresh_settings_revision) return;
+    rt.fresh_send_unknown = payload.unknown;
+    if (payload.retrying) rt.fresh_send_pending = true;
+  });
+
+  builder.addCase(finishFreshChatSend, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt) return;
+    rt.fresh_send_pending = undefined;
+    if (!rt.fresh_send_unknown && rt.settings_baseline === "complete")
+      rt.fresh_settings_revision = undefined;
   });
 
   builder.addCase(beginChatSettingsStream, (state, { payload }) => {
@@ -2039,7 +2078,12 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
   builder.addCase(observeChatSettingsHeader, (state, { payload }) => {
     const rt = getRuntime(state, payload.chatId);
-    if (!rt) return;
+    if (
+      !rt ||
+      (rt.fresh_settings_revision &&
+        !matchesFreshRevision(rt.fresh_settings_revision, payload.revision))
+    )
+      return;
     rt.settings_revision = undefined;
     rt.settings_baseline = undefined;
     if (
@@ -2052,6 +2096,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
     rt.settings_baseline = "complete";
     rt.settings_revision = payload.revision;
     rt.settings_last_observed_revision = payload.revision;
+    if (!rt.fresh_send_pending && !rt.fresh_send_unknown)
+      rt.fresh_settings_revision = undefined;
     reconcileSettingsObservation(rt, true);
     Object.assign(rt.thread, authoritativeSnapshotSettings(payload.thread));
     preserveVisibleOrdinaryIntent(rt);
@@ -2099,6 +2145,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
     const { chat_id, ...event } = action.payload;
 
     const rt = getRuntime(state, chat_id);
+    if (rt?.draft_settings) return;
 
     switch (event.type) {
       case "python_run_update": {
@@ -2184,6 +2231,14 @@ export const chatReducer = createReducer(initialState, (builder) => {
         break;
       case "snapshot": {
         const existingRuntime = rt;
+        if (
+          existingRuntime?.fresh_settings_revision &&
+          !matchesFreshRevision(
+            existingRuntime.fresh_settings_revision,
+            event.settings_revision,
+          )
+        )
+          return;
         const existing = existingRuntime?.thread;
         let snapshotMessages = event.messages.map(normalizeMessage);
         const priorHistory = existingRuntime?.history;
@@ -2385,6 +2440,15 @@ export const chatReducer = createReducer(initialState, (builder) => {
           thread,
           engine_instance_id:
             event.engine_instance_id ?? existingRuntime?.engine_instance_id,
+          client_draft_id: existingRuntime?.client_draft_id,
+          fresh_send_pending: existingRuntime?.fresh_send_pending,
+          fresh_send_unknown: existingRuntime?.fresh_send_unknown,
+          fresh_settings_revision:
+            trustedVersionedSettings &&
+            !existingRuntime?.fresh_send_pending &&
+            !existingRuntime?.fresh_send_unknown
+              ? undefined
+              : existingRuntime?.fresh_settings_revision,
           settings_stream_id: existingRuntime?.settings_stream_id,
           settings_profile: revision ? "versioned" : undefined,
           settings_baseline:
@@ -3285,7 +3349,10 @@ export const chatReducer = createReducer(initialState, (builder) => {
         reorderOpenThreads.match(action)
       )
         return;
-      if (hydratePersistedChatTabs.match(action)) {
+      if (
+        hydratePersistedChatTabs.match(action) ||
+        adoptFreshChat.match(action)
+      ) {
         refreshThreadMetadata(state);
         return;
       }

@@ -50,7 +50,12 @@ export type ChatProps = {
 export const Chat: React.FC<ChatProps> = (props) => {
   const chatId = useThreadId();
   const identity = useAppSelector(chatActivityIdentity);
-  return <ChatSurface key={JSON.stringify([identity, chatId])} {...props} />;
+  const composerId =
+    useAppSelector((state) => state.chat.threads[chatId]?.client_draft_id) ??
+    chatId;
+  return (
+    <ChatSurface key={JSON.stringify([identity, composerId])} {...props} />
+  );
 };
 
 const ChatSurface: React.FC<ChatProps> = ({
@@ -214,7 +219,6 @@ const ChatSurface: React.FC<ChatProps> = ({
                   )}
                   {!isCompanionChat && <TaskProgressWidget />}
                   <ChatForm
-                    key={chatId}
                     embedded
                     historyEdit={historyEdit.composer}
                     onSubmit={handleSubmit}

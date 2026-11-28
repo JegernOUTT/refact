@@ -802,9 +802,10 @@ export const eventBusMiddleware: Middleware<object, RootState> = ({
     const result = next(action);
     if (startEventBus.match(action)) coordinator.start(action.payload);
     else if (stopEventBus.match(action)) coordinator.stop();
-    else if (requestBusTopicReset.match(action))
-      coordinator.reset(action.payload);
-    else {
+    else if (requestBusTopicReset.match(action)) {
+      if (!action.payload.chat_id?.startsWith("draft:"))
+        coordinator.reset(action.payload);
+    } else {
       const after = getState();
       let rootUpdate: string | undefined;
       if (before.current_project !== after.current_project) {
@@ -827,8 +828,10 @@ export function subscribeToBus(
   onFrame: Callback,
 ): ThunkAction<() => void, RootState, unknown, UnknownAction> {
   return (_dispatch, getState) =>
-    coordinators.get(getState)?.subscribe(interest, onFrame) ??
-    (() => undefined);
+    interest.chat_id?.startsWith("draft:")
+      ? () => undefined
+      : coordinators.get(getState)?.subscribe(interest, onFrame) ??
+        (() => undefined);
 }
 
 export function captureChatOpenReset(
@@ -849,7 +852,9 @@ function useStableInterest(interest: ProjectInterest | undefined) {
     () =>
       topic === undefined
         ? undefined
-        : { topic, project_id, chat_id, resource_id, variant },
+        : chat_id?.startsWith("draft:")
+          ? undefined
+          : { topic, project_id, chat_id, resource_id, variant },
     [topic, project_id, chat_id, resource_id, variant],
   );
 }

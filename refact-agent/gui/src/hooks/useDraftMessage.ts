@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useThreadId } from "../features/Chat/Thread";
+import { useAppSelector } from "./useAppSelector";
 import {
   saveDraftMessage,
   getDraftMessage,
@@ -15,13 +16,16 @@ export function useDraftMessage(
   onQueuedMessageEdit?: (previousValue: string) => void,
 ) {
   const chatId = useThreadId();
+  const draftId =
+    useAppSelector((state) => state.chat.threads[chatId]?.client_draft_id) ??
+    chatId;
   const [value, setValueInternal] = useState<string>(() => {
     if (chatId) {
-      return getDraftMessage(chatId);
+      return getDraftMessage(draftId);
     }
     return "";
   });
-  const prevChatIdRef = useRef<string>(chatId);
+  const prevChatIdRef = useRef<string>(draftId);
   const isInitialMount = useRef<boolean>(true);
   const valueRef = useRef<string>(value);
   const onQueuedMessageEditRef = useRef(onQueuedMessageEdit);
@@ -50,15 +54,15 @@ export function useDraftMessage(
       return;
     }
 
-    if (chatId && chatId !== prevChatIdRef.current) {
+    if (draftId && draftId !== prevChatIdRef.current) {
       debouncedSave.flush();
 
-      const draft = getDraftMessage(chatId);
+      const draft = getDraftMessage(draftId);
       valueRef.current = draft;
       setValueInternal(draft);
-      prevChatIdRef.current = chatId;
+      prevChatIdRef.current = draftId;
     }
-  }, [chatId, debouncedSave]);
+  }, [draftId, debouncedSave]);
 
   useEffect(() => {
     if (!chatId) return;
@@ -89,23 +93,23 @@ export function useDraftMessage(
       setValueInternal((prev) => {
         const next = typeof newValue === "function" ? newValue(prev) : newValue;
         valueRef.current = next;
-        if (chatId) {
-          debouncedSave(chatId, next);
+        if (draftId) {
+          debouncedSave(draftId, next);
         }
         return next;
       });
     },
-    [chatId, debouncedSave],
+    [draftId, debouncedSave],
   );
 
   const clearDraft = useCallback(() => {
-    if (chatId) {
+    if (draftId) {
       debouncedSave.cancel();
-      clearDraftMessage(chatId);
+      clearDraftMessage(draftId);
       valueRef.current = "";
       setValueInternal("");
     }
-  }, [chatId, debouncedSave]);
+  }, [draftId, debouncedSave]);
 
   return { value, setValue, clearDraft };
 }

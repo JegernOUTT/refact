@@ -136,7 +136,10 @@ export function useAllChatsSubscription() {
   );
   const activeChatId = useAppSelector(selectCurrentThreadId);
   const visibleThreadIds = useAppSelector(
-    selectVisibleChatMountIds,
+    (state) =>
+      selectVisibleChatMountIds(state).filter(
+        (id) => !state.chat.threads[id]?.draft_settings,
+      ),
     shallowEqual,
   );
   const sseRefreshRequested = useAppSelector(selectSseRefreshRequested);
@@ -594,6 +597,7 @@ export function useAllChatsSubscription() {
       const history = getChatById(settingsState, chatId);
       const needsOpen =
         !runtime?.locally_created &&
+        !runtime?.fresh_settings_revision &&
         !runtime?.settings_revision &&
         !history?.session_state;
       loseAuthority();
@@ -618,6 +622,7 @@ export function useAllChatsSubscription() {
               notFound &&
               (!attemptedOpen || openCurrent?.() === false) &&
               !current?.locally_created &&
+              !current?.fresh_settings_revision &&
               (getChatById(store.getState(), chatId) !== null ||
                 !current?.settings_revision)
             ) {
@@ -760,7 +765,8 @@ export function useAllChatsSubscription() {
           notFound &&
           enteredHistory &&
           !attemptedOpen &&
-          !selectRuntimeById(store.getState(), chatId)?.locally_created
+          !selectRuntimeById(store.getState(), chatId)?.locally_created &&
+          !selectRuntimeById(store.getState(), chatId)?.fresh_settings_revision
         )
           open();
       });
