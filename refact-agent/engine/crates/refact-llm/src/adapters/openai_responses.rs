@@ -312,9 +312,8 @@ impl OpenAiResponsesAdapter {
             // ── Text content streaming ──
             "response.output_text.delta" => {
                 if let Some(delta) = json.get("delta").and_then(|d| d.as_str()) {
-                    deltas.push(LlmStreamDelta::AppendContent {
+                    deltas.push(LlmStreamDelta::AppendResponsesText {
                         text: delta.to_string(),
-                        block_index: None,
                     });
                 }
             }
@@ -369,9 +368,8 @@ impl OpenAiResponsesAdapter {
             // ── Refusal streaming ──
             "response.refusal.delta" => {
                 if let Some(delta) = json.get("delta").and_then(|d| d.as_str()) {
-                    deltas.push(LlmStreamDelta::AppendContent {
+                    deltas.push(LlmStreamDelta::AppendResponsesText {
                         text: delta.to_string(),
-                        block_index: None,
                     });
                 }
             }
@@ -1240,6 +1238,7 @@ fn rehydrate_response_output(json: &Value, deltas: &mut Vec<LlmStreamDelta>, eve
         .collect();
     tracing::info!("{} output items: {:?}", event_type, output_types);
 
+    let mut visible_text = String::new();
     for (output_index, item) in output.iter().enumerate() {
         let item_type = item.get("type").and_then(|value| value.as_str());
         match item_type {
@@ -1291,9 +1290,32 @@ fn rehydrate_response_output(json: &Value, deltas: &mut Vec<LlmStreamDelta>, eve
                     }),
                 });
             }
-            Some("message") | Some("output_text") | Some("refusal") => {}
+            Some("message") if item.get("role").and_then(Value::as_str) == Some("assistant") => {
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    for part in parts {
+                        append_response_text_part(&mut visible_text, part);
+                    }
+                }
+            }
+            Some("output_text" | "refusal") => append_response_text_part(&mut visible_text, item),
             _ => {}
         }
+    }
+    if !visible_text.is_empty() {
+        deltas.push(LlmStreamDelta::FinalizeResponsesText {
+            text: visible_text,
+        });
+    }
+}
+
+fn append_response_text_part(visible_text: &mut String, part: &Value) {
+    let field = match part.get("type").and_then(Value::as_str) {
+        Some("output_text") => "text",
+        Some("refusal") => "refusal",
+        _ => return,
+    };
+    if let Some(text) = part.get(field).and_then(Value::as_str) {
+        visible_text.push_str(text);
     }
 }
 
@@ -1651,10 +1673,10 @@ mod tests {
 
         assert_eq!(deltas.len(), 1);
         match &deltas[0] {
-            LlmStreamDelta::AppendContent {
-                text, ..
+            LlmStreamDelta::AppendResponsesText {
+                text,
             } => assert_eq!(text, "Hello"),
-            _ => panic!("expected AppendContent"),
+            _ => panic!("expected a Responses text delta"),
         }
     }
 
@@ -2093,8 +2115,8 @@ mod tests {
         assert!(
             deltas
                 .iter()
-                .any(|d| matches!(d, LlmStreamDelta::AppendContent { .. })),
-            "refusal.delta should produce AppendContent"
+                .any(|d| matches!(d, LlmStreamDelta::AppendResponsesText { text } if text == "I cannot help with")),
+            "refusal.delta should produce the refusal text"
         );
     }
 

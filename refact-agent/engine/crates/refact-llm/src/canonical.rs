@@ -151,6 +151,12 @@ pub enum LlmStreamDelta {
         /// When set, the content text is associated with a specific content block.
         block_index: Option<u64>,
     },
+    AppendResponsesText {
+        text: String,
+    },
+    FinalizeResponsesText {
+        text: String,
+    },
     AppendReasoning {
         text: String,
         /// Content block index for per-block reasoning tracking (Anthropic interleaved thinking).

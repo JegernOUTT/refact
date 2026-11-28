@@ -1232,6 +1232,26 @@ fn apply_stream_event_deltas<C: StreamCollector>(
             } => {
                 route_append_content_without_function_calls(acc, &mut ops, text, block_index);
             }
+            LlmStreamDelta::AppendResponsesText {
+                text,
+            } => {
+                acc.responses_streamed_text.push_str(&text);
+                route_append_content_without_function_calls(acc, &mut ops, text, None);
+            }
+            LlmStreamDelta::FinalizeResponsesText {
+                text,
+            } => {
+                if let Some(suffix) = text.strip_prefix(acc.responses_streamed_text.as_str()) {
+                    if !suffix.is_empty() {
+                        route_append_content_without_function_calls(
+                            acc,
+                            &mut ops,
+                            suffix.to_owned(),
+                            None,
+                        );
+                    }
+                }
+            }
             LlmStreamDelta::AppendReasoning {
                 text,
                 block_index,
@@ -4400,6 +4420,7 @@ pub(crate) fn merge_thinking_blocks(
 #[derive(Default)]
 struct ChoiceAccumulator {
     content: String,
+    responses_streamed_text: String,
     /// Per-block content text for Anthropic interleaved output.
     /// Key is the content block index from the stream.
     content_per_block: HashMap<u64, String>,
@@ -7617,6 +7638,77 @@ mod tests {
             "Analyzing search performance\n\nDiagnosing redundant file reading"
         );
         assert_eq!(results[0].thinking_blocks.len(), 4);
+    }
+
+    #[test]
+    fn responses_final_text_recovers_only_missing_suffix() {
+        let completed = json!({
+            "type": "response.completed",
+            "response": {"status": "completed", "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": [],
+                 "content": [{"type": "reasoning_text", "text": "private"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "Café, "},
+                    {"type": "output_text", "text": "ready."}
+                ]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "refusal", "refusal": " I can’t do more."}
+                ]}
+            ]}
+        });
+        for (prefix, expected) in [
+            ("", "Café, ready. I can’t do more."),
+            ("Café, rea", "Café, ready. I can’t do more."),
+            (
+                "Café, ready. I can’t do more.",
+                "Café, ready. I can’t do more.",
+            ),
+            ("Different text", "Different text"),
+        ] {
+            let adapter = get_adapter(WireFormat::OpenaiResponses);
+            let mut accumulators = vec![ChoiceAccumulator::default()];
+            let mut collector = ReplayCollector::default();
+            if !prefix.is_empty() {
+                let delta = json!({"type": "response.output_text.delta", "delta": prefix});
+                assert!(!process_stream_event_data(
+                    adapter,
+                    "",
+                    &delta.to_string(),
+                    &mut accumulators,
+                    &mut collector,
+                    true,
+                )
+                .unwrap());
+                assert_eq!(accumulators[0].content, prefix);
+            }
+            assert!(process_stream_event_data(
+                adapter,
+                "",
+                &completed.to_string(),
+                &mut accumulators,
+                &mut collector,
+                true,
+            )
+            .unwrap());
+            let results = finalize_accumulators(accumulators, &mut collector);
+            let streamed = collector
+                .events
+                .into_iter()
+                .filter_map(|event| match event {
+                    CollectorReplayEvent::DeltaOps(_, ops) => Some(ops),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|op| match op {
+                    DeltaOp::AppendContent {
+                        text,
+                    } => Some(text),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(results[0].content, expected, "prefix: {prefix:?}");
+            assert_eq!(streamed, expected, "prefix: {prefix:?}");
+        }
     }
 
     #[test]

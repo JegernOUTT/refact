@@ -4396,12 +4396,6 @@ async fn finish_stream_attempt(
     })?;
 
     if is_result_empty(&result) {
-        if partial_output_emitted {
-            return Err(LlmStreamError {
-                message: "Generation ended without a usable response. Retry manually or send a message to continue.".into(),
-                partial_output_emitted,
-            });
-        }
         let draft_usage = {
             let session = session_arc.lock().await;
             session.draft_usage.clone()
@@ -4430,7 +4424,7 @@ async fn finish_stream_attempt(
             error_message: Some("empty_response".to_string()),
             finish_reason: result.finish_reason.clone(),
             attempt_n: attempt,
-            retry_reason: Some("empty_response".to_string()),
+            retry_reason: (!partial_output_emitted).then(|| "empty_response".to_string()),
             prompt_tokens: draft_usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
             completion_tokens: draft_usage
                 .as_ref()
@@ -4448,6 +4442,13 @@ async fn finish_stream_attempt(
             if sender.try_send(event).is_err() {
                 tracing::warn!("stats: channel full, dropping LLM call event");
             }
+        }
+
+        if partial_output_emitted {
+            return Err(LlmStreamError {
+                message: "Generation ended without a usable response. Retry manually or send a message to continue.".into(),
+                partial_output_emitted,
+            });
         }
 
         if attempt < max_attempts && can_retry_with_temp_bump {
@@ -6411,6 +6412,61 @@ mod tests {
             ],
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn empty_response_after_partial_output_records_failure_without_retrying() {
+        let mut app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        app.model.llm_stats_sender = Some(sender);
+        let session = Arc::new(AMutex::new(ChatSession::new("reasoning-only".into())));
+        let request = LlmRequest::new("provider/model".into(), vec![]);
+        let fixture = ChoiceFinal {
+            reasoning: "One reasoning summary".into(),
+            finish_reason: Some("stop".into()),
+            usage: Some(ChatUsage {
+                prompt_tokens: 13,
+                completion_tokens: 7,
+                total_tokens: 20,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = finish_stream_attempt(
+            &app,
+            &session,
+            &request,
+            "reasoning-only",
+            &None,
+            "agent",
+            &None,
+            &None,
+            &None,
+            &None,
+            1,
+            2,
+            true,
+            &None,
+            0,
+            String::new(),
+            String::new(),
+            Ok(vec![fixture]),
+            true,
+        )
+        .await;
+        let error = result.err().expect("partial output must not be retried");
+        assert!(error.partial_output_emitted);
+        let event = receiver.try_recv().expect("empty response must be counted");
+        assert!(!event.success);
+        assert_eq!(event.chat_id, "reasoning-only");
+        assert_eq!(event.error_message.as_deref(), Some("empty_response"));
+        assert_eq!(event.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(event.retry_reason, None);
+        assert_eq!(event.completion_tokens, 7);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]
