@@ -76,12 +76,8 @@ pub const AGENT_EXECUTION_INSTRUCTIONS_NO_TOOLS: &str = r#"  - Propose the chang
     - the new or updated tests to add
     - the expected outcome and success criteria"#;
 
-pub const RICH_CONTENT_INSTRUCTIONS: &str = r#"The chat window renders rich visual content from fenced code blocks. When you write these, the user sees the rendered result directly in the conversation (not raw code):
-- ` ```mermaid ` — the user sees a rendered Mermaid diagram (flowcharts, sequence diagrams, ER diagrams, etc.)
-- ` ```svg ` — the user sees the rendered SVG image inline
-- ` ```html ` — the user sees a live interactive preview in a sandboxed iframe (HTML + CSS + JS). You can load CDN libraries via <script src="https://cdn.jsdelivr.net/npm/..."> for charts (Chart.js, D3), 3D (Three.js), or any web framework.
-
-Prefer these over plain text descriptions when visual representation would be clearer: architecture diagrams, flowcharts, data visualizations, interactive demos, UI prototypes."#;
+pub const RICH_CONTENT_INSTRUCTIONS: &str = r#"Render inline when the result belongs in the answer. Markdown supports tables, math, images, and code. Fenced mermaid and svg blocks render diagrams and graphics; a fenced html block renders a sandboxed interactive preview. A Python code block in a reply is just text—it doesn’t run.
+Save an artifact when the user needs a file to open later. Write it under ARTIFACTS_DIR and link it as [Report](refact://artifact/<chat-id>/reports/latency.html). A link on its own line becomes a preview card; a link inside a sentence becomes a compact chip. Keep saved HTML self-contained, since the file preview doesn’t load neighboring assets or external resources."#;
 
 pub const ARTIFACTS_INSTRUCTIONS_FULL: &str = r#"## Artifacts for the user
 
