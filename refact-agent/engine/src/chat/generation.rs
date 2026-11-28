@@ -3891,7 +3891,7 @@ async fn run_stream_attempt(
         );
         return StreamAttemptOutcome::Paused;
     }
-    let (recovery_budget, filename_policy) = {
+    let (recovery_budget, filename_policy, has_sent_history) = {
         let mut session = session_arc.lock().await;
         if let Some(progress) = &progress {
             progress.advance_locked(&mut session, TurnProgressStage::Privacy);
@@ -3917,7 +3917,11 @@ async fn run_stream_attempt(
                 return StreamAttemptOutcome::Paused;
             }
         };
-        (session.recovery_budget.clone(), filename_policy)
+        (
+            session.recovery_budget.clone(),
+            filename_policy,
+            session.thread.sent_provider_history.is_some(),
+        )
     };
     let params = StreamRunParams {
         recovery_budget,
@@ -3952,17 +3956,21 @@ async fn run_stream_attempt(
     } else {
         (None, None)
     };
-    let cloud_input_usage_task = crate::chat::cloud_token_count::spawn_input_token_count_task(
-        app.gcx.clone(),
-        app.runtime.http_client.clone(),
-        &llm_request,
-        &model_rec.base,
-        Some(chat_id.to_string()),
-        count_permission,
-        abort_flag.clone(),
-        Some((filename_policy.clone(), Arc::downgrade(session_arc))),
-    )
-    .map(tokio_util::task::AbortOnDropHandle::new);
+    let cloud_input_usage_task = if scoped_count || !llm_request.append_only_history || !has_sent_history {
+        crate::chat::cloud_token_count::spawn_input_token_count_task(
+            app.gcx.clone(),
+            app.runtime.http_client.clone(),
+            &llm_request,
+            &model_rec.base,
+            Some(chat_id.to_string()),
+            count_permission,
+            abort_flag.clone(),
+            Some((filename_policy.clone(), Arc::downgrade(session_arc))),
+        )
+        .map(tokio_util::task::AbortOnDropHandle::new)
+    } else {
+        None
+    };
 
     let (mut collector, rx) = SessionCollector::channel();
 
@@ -5272,10 +5280,24 @@ mod tests {
                     ..
                 } => assert!(!restricted, "unannounced exposure change reached the provider"),
                 GenerationAttemptStart::Generated {
-                    result: Err(error),
+                    result: Ok(GenerationResult::PausedForUserDecision),
                     ..
                 } if restricted => {
-                    assert!(error.message.contains("already-sent provider history"), "{}", error.message);
+                    assert!(rx.try_recv().is_err());
+                    let mut live = session.lock().await;
+                    let [reason] = live.runtime.pause_reasons.as_slice() else {
+                        panic!("expected a single provider history confirmation");
+                    };
+                    assert!(super::super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id));
+                    let decision = refact_chat_api::ToolDecisionItem {
+                        tool_call_id: reason.tool_call_id.clone(),
+                        accepted: false,
+                    };
+                    let checkpoint = live.thread.sent_provider_history.clone();
+                    assert_eq!(super::super::queue::apply_sent_history_decision(
+                        &mut live, &[decision], None, "stop-unannounced-exposure-change", None,
+                    ), Some(false));
+                    assert_eq!(live.thread.sent_provider_history, checkpoint);
                     assert!(rx.try_recv().is_err());
                     break;
                 }
@@ -7118,6 +7140,7 @@ mod tests {
             route: "route".into(),
             len: 1,
             digest: "digest".into(),
+            image_projection_start: None,
         });
         let checkpoint = session.thread.sent_provider_history.clone();
 

@@ -417,6 +417,7 @@ pub struct ChatSession {
     pub cache_guard_snapshot_generation: u64,
     pub cache_guard_reset_generation: u64,
     pub cache_guard_force_next: bool,
+    pub(super) sent_history_confirmation: Option<super::cache_guard::SentHistoryConfirmation>,
     pub provider_usage_stale: bool,
     pub task_agent_error: Option<String>,
     pub pending_browser_message: Option<PendingBrowserMessage>,

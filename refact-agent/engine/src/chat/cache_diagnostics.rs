@@ -80,7 +80,7 @@ fn first_system_message(messages: Option<&Value>) -> Option<&Value> {
 const SENT_HISTORY_SCHEMA: &str = "sent-provider-history-v2";
 const LITELLM_CHAT_HISTORY_SCHEMA: &str = "sent-provider-history-v2/litellm-chat";
 const MALFORMED_HISTORY: &str = "Reply not sent: preparation produced invalid provider history.";
-const CHANGED_HISTORY: &str = "Reply not sent: preparation changed already-sent provider history. Compress the chat or start a new chat before continuing.";
+pub(super) const CHANGED_HISTORY: &str = "Reply not sent: preparation changed already-sent provider history. Compress the chat or start a new chat before continuing.";
 
 pub(super) fn sent_history_route(
     model_id: &str,
@@ -109,16 +109,32 @@ impl PreparedSentHistory {
         self
     }
 
+    pub(super) fn candidate(&self) -> &SentProviderHistory {
+        &self.checkpoint
+    }
+
+    pub(super) fn changed_from(
+        &self,
+        previous: Option<&SentProviderHistory>,
+    ) -> Result<bool, String> {
+        let Some(previous) = previous.filter(|old| old.route == self.checkpoint.route) else {
+            return Ok(false);
+        };
+        if hex::decode_to_slice(&previous.digest, &mut [0; 32]).is_err()
+            || previous.image_projection_start.is_some_and(|start| start > previous.len)
+        {
+            return Err(MALFORMED_HISTORY.into());
+        }
+        Ok(!matches_checkpoint(&self.prefix_digests, previous)
+            && self.verified_legacy_checkpoint.as_ref() != Some(previous))
+    }
+
     pub(super) fn checkpoint(
         &self,
         previous: Option<&SentProviderHistory>,
     ) -> Result<&SentProviderHistory, String> {
-        if let Some(previous) = previous.filter(|old| old.route == self.checkpoint.route) {
-            if !matches_checkpoint(&self.prefix_digests, previous)
-                && self.verified_legacy_checkpoint.as_ref() != Some(previous)
-            {
-                return Err(CHANGED_HISTORY.into());
-            }
+        if self.changed_from(previous)? {
+            return Err(CHANGED_HISTORY.into());
         }
         Ok(&self.checkpoint)
     }

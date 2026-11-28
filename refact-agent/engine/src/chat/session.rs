@@ -1054,6 +1054,7 @@ impl ChatSession {
             cache_guard_snapshot_generation: 0,
             cache_guard_reset_generation: 0,
             cache_guard_force_next: false,
+            sent_history_confirmation: None,
             provider_usage_stale: false,
             task_agent_error: None,
             pending_browser_message: None,
@@ -1237,6 +1238,7 @@ impl ChatSession {
             cache_guard_snapshot_generation: 0,
             cache_guard_reset_generation: 0,
             cache_guard_force_next: false,
+            sent_history_confirmation: None,
             provider_usage_stale: false,
             task_agent_error: None,
             pending_browser_message: None,
@@ -4615,6 +4617,13 @@ impl ChatSession {
         self.abort_flag.store(false, Ordering::SeqCst);
         self.user_interrupt_flag.store(false, Ordering::SeqCst);
         let message_id = Uuid::new_v4().to_string();
+        if let Some(confirmation) = self.sent_history_confirmation.as_mut() {
+            if confirmation.approved && confirmation.draft_id.is_none() {
+                confirmation.draft_id = Some(message_id.clone());
+            } else {
+                self.sent_history_confirmation = None;
+            }
+        }
         self.draft_message = Some(ChatMessage {
             message_id: message_id.clone(),
             role: "assistant".to_string(),
@@ -5084,6 +5093,7 @@ impl ChatSession {
     }
 
     fn signal_stream_abort(&mut self) {
+        self.sent_history_confirmation = None;
         self.settings.get_mut().unwrap().cancel_preparing_hook();
         self.drop_turn_settings();
         if let Some(token) = &self.compression_abort_token {

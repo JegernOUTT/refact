@@ -2211,6 +2211,29 @@ pub(crate) async fn handle_tool_decisions_guarded(
     native_guard: Option<&refact_chat_api::NativeApprovalGuard>,
     request_id: &str,
 ) {
+    let history_decision = {
+        use super::cache_guard::is_sent_history_pause_id;
+        let session = session_arc.lock().await;
+        decisions.iter().any(|decision| is_sent_history_pause_id(&decision.tool_call_id))
+            || session.runtime.pause_reasons.iter().any(|reason| is_sent_history_pause_id(&reason.tool_call_id))
+    };
+    if history_decision {
+        let root = native_guard_root(&app, native_guard).await;
+        let accepted = {
+            let mut session = session_arc.lock().await;
+            apply_sent_history_decision(&mut session, decisions, native_guard, request_id, root.as_deref())
+        };
+        if accepted == Some(true) {
+            if !aborted_before_start_generation(&session_arc).await {
+                start_generation(app, session_arc).await;
+            } else {
+                session_arc.lock().await.sent_history_confirmation = None;
+            }
+        } else if accepted == Some(false) {
+            maybe_save_trajectory_background(app, session_arc);
+        }
+        return;
+    }
     let operation = if decisions.iter().any(|decision| decision.accepted) {
         match super::session_runtime::begin_board_decision_operation(&app, &session_arc).await {
             Ok(operation) => operation,
@@ -2389,6 +2412,42 @@ async fn handle_shell_privacy_tool_decisions(
     }
 }
 
+pub(super) fn apply_sent_history_decision(
+    session: &mut ChatSession,
+    decisions: &[ToolDecisionItem],
+    native_guard: Option<&refact_chat_api::NativeApprovalGuard>,
+    request_id: &str,
+    root: Option<&str>,
+) -> Option<bool> {
+    let valid = matches!(decisions, [decision] if session.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
+        !confirmation.approved
+            && confirmation.id == decision.tool_call_id
+            && session.thread.sent_provider_history.as_ref() == Some(&confirmation.previous)
+            && session.runtime.state == SessionState::Paused
+            && matches!(session.runtime.pause_reasons.as_slice(), [reason] if reason.tool_call_id == confirmation.id)
+            && super::cache_guard::can_confirm_sent_history(session)
+            && !session.user_interrupt_flag.load(Ordering::Acquire)
+    }));
+    if !valid {
+        reject_guard(session, request_id, "Provider history confirmation is no longer current.".into());
+        return None;
+    }
+    if !consume_tool_guard(session, native_guard, root, request_id, decisions) {
+        return None;
+    }
+    let accepted = decisions[0].accepted;
+    if accepted {
+        session.sent_history_confirmation.as_mut().unwrap().approved = true;
+    } else {
+        session.sent_history_confirmation = None;
+        session.drop_turn_settings();
+    }
+    crate::buddy::decision_receipts::transition(session, request_id, "applied", None);
+    session.set_runtime_state(SessionState::Idle, None);
+    session.release_turn_only_state();
+    Some(accepted)
+}
+
 async fn handle_cache_guard_tool_decisions(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -2403,6 +2462,12 @@ async fn handle_cache_guard_tool_decisions(
 
     {
         let mut session = session_arc.lock().await;
+        if session.runtime.pause_reasons.iter().any(|reason| {
+            super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id)
+        }) {
+            reject_guard(&mut session, request_id, "Provider history confirmation is no longer current.".into());
+            return;
+        }
         if !consume_tool_guard(&mut session, native_guard, root, request_id, decisions) {
             return;
         }

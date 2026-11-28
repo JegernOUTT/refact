@@ -122,6 +122,60 @@ fn schedule_prefix_estimate(app: AppState, session: &GuardSession, generation: u
     })
 }
 
+const SENT_HISTORY_PAUSE_PREFIX: &str = "cacheguard_history_";
+
+pub(super) struct SentHistoryConfirmation {
+    pub(super) id: String,
+    pub(super) previous: refact_chat_api::SentProviderHistory,
+    pub(super) candidate: refact_chat_api::SentProviderHistory,
+    pub(super) request_digest: [u8; 32],
+    pub(super) provider_revision: Option<u64>,
+    pub(super) oauth_epoch: Option<u64>,
+    pub(super) approved: bool,
+    pub(super) draft_id: Option<String>,
+}
+
+pub(super) fn is_sent_history_pause_id(id: &str) -> bool {
+    id.starts_with(SENT_HISTORY_PAUSE_PREFIX)
+}
+
+pub(super) fn can_confirm_sent_history(session: &ChatSession) -> bool {
+    !session.closed
+        && session.runtime.interruption.is_none()
+        && !session.planner_paused()
+        && session.runner_lease.is_none()
+        && !is_non_interactive_thread(&session.thread)
+}
+
+pub(super) fn pause_for_sent_history(
+    session: &mut ChatSession,
+    previous: refact_chat_api::SentProviderHistory,
+    candidate: refact_chat_api::SentProviderHistory,
+    request_digest: [u8; 32],
+    provider_revision: Option<u64>,
+    oauth_epoch: Option<u64>,
+) {
+    let id = format!("{SENT_HISTORY_PAUSE_PREFIX}{}", uuid::Uuid::new_v4());
+    let command = format!(
+        "The next reply would send a different version of previously sent history to the same provider. No reply has been sent. The provider may not reuse its prompt cache, which can increase input cost.\n\nPreviously sent history items: {}. Prepared history items: {}.\n\nForce and Continue approves this prepared request once. Stop keeps the previous checkpoint. Neither option changes saved messages.",
+        previous.len, candidate.len,
+    );
+    session.sent_history_confirmation = Some(SentHistoryConfirmation {
+        id: id.clone(), previous, candidate, request_digest, provider_revision, oauth_epoch, approved: false,
+        draft_id: None,
+    });
+    session.discard_draft_for_pause();
+    session.abort_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    session.set_paused_with_reasons_and_auto_approved(vec![crate::chat::types::PauseReason {
+        reason_type: "confirmation".into(),
+        tool_name: CACHE_GUARD_TOOL_NAME.into(),
+        command,
+        rule: "Previously sent provider history changed".into(),
+        tool_call_id: id,
+        integr_config_path: None,
+    }], Vec::new(), None);
+}
+
 pub fn is_cache_guard_pause_id(tool_call_id: &str) -> bool {
     tool_call_id.starts_with("cacheguard_")
 }
@@ -688,11 +742,22 @@ pub async fn estimate_extra_cache_miss_usd(
     Some((cached_tokens as f64) * delta_rate / 1_000_000.0)
 }
 
+#[cfg(test)]
 pub async fn check_or_pause_cache_guard(
     app: AppState,
     session_arc: Arc<AMutex<crate::chat::types::ChatSession>>,
     model_id: &str,
     request_body: &Value,
+) -> Result<CacheGuardOutcome, String> {
+    check_or_pause_cache_guard_with_history(app, session_arc, model_id, request_body, false).await
+}
+
+pub(super) async fn check_or_pause_cache_guard_with_history(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    model_id: &str,
+    request_body: &Value,
+    confirmed_history_change: bool,
 ) -> Result<CacheGuardOutcome, String> {
     let (task_meta, non_interactive) = {
         let session = session_arc.lock().await;
@@ -738,7 +803,7 @@ pub async fn check_or_pause_cache_guard(
             .expect("cache guard request generation overflow");
         let request_generation = session.cache_guard_request_generation;
         let reset_generation = session.cache_guard_reset_generation;
-        if session.cache_guard_force_next {
+        if session.cache_guard_force_next || confirmed_history_change {
             (request_generation, reset_generation, None)
         } else if let Some(prev) = session.cache_guard_snapshot.as_ref() {
             if cache_prefix_compatible(prev, &sanitized, has_explicit_markers) {
