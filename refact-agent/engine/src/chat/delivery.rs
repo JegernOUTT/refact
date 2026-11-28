@@ -25,6 +25,58 @@ use crate::chat::types::{
 };
 use crate::coordination::outbox;
 
+// Queue storage and wakeup differ between chats and agents. The tool tail and
+// delivery payload are interpreted identically once the owner reaches a boundary.
+pub(crate) fn tool_window_tail(
+    messages: &[refact_core::chat_types::ChatMessage],
+    assistant_index: usize,
+) -> (std::collections::HashSet<&str>, bool) {
+    let mut answered = std::collections::HashSet::new();
+    for message in &messages[assistant_index + 1..] {
+        match message.role.as_str() {
+            "tool" | "diff" => {
+                answered.insert(message.tool_call_id.as_str());
+            }
+            "context_file" | "plain_text" | crate::chat::internal_roles::ERROR_ROLE => {}
+            "event" if message.extra.get("event").and_then(|event| event.get("subkind"))
+                .and_then(serde_json::Value::as_str) == Some("tick") => {}
+            _ => return (answered, false),
+        }
+    }
+    (answered, true)
+}
+
+pub(crate) fn pending_tool_call_ids(
+    messages: &[refact_core::chat_types::ChatMessage],
+    mutable_start: usize,
+) -> Vec<String> {
+    let Some((index, ids)) = refact_chat_history::history_patch::latest_tool_call_window(
+        messages, mutable_start, None,
+    ) else {
+        return Vec::new();
+    };
+    let (answered, reaches_tail) = tool_window_tail(messages, index);
+    if !reaches_tail {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .filter(|id| !id.is_empty() && !answered.contains(id.as_str()) && seen.insert(id.clone()))
+        .collect()
+}
+
+pub(crate) fn delivery_tail(delivery: &PendingDelivery) -> Vec<refact_core::chat_types::ChatMessage> {
+    let mut messages = delivery.stamp_messages();
+    for message in &mut messages {
+        super::tools::redact_tool_message_urls(message);
+        if message.message_id.is_empty() {
+            message.message_id = uuid::Uuid::new_v4().to_string();
+        }
+    }
+    messages
+}
+
+
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static BEFORE_REPLY_ACCEPT: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);

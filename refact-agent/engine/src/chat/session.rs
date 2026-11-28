@@ -2128,6 +2128,14 @@ impl ChatSession {
         self.refresh_goal_runtime_mirror();
     }
 
+    pub(crate) fn reset_sent_provider_history(&mut self) {
+        self.thread.sent_provider_history = None;
+        self.thread.codex_developer_instructions = true;
+        self.invalidate_request_prefix();
+        self.openai_codex_websocket = Default::default();
+        self.mark_persisted_runtime_changed();
+    }
+
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
         self.invalidate_ui_history();
         self.thread.sent_provider_history = None;
@@ -3045,33 +3053,10 @@ impl ChatSession {
         history_patch::latest_tool_call_window(&self.messages, start, tool_call_id)
     }
 
-    fn tool_window_tail(&self, assistant_index: usize) -> (HashSet<&str>, bool) {
-        let mut answered = HashSet::new();
-        for message in &self.messages[assistant_index + 1..] {
-            match message.role.as_str() {
-                "tool" | "diff" => {
-                    answered.insert(message.tool_call_id.as_str());
-                }
-                "context_file" | crate::chat::internal_roles::ERROR_ROLE => {}
-                "event" if event_subkind(message) == Some("tick") => {}
-                _ => return (answered, false),
-            }
-        }
-        (answered, true)
-    }
-
     fn pending_tool_call_ids(&self) -> Vec<String> {
-        let Some((index, ids)) = self.latest_assistant_tool_call_window(None) else {
-            return Vec::new();
-        };
-        let (answered, reaches_tail) = self.tool_window_tail(index);
-        if !reaches_tail {
-            return Vec::new();
-        }
-        let mut seen = HashSet::new();
-        ids.into_iter()
-            .filter(|id| !id.is_empty() && !answered.contains(id.as_str()) && seen.insert(id.clone()))
-            .collect()
+        self.mutable_message_start().map_or_else(Vec::new, |start| {
+            super::delivery::pending_tool_call_ids(&self.messages, start)
+        })
     }
 
     fn all_tool_call_ids_have_results_after(
@@ -3079,7 +3064,7 @@ impl ChatSession {
         assistant_index: usize,
         tool_call_ids: &[String],
     ) -> bool {
-        let (result_ids, _) = self.tool_window_tail(assistant_index);
+        let (result_ids, _) = super::delivery::tool_window_tail(&self.messages, assistant_index);
         tool_call_ids.iter().all(|id| result_ids.contains(id.as_str()))
     }
 
@@ -3395,7 +3380,7 @@ impl ChatSession {
                 ));
             }
         }
-        for message in delivery.stamp_messages() {
+        for message in super::delivery::delivery_tail(delivery) {
             self.add_message_at_boundary(message);
         }
         if delivery.wake {

@@ -1806,6 +1806,7 @@ fn prepare_openai_codex_websocket_body(body: &Value, session: &CodexWebSocketCon
 async fn openai_codex_worker_for_send(
     app: &AppState,
     chat_id: Option<&String>,
+    owner: Option<Arc<tokio::sync::Mutex<ChatSession>>>,
     mut key: CodexWorkerKey,
 ) -> Result<
     (
@@ -1829,11 +1830,11 @@ async fn openai_codex_worker_for_send(
     } else {
         None
     };
-    let Some(chat_id) = chat_id else {
-        let worker = CodexWebSocketWorker::start(key, shutdown, auth_watch)?;
-        return Ok((worker.jobs.clone(), Some(worker)));
+    let session = match (owner, chat_id) {
+        (Some(owner), _) => Some(owner),
+        (None, Some(id)) => app.chat.sessions.read().await.get(id).cloned(),
+        (None, None) => None,
     };
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
     if let Some(session) = session {
         let mut session = session.lock().await;
         key.incarnation = Some(session.settings_revision().incarnation());
@@ -1842,6 +1843,10 @@ async fn openai_codex_worker_for_send(
             .worker_for(key, shutdown, auth_watch)
             .map(|tx| (tx, None));
     }
+    let Some(chat_id) = chat_id else {
+        let worker = CodexWebSocketWorker::start(key, shutdown, auth_watch)?;
+        return Ok((worker.jobs.clone(), Some(worker)));
+    };
     let mut sessions = OPENAI_CODEX_UNBOUND_WEBSOCKET_SESSIONS.lock().await;
     sessions.retain(|_, session| {
         session
@@ -2608,6 +2613,9 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                     &params.model_rec,
                 ),
                 filename: None,
+                isolated_secondary: false,
+                history_session: None,
+                runner_history: None,
                 sent_history: None,
                 confirmed_history: None,
                 approval_request_digest: None,
@@ -2625,8 +2633,11 @@ async fn run_codex_websocket_job<C: StreamCollector>(
         }),
         incarnation: None,
     };
-    let (jobs, _ephemeral_owner) =
-        openai_codex_worker_for_send(app, params.chat_id.as_ref(), key).await?;
+    let owner = fence.runner_history.as_ref().map(|runner| {
+        runner.session.upgrade().ok_or(ABORT_ERROR_MESSAGE)
+    }).transpose()?;
+    let chat_id = params.chat_id.as_ref().filter(|_| !fence.isolated_secondary);
+    let (jobs, _ephemeral_owner) = openai_codex_worker_for_send(app, chat_id, owner, key).await?;
     let (result, outcome) = tokio::sync::oneshot::channel();
     let (events, events_rx) = tokio::sync::mpsc::channel(CODEX_WS_EVENT_CAPACITY);
     let activity = Arc::new(tokio::sync::Notify::new());
@@ -3045,16 +3056,28 @@ struct RequestFence {
     published_provider: Option<PublishedProvider>,
     oauth_epoch: Option<u64>,
     filename: Option<Arc<FilenameDispatch>>,
+    isolated_secondary: bool,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+    runner_history: Option<RunnerHistory>,
     sent_history: Option<Arc<super::cache_diagnostics::PreparedSentHistory>>,
     confirmed_history: Option<ConfirmedHistoryDispatch>,
     approval_request_digest: Option<[u8; 32]>,
     codex_developer_instructions: Option<bool>,
 }
 
+/// Explicit owner for a continuing runner request. Standalone requests never acquire one.
+#[derive(Clone)]
+pub(crate) struct RunnerHistory {
+    pub session: Weak<tokio::sync::Mutex<ChatSession>>,
+    pub lease: Option<String>,
+    pub reset_generation: u64,
+    pub terminal_without_tools: bool,
+    pub attachment: Option<Arc<refact_chat_api::ThreadParams>>,
+}
+
 struct FilenameDispatch {
     paths: Vec<std::path::PathBuf>,
     model: String,
-    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 }
 
 #[derive(Clone, Default)]
@@ -3180,8 +3203,7 @@ async fn preflight_sent_history(
         return Ok(false);
     };
     let request_digest = fence.approval_request_digest.expect("sent history request digest");
-    let filename = fence.filename.as_ref().expect("sent history filename audit");
-    let owner = filename.history_session.as_ref().and_then(Weak::upgrade)
+    let owner = fence.history_session.as_ref().and_then(Weak::upgrade)
         .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
     let scope = capture_provider_scope();
     loop {
@@ -3285,20 +3307,67 @@ async fn admit_model_send(
             None
         };
         let mut unscoped_history = None;
-        if scope.is_none() {
-            if let Some(history) = fence.as_ref()
-                .and_then(|fence| fence.filename.as_ref())
-                .and_then(|filename| filename.history_session.as_ref())
+        let runner = fence.as_ref().and_then(|fence| fence.runner_history.as_ref());
+        let separate_runner = runner.is_some_and(|runner| {
+            scope.as_ref().is_none_or(|scope| Arc::as_ptr(&scope.session) != runner.session.as_ptr())
+        });
+        if scope.is_none() || separate_runner {
+            if let Some(history) = fence.as_ref().and_then(|fence| fence.history_session.as_ref())
             {
                 let history = history.upgrade().ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?;
-                unscoped_history = Some(history.lock_owned().await);
+                unscoped_history = if session.is_some() {
+                    match history.clone().try_lock_owned() {
+                        Ok(history) => Some(history),
+                        Err(_) => {
+                            drop(session);
+                            drop(history.lock_owned().await);
+                            continue;
+                        }
+                    }
+                } else {
+                    Some(history.lock_owned().await)
+                };
             }
         }
+        // A leased runner must still own the registered chat at the actual send,
+        // including retries and WebSocket worker sends. Never wait on the registry
+        // with the session lock held.
+        let mut session_registry = None;
+        if let Some(runner) = runner {
+            let live = unscoped_history.as_deref().or(session.as_deref()).ok_or(ABORT_ERROR_MESSAGE)?;
+            if live.closed || live.cache_guard_reset_generation != runner.reset_generation {
+                return Err("Runner history changed while preparing the request".into());
+            }
+            if let Some(lease) = runner.lease.as_deref() {
+                let sessions = &fence.as_ref().unwrap().app.chat.sessions;
+                let registered = match sessions.try_read() {
+                    Ok(sessions) => sessions,
+                    Err(_) => {
+                        drop(session);
+                        drop(unscoped_history);
+                        drop(sessions.read().await);
+                        continue;
+                    }
+                };
+                if !live.runner_owned_by(Some(lease))
+                    || !registered.get(&live.thread.id)
+                        .is_some_and(|current| Arc::as_ptr(current) == runner.session.as_ptr())
+                {
+                    return Err("Runner no longer owns the current session".into());
+                }
+                if let Some(attachment) = &runner.attachment {
+                    super::worktree_lifecycle::check_unchanged_attachment(live, attachment)?;
+                }
+                session_registry = Some(registered);
+            }
+        }
+        let _session_registry = session_registry;
         let registry = match &fence {
             Some(fence) => match fence.app.model.providers.try_read() {
                 Ok(registry) => Some(registry),
                 Err(_) => {
                     // Recheck ownership after waiting; never wait on either lock while holding the other.
+                    drop(_session_registry);
                     drop(session);
                     drop(unscoped_history);
                     drop(fence.app.model.providers.read().await);
@@ -3318,7 +3387,7 @@ async fn admit_model_send(
             fence.verify_locked(registry)?;
             fence.verify_filename()?;
             if let Some(history) = &fence.sent_history {
-                let live = session.as_deref_mut().or(unscoped_history.as_deref_mut())
+                let live = unscoped_history.as_deref_mut().or(session.as_deref_mut())
                     .ok_or(ABORT_ERROR_MESSAGE)?;
                 if fence.codex_developer_instructions.is_some_and(|prepared| {
                     prepared != live.thread.codex_developer_instructions
@@ -3329,7 +3398,7 @@ async fn admit_model_send(
                 let checkpoint = if let Some(confirmed) = &fence.confirmed_history {
                     let sessions = fence.app.chat.sessions.try_read()
                         .map_err(|_| super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?;
-                    let owner = fence.filename.as_ref().and_then(|filename| filename.history_session.as_ref());
+                    let owner = fence.history_session.as_ref();
                     if !sessions.get(&live.chat_id).is_some_and(|registered| {
                         owner.is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(registered)))
                     }) || scope.as_ref().is_some_and(|scope| {
@@ -3352,11 +3421,17 @@ async fn admit_model_send(
                         live.sent_history_confirmation = None;
                     }
                     history.candidate()
+                } else if let Some(runner) = runner {
+                    history.checkpoint_for_phase(
+                        live.thread.sent_provider_history.as_ref(), runner.terminal_without_tools, true,
+                    )?
                 } else {
                     history.checkpoint(live.thread.sent_provider_history.as_ref())?
                 };
-                if live.thread.sent_provider_history.as_ref() != Some(checkpoint) {
-                    live.thread.sent_provider_history = Some(checkpoint.clone());
+                let mut checkpoint = checkpoint.clone();
+                checkpoint.terminal_without_tools = runner.is_some_and(|runner| runner.terminal_without_tools);
+                if live.thread.sent_provider_history.as_ref() != Some(&checkpoint) {
+                    live.thread.sent_provider_history = Some(checkpoint);
                     live.mark_persisted_runtime_changed();
                 }
                 drop(registered_owner);
@@ -3475,6 +3550,7 @@ async fn prepare_llm_stream_request(
         false,
         prepare_started_at,
         None,
+        None,
     )
     .await
 }
@@ -3486,6 +3562,7 @@ async fn prepare_owned_llm_stream_request(
     audit_secondary_request: bool,
     prepare_started_at: Option<Instant>,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+    runner_history: Option<RunnerHistory>,
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     let partial_output_emitted = false;
     let client = app.runtime.http_client.clone();
@@ -3515,8 +3592,9 @@ async fn prepare_owned_llm_stream_request(
 
     let wire_format = params.model_rec.wire_format;
     let adapter = get_adapter(wire_format);
+    let history_session = runner_history.as_ref().map(|runner| runner.session.clone())
+        .or(history_session);
     let codex_developer_instructions = if request.append_only_history
-        && !audit_secondary_request
         && wire_format == WireFormat::OpenaiResponses
         && is_openai_codex_chatgpt_backend(&params.model_rec)
     {
@@ -3600,7 +3678,6 @@ async fn prepare_owned_llm_stream_request(
             let filename = FilenameDispatch {
                 paths: filename_filter::context_file_paths(&request.messages).map(std::path::Path::to_owned).collect(),
                 model: model.id,
-                history_session,
             };
             Ok((http_parts, adapter_settings, filename))
         }) => prepared?,
@@ -3614,6 +3691,9 @@ async fn prepare_owned_llm_stream_request(
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
         filename: Some(Arc::new(filename)),
+        isolated_secondary: audit_secondary_request && runner_history.is_none(),
+        history_session,
+        runner_history,
         sent_history: None,
         confirmed_history: None,
         approval_request_digest: None,
@@ -3655,7 +3735,7 @@ async fn prepare_owned_llm_stream_request(
     } else {
         false
     };
-    let record_history = append_only && fence.filename.as_ref().is_some_and(|file| file.history_session.is_some());
+    let record_history = append_only && fence.history_session.is_some();
     let logging_id = model_id.clone();
     let (mut http_parts, http_body, estimated_wire_size, sent_history, request_digest) = tokio::select! {
         biased;
@@ -3689,42 +3769,44 @@ async fn prepare_owned_llm_stream_request(
     };
     fence.sent_history = sent_history;
     fence.approval_request_digest = request_digest;
-    if preflight_sent_history(&mut fence, params, audit_secondary_request).await? {
+    // Runner dispatch validates its exact phase against the live checkpoint at
+    // admission. It cannot request an interactive confirmation.
+    if fence.runner_history.is_none()
+        && preflight_sent_history(&mut fence, params, audit_secondary_request).await?
+    {
         return Ok(None);
     }
     let mut snapshot_for_commit = None;
 
-    if let Some(chat_id) = &params.chat_id {
-        let session_arc_opt = {
-            let sessions = app.chat.sessions.read().await;
-            sessions.get(chat_id).cloned()
+    let cache_guard_owner = if let Some(runner) = &fence.runner_history {
+        runner.lease.as_ref().and_then(|_| runner.session.upgrade())
+    } else if !audit_secondary_request {
+        match &params.chat_id {
+            Some(id) => app.chat.sessions.read().await.get(id).cloned(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some(session_arc) = cache_guard_owner {
+        let outcome = tokio::select! {
+            res = crate::chat::cache_guard::check_or_pause_cache_guard_with_history(
+                app.clone(), session_arc.clone(), &model_id, &http_parts.body, fence.confirmed_history.is_some(),
+            ) => res.map_err(|e| LlmStreamError::new(e, partial_output_emitted))?,
+            _ = wait_for_abort_signal(params.abort_token.clone()) => {
+                return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
+            }
         };
-        if let Some(session_arc) = session_arc_opt {
-            let outcome = tokio::select! {
-                    res = crate::chat::cache_guard::check_or_pause_cache_guard_with_history(
-            app.clone(),
-            session_arc.clone(),
-                        &model_id,
-                        &http_parts.body,
-                        fence.confirmed_history.is_some(),
-                    ) => res.map_err(|e| LlmStreamError::new(e, partial_output_emitted))?,
-                    _ = wait_for_abort_signal(params.abort_token.clone()) => {
-                        return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
-                    }
-                };
-            match outcome {
-                crate::chat::cache_guard::CacheGuardOutcome::Pass(s) => {
-                    snapshot_for_commit = s.map(|snapshot| (session_arc, snapshot));
-                }
-                crate::chat::cache_guard::CacheGuardOutcome::Paused {
-                    reason,
-                } => {
-                    tracing::info!("Generation paused by cache guard: {}", reason);
-                    return Ok(None);
-                }
-                crate::chat::cache_guard::CacheGuardOutcome::Error(e) => {
-                    return Err(LlmStreamError::new(e, partial_output_emitted));
-                }
+        match outcome {
+            crate::chat::cache_guard::CacheGuardOutcome::Pass(snapshot) => {
+                snapshot_for_commit = snapshot.map(|snapshot| (session_arc, snapshot));
+            }
+            crate::chat::cache_guard::CacheGuardOutcome::Paused { reason } => {
+                tracing::info!(%reason, "Generation paused by cache guard");
+                return Ok(None);
+            }
+            crate::chat::cache_guard::CacheGuardOutcome::Error(error) => {
+                return Err(LlmStreamError::new(error, partial_output_emitted));
             }
         }
     }
@@ -4396,7 +4478,16 @@ pub async fn run_llm_stream<C: StreamCollector>(
     params: StreamRunParams,
     collector: &mut C,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_checked(app, params, collector, None, None, true, None).await
+    run_llm_stream_checked(app, params, collector, None, None, true, None, None).await
+}
+
+pub(crate) async fn run_runner_llm_stream<C: StreamCollector>(
+    app: AppState,
+    params: StreamRunParams,
+    collector: &mut C,
+    history: RunnerHistory,
+) -> Result<LlmStreamOutcome, LlmStreamError> {
+    run_llm_stream_checked(app, params, collector, None, None, true, None, Some(history)).await
 }
 
 pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
@@ -4407,7 +4498,7 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     progress: Option<StreamProgress>,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_checked(app, params, collector, prepare_started_at, progress, false, history_session).await
+    run_llm_stream_checked(app, params, collector, prepare_started_at, progress, false, history_session, None).await
 }
 
 async fn run_llm_stream_checked<C: StreamCollector>(
@@ -4418,6 +4509,7 @@ async fn run_llm_stream_checked<C: StreamCollector>(
     progress: Option<StreamProgress>,
     audit_secondary_request: bool,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+    runner_history: Option<RunnerHistory>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let budget = params.recovery_budget.clone();
     let shutdown = app.gcx.shutdown.clone();
@@ -4435,7 +4527,7 @@ async fn run_llm_stream_checked<C: StreamCollector>(
             _ = wait_for_abort_signal(cancellation) => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             error = wait_for_recovery_stop(budget) => Err(LlmStreamError::new(error, false)),
             result = run_llm_stream_with_prepare_started_inner(
-                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, history_session,
+                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, history_session, runner_history,
             ) => result,
         }
     };
@@ -4453,6 +4545,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     progress: Option<StreamProgress>,
     audit_secondary_request: bool,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+    runner_history: Option<RunnerHistory>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let mut partial_output_emitted = false;
     if params.llm_request.params.n.unwrap_or(1) != 1 {
@@ -4497,6 +4590,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
                 audit_secondary_request,
                 prepare_started_at,
                 history_session,
+                runner_history,
             ),
         )
         .await?
@@ -4849,7 +4943,7 @@ mod tests {
             let mut request = LlmRequest::new(model.id.clone(), messages);
             request.append_only_history = true;
             let audit = Arc::downgrade(&live);
-            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit))
+            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit), None)
         };
         let initial = vec![prompt.clone(), first_user];
         for legacy in [false, true] {
@@ -5029,7 +5123,7 @@ mod tests {
             );
             request.append_only_history = true;
             prepare_owned_llm_stream_request(
-                &app, &params, request, false, None, Some(audit.clone()),
+                &app, &params, request, false, None, Some(audit.clone()), None,
             )
         };
         let initial = prepare(&["sent"]).await.unwrap().unwrap();

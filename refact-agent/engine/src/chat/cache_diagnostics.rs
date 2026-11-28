@@ -100,6 +100,8 @@ pub(super) fn sent_history_route(
 pub(super) struct PreparedSentHistory {
     checkpoint: SentProviderHistory,
     prefix_digests: Vec<[u8; 32]>,
+    conversation_digests: Vec<[u8; 32]>,
+    no_tools: bool,
     verified_legacy_checkpoint: Option<SentProviderHistory>,
 }
 
@@ -133,8 +135,29 @@ impl PreparedSentHistory {
         &self,
         previous: Option<&SentProviderHistory>,
     ) -> Result<&SentProviderHistory, String> {
+        self.checkpoint_for_phase(previous, false, false)
+    }
+
+    pub(super) fn checkpoint_for_phase(
+        &self,
+        previous: Option<&SentProviderHistory>,
+        omit_tools: bool,
+        runner: bool,
+    ) -> Result<&SentProviderHistory, String> {
+        if omit_tools && !self.no_tools {
+            return Err("A no-tools runner turn produced provider tool declarations.".into());
+        }
         if self.changed_from(previous)? {
-            return Err(CHANGED_HISTORY.into());
+            let same_conversation = previous.is_some_and(|previous| {
+                (omit_tools || (runner && previous.terminal_without_tools))
+                    && previous.conversation_digest.as_ref().is_some_and(|digest| {
+                        self.conversation_digests.get(previous.len)
+                            .is_some_and(|actual| hex::encode(actual) == *digest)
+                    })
+            });
+            if !same_conversation {
+                return Err(CHANGED_HISTORY.into());
+            }
         }
         Ok(&self.checkpoint)
     }
@@ -188,6 +211,10 @@ pub(super) fn prepare_sent_history(
         SENT_HISTORY_SCHEMA
     });
     let mut encoded = Vec::new();
+    let mut conversation = rolling.clone();
+    extend_history_digest(&mut conversation, &mut encoded, &&head[..3])?;
+    let mut conversation_digests = Vec::with_capacity(items.len() + 1);
+    conversation_digests.push(conversation.clone().finalize().into());
     extend_history_digest(&mut rolling, &mut encoded, &head)?;
     let mut prefix_digests: Vec<[u8; 32]> = Vec::with_capacity(items.len() + 1);
     prefix_digests.push(rolling.clone().finalize().into());
@@ -206,6 +233,10 @@ pub(super) fn prepare_sent_history(
         }
         extend_history_digest(&mut rolling, &mut encoded, &item)?;
         prefix_digests.push(rolling.clone().finalize().into());
+        // Reuse the same encoded item frame for both digest chains.
+        conversation.update((encoded.len() as u64).to_be_bytes());
+        conversation.update(&encoded);
+        conversation_digests.push(conversation.clone().finalize().into());
     }
     let mut verified_legacy_checkpoint = None;
     if let Some(previous) = previous.filter(|previous| {
@@ -227,11 +258,15 @@ pub(super) fn prepare_sent_history(
         route,
         len: items.len(),
         digest: hex::encode(prefix_digests[items.len()]),
+        conversation_digest: Some(hex::encode(conversation_digests[items.len()])),
+        terminal_without_tools: false,
         image_projection_start: None,
     };
     Ok(PreparedSentHistory {
         checkpoint,
         prefix_digests,
+        conversation_digests,
+        no_tools: head[3].is_null() || head[3].as_array().is_some_and(Vec::is_empty),
         verified_legacy_checkpoint,
     })
 }
@@ -316,6 +351,26 @@ fn remove_cache_markers(blocks: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_tool_removal_checks_the_same_conversation_prefix() {
+        let prepare = |body: Value| {
+            prepare_sent_history("route".into(), &body, WireFormat::OpenaiResponses, false, None, || Ok(())).unwrap()
+        };
+        let first = prepare(json!({"instructions":"stable", "input":[{"content":"first"}], "tools":[{"name":"cat"}]}));
+        let previous = first.checkpoint(None).unwrap();
+        let terminal = prepare(json!({"instructions":"stable", "input":[{"content":"first"},{"content":"finish"}]}));
+        assert!(terminal.checkpoint(Some(previous)).is_err());
+        let mut checkpoint = terminal.checkpoint_for_phase(Some(previous), true, true).unwrap().clone();
+        checkpoint.terminal_without_tools = true;
+        let resumed = prepare(json!({"instructions":"stable", "input":[{"content":"first"},{"content":"finish"},{"content":"next"}], "tools":[{"name":"cat"}]}));
+        assert!(resumed.checkpoint_for_phase(Some(&checkpoint), false, true).is_ok());
+        assert!(resumed.checkpoint_for_phase(Some(&checkpoint), true, true).is_err());
+        let edited = prepare(json!({"instructions":"changed", "input":[{"content":"first"}]}));
+        assert!(edited.checkpoint_for_phase(Some(previous), true, true).is_err());
+        let edited = prepare(json!({"instructions":"stable", "input":[{"content":"changed"}]}));
+        assert!(edited.checkpoint_for_phase(Some(previous), true, true).is_err());
+    }
 
     #[test]
     fn sent_history_rejects_malformed_envelopes_even_without_a_checkpoint() {

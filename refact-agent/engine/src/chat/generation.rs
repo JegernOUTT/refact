@@ -7178,6 +7178,8 @@ mod tests {
             route: "route".into(),
             len: 1,
             digest: "digest".into(),
+            conversation_digest: None,
+            terminal_without_tools: false,
             image_projection_start: None,
         });
         let checkpoint = session.thread.sent_provider_history.clone();
@@ -7640,6 +7642,8 @@ mod tests {
             route: "route".into(),
             len: 1,
             digest: "digest".into(),
+            conversation_digest: None,
+            terminal_without_tools: false,
             image_projection_start: None,
         });
         let before = serde_json::to_value(&session.messages).unwrap();

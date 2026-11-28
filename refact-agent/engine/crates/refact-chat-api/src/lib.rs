@@ -675,6 +675,11 @@ pub struct SentProviderHistory {
     pub route: String,
     pub len: usize,
     pub digest: String,
+    /// Secondary proof used only at a deliberate no-tools phase boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_without_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_projection_start: Option<usize>,
 }

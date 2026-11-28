@@ -3534,7 +3534,7 @@ async fn resume_agent_for_parent_run(
                         refact_core::chat_types::delivery_id_of_message(message)
                             == Some(delivery.id.as_str())
                     }) {
-                        followup_messages.extend(delivery.stamp_messages());
+                        followup_messages.extend(crate::chat::delivery::delivery_tail(delivery));
                     }
                 }
                 messages.splice(continuation_start..continuation_start, followup_messages);
@@ -4111,14 +4111,23 @@ pub(super) async fn install_resumed_session(
         session.thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
         session.thread.worktree = config.worktree.clone();
         if start {
-            session.replace_messages(messages.to_vec());
+            // Resuming appends a continuation to the saved history; it is not a
+            // history reset. Old runners never used the developer-input layout.
+            if session.thread.sent_provider_history.is_none() {
+                session.thread.codex_developer_instructions = false;
+            }
+            session.mirror_runner_messages(messages.to_vec());
             session.refresh_runner_history()?;
+            session.increment_version();
             session.set_runtime_state(crate::chat::types::SessionState::Generating, None);
         } else {
             session.increment_version();
         }
     } else {
         let mut thread = trajectory.thread.clone();
+        if start && thread.sent_provider_history.is_none() {
+            thread.codex_developer_instructions = false;
+        }
         thread.autonomous_no_confirm &= config.autonomous_no_confirm;
         thread.auto_approve_editing_tools &= config.auto_approve_editing_tools;
         thread.auto_approve_dangerous_commands &= config.auto_approve_dangerous_commands;
