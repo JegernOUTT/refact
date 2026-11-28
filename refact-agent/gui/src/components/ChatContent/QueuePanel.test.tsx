@@ -36,6 +36,7 @@ beforeEach(() => {
 });
 it("keeps wire order in a four-row scroll container and status live only on text", () => {
   const { rerender } = render(<QueuePanel queuedItems={items} isBusy />);
+  fireEvent.click(screen.getByRole("button", { name: /^Queued/ }));
   expect(screen.getByTestId("queue-list")).toHaveAttribute(
     "data-visible-rows",
     "4",
@@ -52,33 +53,37 @@ it("keeps wire order in a four-row scroll container and status live only on text
   rerender(<QueuePanel queuedItems={items} isBusy={false} />);
   expect(screen.getByRole("status")).toHaveTextContent("6 ready to deliver");
 });
-it("remembers collapsed state independently when switching threads and remounting", async () => {
+it("starts collapsed and remembers disclosure choices per thread across remounts", async () => {
   const view = (id: string) => (
     <ChatThreadProvider chatId={id}>
       <QueuePanel queuedItems={items} isBusy />
     </ChatThreadProvider>
   );
   const { rerender, unmount } = render(view("thread-a"));
-  const toggle = screen.getByTestId("transcript-toggle");
-  expect(toggle).toHaveTextContent("Queued");
-  expect(toggle).toHaveAttribute("aria-expanded", "true");
-  fireEvent.click(toggle);
-  expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await waitFor(() => expect(screen.queryByTestId("queue-list")).toBeNull());
-  rerender(view("thread-b"));
+  const toggle = () => screen.getByRole("button", { name: /^Queued/ });
+  expect(toggle()).toHaveTextContent("6 messages");
+  expect(toggle()).toHaveTextContent("6 after step");
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("queue-list")).not.toBeInTheDocument();
+  fireEvent.click(toggle());
   expect(screen.getByTestId("queue-list")).toBeVisible();
+  rerender(view("thread-b"));
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("queue-list")).not.toBeInTheDocument();
   rerender(view("thread-a"));
-  expect(screen.queryByTestId("queue-list")).toBeNull();
+  expect(toggle()).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByTestId("queue-list")).toBeVisible();
+  fireEvent.click(toggle());
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
+  await waitFor(() => expect(screen.queryByTestId("queue-list")).toBeNull());
   unmount();
   render(view("thread-a"));
-  expect(screen.getByTestId("transcript-toggle")).toHaveAttribute(
-    "aria-expanded",
-    "false",
-  );
+  expect(toggle()).toHaveAttribute("aria-expanded", "false");
 });
 
 it("raises the list cap only while a surviving row is expanded", () => {
   const { rerender } = render(<QueuePanel queuedItems={items} isBusy />);
+  fireEvent.click(screen.getByRole("button", { name: /^Queued/ }));
   const list = screen.getByTestId("queue-list");
   expect(list).toHaveAttribute("data-expanded-row", "false");
   fireEvent.click(screen.getAllByTestId("row")[4]);
@@ -118,6 +123,7 @@ it("leaves recovery commands in the recovery panel while retaining unrelated que
     <QueuePanel queuedItems={[recoveryItem, items[1]]} isBusy={false} />,
     { preloadedState: { chat } },
   );
+  fireEvent.click(screen.getByRole("button", { name: /^Queued/ }));
   expect(screen.getAllByTestId("row")).toHaveLength(1);
   expect(screen.getByRole("status")).toHaveTextContent("1 ready to deliver");
   rerender(<QueuePanel queuedItems={[recoveryItem]} isBusy={false} />);

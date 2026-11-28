@@ -650,6 +650,10 @@ test("Stop cancels the accepted running turn without submitting the next draft",
       .toMatchObject({
         ack: { accepted: true, result: accepted },
       });
+    const queueToggle = page.getByRole("button", { name: /^Queued/ });
+    await expect(queueToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(queueToggle).toContainText("1 message");
+    await queueToggle.click();
     await expect(queue.getByText(prompt, { exact: true })).toBeVisible();
 
     const turn = { version: 1, turn_id: 1 } as const;

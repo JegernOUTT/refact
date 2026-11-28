@@ -42,9 +42,9 @@ const ThreadQueuePanel: React.FC<QueuePanelProps & { chatId: string }> = ({
   const storageKey = `refact:queue-open:${chatId}`;
   const [isOpen, setIsOpen] = useState(() => {
     try {
-      return sessionStorage.getItem(storageKey) !== "false";
+      return sessionStorage.getItem(storageKey) === "true";
     } catch {
-      return true;
+      return false;
     }
   });
   useEffect(() => {

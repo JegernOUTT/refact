@@ -71,6 +71,18 @@ for (const [width, scheme] of [
       await tab.click();
       await expect(body).toBeHidden();
       await expect(tab).toHaveAttribute("aria-expanded", "false");
+      const icon = title.locator("svg");
+      const header = panel.locator("header");
+      const [iconBox, headerBox] = await Promise.all([
+        icon.boundingBox(),
+        header.boundingBox(),
+      ]);
+      if (!iconBox || !headerBox)
+        throw new Error("Missing terminal header icon");
+      const spaceAbove = iconBox.y - headerBox.y;
+      const spaceBelow =
+        headerBox.y + headerBox.height - (iconBox.y + iconBox.height);
+      expect(Math.abs(spaceAbove - spaceBelow)).toBeLessThanOrEqual(1);
 
       await tab.click();
       await expect(body).toBeVisible();
@@ -111,6 +123,7 @@ for (const width of [1200, 480]) {
   }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto("/tests/e2e/route-showcase.html?route=queue");
+    await page.getByRole("button", { name: /^Queued/ }).click();
     const items = page.getByTestId("queued-item");
     await expect(items.first()).toBeVisible();
     while ((await items.count()) > 1) {
@@ -142,6 +155,7 @@ test("choosing a queue delivery mode keeps an empty composer expanded", async ({
 }) => {
   await page.setViewportSize({ width: 1200, height: 900 });
   await page.goto("/tests/e2e/route-showcase.html?route=queue");
+  await page.getByRole("button", { name: /^Queued/ }).click();
   const items = page.getByTestId("queued-item");
   await expect(items.first()).toBeVisible();
   const textarea = page.getByTestId("chat-form-textarea");

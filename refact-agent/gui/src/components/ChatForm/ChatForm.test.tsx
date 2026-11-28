@@ -1586,6 +1586,7 @@ describe("ChatForm", () => {
       expect(form.className).toContain("chatFormExpanded");
     });
 
+    await user.click(screen.getByRole("button", { name: /^Queued/ }));
     const chip = screen.getByRole("combobox", { name: /In order/ });
     act(() => chip.focus());
     await user.keyboard(" ");

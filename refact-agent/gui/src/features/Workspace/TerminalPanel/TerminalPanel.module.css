@@ -63,12 +63,13 @@
   align-items: center;
   gap: var(--rf-space-1);
   min-height: var(--rf-transcript-row-h);
-  padding: var(--rf-space-1) var(--rf-space-1) 0 var(--rf-space-3);
+  padding: var(--rf-space-2xs) var(--rf-space-1) var(--rf-space-2xs)
+    var(--rf-space-3);
   border-bottom: var(--rf-hairline) solid transparent;
 }
 
 .panel[data-open="true"] .header {
-  padding-bottom: var(--rf-space-1);
+  padding-block: var(--rf-space-1);
   border-bottom-color: var(--rf-border);
 }
 

@@ -28,6 +28,7 @@ import { Toolbar } from "../../src/components/Toolbar/Toolbar";
 import { WorkspaceView } from "../../src/features/Workspace/WorkspaceView";
 import { InnerApp } from "../../src/features/App";
 import { WorkspaceShell } from "../../src/features/Workspace/WorkspaceShell";
+import { terminalSlice } from "../../src/features/Workspace/TerminalPanel/terminalSlice";
 import { WorkPanel } from "../../src/features/Workspace/WorkPanel/WorkPanel";
 import { ToolContent } from "../../src/components/ChatContent/ToolsContent";
 import { resumeReceipt } from "../../src/components/Tools/AgenticTool/resumeFixtures";
@@ -3103,8 +3104,7 @@ const preloadedState: Partial<RootState> = {
   ...(workspaceChromeRoute
     ? {
         terminal: {
-          sessionsByChat: {},
-          activeProcessIdByChat: {},
+          ...terminalSlice.getInitialState(),
           workbenchOpenByChat: { [chatId]: true },
         },
       }

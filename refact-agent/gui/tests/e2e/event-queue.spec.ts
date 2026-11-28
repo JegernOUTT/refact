@@ -1,5 +1,8 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 const route = "/tests/e2e/route-showcase.html?route=queue";
+function queueToggle(page: Page) {
+  return page.getByRole("button", { name: /^Queued/ });
+}
 async function chooseTiming(page: Page, item: Locator, label: string) {
   await item.getByRole("combobox").click();
   await page.getByRole("option", { name: new RegExp(`^${label}`) }).click();
@@ -8,6 +11,7 @@ for (const width of [330, 1280]) {
   test(`queue controls and mock boundaries at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(route);
+    await queueToggle(page).click();
     await expect(page.getByTestId("queued-item")).toHaveCount(5);
     expect(
       await page
@@ -71,6 +75,7 @@ for (const width of [330, 1280]) {
 }
 test("cancel delivery and edit a legacy priority message", async ({ page }) => {
   await page.goto(route);
+  await queueToggle(page).click();
   const agent = page.locator('[data-delivery-id="delivery-agent-1"]');
   await agent.getByRole("button", { name: /Cancel pending delivery/ }).click();
   await expect(agent).toHaveCount(0);
@@ -90,11 +95,16 @@ for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width, height: 1000 });
       await page.emulateMedia({ reducedMotion: "reduce" });
       await page.goto(`${route}&queue_count=6&theme=${theme}&waiting=1`);
-      await expect(page.getByTestId("queued-item")).toHaveCount(6);
+      const toggle = queueToggle(page);
+      const list = page.getByTestId("queue-list");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(toggle).toContainText("6 messages");
       await expect(page.getByTestId("queue-header")).toContainText(
         "delivering now",
       );
-      const list = page.getByTestId("queue-list");
+      await expect(list).not.toBeVisible();
+      await toggle.click();
+      await expect(page.getByTestId("queued-item")).toHaveCount(6);
       // Only the tail is stable in the virtualized transcript.
       await expect(
         page
@@ -113,16 +123,13 @@ for (const theme of ["light", "dark"]) {
         agent.getByRole("radio", { name: "When idle" }),
       ).toBeChecked();
       await expect(list).toHaveAttribute("data-expanded-row", "true");
-      const queueToggle = page
-        .getByTestId("transcript-toggle")
-        .filter({ hasText: "Queued" });
-      await expect(queueToggle).toHaveAttribute("aria-expanded", "true");
-      await queueToggle.focus();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      await toggle.focus();
       await page.keyboard.press("Space");
-      await expect(queueToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
       await expect(list).not.toBeVisible();
       await page.keyboard.press("Enter");
-      await expect(queueToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
       await expect(list).toBeVisible();
       await list.evaluate((element) => {
         element.scrollTop = element.scrollHeight;
@@ -135,6 +142,7 @@ for (const width of [330, 1280]) {
   test(`100 long deliveries remain accessible ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 });
     await page.goto(`${route}&queue_count=100`);
+    await queueToggle(page).click();
     await expect(page.getByTestId("queued-item")).toHaveCount(100);
     const last = page.locator('[data-delivery-id="delivery-stress-100"]');
     await last.scrollIntoViewIfNeeded();
@@ -153,6 +161,7 @@ for (const width of [330, 1280]) {
   }) => {
     await page.setViewportSize({ width, height: 1000 });
     await page.goto(`${route}&queue_error=1`);
+    await queueToggle(page).click();
     const item = page.locator('[data-delivery-id="delivery-agent-1"]');
     await chooseTiming(page, item, "When idle");
     await expect(item.getByRole("alert")).toHaveText(
@@ -177,6 +186,7 @@ for (const width of [330, 1280]) {
   }) => {
     await page.setViewportSize({ width, height: 1000 });
     await page.goto(`${route}&queue_pending=1`);
+    await queueToggle(page).click();
     const item = page.locator('[data-delivery-id="delivery-agent-1"]');
     await chooseTiming(page, item, "When idle");
     await expect(item).toHaveAttribute("aria-busy", "true");
@@ -203,6 +213,7 @@ for (const width of [330, 1280]) {
 test("row entry motion honors reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto(route);
+  await queueToggle(page).click();
   const item = page.getByTestId("queued-item").first();
   await expect(item).toBeVisible();
   expect(
@@ -254,6 +265,7 @@ test("mixed queued commands use priority routes, deliveries keep timing", async 
   page,
 }) => {
   await page.goto(`${route}&queue_commands=1`);
+  await queueToggle(page).click();
   await expect(page.getByTestId("queued-item")).toHaveCount(8);
   for (const [id, title] of commandRows) {
     const item = page.locator(`[data-delivery-id="${id}"]`);
@@ -352,6 +364,7 @@ test("mixed queue mock rejects crossed delivery and command routes", async ({
   page,
 }) => {
   await page.goto(`${route}&queue_commands=1`);
+  await queueToggle(page).click();
   await expect(page.getByTestId("queued-item")).toHaveCount(8);
   const statuses = await page.evaluate(async () => {
     const base = "/v1/chats/showcase-chat";
