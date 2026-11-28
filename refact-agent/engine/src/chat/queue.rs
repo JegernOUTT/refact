@@ -2303,9 +2303,13 @@ pub(crate) async fn handle_tool_decisions_guarded(
         };
         if accepted == Some(true) {
             if !aborted_before_start_generation(&session_arc).await {
-                start_generation(app, session_arc).await;
-            } else {
-                session_arc.lock().await.sent_history_confirmation = None;
+                start_generation(app, session_arc.clone()).await;
+            }
+            let mut session = session_arc.lock().await;
+            if session.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
+                confirmation.approved && confirmation.id == decisions[0].tool_call_id
+            }) {
+                session.sent_history_confirmation = None;
             }
         } else if accepted == Some(false) {
             maybe_save_trajectory_background(app, session_arc);

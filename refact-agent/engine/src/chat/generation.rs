@@ -5122,6 +5122,7 @@ mod tests {
     async fn code_mode_model_override_and_toggle_use_effective_model_on_provider_wire() {
         use axum::{extract::State, routing::post, Json, Router};
         use crate::caps::ChatModelRecord;
+        use refact_core::chat_types::{DeliveryStatus, PendingDelivery, PushMode};
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let root = tempfile::tempdir().unwrap();
@@ -5279,6 +5280,63 @@ mod tests {
                         &mut live, &[decision], None, "stop-unannounced-exposure-change", None,
                     ), Some(false));
                     assert_eq!(live.thread.sent_provider_history, checkpoint);
+                    assert!(rx.try_recv().is_err());
+                    drop(live);
+
+                    assert!(matches!(
+                        start_generation_iteration(app, &session, &gcx, None, false).await,
+                        GenerationAttemptStart::Generated {
+                            result: Ok(GenerationResult::PausedForUserDecision), ..
+                        }
+                    ));
+                    let suffix = "queued suffix after Force";
+                    let delivery = PendingDelivery::new(
+                        vec![ChatMessage::new("user".into(), suffix.into())],
+                        PushMode::Append,
+                        "test.history-confirmation",
+                        false,
+                    );
+                    let delivery_id = delivery.id.clone();
+                    {
+                        let mut live = session.lock().await;
+                        let id = live.runtime.pause_reasons[0].tool_call_id.clone();
+                        live.restore_pending_deliveries(vec![delivery]);
+                        assert_eq!(super::super::queue::apply_sent_history_decision(
+                            &mut live,
+                            &[refact_chat_api::ToolDecisionItem { tool_call_id: id, accepted: true }],
+                            None,
+                            "force-unannounced-exposure-change",
+                            None,
+                        ), Some(true));
+                    }
+                    match start_generation_iteration(app, &session, &gcx, None, false).await {
+                        GenerationAttemptStart::Generated {
+                            result: Ok(GenerationResult::Completed), ..
+                        } => {}
+                        GenerationAttemptStart::Generated { result: Err(error), .. } =>
+                            panic!("approved retry failed: {}", error.message),
+                        _ => panic!("queued append prevented exact approved dispatch"),
+                    }
+                    let forced = rx.try_recv().expect("Force must reach the provider once");
+                    let forced_messages = forced["messages"].as_array().unwrap();
+                    assert!(forced_messages.iter().all(|msg| msg["content"] != suffix));
+                    {
+                        let live = session.lock().await;
+                        assert!(live.sent_history_confirmation.is_none());
+                        assert_eq!(live.delivery_status(&delivery_id), DeliveryStatus::Pending);
+                        assert_ne!(live.thread.sent_provider_history, checkpoint);
+                    }
+                    assert!(matches!(
+                        start_generation_iteration(app, &session, &gcx, None, false).await,
+                        GenerationAttemptStart::Generated {
+                            result: Ok(GenerationResult::Completed), ..
+                        }
+                    ), "retained delivery must be an append-only continuation");
+                    let continued = rx.try_recv().expect("continuation must reach the provider");
+                    let continued_messages = continued["messages"].as_array().unwrap();
+                    assert!(continued_messages.starts_with(forced_messages));
+                    assert_eq!(continued_messages.last().unwrap()["content"], suffix);
+                    assert_eq!(session.lock().await.delivery_status(&delivery_id), DeliveryStatus::Delivered);
                     assert!(rx.try_recv().is_err());
                     break;
                 }

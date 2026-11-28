@@ -3161,9 +3161,13 @@ impl ChatSession {
             let settings = self.settings.lock().unwrap();
             settings.awaiting_dispatch.is_some() && !settings.dispatched
         };
+        let approved_history_retry = self.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
+            confirmation.approved && confirmation.draft_id.is_none()
+        });
         if self.command_queue.is_empty()
             || !(self.wait_delivery_boundary
                 || (!current_send_unsent
+                    && !approved_history_retry
                     && self.command_queue.iter().any(|request| {
                         !request.priority
                             && matches!(request.command, ChatCommand::UserMessage { .. })
@@ -3300,6 +3304,11 @@ impl ChatSession {
         if self.runtime.interruption.is_some()
             || self.planner_paused()
             || self.planner_pause_pending_tools
+            || (delivery.push != PushMode::Preempt
+                && self.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
+                    confirmation.approved
+                        || self.runtime.pause_reasons.iter().any(|reason| reason.tool_call_id == confirmation.id)
+                }))
         {
             return false;
         }
