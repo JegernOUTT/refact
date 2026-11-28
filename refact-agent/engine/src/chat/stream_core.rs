@@ -3250,6 +3250,16 @@ fn invalidate_count_handoff() {
     });
 }
 
+struct BorrowedMessages<'a>(&'a [refact_core::chat_types::ChatMessage]);
+
+impl refact_privacy::PrivacyAudited for BorrowedMessages<'_> {
+    fn privacy_records(
+        &self,
+    ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
+        refact_privacy::records_from_messages(self.0)
+    }
+}
+
 fn build_audited_secondary_http(
     gcx: &crate::global_context::SharedGlobalContext,
     llm_request: &LlmRequest,
@@ -3257,18 +3267,10 @@ fn build_audited_secondary_http(
     adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     adapter_settings: &AdapterSettings,
 ) -> Result<HttpParts, String> {
-    struct BorrowedRequest<'a>(&'a LlmRequest);
-    impl refact_privacy::PrivacyAudited for BorrowedRequest<'_> {
-        fn privacy_records(
-            &self,
-        ) -> Result<Vec<(usize, refact_privacy::FileRecord)>, refact_privacy::PrivacyAuditError> {
-            refact_privacy::PrivacyAudited::privacy_records(self.0)
-        }
-    }
-    let cleared_request = clear_for_model(gcx, BorrowedRequest(llm_request), model_rec)
+    clear_for_model(gcx, BorrowedMessages(&llm_request.messages), model_rec)
         .map_err(|refusal| refusal.model_facing().to_string())?;
     adapter
-        .build_http((*cleared_request).0, adapter_settings)
+        .build_http(llm_request, adapter_settings)
         .map_err(|error| format!("Failed to build LLM request: {error}"))
 }
 
@@ -3444,10 +3446,8 @@ async fn prepare_owned_llm_stream_request(
     let chat_id = params.chat_id.clone();
     let gcx = app.gcx.clone();
     let model = params.model_rec.clone();
-    let previous_litellm_history = if request.append_only_history
-        && litellm
-        && wire_format == WireFormat::OpenaiChatCompletions
-    {
+    let append_only = request.append_only_history;
+    let previous_history = if append_only {
         match filename_policy.as_ref().and_then(|(_, session)| session.upgrade()) {
             Some(session) => tokio::select! {
                 biased;
@@ -3461,13 +3461,12 @@ async fn prepare_owned_llm_stream_request(
     } else {
         None
     };
-    let (mut http_parts, http_body, estimated_wire_size, adapter_settings, filename, sent_history) = tokio::select! {
+    let (mut http_parts, adapter_settings, filename) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
         prepared = prepare_wire_on_worker(move |cancellation| {
-            let model_id = request.model_id.clone();
             let (audited_policy, history_session) = match filename_policy {
                 Some((policy, session)) => (policy, Some(session)),
                 None => {
@@ -3486,36 +3485,16 @@ async fn prepare_owned_llm_stream_request(
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?
             };
             check_wire_cancellation(cancellation)?;
-            let sent_history = if request.append_only_history && history_session.is_some() {
-                let route = super::cache_diagnostics::sent_history_route(
-                    &model_id, &model.name, wire_format, &http_parts.url,
-                );
-                let prepared = super::cache_diagnostics::prepare_sent_history(
-                    route, &http_parts.body, wire_format, litellm, previous_litellm_history.as_ref(),
-                    || check_wire_cancellation(cancellation).map_err(String::from),
-                )?;
-                Some(Arc::new(prepared))
-            } else {
-                None
-            };
-            check_wire_cancellation(cancellation)?;
-            crate::chat::cache_diagnostics::log_provider_request_hashes(
-                chat_id.as_deref(), &model_id, &http_parts.body,
-            );
-            let estimated_size = prepare_started_at.map(|_| json_value_size_estimate(&http_parts.body) as u64);
-            check_wire_cancellation(cancellation)?;
-            let http_body = serde_json::to_vec(&http_parts.body)
-                .map_err(|error| LlmStreamError::new(format!("Failed to serialize LLM request: {error}"), false))?;
             let filename = FilenameDispatch {
                 audited_policy: std::sync::Mutex::new(audited_policy),
                 messages: request.messages,
                 model: model.id,
                 history_session,
             };
-            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings, filename, sent_history))
+            Ok((http_parts, adapter_settings, filename))
         }) => prepared?,
     };
-    let fence = RequestFence {
+    let mut fence = RequestFence {
         app: app.clone(),
         published_provider: published_provider()
             .filter(|provider| provider.instance == provider_instance)
@@ -3524,9 +3503,77 @@ async fn prepare_owned_llm_stream_request(
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
         filename: Some(Arc::new(filename)),
-        sent_history,
+        sent_history: None,
         codex_developer_instructions,
     };
+    let route = super::cache_diagnostics::sent_history_route(
+        &model_id, &params.model_rec.name, wire_format, &http_parts.url,
+    );
+    let previous = previous_history.as_ref().filter(|old| old.route == route);
+    let previous_len = previous.map_or(0, |old| old.len);
+    let image_start = previous.and_then(|old| old.image_projection_start);
+    let start = image_start.unwrap_or(previous_len);
+    let direct_transport = !params.model_rec.extra_headers.contains_key(
+        refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER,
+    ) && params.model_rec.credential.is_none();
+    let mutated = if let Some(id) = chat_id.as_deref() {
+        let filename = fence.filename.as_ref().expect("filename audit");
+        let authorize = || async {
+            fence.verify().await?;
+            verify_provider_request().await.map_err(String::from)?;
+            fence.verify_filename(None)?;
+            clear_for_model(&app.gcx, BorrowedMessages(&filename.messages), &params.model_rec)
+                .map_err(|refusal| refusal.model_facing().to_string())?;
+            if abort_requested(params.abort_flag.as_ref()) {
+                return Err(ABORT_ERROR_MESSAGE.to_owned());
+            }
+            if let Some(budget) = &params.recovery_budget {
+                budget.check()?;
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_abort_signal(params.abort_token.clone()) => {
+                return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
+            }
+            result = super::image_dispatch::project(
+                app, id, wire_format, &mut http_parts, &filename.messages, start, previous_len, direct_transport, authorize,
+            ) => result?,
+        }
+    } else {
+        false
+    };
+    let record_history = append_only && fence.filename.as_ref().is_some_and(|file| file.history_session.is_some());
+    let logging_id = model_id.clone();
+    let (mut http_parts, http_body, estimated_wire_size, sent_history) = tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => {
+            return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
+        }
+        prepared = prepare_wire_on_worker(move |cancellation| {
+            let sent_history = if record_history {
+                let prepared = super::cache_diagnostics::prepare_sent_history(
+                    route, &http_parts.body, wire_format, litellm, previous_history.as_ref(),
+                    || check_wire_cancellation(cancellation).map_err(String::from),
+                )?;
+                prepared.checkpoint(previous_history.as_ref())?;
+                Some(Arc::new(prepared.with_image_projection_start(image_start.or(mutated.then_some(start)))))
+            } else {
+                None
+            };
+            check_wire_cancellation(cancellation)?;
+            crate::chat::cache_diagnostics::log_provider_request_hashes(
+                chat_id.as_deref(), &logging_id, &http_parts.body,
+            );
+            let estimated_size = prepare_started_at.map(|_| json_value_size_estimate(&http_parts.body) as u64);
+            check_wire_cancellation(cancellation)?;
+            let http_body = serde_json::to_vec(&http_parts.body)
+                .map_err(|error| LlmStreamError::new(format!("Failed to serialize LLM request: {error}"), false))?;
+            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, sent_history))
+        }) => prepared?,
+    };
+    fence.sent_history = sent_history;
     let mut snapshot_for_commit = None;
 
     if let Some(chat_id) = &params.chat_id {

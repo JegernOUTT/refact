@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use refact_llm::adapters::google_cloudcode::GEMINI_API_BASE_URL;
 use refact_core::model_caps::{resolve_model_caps, ModelCapabilities, ResolvedCaps};
 use refact_core::provider_types::{available_model_from_catalog_and_live, LiveModelFields};
 use refact_core::llm_types::WireFormat;
@@ -183,7 +184,7 @@ impl ProviderTrait for GoogleGeminiProvider {
     }
 
     fn default_wire_format(&self) -> WireFormat {
-        WireFormat::OpenaiChatCompletions
+        WireFormat::GoogleCloudCode
     }
 
     fn model_filter_regex(&self) -> Option<&'static str> {
@@ -202,7 +203,7 @@ fields:
       - sl_label: "Get API Key"
         sl_goto: "https://aistudio.google.com/apikey"
 description: |
-  Google Gemini models via the OpenAI-compatible API.
+  Google Gemini models via the native Gemini API.
 available:
   on_your_laptop_possible: true
   when_isolated_possible: true
@@ -241,9 +242,7 @@ available:
             enabled: self.enabled && !api_key.is_empty() && !self.enabled_models.is_empty(),
             readonly: false,
             wire_format: self.default_wire_format(),
-            chat_endpoint:
-                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-                    .to_string(),
+            chat_endpoint: GEMINI_API_BASE_URL.to_string(),
 
             api_key,
             auth_token: String::new(),
@@ -384,6 +383,23 @@ available:
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gemini_runtime_uses_native_google_codec() {
+        let provider = GoogleGeminiProvider {
+            api_key: "test-key".to_string(),
+            enabled: true,
+            enabled_models: vec!["gemini-2.5-pro".to_string()],
+            ..Default::default()
+        };
+        let runtime = provider.build_runtime().unwrap();
+        assert!(runtime.enabled);
+        assert_eq!(runtime.wire_format, WireFormat::GoogleCloudCode);
+        assert_eq!(runtime.chat_endpoint, "https://generativelanguage.googleapis.com");
+        assert_eq!(runtime.api_key, "test-key");
+        assert!(runtime.auth_token.is_empty());
+        assert!(runtime.extra_headers.is_empty());
+    }
 
     #[test]
     fn test_models_dev_gemini_parse_uses_resolved_caps() {

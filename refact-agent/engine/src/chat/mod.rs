@@ -66,6 +66,9 @@ pub(crate) use handlers::instant_settings::{
     test_command_request,
 };
 pub mod history_limit;
+mod image_artifacts;
+mod image_dispatch;
+mod image_files;
 pub mod internal_roles;
 pub mod linearize;
 pub mod notifications;

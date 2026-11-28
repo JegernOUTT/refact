@@ -1,5 +1,5 @@
-wire_format: openai_chat_completions
-chat_endpoint: https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+wire_format: google_cloud_code
+chat_endpoint: https://generativelanguage.googleapis.com
 api_key: AI...
 
 running_models:

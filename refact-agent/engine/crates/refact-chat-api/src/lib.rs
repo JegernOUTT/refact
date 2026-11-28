@@ -674,6 +674,8 @@ pub struct SentProviderHistory {
     pub route: String,
     pub len: usize,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_projection_start: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

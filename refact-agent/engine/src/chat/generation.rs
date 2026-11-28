@@ -7579,6 +7579,7 @@ mod tests {
             route: "route".into(),
             len: 1,
             digest: "digest".into(),
+            image_projection_start: None,
         });
         let before = serde_json::to_value(&session.messages).unwrap();
         let thread = session.thread.clone();

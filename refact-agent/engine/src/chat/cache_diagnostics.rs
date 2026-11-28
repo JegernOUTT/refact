@@ -104,6 +104,11 @@ pub(super) struct PreparedSentHistory {
 }
 
 impl PreparedSentHistory {
+    pub(super) fn with_image_projection_start(mut self, start: Option<usize>) -> Self {
+        self.checkpoint.image_projection_start = start;
+        self
+    }
+
     pub(super) fn checkpoint(
         &self,
         previous: Option<&SentProviderHistory>,
@@ -136,6 +141,7 @@ pub(super) fn prepare_sent_history(
     let body = body.as_object().ok_or(MALFORMED_HISTORY)?;
     let (request, key) = match wire {
         WireFormat::OpenaiResponses => (body, "input"),
+        WireFormat::GoogleCloudCode if body.contains_key("contents") => (body, "contents"),
         WireFormat::GoogleCloudCode => (
             body.get("request")
                 .and_then(Value::as_object)
@@ -205,6 +211,7 @@ pub(super) fn prepare_sent_history(
         route,
         len: items.len(),
         digest: hex::encode(prefix_digests[items.len()]),
+        image_projection_start: None,
     };
     Ok(PreparedSentHistory {
         checkpoint,
@@ -305,7 +312,7 @@ mod tests {
             (OpenaiResponses, json!([])),
             (OpenaiResponses, json!({"input": "not an array"})),
             (OpenaiResponses, json!({"input": null})),
-            (GoogleCloudCode, json!({"contents": []})),
+            (GoogleCloudCode, json!({"contents": null})),
             (GoogleCloudCode, json!({"request": []})),
             (GoogleCloudCode, json!({"request": {"contents": {}}})),
         ] {

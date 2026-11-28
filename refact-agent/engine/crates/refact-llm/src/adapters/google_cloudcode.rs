@@ -4,7 +4,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use refact_core::chat_types::{ChatContent, ChatMessage, ChatUsage};
+use refact_core::chat_types::{ChatContent, ChatMessage, ChatToolCall, ChatUsage};
 use refact_core::antigravity_client::{antigravity_headers, ANTIGRAVITY_VERSION};
 use crate::adapter::{
     insert_extra_headers, AdapterSettings, HttpParts, LlmWireAdapter, StreamParseError,
@@ -13,6 +13,7 @@ use crate::canonical::{CanonicalToolChoice, LlmRequest, LlmStreamDelta};
 use crate::params::ReasoningIntent;
 
 const PROJECT_HEADER: &str = "x-refact-internal-cloudcode-project";
+pub const GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 pub struct GoogleCloudCodeAdapter;
 
@@ -22,6 +23,10 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
+        if settings.endpoint.trim_end_matches('/') == GEMINI_API_BASE_URL {
+            return build_public_gemini_http(req, settings);
+        }
+
         let mut extra_headers = settings.extra_headers.clone();
         let project = extra_headers
             .remove(PROJECT_HEADER)
@@ -48,84 +53,7 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         }
         insert_extra_headers(&mut headers, &extra_headers);
 
-        let (system, contents) = convert_history(&req.messages, req.append_only_history);
-        let mut inner = Map::new();
-        inner.insert("contents".to_string(), Value::Array(contents));
-        if !system.is_empty() {
-            inner.insert(
-                "systemInstruction".to_string(),
-                json!({"role": "user", "parts": [{"text": system}]}),
-            );
-        }
-
-        let tools_allowed =
-            settings.supports_tools && !matches!(req.tool_choice, Some(CanonicalToolChoice::None));
-        let mut has_tools = false;
-        if tools_allowed {
-            if let Some(tools) = req.tools.as_ref() {
-                let declarations = convert_tools(tools);
-                if !declarations.is_empty() {
-                    has_tools = true;
-                    inner.insert(
-                        "tools".to_string(),
-                        Value::Array(
-                            declarations
-                                .into_iter()
-                                .map(|declaration| json!({"functionDeclarations": [declaration]}))
-                                .collect(),
-                        ),
-                    );
-                }
-            }
-        }
-
-        let generation_config = generation_config(req, settings);
-        if !generation_config.is_empty() {
-            inner.insert(
-                "generationConfig".to_string(),
-                Value::Object(generation_config),
-            );
-        }
-
-        if let Some(extra) = req.extra_body.as_ref() {
-            for (key, value) in extra {
-                if !matches!(
-                    key.as_str(),
-                    "contents"
-                        | "systemInstruction"
-                        | "tools"
-                        | "toolConfig"
-                        | "generationConfig"
-                        | "sessionId"
-                ) {
-                    inner.insert(key.clone(), value.clone());
-                }
-            }
-        }
-        if has_tools {
-            match req.tool_choice.as_ref() {
-                Some(CanonicalToolChoice::Required) => {
-                    inner.insert(
-                        "toolConfig".to_string(),
-                        json!({"functionCallingConfig": {"mode": "VALIDATED"}}),
-                    );
-                }
-                Some(CanonicalToolChoice::Function {
-                    name,
-                }) => {
-                    inner.insert(
-                        "toolConfig".to_string(),
-                        json!({
-                            "functionCallingConfig": {
-                                "mode": "VALIDATED",
-                                "allowedFunctionNames": [name]
-                            }
-                        }),
-                    );
-                }
-                _ => {}
-            }
-        }
+        let mut inner = generate_content_body(req, settings, false);
         let session_id = session_id(&req.messages);
         inner.insert("sessionId".to_string(), json!(session_id));
         let request_id = request_id(&project, &settings.model_name, &inner);
@@ -400,15 +328,137 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
     }
 }
 
-#[cfg(test)]
-fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
-    convert_history(messages, false)
+fn build_public_gemini_http(req: &LlmRequest, settings: &AdapterSettings) -> Result<HttpParts, String> {
+    if !settings.auth_token.is_empty() || settings.extra_headers.contains_key(PROJECT_HEADER) {
+        return Err("Antigravity Cloud Code credentials cannot be used with public Gemini".into());
+    }
+    if settings.api_key.trim().is_empty() {
+        return Err("Google Gemini API key is not configured".into());
+    }
+    let model = settings.model_name.strip_prefix("models/").unwrap_or(&settings.model_name);
+    if model.is_empty() || !model.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)) {
+        return Err("invalid Google Gemini model name".into());
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let mut api_key = HeaderValue::from_str(&settings.api_key)
+        .map_err(|error| format!("invalid Google Gemini API key: {error}"))?;
+    api_key.set_sensitive(true);
+    headers.insert("x-goog-api-key", api_key);
+    insert_extra_headers(&mut headers, &settings.extra_headers);
+
+    Ok(HttpParts {
+        url: format!("{GEMINI_API_BASE_URL}/v1beta/models/{model}:streamGenerateContent?alt=sse"),
+        headers,
+        body: Value::Object(generate_content_body(req, settings, true)),
+    })
 }
 
-fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<Value>) {
+fn generate_content_body(
+    req: &LlmRequest,
+    settings: &AdapterSettings,
+    public: bool,
+) -> Map<String, Value> {
+    let (system, contents) = convert_history(&req.messages, req.append_only_history, public);
+    let mut inner = Map::new();
+    inner.insert("contents".to_string(), Value::Array(contents));
+    if !system.is_empty() {
+        let mut instruction = json!({"parts": [{"text": system}]});
+        if !public {
+            instruction["role"] = json!("user");
+        }
+        inner.insert("systemInstruction".to_string(), instruction);
+    }
+
+    let tools_allowed =
+        settings.supports_tools && !matches!(req.tool_choice, Some(CanonicalToolChoice::None));
+    let mut has_tools = false;
+    if tools_allowed {
+        if let Some(tools) = req.tools.as_ref() {
+            let declarations = convert_tools(tools);
+            if !declarations.is_empty() {
+                has_tools = true;
+                inner.insert(
+                    "tools".to_string(),
+                    if public {
+                        json!([{"functionDeclarations": declarations}])
+                    } else {
+                        Value::Array(
+                        declarations
+                            .into_iter()
+                            .map(|declaration| json!({"functionDeclarations": [declaration]}))
+                            .collect(),
+                        )
+                    },
+                );
+            }
+        }
+    }
+
+    let generation_config = generation_config(req, settings);
+    if !generation_config.is_empty() {
+        inner.insert(
+            "generationConfig".to_string(),
+            Value::Object(generation_config),
+        );
+    }
+
+    if let Some(extra) = req.extra_body.as_ref() {
+        for (key, value) in extra {
+            if !matches!(
+                key.as_str(),
+                "contents"
+                    | "systemInstruction"
+                    | "tools"
+                    | "toolConfig"
+                    | "generationConfig"
+                    | "sessionId"
+            ) && !(public && matches!(key.as_str(),
+                "request" | "project" | "model" | "requestId" | "requestType" | "userAgent"
+            )) {
+                inner.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if has_tools {
+        let mode = if public { "ANY" } else { "VALIDATED" };
+        match req.tool_choice.as_ref() {
+            Some(CanonicalToolChoice::Required) => {
+                inner.insert(
+                    "toolConfig".to_string(),
+                    json!({"functionCallingConfig": {"mode": mode}}),
+                );
+            }
+            Some(CanonicalToolChoice::Function {
+                name,
+            }) => {
+                inner.insert(
+                    "toolConfig".to_string(),
+                    json!({
+                        "functionCallingConfig": {
+                            "mode": mode,
+                            "allowedFunctionNames": [name]
+                        }
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
+    inner
+}
+
+#[cfg(test)]
+fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    convert_history(messages, false, false)
+}
+
+fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) -> (String, Vec<Value>) {
     let mut systems = Vec::new();
     let mut contents = Vec::new();
     let mut call_names = HashMap::new();
+    let mut tool_images = Vec::new();
 
     for message in messages {
         if refact_core::chat_types::is_never_model_visible(message) {
@@ -434,7 +484,10 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
                             .and_then(|extra| extra.get("google_cloud_code_name"))
                             .and_then(Value::as_str)
                             .unwrap_or(&call.function.name);
-                        call_names.insert(call.id.clone(), cloud_code_name.to_string());
+                        call_names.insert(
+                            call.id.clone(),
+                            (cloud_code_name.to_string(), include_tool_call_id(call, public)),
+                        );
                     }
                 }
             }
@@ -461,11 +514,13 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
                                 .unwrap_or(&call.function.name);
                             let mut part = json!({
                                 "functionCall": {
-                                    "id": call.id,
                                     "name": cloud_code_name,
                                     "args": parse_arguments(&call.function.arguments),
                                 }
                             });
+                            if include_tool_call_id(call, public) {
+                                part["functionCall"]["id"] = json!(call.id);
+                            }
                             if let Some(signature) = call
                                 .extra_content
                                 .as_ref()
@@ -482,11 +537,11 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
                 ("model", parts)
             }
             "tool" | "diff" => {
-                let name = call_names
+                let tool = call_names
                     .get(&message.tool_call_id)
                     .cloned()
-                    .or_else(|| literal_tool_name(message));
-                let Some(name) = name else {
+                    .or_else(|| literal_tool_name(message).map(|name| (name, true)));
+                let Some((name, include_id)) = tool else {
                     tracing::debug!(
                         tool_call_id = %message.tool_call_id,
                         "skipping Cloud Code tool result with unknown function name"
@@ -494,16 +549,21 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
                     continue;
                 };
                 let result = tool_result_value(&message.content);
-                (
-                    "user",
-                    vec![json!({
-                        "functionResponse": {
-                            "id": message.tool_call_id,
-                            "name": name,
-                            "response": {"result": result},
-                        }
-                    })],
-                )
+                let mut part = json!({
+                    "functionResponse": {
+                        "name": name,
+                        "response": {"result": result},
+                    }
+                });
+                if include_id {
+                    part["functionResponse"]["id"] = json!(message.tool_call_id);
+                }
+                if public {
+                    tool_images.extend(
+                        content_parts(&message.content).into_iter().filter(|part| part.get("inlineData").is_some()),
+                    );
+                }
+                ("user", vec![part])
             }
             _ => continue,
         };
@@ -511,7 +571,11 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
         if parts.is_empty() {
             continue;
         }
-        let continues_tool_batch = matches!(message.role.as_str(), "tool" | "diff")
+        let is_tool_result = matches!(message.role.as_str(), "tool" | "diff");
+        if !is_tool_result && !tool_images.is_empty() {
+            push_merged_content(&mut contents, "user", std::mem::take(&mut tool_images));
+        }
+        let continues_tool_batch = is_tool_result
             && contents.last().and_then(|item: &Value| item["parts"].as_array())
                 .is_some_and(|previous| previous.iter().all(|part| part.get("functionResponse").is_some()));
         if !append_only || continues_tool_batch {
@@ -521,7 +585,16 @@ fn convert_history(messages: &[ChatMessage], append_only: bool) -> (String, Vec<
         }
     }
 
+    if !tool_images.is_empty() {
+        push_merged_content(&mut contents, "user", tool_images);
+    }
     (systems.join("\n\n"), contents)
+}
+
+fn include_tool_call_id(call: &ChatToolCall, public: bool) -> bool {
+    !public || call.extra_content.as_ref()
+        .and_then(|extra| extra.get("google_cloud_code_had_id"))
+        .and_then(Value::as_bool) != Some(false)
 }
 
 fn signed_thinking_parts(message: &ChatMessage) -> Vec<Value> {
@@ -1184,7 +1257,7 @@ fn parse_usage(usage: &Value) -> ChatUsage {
 mod tests {
     use super::*;
     use crate::canonical::CanonicalToolChoice;
-    use refact_core::chat_types::{ChatToolCall, ChatToolFunction};
+    use refact_core::chat_types::{ChatToolFunction, MultimodalElement};
 
     fn cloudcode_settings(supports_tools: bool, auth_token: &str) -> AdapterSettings {
         let mut extra_headers = HashMap::new();
@@ -1204,6 +1277,162 @@ mod tests {
             native_web_search_enabled: false,
             supports_cache_control: false,
         }
+    }
+
+    fn public_settings() -> AdapterSettings {
+        let mut settings = cloudcode_settings(true, "");
+        settings.endpoint = GEMINI_API_BASE_URL.to_string();
+        settings.api_key = "test-gemini-key".to_string();
+        settings.extra_headers.clear();
+        settings
+    }
+
+    #[test]
+    fn public_gemini_builds_native_api_key_request() {
+        let mut user = ChatMessage::new("user".into(), String::new());
+        user.content = ChatContent::Multimodal(vec![
+            MultimodalElement { m_type: "text".into(), m_content: "Look".into() },
+            MultimodalElement { m_type: "image/png".into(), m_content: "data:image/png;base64,aW1n".into() },
+        ]);
+        let mut request = LlmRequest::new(
+            "ignored-request-model".into(),
+            vec![ChatMessage::new("system".into(), "Be concise".into()), user],
+        ).with_extra_body(HashMap::from([
+            ("request".to_string(), json!({})),
+            ("model".to_string(), json!("ignored")),
+            ("sessionId".to_string(), json!("ignored")),
+            ("safetySettings".to_string(), json!([])),
+        ]));
+        request.params.max_tokens = 1024;
+        let mut settings = public_settings();
+        settings.model_name = "models/gemini-2.5-pro".to_string();
+        settings.extra_headers.insert("X-Goog-Api-Key".into(), "wrong-key".into());
+        settings.extra_headers.insert("Authorization".into(), "Bearer not-allowed".into());
+
+        let http = GoogleCloudCodeAdapter.build_http(&request, &settings).unwrap();
+        assert_eq!(http.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+        assert_eq!(http.headers[CONTENT_TYPE], "application/json");
+        assert_eq!(http.headers["x-goog-api-key"], "test-gemini-key");
+        assert!(http.headers["x-goog-api-key"].is_sensitive());
+        assert!(!http.headers.contains_key(AUTHORIZATION));
+        assert!(!http.headers.contains_key(PROJECT_HEADER));
+        assert_eq!(http.body, json!({
+            "contents": [{"role":"user", "parts":[
+                {"text":"Look"}, {"inlineData":{"mimeType":"image/png", "data":"aW1n"}}
+            ]}],
+            "systemInstruction": {"parts":[{"text":"Be concise"}]},
+            "generationConfig": {"maxOutputTokens": 1024},
+            "safetySettings": [],
+        }));
+    }
+
+    #[test]
+    fn public_gemini_does_not_accept_cloudcode_credentials() {
+        let request = LlmRequest::new("gemini-2.5-pro".into(), vec![]);
+        let mut settings = public_settings();
+        settings.auth_token = "must-not-leave-antigravity".into();
+        assert!(GoogleCloudCodeAdapter.build_http(&request, &settings).err().unwrap()
+            .contains("Cloud Code credentials"));
+        settings.auth_token.clear();
+        settings.extra_headers.insert(PROJECT_HEADER.into(), "cloud-project".into());
+        assert!(GoogleCloudCodeAdapter.build_http(&request, &settings).err().unwrap()
+            .contains("Cloud Code credentials"));
+        settings.extra_headers.clear();
+        settings.api_key.clear();
+        assert!(GoogleCloudCodeAdapter.build_http(&request, &settings).err().unwrap()
+            .contains("API key is not configured"));
+    }
+
+    #[test]
+    fn public_gemini_uses_native_function_configuration() {
+        let tools = ["search", "read"].map(|name| json!({
+            "type": "function",
+            "function": {"name": name, "parameters": {"type": "object"}},
+        })).to_vec();
+        for (choice, config) in [
+            (CanonicalToolChoice::Auto, Value::Null),
+            (CanonicalToolChoice::Required, json!({"mode": "ANY"})),
+            (CanonicalToolChoice::Function { name: "read".into() },
+                json!({"mode": "ANY", "allowedFunctionNames": ["read"]})),
+            (CanonicalToolChoice::None, Value::Null),
+        ] {
+            let no_tools = matches!(choice, CanonicalToolChoice::None);
+            let req = LlmRequest::new("gemini-2.5-pro".into(), vec![
+                ChatMessage::new("user".into(), "Find it".into()),
+            ]).with_tools(tools.clone(), Some(choice));
+            let body = GoogleCloudCodeAdapter.build_http(&req, &public_settings()).unwrap().body;
+            if no_tools {
+                assert!(body.get("tools").is_none());
+            } else {
+                assert_eq!(body["tools"], json!([{"functionDeclarations": [
+                    {"name": "search", "parameters": {"type": "object", "properties": {}}},
+                    {"name": "read", "parameters": {"type": "object", "properties": {}}},
+                ]}]));
+            }
+            assert_eq!(body["toolConfig"]["functionCallingConfig"], config);
+        }
+    }
+
+    #[test]
+    fn public_gemini_parses_bare_sse_and_replays_tool_images_after_the_response_batch() {
+        let model_parts = json!([
+            {"functionCall": {"name": "screenshot", "args": {}}, "thoughtSignature": "tool-sig"},
+            {"functionCall": {"id": "upstream-id", "name": "lookup", "args": {"q": "test"}}},
+        ]);
+        let chunk = json!({
+            "responseId": "gemini-response",
+            "candidates": [{"content": {"role": "model", "parts": model_parts}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 40, "cachedContentTokenCount": 10,
+                "candidatesTokenCount": 3, "thoughtsTokenCount": 2, "totalTokenCount": 45},
+        });
+        let deltas = GoogleCloudCodeAdapter.parse_stream_chunk(&chunk.to_string()).unwrap();
+        assert!(matches!(deltas.last(), Some(LlmStreamDelta::Done)));
+        assert!(deltas.iter().any(|d| matches!(d, LlmStreamDelta::SetUsage { usage }
+            if usage.prompt_tokens == 30 && usage.cache_read_tokens == Some(10)
+                && usage.completion_tokens == 5 && usage.total_tokens == 45)));
+        let mut assistant = ChatMessage::new("assistant".into(), String::new());
+        let mut calls: Vec<ChatToolCall> = Vec::new();
+        for delta in deltas {
+            match delta {
+                LlmStreamDelta::FinalizeToolCalls { tool_calls } => calls.extend(
+                    tool_calls.into_iter().map(|call| serde_json::from_value::<ChatToolCall>(call).unwrap()),
+                ),
+                LlmStreamDelta::MergeExtra { extra } => assistant.extra.extend(extra),
+                _ => {}
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].id.starts_with("call_"));
+        assert_eq!(calls[1].id, "upstream-id");
+        let mut screenshot = ChatMessage::new("tool".into(), String::new());
+        screenshot.tool_call_id = calls[0].id.clone();
+        screenshot.content = ChatContent::Multimodal(vec![
+            MultimodalElement { m_type: "text".into(), m_content: "screenshot text".into() },
+            MultimodalElement { m_type: "image/png".into(), m_content: "c2NyZWVu".into() },
+        ]);
+        let mut lookup = ChatMessage::new("tool".into(), "lookup text".into());
+        lookup.tool_call_id = calls[1].id.clone();
+        assistant.tool_calls = Some(calls);
+        let mut req = LlmRequest::new("gemini-2.5-pro".into(), vec![
+            ChatMessage::new("user".into(), "Look up the screen".into()), assistant, screenshot, lookup,
+        ]);
+        req.append_only_history = true;
+
+        let body = GoogleCloudCodeAdapter.build_http(&req, &public_settings()).unwrap().body;
+        assert_eq!(body["contents"][1]["parts"], model_parts);
+        assert_eq!(body["contents"][2]["parts"], json!([
+            {"functionResponse": {"name": "screenshot", "response": {"result": "screenshot text"}}},
+            {"functionResponse": {"id": "upstream-id", "name": "lookup", "response": {"result": "lookup text"}}},
+            {"inlineData": {"mimeType": "image/png", "data": "c2NyZWVu"}},
+        ]));
+
+        req.messages[1].extra.clear();
+        let fallback = GoogleCloudCodeAdapter.build_http(&req, &public_settings()).unwrap().body;
+        assert_eq!(fallback["contents"][1]["parts"], model_parts);
+        let cloud_code = GoogleCloudCodeAdapter.build_http(&req, &cloudcode_settings(true, "oauth-token")).unwrap().body;
+        let cloud_parts = cloud_code["request"]["contents"][2]["parts"].as_array().unwrap();
+        assert_eq!(cloud_parts.len(), 2);
+        assert!(cloud_parts[0]["functionResponse"]["id"].as_str().unwrap().starts_with("call_"));
     }
 
     #[test]
