@@ -231,10 +231,10 @@ const WorktreeControlInstance: React.FC<
     : isChatRunning
       ? "Checkout scope cannot change while this chat is running. Retry when idle."
       : null;
-  const currentDiffQuery = currentRecord
+  const currentDiffQuery = currentWorktree
     ? {
-        id: currentRecord.meta.id,
-        source_workspace_root: currentRecord.meta.source_workspace_root,
+        id: currentWorktree.id,
+        source_workspace_root: currentWorktree.source_workspace_root,
         max_patch_bytes: 1,
       }
     : skipToken;
@@ -573,6 +573,7 @@ const WorktreeControlInstance: React.FC<
                 <WorktreeStatusBadge
                   worktree={currentWorktree}
                   record={currentRecord}
+                  liveStatus={currentDiff?.status}
                   additions={currentDiff?.stats.additions}
                   deletions={currentDiff?.stats.deletions}
                 />

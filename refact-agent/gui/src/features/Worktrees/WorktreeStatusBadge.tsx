@@ -1,11 +1,16 @@
 import React from "react";
 import { Badge, StatusDot, type StatusDotStatus } from "../../components/ui";
-import type { WorktreeMeta, WorktreeRecordView } from "../../services/refact";
+import type {
+  WorktreeMeta,
+  WorktreeRecordView,
+  WorktreeStatus,
+} from "../../services/refact";
 import styles from "./Worktrees.module.css";
 
 type WorktreeStatusBadgeProps = {
   worktree?: WorktreeMeta | null;
   record?: WorktreeRecordView | null;
+  liveStatus?: WorktreeStatus;
   additions?: number | null;
   deletions?: number | null;
 };
@@ -55,10 +60,11 @@ function statusBadge(
 export const WorktreeStatusBadge: React.FC<WorktreeStatusBadgeProps> = ({
   worktree,
   record,
+  liveStatus,
   additions,
   deletions,
 }) => {
-  const status = record?.status ?? worktree?.status ?? null;
+  const status = liveStatus ?? record?.status ?? worktree?.status ?? null;
   const lifecycle = record?.meta.lifecycle_state ?? worktree?.lifecycle_state;
 
   if (

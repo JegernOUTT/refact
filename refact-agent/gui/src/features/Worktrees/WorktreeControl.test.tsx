@@ -20,6 +20,7 @@ import { WorktreeControl } from "./WorktreeControl";
 import { chatModesSnapshot, server } from "../../utils/mockServer";
 import { resetChatParamsSyncState } from "../../services/refact/chatCommands";
 import * as chatCommands from "../../services/refact/chatCommands";
+import { encodeVariant } from "../../services/refact/eventBus/variant";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
 import {
   getProjectStorageNamespace,
@@ -496,6 +497,77 @@ describe("WorktreeControl", () => {
     expect(
       await screen.findByRole("button", { name: "feature/base" }),
     ).toBeInTheDocument();
+  });
+
+  test("shows live status and diff counts for the attached checkout without inventory", async () => {
+    const record = makeWorktreeRecord("wt-branch", "refact/chat/branch");
+    const diff = worktreeDiff(record.meta.id);
+    const variant = encodeVariant("diff", {
+      id: record.meta.id,
+      source_workspace_root: record.meta.source_workspace_root,
+      max_patch_bytes: 1,
+    });
+    const dirtyDiff = {
+      ...diff,
+      status: { ...diff.status, dirty: true, unstaged_count: 1 },
+      stats: { ...diff.stats, additions: 7, deletions: 2 },
+    };
+    bus = installWorktreeBus(({ topic, scope }) => {
+      if (topic !== "workspace.worktrees") return undefined;
+      if (scope.variant === undefined) return workspaceBusUnavailable;
+      if (scope.variant === variant) return dirtyDiff;
+      return undefined;
+    });
+    const { store } = renderControl([], record.meta);
+    const trigger = screen.getByTestId("worktree-control-trigger");
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent("dirty");
+      expect(trigger).toHaveTextContent("(+7-2)");
+    });
+
+    bus.push(
+      "workspace.worktrees",
+      undefined,
+      inventorySnapshot(makeWorktreeList([record])),
+    );
+    bus.push("workspace.worktrees", variant, {
+      ...dirtyDiff,
+      status: { ...dirtyDiff.status, conflicted: true },
+    });
+    await waitFor(() => expect(trigger).toHaveTextContent("conflicted"));
+
+    bus.push("workspace.worktrees", variant, diff);
+    await waitFor(() => {
+      expect(trigger).not.toHaveTextContent(/dirty|conflicted|\+7/);
+      expect(trigger).toHaveTextContent("worktree");
+    });
+
+    bus.close();
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          ({ connection_id, replace }) =>
+            connection_id === "connection-2" &&
+            replace?.some(
+              ({ topic, scope }) =>
+                topic === "workspace.worktrees" &&
+                scope.kind === "project" &&
+                scope.variant === variant,
+            ) === true,
+        ),
+      ).toBe(true),
+    );
+    bus.push("workspace.worktrees", variant, {
+      ...dirtyDiff,
+      stats: { ...dirtyDiff.stats, additions: 9 },
+    });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent("dirty");
+      expect(trigger).toHaveTextContent("(+9-2)");
+    });
+    expect(selectThreadWorktreeById(store.getState(), "chat-1")).toEqual(
+      record.meta,
+    );
   });
 
   test("empty, stale, and unavailable live inventory retain attached scope without commands", async () => {
