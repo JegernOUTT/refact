@@ -214,6 +214,9 @@ async fn history(app: AppState) {
             .collect();
         for key in pages.difference(&desired) {
             hub.forget(Partition::Project, key);
+            if *key == head {
+                head_dirty = true;
+            }
         }
         for key in desired.iter().filter(|key| {
             **key != head

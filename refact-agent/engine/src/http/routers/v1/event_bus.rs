@@ -625,6 +625,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_snapshot_rebuilds_after_last_subscriber_leaves() {
+        let worker = Worker::start().await;
+        let session = worker.chat("history-chat").await;
+        session
+            .lock()
+            .await
+            .add_message(refact_chat_api::ChatMessage::new(
+                "user".into(),
+                "History fixture".into(),
+            ));
+        let hub = &worker.app.gcx.event_bus;
+        let key = event_bus::project_key(&worker.app.gcx, Topic::HistoryList);
+        let interest = json!({"topic": key.topic, "scope": key.scope});
+        let assert_history = |record: &WireRecord| match record {
+            WireRecord::Data(data)
+                if data.topic == Topic::HistoryList && data.data_type == DataType::Snapshot =>
+            {
+                assert_eq!(data.payload["trajectories"][0]["id"], "history-chat");
+                Some(())
+            }
+            _ => None,
+        };
+
+        let (mut feed, id) = worker.open().await;
+        assert_eq!(
+            worker
+                .control(json!({"connection_id": id, "request_id": 1, "replace": [interest]}))
+                .await,
+            StatusCode::OK
+        );
+        feed.until(assert_history).await;
+
+        assert_eq!(
+            worker
+                .control(json!({"connection_id": id, "request_id": 2, "replace": []}))
+                .await,
+            StatusCode::OK
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hub.cursor(&Partition::Project, &key).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unwatched history snapshot is forgotten");
+
+        let (mut feed, id) = worker.open().await;
+        assert_eq!(
+            worker
+                .control(json!({"connection_id": id, "request_id": 1, "replace": [interest]}))
+                .await,
+            StatusCode::OK
+        );
+        feed.until(assert_history).await;
+    }
+
+    #[tokio::test]
     async fn closing_or_hiding_one_chat_keeps_the_connection_streaming_the_others() {
         let worker = Worker::start().await;
         let project = worker.project();
