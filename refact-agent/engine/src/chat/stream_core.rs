@@ -3555,6 +3555,10 @@ async fn prepare_llm_stream_request(
     .await
 }
 
+tokio::task_local! {
+    pub(crate) static FLATTENED_CONTEXT_PATHS: Arc<[std::path::PathBuf]>;
+}
+
 async fn prepare_owned_llm_stream_request(
     app: &AppState,
     params: &StreamRunParams,
@@ -3660,12 +3664,18 @@ async fn prepare_owned_llm_stream_request(
     } else {
         None
     };
+    let flattened_paths = FLATTENED_CONTEXT_PATHS.try_with(Arc::clone).unwrap_or_default();
     let (mut http_parts, adapter_settings, filename) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
         prepared = prepare_wire_on_worker(move |cancellation| {
+            filename_filter::check_paths(
+                &gcx,
+                &crate::privacy::records::provider_destination(&model.id),
+                flattened_paths.iter().map(std::path::PathBuf::as_path),
+            ).map_err(|error| error.to_string())?;
             let http_parts = if audit_secondary_request {
                 build_audited_secondary_http(&gcx, &request, &model, adapter, &adapter_settings)?
             } else {
@@ -3676,7 +3686,10 @@ async fn prepare_owned_llm_stream_request(
             };
             check_wire_cancellation(cancellation)?;
             let filename = FilenameDispatch {
-                paths: filename_filter::context_file_paths(&request.messages).map(std::path::Path::to_owned).collect(),
+                paths: filename_filter::context_file_paths(&request.messages)
+                    .map(std::path::Path::to_owned)
+                    .chain(flattened_paths.iter().cloned())
+                    .collect(),
                 model: model.id,
             };
             Ok((http_parts, adapter_settings, filename))

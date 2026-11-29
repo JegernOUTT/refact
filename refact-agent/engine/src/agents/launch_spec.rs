@@ -25,7 +25,7 @@ pub(crate) fn clear_current_context(
         .map_err(|error| error.to_string())
 }
 
-fn launch_source_paths(message: &ChatMessage) -> Vec<&Path> {
+pub(crate) fn launch_source_paths(message: &ChatMessage) -> Vec<&Path> {
     let Some(source) = message.extra.get("launch_context_source") else { return Vec::new() };
     match source["type"].as_str() {
         Some("task_doc") => source["path"].as_str().map(Path::new).into_iter().collect(),

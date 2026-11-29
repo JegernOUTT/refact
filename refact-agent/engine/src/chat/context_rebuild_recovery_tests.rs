@@ -535,6 +535,225 @@ fn queued_hook_veto_stays_nonfatal_and_redacts_its_notice() {
     assert!(record_requested_rebuild_skip(&mut s, "tool-requested", "disk failed").is_err());
 }
 
+#[derive(Clone, Copy)]
+enum AnalyzerScenario {
+    FallbackRetry,
+    PruneAfterUnavailableFallback,
+    DeniedFallback { launch_source: bool },
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn automatic_compression_fits_and_retries_like_handoff() {
+    check_automatic_compression(AnalyzerScenario::FallbackRetry).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn automatic_compression_prunes_after_a_mixed_analyzer_failure() {
+    check_automatic_compression(AnalyzerScenario::PruneAfterUnavailableFallback).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn automatic_compression_does_not_send_files_to_a_denied_analyzer() {
+    for launch_source in [false, true] {
+        check_automatic_compression(AnalyzerScenario::DeniedFallback {
+            launch_source,
+        })
+        .await;
+    }
+}
+
+async fn check_automatic_compression(scenario: AnalyzerScenario) {
+    use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+    use crate::llm::WireFormat;
+    use refact_core::active_context::parse_reconstruction_report;
+
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let primary = "test-primary/compaction";
+    let fallback = "test-fallback/compaction";
+    let prune = matches!(scenario, AnalyzerScenario::PruneAfterUnavailableFallback);
+    let denied = matches!(scenario, AnalyzerScenario::DeniedFallback { .. });
+    let primary_window = if prune { 8192 } else { 2048 };
+    let mut caps = CodeAssistantCaps::default();
+    for (model, n_ctx) in [(primary, primary_window), (fallback, 8192)] {
+        if prune && model == fallback {
+            continue;
+        }
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    name: model.into(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    n_ctx,
+                    ..Default::default()
+                },
+                max_output_tokens: Some(256),
+                ..Default::default()
+            }),
+        );
+    }
+    caps.defaults.chat_default_model = fallback.into();
+    crate::global_context::tests::install_stamped_caps(
+        &gcx,
+        Arc::new(caps),
+        chrono::Utc::now().timestamp() as u64,
+    )
+    .await;
+
+    if denied {
+        let mut policy = gcx.privacy_policy_load.write().unwrap();
+        policy.policy = Arc::new(refact_privacy::PrivacyPolicy {
+            zones: vec![
+                refact_privacy::Zone {
+                    name: "restricted".into(),
+                    patterns: vec!["analyzer-private.txt".into()],
+                    send_to: vec!["test-primary".into()],
+                },
+                refact_privacy::Zone {
+                    name: "normal".into(),
+                    patterns: vec!["*".into()],
+                    send_to: vec!["*".into()],
+                },
+            ],
+            ..Default::default()
+        });
+    }
+    let mut s = ChatSession::new("auto-compaction-analyzer-fallback".into());
+    s.thread.model = primary.into();
+    s.thread.mode = "ask".into();
+    s.thread.auto_compact_enabled = Some(true);
+    s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
+        schema_version: 1,
+        code_mode: false,
+        created_at: String::new(),
+        system_prompt: Some("Be concise.".into()),
+        tools_canonical: Some(serde_json::json!([])),
+    });
+    for i in 0..20 {
+        s.add_message(msg(
+            &format!("u{i}"),
+            "user",
+            &"An older discussion. ".repeat(80),
+        ));
+        s.add_message(msg(
+            &format!("a{i}"),
+            "assistant",
+            &"An older answer. ".repeat(80),
+        ));
+    }
+    if prune || denied {
+        let mut file = msg("source-file", "context_file", "");
+        let name = if prune {
+            "artifact.txt".to_owned()
+        } else {
+            "analyzer-private.txt".to_owned()
+        };
+        let files: Vec<_> = (0..if prune { 1000 } else { 1 })
+            .map(|idx| {
+                serde_json::from_value(serde_json::json!({
+                    "file_name": if prune { format!("{idx}-{name}") } else { name.clone() },
+                    "file_content": "File context.", "line1": 1, "line2": 1,
+                }))
+                .unwrap()
+            })
+            .collect();
+        if prune {
+            // One removable artifact with a large reference list, not 1,000 prune rounds.
+            file.content = crate::call_validation::ChatContent::SimpleText(
+                serde_json::to_string(&files).unwrap(),
+            );
+        } else {
+            if matches!(
+                scenario,
+                AnalyzerScenario::DeniedFallback {
+                    launch_source: true
+                }
+            ) {
+                file.content =
+                    crate::call_validation::ChatContent::SimpleText("File context.".into());
+                file.extra.insert(
+                    "launch_context_source".into(),
+                    serde_json::json!({
+                        "type": "task_doc", "path": name,
+                    }),
+                );
+            } else {
+                file.content = crate::call_validation::ChatContent::ContextFiles(files);
+            }
+            file.preserve = Some(true);
+        }
+        s.add_message(file);
+    }
+    s.add_message(msg("current", "user", "Continue the current task."));
+    let archived = serde_json::to_value(&s.messages).unwrap();
+    let thread = s.thread.clone();
+    let session = Arc::new(Mutex::new(s));
+
+    let context_rejection = (
+        400,
+        None,
+        r#"{"error":{"message":"context_length_exceeded: maximum context length exceeded","code":"context_length_exceeded"}}"#,
+    );
+    let answer = (200, None, concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<summary>Earlier work reviewed.</summary><handoff_message>Continue the current task.</handoff_message>\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ));
+    let (responses, expected_calls) = match scenario {
+        AnalyzerScenario::FallbackRetry => (vec![context_rejection, answer], 2),
+        AnalyzerScenario::PruneAfterUnavailableFallback => (vec![answer], 1),
+        AnalyzerScenario::DeniedFallback {
+            ..
+        } => (vec![answer], 0),
+    };
+    let (calls, server) = super::generation_retry_tests::serve_statuses(listener, responses).await;
+    let applied = apply_context_rebuild_with_reason(gcx, &session, &thread, false, None).await;
+    server.abort();
+    let _ = server.await;
+
+    let session = session.lock().await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        expected_calls
+    );
+    if denied {
+        assert_eq!(applied, CompactionOutcome::LlmUnavailable);
+        assert!(!session
+            .messages
+            .iter()
+            .any(refact_core::active_context::is_reconstruction_report));
+        return;
+    }
+    assert_eq!(
+        applied,
+        CompactionOutcome::Applied,
+        "{:?}",
+        session.runtime.error
+    );
+    assert_eq!(session.thread.model, primary);
+    let (report, old_messages) = session.messages.split_last().unwrap();
+    let metadata = parse_reconstruction_report(report).unwrap().metadata;
+    assert_eq!(
+        metadata.model.as_deref(),
+        Some(if prune { primary } else { fallback })
+    );
+    assert_eq!(metadata.trigger.as_deref(), Some("automatic"));
+    assert_eq!(serde_json::to_value(old_messages).unwrap(), archived);
+    let active = active_context(&session.messages).unwrap();
+    assert!(active.messages.iter().any(|message| message
+        .content
+        .content_text_only()
+        .contains("Earlier work reviewed.")));
+}
+
 #[tokio::test]
 async fn apply_proceeds_past_live_question_and_abandoned_call_without_mutating_history() {
     let gcx = crate::global_context::tests::make_test_gcx().await;

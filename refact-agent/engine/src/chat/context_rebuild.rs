@@ -5,6 +5,7 @@ use std::sync::{
 };
 use serde::Serialize;
 use tokio::sync::Mutex;
+use crate::agentic::mode_transition::ReconstructionFailure;
 use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
 use crate::ext::hooks::HookEvent;
@@ -1761,7 +1762,7 @@ async fn retry_reconstruction_input<T, F>(
     mut reconstruct: impl FnMut(Arc<Vec<ChatMessage>>) -> F,
 ) -> Result<T, String>
 where
-    F: std::future::Future<Output = Result<T, String>> + Send,
+    F: std::future::Future<Output = Result<T, ReconstructionFailure>> + Send,
 {
     let cancelled = || abort.load(Ordering::SeqCst) || abort_token.is_cancelled();
     let mut messages = Arc::new(messages);
@@ -1775,12 +1776,12 @@ where
         }
         if outcome
             .as_ref()
-            .is_err_and(|err| crate::agentic::mode_transition::rebuild_input_too_large(err))
+            .is_err_and(|err| err.context_rejected)
             && drop_largest_rebuild_artifact(Arc::make_mut(&mut messages))
         {
             continue;
         }
-        return outcome;
+        return outcome.map_err(|err| err.message);
     }
 }
 
@@ -2087,7 +2088,7 @@ async fn rebuild_session_reserved(
             let abort_token = Some(abort_token.clone());
             let thread = &thread;
             async move {
-                crate::agentic::mode_transition::reconstruct_compacted_context(
+                crate::agentic::mode_transition::reconstruct_context_with_failure(
                     gcx,
                     crate::agentic::mode_transition::ReconstructionRequest {
                         messages: &rebuild_input,
@@ -2488,12 +2489,18 @@ mod tests {
                     1 => {
                         assert_eq!(messages.len(), 5);
                         assert_eq!(messages[2].content.content_text_only().len(), 1024);
-                        Err("HTTP 413 Payload Too Large".into())
+                        Err(ReconstructionFailure {
+                            message: "HTTP 413 Payload Too Large".into(),
+                            context_rejected: true,
+                        })
                     }
                     2 => {
                         assert_eq!(messages.len(), 4);
                         assert_eq!(messages[2].content.content_text_only().len(), 1024);
-                        Err("Mandatory reconstruction input and instructions exceed resolved analyzer context".into())
+                        Err(ReconstructionFailure {
+                            message: "Fallback model is not available".into(),
+                            context_rejected: true,
+                        })
                     }
                     3 => {
                         assert_eq!(messages.len(), 4);
@@ -2563,7 +2570,10 @@ mod tests {
                 |messages| {
                     assert_eq!(messages.len(), 2 - attempts);
                     attempts += 1;
-                    std::future::ready(Err::<(), _>(error.to_owned()))
+                    std::future::ready(Err::<(), _>(ReconstructionFailure {
+                        message: error.to_owned(),
+                        context_rejected: error == "context_length_exceeded",
+                    }))
                 },
             )
             .await;
@@ -2592,7 +2602,10 @@ mod tests {
                     } else {
                         abort.store(true, Ordering::SeqCst);
                     }
-                    std::future::ready(Err::<(), _>("context_length_exceeded".into()))
+                    std::future::ready(Err::<(), _>(ReconstructionFailure {
+                        message: "context_length_exceeded".into(),
+                        context_rejected: true,
+                    }))
                 },
             )
             .await;

@@ -354,6 +354,45 @@ async fn http_transport_distinguishes_privacy_rule_changes_from_cache_churn() {
 }
 
 #[tokio::test]
+async fn http_transport_rechecks_flattened_context_paths_after_preparation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (app, mut params, scope, mut count) =
+        http_fixture(&listener, "versioned-http", false).await;
+    params.llm_request.messages[0].content =
+        crate::call_validation::ChatContent::SimpleText("flattened context".into());
+    let mut prepared = FLATTENED_CONTEXT_PATHS
+        .scope(
+            Arc::from(vec![std::path::PathBuf::from(".env")]),
+            with_provider_scope(
+                Some(scope.clone()),
+                prepare_llm_stream_request(&app, &params, None, None),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    AuthorityChange::AllowedDestinationRemoved
+        .apply(&app, &scope, &params.model_rec, &listener)
+        .await;
+    let send = with_provider_scope(
+        Some(scope.clone()),
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+    );
+    let error = tokio::select! {
+        biased;
+        _ = listener.accept() => panic!("tightened filename rules allowed analyzer provider I/O"),
+        result = send => result.err().expect("filename policy must refuse the analyzer send"),
+    };
+    assert!(
+        error
+            .message
+            .starts_with("Filename privacy rules do not allow"),
+        "{error}"
+    );
+    assert_not_dispatched(&scope, &mut count, &listener);
+}
+
+#[tokio::test]
 async fn http_transport_refuses_repointed_provider_instance_after_preparation() {
     assert_http_refuses_at_handoff(AuthorityChange::ProviderEndpoint).await;
 }

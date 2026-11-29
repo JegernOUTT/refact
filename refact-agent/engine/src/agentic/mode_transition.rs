@@ -10,7 +10,7 @@ pub use refact_agentic::mode_transition::{
     text_symbols, transfer_goal_ownership, GoalTransferResult, truncate_utf8,
 };
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -89,6 +89,7 @@ fn check_cancelled(request: &ReconstructionRequest<'_>) -> Result<(), String> {
         .abort_flag
         .as_ref()
         .is_some_and(|f| f.load(Ordering::Acquire))
+        || request.abort_token.as_ref().is_some_and(|token| token.is_cancelled())
     {
         Err("Context reconstruction cancelled".into())
     } else {
@@ -350,27 +351,79 @@ fn is_context_rejection(error: &str) -> bool {
         || refact_core::retry_policy::classify_llm_error_for_retry(error).is_context_limit()
 }
 
-pub(crate) fn rebuild_input_too_large(error: &str) -> bool {
-    is_context_rejection(error)
+#[derive(Debug)]
+pub(crate) struct ReconstructionFailure {
+    pub(crate) message: String,
+    pub(crate) context_rejected: bool,
+}
+
+impl From<String> for ReconstructionFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            context_rejected: false,
+        }
+    }
+}
+
+fn analysis_edit_paths(message: &ChatMessage) -> Vec<PathBuf> {
+    if !matches!(message.role.as_str(), "diff" | "tool") {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    if message.role == "diff" || message.extra.contains_key("edit_result") {
+        if let ChatContent::SimpleText(text) = &message.content {
+            for chunk in serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text)
+                .unwrap_or_default()
+            {
+                paths.push(PathBuf::from(chunk.file_name));
+                paths.extend(
+                    chunk
+                        .file_name_rename
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from),
+                );
+            }
+        }
+        if let Some(files) = message
+            .extra
+            .get(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY)
+            .and_then(|output| output.get("files"))
+            .and_then(serde_json::Value::as_array)
+        {
+            paths.extend(
+                files
+                    .iter()
+                    .flat_map(|file| {
+                        ["path", "renamed_from"].into_iter().filter_map(|key| {
+                            file.get(key)
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                    })
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    paths
 }
 
 async fn analyze_reconstruction(
     gcx: Arc<GlobalContext>,
     request: &ReconstructionRequest<'_>,
-    compact: bool,
-) -> Result<(ParsedDecisions, String, TransitionContextBudget), String> {
+) -> Result<(ParsedDecisions, String, TransitionContextBudget), ReconstructionFailure> {
     check_cancelled(request)?;
     if request.messages.is_empty() {
-        return Err("The provided chat is empty".into());
+        return Err("The provided chat is empty".to_owned().into());
     }
     let subagent = get_subagent_config(gcx.clone(), SUBAGENT_ID, None)
         .await
-        .ok_or("mode_transition config not found")?;
+        .ok_or_else(|| "mode_transition config not found".to_owned())?;
     let template = subagent
         .messages
         .user_template
         .as_ref()
-        .ok_or("Missing reconstruction prompt")?;
+        .ok_or_else(|| "Missing reconstruction prompt".to_owned())?;
     let params = load_subchat_params(gcx.clone(), SUBAGENT_ID).await?;
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -425,7 +478,24 @@ async fn analyze_reconstruction(
     };
     let bytes_per_token = usage_calibrated_bytes_per_token(request.messages)
         .unwrap_or(ANALYSIS_DEFAULT_BYTES_PER_TOKEN);
+    let edit_paths: Vec<_> = entries.iter().flat_map(|entry| analysis_edit_paths(entry.message)).collect();
+    let paths: Arc<[PathBuf]> = metadata
+        .context_files
+        .iter()
+        .chain(&metadata.edited_files)
+        .map(|file| Path::new(&file.path))
+        .chain(metadata.memory_paths.iter().map(Path::new))
+        .chain(edit_paths.iter().map(PathBuf::as_path))
+        .chain(entries.iter().flat_map(|entry| {
+            crate::privacy::filename_filter::context_file_paths(std::slice::from_ref(entry.message))
+                .chain(crate::agents::launch_spec::launch_source_paths(entry.message))
+        }))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .map(Path::to_owned)
+        .collect();
     let mut last_error = String::from("No analysis model is configured");
+    let mut context_rejected = false;
     for model in candidates {
         check_cancelled(request)?;
         let attempt = AnalysisAttempt {
@@ -434,21 +504,21 @@ async fn analyze_reconstruction(
             non_mandatory,
             bytes_per_token,
             render: &render,
-            compact,
         };
-        match analyze_with_model(gcx.clone(), request, attempt).await {
+        match analyze_with_model(gcx.clone(), request, attempt, &paths).await {
             Ok((decisions, resolved)) => return Ok((decisions, resolved, budget)),
-            Err(error) if compact && is_context_rejection(&error) => return Err(error),
             Err(error) => {
+                check_cancelled(request)?;
+                context_rejected |= error.context_rejected;
                 tracing::warn!(
                     "reconstruction analysis with '{model}' failed: {}",
-                    refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error)
+                    refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error.message)
                 );
-                last_error = error;
+                last_error = error.message;
             }
         }
     }
-    Err(last_error)
+    Err(ReconstructionFailure { message: last_error, context_rejected })
 }
 
 /// An explicitly requested model is used as-is; otherwise the chat's own model is tried
@@ -484,14 +554,14 @@ struct AnalysisAttempt<'a, R: Fn(AnalysisRenderStep) -> String> {
     non_mandatory: usize,
     bytes_per_token: f64,
     render: &'a R,
-    compact: bool,
 }
 
 async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
     gcx: Arc<GlobalContext>,
     request: &ReconstructionRequest<'_>,
     mut attempt: AnalysisAttempt<'_, R>,
-) -> Result<(ParsedDecisions, String), String> {
+    paths: &Arc<[PathBuf]>,
+) -> Result<(ParsedDecisions, String), ReconstructionFailure> {
     attempt.params.subchat_model = attempt.model.to_string();
     let model = resolve_subchat_model(gcx.clone(), &attempt.params).await?;
     let spec = ExplicitSubchatSpec {
@@ -532,25 +602,36 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         .n_ctx
         .saturating_sub(config.max_new_tokens)
         .saturating_sub(1024);
-    let mut steps = analysis_render_steps(attempt.non_mandatory)
-        .take(if attempt.compact { 1 } else { usize::MAX });
-    let mut rejections_left = if attempt.compact { 0 } else { ANALYSIS_CONTEXT_REJECTION_RETRIES };
+    let mut steps = analysis_render_steps(attempt.non_mandatory);
+    let mut rejections_left = ANALYSIS_CONTEXT_REJECTION_RETRIES;
+    let mut context_rejected = false;
     let result = loop {
         let prompt = fit_analysis_prompt(&mut steps, input_limit, attempt.render, |prompt| {
             analysis_prompt_tokens(tokenizer.clone(), attempt.bytes_per_token, prompt)
+        })
+        .map_err(|message| ReconstructionFailure {
+            context_rejected: context_rejected || is_context_rejection(&message),
+            message,
         })?;
-        let analysis = ChatMessage::new("user".into(), prompt);
         check_cancelled(request)?;
-        match run_subchat(gcx.clone(), vec![analysis], config.clone()).await {
+        let analysis = ChatMessage::new("user".into(), prompt);
+        match crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
+            .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone()))
+            .await
+        {
             Ok(result) => break result,
             Err(error) if rejections_left > 0 && is_context_rejection(&error) => {
+                context_rejected = true;
                 rejections_left -= 1;
                 tracing::warn!(
                     "reconstruction analysis rejected as too long, trimming further: {}",
                     refact_chat_api::diagnostics::safe_provider_error_diagnostic(&error)
                 );
             }
-            Err(error) => return Err(error),
+            Err(message) => return Err(ReconstructionFailure {
+                context_rejected: context_rejected || is_context_rejection(&message),
+                message,
+            }),
         }
     };
     check_cancelled(request)?;
@@ -558,7 +639,7 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         .messages
         .last()
         .filter(|m| m.role == "assistant" && m.tool_calls.as_ref().is_none_or(|c| c.is_empty()))
-        .ok_or("No reconstruction analysis answer generated")?;
+        .ok_or_else(|| "No reconstruction analysis answer generated".to_owned())?;
     let decisions = parse_llm_response(&response.content.content_text_only());
     refact_agentic::mode_transition::validate_decisions(&decisions, request.messages)?;
     Ok((decisions, model))
@@ -568,21 +649,13 @@ pub async fn reconstruct_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
 ) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_inner(gcx, request, false).await
+    reconstruct_context_with_failure(gcx, request).await.map_err(|error| error.message)
 }
 
-pub(crate) async fn reconstruct_compacted_context(
+pub(crate) async fn reconstruct_context_with_failure(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
-) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_inner(gcx, request, true).await
-}
-
-async fn reconstruct_context_inner(
-    gcx: Arc<GlobalContext>,
-    request: ReconstructionRequest<'_>,
-    compact: bool,
-) -> Result<ReconstructionOutcome, String> {
+) -> Result<ReconstructionOutcome, ReconstructionFailure> {
     check_cancelled(&request)?;
     let live_before = match request.live_agents_scope {
         Some(scope) => {
@@ -608,7 +681,7 @@ async fn reconstruct_context_inner(
         preserve_goal_messages: request.preserve_goal_messages,
         live_agents_scope: request.live_agents_scope,
     };
-    let (mut decisions, model, budget) = analyze_reconstruction(gcx.clone(), &request, compact).await?;
+    let (mut decisions, model, budget) = analyze_reconstruction(gcx.clone(), &request).await?;
     let live_agents = match (request.live_agents_scope, live_before) {
         (Some(scope), Some(before)) => {
             let after =
@@ -770,10 +843,10 @@ pub async fn analyze_mode_transition(
             preserve_goal_messages: false,
             live_agents_scope: None,
         },
-        false,
     )
     .await
     .map(|(decisions, _, _)| decisions)
+    .map_err(|error| error.message)
 }
 
 pub async fn assemble_new_chat<T: PathsAccess + ?Sized>(
@@ -940,6 +1013,28 @@ mod tests {
         assert!(rendered.contains("[MSG_ID:7] [assistant]\nthird answer\n"));
         assert!(!rendered.contains("first request"));
         assert!(!rendered.contains("tool: t_cat"));
+    }
+
+    #[test]
+    fn analyzer_privacy_includes_structured_edit_paths_and_rename_sources() {
+        let chunk = crate::call_validation::DiffChunk {
+            file_name: "old-private.txt".into(),
+            file_name_rename: Some("new-name.txt".into()),
+            ..Default::default()
+        };
+        let diff = text_message("diff", &serde_json::to_string(&[chunk]).unwrap());
+        assert_eq!(analysis_edit_paths(&diff), vec![
+            PathBuf::from("old-private.txt"), PathBuf::from("new-name.txt"),
+        ]);
+
+        let mut tool = text_message("tool", "edited file");
+        tool.extra.insert("edit_result".into(), serde_json::json!({"version": 1, "model_content": "excerpt"}));
+        tool.extra.insert(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY.into(), serde_json::json!({
+            "files": [{"path": "new-name.txt", "renamed_from": "old-private.txt"}],
+        }));
+        assert_eq!(analysis_edit_paths(&tool), vec![
+            PathBuf::from("new-name.txt"), PathBuf::from("old-private.txt"),
+        ]);
     }
 
     #[test]
