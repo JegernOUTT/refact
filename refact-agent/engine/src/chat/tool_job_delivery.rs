@@ -496,6 +496,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn released_result_receipt_does_not_require_capabilities() {
+        let chat = "released-result-during-caps-write";
+        let (_temp, app, _session, receipt) = policy_fixture(chat).await;
+        app.runtime.tool_jobs.release_results_over(0);
+
+        let writer = app.gcx.caps_state.write().await;
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(5),
+            checked_snapshot(&app, chat, &receipt.job_id),
+        )
+        .await
+        .expect("receipt inspection must not wait for the capability writer")
+        .expect("receipt inspection must not be refused by the capability writer");
+        assert_eq!(snapshot.receipt.job_id, receipt.job_id);
+        assert_eq!(snapshot.status, JobStatus::Succeeded);
+        assert!(snapshot.result_released);
+        assert!(snapshot.result.is_none());
+        drop(writer);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn released_undelivered_result_lands_one_notice_without_wake_and_is_acknowledged() {
         let chat = "released-result";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
@@ -1727,17 +1749,16 @@ pub(crate) async fn checked_snapshot(
         {
             return Err("job authority changed".into());
         }
-        let _caps = app
-            .gcx
-            .caps_state
-            .try_read()
-            .map_err(|_| "result destination changed")?;
+        let live_caps = caps
+            .as_ref()
+            .map(|_| app.gcx.caps_state.try_read().map_err(|_| "result destination changed"))
+            .transpose()?;
         if session.closed
             || !owner.matches(&session)
             || caps.as_ref().is_some_and(|caps| {
-                !_caps
-                    .caps
+                !live_caps
                     .as_ref()
+                    .and_then(|state| state.caps.as_ref())
                     .is_some_and(|current| Arc::ptr_eq(caps, current))
             })
             || !owner.allows(&checked.receipt.binding.tool_name)
