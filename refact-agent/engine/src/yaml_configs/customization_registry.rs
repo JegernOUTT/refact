@@ -681,14 +681,20 @@ pub async fn get_global_registry(gcx: Arc<GlobalContext>) -> ProjectRegistry {
 }
 
 pub async fn invalidate_all_registry_caches(gcx: Arc<GlobalContext>) {
+    invalidate_customization_caches(&gcx, true);
+}
+
+pub(crate) fn invalidate_customization_caches(gcx: &GlobalContext, modes_changed: bool) {
     let mut cache = gcx
         .project_registry_cache
         .write()
         .unwrap_or_else(|e| e.into_inner());
     cache.cache.clear();
     gcx.tool_catalog_generations.advance_customization();
-    gcx.client_state_refresh.modes_changed();
-    crate::event_bus::metadata::changed(&gcx);
+    if modes_changed {
+        gcx.client_state_refresh.modes_changed();
+    }
+    crate::event_bus::metadata::changed(gcx);
 }
 
 pub async fn get_mode_config(

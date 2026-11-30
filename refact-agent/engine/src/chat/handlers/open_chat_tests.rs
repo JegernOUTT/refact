@@ -345,6 +345,45 @@ async fn create_chat_rejects_unready_and_invalid_seed_without_publishing() {
 }
 
 #[tokio::test]
+async fn fresh_chat_ignores_non_mode_editor_save_but_not_mode_removal() {
+    use crate::http::routers::v1::{client_state::refresh, customization_editor};
+    use notify::{Event, EventKind};
+
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let mode = "fresh-admission-mode";
+    let mode_path = workspace.path().join(".refact/modes").join(format!("{mode}.yaml"));
+    std::fs::create_dir_all(mode_path.parent().unwrap()).unwrap();
+    std::fs::write(&mode_path, format!("schema_version: 1\nid: {mode}\n")).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+
+    let config = json!({"scope":"global",
+        "config":{"schema_version":1,"id":"unrelated-agent"}});
+    let response = customization_editor::handle_v1_customization_save(
+        State(app.clone()), Path(("subagents".into(), "unrelated-agent".into())),
+        config.to_string().into(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":mode}});
+    let (status, body) = create(&app, request("after-editor")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    std::fs::remove_file(&mode_path).unwrap();
+    crate::files_in_workspace::file_watcher_event(
+        Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(mode_path),
+        Arc::downgrade(&app.gcx),
+    ).await;
+    let (status, body) = create(&app, request("removed-mode-before-publication")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "chat_settings_not_ready");
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(&app, request("removed-mode-after-publication")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "mode_unavailable");
+    assert_eq!(app.chat.sessions.read().await.len(), 1);
+}
+
+#[tokio::test]
 async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

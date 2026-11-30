@@ -13,7 +13,8 @@ use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::files_correction::get_project_dirs;
 use crate::yaml_configs::customization_registry::{
-    load_merged_registry, invalidate_all_registry_caches, ConfigScope,
+    load_merged_registry, invalidate_all_registry_caches, invalidate_customization_caches,
+    ConfigScope,
 };
 
 use crate::yaml_configs::customization_types::ProjectRegistry;
@@ -110,17 +111,6 @@ async fn consume_draft_for_target(
         .map(|d| ConsumedDraft {
             draft_id: d.id,
         })
-}
-
-async fn invalidate_registry_cache(gcx: Arc<GlobalContext>, scope: ConfigScope) {
-    match scope {
-        ConfigScope::Global => {
-            invalidate_all_registry_caches(gcx).await;
-        }
-        ConfigScope::Local => {
-            invalidate_all_registry_caches(gcx).await;
-        }
-    }
 }
 
 fn normalize_kind(kind: &str) -> &str {
@@ -712,7 +702,7 @@ pub async fn handle_v1_customization_save(
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
 
-    invalidate_registry_cache(gcx.clone(), scope).await;
+    invalidate_customization_caches(&gcx, storage_kind == "modes");
     let registry = load_merged_registry(&config_dir, project_root.as_deref()).await;
 
     let consumed_draft = if registry.errors.is_empty() {
@@ -871,7 +861,7 @@ pub async fn handle_v1_customization_create(
         );
     }
 
-    invalidate_registry_cache(gcx.clone(), scope).await;
+    invalidate_all_registry_caches(gcx.clone()).await;
     let registry = load_merged_registry(&config_dir, project_root.as_deref()).await;
 
     let response = SaveConfigResponse {
@@ -1008,7 +998,7 @@ pub(crate) async fn delete_customization_file(
     }
 
     let config_dir = gcx.config_dir.clone();
-    invalidate_registry_cache(gcx.clone(), scope).await;
+    invalidate_all_registry_caches(gcx.clone()).await;
     let registry = load_merged_registry(&config_dir, project_root).await;
 
     Ok(DeleteConfigResponse {
