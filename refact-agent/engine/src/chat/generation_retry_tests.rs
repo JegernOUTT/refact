@@ -37,7 +37,7 @@ impl Drop for TestTasks {
     }
 }
 
-async fn read_provider_request(socket: &mut tokio::net::TcpStream) {
+pub(super) async fn read_provider_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -58,7 +58,7 @@ async fn read_provider_request(socket: &mut tokio::net::TcpStream) {
                 })
                 .expect("fixture expects a fixed-length provider request");
             if request.len() >= header_end + 4 + length {
-                break;
+                return request[header_end + 4..header_end + 4 + length].to_vec();
             }
         }
     }

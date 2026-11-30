@@ -420,6 +420,157 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn send_reaches_provider_while_deferred_result_audit_is_held() {
+        use axum::extract::{Path, State};
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::oneshot;
+        use tokio_util::task::AbortOnDropHandle;
+        use super::super::types::{PendingDelivery, PushMode};
+
+        let chat = "send-during-deferred-audit";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        let model = Arc::make_mut(caps.chat_models.get_mut("model").unwrap());
+        model.base.name = "deferred-audit-fixture".into();
+        model.base.endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        model.base.wire_format = crate::llm::WireFormat::OpenaiChatCompletions;
+        model.base.tokenizer = "fake".into();
+        model.base.n_ctx = 131_072;
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        {
+            let mut live = session.lock().await;
+            live.thread.include_project_info = false;
+            live.thread.auto_enrichment_enabled = Some(false);
+            live.add_message(ChatMessage::new(
+                "system".into(),
+                "fixture instructions".into(),
+            ));
+            assert!(live.start_stream().is_some());
+            live.enqueue_delivery(PendingDelivery::with_id(
+                "ordinary-fixture-delivery",
+                vec![ChatMessage::new(
+                    "plain_text".into(),
+                    "ordinary fixture delivery".into(),
+                )],
+                PushMode::Append,
+                "fixture",
+                false,
+            ))
+            .unwrap();
+        }
+        bridge_scan(&app).await;
+        {
+            let mut live = session.lock().await;
+            live.finish_stream(None);
+            assert_eq!(live.pending_deliveries.len(), 2);
+        }
+
+        let (audit_entered, audit_ready) = oneshot::channel();
+        let (release_audit, audit_release) = std::sync::mpsc::channel();
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _ = audit_entered.send(());
+                let _ = audit_release.recv();
+            }));
+        });
+        let (sent, wire) = oneshot::channel();
+        let (finish, finish_rx) = oneshot::channel::<()>();
+        let server = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body =
+                super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            sent.send(serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+                .unwrap();
+            finish_rx.await.unwrap();
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"deferred audit fixture reply\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }));
+        let response = super::super::handlers::handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat.into()),
+            serde_json::to_vec(&serde_json::json!({
+                "type": "user_message", "client_request_id": "send-with-held-audit",
+                "content": "deferred audit fixture question",
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(10), audit_ready)
+            .await
+            .expect("deferred result must reach its real audit")
+            .unwrap();
+        let body = match tokio::time::timeout(Duration::from_secs(10), wire).await {
+            Ok(body) => body.expect("the loopback server must receive a valid request"),
+            Err(error) => {
+                let live = session.lock().await;
+                let errors: Vec<_> = live
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "error")
+                    .map(|m| m.content.content_text_only())
+                    .collect();
+                panic!("Send must reach the provider before the audit is released: {error}; state={:?}, progress={:?}, runtime error={:?}, transcript errors={errors:?}",
+                    live.runtime.state, live.turn_progress(), live.runtime.error);
+            }
+        };
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("ordinary fixture delivery"));
+        assert!(messages.contains("deferred audit fixture question"));
+        assert!(!messages.contains("native race result"));
+
+        let done = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        release_audit.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), done.notified())
+            .await
+            .expect("bridge must finish its audit while the provider is held");
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+
+        finish.send(()).unwrap();
+        server.await.unwrap();
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        let mut live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert_eq!(
+            live.messages
+                .iter()
+                .filter(|m| m.content.content_text_only() == "native race result")
+                .count(),
+            1
+        );
+        live.close_event_channel();
+        live.queue_notify.notify_waiters();
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn bridge_revisits_accepted_result_when_its_boundary_opens() {
         let chat = "job-result-boundary-reopens";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
@@ -664,7 +815,13 @@ pub(crate) mod tests {
                 }
             }))
         });
-        land_deferred_jobs(&app, &session).await;
+        bridge_scan(&app).await;
+        let done = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        super::super::delivery::drain_deliveries_at_boundary(app.clone(), session.clone()).await;
+        tokio::time::timeout(Duration::from_secs(10), done.notified())
+            .await
+            .expect("the bridge must process the production boundary");
         {
             let locked = session.lock().await;
             assert!(
@@ -700,7 +857,7 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-        land_deferred_jobs(&app, &session).await;
+        signal_bridge_destination(&app, chat).await;
         {
             let locked = session.lock().await;
             assert!(locked.pending_deliveries.is_empty());
@@ -2066,9 +2223,16 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         destination = destinations.recv() => match destination {
                             Ok(chat) => {
                                 ready.extend(app.runtime.tool_jobs.background_terminal_refs_for_chat(&chat));
+                                if let Some(session) = open_session(&app, &chat) {
+                                    land_stranded_deferred_jobs(&app, &session).await;
+                                }
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 ready.extend(app.runtime.tool_jobs.background_terminal_refs());
+                                let sessions: Vec<_> = app.chat.sessions.read().await.values().cloned().collect();
+                                for session in sessions {
+                                    land_stranded_deferred_jobs(&app, &session).await;
+                                }
                             },
                             Err(_) => break,
                         },
@@ -2205,6 +2369,23 @@ pub(crate) async fn land_deferred_jobs(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
 ) {
+    land_deferred_jobs_matching(app, session_arc, |_, _| true).await;
+}
+
+async fn land_stranded_deferred_jobs(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+) {
+    land_deferred_jobs_matching(app, session_arc, |chat, job| {
+        !app.runtime.tool_jobs.knows(chat, job)
+    }).await;
+}
+
+async fn land_deferred_jobs_matching(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    include: impl Fn(&str, &str) -> bool,
+) {
     let candidates = {
         let session = session_arc.lock().await;
         if session.closed {
@@ -2221,6 +2402,9 @@ pub(crate) async fn land_deferred_jobs(
         let Some(reference) = pending.deferred_job.as_ref() else {
             continue;
         };
+        if !include(&reference.chat_id, &reference.job_id) {
+            continue;
+        }
         // Resolve identity before taking synchronous config/session fences.
         let agent_id = app
             .agents

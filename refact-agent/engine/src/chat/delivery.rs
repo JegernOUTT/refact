@@ -491,13 +491,11 @@ async fn record_drained_statuses(
     }
 }
 
-/// Land every pending delivery whose boundary is now open. Called from the
-/// generation/tool boundaries; safe to call when nothing is pending.
+/// Land ordinary deliveries at the boundary and signal the background tool-result bridge.
 pub async fn drain_deliveries_at_boundary(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> bool {
-    super::tool_job_delivery::land_deferred_jobs(&app, &session_arc).await;
     let batch = collect_boundary_deliveries(&mut *session_arc.lock().await);
     finalize_boundary_deliveries(app, session_arc, batch).await
 }
