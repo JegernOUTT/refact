@@ -8,7 +8,7 @@ use tokio::time::Duration;
 use tracing::error;
 use uuid::Uuid;
 
-use crate::files_correction::{canonical_path, get_project_dirs};
+use crate::files_correction::{canonical_path, get_project_dirs, project_dirs_for_unscoped_paths};
 use crate::global_context::GlobalContext;
 
 pub mod classification_cache;
@@ -81,7 +81,7 @@ pub(crate) async fn reload_privacy(gcx: Arc<GlobalContext>, force: bool) -> Arc<
     if !force && previous.loaded_ts + PRIVACY_TOO_OLD.as_secs() > current_time {
         return previous;
     }
-    let _policy_io = gcx.privacy_policy_io.lock().await;
+    let mut policy_io = gcx.privacy_policy_io.lock().await;
     #[cfg(test)]
     crate::python_tool::workspace::pause_point(&gcx.config_dir, "privacy_reload_locked").await;
     let (config_dir, privacy_yaml, previous_load) = {
@@ -97,6 +97,7 @@ pub(crate) async fn reload_privacy(gcx: Arc<GlobalContext>, force: bool) -> Arc<
         )
     };
 
+    *policy_io = policy_io.wrapping_add(1);
     let global_path = if privacy_yaml.is_empty() {
         config_dir.join("privacy.yaml")
     } else {
@@ -112,9 +113,143 @@ pub(crate) async fn reload_privacy(gcx: Arc<GlobalContext>, force: bool) -> Arc<
     install_policy_load(&gcx, loaded, current_time)
 }
 
+struct PolicyWorkspace {
+    roots: Vec<PathBuf>,
+    generation: u64,
+    registry: refact_worktrees::service::RegistryRevision,
+}
+
+impl PolicyWorkspace {
+    fn capture(gcx: &GlobalContext) -> Self {
+        let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+        let roots = gcx.documents_state.workspace_folders.lock().unwrap();
+        Self {
+            roots: roots.clone(),
+            generation: gcx.client_state.workspace_generation(),
+            registry,
+        }
+    }
+
+    fn commit<T>(&self, gcx: &GlobalContext, apply: impl FnOnce() -> T) -> Option<T> {
+        let roots = gcx.documents_state.workspace_folders.try_lock().ok()?;
+        let _registry = self.registry.try_read_current()?;
+        (*roots == self.roots && gcx.client_state.workspace_generation() == self.generation)
+            .then(apply)
+    }
+}
+
+pub(crate) async fn refresh_policy_in_background(gcx: Arc<GlobalContext>) {
+    let mut workspace = gcx.client_state.watch_indexing_workspace();
+    let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+    let mut registry_changes = registry.changes();
+    let mut poll = tokio::time::interval(PRIVACY_TOO_OLD);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = gcx.shutdown.cancelled() => return,
+            change = workspace.changed() => if change.is_err() { return },
+            change = registry_changes.changed() => if change.is_err() { return },
+            _ = poll.tick() => {},
+        }
+        tokio::select! {
+            biased;
+            _ = gcx.shutdown.cancelled() => return,
+            _ = refresh_committed_policy(gcx.clone()) => {},
+        }
+    }
+}
+
+async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
+    let (observation, previous) = {
+        let Ok(policy_io) = gcx.privacy_policy_io.try_lock() else {
+            return;
+        };
+        let Ok(previous) = gcx.privacy_policy_load.try_read() else {
+            return;
+        };
+        (*policy_io, previous.clone())
+    };
+    let paths = tokio::task::spawn_blocking({
+        let gcx = gcx.clone();
+        move || {
+            let scope = PolicyWorkspace::capture(&gcx);
+            let global = global_privacy_path(&gcx);
+            let projects = project_privacy_paths(project_dirs_for_unscoped_paths(
+                &gcx.cache_dir,
+                &scope.roots,
+            ));
+            (scope, global, projects)
+        }
+    })
+    .await;
+    let Ok((scope, global_path, project_paths)) = paths else {
+        return;
+    };
+    let loaded = refact_privacy::load_policy(&global_path, &project_paths, Some(&previous)).await;
+    #[cfg(test)]
+    crate::python_tool::workspace::pause_point(&gcx.config_dir, "privacy_background_loaded").await;
+    if previous.policy == loaded.policy
+        && previous.error == loaded.error
+        && previous.source_paths == loaded.source_paths
+    {
+        return;
+    }
+    let load_error = loaded.error.clone();
+    let legacy = loaded.error.is_none().then(|| legacy_settings(&loaded.policy, 0));
+    {
+        let Ok(mut policy_io) = gcx.privacy_policy_io.try_lock() else {
+            return;
+        };
+        if *policy_io != observation {
+            return;
+        }
+        let Ok(mut current) = gcx.privacy_policy_load.try_write() else {
+            return;
+        };
+        let Some(Some(changed)) = scope.commit(&gcx, || {
+            let mut live = gcx.privacy_settings.try_write().ok()?;
+            let settings = legacy.map(|mut settings| {
+                settings.loaded_ts = live.loaded_ts;
+                Arc::new(settings)
+            });
+            let changed = publish_policy_load(&mut current, &mut live, loaded, settings);
+            *policy_io = policy_io.wrapping_add(1);
+            Some(changed)
+        }) else {
+            return;
+        };
+        drop(current);
+        if changed {
+            gcx.tool_catalog_generations.advance_privacy();
+        }
+    }
+    if let Some(error_message) = load_error {
+        error!("{error_message}");
+    }
+    // The settings projection reads committed state; it need not reload policy files.
+    crate::event_bus::metadata::privacy_matches_changed(&gcx);
+}
+
+fn publish_policy_load(
+    current: &mut PolicyLoad,
+    live: &mut Arc<PrivacySettings>,
+    mut loaded: PolicyLoad,
+    settings: Option<Arc<PrivacySettings>>,
+) -> bool {
+    let policy_changed = settings.is_some() && current.policy != loaded.policy;
+    if !policy_changed {
+        loaded.policy = current.policy.clone();
+    }
+    *current = loaded;
+    if let Some(settings) = settings {
+        *live = settings;
+    }
+    policy_changed
+}
+
 fn install_policy_load(
     gcx: &GlobalContext,
-    mut loaded: PolicyLoad,
+    loaded: PolicyLoad,
     current_time: u64,
 ) -> Arc<PrivacySettings> {
     let settings = loaded
@@ -131,19 +266,12 @@ fn install_policy_load(
             return settings.clone();
         }
     }
-    let mut current = gcx.privacy_policy_load.write().unwrap();
-    let Some(settings) = settings else {
-        loaded.policy = current.policy.clone();
-        *current = loaded;
-        return gcx.privacy_settings.read().unwrap().clone();
+    let (settings, policy_changed) = {
+        let mut current = gcx.privacy_policy_load.write().unwrap();
+        let mut live = gcx.privacy_settings.write().unwrap();
+        let changed = publish_policy_load(&mut current, &mut live, loaded, settings);
+        (live.clone(), changed)
     };
-    let policy_changed = current.policy != loaded.policy;
-    if !policy_changed {
-        loaded.policy = current.policy.clone();
-    }
-    *current = loaded;
-    *gcx.privacy_settings.write().unwrap() = settings.clone();
-    drop(current);
     if policy_changed {
         gcx.tool_catalog_generations.advance_privacy();
     }
@@ -157,7 +285,8 @@ pub async fn save_privacy_policy(
     policy
         .compile()
         .map_err(|error| format!("invalid privacy policy: {error}"))?;
-    let _policy_io = gcx.privacy_policy_io.lock().await;
+    let mut policy_io = gcx.privacy_policy_io.lock().await;
+    *policy_io = policy_io.wrapping_add(1);
     let path = global_privacy_path(&gcx);
     let mut document = match tokio::fs::read_to_string(&path).await {
         Ok(content) => match serde_yaml::from_str::<Value>(&content) {
@@ -387,6 +516,149 @@ pub(crate) fn check_file_privacy_for_read_preparation(
 mod tests {
     use super::*;
     use std::{path::PathBuf, sync::Arc};
+
+    async fn wait_for_blocked_rules(gcx: &GlobalContext, expected: &[&str]) {
+        let mut changed = crate::event_bus::state_topics::PRIVACY_CHANGED.subscribe();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                {
+                    let installed = gcx.privacy_policy_load.read().unwrap();
+                    if installed.error.is_none()
+                        && installed.policy.blocked.iter().map(String::as_str).eq(expected.iter().copied())
+                    {
+                        return;
+                    }
+                }
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("background worker did not publish the expected rules");
+    }
+
+    #[tokio::test]
+    async fn background_privacy_publishes_external_override_and_workspace_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let override_path = temp.path().join("external/policy.yml");
+        Arc::get_mut(&mut gcx).unwrap().cmdline.privacy_yaml =
+            override_path.to_str().unwrap().into();
+        let project = temp.path().join("project");
+        write_privacy_file(&override_path, "blocked: [startup.txt]\n")
+            .await
+            .unwrap();
+        write_privacy_file(&project.join(".refact/privacy.yaml"), "blocked: [project.txt]\n")
+            .await
+            .unwrap();
+
+        let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            refresh_policy_in_background(gcx.clone()),
+        ));
+        wait_for_blocked_rules(&gcx, &["startup.txt"]).await;
+        write_privacy_file(&override_path, "blocked: [edited.txt]\n")
+            .await
+            .unwrap();
+        wait_for_blocked_rules(&gcx, &["edited.txt"]).await;
+
+        {
+            let mut roots = gcx.documents_state.workspace_folders.lock().unwrap();
+            *roots = vec![project];
+            gcx.client_state_refresh.workspace_changed(&gcx);
+        }
+        wait_for_blocked_rules(&gcx, &["edited.txt", "project.txt"]).await;
+        let legacy = gcx.privacy_settings.read().unwrap().clone();
+        assert_eq!(legacy.loaded_ts, 0, "the worker must not extend foreground freshness");
+        assert_eq!(legacy.privacy_rules.blocked, ["edited.txt", "project.txt"]);
+        gcx.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_privacy_discards_load_when_workspace_returns_to_same_roots() {
+        use crate::python_tool::workspace::arm_pause;
+
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let set_root = |root: &Path| {
+            let mut roots = gcx.documents_state.workspace_folders.lock().unwrap();
+            *roots = vec![root.to_path_buf()];
+            gcx.client_state_refresh.workspace_changed(&gcx);
+        };
+        let first_policy = first.join(".refact/privacy.yaml");
+        write_privacy_file(&gcx.config_dir.join("privacy.yaml"), "blocked: [global.txt]\n")
+            .await
+            .unwrap();
+        write_privacy_file(&first_policy, "blocked: [old.txt]\n")
+            .await
+            .unwrap();
+        std::fs::create_dir(&second).unwrap();
+        set_root(&first);
+        let pause = arm_pause(&gcx.config_dir, "privacy_background_loaded");
+        let load = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            refresh_committed_policy(gcx.clone()),
+        ));
+        pause.reached().await;
+        set_root(&second);
+        set_root(&first);
+        write_privacy_file(&first_policy, "blocked: [current.txt]\n")
+            .await
+            .unwrap();
+        pause.release();
+        load.await.unwrap();
+        assert!(gcx.privacy_policy_load.read().unwrap().source_paths.is_empty());
+
+        refresh_committed_policy(gcx.clone()).await;
+        assert_eq!(
+            gcx.privacy_policy_load.read().unwrap().policy.blocked,
+            ["global.txt", "current.txt"],
+        );
+    }
+
+    #[tokio::test]
+    async fn background_privacy_file_read_does_not_block_or_reverse_save() {
+        use crate::python_tool::workspace::arm_pause;
+
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        write_privacy_file(&gcx.config_dir.join("privacy.yaml"), "blocked: [old.txt]\n")
+            .await
+            .unwrap();
+        let pause = arm_pause(&gcx.config_dir, "privacy_background_loaded");
+        let load = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            refresh_committed_policy(gcx.clone()),
+        ));
+        pause.reached().await;
+        let saved = refact_privacy::parse_policy_yaml("blocked: [new.txt]\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), save_privacy_policy(gcx.clone(), saved.clone()))
+            .await
+            .expect("background file read must not hold the foreground transaction")
+            .unwrap();
+        let installed = gcx.privacy_policy_load.read().unwrap().policy.clone();
+        assert_eq!(*installed, saved);
+        pause.release();
+        load.await.unwrap();
+        assert!(Arc::ptr_eq(
+            &gcx.privacy_policy_load.read().unwrap().policy,
+            &installed,
+        ));
+    }
 
     #[tokio::test]
     async fn equal_refresh_and_save_preserve_installed_policy_identity() {

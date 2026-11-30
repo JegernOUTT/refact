@@ -153,6 +153,8 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
                         let app = AppState::from_gcx(gcx.clone()).await;
                         let policy = privacy::privacy_policy_projection(&app, false).await;
                         replace(&gcx, generation, workspace_generation, Topic::SettingsPrivacyPolicy, policy.as_ref());
+                        let status = privacy::privacy_status_projection(&app);
+                        replace(&gcx, generation, workspace_generation, Topic::SettingsPrivacyStatus, Some(&status));
                     } else {
                         refresh_metadata(&gcx, generation, workspace_generation).await;
                     }

@@ -407,6 +407,7 @@ pub async fn start_background_tasks(
             gcx.clone(),
         )));
     }
+    bg.push_back(tokio::spawn(crate::privacy::refresh_policy_in_background(gcx.clone())));
     let files_jsonl_path = gcx.clone().cmdline.files_jsonl_path.clone();
     if !files_jsonl_path.is_empty() {
         bg.extend(vec![tokio::spawn(
