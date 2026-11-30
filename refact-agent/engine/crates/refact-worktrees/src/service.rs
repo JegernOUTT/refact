@@ -81,6 +81,11 @@ impl RegistryRevision {
         let guard = self.generation.publication.try_read().ok()?;
         (self.generation.value.load(Ordering::SeqCst) == self.value).then_some(guard)
     }
+
+    pub async fn read_current(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.generation.publication.read().await;
+        (self.generation.value.load(Ordering::SeqCst) == self.value).then_some(guard)
+    }
 }
 
 impl PartialEq for RegistryRevision {
