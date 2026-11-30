@@ -1394,6 +1394,7 @@ pub async fn create_global_context(
     let gcx = Arc::new(cx);
     publish_startup_local_chat_caps(&gcx).await;
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
+    crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
     crate::ext::hooks_runner::start_prompt_hook_warming(&gcx);
     crate::tokens::start_selection_warming(&gcx);
     let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;

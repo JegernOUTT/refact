@@ -384,6 +384,112 @@ async fn fresh_chat_ignores_non_mode_editor_save_but_not_mode_removal() {
 }
 
 #[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn fresh_chat_first_send_before_mode_worker_starts() {
+    use clap::Parser;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let config = dir.path().join("config");
+    let cache = dir.path().join("cache");
+    let mode_dir = workspace.join(".refact/modes");
+    let provider_dir = config.join("providers.d");
+    std::fs::create_dir_all(&mode_dir).unwrap();
+    std::fs::create_dir_all(&provider_dir).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(
+        mode_dir.join("cold-mode.yaml"),
+        "schema_version: 1\nid: cold-mode\nprompt: Governed by the workspace cold-start mode.\n",
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(
+        provider_dir.join("cold-provider.yaml"),
+        format!(
+            "base_provider: custom\nenabled: true\nchat_endpoint: http://{}/v1/chat/completions\n\
+             enabled_models: [cold-send]\ncustom_models:\n  cold-send:\n    n_ctx: 65536\n    tokenizer: fake\n    max_output_tokens: 2048\n",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let cmdline = crate::global_context::CommandLine::try_parse_from([
+        "cold-mode-test",
+        "--no-scheduler",
+        "--workspace-folder",
+        workspace.to_str().unwrap(),
+    ])
+    .unwrap();
+    let (gcx, _shutdown) = crate::global_context::create_global_context(cache, config, cmdline).await;
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let _ = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+    assert!(gcx.caps_state.read().await.caps.is_none());
+
+    let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = crate::chat::generation_retry_tests::read_provider_request(&mut socket).await;
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cold reply\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        serde_json::from_slice::<Value>(&request).unwrap()
+    }));
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (status, body) = create(&app, json!({
+            "client_request_id": "cold-create",
+            "seed": {"model": "cold-provider/cold-send", "mode": "cold-mode",
+                     "include_project_info": false, "auto_enrichment_enabled": false},
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created: refact_chat_api::CreateChatResponse = serde_json::from_value(body).unwrap();
+        let session = app.chat.sessions.committed_session(&created.chat_id).unwrap();
+        let mut events = {
+            let session = session.lock().await;
+            assert_eq!(session.thread.mode, "cold-mode");
+            assert_eq!(session.settings_revision(), created.settings_revision);
+            assert_eq!(session.work_project_root, Some(dunce::canonicalize(&workspace).unwrap()));
+            session.subscribe()
+        };
+        let reply = handle_v1_chat_command(
+            State(app), Path(created.chat_id), json!({
+                "type": "user_message", "client_request_id": "cold-send", "content": "cold question",
+            }).to_string().into(),
+        ).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+        let wire = server.await.unwrap();
+        assert_eq!(wire["model"], "cold-send");
+        let messages = wire["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|msg| {
+            msg["role"] == "system" && msg["content"].to_string().contains("Governed by the workspace cold-start mode.")
+        }), "{wire}");
+        assert!(messages.iter().any(|msg| {
+            msg["role"] == "user" && msg["content"].to_string().contains("cold question")
+        }), "{wire}");
+        loop {
+            let raw = events.recv().await.unwrap();
+            if let ChatEvent::MessageAdded { message, .. } =
+                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
+            {
+                assert_ne!(message.role, "error", "{}", message.content.content_text_only());
+                if message.role == "assistant" {
+                    assert_eq!(message.content.content_text_only(), "cold reply");
+                    break;
+                }
+            }
+        }
+    }).await.expect("canonical Create and first Send must not need a background mode worker");
+    gcx.tool_jobs.shutdown().await;
+}
+
+#[tokio::test]
 async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

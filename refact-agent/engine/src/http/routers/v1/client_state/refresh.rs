@@ -375,10 +375,12 @@ async fn refresh_modes(gcx: &Arc<GlobalContext>) {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn publish_current_modes_for_test(gcx: &Arc<GlobalContext>) {
+pub(crate) async fn publish_startup_modes(gcx: &Arc<GlobalContext>) {
     publish_modes(gcx, gcx.client_state_refresh.modes.current()).await;
 }
+
+#[cfg(test)]
+pub(crate) use publish_startup_modes as publish_current_modes_for_test;
 
 async fn publish_modes(gcx: &Arc<GlobalContext>, generation: u64) {
     let section = &gcx.client_state_refresh.modes;
