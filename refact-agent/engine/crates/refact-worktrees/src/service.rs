@@ -161,6 +161,7 @@ impl RegistryPublicationPause {
 tokio::task_local! {
     static REGISTRY_PREPARATION_PAUSE: Arc<RegistryPublicationPause>;
     static REGISTRY_PUBLICATION_PAUSE: Arc<RegistryPublicationPause>;
+    static REGISTRY_DURABILITY_PAUSE: Arc<RegistryPublicationPause>;
 }
 
 fn list_cache_slot(registry_path: &Path) -> ListCacheSlot {
@@ -3570,6 +3571,8 @@ impl WorktreeService {
         let preparation_pause = REGISTRY_PREPARATION_PAUSE.try_with(Arc::clone).ok();
         #[cfg(test)]
         let publication_pause = REGISTRY_PUBLICATION_PAUSE.try_with(Arc::clone).ok();
+        #[cfg(test)]
+        let durability_pause = REGISTRY_DURABILITY_PAUSE.try_with(Arc::clone).ok();
         let published = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             use std::io::Write;
@@ -3580,38 +3583,38 @@ impl WorktreeService {
                 let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
                 temporary.write_all(&content).map_err(|e| e.to_string())?;
                 temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-                let backup = if path.exists() {
-                    let mut backup = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-                    let mut previous = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut previous, backup.as_file_mut()).map_err(|e| e.to_string())?;
-                    backup.as_file().sync_all().map_err(|e| e.to_string())?;
-                    Some(backup)
-                } else {
-                    None
-                };
                 #[cfg(test)]
                 if let Some(pause) = preparation_pause {
                     pause.wait();
                 }
-                Ok((dir, temporary, backup))
+                if path.exists() {
+                    let mut backup = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+                    let mut previous = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut previous, backup.as_file_mut()).map_err(|e| e.to_string())?;
+                    backup.as_file().sync_all().map_err(|e| e.to_string())?;
+                    backup.persist(path.with_extension("json.bak")).map_err(|e| e.to_string())?;
+                }
+                Ok((dir, temporary))
             })();
-            {
+            let _dir = {
                 let _publication = generation.publication.blocking_write();
                 // Preserve invalidation on errors, including preparation failures.
                 let _invalidation = RegistryPublicationInvalidation(&generation);
-                let (_dir, temporary, backup) = prepared?;
-                if let Some(backup) = backup {
-                    backup.persist(path.with_extension("json.bak")).map_err(|e| e.to_string())?;
-                }
+                let (dir, temporary) = prepared?;
                 #[cfg(test)]
                 if let Some(pause) = publication_pause {
                     pause.wait();
                 }
                 temporary.persist(&path).map_err(|e| format!("Failed to publish registry without removing previous index: {e}"))?;
-                #[cfg(unix)]
-                std::fs::File::open(_dir).and_then(|directory| directory.sync_all())
-                    .map_err(|e| format!("Registry published but directory durability unknown; inspect before retrying: {e}"))?;
+                dir
+            };
+            #[cfg(test)]
+            if let Some(pause) = durability_pause {
+                pause.wait();
             }
+            #[cfg(unix)]
+            std::fs::File::open(_dir).and_then(|directory| directory.sync_all())
+                .map_err(|e| format!("Registry published but directory durability unknown; inspect before retrying: {e}"))?;
             Ok(())
         }).await;
         published.map_err(|e| format!("Registry publication task failed: {e}"))?
@@ -4675,6 +4678,83 @@ mod worktree_registry_tests {
         assert!(before.try_read_current().is_none());
         assert_eq!(std::fs::read(&index).unwrap(), published_bytes);
         assert_eq!(std::fs::read(index.with_extension("json.bak")).unwrap(), committed);
+    }
+
+    #[tokio::test]
+    async fn reference_commit_is_readable_before_durability_acknowledgement() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir(&source).unwrap();
+        init_repo(&source);
+        let service = test_service(temp.path().join("cache"), source).unwrap();
+        let created = service
+            .create_worktree(CreateWorktreeRequest::default())
+            .await
+            .unwrap();
+        let id = created.worktree.meta.id;
+        let index = service.registry_path();
+        let previous_bytes = std::fs::read(&index).unwrap();
+        let before = registry_revision(&service.cache_dir);
+        let mut changes = before.changes();
+        let reference = WorktreeReference {
+            kind: "chat".into(),
+            chat_id: Some("published-chat".into()),
+            ..Default::default()
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = Arc::new(RegistryPublicationPause {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let publisher = service.clone();
+        let (added_id, added_reference) = (id.clone(), reference.clone());
+        let publication = tokio::spawn(REGISTRY_DURABILITY_PAUSE.scope(pause, async move {
+            publisher.add_reference(&added_id, added_reference).await
+        }));
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!publication.is_finished());
+        assert_eq!(
+            std::fs::read(index.with_extension("json.bak")).unwrap(),
+            previous_bytes,
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert!(before.try_read_current().is_none());
+        let current = registry_revision(&service.cache_dir);
+        assert!(current.try_read_current().is_some());
+        let committed = service.load_registry().await.unwrap();
+        assert_eq!(committed.records[0].references, vec![reference.clone()]);
+
+        publication.abort();
+        assert!(publication.await.unwrap_err().is_cancelled());
+        let lock_path = crate::locking::repository_identity(service.source_workspace_root())
+            .unwrap()
+            .join("refact-worktree-registry.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        let mut competing_writer = fd_lock::RwLock::new(file);
+        assert!(matches!(
+            competing_writer.try_write(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        release_tx.send(()).unwrap();
+        let writer = service.registry_write_lock().await.unwrap();
+        assert_eq!(registry_revision(&service.cache_dir), current);
+        assert!(!changes.has_changed().unwrap());
+        drop(writer);
+
+        service.remove_reference(&id, &reference).await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(current.try_read_current().is_none());
+        let committed = service.load_registry().await.unwrap();
+        assert!(committed.records[0].references.is_empty());
     }
 
     #[tokio::test]
