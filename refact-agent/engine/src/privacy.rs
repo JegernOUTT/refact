@@ -117,24 +117,37 @@ fn install_policy_load(
     mut loaded: PolicyLoad,
     current_time: u64,
 ) -> Arc<PrivacySettings> {
+    let settings = loaded
+        .error
+        .is_none()
+        .then(|| Arc::new(legacy_settings(&loaded.policy, current_time)));
+    if let Some(settings) = &settings {
+        let current = gcx.privacy_policy_load.read().unwrap();
+        if current.error.is_none()
+            && current.source_paths == loaded.source_paths
+            && current.policy == loaded.policy
+        {
+            *gcx.privacy_settings.write().unwrap() = settings.clone();
+            return settings.clone();
+        }
+    }
     let mut current = gcx.privacy_policy_load.write().unwrap();
-    if loaded.error.is_some() {
+    let Some(settings) = settings else {
         loaded.policy = current.policy.clone();
         *current = loaded;
         return gcx.privacy_settings.read().unwrap().clone();
-    }
+    };
     let policy_changed = current.policy != loaded.policy;
     if !policy_changed {
         loaded.policy = current.policy.clone();
     }
-    let new_privacy_settings = Arc::new(legacy_settings(&loaded.policy, current_time));
     *current = loaded;
-    *gcx.privacy_settings.write().unwrap() = new_privacy_settings.clone();
+    *gcx.privacy_settings.write().unwrap() = settings.clone();
     drop(current);
     if policy_changed {
         gcx.tool_catalog_generations.advance_privacy();
     }
-    new_privacy_settings
+    settings
 }
 
 pub async fn save_privacy_policy(
@@ -405,6 +418,56 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             generation
         );
+    }
+
+    #[tokio::test]
+    async fn unchanged_policy_refresh_does_not_require_exclusive_access() {
+        use crate::privacy::filename_filter::{check_paths, PathCheckError};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let loaded = PolicyLoad {
+            policy: Arc::new(PrivacyPolicy {
+                enabled: Some(true),
+                blocked: vec!["**/private.txt".into()],
+                ..Default::default()
+            }),
+            error: None,
+            source_paths: vec![PathBuf::from("privacy.yaml")],
+        };
+        install_policy_load(&gcx, loaded.clone(), 10);
+        let generation = &gcx.tool_catalog_generations.privacy;
+        let before = generation.load(std::sync::atomic::Ordering::SeqCst);
+        let installed = gcx.privacy_policy_load.read().unwrap();
+        let identical = PolicyLoad {
+            policy: Arc::new(loaded.policy.as_ref().clone()),
+            ..loaded.clone()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let refreshed = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let _ = tx.send(install_policy_load(&gcx, identical, 11));
+            });
+            let refreshed = rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(Arc::ptr_eq(&installed.policy, &loaded.policy));
+            drop(installed);
+            refreshed
+        })
+        .expect("an unchanged reload must complete while a policy reader is held");
+        assert_eq!(refreshed.loaded_ts, 11);
+        assert_eq!(generation.load(std::sync::atomic::Ordering::SeqCst), before);
+        assert!(Arc::ptr_eq(
+            &gcx.privacy_policy_load.read().unwrap().policy,
+            &loaded.policy,
+        ));
+
+        let destination = records::provider_destination("test/model");
+        let allowed = gcx.cache_dir.join("allowed.txt");
+        let private = gcx.cache_dir.join("private.txt");
+        check_paths(&gcx, &destination, [allowed.as_path()]).unwrap();
+        assert!(matches!(
+            check_paths(&gcx, &destination, [private.as_path()]),
+            Err(PathCheckError::Denied(_)),
+        ));
     }
 
     #[tokio::test]
