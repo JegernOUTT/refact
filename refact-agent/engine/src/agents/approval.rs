@@ -16,6 +16,7 @@ mod routing_tests;
 
 #[cfg(test)]
 tokio::task_local! {
+    static BEFORE_PARENT_APPROVAL_NOTICE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static BEFORE_APPROVAL_SETTLEMENT: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
@@ -328,9 +329,15 @@ pub async fn request_with_parking(
     if escalate {
         pending_guard.question_id = user::ask(app, &pending, &parent_session, &agent_id, &notice).await?;
     }
-    let delivered = crate::chat::deliver_to_chat(
+    #[cfg(test)]
+    if let Ok((entered, release)) = BEFORE_PARENT_APPROVAL_NOTICE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    let delivered = crate::chat::delivery::deliver_to_chat_with_expected_session(
         app.clone(),
         &target.parent_id,
+        parent_session.clone(),
         refact_core::chat_types::PendingDelivery::new(
             vec![notice],
             refact_core::chat_types::PushMode::Append,

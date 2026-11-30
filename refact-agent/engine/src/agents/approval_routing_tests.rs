@@ -449,6 +449,139 @@ async fn approval_for_parent_with_agent_approval_still_goes_to_parent() {
 }
 
 #[tokio::test]
+async fn approval_notice_stays_in_the_live_parent_runner_queue() {
+    use crate::agents::types::{BgAgentKind, CreateAgentRequest};
+    use refact_core::chat_types::{PendingDelivery, PushMode};
+
+    let fixture = fixture().await;
+    let parent = parent(&fixture, true).await;
+    let app = &fixture.app;
+    let (runner, _, _) = app.agents.create(CreateAgentRequest {
+        parent_chat_id: "grandparent".into(),
+        parent_root_chat_id: Some("grandparent".into()),
+        parent_tool_call_id: None,
+        kind: BgAgentKind::Subagent,
+        config_name: "test".into(),
+        title: "parent runner".into(),
+        prompt: "test".into(),
+        target_files: vec![],
+        model: "test/model".into(),
+        model_type: None,
+        goal_summary: None,
+        plan_present: false,
+        worktree_id: None,
+        worktree_branch: None,
+    }).await.unwrap();
+    app.agents.mark_running(&runner.agent_id, "parent".into()).await.unwrap();
+    app.agents.enqueue_delivery(&runner.agent_id, PendingDelivery::with_id(
+        "older-runner-message",
+        vec![crate::call_validation::ChatMessage::new("user".into(), "older".into())],
+        PushMode::Append, "test", false,
+    )).await.unwrap();
+
+    let call = fixture.call("shell");
+    let mut approval = Box::pin(request(app, &fixture.ccx, &call, "needs approval"));
+    let pending = fixture.waiting(approval.as_mut()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            assert!(futures::poll!(approval.as_mut()).is_pending());
+            let session = parent.lock().await;
+            if session.runner_pending_deliveries.len() == 2 {
+                assert!(!session.messages.iter().any(|message| {
+                    message.content.content_text_only().contains(&pending.id)
+                }));
+                break;
+            }
+            drop(session);
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("approval must reach the live runner queue");
+
+    let deliveries = crate::agents::delivery::drain_authorized(app, &runner.agent_id, false)
+        .await.unwrap();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(deliveries[0].id, "older-runner-message");
+    let notice = &deliveries[1];
+    assert_eq!(notice.push, PushMode::Append);
+    assert_eq!(notice.source, crate::agents::push::NOTICE_APPROVAL);
+    assert!(notice.wake);
+    assert!(notice.messages.iter().any(|message| {
+        message.content.content_text_only().contains(&pending.id)
+    }));
+    app.agent_approvals.decide("parent", pending.run_generation, &pending.id, false, now_ms())
+        .unwrap();
+    assert!(!approval.await.unwrap());
+}
+
+#[tokio::test]
+async fn replacement_parent_does_not_receive_the_old_approval_notice() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let fixture = fixture().await;
+    let original = parent(&fixture, true).await;
+    let call = fixture.call("shell");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut approval = Box::pin(super::BEFORE_PARENT_APPROVAL_NOTICE.scope(
+        (entered.clone(), release.clone()),
+        request(&fixture.app, &fixture.ccx, &call, "needs approval"),
+    ));
+    let pending = fixture.waiting(approval.as_mut()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut approval => panic!("approval ended before notice dispatch: {result:?}"),
+            _ = entered.notified() => {},
+        }
+    })
+    .await
+    .expect("approval must reach notice dispatch");
+
+    let replacement = Arc::new(Mutex::new(ChatSession::new("parent".into())));
+    let processor = replacement.lock().await.queue_processor_running.clone();
+    processor.store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .app
+        .chat
+        .sessions
+        .write()
+        .await
+        .insert("parent".into(), replacement.clone());
+    let mut events = replacement.lock().await.subscribe();
+    release.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut approval => result,
+            event = events.recv() => {
+                let raw = event.unwrap();
+                assert!(!raw.contains(&pending.id), "replacement parent received the old approval notice");
+                panic!("unexpected replacement parent event");
+            },
+        }
+    })
+    .await
+    .expect("stale approval should refuse rather than waiting for a decision");
+    assert!(result.is_err(), "{result:?}");
+    for session in [original, replacement] {
+        let session = session.lock().await;
+        assert!(!session.messages.iter().any(|message| {
+            message.content.content_text_only().contains(&pending.id)
+        }));
+        assert!(session.pending_deliveries_for_snapshot().is_empty());
+    }
+    assert_eq!(
+        fixture.app.agent_approvals.wait_now(&pending.id, now_ms()),
+        Ok(ApprovalDecision::Cancelled),
+    );
+    assert!(fixture
+        .app
+        .questions()
+        .pending_for_asker(&fixture.agent_id, chrono::Utc::now())
+        .is_empty());
+}
+
+#[tokio::test]
 async fn parent_replaced_at_approval_settlement_cannot_grant_the_old_request() {
     let fixture = fixture().await;
     let parent = parent(&fixture, true).await;

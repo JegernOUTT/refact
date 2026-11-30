@@ -121,6 +121,17 @@ pub async fn deliver_to_chat(
         .map(|receipt| receipt.outcome)
 }
 
+pub(crate) async fn deliver_to_chat_with_expected_session(
+    app: AppState,
+    chat_id: &str,
+    session: Arc<AMutex<ChatSession>>,
+    delivery: PendingDelivery,
+) -> Result<DeliveryOutcome, String> {
+    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::RunnerOrSession(session), None)
+        .await
+        .map(|receipt| receipt.outcome)
+}
+
 pub(crate) async fn deliver_to_open_chat_with_receipt(
     app: AppState,
     chat_id: &str,
@@ -134,7 +145,7 @@ pub(crate) async fn deliver_to_open_chat_with_receipt(
     if session.lock().await.closed {
         return Err("chat closed".into());
     }
-    deliver_to_chat_internal(app, chat_id, delivery, Some(session), None).await
+    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::Open(session), None).await
 }
 
 pub async fn deliver_to_chat_with_receipt(
@@ -142,7 +153,7 @@ pub async fn deliver_to_chat_with_receipt(
     chat_id: &str,
     delivery: PendingDelivery,
 ) -> Result<DeliveryReceipt, String> {
-    deliver_to_chat_internal(app, chat_id, delivery, None, None).await
+    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::ById, None).await
 }
 
 /// What a caller checks under the lock that accepts its delivery; an error refuses it.
@@ -156,17 +167,23 @@ pub(crate) async fn deliver_to_chat_admitted(
     delivery: PendingDelivery,
     admit: &DeliveryAdmission,
 ) -> Result<DeliveryReceipt, String> {
-    deliver_to_chat_internal(app, chat_id, delivery, None, Some(admit)).await
+    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::ById, Some(admit)).await
+}
+
+enum DeliveryTarget {
+    ById,
+    Open(Arc<AMutex<ChatSession>>),
+    RunnerOrSession(Arc<AMutex<ChatSession>>),
 }
 
 async fn deliver_to_chat_internal(
     app: AppState,
     chat_id: &str,
     delivery: PendingDelivery,
-    open_session: Option<Arc<AMutex<ChatSession>>>,
+    target: DeliveryTarget,
     admit: Option<&DeliveryAdmission>,
 ) -> Result<DeliveryReceipt, String> {
-    if delivery.deferred_job.is_some() && open_session.is_none() {
+    if delivery.deferred_job.is_some() && !matches!(&target, DeliveryTarget::Open(_)) {
         return Err("deferred tool job delivery requires an already open chat".into());
     }
     if delivery.messages.is_empty() && delivery.deferred_job.is_none() {
@@ -186,11 +203,17 @@ async fn deliver_to_chat_internal(
     }
 
     let planner_reply = crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(&delivery);
+    let sessions = &app.chat.sessions;
     if admit.is_none()
-        && open_session.is_none()
+        && !matches!(&target, DeliveryTarget::Open(_))
         && !planner_reply
         && (!delivery.wake || !crate::agents::seal::is_sealed(&app, chat_id).await)
     {
+        if let DeliveryTarget::RunnerOrSession(session) = &target {
+            if !sessions.is_committed_owner(chat_id, session) {
+                return Err("chat lifecycle changed".into());
+            }
+        }
         if let Some(result) =
             crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await
         {
@@ -204,11 +227,10 @@ async fn deliver_to_chat_internal(
         }
     }
 
-    let sessions = &app.chat.sessions;
-    let open_only = open_session.is_some();
-    let session_arc = match open_session {
-        Some(session) => session,
-        None => {
+    let pinned_session = !matches!(&target, DeliveryTarget::ById);
+    let session_arc = match target {
+        DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session) => session,
+        DeliveryTarget::ById => {
             let existing = { sessions.read().await.get(chat_id).cloned() };
             if let Some(existing) = existing {
                 if existing.lock().await.closed {
@@ -292,8 +314,8 @@ async fn deliver_to_chat_internal(
         )
     };
 
-    let accept_open_owner = || {
-        if !open_only {
+    let accept_session_owner = || {
+        if !pinned_session {
             return Ok(None);
         }
         sessions.owner_guard(chat_id)
@@ -317,7 +339,7 @@ async fn deliver_to_chat_internal(
                 let mut session = session_arc
                     .try_lock()
                     .map_err(|_| "Reply recipient is busy; retry this known miss")?;
-                let _owner = accept_open_owner()?;
+                let _owner = accept_session_owner()?;
                 crate::tools::tool_agent_planner_qna::validate_reply_session(
                     &app.gcx,
                     &session,
@@ -335,7 +357,7 @@ async fn deliver_to_chat_internal(
         .await
     } else {
         let mut session = session_arc.lock().await;
-        let _owner = accept_open_owner()?;
+        let _owner = accept_session_owner()?;
         Ok(enqueue(&mut session, delivery))
     };
     let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
