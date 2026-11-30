@@ -420,6 +420,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn bridge_revisits_accepted_result_when_its_boundary_opens() {
+        let chat = "job-result-boundary-reopens";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        {
+            let mut live = session.lock().await;
+            live.pending_deliveries.clear();
+            live.add_message(receipt_message(&receipt));
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(live.start_stream().is_some());
+        }
+        bridge_scan(&app).await;
+        signal_bridge_destination(&app, chat).await;
+        {
+            let mut live = session.lock().await;
+            assert_eq!(live.pending_deliveries.len(), 1);
+            assert!(!live.delivery_envelope_boundary_open(&live.pending_deliveries[0]));
+            assert_eq!(live.messages.len(), 1);
+            live.finish_stream(None);
+            assert!(live.delivery_envelope_boundary_open(&live.pending_deliveries[0]));
+        }
+
+        signal_bridge_destination(&app, "unrelated-destination").await;
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        signal_bridge_destination(&app, chat).await;
+        {
+            let live = session.lock().await;
+            assert!(
+                live.pending_deliveries.is_empty(),
+                "the previously accepted result must land"
+            );
+            let landed: Vec<_> = live
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.extra.get("tool_job_result").is_some_and(|meta| {
+                        meta["job_id"].as_str() == Some(receipt.job_id.as_str())
+                    })
+                })
+                .collect();
+            assert_eq!(landed.len(), 1);
+            assert_eq!(landed[0].content.content_text_only(), "native race result");
+        }
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    async fn signal_bridge_destination(app: &AppState, chat: &str) {
+        let done = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        app.runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(chat.into())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), done.notified())
+            .await
+            .expect("bridge must process the destination signal");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn bridge_acknowledges_restored_drop_after_owner_replacement() {
         use super::super::types::{ChatSession, DeliveryStatus};
 
@@ -1892,14 +1957,17 @@ pub(crate) fn ensure_bridge(app: &AppState) {
         .install_completion_bridge(move |mut stop| {
             tokio::spawn(async move {
                 let mut ready: std::collections::VecDeque<_> = app.runtime.tool_jobs.background_terminal_refs().into();
-                let mut blocked: std::collections::HashMap<String, std::collections::HashMap<String, crate::tool_jobs::TerminalRef>> = Default::default();
                 loop {
                     while let Some(snapshot) = ready.pop_front() {
                         let binding = &snapshot.receipt.binding;
                         let job_id = &snapshot.receipt.job_id;
+                        if !app.runtime.tool_jobs.background_terminal_ref(&binding.chat_id, job_id)
+                            .is_some_and(|current| current.revision == snapshot.revision)
+                        {
+                            continue;
+                        }
                         let id = format!("tool_job:{}:{}", job_id, snapshot.revision);
                         let Some(session) = open_session(&app, &binding.chat_id) else {
-                            blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                             continue;
                         };
                         #[cfg(test)]
@@ -1941,11 +2009,9 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         .await
                         {
                             tracing::debug!(%job_id, %error, "tool job reference remains retained");
-                            blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                             continue;
                         }
-                        let session = open_session(&app, &binding.chat_id);
-                        if let Some(session) = session {
+                        if let Some(session) = open_session(&app, &binding.chat_id) {
                             land_deferred_jobs(&app, &session).await;
                             let status = lock_current_session(&app, &binding.chat_id, &session)
                                 .await
@@ -1963,7 +2029,6 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                                     (wake, live.queue_processor_running.clone(), live.queue_notify.clone(), settled)
                                 });
                             let Some((wake, running, notify, settled)) = status else {
-                                blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                                 continue;
                             };
                             if wake && !running.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1989,27 +2054,20 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                     tokio::select! {
                         event = events.recv() => match event {
                             Ok(event) => {
-                                if let Some(snapshot) = app.runtime.tool_jobs.background_terminal_ref(&event) {
-                                    if let Some(jobs) = blocked.get_mut(&event.binding.chat_id) {
-                                        jobs.remove(&event.job_id);
-                                    }
+                                if let Some(snapshot) = app.runtime.tool_jobs.background_terminal_ref(&event.binding.chat_id, &event.job_id) {
                                     ready.push_back(snapshot);
                                 }
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                blocked.clear();
                                 ready.extend(app.runtime.tool_jobs.background_terminal_refs());
                             },
                             Err(_) => break,
                         },
                         destination = destinations.recv() => match destination {
                             Ok(chat) => {
-                                if let Some(jobs) = blocked.remove(&chat) {
-                                    ready.extend(jobs.into_values());
-                                }
+                                ready.extend(app.runtime.tool_jobs.background_terminal_refs_for_chat(&chat));
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                blocked.clear();
                                 ready.extend(app.runtime.tool_jobs.background_terminal_refs());
                             },
                             Err(_) => break,

@@ -962,23 +962,41 @@ impl JobRuntime {
 
     /// Broadcast is only a wake hint. Retained terminal records are the source
     /// of truth, including completion-before-subscribe and lagged receivers.
-    pub(crate) fn background_terminal_ref(&self, event: &JobEvent) -> Option<TerminalRef> {
+    pub(crate) fn background_terminal_ref(&self, chat_id: &str, job_id: &str) -> Option<TerminalRef> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.records.get(&event.job_id)
-            .filter(|record| record.owner == Owner::Background && record.status.terminal() && !record.consumed)
+        state
+            .records
+            .get(job_id)
+            .filter(|record| {
+                record.receipt.binding.chat_id == chat_id
+                    && Self::is_pending_background_terminal(record)
+            })
             .map(Self::terminal_ref)
     }
 
     pub(crate) fn background_terminal_refs(&self) -> Vec<TerminalRef> {
+        self.pending_background_terminals(None)
+    }
+
+    pub(crate) fn background_terminal_refs_for_chat(&self, chat_id: &str) -> Vec<TerminalRef> {
+        self.pending_background_terminals(Some(chat_id))
+    }
+
+    fn pending_background_terminals(&self, chat_id: Option<&str>) -> Vec<TerminalRef> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .records
             .values()
             .filter(|record| {
-                record.owner == Owner::Background && record.status.terminal() && !record.consumed
+                chat_id.is_none_or(|id| record.receipt.binding.chat_id == id)
+                    && Self::is_pending_background_terminal(record)
             })
             .map(Self::terminal_ref)
             .collect()
+    }
+
+    fn is_pending_background_terminal(record: &Record) -> bool {
+        record.owner == Owner::Background && record.status.terminal() && !record.consumed
     }
 
     #[cfg(test)]
@@ -1953,10 +1971,20 @@ mod tests {
         let runtime = JobRuntime::with_limits("/project".into(), 64, usize::MAX, 3, 4);
         let first = finish_background(&runtime, "first", 1).await;
         let second = finish_background(&runtime, "second", 1).await;
+        assert!(runtime.background_terminal_refs_for_chat("other").is_empty());
+        assert!(runtime
+            .background_terminal_ref("other", &first.receipt.job_id)
+            .is_none());
+        assert_eq!(runtime.background_terminal_refs_for_chat("chat").len(), 2);
         runtime
             .ack_delivered("chat", &second.receipt.job_id, second.revision)
             .await
             .unwrap();
+        assert!(runtime.get("chat", &second.receipt.job_id).is_some());
+        assert!(runtime
+            .background_terminal_ref("chat", &second.receipt.job_id)
+            .is_none());
+        assert_eq!(runtime.background_terminal_refs_for_chat("chat").len(), 1);
         let third = finish_background(&runtime, "third", 1).await;
         runtime
             .ack_delivered("chat", &third.receipt.job_id, third.revision)
@@ -1976,6 +2004,10 @@ mod tests {
         assert_eq!(runtime.state.lock().unwrap().records.len(), 4);
         let seventh = finish_background(&runtime, "seventh", 1).await;
         assert!(!runtime.knows("chat", &first.receipt.job_id));
+        assert!(runtime
+            .background_terminal_ref("chat", &first.receipt.job_id)
+            .is_none());
+        assert_eq!(runtime.background_terminal_refs_for_chat("chat").len(), 4);
         for kept in [&fourth, &fifth, &sixth, &seventh] {
             assert!(runtime.get("chat", &kept.receipt.job_id).is_some());
         }
