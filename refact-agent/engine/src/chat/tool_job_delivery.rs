@@ -914,7 +914,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn parked_final_audit_leaves_chat_and_map_unlocked_and_rechecks_before_append() {
-        for change in ["thread-model", "caps", "session-map", "cancel-delivery"] {
+        for change in ["title", "thread-model", "caps", "session-map", "cancel-delivery"] {
             let chat = format!("parked-job-audit-{change}");
             let (_temp, app, session, receipt) = policy_race_fixture(&chat).await;
             let _reset = HookReset;
@@ -935,6 +935,10 @@ pub(crate) mod tests {
                 assert!(session.try_lock().is_ok());
                 let mut sessions = app.chat.sessions.try_write().expect("chat map unlocked");
                 match change {
+                    "title" => session
+                        .try_lock()
+                        .unwrap()
+                        .set_title("Renamed chat".into(), true),
                     "thread-model" => session.try_lock().unwrap().thread.model = "other".into(),
                     "caps" => {
                         let mut state = app.gcx.caps_state.try_write().unwrap();
@@ -957,6 +961,21 @@ pub(crate) mod tests {
             });
 
             let locked = session.lock().await;
+            if change == "title" {
+                assert_eq!(locked.thread.title, "Renamed chat");
+                assert!(locked.thread.is_title_generated);
+                assert_eq!(locked.messages.len(), 1, "renaming must not withhold the result");
+                assert_eq!(
+                    locked.messages[0].content.content_text_only(),
+                    "native race result",
+                );
+                assert!(locked.pending_deliveries.is_empty());
+                drop(locked);
+                land_deferred_jobs(&app, &session).await;
+                assert_eq!(session.lock().await.messages.len(), 1);
+                app.runtime.tool_jobs.shutdown().await;
+                continue;
+            }
             assert!(
                 locked.messages.is_empty(),
                 "stale result landed after {change}"
@@ -1990,10 +2009,21 @@ struct DeliveryOwner {
 }
 
 impl DeliveryOwner {
+    fn thread_for_delivery(
+        thread: &super::types::ThreadParams,
+    ) -> serde_json::Result<serde_json::Value> {
+        let mut value = serde_json::to_value(thread)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("title");
+            fields.remove("is_title_generated");
+        }
+        Ok(value)
+    }
+
     fn capture(session: &super::types::ChatSession) -> Result<Self, String> {
         Ok(Self {
             chat_id: session.chat_id.clone(),
-            thread: serde_json::to_value(&session.thread)
+            thread: Self::thread_for_delivery(&session.thread)
                 .map_err(|_| "job destination unavailable")?,
             work_project_root: session.work_project_root.clone(),
             allowed_tools: session.active_command.allowed_tools.clone(),
@@ -2004,7 +2034,7 @@ impl DeliveryOwner {
         session.chat_id == self.chat_id
             && session.work_project_root == self.work_project_root
             && session.active_command.allowed_tools == self.allowed_tools
-            && serde_json::to_value(&session.thread).ok().as_ref() == Some(&self.thread)
+            && Self::thread_for_delivery(&session.thread).ok().as_ref() == Some(&self.thread)
     }
 
     fn allows(&self, tool: &str) -> bool {
