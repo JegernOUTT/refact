@@ -119,7 +119,9 @@ async fn run_generation(
     (count, error, messages, recovery)
 }
 
-async fn generation_fixture(address: std::net::SocketAddr) -> (AppState, Arc<AMutex<ChatSession>>) {
+pub(super) async fn generation_fixture(
+    address: std::net::SocketAddr,
+) -> (AppState, Arc<AMutex<ChatSession>>) {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = AppState::from_gcx(gcx.clone()).await;
     *gcx.privacy_policy_load.write().unwrap() = PolicyLoad::default();
@@ -198,6 +200,152 @@ async fn generation_401_is_sent_once() {
     let recovery = recovery.expect("401 must produce a recovery record");
     assert_eq!(recovery.state, RecoveryState::NeedsAction);
     assert!(!recovery.latest_error.is_retryable);
+}
+
+#[tokio::test]
+#[serial(coordination_metrics, runtime_settings)]
+async fn cold_generation_uses_local_caps_while_provider_discovery_is_held() {
+    use crate::providers::custom::CustomProvider;
+    use crate::providers::ollama::OllamaProvider;
+    use crate::providers::instance::ProviderInstance;
+
+    let mut tasks = TestTasks::default();
+    let chat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let chat_address = chat_listener.local_addr().unwrap();
+    let (hits, chat_server) = serve_statuses(
+        chat_listener,
+        vec![(200, None, concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cold start worked\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))],
+    )
+    .await;
+    let chat_server = tasks.track(chat_server);
+
+    let discovery_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let discovery_address = discovery_listener.local_addr().unwrap();
+    let (discovery_started, started) = tokio::sync::oneshot::channel();
+    let (release_discovery, release) = tokio::sync::oneshot::channel();
+    let discovery_server = tasks.track(tokio::spawn(async move {
+        let (mut socket, _) = discovery_listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        let _ = socket.read(&mut request).await.unwrap();
+        let _ = discovery_started.send(());
+        let _ = release.await;
+        let body = b"{\"models\":[]}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap(),
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }));
+
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let app = AppState::from_gcx(gcx.clone()).await;
+    *gcx.privacy_policy_load.write().unwrap() = PolicyLoad::default();
+    assert!(gcx.caps_state.read().await.caps.is_none());
+    assert!(gcx.published_chat_caps.load().is_none());
+    {
+        let mut registry = app.model.providers.write().await;
+        registry.add(Box::new(ProviderInstance::from_inner(
+            "test",
+            Box::new(CustomProvider {
+                enabled: true,
+                chat_endpoint: format!("http://{chat_address}/v1/chat/completions"),
+                enabled_models: vec!["generation-retry".into()],
+                custom_models: std::collections::HashMap::from([(
+                    "generation-retry".into(),
+                    Default::default(),
+                )]),
+                ..Default::default()
+            }),
+        )));
+        registry.add(Box::new(OllamaProvider {
+            enabled: true,
+            endpoint: format!("http://{discovery_address}"),
+            enabled_models: vec!["slow-model".into()],
+            custom_models: std::collections::HashMap::from([(
+                "slow-model".into(),
+                Default::default(),
+            )]),
+            ..Default::default()
+        }));
+    }
+
+    let chat_id = "cold-start-local-caps".to_string();
+    let mut session = ChatSession::new(chat_id.clone());
+    session.thread.model = "test/generation-retry".to_string();
+    session.thread.mode = "ask".to_string();
+    session.thread.include_project_info = false;
+    session.add_message(ChatMessage {
+        role: "system".to_string(),
+        content: ChatContent::SimpleText("system".to_string()),
+        ..Default::default()
+    });
+    session.add_message(ChatMessage {
+        role: "user".to_string(),
+        content: ChatContent::SimpleText("hello".to_string()),
+        ..Default::default()
+    });
+    let session_arc = Arc::new(AMutex::new(session));
+    app.chat.sessions.write().await.insert(chat_id, session_arc.clone());
+
+    // This startup publication must not seed CapsState or claim full discovery.
+    app.gcx.caps_state.write().await.models_dev_startup_refresh_attempted = true;
+    crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
+    assert!(app.gcx.caps_state.read().await.caps.is_none());
+    let published = app.gcx.published_chat_caps.load();
+    let published = published.as_ref().expect("local configured model is published");
+    let model = published
+        .caps
+        .chat_models
+        .get("test/generation-retry")
+        .expect("configured model is present in local projection");
+    assert_eq!(
+        model.base.provider_caps_revision,
+        published.provider_revisions.get("test").copied()
+    );
+
+    let discovery = tasks.track(tokio::spawn({
+        let gcx = app.gcx.clone();
+        async move { crate::global_context::refresh_caps_if_needed(&gcx, 0).await }
+    }));
+    tokio::time::timeout(SAFETY_TIMEOUT, started)
+        .await
+        .expect("optional provider discovery should start")
+        .expect("discovery hold signal should arrive");
+
+    let send = tasks.track(tokio::spawn(start_generation(app, session_arc.clone())));
+    tokio::time::timeout(SAFETY_TIMEOUT, send)
+        .await
+        .expect("Send should not wait for held discovery")
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let session = session_arc.lock().await;
+    assert_eq!(session.runtime.state, super::types::SessionState::Idle);
+    assert!(session.runtime.error.is_none());
+    assert!(session.turn_finished());
+    assert!(session.draft_message.is_none());
+    assert!(session.messages.iter().any(|message| {
+        message.role == "assistant"
+            && message.content.content_text_only() == "cold start worked"
+            && message.finish_reason.as_deref() == Some("stop")
+    }));
+    drop(session);
+
+    let _ = release_discovery.send(());
+    let discovered = tokio::time::timeout(SAFETY_TIMEOUT, discovery)
+        .await
+        .expect("full caps discovery must finish after release")
+        .unwrap()
+        .expect("full caps discovery must publish independently");
+    assert!(discovered.chat_models.contains_key("test/generation-retry"));
+    assert!(gcx.caps_state.read().await.caps.is_some());
+    chat_server.abort();
+    let _ = chat_server.await;
+    discovery_server.abort();
 }
 
 fn retry_statuses(messages: &[ChatMessage]) -> Vec<serde_json::Value> {

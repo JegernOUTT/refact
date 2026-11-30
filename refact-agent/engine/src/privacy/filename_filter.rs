@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLockReadGuard};
 
 use refact_core::chat_types::{ChatContent, ChatMessage};
-use refact_privacy::{CompiledPolicy, Destination, DestinationId, PrivacyPolicy};
+use refact_privacy::{CompiledPolicy, Destination, DestinationId, PolicyLoad, PrivacyPolicy};
 
 use crate::chat::types::ChatSession;
-use crate::files_correction::{registered_worktree_path_mappings, WorktreePathMappings};
+use crate::files_correction::WorktreePathMappings;
 use crate::global_context::{GlobalContext, SharedGlobalContext};
 
 const MAX_DECISIONS: usize = 8192;
@@ -39,26 +39,20 @@ struct MatchingInputs {
 }
 
 impl MatchingInputs {
-    fn snapshot(gcx: &GlobalContext) -> Result<Self, String> {
-        let mappings = registered_worktree_path_mappings(&gcx.cache_dir);
-        let mut workspaces = gcx
-            .documents_state
-            .workspace_folders
-            .lock()
-            .map_err(|_| POLICY_UNAVAILABLE)?
-            .clone();
+    fn new(mappings: WorktreePathMappings, workspaces: &[PathBuf]) -> Self {
+        let mut workspaces = workspaces.to_vec();
         workspaces.sort();
         workspaces.dedup();
         let roots = super::records::privacy_roots_with_workspaces(&workspaces, &mappings);
-        Ok(Self {
+        Self {
             mappings,
             workspaces,
             roots,
-        })
+        }
     }
 }
 
-pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
+fn installed_policy(gcx: &GlobalContext) -> Result<RwLockReadGuard<'_, PolicyLoad>, String> {
     let load = gcx
         .privacy_policy_load
         .read()
@@ -66,7 +60,11 @@ pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> 
     if load.error.is_some() {
         return Err(POLICY_UNAVAILABLE.into());
     }
-    Ok(load.policy.clone())
+    Ok(load)
+}
+
+pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
+    Ok(installed_policy(gcx)?.policy.clone())
 }
 
 pub(crate) fn is_enabled(gcx: &GlobalContext) -> bool {
@@ -96,26 +94,38 @@ pub(crate) fn check_paths<'a>(
     if paths.peek().is_none() {
         return Ok(());
     }
+    {
+        let installed = installed_policy(gcx).map_err(PathCheckError::Unavailable)?;
+        if !installed.policy.filename_filter_enabled() {
+            return paths.try_for_each(|path| check_builtin_path(gcx, path));
+        }
+    }
     let stamp = super::classification_cache::ClearanceStamp::capture(gcx)
         .map_err(PathCheckError::Unavailable)?;
-    let policy = policy(gcx).map_err(PathCheckError::Unavailable)?;
+    let policy = stamp.policy();
     let inputs = policy
         .filename_filter_enabled()
-        .then(|| MatchingInputs::snapshot(gcx))
-        .transpose()
-        .map_err(PathCheckError::Unavailable)?;
+        .then(|| MatchingInputs::new(stamp.mappings().clone(), stamp.workspaces()));
     let result = paths.try_for_each(|path| {
-        if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(PathCheckError::Denied("An explicit filename is invalid.".into()));
-        }
-        super::check_builtin_read_privacy(gcx, path).map_err(PathCheckError::Denied)?;
+        check_builtin_path(gcx, path)?;
         if let Some(inputs) = &inputs {
-            check(gcx, &policy, inputs, destination, path)?;
+            check(gcx, policy, inputs, destination, path)?;
         }
         Ok(())
     });
-    stamp.finish_audit(gcx).map_err(PathCheckError::Unavailable)?;
+    stamp
+        .finish_filename_audit(gcx)
+        .map_err(PathCheckError::Unavailable)?;
     result
+}
+
+fn check_builtin_path(gcx: &GlobalContext, path: &Path) -> Result<(), PathCheckError> {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(PathCheckError::Denied(
+            "An explicit filename is invalid.".into(),
+        ));
+    }
+    super::check_builtin_read_privacy(gcx, path).map_err(PathCheckError::Denied)
 }
 
 pub(crate) fn context_file_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
@@ -215,6 +225,10 @@ pub(crate) fn check_messages(
     messages: &[ChatMessage],
     model: &str,
 ) -> Result<(), String> {
-    check_paths(gcx, &super::records::provider_destination(model), context_file_paths(messages))
-        .map_err(|error| error.to_string())
+    check_paths(
+        gcx,
+        &super::records::provider_destination(model),
+        context_file_paths(messages),
+    )
+    .map_err(|error| error.to_string())
 }

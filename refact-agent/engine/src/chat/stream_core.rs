@@ -32,6 +32,7 @@ use crate::privacy::filename_filter;
 use crate::providers::ProviderRegistry;
 use crate::providers::xai_oauth::{XAIOAuthProvider, XAIQuotaRequestAuth};
 use refact_chat_api::TurnProgressStage;
+use refact_providers::{ProviderDispatchAuthority, ProviderDispatchSnapshot};
 
 use super::openai_codex_ws::{
     CodexWebSocketConnection, OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession,
@@ -1808,6 +1809,7 @@ async fn openai_codex_worker_for_send(
     chat_id: Option<&String>,
     owner: Option<Arc<tokio::sync::Mutex<ChatSession>>>,
     mut key: CodexWorkerKey,
+    authority: &ProviderDispatchAuthority,
 ) -> Result<
     (
         tokio::sync::mpsc::Sender<CodexWebSocketJob>,
@@ -1817,22 +1819,19 @@ async fn openai_codex_worker_for_send(
 > {
     let shutdown = app.gcx.http_listening.subscribe();
     let auth_watch = if let Some((provider_id, epoch)) = key.auth_scope.clone() {
-        let registry = app.model.providers.read().await;
-        if registry.auth_epoch(&provider_id) != Some(epoch) {
-            return Err("Codex OAuth credentials changed before dispatch".to_owned());
-        }
-        Some(CodexAuthWatch {
-            registry: Arc::downgrade(&app.model.providers),
-            changes: registry.subscribe_changes(),
+        let watch = CodexAuthWatch {
+            authority: authority.clone(),
             provider_id,
             epoch,
-        })
+        };
+        watch.ensure_current()?;
+        Some(watch)
     } else {
         None
     };
     let session = match (owner, chat_id) {
         (Some(owner), _) => Some(owner),
-        (None, Some(id)) => app.chat.sessions.read().await.get(id).cloned(),
+        (None, Some(id)) => app.chat.sessions.committed_session(id),
         (None, None) => None,
     };
     if let Some(session) = session {
@@ -1941,7 +1940,7 @@ async fn ensure_openai_codex_websocket_connected(
     }
 
     verify_provider_request().await?;
-    verify_request_fence().await?;
+    verify_request_fence()?;
     if abort_requested(abort_flag.as_ref()) {
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
@@ -2054,7 +2053,7 @@ async fn run_openai_codex_websocket_exchange(
         .as_mut()
         .ok_or("OpenAI Codex WebSocket connection is unavailable")?;
     if let Some(watch) = auth_watch {
-        watch.ensure_current().await?;
+        watch.ensure_current()?;
     }
     admit_model_send(progress, abort_flag.as_ref()).await?;
     if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::ProviderSend); }
@@ -2252,16 +2251,17 @@ struct CodexWebSocketJob {
 
 #[derive(Clone)]
 struct CodexAuthWatch {
-    registry: std::sync::Weak<tokio::sync::RwLock<ProviderRegistry>>,
-    changes: tokio::sync::watch::Receiver<u64>,
+    authority: ProviderDispatchAuthority,
     provider_id: String,
     epoch: u64,
 }
 
 impl CodexAuthWatch {
-    async fn ensure_current(&self) -> Result<(), String> {
-        let registry = self.registry.upgrade().ok_or("Provider registry closed")?;
-        if registry.read().await.auth_epoch(&self.provider_id) != Some(self.epoch) {
+    fn ensure_current(&self) -> Result<(), String> {
+        if self.authority.is_closed() {
+            return Err("Provider registry closed".into());
+        }
+        if self.authority.snapshot().instance(&self.provider_id).auth_epoch != Some(self.epoch) {
             return Err("Codex OAuth credentials changed before dispatch".into());
         }
         Ok(())
@@ -2272,14 +2272,7 @@ async fn wait_for_codex_auth_revocation(watch: Option<CodexAuthWatch>) {
     let Some(mut watch) = watch else {
         return std::future::pending().await;
     };
-    while watch.changes.changed().await.is_ok() {
-        let Some(registry) = watch.registry.upgrade() else {
-            break;
-        };
-        if registry.read().await.auth_epoch(&watch.provider_id) != Some(watch.epoch) {
-            break;
-        }
-    }
+    while watch.ensure_current().is_ok() && watch.authority.changed().await {}
 }
 
 pub(crate) struct CodexWebSocketWorker {
@@ -2596,16 +2589,11 @@ async fn run_codex_websocket_job<C: StreamCollector>(
         Some(fence) => fence,
         None => {
             let provider_instance = params.model_rec.id.split('/').next().unwrap_or_default();
-            let provider_revision = app
-                .model
-                .providers
-                .read()
-                .await
-                .instance_revisions()
-                .get(provider_instance)
-                .copied();
+            let authority = app.gcx.provider_dispatch_authority.clone();
+            let provider_revision = authority.snapshot().instance(provider_instance).revision;
             RequestFence {
                 app: app.clone(),
+                authority,
                 provider_instance: provider_instance.to_owned(),
                 provider_revision,
                 published_provider: published_provider(),
@@ -2637,7 +2625,8 @@ async fn run_codex_websocket_job<C: StreamCollector>(
         runner.session.upgrade().ok_or(ABORT_ERROR_MESSAGE)
     }).transpose()?;
     let chat_id = params.chat_id.as_ref().filter(|_| !fence.isolated_secondary);
-    let (jobs, _ephemeral_owner) = openai_codex_worker_for_send(app, chat_id, owner, key).await?;
+    let (jobs, _ephemeral_owner) =
+        openai_codex_worker_for_send(app, chat_id, owner, key, &fence.authority).await?;
     let (result, outcome) = tokio::sync::oneshot::channel();
     let (events, events_rx) = tokio::sync::mpsc::channel(CODEX_WS_EVENT_CAPACITY);
     let activity = Arc::new(tokio::sync::Notify::new());
@@ -3026,7 +3015,19 @@ impl PublishedProvider {
     }
 
     pub(super) fn verify(&self, registry: &ProviderRegistry) -> Result<(), String> {
-        if registry.instance_caps_revision(&self.instance) != self.revision {
+        self.verify_revision(registry.instance_caps_revision(&self.instance))
+    }
+
+    pub(super) fn verify_published(&self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
+        let snapshot = authority.snapshot();
+        if authority.is_closed() {
+            return Err("Provider registry closed".into());
+        }
+        self.verify_revision(snapshot.instance(&self.instance).caps_revision)
+    }
+
+    fn verify_revision(&self, current: Option<u64>) -> Result<(), String> {
+        if current != self.revision {
             return Err("Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.".into());
         }
         Ok(())
@@ -3051,6 +3052,7 @@ pub(super) async fn with_published_provider<F: std::future::Future>(
 #[derive(Clone)]
 struct RequestFence {
     app: AppState,
+    authority: ProviderDispatchAuthority,
     provider_instance: String,
     provider_revision: Option<u64>,
     published_provider: Option<PublishedProvider>,
@@ -3109,25 +3111,38 @@ tokio::task_local! {
 }
 
 impl RequestFence {
-    async fn verify(&self) -> Result<(), String> {
-        self.verify_locked(&*self.app.model.providers.read().await)
+    fn verify(&self) -> Result<(), String> {
+        self.verify_snapshot(&self.authority.snapshot())
+    }
+
+    fn verify_snapshot(&self, snapshot: &ProviderDispatchSnapshot) -> Result<(), String> {
+        if self.authority.is_closed() {
+            return Err("Provider registry closed".into());
+        }
+        if let Some(provider) = &self.published_provider {
+            provider.verify_revision(snapshot.instance(&provider.instance).caps_revision)?;
+        }
+        let current = snapshot.instance(&self.provider_instance);
+        self.verify_revisions(current.revision, current.auth_epoch)
     }
 
     fn verify_locked(&self, providers: &ProviderRegistry) -> Result<(), String> {
         if let Some(provider) = &self.published_provider {
             provider.verify(providers)?;
         }
-        if providers
-            .instance_revisions()
-            .get(&self.provider_instance)
-            .copied()
-            != self.provider_revision
-        {
+        self.verify_revisions(
+            providers.instance_revisions().get(&self.provider_instance).copied(),
+            providers.auth_epoch(&self.provider_instance),
+        )
+    }
+
+    fn verify_revisions(&self, revision: Option<u64>, auth_epoch: Option<u64>) -> Result<(), String> {
+        if revision != self.provider_revision {
             return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
         }
         if self
             .oauth_epoch
-            .is_some_and(|epoch| providers.auth_epoch(&self.provider_instance) != Some(epoch))
+            .is_some_and(|epoch| auth_epoch != Some(epoch))
         {
             return Err("Provider OAuth credentials changed before dispatch".into());
         }
@@ -3135,11 +3150,8 @@ impl RequestFence {
     }
 }
 
-async fn verify_request_fence() -> Result<(), String> {
-    if let Some(fence) = REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
-        fence.verify().await?;
-    }
-    Ok(())
+fn verify_request_fence() -> Result<(), String> {
+    REQUEST_FENCE.try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify)).unwrap_or(Ok(()))
 }
 
 impl RequestFence {
@@ -3241,28 +3253,11 @@ async fn preflight_sent_history(
         ) else {
             return Err(CHANGED_HISTORY.to_owned().into());
         };
-        let registry = match fence.app.model.providers.try_read() {
-            Ok(registry) => registry,
-            Err(_) => {
-                drop(live);
-                tokio::select! {
-                    biased;
-                    _ = wait_for_abort_signal(params.abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned().into()),
-                    registry = fence.app.model.providers.read() => drop(registry),
-                }
-                continue;
-            }
-        };
-        let sessions = match fence.app.chat.sessions.try_read() {
-            Ok(sessions) => sessions,
-            Err(_) => return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned().into()),
-        };
-        if !sessions.get(&live.chat_id).is_some_and(|registered| Arc::ptr_eq(registered, &owner)) {
-            return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned().into());
-        }
+        let _owner = fence.app.chat.sessions.owner_guard(&live.chat_id)
+            .filter(|registered| registered.is_owner(&owner))
+            .ok_or_else(|| super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned())?;
         let previous = previous.clone();
         let draft_id = draft.message_id.clone();
-        fence.verify_locked(&registry)?;
         fence.verify_filename()?;
         if fence.codex_developer_instructions.is_some_and(|prepared| prepared != live.thread.codex_developer_instructions) {
             return Err("Reply not sent: Codex instruction layout changed while preparing the request.".to_owned().into());
@@ -3271,6 +3266,8 @@ async fn preflight_sent_history(
         if cancellation.is_cancelled() || abort_requested(params.abort_flag.as_ref()) {
             return Err(ABORT_ERROR_MESSAGE.to_owned().into());
         }
+        let authority = fence.authority.snapshot();
+        fence.verify_snapshot(&authority)?;
         if let Some(confirmation) = live.sent_history_confirmation.as_ref().filter(|confirmation| {
             confirmation.approved
                 && confirmation.draft_id.as_deref() == Some(draft_id.as_str())
@@ -3329,10 +3326,7 @@ async fn admit_model_send(
                 };
             }
         }
-        // A leased runner must still own the registered chat at the actual send,
-        // including retries and WebSocket worker sends. Never wait on the registry
-        // with the session lock held.
-        let mut session_registry = None;
+        let mut runner_owner = None;
         if let Some(runner) = runner {
             let live = unscoped_history.as_deref().or(session.as_deref()).ok_or(ABORT_ERROR_MESSAGE)?;
             if live.closed || live.cache_guard_reset_generation != runner.reset_generation {
@@ -3340,102 +3334,95 @@ async fn admit_model_send(
             }
             if let Some(lease) = runner.lease.as_deref() {
                 let sessions = &fence.as_ref().unwrap().app.chat.sessions;
-                let registered = match sessions.try_read() {
-                    Ok(sessions) => sessions,
-                    Err(_) => {
-                        drop(session);
-                        drop(unscoped_history);
-                        drop(sessions.read().await);
-                        continue;
-                    }
-                };
-                if !live.runner_owned_by(Some(lease))
-                    || !registered.get(&live.thread.id)
-                        .is_some_and(|current| Arc::as_ptr(current) == runner.session.as_ptr())
-                {
+                if !live.runner_owned_by(Some(lease)) {
                     return Err("Runner no longer owns the current session".into());
                 }
+                runner_owner = Some(sessions.owner_guard(&live.thread.id)
+                    .filter(|registered| registered.is_weak_owner(&runner.session))
+                    .ok_or("Runner no longer owns the current session")?);
                 if let Some(attachment) = &runner.attachment {
                     super::worktree_lifecycle::check_unchanged_attachment(live, attachment)?;
                 }
-                session_registry = Some(registered);
             }
         }
-        let _session_registry = session_registry;
-        let registry = match &fence {
-            Some(fence) => match fence.app.model.providers.try_read() {
-                Ok(registry) => Some(registry),
-                Err(_) => {
-                    // Recheck ownership after waiting; never wait on either lock while holding the other.
-                    drop(_session_registry);
-                    drop(session);
-                    drop(unscoped_history);
-                    drop(fence.app.model.providers.read().await);
-                    continue;
-                }
-            },
-            None => None,
+        let _scoped_owner = if let (Some(scope), Some(live)) = (&scope, session.as_deref()) {
+            if runner_owner.is_some() && !separate_runner {
+                None
+            } else {
+                Some(scope.app.chat.sessions.owner_guard(&live.chat_id)
+                    .filter(|registered| registered.is_owner(&scope.session))
+                    .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?)
+            }
+        } else {
+            None
         };
         if abort_requested(abort_flag) {
             return Err(ABORT_ERROR_MESSAGE.to_owned());
         }
-        let _draft_caps = match &scope {
-            Some(scope) => scope.lock_draft_caps_for_dispatch()?,
-            None => None,
-        };
-        if let (Some(fence), Some(registry)) = (&fence, &registry) {
-            fence.verify_locked(registry)?;
+        if let Some(fence) = &fence {
             fence.verify_filename()?;
-            if let Some(history) = &fence.sent_history {
-                let live = unscoped_history.as_deref_mut().or(session.as_deref_mut())
-                    .ok_or(ABORT_ERROR_MESSAGE)?;
-                if fence.codex_developer_instructions.is_some_and(|prepared| {
-                    prepared != live.thread.codex_developer_instructions
-                }) {
-                    return Err("Reply not sent: Codex instruction layout changed while preparing the request.".into());
-                }
-                let mut registered_owner = None;
-                let checkpoint = if let Some(confirmed) = &fence.confirmed_history {
-                    let sessions = fence.app.chat.sessions.try_read()
-                        .map_err(|_| super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?;
-                    let owner = fence.history_session.as_ref();
-                    if !sessions.get(&live.chat_id).is_some_and(|registered| {
-                        owner.is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(registered)))
-                    }) || scope.as_ref().is_some_and(|scope| {
-                        !scope.main_request || !owner.is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(&scope.session)))
-                    }) {
-                        return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
-                    }
-                    registered_owner = Some(sessions);
-                    if !confirmed.matches_live(live, fence, history) {
-                        return Err(super::cache_diagnostics::CHANGED_HISTORY.into());
-                    }
-                    if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
-                        return Err(ABORT_ERROR_MESSAGE.into());
-                    }
-
-                    if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
-                        return Err(ABORT_ERROR_MESSAGE.into());
-                    }
-                    if !confirmed.consumed.swap(true, Ordering::AcqRel) {
-                        live.sent_history_confirmation = None;
-                    }
-                    history.candidate()
-                } else if let Some(runner) = runner {
-                    history.checkpoint_for_phase(
-                        live.thread.sent_provider_history.as_ref(), runner.terminal_without_tools, true,
-                    )?
-                } else {
-                    history.checkpoint(live.thread.sent_provider_history.as_ref())?
-                };
-                let mut checkpoint = checkpoint.clone();
-                checkpoint.terminal_without_tools = runner.is_some_and(|runner| runner.terminal_without_tools);
-                if live.thread.sent_provider_history.as_ref() != Some(&checkpoint) {
-                    live.thread.sent_provider_history = Some(checkpoint);
-                    live.mark_persisted_runtime_changed();
-                }
-                drop(registered_owner);
+        }
+        // Keep the published tuple stable through the local admission commit,
+        // but never wait on the lock protecting provider objects.
+        let authority = fence.as_ref().map(|fence| fence.authority.snapshot());
+        if let (Some(fence), Some(authority)) = (&fence, &authority) {
+            fence.verify_snapshot(authority)?;
+        }
+        let verify_draft_caps = || {
+            scope.as_ref().map_or(Ok(()), |scope| scope.verify_draft_caps_for_dispatch())
+        };
+        if let Some((fence, history)) = fence.as_ref().and_then(|fence| {
+            fence.sent_history.as_ref().map(|history| (fence, history))
+        }) {
+            let live = unscoped_history.as_deref_mut().or(session.as_deref_mut())
+                .ok_or(ABORT_ERROR_MESSAGE)?;
+            if fence.codex_developer_instructions.is_some_and(|prepared| {
+                prepared != live.thread.codex_developer_instructions
+            }) {
+                return Err("Reply not sent: Codex instruction layout changed while preparing the request.".into());
             }
+            let mut registered_owner = None;
+            let checkpoint = if let Some(confirmed) = &fence.confirmed_history {
+                let owner = fence.history_session.as_ref();
+                if scope.as_ref().is_some_and(|scope| {
+                    !scope.main_request || !owner.is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(&scope.session)))
+                }) {
+                    return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
+                }
+                if scope.is_none() && runner_owner.is_none() {
+                    registered_owner = Some(fence.app.chat.sessions.owner_guard(&live.chat_id)
+                        .filter(|registered| owner.is_some_and(|owner| registered.is_weak_owner(owner)))
+                        .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?);
+                }
+                if !confirmed.matches_live(live, fence, history) {
+                    return Err(super::cache_diagnostics::CHANGED_HISTORY.into());
+                }
+                if abort_requested(abort_flag) || confirmed.cancellation.is_cancelled() {
+                    return Err(ABORT_ERROR_MESSAGE.into());
+                }
+                history.candidate()
+            } else if let Some(runner) = runner {
+                history.checkpoint_for_phase(
+                    live.thread.sent_provider_history.as_ref(), runner.terminal_without_tools, true,
+                )?
+            } else {
+                history.checkpoint(live.thread.sent_provider_history.as_ref())?
+            };
+            let mut checkpoint = checkpoint.clone();
+            checkpoint.terminal_without_tools = runner.is_some_and(|runner| runner.terminal_without_tools);
+            verify_draft_caps()?;
+            if let Some(confirmed) = &fence.confirmed_history {
+                if !confirmed.consumed.swap(true, Ordering::AcqRel) {
+                    live.sent_history_confirmation = None;
+                }
+            }
+            if live.thread.sent_provider_history.as_ref() != Some(&checkpoint) {
+                live.thread.sent_provider_history = Some(checkpoint);
+                live.mark_persisted_runtime_changed();
+            }
+            drop(registered_owner);
+        } else {
+            verify_draft_caps()?;
         }
         if let (Some(scope), Some(session)) = (&scope, session.as_deref_mut()) {
             if let (Some(handoff), Some(fence)) = (&handoff, &fence) {
@@ -3578,21 +3565,12 @@ async fn prepare_owned_llm_stream_request(
         .next()
         .unwrap_or_default()
         .to_owned();
-    let provider_revision = match OAUTH_PROVIDER_REVISION
+    let authority = app.gcx.provider_dispatch_authority.clone();
+    let provider_revision = OAUTH_PROVIDER_REVISION
         .try_with(|revision| *revision)
         .ok()
         .flatten()
-    {
-        Some(revision) => Some(revision),
-        None => app
-            .model
-            .providers
-            .read()
-            .await
-            .instance_revisions()
-            .get(&provider_instance)
-            .copied(),
-    };
+        .or_else(|| authority.snapshot().instance(&provider_instance).revision);
 
     let wire_format = params.model_rec.wire_format;
     let adapter = get_adapter(wire_format);
@@ -3697,6 +3675,7 @@ async fn prepare_owned_llm_stream_request(
     };
     let mut fence = RequestFence {
         app: app.clone(),
+        authority,
         published_provider: published_provider()
             .filter(|provider| provider.instance == provider_instance)
             .or_else(|| PublishedProvider::from_model(&params.model_rec)),
@@ -3724,7 +3703,7 @@ async fn prepare_owned_llm_stream_request(
     ) && params.model_rec.credential.is_none();
     let mutated = if let Some(id) = chat_id.as_deref() {
         let authorize = || async {
-            fence.verify().await?;
+            fence.verify()?;
             verify_provider_request().await.map_err(String::from)?;
             fence.verify_filename()?;
 
@@ -3795,7 +3774,7 @@ async fn prepare_owned_llm_stream_request(
         runner.lease.as_ref().and_then(|_| runner.session.upgrade())
     } else if !audit_secondary_request {
         match &params.chat_id {
-            Some(id) => app.chat.sessions.read().await.get(id).cloned(),
+            Some(id) => app.chat.sessions.committed_session(id),
             None => None,
         }
     } else {
@@ -3837,7 +3816,7 @@ async fn prepare_owned_llm_stream_request(
             .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
     }
     verify_provider_request().await?;
-    fence.verify().await?;
+    fence.verify()?;
     let command_credential = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
@@ -4001,7 +3980,7 @@ async fn send_claude_cloud_request_with_progress(
     progress: Option<&StreamProgress>,
 ) -> Result<reqwest::Response, String> {
     let send = async {
-        verify_request_fence().await?;
+        verify_request_fence()?;
         let shared_parts = prepared.http_parts.clone();
         let mut parts = prepare_wire_on_worker(move |cancellation| {
             check_wire_cancellation(cancellation)?;
@@ -4197,7 +4176,7 @@ async fn send_http_stream_request_with_progress(
         if let Some(rejected_value) = command_credential.as_deref() {
             verify_provider_retry().await?;
             if let Some(fence) = &prepared.fence {
-                fence.verify().await?;
+                fence.verify()?;
             }
             let refreshed = tokio::select! {
                 biased;
@@ -4579,7 +4558,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         .filter(|provider| params.model_rec.id.split('/').next() == Some(provider.instance.as_str()))
         .or_else(|| PublishedProvider::from_model(&params.model_rec))
     {
-        provider.verify(&*app.model.providers.read().await)?;
+        provider.verify_published(&app.gcx.provider_dispatch_authority)?;
     }
     let receipt = tokio::select! {
         biased;
@@ -6946,11 +6925,14 @@ mod tests {
         codex_ws_test_begin(&mut socket).await;
         codex_ws_test_complete(&mut socket, "first", 1).await;
         assert!(first.await.unwrap().0.is_ok());
-        let (second, _, _) = codex_ws_test_spawn(app, &listener, &http, Some(id), None, None);
+        let (second, _, _) = codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
         assert_eq!(
             codex_ws_test_recv(&mut socket).await["previous_response_id"],
             "first"
         );
+        // The definitive rejection permits replay, but the replay still has to
+        // re-admit against live authority without waiting for this writer.
+        let _writer = app.model.providers.write().await;
         codex_ws_test_created(&mut socket).await;
         codex_ws_test_send(&mut socket, json!({"type":"error", "error":{"code":"previous_response_not_found", "message":"missing state"}})).await;
         assert!(codex_ws_test_recv(&mut socket)
@@ -7135,12 +7117,8 @@ mod tests {
             .unwrap()
             .jobs
             .clone();
-        app.model
-            .providers
-            .write()
-            .await
-            .remove("openai_codex")
-            .unwrap();
+        let mut writer = app.model.providers.write().await;
+        writer.remove("openai_codex").unwrap();
         tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, jobs.closed())
             .await
             .unwrap();
@@ -7150,6 +7128,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_close());
+        drop(writer);
     }
 
     #[tokio::test]

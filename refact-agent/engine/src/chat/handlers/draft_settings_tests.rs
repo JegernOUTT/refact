@@ -25,6 +25,16 @@ async fn install_caps(app: &AppState, configured: &str, max_tokens: usize, tempe
     caps.user_defaults.chat.top_p = Some(top_p);
     caps.user_defaults.chat_model_2.max_new_tokens = Some(3072);
     caps.user_defaults.chat_model_2.temperature = Some(0.5);
+    {
+        use crate::providers::{custom::CustomProvider, instance::ProviderInstance};
+        let mut providers = app.model.providers.write().await;
+        if providers.get("test").is_none() {
+            providers.add(Box::new(ProviderInstance::from_inner(
+                "test",
+                Box::new(CustomProvider { enabled: true, enabled_models: vec!["first".into(), "second".into()], ..Default::default() }),
+            )));
+        }
+    }
     for name in ["test/first", "test/second"] {
         caps.chat_models.insert(name.into(), Arc::new(crate::caps::ChatModelRecord {
             base: crate::caps::BaseModelRecord {
@@ -44,6 +54,24 @@ async fn preview(app: &AppState, chat_id: &str, delta: Value) -> (StatusCode, Va
     let mut request = json!({"type":"resolve_draft_settings", "client_request_id":"preview"});
     request.as_object_mut().unwrap().extend(delta.as_object().unwrap().clone());
     command(app, chat_id, request).await
+}
+
+#[tokio::test]
+async fn draft_preview_uses_committed_caps_with_legacy_and_provider_writers_held() {
+    let (_workspace, app) = fixture().await;
+    install_caps(&app, "test/first", 2048, 0.25, 0.75).await;
+    let legacy = app.gcx.caps_state.write().await;
+    let registry = app.gcx.providers.write().await;
+    let (status, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        preview(&app, &Uuid::new_v4().to_string(), json!({"model":"test/first"})),
+    ).await.expect("draft settings must not wait for model refresh");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["model"], "test/first");
+    assert_eq!(body["settings"]["max_tokens"], 2048);
+    assert!(body["draft_settings_token"].is_string());
+    drop(registry);
+    drop(legacy);
 }
 
 #[tokio::test]
@@ -67,7 +95,15 @@ async fn preview_does_not_open_and_first_send_uses_confirmed_defaults() {
 
     install_caps(&app, "test/second", 4096, 0.9, 0.1).await;
     let send = json!({"type":"user_message", "client_request_id":"send", "content":"hello", "draft_settings_token":resolved["draft_settings_token"]});
-    let (status, ack) = command(&app, &id, send.clone()).await;
+    let refresh_lock = app.gcx.caps_state.read().await.reading_lock.clone();
+    let refresh = refresh_lock.lock().await;
+    let (status, ack) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        command(&app, &id, send.clone()),
+    )
+    .await
+    .expect("draft admission must not wait for a capability refresh");
+    drop(refresh);
     assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
     assert!(store.get(&id, token).is_err());
     assert!(store.get(&id, alternate).is_err());
@@ -152,6 +188,12 @@ async fn unavailable_default_and_cross_chat_token_do_not_create_sessions() {
     let (status, unavailable) = preview(&app, &id, json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(unavailable["code"], "draft_model_unavailable");
+    // A model still present in the snapshot is rejected if its live provider was removed.
+    app.model.providers.write().await.remove("test");
+    let (status, removed) = preview(&app, &id, json!({"model":"test/first"})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(removed["code"], "draft_model_unavailable");
+    install_caps(&app, "test/missing", 2048, 0.25, 0.75).await;
     let (_, denied) = preview(&app, &id, json!({"model":"test/first", "patch":{"top_p":0.1}})).await;
     assert_eq!(denied["code"], "settings_field_not_allowed");
     let (status, resolved) = preview(&app, &id, json!({"model":"test/first"})).await;

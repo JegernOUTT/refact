@@ -5792,57 +5792,117 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn hook_denied_send_keeps_visible_text_out_of_model_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            dir.path().join("config"),
-        )
-        .await;
-        std::fs::create_dir_all(&gcx.config_dir).unwrap();
-        let marker = dir.path().join("hook-ran");
-        std::fs::write(gcx.config_dir.join("hooks.yaml"), format!("hooks:\n  UserPromptSubmit:\n    - hooks:\n        - type: command\n          command: \"touch {}; echo denied >&2; exit 2\"\n", marker.display())).unwrap();
-        let app = AppState::from_gcx(gcx).await;
-        let session_arc = Arc::new(AMutex::new(ChatSession::new("hook-denied-send".into())));
-        session_arc.lock().await.add_message(ChatMessage {
-            message_id: "original".into(),
-            role: "user".into(),
-            content: ChatContent::SimpleText("first".into()),
-            ..Default::default()
-        });
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("hook-denied-send".into(), session_arc.clone());
-        crate::chat::enqueue_live_test_send(
-            &app,
-            &session_arc,
-            crate::chat::queued_user_message("denied", json!({"content": "denied text"})),
-        )
-        .await;
-        let request = select_next_command(&session_arc)
-            .await
-            .unwrap()
-            .command
-            .unwrap();
-        command_handlers::handle_queue_command(app, session_arc.clone(), request).await;
-        assert!(marker.is_file(), "hook did not run");
-        let session = session_arc.lock().await;
-        let denied = session.messages.iter().find(|m| m.content.content_text_only() == "denied text").unwrap();
-        assert_eq!(denied.role, "user");
-        assert!(refact_core::chat_types::is_never_model_visible(denied));
-        assert_eq!(session.messages.iter().filter(|m| m.role == "user").count(), 2);
-        assert!(session.messages.last().unwrap().content.content_text_only().contains("Message blocked by hook"));
-        assert!(!session.submission_projections().iter().any(|submission| {
-            submission.request_id == "denied"
-                && submission.state == refact_chat_api::SubmissionState::Rejected
-        }));
-        assert!(session.draft_message.is_none());
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn hook_denied_send_ignores_title_changes_but_checks_its_quarantined_batch() {
+        for remove_context in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+                dir.path().join("cache"),
+                dir.path().join("config"),
+            )
+            .await;
+            std::fs::create_dir_all(&gcx.config_dir).unwrap();
+            let marker = dir.path().join("hook-ran");
+            std::fs::write(gcx.config_dir.join("hooks.yaml"), format!("hooks:\n  UserPromptSubmit:\n    - hooks:\n        - type: command\n          command: \"cat >/dev/null; touch {}; echo denied >&2; exit 2\"\n", marker.display())).unwrap();
+            let app = AppState::from_gcx(gcx).await;
+            let session_arc = Arc::new(AMutex::new(ChatSession::new("hook-denied-send".into())));
+            session_arc.lock().await.add_message(ChatMessage {
+                message_id: "original".into(),
+                role: "user".into(),
+                content: ChatContent::SimpleText("first".into()),
+                ..Default::default()
+            });
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert("hook-denied-send".into(), session_arc.clone());
+            crate::chat::enqueue_live_test_send(
+                &app,
+                &session_arc,
+                crate::chat::queued_user_message(
+                    "denied",
+                    json!({"content": "denied text", "context_files": [
+                        {"file_name":"hook-context.rs","file_content":"hook context","line1":1,"line2":1}
+                    ]}),
+                ),
+            )
+            .await;
+            let request = select_next_command(&session_arc)
+                .await
+                .unwrap()
+                .command
+                .unwrap();
+            let barrier =
+                crate::ext::hooks_runner::prompt_hook_launch_fixture::Barrier::install_matching(
+                    "hook-denied-send",
+                    None,
+                );
+            let gcx = app.gcx.clone();
+            *gcx.privacy_settings.write().unwrap() = Arc::new(Default::default());
+            let _reload = gcx.privacy_policy_io.lock().await;
+            let handle = command_handlers::handle_queue_command(app, session_arc.clone(), request);
+            tokio::pin!(handle);
+            tokio::select! {
+                entered = tokio::time::timeout(std::time::Duration::from_secs(5), barrier.entered()) => {
+                    entered.expect("hook must reach its launch barrier");
+                    assert_eq!(barrier.counts(), (0, 0), "hook should not have launched yet");
+                    assert!(!marker.exists());
+                    let mut session = session_arc.lock().await;
+                    if remove_context {
+                        let context = session.messages.iter().find(|message| {
+                            matches!(message.content, ChatContent::ContextFiles(_))
+                        }).expect("context must already be appended");
+                        assert!(refact_core::chat_types::is_never_model_visible(context));
+                        let id = context.message_id.clone();
+                        assert!(session.remove_message(&id).is_some());
+                    } else {
+                        session.set_title("Updated while preparing the hook".into(), false);
+                    }
+                }
+                _ = &mut handle => panic!("send completed before reaching the hook launch barrier"),
+            }
+            barrier.release();
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+                .await
+                .unwrap();
+            let expected_launches = usize::from(!remove_context);
+            assert_eq!(barrier.counts(), (expected_launches, expected_launches));
+            assert_eq!(marker.is_file(), !remove_context);
+            let session = session_arc.lock().await;
+            let denied = session
+                .messages
+                .iter()
+                .find(|m| m.content.content_text_only() == "denied text")
+                .unwrap();
+            assert_eq!(denied.role, "user");
+            assert!(refact_core::chat_types::is_never_model_visible(denied));
+            assert_eq!(
+                session.messages.iter().filter(|m| m.role == "user").count(),
+                2
+            );
+            let failure = session.messages.last().expect("failed Send records a diagnostic");
+            assert_eq!(failure.role, "error");
+            let detail = failure.content.content_text_only();
+            if remove_context {
+                assert_eq!(detail, format!(
+                    "Could not verify prompt hooks: {}",
+                    crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE,
+                ));
+            } else {
+                assert!(detail.starts_with("Message blocked by hook:"), "{detail}");
+                assert!(!detail.contains(crate::ext::hooks_runner::STALE_PROMPT_HOOK_SCOPE), "{detail}");
+            }
+            assert!(!session.submission_projections().iter().any(|submission| {
+                submission.request_id == "denied"
+                    && submission.state == refact_chat_api::SubmissionState::Rejected
+            }));
+            assert!(session.draft_message.is_none());
+        }
     }
 
     #[tokio::test]
-    async fn sequential_sends_append_distinct_user_messages_with_their_client_message_ids() {
+    async fn sequential_sends_keep_their_client_message_ids_during_caps_publication() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
@@ -5938,6 +5998,8 @@ mod tests {
         }
         let processor_running = session_arc.lock().await.queue_processor_running.clone();
         let mut events = session_arc.lock().await.subscribe();
+        let caps_state = app.gcx.caps_state.clone();
+        let _publication = caps_state.write().await;
         processor_running.store(true, Ordering::SeqCst);
         let handle = tokio::spawn(process_command_queue(
             app,

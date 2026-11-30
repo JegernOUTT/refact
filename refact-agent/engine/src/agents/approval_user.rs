@@ -107,6 +107,7 @@ pub(super) fn parent_can_answer_with_catalog(
 pub(super) async fn show_waiting(
     app: &AppState,
     target: &super::super::approval_target::ApprovalTarget,
+    child: &Arc<Mutex<ChatSession>>,
     escalated: bool,
 ) -> Result<(), String> {
     let text = if escalated {
@@ -123,33 +124,40 @@ pub(super) async fn show_waiting(
             .await?;
         super::super::spawn::emit_background_agent_update(app.clone(), &updated).await;
     }
-    let child = app
+    let mut session = child.lock().await;
+    let _owner = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(&target.chat_id)
-        .cloned()
-        .ok_or("child session unavailable for approval wait")?;
-    child
-        .lock()
-        .await
-        .add_message(crate::chat::internal_roles::event(
-            crate::chat::internal_roles::EventSubkind::SystemNotice,
-            crate::agents::push::NOTICE_APPROVAL,
-            serde_json::json!({"waiting_for": if escalated { "user" } else { &target.parent_id }}),
-            text,
-        ));
+        .owner_guard(&target.chat_id)
+        .filter(|owner| owner.is_owner(child))
+        .ok_or("child session changed before approval notice")?;
+    if session.closed {
+        return Err("child session closed before approval notice".into());
+    }
+    session.add_message(crate::chat::internal_roles::event(
+        crate::chat::internal_roles::EventSubkind::SystemNotice,
+        crate::agents::push::NOTICE_APPROVAL,
+        serde_json::json!({"waiting_for": if escalated { "user" } else { &target.parent_id }}),
+        text,
+    ));
     Ok(())
 }
 
 pub(super) async fn ask(
     app: &AppState,
     pending: &PendingApproval,
+    parent: &Arc<Mutex<ChatSession>>,
     asker: &str,
     notice: &crate::call_validation::ChatMessage,
 ) -> Result<String, String> {
-    let scope = crate::attention::scope_for_chat(app, &pending.parent_chat_id).await;
+    let mut session = parent.lock().await;
+    let scope = crate::attention::scope_for_session(app, &session);
+    let owner = app.chat.sessions.owner_guard(&pending.parent_chat_id)
+        .filter(|owner| owner.is_owner(parent))
+        .ok_or("parent session changed before user approval")?;
+    if session.closed {
+        return Err("parent session closed before user approval".into());
+    }
     let text = notice.content.content_text_only();
     let tool_call_id = format!("{USER_APPROVAL_PREFIX}{}", pending.id);
     let options = Some(vec!["approve".into(), "reject".into()]);
@@ -180,39 +188,27 @@ pub(super) async fn ask(
             chrono::Utc::now(),
         )
         .map_err(|error| format!("user approval escalation: {error}"))?;
-    let result = async {
-        let parent = app
-            .chat
-            .sessions
-            .read()
-            .await
-            .get(&pending.parent_chat_id)
-            .cloned()
-            .ok_or("parent session unavailable for user approval")?;
-        parent
-            .lock()
-            .await
-            .register_pending_questions(PendingQuestionSet {
-                tool_call_id: tool_call_id.clone(),
-                questions: vec![PendingQuestion {
-                    id: pending.id.clone(),
-                    question_type: "single_select".into(),
-                    text,
-                    options,
-                }],
-                asked_at_ms: pending.created_at,
-                status: PendingQuestionStatus::Pending,
-                answers: vec![],
-                resolution_id: None,
-                response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
-                response: None,
-            })?;
-        let mut parent = parent.lock().await;
-        let snapshot = parent.snapshot();
-        parent.emit(snapshot);
-        Ok(())
+    let result = session.register_pending_questions(PendingQuestionSet {
+        tool_call_id,
+        questions: vec![PendingQuestion {
+            id: pending.id.clone(),
+            question_type: "single_select".into(),
+            text,
+            options,
+        }],
+        asked_at_ms: pending.created_at,
+        status: PendingQuestionStatus::Pending,
+        answers: vec![],
+        resolution_id: None,
+        response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
+        response: None,
+    });
+    if result.is_ok() {
+        let snapshot = session.snapshot();
+        session.emit(snapshot);
     }
-    .await;
+    drop(owner);
+    drop(session);
     if let Err(error) = result {
         let _ = app
             .attention()

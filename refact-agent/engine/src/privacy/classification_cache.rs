@@ -16,16 +16,19 @@ pub struct PrivacyKey {
 
 impl PartialEq for PrivacyKey {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.policy, &other.policy)
-            && self.workspaces == other.workspaces
-            && self.base == other.base
-            && self.epoch == other.epoch
-            && Arc::ptr_eq(&self.mappings, &other.mappings)
+        self.same_filename_inputs(other) && self.epoch == other.epoch
     }
 }
 impl Eq for PrivacyKey {}
 
 impl PrivacyKey {
+    fn same_filename_inputs(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.policy, &other.policy)
+            && self.workspaces == other.workspaces
+            && self.base == other.base
+            && Arc::ptr_eq(&self.mappings, &other.mappings)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -84,9 +87,13 @@ pub(crate) struct ClearanceStamp {
 }
 
 pub(crate) struct ClearanceScope<'a> {
+    _inputs: FilenameInputsGuard<'a>,
+    _epoch: RwLockReadGuard<'a, ()>,
+}
+
+struct FilenameInputsGuard<'a> {
     _policy: RwLockReadGuard<'a, refact_privacy::PolicyLoad>,
     _workspaces: MutexGuard<'a, Vec<PathBuf>>,
-    _epoch: RwLockReadGuard<'a, ()>,
     _registry: tokio::sync::RwLockReadGuard<'a, ()>,
 }
 
@@ -103,6 +110,14 @@ impl ClearanceStamp {
         })
     }
 
+    pub(crate) fn policy(&self) -> &Arc<refact_privacy::PrivacyPolicy> {
+        &self.key.policy
+    }
+
+    pub(crate) fn mappings(&self) -> &WorktreePathMappings {
+        &self.key.mappings
+    }
+
     pub(crate) fn workspaces(&self) -> &[PathBuf] {
         &self.key.workspaces
     }
@@ -114,26 +129,47 @@ impl ClearanceStamp {
         Ok(())
     }
 
-    pub(crate) fn try_commit_scope<'a>(
+    pub(crate) fn finish_filename_audit(&self, gcx: &GlobalContext) -> Result<(), String> {
+        if !self.key.same_filename_inputs(&privacy_key(gcx)?)
+            || self.try_lock_filename_inputs(gcx).is_none()
+        {
+            return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn try_lock_filename_inputs<'a>(
         &'a self,
         gcx: &'a GlobalContext,
-    ) -> Option<ClearanceScope<'a>> {
+    ) -> Option<FilenameInputsGuard<'a>> {
         let policy = gcx.privacy_policy_load.try_read().ok()?;
         let workspaces = gcx.documents_state.workspace_folders.try_lock().ok()?;
-        let epoch = gcx.privacy_classification.publication.try_read().ok()?;
         let registry = self.registry.try_read_current()?;
         if policy.error.is_some()
             || !Arc::ptr_eq(&policy.policy, &self.key.policy)
             || *workspaces != self.key.workspaces
-            || gcx.privacy_classification.epoch.load(Ordering::SeqCst) != self.key.epoch
         {
             return None;
         }
-        Some(ClearanceScope {
+        Some(FilenameInputsGuard {
             _policy: policy,
             _workspaces: workspaces,
-            _epoch: epoch,
             _registry: registry,
+        })
+    }
+
+    pub(crate) fn try_commit_scope<'a>(
+        &'a self,
+        gcx: &'a GlobalContext,
+    ) -> Option<ClearanceScope<'a>> {
+        let inputs = self.try_lock_filename_inputs(gcx)?;
+        let epoch = gcx.privacy_classification.publication.try_read().ok()?;
+        if gcx.privacy_classification.epoch.load(Ordering::SeqCst) != self.key.epoch {
+            return None;
+        }
+        Some(ClearanceScope {
+            _inputs: inputs,
+            _epoch: epoch,
         })
     }
 }
@@ -209,5 +245,58 @@ impl Snapshot {
             candidates,
             super::records::privacy_roots_with_workspaces(workspaces, &self.mappings),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::privacy::filename_filter::{check_paths, PathCheckError};
+
+    #[tokio::test]
+    async fn filename_filter_is_independent_of_classification_publication() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let destination = crate::privacy::records::provider_destination("test/model");
+        let path = gcx.cache_dir.join("not-for-provider.txt");
+        let credentials = gcx.config_dir.join("secrets.yaml");
+        let set_enabled = |enabled| {
+            gcx.privacy_policy_load.write().unwrap().policy =
+                Arc::new(refact_privacy::PrivacyPolicy {
+                    enabled: Some(enabled),
+                    blocked: vec!["**/not-for-provider.txt".into()],
+                    ..Default::default()
+                });
+        };
+        set_enabled(false);
+        {
+            let _publication = gcx.privacy_classification.publication.write().unwrap();
+            check_paths(&gcx, &destination, [path.as_path()]).unwrap();
+            assert!(matches!(
+                check_paths(&gcx, &destination, [credentials.as_path()]),
+                Err(PathCheckError::Denied(message)) if message == "privacy level Blocked",
+            ));
+            assert!(matches!(
+                check_paths(&gcx, &destination, [Path::new("")]),
+                Err(PathCheckError::Denied(message)) if message == "An explicit filename is invalid.",
+            ));
+        }
+        gcx.privacy_policy_load.write().unwrap().error = Some("invalid policy".into());
+        assert!(matches!(
+            check_paths(&gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Unavailable(_)),
+        ));
+        gcx.privacy_policy_load.write().unwrap().error = None;
+        set_enabled(true);
+        let stamp = ClearanceStamp::capture(&gcx).unwrap();
+        let publication = gcx.privacy_classification.publication.write().unwrap();
+        assert!(stamp.try_commit_scope(&gcx).is_none());
+        let ordinary = gcx.cache_dir.join("allowed.txt");
+        check_paths(&gcx, &destination, [ordinary.as_path()]).unwrap();
+        assert!(matches!(
+            check_paths(&gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Denied(message)) if message.starts_with("Filename privacy rules do not allow"),
+        ));
+        drop(publication);
+        assert!(stamp.try_commit_scope(&gcx).is_some());
     }
 }

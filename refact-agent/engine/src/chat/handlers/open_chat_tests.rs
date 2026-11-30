@@ -344,6 +344,99 @@ async fn create_chat_rejects_unready_and_invalid_seed_without_publishing() {
     assert!(app.chat.sessions.read().await.is_empty());
 }
 
+#[tokio::test]
+async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (workspace, app) = app_with_workspace().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_id = "new-chat-provider";
+    let model_id = "new-chat-provider/first-send";
+    app.gcx.providers.write().await.add(Box::new(
+        crate::providers::instance::ProviderInstance::from_inner(
+            provider_id,
+            Box::new(crate::providers::custom::CustomProvider {
+                enabled: true,
+                chat_endpoint: format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+                enabled_models: vec!["first-send".into()],
+                custom_models: std::collections::HashMap::from([(
+                    "first-send".into(),
+                    refact_core::provider_types::CustomModelConfig {
+                        n_ctx: Some(65_536),
+                        tokenizer: Some("fake".into()),
+                        max_output_tokens: Some(2048),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+        ),
+    ));
+    *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+    crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    app.gcx.client_state_refresh.caps_changed();
+    let legacy = app.gcx.caps_state.write().await;
+    assert!(legacy.caps.is_none());
+
+    let (hits, server) = crate::chat::generation_retry_tests::serve_statuses(
+        listener,
+        vec![(200, None, concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first reply\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))],
+    ).await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let create_request = |request_id: &str| json!({
+        "client_request_id": request_id,
+        "title": "First Send with committed settings",
+        "seed": {"model": model_id, "mode": "ask", "include_project_info": false,
+                 "auto_enrichment_enabled": false},
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (status, body) = create(&app, create_request("create")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created: refact_chat_api::CreateChatResponse = serde_json::from_value(body).unwrap();
+        let live = app.chat.sessions.committed_session(&created.chat_id).unwrap();
+        let mut events = {
+            let session = live.lock().await;
+            assert_eq!(session.thread.model, model_id);
+            assert_eq!(session.thread.mode, "ask");
+            assert_eq!(session.settings_revision(), created.settings_revision);
+            assert_eq!(session.work_project_root, Some(dunce::canonicalize(workspace.path()).unwrap()));
+            assert!(session.persistence_source.is_some());
+            session.subscribe()
+        };
+        let response = handle_v1_chat_command(
+            State(app.clone()), Path(created.chat_id), json!({
+                "type": "user_message", "client_request_id": "first-send", "content": "first question",
+            }).to_string().into(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        loop {
+            let raw = events.recv().await.unwrap();
+            if let ChatEvent::MessageAdded { message, .. } =
+                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
+            {
+                assert_ne!(message.role, "error", "{}", message.content.content_text_only());
+                if message.role == "assistant" {
+                    assert_eq!(message.content.content_text_only(), "first reply");
+                    break;
+                }
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(app.gcx.providers.write().await.remove(provider_id).is_some());
+        let (status, body) = create(&app, create_request("removed-model")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "draft_model_unavailable");
+        assert_eq!(app.chat.sessions.read().await.len(), 1);
+    }).await.expect("creation and first Send must proceed with the legacy caps writer held");
+    drop(legacy);
+}
+
 async fn seeded_open(app: &AppState, id: &str, request: &str, seed: Value) -> Value {
     let body = json!({"type": "open_chat", "client_request_id": request, "seed": seed});
     let response = handle_v1_chat_command(

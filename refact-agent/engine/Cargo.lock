@@ -5667,6 +5667,7 @@ dependencies = [
 name = "refact-lsp"
 version = "8.7.1"
 dependencies = [
+ "arc-swap",
  "astral-tokio-tar",
  "async-stream",
  "async-trait",

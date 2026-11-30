@@ -2012,11 +2012,11 @@ async fn admit_send(
     let session_arc = if let Some(token) = &send.draft_settings_token {
         // Duplicate sends may use the normal durable receipt even if the short-
         // lived preview receipt has expired. Never open a restored chat for a token.
-        let existing = sessions.read().await.get(&chat_id).cloned();
+        let existing = sessions.committed_session(&chat_id);
         if let Some(existing) = existing {
             existing
         } else if let Ok(receipt) = app.gcx.draft_settings.get(&chat_id, token) {
-            if let Err(error) = super::draft_settings::verify_for_send(&app, &receipt).await {
+            if let Err(error) = super::draft_settings::verify_for_send(&app, &receipt) {
                 return Ok(draft_error(error));
             }
             let draft = DraftAdmission { receipt, digest, request_id: request_id.clone() };
@@ -2028,7 +2028,7 @@ async fn admit_send(
         } else {
             // An insertion can retire the token just before lookup; the exact
             // request may still own the live ledger entry.
-            let Some(existing) = sessions.read().await.get(&chat_id).cloned() else {
+            let Some(existing) = sessions.committed_session(&chat_id) else {
                 return Ok(draft_error(DraftError::Stale));
             };
             existing
@@ -2073,17 +2073,15 @@ async fn admit_send(
         session.emit(snapshot);
         return Ok(response);
     }
-    let live = sessions.try_read().map_err(|_| SessionOpenError::Busy)?;
+    let owner = sessions.owner_guard(&chat_id)
+        .filter(|owner| owner.is_owner(&session_arc))
+        .ok_or(SessionOpenError::Busy)?;
     if session.closed
-        || !live
-            .get(&chat_id)
-            .is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
         || owner_scope != send_owner_scope(&session)
         || incarnation != send_incarnation(&session)
     {
         return Err(SessionOpenError::Busy.into());
     }
-    drop(live);
     let native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
@@ -2170,6 +2168,7 @@ async fn admit_send(
     });
     let queue_notify = session.queue_notify.clone();
     let processor_running = session.queue_processor_running.clone();
+    drop(owner);
     drop(native_mutation);
     drop(session);
     if !processor_running.swap(true, Ordering::SeqCst) {
@@ -2769,6 +2768,94 @@ mod tests {
             let event = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
             assert!(!matches!(event, ChatEvent::Ack { accepted: true, .. }));
         }
+    }
+
+    #[tokio::test]
+    async fn existing_send_reaches_provider_while_registry_writers_are_held() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (app, session) = super::super::generation_retry_tests::generation_fixture(address).await;
+        let (chat_id, model_id) = {
+            let session = session.lock().await;
+            (session.chat_id.clone(), session.thread.model.clone())
+        };
+        let (provider_id, model_name) = model_id.split_once('/').unwrap();
+        let mut provider = crate::providers::custom::CustomProvider::default();
+        provider.custom_models.insert(model_name.to_owned(), refact_core::provider_types::CustomModelConfig {
+            pricing: Some(refact_core::provider_types::ModelPricing {
+                prompt: 2.0,
+                generated: 4.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        app.model.providers.write().await.add(Box::new(
+            crate::providers::instance::ProviderInstance::from_inner(provider_id, Box::new(provider)),
+        ));
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        Arc::make_mut(caps.chat_models.get_mut(&model_id).unwrap()).pricing = Some(
+            refact_core::provider_types::ModelPricing {
+                prompt: 8.0,
+                generated: 16.0,
+                ..Default::default()
+            },
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        ).await;
+        let (hits, server) = super::super::generation_retry_tests::serve_statuses(
+            listener,
+            vec![(200, None, concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"registry test answer\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500}}\n\n",
+                "data: [DONE]\n\n",
+            ))],
+        ).await;
+        let server = tokio_util::task::AbortOnDropHandle::new(server);
+        let mut events = session.lock().await.subscribe();
+        let providers = app.model.providers.write().await;
+        let sessions = app.chat.sessions.write().await;
+        let request_id = "send-during-registry-writes";
+        let mut accepted = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let response = handle_v1_chat_command(
+                State(app.clone()), Path(chat_id),
+                serde_json::to_vec(&json!({
+                    "type": "user_message", "client_request_id": request_id,
+                    "content": "registry test question",
+                })).unwrap().into(),
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            accepted = true;
+            loop {
+                let raw = events.recv().await.unwrap();
+                let event = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
+                match event {
+                    ChatEvent::MessageAdded { message, .. }
+                        if message.role == "assistant"
+                            && message.content.content_text_only() == "registry test answer" => {
+                        let usage = message.usage.expect("provider usage must be recorded");
+                        assert_eq!(usage.total_tokens, 1500);
+                        let cost = usage.metering_usd.expect("committed model pricing must be used");
+                        assert!((cost.total_usd - 0.004).abs() < 1e-10);
+                        break;
+                    }
+                    ChatEvent::MessageAdded { message, .. } if message.role == "error" => {
+                        panic!("Send failed: {}", message.content.content_text_only());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }).await.unwrap_or_else(|error| panic!(
+            "Send did not complete with writers held: {error}; accepted={accepted}, provider hits={}",
+            hits.load(Ordering::SeqCst),
+        ));
+        drop(sessions);
+        drop(providers);
+        session.lock().await.close_event_channel();
+        server.await.unwrap();
     }
 
     #[tokio::test]

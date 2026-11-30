@@ -199,7 +199,17 @@ mod candidate_fence_tests {
             .write()
             .await
             .insert("child".into(), child.clone());
-        verify_child_binding(&app, "child").await.unwrap();
+        // Hold only the registry writer, not the child mutex. A pinned child must
+        // complete real checkout validation without waiting for that writer.
+        let writer = app.chat.sessions.write().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            verify_child_binding(&app, "child"),
+        )
+        .await
+        .expect("unrelated session map writer blocked review binding validation")
+        .unwrap();
+        drop(writer);
         let newer = store
             .capture(
                 &root,
@@ -384,14 +394,20 @@ pub async fn verify_child_binding(app: &AppState, chat: &str) -> std::result::Re
     let root = match app.agent_executions.saved_scope(&agent) {
         Some(root) => root,
         None => {
-            let session = app.chat.sessions.read().await.get(chat).cloned();
+            let session = app.chat.sessions.committed_session(chat);
             let Some(session) = session else {
                 return Ok(());
             };
-            let session = session.lock().await;
-            match crate::coordination::scope::session_source_root(&session) {
+            let live = session.lock().await;
+            let _owner = app
+                .chat
+                .sessions
+                .owner_guard(chat)
+                .filter(|owner| owner.is_owner(&session))
+                .ok_or("Review child session unavailable")?;
+            match crate::coordination::scope::session_source_root(&live) {
                 Some(root) => root,
-                None if session
+                None if live
                     .thread
                     .worktree
                     .as_ref()
@@ -422,12 +438,16 @@ pub async fn verify_child_binding(app: &AppState, chat: &str) -> std::result::Re
                     .iter()
                     .any(|m| m.worktree_id.as_ref() == Some(id))
             });
-            let session = app.chat.sessions.read().await.get(chat).cloned();
+            let session = app.chat.sessions.committed_session(chat);
             let attached_review_scope = if let Some(session) = session {
-                session
-                    .lock()
-                    .await
-                    .thread
+                let live = session.lock().await;
+                let _owner = app
+                    .chat
+                    .sessions
+                    .owner_guard(chat)
+                    .filter(|owner| owner.is_owner(&session))
+                    .ok_or("Review child session unavailable")?;
+                live.thread
                     .worktree
                     .as_ref()
                     .is_some_and(|w| w.kind == "review")
@@ -448,10 +468,7 @@ pub async fn verify_child_binding(app: &AppState, chat: &str) -> std::result::Re
     let session = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(chat)
-        .cloned()
+        .committed_session(chat)
         .ok_or("Review child session unavailable")?;
     let scope = session
         .lock()
@@ -474,7 +491,19 @@ pub async fn verify_child_binding(app: &AppState, chat: &str) -> std::result::Re
         .iter()
         .find(|c| c.id == run.candidate_id)
         .ok_or("Pinned candidate unavailable")?;
-    let model = session.lock().await.thread.model.clone();
+    let model = {
+        let live = session.lock().await;
+        let _owner = app
+            .chat
+            .sessions
+            .owner_guard(chat)
+            .filter(|owner| owner.is_owner(&session))
+            .ok_or("Review child session unavailable")?;
+        if live.thread.worktree.as_ref() != Some(&scope) {
+            return Err("Review child checkout binding changed".into());
+        }
+        live.thread.model.clone()
+    };
     super::context::check_candidate_paths(app, &model, candidate, Some(&scope))
 }
 

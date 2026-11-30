@@ -16,7 +16,7 @@ pub async fn seal_reason(app: &AppState, chat_id: &str) -> Option<SealReason> {
         });
     }
 
-    let session = app.chat.sessions.read().await.get(chat_id).cloned()?;
+    let session = app.chat.sessions.committed_session(chat_id)?;
     let (task_meta, source) = {
         let session = session.lock().await;
         (session.thread.task_meta.clone()?, crate::coordination::scope::session_source_root(&session))

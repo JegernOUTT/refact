@@ -2696,7 +2696,7 @@ pub async fn get_available_tools(gcx: Arc<GlobalContext>) -> Vec<Box<dyn Tool + 
 type DescribedTool = (ToolGroupCategory, ToolDesc, Box<dyn Tool + Send>);
 
 pub(crate) async fn chat_has_parent_agent(app: &crate::app_state::AppState, chat_id: &str) -> bool {
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
+    let session = app.chat.sessions.committed_session(chat_id);
     let Some(session) = session else {
         return app.agents.child_chat_status(chat_id).await.is_some();
     };
@@ -2713,7 +2713,7 @@ pub(crate) fn filter_chat_tools(tools: &mut Vec<ToolDesc>, has_parent: bool) {
 /// A chat whose tool list is restricted (a command's `allowed_tools`, or a background agent
 /// whose tools are not all tools) gets no engine functions: not bound, not described.
 pub(crate) async fn python_engine_hidden(app: &crate::app_state::AppState, chat_id: &str) -> bool {
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
+    let session = app.chat.sessions.committed_session(chat_id);
     if let Some(session) = session {
         if !session.lock().await.active_command.allowed_tools.is_empty() {
             return true;
@@ -3045,7 +3045,7 @@ pub(crate) async fn provider_tool_ceiling(
     app: &crate::app_state::AppState,
     chat_id: &str,
 ) -> (Vec<String>, Option<crate::subchat::ToolsPolicy>) {
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
+    let session = app.chat.sessions.committed_session(chat_id);
     let allowed = match session {
         Some(session) => session.lock().await.active_command.allowed_tools.clone(),
         None => Vec::new(),

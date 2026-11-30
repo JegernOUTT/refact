@@ -508,7 +508,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     let task_meta = ccx.lock().await.task_meta.clone();
     let app = AppState::from_gcx(gcx.clone()).await;
     crate::review::runs::verify_child_binding(&app, &meta.chat_id).await?;
-    let has_project_scope = app.chat.sessions.read().await.get(&meta.chat_id).cloned();
+    let has_project_scope = app.chat.sessions.committed_session(&meta.chat_id);
     if let Some(session) = has_project_scope {
         let project_owned = {
             let session = session.lock().await;

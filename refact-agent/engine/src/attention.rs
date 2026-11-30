@@ -928,7 +928,18 @@ impl AttentionBudget {
 /// privacy classification that project carries. Anything unresolvable yields a
 /// scope that never merges.
 pub async fn scope_for_chat(app: &AppState, chat_id: &str) -> AttentionScope {
-    let Some(project) = project_root(app, chat_id).await else {
+    scope_for_project(app, project_root(app, chat_id).await)
+}
+
+pub(crate) fn scope_for_session(
+    app: &AppState,
+    session: &crate::chat::types::ChatSession,
+) -> AttentionScope {
+    scope_for_project(app, session.work_project_root.clone().or_else(|| workspace_root(app)))
+}
+
+fn scope_for_project(app: &AppState, project: Option<PathBuf>) -> AttentionScope {
+    let Some(project) = project else {
         return AttentionScope::unresolved();
     };
     let privacy = crate::privacy::get_file_privacy_level(
@@ -945,6 +956,10 @@ async fn project_root(app: &AppState, chat_id: &str) -> Option<PathBuf> {
             return Some(root);
         }
     }
+    workspace_root(app)
+}
+
+fn workspace_root(app: &AppState) -> Option<PathBuf> {
     app.workspace
         .documents_state
         .workspace_folders

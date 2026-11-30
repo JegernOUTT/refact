@@ -1,7 +1,7 @@
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AMutex, Notify, RwLock as ARwLock};
 use tracing::warn;
@@ -481,13 +481,14 @@ pub struct SessionStore(
     pub(crate) Arc<crate::coordination::catalog_cache::SessionPublications>,
     pub(crate) super::session_runtime::RestoreTasks,
     pub(super) super::persistence::Registry,
+    parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,
 );
 
 impl SessionStore {
     pub(super) async fn fresh_entries(
         &self,
-    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<String, Arc<AMutex<ChatSession>>>> {
-        self.0.write().await
+    ) -> SessionStoreWrite<'_> {
+        SessionStoreWrite::new(self.0.write().await, self, false)
     }
 
     pub(super) fn publish_fresh_entry(&self, session: &mut ChatSession) {
@@ -509,7 +510,7 @@ impl SessionStore {
     pub fn try_write(&self) -> Result<SessionStoreWrite<'_>, tokio::sync::TryLockError> {
         self.0
             .try_write()
-            .map(|guard| SessionStoreWrite(guard, self.1.clone()))
+            .map(|guard| SessionStoreWrite::new(guard, self, true))
     }
 
     pub async fn read(
@@ -519,43 +520,208 @@ impl SessionStore {
     }
 
     pub async fn write(&self) -> SessionStoreWrite<'_> {
-        SessionStoreWrite(self.0.write().await, self.1.clone())
+        SessionStoreWrite::new(self.0.write().await, self, true)
+    }
+
+    /// Pins the committed owner for this chat without retaining the session map lock or a
+    /// strong session reference. Hold only for short synchronous admission/effect registration.
+    pub fn owner_guard(&self, chat_id: &str) -> Option<SessionOwnerGuard> {
+        let slot = self.4.lock().get(chat_id).cloned()?;
+        // Recursive read avoids parking_lot's writer-preference deadlock if the same task
+        // already has this chat's owner guard and a replacement writer is queued.
+        let owner = slot.owner.read_arc_recursive();
+        owner.as_ref()?;
+        Some(SessionOwnerGuard { owner })
+    }
+
+    /// Synchronous, nonwaiting owner check for hooks and other short admission seams.
+    pub fn is_committed_owner(&self, chat_id: &str, session: &Arc<AMutex<ChatSession>>) -> bool {
+        self.owner_guard(chat_id)
+            .is_some_and(|owner| owner.is_owner(session))
+    }
+
+    /// Returns the currently committed session, upgrading its weak identity only for the
+    /// caller. Callers needing serialized admission should retain `owner_guard` instead.
+    pub fn committed_session(&self, chat_id: &str) -> Option<Arc<AMutex<ChatSession>>> {
+        let owner = self.owner_guard(chat_id)?;
+        owner.owner.as_ref()?.upgrade()
     }
 }
 
-pub struct SessionStoreWrite<'a>(
-    tokio::sync::RwLockWriteGuard<'a, HashMap<String, Arc<AMutex<ChatSession>>>>,
-    Arc<crate::coordination::catalog_cache::SessionPublications>,
-);
+/// The owner is stored weakly, so registry bookkeeping never affects session idle eviction.
+struct SessionOwnerSlot {
+    owner: Arc<parking_lot::RwLock<Option<Weak<AMutex<ChatSession>>>>>,
+}
+
+impl SessionOwnerSlot {
+    fn new(owner: Option<Weak<AMutex<ChatSession>>>) -> Self {
+        Self { owner: Arc::new(parking_lot::RwLock::new(owner)) }
+    }
+}
+
+/// A committed-owner lease. The owned read lock serializes same-chat replacement/removal;
+/// its Weak identity never contributes to session Arc strong counts. Do not hold across awaits.
+pub struct SessionOwnerGuard {
+    owner: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, Option<Weak<AMutex<ChatSession>>>>,
+}
+
+impl SessionOwnerGuard {
+    pub fn is_owner(&self, session: &Arc<AMutex<ChatSession>>) -> bool {
+        self.is_weak_owner(&Arc::downgrade(session))
+    }
+
+    pub fn is_weak_owner(&self, session: &Weak<AMutex<ChatSession>>) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| Weak::ptr_eq(owner, session))
+    }
+
+    /// Runs a synchronous admission action only while this exact Weak identity remains committed.
+    /// The per-chat owner mutex is held during the callback; the session-map lock is not.
+    pub fn with_owner<R>(
+        &self,
+        session: &Arc<AMutex<ChatSession>>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.with_weak_owner(&Arc::downgrade(session), action)
+    }
+
+    pub fn with_weak_owner<R>(
+        &self,
+        session: &Weak<AMutex<ChatSession>>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.owner
+            .as_ref()
+            .filter(|owner| Weak::ptr_eq(owner, session))?;
+        Some(action())
+    }
+}
+
+pub struct SessionStoreWrite<'a> {
+    map: tokio::sync::RwLockWriteGuard<'a, HashMap<String, Arc<AMutex<ChatSession>>>>,
+    publications: Arc<crate::coordination::catalog_cache::SessionPublications>,
+    owner_index: &'a parking_lot::Mutex<HashMap<String, Arc<SessionOwnerSlot>>>,
+    original: HashMap<String, Weak<AMutex<ChatSession>>>,
+    publish_catalog: bool,
+}
+
+impl<'a> SessionStoreWrite<'a> {
+    fn new(
+        map: tokio::sync::RwLockWriteGuard<'a, HashMap<String, Arc<AMutex<ChatSession>>>>,
+        store: &'a SessionStore,
+        publish_catalog: bool,
+    ) -> Self {
+        let original = map
+            .iter()
+            .map(|(chat_id, session)| (chat_id.clone(), Arc::downgrade(session)))
+            .collect();
+        Self {
+            map,
+            publications: store.1.clone(),
+            owner_index: &store.4,
+            original,
+            publish_catalog,
+        }
+    }
+
+    /// Removes a mapping only while it still names the exact registered session Arc.
+    pub fn remove_if_owner(
+        &mut self,
+        chat_id: &str,
+        expected: &Arc<AMutex<ChatSession>>,
+    ) -> Option<Arc<AMutex<ChatSession>>> {
+        self.map
+            .get(chat_id)
+            .filter(|current| Arc::ptr_eq(current, expected))?;
+        self.map.remove(chat_id)
+    }
+
+    fn reconcile_owners(&mut self) {
+        let mut changed = HashSet::new();
+        for (chat_id, old_owner) in &self.original {
+            if !self
+                .map
+                .get(chat_id)
+                .is_some_and(|current| Weak::ptr_eq(old_owner, &Arc::downgrade(current)))
+            {
+                changed.insert(chat_id.clone());
+            }
+        }
+        for (chat_id, current) in self.map.iter() {
+            if !self
+                .original
+                .get(chat_id)
+                .is_some_and(|old_owner| Weak::ptr_eq(old_owner, &Arc::downgrade(current)))
+            {
+                changed.insert(chat_id.clone());
+            }
+        }
+
+        // Lock ordering: callers hold the session-map write lock, take the owner-index mutex
+        // only to clone/create slots, release it, then acquire per-chat permits. Readers do the
+        // same index-then-release-then-permit sequence and never acquire the map under a permit.
+        for chat_id in changed {
+            let current = self.map.get(&chat_id).map(Arc::downgrade);
+            let slot = {
+                let mut index = self.owner_index.lock();
+                match current {
+                    Some(_) => Some(
+                        index
+                            .entry(chat_id.clone())
+                            .or_insert_with(|| Arc::new(SessionOwnerSlot::new(None)))
+                            .clone(),
+                    ),
+                    None => index.get(&chat_id).cloned(),
+                }
+            };
+            let Some(slot) = slot else {
+                continue;
+            };
+            // This same-chat lock is the logical publication linearization point. Readers
+            // that cloned the slot first either observe the old owner before this commit, or
+            // the new/empty owner after it; the session map is still write-locked throughout.
+            *slot.owner.write_arc() = current;
+            if !self.map.contains_key(&chat_id) {
+                // Remove the tombstone from the index after clearing the owner. A reader that
+                // already cloned the slot will see None; subsequent lookups cannot resurrect it.
+                self.owner_index.lock().remove(&chat_id);
+            }
+        }
+    }
+}
 
 impl std::ops::Deref for SessionStoreWrite<'_> {
     type Target = HashMap<String, Arc<AMutex<ChatSession>>>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.map
     }
 }
 
 impl std::ops::DerefMut for SessionStoreWrite<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.map
     }
 }
 
 impl Drop for SessionStoreWrite<'_> {
     fn drop(&mut self) {
-        for (id, session) in self.0.iter() {
-            if let Ok(mut session) = session.try_lock() {
-                session.work_catalog_publisher = Arc::downgrade(&self.1);
-                self.1.activity.publish(&session);
-                self.1.record_source_root(
-                    id,
-                    crate::coordination::scope::session_source_root(&session),
-                );
+        self.reconcile_owners();
+        if self.publish_catalog {
+            for (id, session) in self.map.iter() {
+                if let Ok(mut session) = session.try_lock() {
+                    session.work_catalog_publisher = Arc::downgrade(&self.publications);
+                    self.publications.activity.publish(&session);
+                    self.publications.record_source_root(
+                        id,
+                        crate::coordination::scope::session_source_root(&session),
+                    );
+                }
             }
+            self.publications.retain_source_roots(|id| self.map.contains_key(id));
+            self.publications.activity.retain(|id| self.map.contains_key(id));
+            self.publications.invalidate();
         }
-        self.1.retain_source_roots(|id| self.0.contains_key(id));
-        self.1.activity.retain(|id| self.0.contains_key(id));
-        self.1.invalidate();
     }
 }
 
@@ -5433,6 +5599,86 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
+
+    fn registered_session(chat_id: &str) -> Arc<AMutex<ChatSession>> {
+        Arc::new(AMutex::new(ChatSession::new(chat_id.to_string())))
+    }
+
+    #[tokio::test]
+    async fn committed_owner_tracks_inserts_replacements_and_removals_without_strong_refs() {
+        let store = create_sessions_map();
+        let first = registered_session("owner");
+        let first_weak = Arc::downgrade(&first);
+        let strong_count = Arc::strong_count(&first);
+        store.write().await.insert("owner".into(), first.clone());
+        assert_eq!(Arc::strong_count(&first), strong_count + 1); // registry map only
+        assert!(store.is_committed_owner("owner", &first));
+        assert!(store.committed_session("owner").is_some_and(|s| Arc::ptr_eq(&s, &first)));
+
+        let first_guard = store.owner_guard("owner").unwrap();
+        assert!(first_guard.is_owner(&first));
+        assert!(first_guard.is_weak_owner(&first_weak));
+        assert_eq!(Arc::strong_count(&first), strong_count + 1);
+        drop(first_guard);
+
+        let second = registered_session("owner");
+        {
+            let mut map = store.write().await;
+            map.insert("owner".into(), second.clone());
+        }
+        assert!(!store.is_committed_owner("owner", &first));
+        assert!(store.is_committed_owner("owner", &second));
+        assert!(store.owner_guard("owner").unwrap().is_owner(&second));
+
+        {
+            let mut map = store.write().await;
+            assert!(map.remove_if_owner("owner", &first).is_none());
+            assert!(map.remove_if_owner("owner", &second).is_some());
+        }
+        assert!(store.owner_guard("owner").is_none());
+        assert!(store.committed_session("owner").is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_guard_serializes_same_chat_but_not_unrelated_chat_mutations() {
+        let store = create_sessions_map();
+        let a = registered_session("a");
+        let b = registered_session("b");
+        {
+            let mut map = store.write().await;
+            map.insert("a".into(), a.clone());
+            map.insert("b".into(), b.clone());
+        }
+
+        let guard = store.owner_guard("a").unwrap();
+        assert!(guard.is_owner(&a));
+        let mut map = store.write().await;
+        map.insert("b".into(), registered_session("b"));
+        // The write guard commits all modified slots on drop, but does not wait on A's read pin.
+        drop(map);
+        assert!(store.is_committed_owner("b", store.committed_session("b").as_ref().unwrap()));
+        drop(guard);
+
+        let guard = store.owner_guard("a").unwrap();
+        let replacement = registered_session("a");
+        let store_for_writer = store.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let mut map = futures::executor::block_on(store_for_writer.write());
+            map.insert("a".into(), replacement.clone());
+            drop(map);
+            done_tx.send(replacement).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(done_rx.try_recv().is_err());
+        assert!(guard.is_owner(&a));
+        drop(guard);
+        let replacement = done_rx.recv().unwrap();
+        writer.join().unwrap();
+        assert!(store.is_committed_owner("a", &replacement));
+    }
 
     fn make_session() -> ChatSession {
         let mut session = ChatSession::new("test-chat".to_string());

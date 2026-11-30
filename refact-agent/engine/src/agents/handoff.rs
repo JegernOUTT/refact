@@ -82,21 +82,16 @@ fn path_permitted(gcx: &Arc<GlobalContext>, path: &str, model: &BaseModelRecord)
 }
 
 pub async fn parent_destination(app: &AppState, parent_chat_id: &str) -> Option<BaseModelRecord> {
-    let session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(parent_chat_id)
-        .cloned()?;
-    let model_id = session.lock().await.thread.model.clone();
-    if model_id.trim().is_empty() {
+    let sessions = &app.chat.sessions;
+    let session = sessions.committed_session(parent_chat_id)?;
+    let live = session.lock().await;
+    let owner = sessions.owner_guard(parent_chat_id)?;
+    let model_id = &live.thread.model;
+    if !owner.is_owner(&session) || live.closed || model_id.trim().is_empty() {
         return None;
     }
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .ok()?;
-    crate::caps::resolve_chat_model(caps, &model_id)
+    let caps = app.gcx.published_chat_caps.load();
+    crate::caps::resolve_chat_model(caps.as_ref()?.caps.clone(), model_id)
         .ok()
         .map(|model| model.base.clone())
 }
@@ -236,6 +231,36 @@ mod tests {
             }],
             notes: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn handoff_uses_committed_parent_destination_without_refresh() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let model = crate::chat::install_test_send_caps(&app).await;
+        let chat_id = "handoff-parent-destination";
+        let mut parent = crate::chat::types::ChatSession::new(chat_id.into());
+        parent.thread.model = model.clone();
+        let parent = Arc::new(tokio::sync::Mutex::new(parent));
+        app.chat.sessions.write().await.insert(chat_id.into(), parent.clone());
+
+        let _sessions = app.chat.sessions.write().await;
+        let _providers = gcx.providers.write().await;
+        let _legacy_caps = gcx.caps_state.write().await;
+        let destination = || async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                parent_destination(&app, chat_id),
+            )
+            .await
+            .expect("handoff must not wait on registry writers or legacy caps")
+        };
+        assert_eq!(destination().await.unwrap().id, model);
+        parent.lock().await.thread.model = "missing-provider/missing-model".into();
+        assert!(destination().await.is_none(), "never use another provider's model");
+        parent.lock().await.thread.model = model;
+        parent.lock().await.close_event_channel();
+        assert!(destination().await.is_none(), "a closed parent has no destination");
     }
 
     #[tokio::test]

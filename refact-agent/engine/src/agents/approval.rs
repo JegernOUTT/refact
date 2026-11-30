@@ -14,6 +14,11 @@ pub(crate) use user::{answer_from_user, apply_user_answer, is_user_approval};
 #[path = "approval_routing_tests.rs"]
 mod routing_tests;
 
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_APPROVAL_SETTLEMENT: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 struct PendingApprovalGuard {
     registry: refact_work_core::ApprovalRegistry,
     questions: refact_chat_api::QuestionRegistry,
@@ -79,17 +84,24 @@ pub(crate) async fn dangerous_confirmation_enabled(app: &AppState, chat_id: &str
         .coordination
         .max_subchat_depth;
     while visited.len() < max_depth && visited.insert(current.clone()) {
-        let Some(session) = app.chat.sessions.read().await.get(&current).cloned() else {
+        let Some(owner) = app.chat.sessions.committed_session(&current) else {
             return false;
         };
         let thread = {
-            let session = session.lock().await;
-            if session.closed || !session.thread.auto_approve_dangerous_commands {
+            let session = owner.lock().await;
+            if session.closed
+                || !session.thread.auto_approve_dangerous_commands
+                || !app.chat.sessions.is_committed_owner(&current, &owner)
+            {
                 return false;
             }
             session.thread.clone()
         };
-        if let Some(agent_id) = app.agents.find_agent_id_by_child_chat_id(&current).await {
+        let agent_id = app.agents.find_agent_id_by_child_chat_id(&current).await;
+        if !app.chat.sessions.is_committed_owner(&current, &owner) {
+            return false;
+        }
+        if let Some(agent_id) = agent_id {
             let Ok(target) = super::approval_target::ApprovalTarget::resolve(app, &agent_id).await
             else {
                 return false;
@@ -173,13 +185,12 @@ pub async fn request_with_parking(
     };
     let agent_id = target.work_id.clone();
     let child_chat_id = target.chat_id.clone();
+    let child_session = app.chat.sessions.committed_session(&child_chat_id)
+        .ok_or("child session unavailable for approval")?;
     let parent_session = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(&target.parent_id)
-        .cloned()
+        .committed_session(&target.parent_id)
         .ok_or("parent session unavailable for approval")?;
     let mandatory_human = crate::chat::tools::requires_actual_human_approval(reason);
     let cold_thread = {
@@ -201,6 +212,9 @@ pub async fn request_with_parking(
     };
     let (parent_thread, escalate) = {
         let parent = parent_session.lock().await;
+        if parent.closed || !app.chat.sessions.is_committed_owner(&target.parent_id, &parent_session) {
+            return Err("parent session changed before approval".into());
+        }
         let resolved = resolved.as_deref().filter(|_| {
             cold_thread.as_ref().is_some_and(|thread| {
                 crate::tools::tools_list::same_provider_thread(&parent.thread, thread)
@@ -310,9 +324,9 @@ pub async fn request_with_parking(
         pending_guard.abort = None;
     }
     target.set_waiting(app, true).await?;
-    user::show_waiting(app, &target, escalate).await?;
+    user::show_waiting(app, &target, &child_session, escalate).await?;
     if escalate {
-        pending_guard.question_id = user::ask(app, &pending, &agent_id, &notice).await?;
+        pending_guard.question_id = user::ask(app, &pending, &parent_session, &agent_id, &notice).await?;
     }
     let delivered = crate::chat::deliver_to_chat(
         app.clone(),
@@ -395,28 +409,46 @@ pub async fn request_with_parking(
         return Err("approval execution scope changed while awaiting decision".into());
     }
     current.check(&pending)?;
+    if !app.chat.sessions.is_committed_owner(&child_chat_id, &child_session)
+        || !app.chat.sessions.is_committed_owner(&target.parent_id, &parent_session)
+    {
+        return Err("approval session ownership changed while awaiting decision".into());
+    }
     current.set_waiting(app, false).await?;
     if result? == ApprovalDecision::Approved {
-        app.agent_approvals
-            .consume(&request_id, &call.id, &pending.args, now_ms())
-            .map_err(|e| format!("approval binding: {e:?}"))?;
-        if crate::chat::tools::requires_actual_human_approval(reason) {
-            let session = app
-                .chat
-                .sessions
-                .read()
-                .await
-                .get(&child_chat_id)
-                .cloned()
-                .ok_or("child chat unavailable")?;
-            let mut session = session.lock().await;
-            crate::scheduler::automation_approval::accept_automation_approval(
-                &mut session,
-                &call.id,
-            )?;
+        #[cfg(test)]
+        if let Ok((entered, release)) = BEFORE_APPROVAL_SETTLEMENT.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let pin_child = || app.chat.sessions.owner_guard(&child_chat_id)
+            .filter(|owner| owner.is_owner(&child_session))
+            .ok_or("child session changed before recording approval");
+        let pin_parent = || app.chat.sessions.owner_guard(&target.parent_id)
+            .filter(|owner| owner.is_owner(&parent_session))
+            .ok_or("parent session changed before recording approval");
+        {
+            let mut session = child_session.lock().await;
+            let _child = pin_child()?;
+            let _parent = pin_parent()?;
+            if session.closed {
+                return Err("child session closed before recording approval".into());
+            }
+            app.agent_approvals
+                .consume(&request_id, &call.id, &pending.args, now_ms())
+                .map_err(|e| format!("approval binding: {e:?}"))?;
+            if mandatory_human {
+                crate::scheduler::automation_approval::accept_automation_approval(
+                    &mut session,
+                    &call.id,
+                )?;
+            }
         }
         if let Some(execution) = pending.execution {
-            ccx.lock().await.approved_executions.insert(
+            let mut context = ccx.lock().await;
+            let _child = pin_child()?;
+            let _parent = pin_parent()?;
+            context.approved_executions.insert(
                 call.id.clone(),
                 super::command_approval::ApprovedExecution {
                     agent_id,
@@ -1220,6 +1252,52 @@ pub(crate) mod tests {
             .await,
         ));
         fixture
+    }
+
+    #[tokio::test]
+    async fn approval_checks_progress_during_unrelated_session_map_write() {
+        use crate::chat::types::{ChatSession, SessionState};
+        use std::time::Duration;
+
+        let fixture = board_fixture().await;
+        let app = &fixture.app;
+        let child_id = fixture.ccx.lock().await.chat_id.clone();
+        let child = app.chat.sessions.committed_session(&child_id).unwrap();
+        let parent = app.chat.sessions.committed_session("parent").unwrap();
+        parent.lock().await.thread.auto_approve_dangerous_commands = true;
+
+        let writer = app.chat.sessions.write().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(super::dangerous_confirmation_enabled(app, "parent").await);
+            let target = super::super::approval_target::ApprovalTarget::resolve(app, &fixture.agent_id)
+                .await
+                .unwrap();
+            assert_eq!(target.generation, fixture.generation);
+            target.set_waiting(app, true).await.unwrap();
+            super::user::show_waiting(app, &target, &child, true).await.unwrap();
+            assert_eq!(child.lock().await.runtime.state, SessionState::WaitingUserInput);
+            assert!(child.lock().await.messages.iter().any(|message| {
+                message.content.content_text_only().contains("Waiting for user command approval")
+            }));
+            target.set_waiting(app, false).await.unwrap();
+            assert_eq!(child.lock().await.runtime.state, SessionState::ExecutingTools);
+        }).await.expect("approval checks must not wait for the global session writer");
+        drop(writer);
+
+        let target = super::super::approval_target::ApprovalTarget::resolve(app, &fixture.agent_id)
+            .await
+            .unwrap();
+        let replacement = Arc::new(Mutex::new(ChatSession::new(child_id.clone())));
+        app.chat.sessions.write().await.insert(child_id, replacement.clone());
+        assert!(target.set_waiting(app, true).await.is_err());
+        let before = child.lock().await.messages.len();
+        assert!(super::user::show_waiting(app, &target, &child, true).await.is_err());
+        assert_eq!(child.lock().await.messages.len(), before);
+        assert!(replacement.lock().await.messages.is_empty());
+        assert_eq!(replacement.lock().await.runtime.state, SessionState::Idle);
+        assert_eq!(child.lock().await.runtime.state, SessionState::ExecutingTools);
+        parent.lock().await.thread.auto_approve_dangerous_commands = false;
+        assert!(!super::dangerous_confirmation_enabled(app, "parent").await);
     }
 
     #[tokio::test]

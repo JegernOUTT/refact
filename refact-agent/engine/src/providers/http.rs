@@ -1948,7 +1948,7 @@ pub(crate) async fn set_provider_model_enabled(
     let (config_dir, previous_enabled_models, previous_disabled_models) = {
         let mut registry = gcx.providers.write().await;
 
-        let provider = registry.get_mut(provider_name).ok_or_else(|| {
+        let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
             ScratchError::new(
                 StatusCode::NOT_FOUND,
                 format!("Provider '{}' not found or not configured", provider_name),
@@ -1974,7 +1974,7 @@ pub(crate) async fn set_provider_model_enabled(
     if let Err(e) = patch_provider_model_config(gcx.clone(), &config_dir, provider_name).await {
         // Rollback in-memory state on persistence failure
         let mut registry = gcx.providers.write().await;
-        if let Some(provider) = registry.get_mut(provider_name) {
+        if let Some(mut provider) = registry.get_mut(provider_name) {
             for model in provider.enabled_models().to_vec() {
                 provider.set_model_enabled(&model, false);
             }
@@ -2007,7 +2007,7 @@ async fn update_model_selected_provider_state(
     let (config_dir, previous_selected_provider) = {
         let mut registry = gcx.providers.write().await;
 
-        let provider = registry.get_mut(provider_name).ok_or_else(|| {
+        let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
             ScratchError::new(
                 StatusCode::NOT_FOUND,
                 format!("Provider '{}' not found or not configured", provider_name),
@@ -2028,7 +2028,7 @@ async fn update_model_selected_provider_state(
 
     if let Err(e) = patch_provider_model_config(gcx.clone(), &config_dir, provider_name).await {
         let mut registry = gcx.providers.write().await;
-        if let Some(provider) = registry.get_mut(provider_name) {
+        if let Some(mut provider) = registry.get_mut(provider_name) {
             provider.set_selected_provider(model_id, previous_selected_provider);
         }
         return Err(e);
@@ -2098,7 +2098,7 @@ pub(crate) async fn add_provider_custom_model(
     let (config_dir, previous_config) = {
         let mut registry = gcx.providers.write().await;
 
-        let provider = registry.get_mut(provider_name).ok_or_else(|| {
+        let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
             ScratchError::new(
                 StatusCode::NOT_FOUND,
                 format!("Provider '{}' not found or not configured", provider_name),
@@ -2119,7 +2119,7 @@ pub(crate) async fn add_provider_custom_model(
 
     if let Err(e) = patch_provider_model_config(gcx.clone(), &config_dir, provider_name).await {
         let mut registry = gcx.providers.write().await;
-        if let Some(provider) = registry.get_mut(provider_name) {
+        if let Some(mut provider) = registry.get_mut(provider_name) {
             if let Some(previous) = previous_config.clone() {
                 provider.add_custom_model(model_id.to_string(), previous);
             } else {
@@ -2200,7 +2200,7 @@ pub(crate) async fn remove_provider_custom_model(
     let (config_dir, previous_custom_models, previous_enabled_models, previous_disabled_models) = {
         let mut registry = gcx.providers.write().await;
 
-        let provider = registry.get_mut(provider_name).ok_or_else(|| {
+        let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
             ScratchError::new(
                 StatusCode::NOT_FOUND,
                 format!("Provider '{}' not found or not configured", provider_name),
@@ -2238,7 +2238,7 @@ pub(crate) async fn remove_provider_custom_model(
     if let Err(e) = patch_provider_model_config(gcx.clone(), &config_dir, provider_name).await {
         // Rollback in-memory state
         let mut registry = gcx.providers.write().await;
-        if let Some(provider) = registry.get_mut(provider_name) {
+        if let Some(mut provider) = registry.get_mut(provider_name) {
             if let Some(config) = previous_custom_models.get(model_id) {
                 provider.add_custom_model(model_id.to_string(), config.clone());
             }
@@ -5161,7 +5161,7 @@ async fn sync_openai_codex_auth_state(
     }
 
     let mut registry = gcx.providers.write().await;
-    let provider = registry.get_mut(provider_name).ok_or_else(|| {
+    let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
         ScratchError::new(
             StatusCode::NOT_FOUND,
             format!("OpenAI Codex provider '{}' is not available", provider_name),
@@ -5548,7 +5548,7 @@ mod tests {
         received.await.unwrap();
         {
             let mut registry = gcx.providers.write().await;
-            let provider = registry.get_mut("openai_codex").unwrap();
+            let mut provider = registry.get_mut("openai_codex").unwrap();
             provider
                 .as_any_mut()
                 .downcast_mut::<OpenAICodexProvider>()

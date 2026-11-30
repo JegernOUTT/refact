@@ -374,6 +374,7 @@ refact-work-core = { path = "crates/refact-work-core" }
 refact-review-core = { path = "crates/refact-review-core" }
 refact-self-update = { path = "crates/refact-self-update" }
 
+arc-swap = "1.9.3"
 astral-tokio-tar = "0.5.2"
 axum.workspace = true
 async-stream = "0.3.5"
@@ -408,7 +409,7 @@ md5.workspace = true
 mdns-sd = "0.20.0"
 mimalloc = { version = "0.1", default-features = false }
 notify = { version = "8.0.0", features = ["serde"] }
-parking_lot = { version = "0.12.1", features = ["serde"] }
+parking_lot = { version = "0.12.1", features = ["arc_lock", "send_guard", "serde"] }
 rand.workspace = true
 rayon = "1.8.0"
 roxmltree = "0.20.0"

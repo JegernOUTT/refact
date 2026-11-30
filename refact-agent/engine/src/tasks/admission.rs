@@ -647,32 +647,44 @@ pub async fn synchronize(app: &AppState, agent_chat_id: &str) {
     {
         return;
     }
-    let session = app.chat.sessions.read().await.get(agent_chat_id).cloned();
+    let session = app.chat.sessions.committed_session(agent_chat_id);
     let Some(session) = session else {
-        end_attempt(agent_chat_id, Some(&attempt));
+        // No committed owner can also mean first publication is still in flight.
+        // Only retire the attempt if absence can be proved without waiting. The
+        // monitor will retry if a writer is publishing a session now.
+        if let Ok(sessions) = app.chat.sessions.try_read() {
+            if !sessions.contains_key(agent_chat_id) {
+                end_attempt(agent_chat_id, Some(&attempt));
+            }
+        }
         return;
     };
-    let (busy, terminal) = {
-        let session = session.lock().await;
-        (
-            session.turn_depth > 0
-                || matches!(
-                    session.runtime.state,
-                    crate::chat::types::SessionState::Generating
-                        | crate::chat::types::SessionState::ExecutingTools
-                ),
-            session.closed
-                || matches!(
-                    session.runtime.state,
-                    crate::chat::types::SessionState::Completed
-                        | crate::chat::types::SessionState::Error
-                ),
-        )
+    let live = session.lock().await;
+    // Only synchronize from the exact live owner; acquiring its permit after the
+    // session mutex keeps the permit synchronous and independent of map writers.
+    let Some(_owner) = app
+        .chat
+        .sessions
+        .owner_guard(agent_chat_id)
+        .filter(|owner| owner.is_owner(&session))
+    else {
+        return;
     };
+    let busy = live.turn_depth > 0
+        || matches!(
+            live.runtime.state,
+            crate::chat::types::SessionState::Generating
+                | crate::chat::types::SessionState::ExecutingTools
+        );
     if busy {
         return;
     }
-    if terminal {
+    if live.closed
+        || matches!(
+            live.runtime.state,
+            crate::chat::types::SessionState::Completed | crate::chat::types::SessionState::Error
+        )
+    {
         end_attempt(agent_chat_id, Some(&attempt));
     } else {
         let holders = global().holders();
@@ -870,6 +882,56 @@ mod tests {
             ..CoordinationSettings::default()
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn synchronize_parks_committed_idle_session_without_waiting_for_map_writer() {
+        let app = app_with_cap(1).await;
+        let child = unique_id("synchronize");
+        let session = Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new(
+            child.clone(),
+        )));
+        app.chat.sessions.write().await.insert(child.clone(), session);
+        reserve(&app, &child, "proj", "root", 0).await.unwrap();
+        wait_for_permit(&child).await.unwrap();
+        let execution = app.agent_executions.get(&child).unwrap();
+        assert!(execution.holds_permit());
+
+        let writer = app.chat.sessions.write().await;
+        let mut synchronize = std::pin::pin!(synchronize(&app, &child));
+        let result = futures::poll!(synchronize.as_mut());
+        drop(writer);
+        let parked = !execution.holds_permit() && !execution.is_cancelled();
+        end(&child).await;
+
+        assert!(result.is_ready(), "unrelated session map writer blocked synchronization");
+        assert!(parked, "idle session was not parked");
+    }
+
+    #[tokio::test]
+    async fn synchronize_does_not_end_attempt_during_first_session_publication() {
+        let app = app_with_cap(1).await;
+        let child = unique_id("synchronize-publishing");
+        reserve(&app, &child, "proj", "root", 0).await.unwrap();
+        wait_for_permit(&child).await.unwrap();
+        let execution = app.agent_executions.get(&child).unwrap();
+        let mut writer = app.chat.sessions.write().await;
+        writer.insert(
+            child.clone(),
+            Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new(child.clone()))),
+        );
+
+        let mut sync = std::pin::pin!(synchronize(&app, &child));
+        let result = futures::poll!(sync.as_mut());
+        let still_active = execution.holds_permit() && !execution.is_cancelled();
+        drop(writer);
+        synchronize(&app, &child).await;
+        let parked = !execution.holds_permit() && !execution.is_cancelled();
+        end(&child).await;
+
+        assert!(result.is_ready(), "first publication blocked synchronization");
+        assert!(still_active, "an unpublished session was mistaken for a missing session");
+        assert!(parked, "the next synchronization did not park the committed session");
     }
 
     #[tokio::test]

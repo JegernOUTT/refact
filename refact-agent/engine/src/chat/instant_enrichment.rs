@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::FutureExt;
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -13,7 +14,6 @@ use crate::privacy::classification_cache::privacy_key;
 
 use super::types::{ChatSession, TaskMeta, WorktreeMeta};
 
-pub(super) const FOREGROUND_BUDGET: Duration = Duration::from_millis(40);
 pub(super) const LOOKUP_LIFETIME: Duration = Duration::from_secs(3);
 const RESULT_LIFETIME: Duration = Duration::from_secs(120);
 static LOOKUPS: Semaphore = Semaphore::const_new(8);
@@ -138,14 +138,8 @@ fn current_prompt_id(session: &ChatSession) -> Option<&str> {
         .map(|message| message.message_id.as_str())
 }
 
-struct Completed<T> {
-    at: Instant,
-    output: Option<T>,
-}
-
 pub(super) struct Lookup<T> {
-    task: Option<JoinHandle<Completed<T>>>,
-    buffered: Option<T>,
+    task: Option<JoinHandle<Option<T>>>,
     _permit: Arc<SemaphorePermit<'static>>,
 }
 
@@ -157,7 +151,7 @@ impl<T> Drop for Lookup<T> {
     }
 }
 
-pub(super) enum AtCutoff<T> {
+pub(super) enum AtBoundary<T> {
     Finished(Option<T>),
     Pending(Lookup<T>),
 }
@@ -172,36 +166,25 @@ pub(super) fn spawn_lookup<T: Send + 'static>(
         task: Some(tokio::spawn(async move {
             let _permit = task_permit;
             let output = tokio::time::timeout_at(expires, compute).await.ok().flatten();
-            let at = Instant::now();
-            Completed { at, output: if at < expires { output } else { None } }
+            output.filter(|_| Instant::now() < expires)
         })),
-        buffered: None,
         _permit: permit,
     })
 }
 
-pub(super) async fn cutoff<T: Send + 'static>(
-    lookup: Option<Lookup<T>>,
-    deadline: Instant,
-) -> AtCutoff<T> {
-    let Some(mut lookup) = lookup else { return AtCutoff::Finished(None) };
-    let completed = tokio::select! {
-        biased;
-        value = lookup.task.as_mut().expect("lookup owns its task") => Some(value),
-        _ = tokio::time::sleep_until(deadline) => None,
-    };
+pub(super) fn at_boundary<T>(lookup: Option<Lookup<T>>, can_append: bool) -> AtBoundary<T> {
+    let Some(mut lookup) = lookup else { return AtBoundary::Finished(None) };
+    if !can_append {
+        return AtBoundary::Pending(lookup);
+    }
+    // A depleted Tokio budget must not disguise an already-completed job as pending.
+    let task = lookup.task.as_mut().expect("lookup owns its task");
+    let completed = tokio::task::unconstrained(task).now_or_never();
     let Some(completed) = completed else {
-        return AtCutoff::Pending(lookup);
+        return AtBoundary::Pending(lookup);
     };
     lookup.task = None;
-    match completed.ok() {
-        Some(Completed { at, output }) if at < deadline => AtCutoff::Finished(output),
-        Some(Completed { output: Some(output), .. }) => {
-            lookup.buffered = Some(output);
-            AtCutoff::Pending(lookup)
-        }
-        _ => AtCutoff::Finished(None),
-    }
+    AtBoundary::Finished(completed.ok().flatten())
 }
 
 pub(super) fn deliver_late<T: Send + 'static>(
@@ -216,10 +199,7 @@ pub(super) fn deliver_late<T: Send + 'static>(
     tokio::spawn(async move {
         let _ = tokio::time::timeout_at(expires, async move {
             let mut lookup = lookup;
-            let output = match lookup.task.as_mut() {
-                Some(task) => task.await.ok().and_then(|completed| completed.output),
-                None => lookup.buffered.take(),
-            };
+            let output = lookup.task.as_mut().expect("lookup owns its task").await.ok().flatten();
             if let Some(result) = output.and_then(summarize) {
                 let Some(session) = session.upgrade() else { return };
                 let appended = {
@@ -255,29 +235,24 @@ mod tests {
     use tokio::time::advance;
 
     #[tokio::test(start_paused = true)]
-    async fn quick_and_blocked_lookups_share_one_cutoff() {
+    async fn ready_and_pending_lookups_never_wait_at_the_boundary() {
         let start = Instant::now();
-        let deadline = start + FOREGROUND_BUDGET;
         let expires = start + LOOKUP_LIFETIME;
-        let quick = spawn_lookup(expires, async { Some(7) });
+        let (started, started_rx) = oneshot::channel();
+        let quick = spawn_lookup(expires, async move {
+            started.send(()).unwrap();
+            Some(7)
+        });
         let (finish_first, first) = oneshot::channel::<()>();
         let slow = spawn_lookup(expires, async move { first.await.ok().map(|()| 11) });
-        let (finish_second, second) = oneshot::channel::<()>();
-        let also_slow = spawn_lookup(expires, async move { second.await.ok().map(|()| 17) });
-        let (quick, slow, also_slow) = tokio::join!(
-            cutoff(quick, deadline), cutoff(slow, deadline), cutoff(also_slow, deadline),
-        );
-        assert!(matches!(quick, AtCutoff::Finished(Some(7))));
-        assert!(matches!(slow, AtCutoff::Pending(_)));
-        assert!(matches!(also_slow, AtCutoff::Pending(_)));
-        assert!(Instant::now() >= deadline);
-        assert!(Instant::now() < deadline + FOREGROUND_BUDGET);
+        started_rx.await.unwrap(); // The current-thread worker finishes in that poll.
+        assert!(matches!(at_boundary(quick, true), AtBoundary::Finished(Some(7))));
+        let AtBoundary::Pending(mut slow) = at_boundary(slow, true) else {
+            panic!("the cutoff must not wait for a blocked lookup");
+        };
+        assert_eq!(Instant::now(), start);
         finish_first.send(()).unwrap();
-        finish_second.send(()).unwrap();
-        let AtCutoff::Pending(mut slow) = slow else { unreachable!() };
-        let AtCutoff::Pending(mut also_slow) = also_slow else { unreachable!() };
-        assert_eq!(slow.task.take().unwrap().await.unwrap().output, Some(11));
-        assert_eq!(also_slow.task.take().unwrap().await.unwrap().output, Some(17));
+        assert_eq!(slow.task.take().unwrap().await.unwrap(), Some(11));
     }
 
     #[tokio::test(start_paused = true)]
@@ -285,11 +260,11 @@ mod tests {
         let start = Instant::now();
         let (_finish, wait) = oneshot::channel::<()>();
         let lookup = spawn_lookup(start + LOOKUP_LIFETIME, async move { wait.await.ok() });
-        let AtCutoff::Pending(mut lookup) = cutoff(lookup, start + FOREGROUND_BUDGET).await else {
-            panic!("the lookup was intentionally blocked past the foreground budget");
+        let AtBoundary::Pending(mut lookup) = at_boundary(lookup, true) else {
+            panic!("the lookup is intentionally blocked at the boundary");
         };
         advance(LOOKUP_LIFETIME).await;
-        assert_eq!(lookup.task.take().unwrap().await.unwrap().output, None);
+        assert_eq!(lookup.task.take().unwrap().await.unwrap(), None);
     }
 
     #[tokio::test]

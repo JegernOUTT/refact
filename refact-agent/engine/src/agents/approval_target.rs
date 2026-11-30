@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
 use crate::at_commands::at_commands::AtCommandsContext;
-use crate::chat::types::SessionState;
+use crate::chat::types::{ChatSession, SessionState};
 use refact_work_core::PendingApproval;
 
 pub(crate) struct ApprovalTarget {
@@ -12,7 +12,7 @@ pub(crate) struct ApprovalTarget {
     pub parent_id: String,
     pub generation: u64,
     pub title: String,
-    board: bool,
+    board_owner: Option<Weak<Mutex<ChatSession>>>,
 }
 
 impl ApprovalTarget {
@@ -50,21 +50,18 @@ impl ApprovalTarget {
             parent_id: agent.parent_chat_id,
             generation: agent.run_generation,
             title: agent.title,
-            board: false,
+            board_owner: None,
         })
     }
 
     async fn resolve_board(app: &AppState, chat_id: &str) -> Result<Self, String> {
-        let session = app
+        let child_owner = app
             .chat
             .sessions
-            .read()
-            .await
-            .get(chat_id)
-            .cloned()
+            .committed_session(chat_id)
             .ok_or("board child session unavailable")?;
         let (meta, source, title) = {
-            let session = session.lock().await;
+            let session = child_owner.lock().await;
             if session.closed
                 || matches!(
                     session.runtime.state,
@@ -91,16 +88,13 @@ impl ApprovalTarget {
             .planner_chat_id
             .as_deref()
             .ok_or("board planner unavailable")?;
-        let parent = app
+        let parent_owner = app
             .chat
             .sessions
-            .read()
-            .await
-            .get(parent_id)
-            .cloned()
+            .committed_session(parent_id)
             .ok_or("board planner unavailable")?;
         let parent_source = {
-            let parent = parent.lock().await;
+            let parent = parent_owner.lock().await;
             if parent.closed
                 || !parent.thread.task_meta.as_ref().is_some_and(|parent| {
                     parent.role == "planner" && parent.task_id == meta.task_id
@@ -156,13 +150,18 @@ impl ApprovalTarget {
         if execution.is_cancelled() || execution.state() == super::execution::ExecutionState::Gone {
             return Err("board execution ownership expired".into());
         }
+        if !app.chat.sessions.is_committed_owner(chat_id, &child_owner)
+            || !app.chat.sessions.is_committed_owner(parent_id, &parent_owner)
+        {
+            return Err("board approval session ownership changed".into());
+        }
         Ok(Self {
             work_id: format!("board:{chat_id}"),
             chat_id: chat_id.into(),
             parent_id: parent_id.into(),
             generation: execution.admission_generation(),
             title,
-            board: true,
+            board_owner: Some(Arc::downgrade(&child_owner)),
         })
     }
 
@@ -177,16 +176,19 @@ impl ApprovalTarget {
     }
 
     pub async fn set_waiting(&self, app: &AppState, waiting: bool) -> Result<(), String> {
-        if self.board {
-            let session = app
+        if let Some(expected_owner) = &self.board_owner {
+            let owner = expected_owner.upgrade().ok_or("board child session unavailable")?;
+            let mut session = owner.lock().await;
+            let _pin = app
                 .chat
                 .sessions
-                .read()
-                .await
-                .get(&self.chat_id)
-                .cloned()
-                .ok_or("board child session unavailable")?;
-            session.lock().await.set_runtime_state(
+                .owner_guard(&self.chat_id)
+                .filter(|pin| pin.is_owner(&owner))
+                .ok_or("board approval session ownership changed")?;
+            if session.closed {
+                return Err("board child is no longer running".into());
+            }
+            session.set_runtime_state(
                 if waiting {
                     SessionState::WaitingUserInput
                 } else {

@@ -150,7 +150,16 @@ struct RegistryPublicationPause {
 }
 
 #[cfg(test)]
+impl RegistryPublicationPause {
+    fn wait(&self) {
+        self.entered.lock().unwrap().take().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+}
+
+#[cfg(test)]
 tokio::task_local! {
+    static REGISTRY_PREPARATION_PAUSE: Arc<RegistryPublicationPause>;
     static REGISTRY_PUBLICATION_PAUSE: Arc<RegistryPublicationPause>;
 }
 
@@ -3558,34 +3567,51 @@ impl WorktreeService {
         let guard = guard.clone();
         let generation = registry_generation(&self.cache_dir);
         #[cfg(test)]
-        let pause = REGISTRY_PUBLICATION_PAUSE.try_with(Arc::clone).ok();
+        let preparation_pause = REGISTRY_PREPARATION_PAUSE.try_with(Arc::clone).ok();
+        #[cfg(test)]
+        let publication_pause = REGISTRY_PUBLICATION_PAUSE.try_with(Arc::clone).ok();
         let published = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let _publication = generation.publication.blocking_write();
-            let _invalidation = RegistryPublicationInvalidation(&generation);
-            #[cfg(test)]
-            if let Some(pause) = pause {
-                pause.entered.lock().unwrap().take().unwrap().send(()).unwrap();
-                pause.release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-            }
             use std::io::Write;
-            let dir = path.parent().ok_or("Registry directory missing")?;
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let content = serde_json::to_vec_pretty(&registry).map_err(|e| e.to_string())?;
-            let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-            temporary.write_all(&content).map_err(|e| e.to_string())?;
-            temporary.as_file().sync_all().map_err(|e| e.to_string())?;
-            if path.exists() {
-                let mut backup = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-                let mut previous = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-                std::io::copy(&mut previous, backup.as_file_mut()).map_err(|e| e.to_string())?;
-                backup.as_file().sync_all().map_err(|e| e.to_string())?;
-                backup.persist(path.with_extension("json.bak")).map_err(|e| e.to_string())?;
+            let prepared = (|| -> Result<_, String> {
+                let dir = path.parent().ok_or("Registry directory missing")?;
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                let content = serde_json::to_vec_pretty(&registry).map_err(|e| e.to_string())?;
+                let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+                temporary.write_all(&content).map_err(|e| e.to_string())?;
+                temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+                let backup = if path.exists() {
+                    let mut backup = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+                    let mut previous = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut previous, backup.as_file_mut()).map_err(|e| e.to_string())?;
+                    backup.as_file().sync_all().map_err(|e| e.to_string())?;
+                    Some(backup)
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                if let Some(pause) = preparation_pause {
+                    pause.wait();
+                }
+                Ok((dir, temporary, backup))
+            })();
+            {
+                let _publication = generation.publication.blocking_write();
+                // Preserve invalidation on errors, including preparation failures.
+                let _invalidation = RegistryPublicationInvalidation(&generation);
+                let (_dir, temporary, backup) = prepared?;
+                if let Some(backup) = backup {
+                    backup.persist(path.with_extension("json.bak")).map_err(|e| e.to_string())?;
+                }
+                #[cfg(test)]
+                if let Some(pause) = publication_pause {
+                    pause.wait();
+                }
+                temporary.persist(&path).map_err(|e| format!("Failed to publish registry without removing previous index: {e}"))?;
+                #[cfg(unix)]
+                std::fs::File::open(_dir).and_then(|directory| directory.sync_all())
+                    .map_err(|e| format!("Registry published but directory durability unknown; inspect before retrying: {e}"))?;
             }
-            temporary.persist(&path).map_err(|e| format!("Failed to publish registry without removing previous index: {e}"))?;
-            #[cfg(unix)]
-            std::fs::File::open(dir).and_then(|directory| directory.sync_all())
-                .map_err(|e| format!("Registry published but directory durability unknown; inspect before retrying: {e}"))?;
             Ok(())
         }).await;
         published.map_err(|e| format!("Registry publication task failed: {e}"))?
@@ -4612,6 +4638,46 @@ mod worktree_registry_tests {
     }
 
     #[tokio::test]
+    async fn committed_registry_revision_remains_readable_during_preparation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let service = WorktreeService::new(temp.path().join("cache"), source).unwrap();
+        let registry = service.load_registry().await.unwrap();
+        service.compare_and_save_registry(&registry, &registry).await.unwrap();
+        let index = service.registry_path();
+        let published_bytes = std::fs::read(&index).unwrap();
+        // Keep the same registry value but distinguish the committed bytes from the staged file.
+        let mut committed = published_bytes.clone();
+        committed.push(b'\n');
+        std::fs::write(&index, &committed).unwrap();
+        assert!(!index.with_extension("json.bak").exists());
+        let before = registry_revision(&service.cache_dir);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let pause = Arc::new(RegistryPublicationPause {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        });
+        let publisher = service.clone();
+        let publication = tokio::spawn(REGISTRY_PREPARATION_PAUSE.scope(pause, async move {
+            publisher.compare_and_save_registry(&registry, &registry).await
+        }));
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.try_read_current().is_some());
+        assert_eq!(std::fs::read(&index).unwrap(), committed);
+        assert!(!index.with_extension("json.bak").exists());
+        release_tx.send(()).unwrap();
+        publication.await.unwrap().unwrap();
+        assert!(before.try_read_current().is_none());
+        assert_eq!(std::fs::read(&index).unwrap(), published_bytes);
+        assert_eq!(std::fs::read(index.with_extension("json.bak")).unwrap(), committed);
+    }
+
+    #[tokio::test]
     async fn canceled_registry_publication_still_invalidates_retained_revision() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -4638,6 +4704,7 @@ mod worktree_registry_tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(!service.registry_path().exists(), "publisher has not renamed the index");
         publication.abort();
         assert!(publication.await.unwrap_err().is_cancelled());
         assert_eq!(before, registry_revision(&service.cache_dir));

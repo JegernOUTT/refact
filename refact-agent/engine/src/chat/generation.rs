@@ -32,7 +32,7 @@ use crate::knowledge::enrichment::{
     enrichment_identity_from_context, knowledge_query_fingerprint, lookup_knowledge_context,
     KnowledgeEnrichmentInput,
 };
-use super::instant_enrichment::{self, AtCutoff, InstantEnrichmentResult, InstantEnrichmentTicket};
+use super::instant_enrichment::{self, AtBoundary, InstantEnrichmentResult, InstantEnrichmentTicket, Lookup};
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 
 use super::goal_monitor::handle_goal_turn_end;
@@ -672,16 +672,22 @@ fn enrichment_insertion_index(
 // Construct checkpoint futures inside their own poll frame. In debug builds,
 // each inline await otherwise reserves large construction temporaries in the
 // caller, even while a different branch (such as generation) is being polled.
-pub fn prepare_session_preamble_and_knowledge(
+pub(crate) fn prepare_session_preamble_and_knowledge(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
-) -> futures::future::BoxFuture<'static, ()> {
+) -> futures::future::BoxFuture<'static, Option<AutomaticEnrichment>> {
     Box::pin(async move {
-        let turn_id = active_progress_turn(&*session_arc.lock().await);
+        let (turn_id, suppressed) = {
+            let mut session = session_arc.lock().await;
+            // Consume only the one-shot flag before any held/cancelled preparation
+            // can return. Capture lookup inputs after the preamble edits history.
+            let suppressed = std::mem::take(&mut session.suppress_auto_enrichment_for_next_turn);
+            (active_progress_turn(&session), suppressed)
+        };
         let Ok(_operation) =
             super::session_runtime::begin_board_operation(&app, &session_arc).await
         else {
-            return;
+            return None;
         };
         session_arc
             .lock()
@@ -698,14 +704,16 @@ pub fn prepare_session_preamble_and_knowledge(
             preamble.await;
         }
         super::request_timing::mark(super::request_timing::Stage::EnrichmentStart);
-        prepare_automatic_enrichment(&app, &session_arc, turn_id).await;
+        let enrichment = prepare_automatic_enrichment(&app, &session_arc, turn_id, suppressed).await;
         super::request_timing::mark(super::request_timing::Stage::EnrichmentEnd);
         preamble_span.finish(PerfOutcome::Success, None, None, None, None);
-        session_arc
-            .lock()
-            .await
-            .live_diagnostics
-            .phase("request_preparing", Instant::now());
+        if enrichment.is_some() {
+            // Warm generation can otherwise reach its delivery boundary in this
+            // same poll, before a current-thread runtime runs either lookup. Give
+            // those workers one scheduling opportunity, not a completion wait.
+            tokio::task::yield_now().await;
+        }
+        enrichment
     })
 }
 
@@ -930,6 +938,7 @@ type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
 tokio::task_local! {
     static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
+    static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
 }
 
 pub(crate) async fn refresh_code_mode_status(
@@ -1128,51 +1137,60 @@ fn insert_knowledge_context(session: &mut ChatSession, (turn, message): Knowledg
     }
 }
 
+pub(crate) struct AutomaticEnrichment {
+    ticket: InstantEnrichmentTicket,
+    expires: tokio::time::Instant,
+    knowledge: Option<Lookup<KnowledgeLookup>>,
+    work: Option<Lookup<WorkContextLookup>>,
+}
+
 async fn prepare_automatic_enrichment(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     turn_id: Option<u32>,
-) {
+    suppressed: bool,
+) -> Option<AutomaticEnrichment> {
     #[cfg(test)]
     if let Ok((entered, release)) = KNOWLEDGE_PREPARATION_GATE.try_with(Clone::clone) {
         entered.notify_one();
         release.notified().await;
     }
-    let started = tokio::time::Instant::now();
-    let deadline = started + instant_enrichment::FOREGROUND_BUDGET;
-    let expires = started + instant_enrichment::LOOKUP_LIFETIME;
     let settings = crate::file_activity::settings();
     let snapshot = perf_diagnostics::span(PerfComponent::EnrichmentSessionSnapshot, None, None);
-    let (ticket, chat_id, knowledge, work) = {
-        let Ok(mut session) = tokio::time::timeout_at(deadline, session_arc.lock()).await else {
-            return;
-        };
-        if !is_agentic_mode_id(&session.thread.mode) {
-            session.suppress_auto_enrichment_for_next_turn = false;
-            return;
-        }
-        let suppressed = std::mem::take(&mut session.suppress_auto_enrichment_for_next_turn);
-        let Some(ticket) = InstantEnrichmentTicket::capture(app, &session) else {
-            return;
-        };
-        let knowledge = (!suppressed)
-            .then(|| capture_knowledge_input(&session))
-            .flatten();
-        let work = (settings.enabled && settings.auto_inject_enabled)
-            .then(|| WorkContextInput::capture(&mut session))
-            .flatten();
-        if knowledge.is_some() || work.is_some() {
-            session
-                .live_diagnostics
-                .phase("automatic_enrichment", Instant::now());
-        }
-        (ticket, session.chat_id.clone(), knowledge, work)
+    let inputs = {
+        let mut session = session_arc.lock().await;
+        let inputs = (|| {
+            if !is_agentic_mode_id(&session.thread.mode) {
+                return None;
+            }
+            let ticket = InstantEnrichmentTicket::capture(app, &session)?;
+            let knowledge = (!suppressed).then(|| capture_knowledge_input(&session)).flatten();
+            let work = (settings.enabled && settings.auto_inject_enabled)
+                .then(|| WorkContextInput::capture(&mut session)).flatten();
+            if knowledge.is_some() || work.is_some() {
+                session.live_diagnostics.phase("automatic_enrichment", Instant::now());
+                if let Some(id) = turn_id {
+                    session.advance_turn_progress(id, TurnProgressStage::AutomaticEnrichment);
+                }
+            }
+            Some((ticket, session.chat_id.clone(), knowledge, work))
+        })();
+        session.live_diagnostics.phase("request_preparing", Instant::now());
+        inputs
     };
     snapshot.finish(PerfOutcome::Success, None, None, None, None);
+    let (ticket, chat_id, knowledge, work) = inputs?;
 
+    let expires = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
     let knowledge = knowledge.and_then(|(turn, input)| {
         #[cfg(test)]
         let _ = KNOWLEDGE_LOOKUP_STARTED.try_with(|started| started.fetch_add(1, Ordering::Relaxed));
+        #[cfg(test)]
+        if let Some(result) = KNOWLEDGE_LOOKUP_RESULT.try_with(|result| result.borrow_mut().take()).ok().flatten() {
+            return instant_enrichment::spawn_lookup(expires, async move {
+                result.await.map(|message| (turn, message))
+            });
+        }
         let app = app.clone();
         let chat_id = chat_id.clone();
         instant_enrichment::spawn_lookup(expires, async move {
@@ -1196,70 +1214,89 @@ async fn prepare_automatic_enrichment(
             result
         })
     });
-    if let Some(id) = turn_id.filter(|_| knowledge.is_some() || work.is_some()) {
-        if let Ok(mut session) = tokio::time::timeout_at(deadline, session_arc.lock()).await {
-            if tokio::time::Instant::now() < deadline && ticket.is_current(app, &session) {
-                session.advance_turn_progress(id, TurnProgressStage::AutomaticEnrichment);
+    (knowledge.is_some() || work.is_some()).then_some(AutomaticEnrichment {
+        ticket,
+        expires,
+        knowledge,
+        work,
+    })
+}
+
+impl AutomaticEnrichment {
+    fn publish_at_boundary(
+        self,
+        app: &AppState,
+        session_arc: &Arc<AMutex<ChatSession>>,
+        session: &mut ChatSession,
+    ) {
+        let Self { ticket, expires, knowledge, work } = self;
+        if tokio::time::Instant::now() >= expires || !ticket.is_current(app, session) {
+            return;
+        }
+
+        use refact_core::chat_types::{PendingDelivery, PushMode};
+        let append = PendingDelivery::new(Vec::new(), PushMode::Append, "chat.enrichment", false);
+        let can_append = session.delivery_envelope_boundary_open(&append)
+            && !(session.wait_delivery_boundary && !session.pending_deliveries.is_empty());
+        // Both lookups share the same frontier. Knowledge may change the trajectory
+        // version as it appends; the work result still compares to the original one.
+        let version = session.trajectory_version;
+        match instant_enrichment::at_boundary(knowledge, can_append) {
+            AtBoundary::Finished(Some(knowledge)) => insert_knowledge_context(session, knowledge),
+            AtBoundary::Finished(None) => {}
+            AtBoundary::Pending(job) => {
+                drop(instant_enrichment::deliver_late(
+                    app.clone(), session_arc, ticket.clone(), job, expires,
+                    |_| Some(InstantEnrichmentResult::Knowledge),
+                ));
+            }
+        }
+        match instant_enrichment::at_boundary(work, can_append) {
+            AtBoundary::Finished(Some(work)) => {
+                let span = perf_diagnostics::span(PerfComponent::WorkContextPublish, None, None);
+                work.insert(session, version);
+                span.finish(PerfOutcome::Success, None, None, None, None);
+            }
+            AtBoundary::Finished(None) => {}
+            AtBoundary::Pending(job) => {
+                drop(instant_enrichment::deliver_late(
+                    app.clone(), session_arc, ticket, job, expires,
+                    |result| result.message.map(|_| InstantEnrichmentResult::ProjectWork),
+                ));
             }
         }
     }
-    let (knowledge, work) = tokio::join!(
-        instant_enrichment::cutoff(knowledge, deadline),
-        instant_enrichment::cutoff(work, deadline),
-    );
-    let (knowledge, late_knowledge) = match knowledge {
-        AtCutoff::Finished(result) => (result, None),
-        AtCutoff::Pending(job) => (None, Some(job)),
-    };
-    let (work, late_work) = match work {
-        AtCutoff::Finished(result) => (result, None),
-        AtCutoff::Pending(job) => (None, Some(job)),
-    };
-    if knowledge.is_some() || work.is_some() {
-        let session = match session_arc.try_lock() {
-            Ok(session) => Some(session),
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                tokio::time::timeout_at(deadline, session_arc.lock())
-                    .await
-                    .ok()
-            }
-            Err(_) => None,
-        };
-        if let Some(mut session) = session {
-            if ticket.is_current(app, &session) {
-                let version = session.trajectory_version;
-                if let Some(knowledge) = knowledge {
-                    insert_knowledge_context(&mut session, knowledge);
-                }
-                if let Some(work) = work {
-                    let span =
-                        perf_diagnostics::span(PerfComponent::WorkContextPublish, None, None);
-                    work.insert(&mut session, version);
-                    span.finish(PerfOutcome::Success, None, None, None, None);
-                }
+}
+
+async fn drain_generation_deliveries(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    turn_id: Option<u32>,
+    enrichment: Option<AutomaticEnrichment>,
+) -> bool {
+    {
+        let mut session = session_arc.lock().await;
+        if let Err(error) = refact_core::active_context::active_context(&session.messages) {
+            let error = format!(
+                "Invalid active context: {error}. Explicit rebuild required before generation"
+            );
+            session.append_error_message_deduped(&error);
+            session.set_runtime_state(SessionState::Error, Some(error));
+            return false;
+        }
+        if let Some(turn_id) = turn_id {
+            if !session.abort_flag.load(Ordering::Acquire) {
+                session.advance_turn_progress(turn_id, TurnProgressStage::Preparing);
             }
         }
+        if let Some(enrichment) = enrichment {
+            // Match the existing ordering: automatic enrichment first, then the
+            // existing append drain, review context, and proactive compaction.
+            enrichment.publish_at_boundary(app, session_arc, &mut session);
+        }
     }
-    if let Some(job) = late_knowledge {
-        drop(instant_enrichment::deliver_late(
-            app.clone(),
-            session_arc,
-            ticket.clone(),
-            job,
-            expires,
-            |_| Some(InstantEnrichmentResult::Knowledge),
-        ));
-    }
-    if let Some(job) = late_work {
-        drop(instant_enrichment::deliver_late(
-            app.clone(),
-            session_arc,
-            ticket,
-            job,
-            expires,
-            |result| result.message.map(|_| InstantEnrichmentResult::ProjectWork),
-        ));
-    }
+    crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
+    true
 }
 
 #[cfg(test)]
@@ -1896,6 +1933,7 @@ async fn start_generation_iteration(
     gcx: &Arc<crate::global_context::GlobalContext>,
     turn_id: Option<u32>,
     admitted_send: bool,
+    enrichment: Option<AutomaticEnrichment>,
 ) -> GenerationAttemptStart {
     {
         let mut session = session_arc.lock().await;
@@ -1943,26 +1981,11 @@ async fn start_generation_iteration(
         }
         Ok(false) => {}
     }
-    {
-        let mut session = session_arc.lock().await;
-        if let Err(error) = refact_core::active_context::active_context(&session.messages) {
-            let error = format!(
-                "Invalid active context: {error}. Explicit rebuild required before generation"
-            );
-            session.append_error_message_deduped(&error);
-            session.set_runtime_state(SessionState::Error, Some(error));
-            return GenerationAttemptStart::Stop;
-        }
-    }
-    if let Some(turn_id) = turn_id {
-        let mut session = session_arc.lock().await;
-        if !session.abort_flag.load(Ordering::Acquire) {
-            session.advance_turn_progress(turn_id, TurnProgressStage::Preparing);
-        }
-    }
     // `append` deliveries land here: before the next LLM request, with
     // the previous assistant/tool window closed.
-    crate::chat::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
+    if !drain_generation_deliveries(app, session_arc, turn_id, enrichment).await {
+        return GenerationAttemptStart::Stop;
+    }
 
     let (mut thread, chat_id) = {
         let session = session_arc.lock().await;
@@ -2668,10 +2691,19 @@ pub fn start_generation(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    start_generation_with_enrichment(app, session_arc, None)
+}
+
+pub(crate) fn start_generation_with_enrichment(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    enrichment: Option<AutomaticEnrichment>,
+) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
-        let run = start_generation_inner(app, session_arc, admitted_send);
-        if admitted_send {
+        let use_committed_caps = admitted_send || app.gcx.published_chat_caps.load().is_some();
+        let run = start_generation_inner(app, session_arc, admitted_send, enrichment);
+        if use_committed_caps {
             instant_settings::with_cache_only_caps(run).await;
         } else {
             run.await;
@@ -2683,6 +2715,7 @@ fn start_generation_inner(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     admitted_send: bool,
+    mut enrichment: Option<AutomaticEnrichment>,
 ) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         let gcx = app.gcx.clone();
@@ -2854,7 +2887,9 @@ fn start_generation_inner(
                 &session_arc,
                 instant_settings::with_provider_scope(
                     scope,
-                    start_generation_iteration(&app, &session_arc, &gcx, turn_id, admitted_send),
+                    start_generation_iteration(
+                        &app, &session_arc, &gcx, turn_id, admitted_send, enrichment.take(),
+                    ),
                 ),
             )
             .await
@@ -3248,7 +3283,7 @@ async fn run_llm_generation_with_progress(
         super::stream_core::PublishedProvider::new(&model_rec.base.id, &authorities)
     });
     if let Some(provider) = &published_provider {
-        provider.verify(&*app.model.providers.read().await)?;
+        provider.verify_published(&gcx.provider_dispatch_authority)?;
     }
     let settings_current = |session: &ChatSession| {
         if scope.is_some() {
@@ -3555,13 +3590,18 @@ async fn run_llm_generation_with_progress(
     .await
 }
 
-async fn generation_metering_usd(
+fn generation_metering_usd(
     app: &AppState,
-    model_id: &str,
+    model: &crate::caps::ChatModelRecord,
     usage: &ChatUsage,
 ) -> Option<MeteringUsd> {
-    let pricing = crate::providers::pricing::lookup_model_pricing(&app.gcx, model_id).await?;
-    crate::providers::pricing::compute_cost(usage, &pricing)
+    use crate::providers::pricing::{compute_cost, standard_model_pricing_from_caps};
+    let published = app.gcx.published_chat_caps.load_full()?;
+    if let Some(pricing) = published.custom_pricing.get(&model.base.id) {
+        return compute_cost(usage, pricing);
+    }
+    let pricing = standard_model_pricing_from_caps(&published.caps.model_caps, &model.base.id)?;
+    compute_cost(usage, &pricing)
 }
 
 pub enum GenerationResult {
@@ -4009,12 +4049,10 @@ async fn run_stream_attempt(
     let _ = emitter_task.await;
     let stream_has_usage = matches!(&stream_outcome, Ok(LlmStreamOutcome::Choices(choices)) if choices.iter().any(|choice| choice.usage.is_some()))
         || session_arc.lock().await.draft_usage.is_some();
-    let cloud_input_usage = crate::chat::cloud_token_count::finish_input_token_count(
+    let cloud_input_usage = crate::chat::cloud_token_count::take_ready_input_token_count(
         cloud_input_usage_task,
         stream_has_usage,
-        abort_token.clone(),
-    )
-    .await;
+    );
 
     let cloud_input_usage =
         cloud_input_usage.filter(|_| !scoped_count || count_handoff.is_current());
@@ -4174,15 +4212,10 @@ async fn complete_stream_generation(
     needs_manual_length_stop: bool,
     draft_id: Option<&str>,
 ) -> bool {
-    let (model_id, usage_for_pricing) = {
-        let session = session_arc.lock().await;
-        (model_rec.base.id.clone(), session.draft_usage.clone())
-    };
-    let metering_usd = if let Some(ref usage) = usage_for_pricing {
-        generation_metering_usd(app, &model_id, usage).await
-    } else {
-        None
-    };
+    let usage_for_pricing = session_arc.lock().await.draft_usage.clone();
+    let metering_usd = usage_for_pricing
+        .as_ref()
+        .and_then(|usage| generation_metering_usd(app, model_rec, usage));
 
     {
         let mut success_event = pending_success_event;
@@ -5256,7 +5289,7 @@ mod tests {
                 session.add_message(ChatMessage::new("user".into(), "hello again".into()));
                 session.thread.previous_response_id = Some("kept-provider-response".into());
             }
-            match start_generation_iteration(app, &session, &gcx, None, false).await {
+            match start_generation_iteration(app, &session, &gcx, None, false, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5284,7 +5317,7 @@ mod tests {
                     drop(live);
 
                     assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false).await,
+                        start_generation_iteration(app, &session, &gcx, None, false, None).await,
                         GenerationAttemptStart::Generated {
                             result: Ok(GenerationResult::PausedForUserDecision), ..
                         }
@@ -5309,7 +5342,7 @@ mod tests {
                             None,
                         ), Some(true));
                     }
-                    match start_generation_iteration(app, &session, &gcx, None, false).await {
+                    match start_generation_iteration(app, &session, &gcx, None, false, None).await {
                         GenerationAttemptStart::Generated {
                             result: Ok(GenerationResult::Completed), ..
                         } => {}
@@ -5327,7 +5360,7 @@ mod tests {
                         assert_ne!(live.thread.sent_provider_history, checkpoint);
                     }
                     assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false).await,
+                        start_generation_iteration(app, &session, &gcx, None, false, None).await,
                         GenerationAttemptStart::Generated {
                             result: Ok(GenerationResult::Completed), ..
                         }
@@ -5546,7 +5579,7 @@ mod tests {
                 live.add_message(ChatMessage::new("user".into(), "second user input".into()));
             }
 
-            match start_generation_iteration(&app, &session, &gcx, None, false).await {
+            match start_generation_iteration(&app, &session, &gcx, None, false, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5846,7 +5879,7 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx, None, false).await {
+                match start_generation_iteration(&app, &session, &app.gcx, None, false, None).await {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
@@ -7358,6 +7391,142 @@ mod tests {
         assert!(!tail_needs_assistant(&messages));
     }
 
+    async fn automatic_enrichment_fixture(warm: bool) -> (AppState, Arc<AMutex<ChatSession>>) {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
+        let mut live = ChatSession::new(Uuid::new_v4().to_string());
+        live.thread.mode = "agent".into();
+        live.thread.model = instant_settings::install_test_send_caps(&app).await;
+        live.thread.auto_enrichment_enabled = Some(true);
+        live.thread.include_project_info = false;
+        if warm {
+            live.add_message(ChatMessage::new("system".into(), "Existing preamble".into()));
+        }
+        live.add_message(make_user_msg("Find related workspace knowledge"));
+        (app, Arc::new(AMutex::new(live)))
+    }
+
+    fn automatic_enrichment_card() -> ChatMessage {
+        let mut message = ChatMessage::new("context_file".into(), "Private fixture card".into());
+        message.tool_call_id = "knowledge_enrichment".into();
+        message.extra.insert(
+            "knowledge_enrichment".into(),
+            json!({"identity": "test-enrichment-card"}),
+        );
+        message
+    }
+
+    async fn prepare_with_knowledge_result(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        result: impl std::future::Future<Output = Option<ChatMessage>> + Send + 'static,
+    ) -> Option<AutomaticEnrichment> {
+        KNOWLEDGE_LOOKUP_RESULT.scope(
+            std::cell::RefCell::new(Some(Box::pin(result))),
+            prepare_session_preamble_and_knowledge(app.clone(), session.clone()),
+        ).await
+    }
+
+    async fn assert_ready_automatic_enrichment(warm: bool) {
+        let (app, session) = automatic_enrichment_fixture(warm).await;
+        let (before, prompt_id) = {
+            let live = session.lock().await;
+            (live.trajectory_version, live.messages.last().unwrap().message_id.clone())
+        };
+        let enrichment = prepare_with_knowledge_result(&app, &session, async {
+            Some(automatic_enrichment_card())
+        }).await.expect("the prompt is eligible for knowledge");
+        {
+            let live = session.lock().await;
+            assert_eq!(live.messages[0].role, "system");
+            assert_eq!(live.messages.last().unwrap().message_id, prompt_id);
+            if !warm {
+                assert_ne!(live.trajectory_version, before, "the cold preamble changed the frontier");
+            }
+            assert!(!live.has_enrichment_identity("test-enrichment-card"));
+        }
+
+        // No test yield or join here: foreground preparation must give the worker
+        // an opportunity before the exact delivery boundary used by generation.
+        assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+        let live = session.lock().await;
+        let active = refact_core::active_context::active_context(&live.messages).unwrap().messages;
+        let prompt_index = active.iter().position(|message| message.message_id == prompt_id).unwrap();
+        assert_eq!(
+            enrichment_identity_from_context(&active[prompt_index + 1]).as_deref(),
+            Some("test-enrichment-card"),
+        );
+        assert!(live.has_enrichment_identity("test-enrichment-card"));
+        assert!(live.pending_deliveries.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn warm_automatic_enrichment_ready_at_generation_boundary() {
+        assert_ready_automatic_enrichment(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_automatic_enrichment_ready_at_generation_boundary() {
+        assert_ready_automatic_enrichment(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_automatic_enrichment_is_ui_only_and_suppression_is_one_shot() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        session.lock().await.suppress_auto_enrichment_for_next_turn = true;
+        let lookup_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let suppressed = KNOWLEDGE_LOOKUP_STARTED.scope(lookup_started.clone(),
+            prepare_with_knowledge_result(&app, &session, async { Some(automatic_enrichment_card()) }),
+        ).await;
+        assert_eq!(lookup_started.load(Ordering::Relaxed), 0);
+        assert!(!session.lock().await.suppress_auto_enrichment_for_next_turn);
+        // The next prompt is eligible even if the suppressed turn never generates.
+        drop(suppressed);
+        session.lock().await.add_message(make_user_msg("Next prompt can enrich"));
+        let (finish, pending) = tokio::sync::oneshot::channel();
+        let enrichment = prepare_with_knowledge_result(&app, &session, async move {
+            pending.await.ok()
+        }).await.expect("one-shot suppression does not affect the next prompt");
+        {
+            let mut live = session.lock().await;
+            live.turn_depth = 1;
+        }
+        tokio::select! {
+            biased;
+            drained = drain_generation_deliveries(&app, &session, None, Some(enrichment)) => {
+                assert!(drained);
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                panic!("generation waited for a blocked lookup");
+            }
+        }
+        {
+            let live = session.lock().await;
+            assert_eq!(live.messages.last().unwrap().role, "user");
+            assert!(live.pending_deliveries.is_empty());
+        }
+        finish.send(automatic_enrichment_card()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let mut live = session.lock().await;
+                live.turn_depth = 0;
+                live.drain_instant_enrichment(&app);
+                if live.messages.last().unwrap().content.content_text_only()
+                    == InstantEnrichmentResult::Knowledge.ui_summary()
+                {
+                    let summary = live.messages.last().unwrap();
+                    assert!(refact_chat_api::diagnostics::is_never_model_visible(summary));
+                    assert!(!live.has_enrichment_identity("test-enrichment-card"));
+                    assert!(live.pending_deliveries.is_empty());
+                    assert!(live.delivery_wake_sources.is_empty());
+                    break;
+                }
+                drop(live);
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("the blocked lookup eventually publishes a passive summary");
+    }
+
     #[tokio::test]
     async fn first_send_auto_enrichment_survives_versioned_disable_before_preparation() {
         use crate::chat::handlers::{handle_v1_chat_command, instant_settings};
@@ -7399,7 +7568,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         KNOWLEDGE_LOOKUP_STARTED.scope(started.clone(), async {
             let mut prepare = Box::pin(KNOWLEDGE_PREPARATION_GATE.scope(
-                (entered.clone(), release.clone()), prepare_automatic_enrichment(&app, &session, None),
+                (entered.clone(), release.clone()), prepare_automatic_enrichment(&app, &session, None, false),
             ));
             assert!(futures::poll!(prepare.as_mut()).is_pending());
             entered.notified().await;
@@ -7427,7 +7596,7 @@ mod tests {
             assert_eq!(started.load(Ordering::Relaxed), 1, "the first Send's lookup was suppressed");
 
             prepare_send("next-send").await;
-            prepare_automatic_enrichment(&app, &session, None).await;
+            prepare_automatic_enrichment(&app, &session, None, false).await;
             assert_eq!(started.load(Ordering::Relaxed), 1, "the later Send must not start another lookup");
         }).await;
     }
@@ -7463,7 +7632,7 @@ mod tests {
             locked.messages.push(make_tool_msg("work", "finished"));
         }
         assert!(matches!(
-            start_generation_iteration(&app, &session, &app.gcx, None, false).await,
+            start_generation_iteration(&app, &session, &app.gcx, None, false, None).await,
             GenerationAttemptStart::Stop
         ));
         let mut locked = session.lock().await;

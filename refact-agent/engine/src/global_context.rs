@@ -366,6 +366,13 @@ fn register_test_temp_dir(path: &std::path::Path) -> bool {
     true
 }
 
+pub(crate) struct PublishedChatCaps {
+    pub(crate) caps: Arc<CodeAssistantCaps>,
+    pub(crate) raw_project_root: Option<PathBuf>,
+    pub(crate) provider_revisions: Arc<HashMap<String, u64>>,
+    pub(crate) custom_pricing: HashMap<String, refact_core::provider_types::ModelPricing>,
+}
+
 pub struct GlobalContext {
     pub shutdown_flag: Arc<AtomicBool>,
     pub(crate) shutdown: CancellationToken,
@@ -396,6 +403,7 @@ pub struct GlobalContext {
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
     pub caps_state: Arc<ARwLock<CapsState>>,
+    pub(crate) published_chat_caps: arc_swap::ArcSwapOption<PublishedChatCaps>,
     pub caps_config_probe: Arc<StdMutex<Option<CapsConfigProbe>>>,
     pub tokenizer_state: Arc<StdRwLock<TokenizerState>>,
     pub(crate) tokenizer_prewarm: crate::tokens::TokenizerPrewarm,
@@ -433,6 +441,7 @@ pub struct GlobalContext {
     pub voice_service: SharedVoiceService,
     pub project_registry_cache: Arc<StdRwLock<RegistryCacheManager>>,
     pub providers: Arc<ARwLock<ProviderRegistry>>,
+    pub(crate) provider_dispatch_authority: refact_providers::ProviderDispatchAuthority,
     pub quota_cache: Arc<AMutex<ProviderQuotaCache>>,
     pub knowledge_index: Arc<AMutex<KnowledgeIndex>>,
     pub enrichment_cache: Arc<crate::knowledge::enrichment::EnrichmentCache>,
@@ -649,6 +658,65 @@ fn provider_caps_revisions(providers: &crate::providers::ProviderRegistry) -> Ar
     Arc::new(providers.iter().filter_map(|(id, _)| {
         providers.instance_caps_revision(id).map(|revision| (id.to_owned(), revision))
     }).collect())
+}
+
+fn published_custom_pricing(
+    caps: &CodeAssistantCaps,
+    providers: &ProviderRegistry,
+) -> HashMap<String, refact_core::provider_types::ModelPricing> {
+    caps.chat_models.values().filter_map(|record| {
+        let id = &record.base.id;
+        let (provider, model) = id.split_once('/')?;
+        let price = providers.get(provider)?.custom_model_pricing(model)?;
+        Some((id.clone(), price))
+    }).collect()
+}
+
+/// Publish configured models from local state before chat traffic can arrive.
+/// Do not populate CapsState: its first full rebuild must still run discovery.
+pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
+    let probe = caps_config_probe(gcx).await;
+    let (local_providers, authorities) = {
+        let providers = gcx.providers.read().await;
+        let revisions = providers.instance_revisions();
+        let local_providers = providers
+            .iter()
+            .filter_map(|(id, provider)| {
+                revisions.get(id).map(|revision| (*revision, provider.clone_box()))
+            })
+            .collect::<Vec<_>>();
+        (local_providers, provider_caps_revisions(&providers))
+    };
+    let defaults = refact_core::provider_types::ProviderDefaults::load(&gcx.config_dir)
+        .await
+        .unwrap_or_default();
+    let (mut caps, _) = match crate::caps::project_local_caps(
+        gcx.clone(), local_providers, None, defaults,
+    ).await {
+        Ok(caps) => caps,
+        Err(error) => {
+            tracing::warn!("Failed to publish startup local model capabilities: {error}");
+            return;
+        }
+    };
+    if caps_config_probe(gcx).await != probe {
+        return;
+    }
+    let providers = gcx.providers.read().await;
+    if providers.caps_revision() != probe.provider_revision {
+        return;
+    }
+    for record in caps.chat_models.values_mut() {
+        let provider_id = record.base.id.split('/').next().unwrap_or_default();
+        Arc::make_mut(record).base.provider_caps_revision = authorities.get(provider_id).copied();
+    }
+    gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+        custom_pricing: published_custom_pricing(&caps, &providers),
+        caps: Arc::new(caps),
+        raw_project_root: probe.project_root,
+        provider_revisions: authorities,
+    })));
+    gcx.tool_catalog_generations.advance_capabilities();
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -939,19 +1007,6 @@ fn stable_cached_caps(
     state.caps.clone()
 }
 
-pub(crate) async fn draft_model_discovery_pending(gcx: &Arc<GlobalContext>, model: &str) -> bool {
-    use refact_core::provider_types::ModelSource;
-    let Some((provider, _)) = model.split_once('/') else { return false; };
-    let can_discover = gcx.providers.read().await.get(provider).is_some_and(|provider| {
-        matches!(provider.model_source(), ModelSource::Api | ModelSource::Local)
-            && provider.build_runtime().is_ok_and(|runtime| runtime.enabled)
-    });
-    if !can_discover { return false; }
-    let probe = caps_config_probe(gcx).await;
-    let state = gcx.caps_state.read().await;
-    stable_cached_caps(gcx, &state, &probe).is_none()
-}
-
 pub(crate) fn refresh_restored_oauth_caps(gcx: Arc<GlobalContext>, provider_id: String) {
     tokio::spawn(async move {
         let generation = gcx.client_state_refresh.caps_generation();
@@ -1044,8 +1099,14 @@ async fn publish_caps_rebuild(
                         .remember_discovery(caps.clone(), revisions);
                     state.caps = Some(caps.clone());
                     state.provider_revisions = authorities;
-                    state.loaded_project_root = Some(probe.project_root);
+                    state.loaded_project_root = Some(probe.project_root.clone());
                     state.last_error.clear();
+                    gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+                        caps: caps.clone(),
+                        raw_project_root: probe.project_root,
+                        provider_revisions: state.provider_revisions.clone(),
+                        custom_pricing: published_custom_pricing(&caps, &providers),
+                    })));
                     gcx.tool_catalog_generations.advance_capabilities();
                     if let Some(metadata) = metadata {
                         gcx.client_state.publish(
@@ -1209,6 +1270,9 @@ pub async fn create_global_context(
         crate::attention::AttentionBudget::from_settings(agents.questions().clone())
             .unwrap_or_else(|error| panic!("failed to initialize attention budget: {error}")),
     );
+    let providers = load_providers_from_config(&config_dir, &http_client)
+        .await
+        .unwrap_or_default();
     let cx = GlobalContext {
         shutdown_flag: Arc::new(AtomicBool::new(false)),
         shutdown: CancellationToken::new(),
@@ -1250,6 +1314,7 @@ pub async fn create_global_context(
             models_dev_startup_refresh_attempted: false,
             loaded_project_root: None,
         })),
+        published_chat_caps: Default::default(),
         caps_config_probe: Arc::new(StdMutex::new(None)),
         tokenizer_prewarm: Default::default(),
         tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
@@ -1288,11 +1353,8 @@ pub async fn create_global_context(
         performance_telemetry: crate::chat::perf_diagnostics::process_telemetry(),
         voice_service: crate::voice::VoiceService::new(),
         project_registry_cache: Arc::new(StdRwLock::new(RegistryCacheManager::new())),
-        providers: Arc::new(ARwLock::new(
-            load_providers_from_config(&config_dir, &http_client)
-                .await
-                .unwrap_or_default(),
-        )),
+        provider_dispatch_authority: providers.dispatch_authority(),
+        providers: Arc::new(ARwLock::new(providers)),
         quota_cache: Arc::new(AMutex::new(ProviderQuotaCache::default())),
         knowledge_index: Arc::new(AMutex::new(KnowledgeIndex::empty())),
         enrichment_cache: Arc::new(crate::knowledge::enrichment::EnrichmentCache::default()),
@@ -1330,6 +1392,7 @@ pub async fn create_global_context(
         workspace_leases: Arc::new(StdMutex::new(Default::default())),
     };
     let gcx = Arc::new(cx);
+    publish_startup_local_chat_caps(&gcx).await;
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
     crate::ext::hooks_runner::start_prompt_hook_warming(&gcx);
     crate::tokens::start_selection_warming(&gcx);
@@ -1354,11 +1417,17 @@ pub mod tests {
         let probe = caps_config_probe(gcx).await;
         let providers = gcx.providers.read().await;
         let mut state = gcx.caps_state.write().await;
-        state.caps = Some(caps);
+        state.caps = Some(caps.clone());
         state.provider_revisions = provider_caps_revisions(&providers);
         state.loaded_project_root = Some(probe.project_root.clone());
         state.last_attempted_ts = loaded_at;
-        *gcx.caps_config_probe.lock().unwrap() = Some(probe);
+        *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
+        gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+            custom_pricing: published_custom_pricing(&caps, &providers),
+            caps,
+            raw_project_root: probe.project_root,
+            provider_revisions: state.provider_revisions.clone(),
+        })));
     }
 
     #[tokio::test]
@@ -1801,6 +1870,7 @@ pub mod tests {
         };
 
         let http_client = build_shared_http_client_builder(true).build().unwrap();
+        let providers = ProviderRegistry::default();
 
         let cx = GlobalContext {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -1839,6 +1909,7 @@ pub mod tests {
                 models_dev_startup_refresh_attempted: true,
                 loaded_project_root: None,
             })),
+            published_chat_caps: Default::default(),
             caps_config_probe: Arc::new(StdMutex::new(None)),
             tokenizer_prewarm: Default::default(),
             tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
@@ -1877,7 +1948,8 @@ pub mod tests {
             performance_telemetry: crate::chat::perf_diagnostics::process_telemetry(),
             voice_service: crate::voice::VoiceService::new(),
             project_registry_cache: Arc::new(StdRwLock::new(RegistryCacheManager::new())),
-            providers: Arc::new(ARwLock::new(ProviderRegistry::default())),
+            provider_dispatch_authority: providers.dispatch_authority(),
+            providers: Arc::new(ARwLock::new(providers)),
             quota_cache: Arc::new(AMutex::new(ProviderQuotaCache::default())),
             knowledge_index: Arc::new(AMutex::new(KnowledgeIndex::empty())),
             enrichment_cache: Arc::new(crate::knowledge::enrichment::EnrichmentCache::default()),

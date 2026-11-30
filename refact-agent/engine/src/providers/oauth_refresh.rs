@@ -194,13 +194,14 @@ impl RefreshReceipt {
     }
 
     pub(crate) async fn ensure_current(&self, gcx: &GlobalContext) -> Result<(), String> {
-        let registry = gcx.providers.read().await;
-        if registry.auth_epoch(&self.provider_id) != Some(self.auth_epoch)
-            || registry.instance_revisions().get(&self.provider_id) != Some(&self.instance_revision)
-            || registry.instance_caps_revision(&self.provider_id) != Some(self.structural_revision)
-            || !registry
-                .get(&self.provider_id)
-                .is_some_and(|p| p.base_provider_name() == self.base)
+        let authority = &gcx.provider_dispatch_authority;
+        if authority.is_closed() || self.expires_at <= chrono::Utc::now().timestamp_millis() {
+            return Err(self.unavailable());
+        }
+        let current = authority.snapshot().instance(&self.provider_id);
+        if current.auth_epoch != Some(self.auth_epoch)
+            || current.revision != Some(self.instance_revision)
+            || current.caps_revision != Some(self.structural_revision)
         {
             return Err(self.unavailable());
         }
@@ -228,21 +229,17 @@ pub(crate) async fn resolve_live_oauth_model(
     gcx: &GlobalContext,
     model: &BaseModelRecord,
 ) -> Result<Option<BaseModelRecord>, String> {
-    let receipt = resolve_oauth_model(gcx, model).await?;
+    let receipt = resolve_oauth_model(gcx, model)?;
     if let Some(receipt) = &receipt {
-        let empty = if matches!(receipt.base.as_str(), "openai_codex" | "xai_oauth") {
-            receipt.model.api_key.is_empty()
-        } else {
-            receipt.model.auth_token.is_empty()
-        };
-        if empty {
+        if !receipt.usable() {
             return Err(receipt.unavailable());
         }
+        receipt.ensure_current(gcx).await?;
     }
     Ok(receipt.map(|receipt| receipt.model))
 }
 
-async fn resolve_oauth_model(
+fn resolve_oauth_model(
     gcx: &GlobalContext,
     model: &BaseModelRecord,
 ) -> Result<Option<RefreshReceipt>, String> {
@@ -292,97 +289,60 @@ async fn resolve_oauth_model(
     }
 
     let missing = || format!("OAuth credentials for provider '{id}' changed or are unavailable");
-    let registry = gcx.providers.read().await;
-    let auth_epoch = model_oauth_auth_epoch(model).ok_or_else(missing)?;
-    if registry.auth_epoch(id) != Some(auth_epoch) {
+    let authority = &gcx.provider_dispatch_authority;
+    if authority.is_closed() {
         return Err(missing());
     }
-    let instance_revision = *registry.instance_revisions().get(id).ok_or_else(missing)?;
-    let structural_revision = registry.instance_caps_revision(id).ok_or_else(missing)?;
-    if model
-        .extra_headers
-        .get(OAUTH_CAPS_REVISION_HEADER)
-        .is_some_and(|pinned| pinned.parse::<u64>().ok() != Some(structural_revision))
+    let snapshot = authority.snapshot();
+    let current = snapshot.instance(id);
+    let auth_epoch = model_oauth_auth_epoch(model).ok_or_else(missing)?;
+    if current.auth_epoch != Some(auth_epoch) {
+        return Err(missing());
+    }
+    let instance_revision = current.revision.ok_or_else(missing)?;
+    let structural_revision = current.caps_revision.ok_or_else(missing)?;
+    if model.provider_caps_revision.is_some_and(|pinned| pinned != structural_revision)
+        || model
+            .extra_headers
+            .get(OAUTH_CAPS_REVISION_HEADER)
+            .is_some_and(|pinned| pinned.parse::<u64>().ok() != Some(structural_revision))
     {
         return Err(missing());
     }
-    let provider = registry
-        .get(id)
-        .filter(|provider| provider.base_provider_name() == base)
+    let credential = snapshot
+        .oauth_credential(id)
+        .filter(|credential| {
+            credential.base == base && credential.claude_console == console_transport.is_some()
+        })
         .ok_or_else(missing)?;
+    let token = credential.access_token.clone();
+    let expires_at = credential.expires_at;
+    drop(snapshot);
+
     let mut result = model.clone();
     result.extra_headers.insert(
         OAUTH_CAPS_REVISION_HEADER.to_owned(),
         structural_revision.to_string(),
     );
-    let (token, expires_at) = match base {
-        "openai_codex" => {
-            let provider = provider
-                .as_any()
-                .downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
-                .ok_or_else(missing)?;
-            (
-                &provider.oauth_tokens.access_token,
-                provider.oauth_tokens.expires_at,
-            )
+    if base == "claude_code" {
+        if let Some(mut config) = console_transport {
+            config.auth_token = Some(token.clone());
+            result.extra_headers.insert(
+                CLAUDE_TRANSPORT_HEADER.to_owned(),
+                serde_json::to_string(&config)
+                    .map_err(|_| "Invalid internal Claude transport configuration")?,
+            );
+        } else {
+            result.extra_headers.insert(
+                CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER.to_owned(),
+                expires_at.to_string(),
+            );
         }
-        "xai_oauth" => {
-            let provider = provider
-                .as_any()
-                .downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>()
-                .ok_or_else(missing)?;
-            (
-                &provider.oauth_tokens.access_token,
-                provider.oauth_tokens.expires_at,
-            )
-        }
-        "google_antigravity" => {
-            let provider = provider
-                .as_any()
-                .downcast_ref::<crate::providers::google_antigravity::GoogleAntigravityProvider>()
-                .ok_or_else(missing)?;
-            (
-                &provider.oauth_tokens.access_token,
-                provider.oauth_tokens.expires_at,
-            )
-        }
-        "claude_code" => {
-            let provider = provider
-                .as_any()
-                .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
-                .ok_or_else(missing)?;
-            if !provider.supports_oauth()
-                || console_transport.is_some() != provider.is_console_oauth()
-                || provider
-                    .active_oauth_tokens()
-                    .oauth_mode
-                    .as_ref()
-                    .is_some_and(|mode| Some(mode) != provider.oauth_mode().as_ref())
-            {
-                return Err(missing());
-            }
-            let tokens = provider.active_oauth_tokens();
-            if let Some(mut config) = console_transport {
-                config.auth_token = Some(tokens.access_token.clone());
-                result.extra_headers.insert(
-                    CLAUDE_TRANSPORT_HEADER.to_owned(),
-                    serde_json::to_string(&config)
-                        .map_err(|_| "Invalid internal Claude transport configuration")?,
-                );
-            } else {
-                result.extra_headers.insert(
-                    CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER.to_owned(),
-                    tokens.expires_at.to_string(),
-                );
-            }
-            (&tokens.access_token, tokens.expires_at)
-        }
-        _ => unreachable!(),
-    };
+    }
     if matches!(base, "openai_codex" | "xai_oauth") {
-        result.api_key = token.clone();
+        result.api_key = token;
     } else {
-        result.auth_token = token.clone();
+        result.auth_token = token;
     }
     Ok(Some(RefreshReceipt {
         provider_id: id.to_owned(),
@@ -442,7 +402,7 @@ pub(crate) async fn prepare_oauth_dispatch_receipt(
     gcx: &Arc<GlobalContext>,
     model: &BaseModelRecord,
 ) -> Result<Option<RefreshReceipt>, String> {
-    let Some(receipt) = resolve_oauth_model(gcx, model).await? else {
+    let Some(receipt) = resolve_oauth_model(gcx, model)? else {
         return Ok(None);
     };
     if receipt.usable() {
@@ -466,7 +426,7 @@ pub(crate) async fn refresh_oauth_model_for_retry(
     ) {
         return Ok(None);
     }
-    let Some(receipt) = resolve_oauth_model(gcx, model).await? else {
+    let Some(receipt) = resolve_oauth_model(gcx, model)? else {
         return Ok(None);
     };
     refresh_oauth_for_dispatch(gcx, receipt, model, Some(status)).await
@@ -521,8 +481,7 @@ async fn refresh_oauth_for_dispatch(
     if !refreshed {
         return Ok(None);
     }
-    let renewed = resolve_oauth_model(gcx, &receipt.model)
-        .await?
+    let renewed = resolve_oauth_model(gcx, &receipt.model)?
         .ok_or_else(|| receipt.unavailable())?;
     if !renewed.usable() || renewed.structural_revision != receipt.structural_revision {
         return Err(renewed.unavailable());
@@ -816,7 +775,7 @@ async fn commit_oauth_refresh(
     restored_visibility: bool,
     matches_expected: impl Fn(&crate::providers::ProviderRegistry) -> bool,
     update: impl FnOnce(serde_yaml::Value) -> Result<Option<serde_yaml::Value>, String>,
-    apply: impl FnOnce(&mut crate::providers::ProviderRegistry) -> bool,
+    apply: impl FnOnce(&mut crate::providers::ProviderRegistry, bool) -> bool,
 ) -> Result<bool, String> {
     let file_guard =
         config_store::lock_provider_config_observation(config_dir, provider_name).await?;
@@ -857,15 +816,12 @@ async fn commit_oauth_refresh(
         if registry.auth_epoch(provider_name) != epoch
             || registry.instance_revisions().get(provider_name) != Some(&revision)
             || !matches_expected(&registry)
-            || !apply(&mut registry)
+            || !apply(&mut registry, same_identity)
         {
             (false, false)
         } else {
             let acknowledged =
                 registry.acknowledge_oauth_rotation(provider_name, previous, written);
-            if !same_identity {
-                registry.advance_auth_epoch(provider_name);
-            }
             (true, !same_identity || !acknowledged)
         }
     };
@@ -1299,20 +1255,18 @@ async fn sync_claude_code_tokens_from_disk(
         if !unchanged || !tokens_match {
             return Err("Claude Code provider changed during OAuth refresh".into());
         }
-        let current = registry
-            .get_mut_for_oauth_rotation(provider_name)
-            .and_then(|current| {
-                current
-                    .as_any_mut()
-                    .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
-            })
-            .ok_or("Claude Code provider changed during OAuth refresh")?;
-        current.set_active_oauth_tokens(disk_tokens.clone());
+        {
+            let mut entry = registry
+                .get_mut_for_oauth_rotation(provider_name, same_account)
+                .ok_or("Claude Code provider changed during OAuth refresh")?;
+            let current = entry
+                .as_any_mut()
+                .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
+                .ok_or("Claude Code provider changed during OAuth refresh")?;
+            current.set_active_oauth_tokens(disk_tokens.clone());
+        }
         if same_settings && metadata_matches {
             registry.record_disk_digest(provider_name, observed);
-        }
-        if !same_account {
-            registry.advance_auth_epoch(provider_name);
         }
         !same_account || !same_settings || !metadata_matches || lost_visibility
     };
@@ -1479,14 +1433,13 @@ async fn save_claude_code_refreshed_tokens_checked(
             );
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
-        |registry| {
-            registry
-                .get_mut_for_oauth_rotation(provider_name)
-                .and_then(|provider| {
-                    provider
+        |registry, same_identity| {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+                return false;
+            };
+            entry
                         .as_any_mut()
                         .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
-                })
                 .filter(|provider| {
                     provider.oauth_mode().as_ref() == Some(mode)
                         && claude_tokens_match(
@@ -2397,14 +2350,13 @@ async fn save_google_antigravity_refreshed_tokens_checked(
 
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
-        |registry| {
-            registry
-                .get_mut_for_oauth_rotation(provider_name)
-                .and_then(|provider| {
-                    provider.as_any_mut().downcast_mut::<
+        |registry, same_identity| {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+                return false;
+            };
+            entry.as_any_mut().downcast_mut::<
                         crate::providers::google_antigravity::GoogleAntigravityProvider,
                     >()
-                })
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2507,14 +2459,13 @@ async fn save_xai_refreshed_tokens_checked(
 
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
-        |registry| {
-            registry
-                .get_mut_for_oauth_rotation(provider_name)
-                .and_then(|provider| {
-                    provider
+        |registry, same_identity| {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+                return false;
+            };
+            entry
                         .as_any_mut()
                         .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
-                })
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2634,14 +2585,13 @@ async fn save_refreshed_tokens_checked(
 
             Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
         },
-        |registry| {
-            registry
-                .get_mut_for_oauth_rotation(provider_name)
-                .and_then(|provider| {
-                    provider
+        |registry, same_identity| {
+            let Some(mut entry) = registry.get_mut_for_oauth_rotation(provider_name, same_identity) else {
+                return false;
+            };
+            entry
                         .as_any_mut()
                         .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
-                })
                 .filter(|provider| &provider.oauth_tokens == expected_tokens)
                 .map(|provider| {
                     provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
@@ -2655,6 +2605,83 @@ async fn save_refreshed_tokens_checked(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn usable_oauth_preparation_and_receipt_do_not_wait_for_registry_writer() {
+        use super::*;
+        use crate::providers::openai_codex::OpenAICodexProvider;
+        use futures::FutureExt;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = "openai_codex";
+        let mut registry = gcx.providers.write().await;
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "committed-fixture".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        registry.add(Box::new(provider));
+        let epoch = registry.auth_epoch(id).unwrap();
+        let structural_revision = registry.instance_caps_revision(id).unwrap();
+        let model = BaseModelRecord {
+            id: format!("{id}/fixture"),
+            api_key: "stale-caps-fixture".into(),
+            provider_caps_revision: Some(structural_revision),
+            extra_headers: [(OAUTH_AUTH_EPOCH_HEADER.into(), epoch.to_string())].into(),
+            ..Default::default()
+        };
+        let prepare = || {
+            prepare_oauth_dispatch_receipt(&gcx, &model)
+                .now_or_never()
+                .expect("usable credentials must not wait for the registry writer")
+        };
+
+        let first = prepare().unwrap().unwrap();
+        assert_eq!(first.model.api_key, "committed-fixture");
+        assert_eq!(first.instance_revision, registry.instance_revisions()[id]);
+        assert_eq!(first.auth_epoch, epoch);
+        assert_eq!(first.structural_revision, structural_revision);
+        assert!(first.ensure_current(&gcx).now_or_never().unwrap().is_ok());
+
+        {
+            let mut edit = registry.get_mut_for_oauth_rotation(id, true).unwrap();
+            edit.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+                .oauth_tokens.access_token = "rotated-fixture".into();
+            let during = prepare().unwrap().unwrap();
+            assert_eq!(during.model.api_key, "committed-fixture");
+            assert_eq!(during.instance_revision, first.instance_revision);
+        }
+
+        let mut rotated = prepare().unwrap().unwrap();
+        assert_eq!(rotated.model.api_key, "rotated-fixture");
+        assert_eq!(rotated.instance_revision, registry.instance_revisions()[id]);
+        assert_ne!(rotated.instance_revision, first.instance_revision);
+        assert_eq!(rotated.auth_epoch, epoch);
+        assert_eq!(rotated.structural_revision, structural_revision);
+        assert!(first.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        assert!(rotated.ensure_current(&gcx).now_or_never().unwrap().is_ok());
+
+        rotated.expires_at = 1;
+        assert!(rotated.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        let current = prepare().unwrap().unwrap();
+        registry.get_mut(id).unwrap().set_model_enabled("fixture", false);
+        assert_eq!(registry.auth_epoch(id), Some(epoch));
+        assert!(current.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        assert!(prepare().is_err(), "old model pins the previous destination");
+
+        let mut updated_model = model.clone();
+        updated_model.provider_caps_revision = registry.instance_caps_revision(id);
+        let current = prepare_oauth_dispatch_receipt(&gcx, &updated_model)
+            .now_or_never().unwrap().unwrap().unwrap();
+        {
+            let mut edit = registry.get_mut_for_oauth_rotation(id, false).unwrap();
+            edit.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+                .oauth_tokens.access_token = "different-identity-fixture".into();
+        }
+        assert_ne!(registry.auth_epoch(id), Some(epoch));
+        assert!(current.ensure_current(&gcx).now_or_never().unwrap().is_err());
+        updated_model.provider_caps_revision = registry.instance_caps_revision(id);
+        assert!(prepare_oauth_dispatch_receipt(&gcx, &updated_model)
+            .now_or_never().unwrap().is_err(), "stale authority cannot use the replacement bearer");
+    }
+
     #[test]
     fn oauth_refresh_deadline_uses_earliest_eligible_expiry() {
         use super::*;
@@ -2846,7 +2873,7 @@ mod tests {
                         .unwrap();
                         Ok(Some(value))
                     },
-                    |_| panic!("concurrently replaced credentials must not publish"),
+                    |_, _| panic!("concurrently replaced credentials must not publish"),
                 )
                 .await
             }

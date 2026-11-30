@@ -270,6 +270,11 @@ async fn assert_http_refuses_at_handoff(change: AuthorityChange) {
     change
         .apply(&app, &scope, &params.model_rec, &alternate)
         .await;
+    let _provider_writer = if matches!(change, AuthorityChange::ProviderEndpoint) {
+        Some(app.model.providers.write().await)
+    } else {
+        None
+    };
     drop(parked);
     let error = tokio::time::timeout(DEADLINE, async {
         tokio::select! {
@@ -398,9 +403,34 @@ async fn http_transport_refuses_repointed_provider_instance_after_preparation() 
 }
 
 #[tokio::test]
-async fn draft_http_transport_refuses_republished_model_limits_after_preparation() {
+async fn prepared_http_transport_admits_while_provider_registry_writer_is_held() {
+    let (listener, app, params, scope, mut count, _, mut prepared) =
+        prepared_draft_http_fixture().await;
+    let _writer = app.model.providers.write().await;
+    let send = with_provider_scope(
+        Some(scope.clone()),
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+    );
+    let (result, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(send, async {
+            let (mut socket, request) = read_request(&listener).await;
+            assert!(request.starts_with("POST /v1/responses "));
+            assert_eq!(count.try_recv(), Ok(()));
+            reply(&mut socket, "200 OK", SSE, COMPLETED).await;
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok());
+    assert!(scope.admitted.load(Ordering::Acquire));
+}
+
+async fn prepared_draft_http_fixture() -> (
+    TcpListener, AppState, StreamRunParams, ProviderScope, oneshot::Receiver<()>,
+    crate::caps::CodeAssistantCaps, PreparedLlmStreamRequest,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (app, params, mut scope, mut count) = http_fixture(&listener, "versioned-http", false).await;
+    let (app, params, mut scope, count) = http_fixture(&listener, "versioned-http", false).await;
     let mut caps = crate::caps::CodeAssistantCaps::default();
     let model = &params.model_rec;
     caps.chat_models.insert(model.id.clone(), Arc::new(crate::caps::ChatModelRecord {
@@ -416,11 +446,42 @@ async fn draft_http_transport_refuses_republished_model_limits_after_preparation
         mode: None, draft_settings_token: None, patch: None,
     }).await.unwrap();
     scope.pin.draft_receipt = Some(app.gcx.draft_settings.get(&draft_id, draft["draft_settings_token"].as_str().unwrap()).unwrap());
-    let mut prepared = with_provider_scope(
-        Some(scope.clone()), prepare_llm_stream_request(&app, &params, None, None),
-    ).await.unwrap().unwrap();
+    let prepared = with_provider_scope(
+        Some(scope.clone()),
+        prepare_llm_stream_request(&app, &params, None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (listener, app, params, scope, count, caps, prepared)
+}
 
-    Arc::make_mut(caps.chat_models.get_mut(&model.id).unwrap()).max_output_tokens = Some(2048);
+#[tokio::test]
+async fn draft_http_transport_admits_while_caps_state_writer_is_held() {
+    let (listener, app, params, scope, mut count, _, mut prepared) =
+        prepared_draft_http_fixture().await;
+    let _writer = app.gcx.caps_state.write().await;
+    let send = with_provider_scope(
+        Some(scope.clone()), send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+    );
+    let (result, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(send, async {
+            let (mut socket, request) = read_request(&listener).await;
+            assert!(request.starts_with("POST /v1/responses "));
+            assert_eq!(count.try_recv(), Ok(()));
+            reply(&mut socket, "200 OK", SSE, COMPLETED).await;
+        })
+    }).await.unwrap();
+    assert!(result.is_ok());
+    assert!(scope.admitted.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn draft_http_transport_refuses_republished_model_limits_after_preparation() {
+    let (listener, app, params, scope, mut count, mut caps, mut prepared) =
+        prepared_draft_http_fixture().await;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    Arc::make_mut(caps.chat_models.get_mut(&params.model_rec.id).unwrap()).max_output_tokens = Some(2048);
     crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
     let send = with_provider_scope(
         Some(scope.clone()), send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
@@ -877,6 +938,110 @@ async fn ws_admits_before_the_first_generating_frame() {
 #[tokio::test]
 async fn ws_worker_sends_after_privacy_drift_during_upgrade() {
     exercise_ws_prewarm(Some(AuthorityChange::PrivacyEpoch)).await;
+}
+
+async fn exercise_prepared_codex_while_provider_writer_is_held(revoke: bool) {
+    let provider = "openai_codex";
+    let app = tests::app_with_privacy_policy(tests::privacy_policy(provider)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let epoch = {
+        let mut registry = app.model.providers.write().await;
+        registry.add(Box::new(crate::providers::openai_codex::OpenAICodexProvider::default()));
+        registry.auth_epoch(provider).unwrap()
+    };
+    let mut model = tests::model_record(provider);
+    model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+    model.wire_format = WireFormat::OpenaiResponses;
+    model.extra_headers.insert(
+        crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+        epoch.to_string(),
+    );
+    let mut params = tests::controlled_params(&model, None, None);
+    let (scope, mut count) = scoped_chat(&app, &mut params).await;
+    let prepared = with_provider_scope(
+        Some(scope.clone()),
+        prepare_llm_stream_request(&app, &params, None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut writer = app.model.providers.write().await;
+    if revoke {
+        writer.advance_auth_epoch(provider);
+        assert_ne!(writer.auth_epoch(provider), Some(epoch));
+    }
+    let mut collector = ReplayCollector::default();
+    let mut partial_output_emitted = false;
+    let worker = with_provider_scope(
+        Some(scope.clone()),
+        REQUEST_FENCE.scope(
+            prepared.fence.clone(),
+            run_codex_websocket_job(
+                &app,
+                &params,
+                &endpoint,
+                HttpParts {
+                    url: endpoint.clone(),
+                    headers: Default::default(),
+                    body: json!({"input":"prepared prompt"}),
+                },
+                DEADLINE,
+                None,
+                &mut collector,
+                &mut partial_output_emitted,
+            ),
+        ),
+    );
+    if revoke {
+        let result = tokio::time::timeout(DEADLINE, async {
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("revoked Codex credential reached the handshake"),
+                result = worker => result,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.err().expect("revoked OAuth must refuse dispatch"),
+            "Codex OAuth credentials changed before dispatch",
+        );
+        assert_not_dispatched(&scope, &mut count, &listener);
+        assert!(!partial_output_emitted);
+    } else {
+        let (result, ()) = tokio::time::timeout(DEADLINE, async {
+            tokio::join!(worker, async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                assert_eq!(count.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let frame = ws.next().await.unwrap().unwrap();
+                let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(body["input"], "prepared prompt");
+                assert_eq!(count.try_recv(), Ok(()));
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    COMPLETED.trim_start_matches("data: ").trim().into(),
+                ))
+                .await
+                .unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(scope.admitted.load(Ordering::Acquire));
+    }
+    drop(writer);
+}
+
+#[tokio::test]
+async fn prepared_codex_websocket_admits_while_provider_registry_writer_is_held() {
+    exercise_prepared_codex_while_provider_writer_is_held(false).await;
+}
+
+#[tokio::test]
+async fn prepared_codex_websocket_refuses_revoked_oauth_while_provider_registry_writer_is_held() {
+    exercise_prepared_codex_while_provider_writer_is_held(true).await;
 }
 
 #[tokio::test]

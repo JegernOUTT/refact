@@ -168,7 +168,7 @@ impl AtCommandsContext {
         let (tx, rx) = mpsc::unbounded_channel::<serde_json::Value>();
         let effective_root = root_chat_id.unwrap_or_else(|| chat_id.clone());
         let global_context = app.gcx.clone();
-        let session = app.chat.sessions.read().await.get(&chat_id).cloned();
+        let session = app.chat.sessions.committed_session(&chat_id);
         let abort_flag = abort_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let (execution_abort, session_cancellation) = match session {
             Some(session) => {

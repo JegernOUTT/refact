@@ -8,15 +8,14 @@ use super::system_context::WorkspaceInstructionDiscovery;
 use crate::global_context::GlobalContext;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Revision {
+struct DiscoveryRevision {
     workspace: Vec<PathBuf>,
     registry: RegistryRevision,
-    events: [u64; 8],
+    files: u64,
 }
 
-impl Revision {
-    pub(crate) fn read(gcx: &GlobalContext) -> Self {
-        let catalog = &gcx.tool_catalog_generations;
+impl DiscoveryRevision {
+    fn read(gcx: &GlobalContext) -> Self {
         Self {
             workspace: gcx
                 .documents_state
@@ -25,8 +24,23 @@ impl Revision {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             registry: refact_worktrees::service::registry_revision(&gcx.cache_dir),
+            files: gcx.preamble_cache.files.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Revision {
+    discovery: DiscoveryRevision,
+    events: [u64; 7],
+}
+
+impl Revision {
+    pub(crate) fn read(gcx: &GlobalContext) -> Self {
+        let catalog = &gcx.tool_catalog_generations;
+        Self {
+            discovery: DiscoveryRevision::read(gcx),
             events: [
-                gcx.preamble_cache.files.load(Ordering::Acquire),
                 catalog.customization.load(Ordering::Acquire),
                 catalog.integrations.load(Ordering::Acquire),
                 catalog.mcp.load(Ordering::Acquire),
@@ -45,7 +59,7 @@ impl Revision {
         gcx: &GlobalContext,
         apply: impl FnOnce() -> T,
     ) -> Option<T> {
-        let _worktree = self.registry.try_read_current()?;
+        let _worktree = self.discovery.registry.try_read_current()?;
         let _files = gcx.preamble_cache.entries.lock().ok()?;
         (self == &Self::read(gcx)).then(apply)
     }
@@ -54,7 +68,7 @@ impl Revision {
 #[derive(Default)]
 pub(crate) struct PreambleCache {
     files: AtomicU64,
-    entries: Mutex<Vec<(Revision, Arc<WorkspaceInstructionDiscovery>)>>,
+    entries: Mutex<Vec<(DiscoveryRevision, Arc<WorkspaceInstructionDiscovery>)>>,
 }
 
 impl PreambleCache {
@@ -69,6 +83,7 @@ impl PreambleCache {
         gcx: &GlobalContext,
         revision: &Revision,
     ) -> Result<Arc<WorkspaceInstructionDiscovery>, String> {
+        let revision = &revision.discovery;
         if let Some(value) = self
             .entries
             .lock()
@@ -87,7 +102,7 @@ impl PreambleCache {
             .await?,
         );
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if *revision == Revision::read(gcx) && revision.registry.try_read_current().is_some() {
+        if *revision == DiscoveryRevision::read(gcx) && revision.registry.try_read_current().is_some() {
             entries.clear();
             entries.push((revision.clone(), value.clone()));
         }
@@ -109,11 +124,6 @@ mod tests {
         let hit = gcx.preamble_cache.discovery(gcx, &before).await.unwrap();
         assert!(Arc::ptr_eq(&first, &hit));
         assert_eq!(before.with_current(gcx, || true), Some(true));
-        gcx.preamble_cache.invalidate_files();
-        assert_eq!(
-            before.with_current(gcx, || panic!("stale file discovery applied")),
-            None::<()>
-        );
         for advance in [
             crate::global_context::ToolCatalogGenerations::advance_customization,
             crate::global_context::ToolCatalogGenerations::advance_integrations,
@@ -124,7 +134,19 @@ mod tests {
             let before = Revision::read(gcx);
             advance(&gcx.tool_catalog_generations);
             assert_eq!(before.with_current(gcx, || ()), None);
+            let current = Revision::read(gcx);
+            let reused = gcx.preamble_cache.discovery(gcx, &current).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &reused));
         }
+        let before_file_change = Revision::read(gcx);
+        gcx.preamble_cache.invalidate_files();
+        assert_eq!(
+            before_file_change.with_current(gcx, || panic!("stale file discovery applied")),
+            None::<()>
+        );
+        let changed = Revision::read(gcx);
+        let rescanned = gcx.preamble_cache.discovery(gcx, &changed).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &rescanned));
     }
     #[tokio::test]
     async fn shared_discovery_never_shares_tool_or_authority_instructions() {

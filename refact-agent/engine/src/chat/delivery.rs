@@ -129,10 +129,7 @@ pub(crate) async fn deliver_to_open_chat_with_receipt(
     let session = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(chat_id)
-        .cloned()
+        .committed_session(chat_id)
         .ok_or("chat unavailable")?;
     if session.lock().await.closed {
         return Err("chat closed".into());
@@ -207,49 +204,30 @@ async fn deliver_to_chat_internal(
         }
     }
 
-    let sessions = app.chat.sessions.clone();
-    let existing_session = { sessions.read().await.get(chat_id).cloned() };
-    if let Some(session) = existing_session {
-        if session.lock().await.closed {
-            return Err(format!("chat '{chat_id}' is closed"));
-        }
-    }
-    if open_session.is_none() {
-        match crate::chat::session_runtime::restore_session_if_trajectory_exists(
-            app.clone(),
-            &sessions,
-            chat_id,
-        )
-        .await
-        {
-            crate::chat::session_runtime::SessionRestore::Open => {}
-            crate::chat::session_runtime::SessionRestore::NoTrajectory => {
-                return Err(format!("chat '{chat_id}' does not exist"));
-            }
-            crate::chat::session_runtime::SessionRestore::Refused(error) => {
-                return Err(format!("chat '{chat_id}' cannot be opened now: {error}"));
-            }
-        }
-    }
+    let sessions = &app.chat.sessions;
+    let open_only = open_session.is_some();
     let session_arc = match open_session {
-        Some(session) => {
-            let current = sessions
-                .read()
-                .await
-                .get(chat_id)
-                .cloned()
-                .ok_or("chat unavailable")?;
-            if !Arc::ptr_eq(&session, &current) || session.lock().await.closed {
-                return Err("chat lifecycle changed".into());
+        Some(session) => session,
+        None => {
+            let existing = { sessions.read().await.get(chat_id).cloned() };
+            if let Some(existing) = existing {
+                if existing.lock().await.closed {
+                    return Err(format!("chat '{chat_id}' is closed"));
+                }
             }
-            session
+            use crate::chat::session_runtime::SessionRestore;
+            match crate::chat::session_runtime::restore_session_if_trajectory_exists(
+                app.clone(), sessions, chat_id,
+            ).await {
+                SessionRestore::Open => {}
+                SessionRestore::NoTrajectory => return Err(format!("chat '{chat_id}' does not exist")),
+                SessionRestore::Refused(error) => {
+                    return Err(format!("chat '{chat_id}' cannot be opened now: {error}"));
+                }
+            }
+            sessions.read().await.get(chat_id).cloned()
+                .ok_or_else(|| format!("chat '{chat_id}' is unavailable"))?
         }
-        None => sessions
-            .read()
-            .await
-            .get(chat_id)
-            .cloned()
-            .ok_or_else(|| format!("chat '{chat_id}' is unavailable"))?,
     };
 
     // An admitted delivery is checked once before anything durable exists, so a refusal leaves no
@@ -314,6 +292,16 @@ async fn deliver_to_chat_internal(
         )
     };
 
+    let accept_open_owner = || {
+        if !open_only {
+            return Ok(None);
+        }
+        sessions.owner_guard(chat_id)
+            .filter(|owner| owner.is_owner(&session_arc))
+            .map(Some)
+            .ok_or_else(|| "chat lifecycle changed".to_owned())
+    };
+
     let accepted_reply = if planner_reply {
         #[cfg(test)]
         if let Ok(barrier) = BEFORE_REPLY_ACCEPT.try_with(Clone::clone) {
@@ -329,6 +317,7 @@ async fn deliver_to_chat_internal(
                 let mut session = session_arc
                     .try_lock()
                     .map_err(|_| "Reply recipient is busy; retry this known miss")?;
+                let _owner = accept_open_owner()?;
                 crate::tools::tool_agent_planner_qna::validate_reply_session(
                     &app.gcx,
                     &session,
@@ -346,6 +335,7 @@ async fn deliver_to_chat_internal(
         .await
     } else {
         let mut session = session_arc.lock().await;
+        let _owner = accept_open_owner()?;
         Ok(enqueue(&mut session, delivery))
     };
     let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
@@ -673,6 +663,47 @@ mod tests {
             DeliveryOutcome::Queued
         );
         assert_eq!(facade.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn open_chat_delivery_ignores_unrelated_writer_but_refuses_replacement() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let original = Arc::new(AMutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), original.clone());
+        let delivery = |text: &str| {
+            PendingDelivery::new(
+                vec![ChatMessage::new("user".into(), text.into())],
+                PushMode::Append,
+                "test.open_delivery",
+                false,
+            )
+        };
+        {
+            let mut writer = app.chat.sessions.write().await;
+            writer.insert("unrelated".into(), Arc::new(AMutex::new(ChatSession::new("unrelated".into()))));
+            let receipt = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                deliver_to_open_chat_with_receipt(app.clone(), &id, delivery("accepted")),
+            ).await.expect("delivery must finish before the unrelated writer is released").unwrap();
+            assert_eq!(receipt.outcome, DeliveryOutcome::Delivered);
+            assert_eq!(original.lock().await.messages[0].content.content_text_only(), "accepted");
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        ACCEPT_GATE.lock().unwrap().push((id.clone(), entered.clone(), release.clone()));
+        let mut send = std::pin::pin!(deliver_to_open_chat_with_receipt(
+            app.clone(), &id, delivery("stale"),
+        ));
+        assert!(futures::poll!(&mut send).is_pending());
+        assert!(futures::poll!(std::pin::pin!(entered.notified())).is_ready());
+        let replacement = Arc::new(AMutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), replacement.clone());
+        release.notify_one();
+        assert_eq!(send.await.unwrap_err(), "chat lifecycle changed");
+        assert_eq!(original.lock().await.messages.len(), 1);
+        assert!(replacement.lock().await.messages.is_empty());
     }
 
     #[tokio::test]

@@ -945,7 +945,37 @@ pub(crate) async fn project_local_caps(
             defaults.apply_project_overrides(&project_defaults);
         }
     }
+    let bare_default_slots = [
+        defaults.chat.model.as_deref(),
+        defaults.chat_model_2.model.as_deref(),
+        defaults.task_planner_agent_model.model.as_deref(),
+        defaults.chat_light.model.as_deref(),
+        defaults.chat_thinking.model.as_deref(),
+        defaults.chat_buddy.model.as_deref(),
+    ]
+    .map(|model| model.is_some_and(|model| !model.contains('/')));
     apply_model_defaults(&mut caps, defaults);
+    if !pending.is_empty() {
+        // A bare default may match a model that is only added after API/local
+        // discovery. Resolving it against this partial projection could silently
+        // bind the default to a different provider and credential. Keep explicitly
+        // qualified defaults intact; leave bare defaults unset until full caps load.
+        for (model, was_bare_default) in [
+            &mut caps.defaults.chat_default_model,
+            &mut caps.defaults.chat_model_2,
+            &mut caps.defaults.task_planner_agent_model,
+            &mut caps.defaults.chat_light_model,
+            &mut caps.defaults.chat_thinking_model,
+            &mut caps.defaults.chat_buddy_model,
+        ]
+        .into_iter()
+        .zip(bare_default_slots)
+        {
+            if was_bare_default {
+                model.clear();
+            }
+        }
+    }
     Ok((caps, pending))
 }
 

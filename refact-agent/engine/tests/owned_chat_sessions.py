@@ -133,7 +133,8 @@ async def chat(owned_engine, request):
 
 
 CASES = {
-    "basic": ["subscribe_returns_snapshot", "send_command_accepted", "duplicate_command_detected", "full_message_flow", "abort_command"],
+    "basic": ["subscribe_returns_snapshot", "send_command_accepted", "duplicate_command_detected", "full_message_flow", "abort_command",
+              "draft_send_dispatches_during_unrelated_model_discovery"],
     "abort": ["abort_while_streaming", "abort_idempotency", "abort_before_stream_starts"],
     "attachments": ["string_content_with_attachments", "multimodal_content_with_attachments", "attachments_exceed_image_limit", "attachment_missing_url", "attachment_invalid_data_url"],
     "editing": ["update_message", "remove_message", "retry_from_index", "snapshot_after_edit"],

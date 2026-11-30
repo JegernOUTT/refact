@@ -21,6 +21,7 @@ pub(crate) mod tests {
         static BEFORE_FINAL_AUDIT: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
         static LOSE_LANDING_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BRIDGE_SCAN_DONE: RefCell<Option<Arc<tokio::sync::Notify>>> = RefCell::new(None);
+        static BEFORE_BRIDGE_OWNER_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     }
     struct HookReset;
     impl Drop for HookReset {
@@ -28,6 +29,7 @@ pub(crate) mod tests {
             LANDING_HOOK.with(|hook| *hook.borrow_mut() = None);
             BEFORE_FINAL_AUDIT.with(|hook| *hook.borrow_mut() = None);
             BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = None);
+            BEFORE_BRIDGE_OWNER_CHECK.with(|hook| *hook.borrow_mut() = None);
             LOSE_LANDING_ACK.with(|lose| lose.set(false));
         }
     }
@@ -53,6 +55,13 @@ pub(crate) mod tests {
                 done.notify_one();
             }
         });
+    }
+
+    pub(super) fn before_bridge_owner_check() {
+        let hook = BEFORE_BRIDGE_OWNER_CHECK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     #[test]
@@ -362,6 +371,88 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(10), done.notified())
             .await
             .expect("bridge scan");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn committed_job_result_and_bridge_do_not_wait_for_unrelated_map_writer() {
+        let chat = "job-result-during-map-write";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        {
+            let mut live = session.lock().await;
+            // The real bridge must enqueue the hint, land native output, and ACK.
+            live.pending_deliveries.clear();
+            live.add_message(receipt_message(&receipt));
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let mut writer = app.chat.sessions.write().await;
+        let unrelated = "unrelated-job-result-destination";
+        writer.insert(
+            unrelated.into(),
+            Arc::new(tokio::sync::Mutex::new(
+                super::super::types::ChatSession::new(unrelated.into()),
+            )),
+        );
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            checked_snapshot(&app, chat, &receipt.job_id),
+        )
+        .await
+        .expect("unrelated writer blocked job result inspection")
+        .unwrap();
+        assert!(snapshot.result.is_some());
+
+        let _reset = HookReset;
+        bridge_scan(&app).await;
+        drop(writer);
+
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert_eq!(live.messages.len(), 2);
+        assert_eq!(
+            live.messages[1].content.content_text_only(),
+            "native race result"
+        );
+        drop(live);
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bridge_acknowledges_restored_drop_after_owner_replacement() {
+        use super::super::types::{ChatSession, DeliveryStatus};
+
+        let chat = "job-drop-owner-replaced";
+        let (_temp, app, original, receipt) = policy_fixture(chat).await;
+        let revision = app.runtime.tool_jobs.get(chat, &receipt.job_id).unwrap().revision;
+        let id = format!("tool_job:{}:{revision}", receipt.job_id);
+        let mut replacement = ChatSession::new(chat.into());
+        {
+            let mut live = original.lock().await;
+            live.update_pending_delivery(&id, None, true).unwrap();
+            assert_eq!(live.delivery_status(&id), DeliveryStatus::Failed);
+            replacement.merge_dropped_deliveries(live.dropped_deliveries_for_snapshot());
+        }
+        let replacement = Arc::new(tokio::sync::Mutex::new(replacement));
+        let sessions = app.chat.sessions.clone();
+        let install = replacement.clone();
+        let _reset = HookReset;
+        BEFORE_BRIDGE_OWNER_CHECK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                sessions.try_write().unwrap().insert(chat.into(), install);
+            }));
+        });
+        bridge_scan(&app).await;
+        assert!(app.chat.sessions.is_committed_owner(chat, &replacement));
+        assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
+        let live = replacement.lock().await;
+        assert_eq!(live.delivery_status(&id), DeliveryStatus::Failed);
+        assert!(live.messages.is_empty());
+        assert!(live.pending_deliveries.is_empty());
+        assert!(live.delivery_wake_sources.is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1514,11 +1605,11 @@ fn dropped_delivery(session: &super::types::ChatSession, delivery_id: &str) -> b
     )
 }
 
-async fn open_session(
+fn open_session(
     app: &AppState,
     chat_id: &str,
 ) -> Option<Arc<tokio::sync::Mutex<super::types::ChatSession>>> {
-    app.chat.sessions.read().await.get(chat_id).cloned()
+    app.chat.sessions.committed_session(chat_id)
 }
 
 pub(crate) fn metadata(
@@ -1547,7 +1638,7 @@ pub(crate) async fn checked_snapshot(
         .get_result(chat_id, job_id)
         .await?
         .ok_or("tool job not found")?;
-    let session_arc = open_session(app, chat_id).await.ok_or("chat unavailable")?;
+    let session_arc = open_session(app, chat_id).ok_or("chat unavailable")?;
     let (thread, owner) = {
         let session = session_arc.lock().await;
         if session.closed || session.chat_id != chat_id {
@@ -1596,7 +1687,7 @@ pub(crate) async fn checked_snapshot(
     if app.agents.find_agent_id_by_child_chat_id(chat_id).await != agent_id {
         return Err("job destination changed".into());
     }
-    let (_sessions, session) = lock_current_session(app, chat_id, &session_arc)
+    let (_owner_guard, session) = lock_current_session(app, chat_id, &session_arc)
         .await
         .ok_or("chat unavailable")?;
     let validate = |config: Option<&crate::subchat::SubchatConfig>| {
@@ -1767,24 +1858,24 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         let binding = &snapshot.receipt.binding;
                         let job_id = &snapshot.receipt.job_id;
                         let id = format!("tool_job:{}:{}", job_id, snapshot.revision);
-                        if let Some(session) = open_session(&app, &binding.chat_id).await {
-                            let dropped = dropped_delivery(&*session.lock().await, &id);
-                            if dropped {
-                                {
-                                    let _ = app
-                                        .runtime
-                                        .tool_jobs
-                                        .ack_delivered(&binding.chat_id, job_id, snapshot.revision)
-                                        .await;
-                                }
-                                continue;
-                            }
-                        } else {
+                        let Some(session) = open_session(&app, &binding.chat_id) else {
                             blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                             continue;
+                        };
+                        #[cfg(test)]
+                        tests::before_bridge_owner_check();
+                        let dropped = lock_current_session(&app, &binding.chat_id, &session)
+                            .await
+                            .is_some_and(|(_owner, session)| dropped_delivery(&session, &id));
+                        if dropped {
+                            let _ = app.runtime.tool_jobs
+                                .ack_delivered(&binding.chat_id, job_id, snapshot.revision)
+                                .await;
+                            continue;
                         }
+                        drop(session);
                         let mut delivery = super::types::PendingDelivery::with_id(
-                            id,
+                            id.clone(),
                             vec![],
                             super::types::PushMode::Append,
                             "tool_job.completed",
@@ -1813,23 +1904,27 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                             blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                             continue;
                         }
-                        let session = open_session(&app, &binding.chat_id).await;
+                        let session = open_session(&app, &binding.chat_id);
                         if let Some(session) = session {
                             land_deferred_jobs(&app, &session).await;
-                            let (wake, running, notify) = {
-                                let session = session.lock().await;
-                                (
-                                    !session.closed
-                                        && !session.delivery_wake_sources.is_empty()
+                            let status = lock_current_session(&app, &binding.chat_id, &session)
+                                .await
+                                .map(|(_owner, live)| {
+                                    let wake = !live.closed
+                                        && !live.delivery_wake_sources.is_empty()
                                         && matches!(
-                                            session.runtime.state,
+                                            live.runtime.state,
                                             super::types::SessionState::Idle
                                                 | super::types::SessionState::Completed
                                                 | super::types::SessionState::WaitingUserInput
-                                        ),
-                                    session.queue_processor_running.clone(),
-                                    session.queue_notify.clone(),
-                                )
+                                        );
+                                    let settled = live.delivered_delivery_ids.contains(&id)
+                                        || dropped_delivery(&live, &id);
+                                    (wake, live.queue_processor_running.clone(), live.queue_notify.clone(), settled)
+                                });
+                            let Some((wake, running, notify, settled)) = status else {
+                                blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
+                                continue;
                             };
                             if wake && !running.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                 tokio::spawn(super::queue::process_command_queue(
@@ -1840,14 +1935,7 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                             } else if wake {
                                 notify.notify_one();
                             }
-                            // A crash after trajectory commit but before ACK is repaired
-                            // by the stable delivery id, without appending output again.
-                            let delivered = session
-                                .lock()
-                                .await
-                                .delivered_delivery_ids
-                                .contains(&format!("tool_job:{}:{}", job_id, snapshot.revision));
-                            if delivered {
+                            if settled {
                                 let _ = app
                                     .runtime
                                     .tool_jobs
@@ -1925,30 +2013,21 @@ impl DeliveryOwner {
 }
 
 async fn lock_current_session<'a>(
-    app: &'a AppState,
+    app: &AppState,
     chat_id: &str,
     session_arc: &'a Arc<tokio::sync::Mutex<super::types::ChatSession>>,
 ) -> Option<(
-    tokio::sync::RwLockReadGuard<
-        'a,
-        std::collections::HashMap<String, Arc<tokio::sync::Mutex<super::types::ChatSession>>>,
-    >,
+    super::session::SessionOwnerGuard,
     tokio::sync::MutexGuard<'a, super::types::ChatSession>,
 )> {
-    loop {
-        let sessions = app.chat.sessions.read().await;
-        if !sessions
-            .get(chat_id)
-            .is_some_and(|current| Arc::ptr_eq(current, session_arc))
-        {
-            return None;
-        }
-        if let Ok(session) = session_arc.try_lock() {
-            return Some((sessions, session));
-        }
-        drop(sessions);
-        drop(session_arc.lock().await);
+    if !app.chat.sessions.is_committed_owner(chat_id, session_arc) {
+        return None;
     }
+    let session = session_arc.lock().await;
+    // Callers hold this permit only for synchronous checks/updates after the
+    // session lock. Replacement of this chat still serializes with the effect.
+    let owner = app.chat.sessions.owner_guard(chat_id)?;
+    owner.is_owner(session_arc).then_some((owner, session))
 }
 
 fn receipt_ownership(
@@ -2009,7 +2088,7 @@ fn format_landing_messages(
     result.messages
 }
 
-/// Resolve source-free references only at an open boundary. The session/map
+/// Resolve source-free references only at an open boundary. The session/owner
 /// guards fence lifecycle and thread changes; native output is never placed in
 /// a pending envelope, even transiently. A concurrent second resolver loses the
 /// pending-id comparison and therefore cannot append twice.
@@ -2172,7 +2251,7 @@ pub(crate) async fn land_deferred_jobs(
         {
             continue;
         }
-        let Some((sessions, mut session)) =
+        let Some((session_owner, mut session)) =
             lock_current_session(app, &reference.chat_id, session_arc).await
         else {
             continue;
@@ -2271,7 +2350,7 @@ pub(crate) async fn land_deferred_jobs(
         let source_root = crate::coordination::scope::session_source_root(&session);
         let notify = session.queue_notify.clone();
         drop(session);
-        drop(sessions);
+        drop(session_owner);
         super::delivery::persist_delivery_observation(
             app.clone(),
             session_arc.clone(),

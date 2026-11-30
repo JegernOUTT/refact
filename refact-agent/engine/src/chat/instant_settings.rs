@@ -554,8 +554,9 @@ impl SettingsPin {
         arc: &Arc<tokio::sync::Mutex<ChatSession>>,
         session: &ChatSession,
     ) -> Result<(), SettingsCheckError> {
-        let sessions = app.chat.sessions.try_read().map_err(|_| SettingsCheckError::Sessions)?;
-        Ok(Self::check_scope(app, session, || Self::session_is_current(&sessions, arc, session))?)
+        Ok(Self::check_scope(app, session, || {
+            app.chat.sessions.is_committed_owner(&session.chat_id, arc)
+        })?)
     }
 
     fn check_scope(
@@ -570,16 +571,6 @@ impl SettingsPin {
             return Err("engine_stopping");
         }
         Ok(())
-    }
-
-    fn session_is_current(
-        sessions: &HashMap<String, Arc<tokio::sync::Mutex<ChatSession>>>,
-        arc: &Arc<tokio::sync::Mutex<ChatSession>>,
-        session: &ChatSession,
-    ) -> bool {
-        sessions
-            .get(&session.chat_id)
-            .is_some_and(|current| Arc::ptr_eq(current, arc))
     }
 
     fn check_compression(
@@ -612,7 +603,6 @@ const AUTHORITY_WAIT: Duration = Duration::from_millis(250);
 enum SettingsCheckError {
     Refused(&'static str),
     Session,
-    Sessions,
 }
 
 impl From<&'static str> for SettingsCheckError {
@@ -654,7 +644,6 @@ async fn wait_for_settings<T>(
         let available = async {
             match busy {
                 SettingsCheckError::Session => drop(session.lock().await),
-                SettingsCheckError::Sessions => drop(app.chat.sessions.read().await),
                 SettingsCheckError::Refused(_) => unreachable!(),
             }
         };
@@ -668,45 +657,15 @@ async fn wait_for_settings<T>(
     }
 }
 
-pub(crate) async fn verify_session_locked<'a>(
+pub(crate) fn verify_session_locked(
     app: &AppState,
-    arc: &'a Arc<tokio::sync::Mutex<ChatSession>>,
-    session: tokio::sync::MutexGuard<'a, ChatSession>,
+    arc: &Arc<tokio::sync::Mutex<ChatSession>>,
+    session: &ChatSession,
     pin: &SendPin,
     verify_settings: bool,
-) -> (tokio::sync::MutexGuard<'a, ChatSession>, Result<(), &'static str>) {
-    match pin.verify(app, arc, &session, verify_settings) {
-        Ok(()) => return (session, Ok(())),
-        Err(SettingsCheckError::Refused(reason)) => return (session, Err(reason)),
-        Err(_) => {}
-    }
-    let execution = session.execution_abort.clone();
-    let cancellation = session.execution_cancellation.clone();
-    let had_preparation = session.settings.lock().unwrap().preparing_pin(&pin.request_id)
-        .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap));
-    drop(session);
-    let stop = async {
-        tokio::select! {
-            _ = cancellation.cancelled() => {},
-            _ = pin.hook_cancellation.cancelled() => {},
-        }
-    };
-    let result = wait_for_settings(app, arc, || pin.hook_cancellation.is_cancelled() || execution.load(Ordering::Acquire), stop, || {
-        let session = arc.try_lock().map_err(|_| SettingsCheckError::Session)?;
-        if !Arc::ptr_eq(&execution, &session.execution_abort) {
-            return Err("send_interrupted".into());
-        }
-        if had_preparation && !session.settings.lock().unwrap().preparing_pin(&pin.request_id)
-            .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap)) {
-            return Err("scope_changed".into());
-        }
-        pin.verify(app, arc, &session, verify_settings)?;
-        Ok(session)
-    }).await;
-    match result {
-        Ok(session) => (session, Ok(())),
-        Err(reason) => (arc.lock().await, Err(reason)),
-    }
+) -> Result<(), &'static str> {
+    pin.verify(app, arc, session, verify_settings)
+        .map_err(SettingsCheckError::reason)
 }
 
 #[derive(Clone)]
@@ -769,13 +728,12 @@ pub(crate) fn guarded_claude_transport_allowed(config: &ClaudeTransportConfig) -
 }
 
 impl ProviderScope {
-    pub(crate) fn lock_draft_caps_for_dispatch(&self) -> Result<Option<tokio::sync::RwLockReadGuard<'_, crate::app_state::CapsState>>, String> {
-        let Some(receipt) = &self.pin.draft_receipt else { return Ok(None); };
-        let state = self.app.gcx.caps_state.try_read().map_err(|_| SETTINGS_DISPATCH_REFUSED.to_owned())?;
-        if !state.caps.as_ref().is_some_and(|caps| receipt.verify_caps(caps).is_ok()) {
-            return Err(SETTINGS_DISPATCH_REFUSED.into());
+    pub(crate) fn verify_draft_caps_for_dispatch(&self) -> Result<(), String> {
+        if let Some(receipt) = &self.pin.draft_receipt {
+            crate::chat::draft_settings::verify_for_send(&self.app, receipt)
+                .map_err(|_| SETTINGS_DISPATCH_REFUSED.to_owned())?;
         }
-        Ok(Some(state))
+        Ok(())
     }
 
     pub(crate) fn commit_admission_locked(&self, session: &mut ChatSession) {
@@ -960,10 +918,10 @@ pub(crate) async fn published_caps(
 pub(crate) async fn published_caps_with_authority(
     gcx: &crate::global_context::GlobalContext,
 ) -> Result<(Arc<crate::caps::CodeAssistantCaps>, Arc<HashMap<String, u64>>), crate::custom_error::ScratchError> {
-    let state = gcx.caps_state.read().await;
+    let published = gcx.published_chat_caps.load();
     if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx)) {
         if let Some(receipt) = &scope.pin.draft_receipt {
-            if !state.caps.as_ref().is_some_and(|caps| receipt.verify_caps(caps).is_ok()) {
+            if !published.as_ref().is_some_and(|published| receipt.verify_caps(&published.caps).is_ok()) {
                 return Err(crate::custom_error::ScratchError::new(
                     hyper::StatusCode::CONFLICT,
                     SETTINGS_DISPATCH_REFUSED.into(),
@@ -971,12 +929,15 @@ pub(crate) async fn published_caps_with_authority(
             }
         }
     }
-    state.caps.clone().map(|caps| (caps, state.provider_revisions.clone())).ok_or_else(|| {
-        crate::custom_error::ScratchError::new(
-            hyper::StatusCode::SERVICE_UNAVAILABLE,
-            "Model capabilities are not available yet".into(),
-        )
-    })
+    published
+        .as_ref()
+        .map(|published| (published.caps.clone(), published.provider_revisions.clone()))
+        .ok_or_else(|| {
+            crate::custom_error::ScratchError::new(
+                hyper::StatusCode::SERVICE_UNAVAILABLE,
+                "Model capabilities are not available yet".into(),
+            )
+        })
 }
 
 pub(crate) async fn scoped_cached_caps(

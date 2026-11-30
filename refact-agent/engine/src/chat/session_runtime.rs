@@ -383,16 +383,10 @@ async fn board_execution_inner(
             crate::tasks::admission::StaleReason::ClaimHeldByOther,
         ));
     }
-        let registered = app.chat.sessions.read().await.get(&chat_id).cloned();
-        if !registered
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, session_arc))
-        {
-            return Err(ExecutionUnavailable::StaleBinding(
-                crate::tasks::admission::StaleReason::SessionReplaced,
-            ));
-        }
         let session = session_arc.lock().await;
+        let _owner = app.chat.sessions.owner_guard(&chat_id)
+            .filter(|owner| owner.is_owner(session_arc))
+            .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::SessionReplaced))?;
         let latest = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id);
         if !latest.is_some_and(|current| current.rev == board.rev && current.owner_epoch == board.owner_epoch) {
             return Err(ExecutionUnavailable::Held);
@@ -745,9 +739,10 @@ async fn get_or_create_session(
     if reserved_for_delete(sessions, chat_id) {
         return Err(SessionOpenError::Busy);
     }
-    // Existing open sessions do not require a lifecycle transition. In
-    // particular, looking up a session must not cancel its running jobs.
-    let existing = sessions.read().await.get(chat_id).cloned();
+    // Existing open sessions do not require a lifecycle transition. The committed-owner
+    // index avoids taking the global map lock; a missing owner falls through to the serialized
+    // lifecycle path, which handles restoration and replacement.
+    let existing = sessions.committed_session(chat_id);
     if let Some(session) = existing {
         if !session_restoring(sessions, &session) && !session.lock().await.closed {
             return Ok(OpenedSession {
@@ -774,29 +769,20 @@ pub(super) async fn create_fresh_ordinary_chat(
 
     let refresh = &app.gcx.client_state_refresh;
     let (mode_generation, modes) = refresh.fresh_chat_modes().ok_or(FreshChatError::NotReady)?;
-    let caps_generation = refresh.caps_generation();
-    let caps = app.gcx.caps_state.try_read().map_err(|_| FreshChatError::NotReady)?;
-    if !app.gcx.caps_config_probe.lock().unwrap().as_ref()
-        .is_some_and(|probe| probe.generation == caps_generation) || !caps.last_error.is_empty() {
+    let sessions = &app.chat.sessions;
+    let mut map = sessions.fresh_entries().await;
+    let published = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
+    let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
+    if roots.first() != published.raw_project_root.as_ref() {
         return Err(FreshChatError::NotReady);
     }
-    let caps_snapshot = caps.caps.as_ref().ok_or(FreshChatError::NotReady)?.clone();
-    drop(caps);
     let mut candidate = ChatSession::new(String::new());
-    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &caps_snapshot, &modes.registry, seed)
+    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &published.caps, &modes.registry, seed)
         .map_err(FreshChatError::Invalid)?;
     if let Some(title) = title {
         candidate.thread.title = title;
     }
 
-    let sessions = &app.chat.sessions;
-    let mut map = sessions.fresh_entries().await;
-    let caps = app.gcx.caps_state.try_read().map_err(|_| FreshChatError::NotReady)?;
-    if !caps.caps.as_ref().is_some_and(|current| Arc::ptr_eq(current, &caps_snapshot))
-        || !caps.last_error.is_empty()
-    {
-        return Err(FreshChatError::NotReady);
-    }
     let (chat_id, slot) = loop {
         let chat_id = uuid::Uuid::new_v4().to_string();
         if reserved_for_delete(sessions, &chat_id) {
@@ -817,25 +803,33 @@ pub(super) async fn create_fresh_ordinary_chat(
     let mut unpublished = session.try_lock().expect("fresh session is private");
     let mut result = Err(FreshChatError::NotReady);
     refresh.with_current_modes(mode_generation, || {
-        refresh.with_current_caps(caps_generation, || {
-            result = super::trajectories::bind_fresh_writer(
-                app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,
-            ).map_err(|error| {
-                warn!(%chat_id, %error, "Could not queue the initial trajectory snapshot");
-                FreshChatError::Closing
-            });
-            if result.is_ok() {
-                app.gcx.draft_settings.retire(&chat_id);
-                slot.insert(session.clone());
-                sessions.publish_fresh_entry(&mut unpublished);
-            }
+        let authority = &app.gcx.provider_dispatch_authority;
+        let provider = authority.snapshot();
+        let model = &unpublished.thread.model;
+        let provider_id = model.split('/').next().unwrap_or_default();
+        if authority.is_closed()
+            || provider.instance(provider_id).caps_revision != published.provider_revisions.get(provider_id).copied()
+        {
+            result = Err(FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(model.clone())));
+            return;
+        }
+        result = super::trajectories::bind_fresh_writer(
+            app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,
+        ).map_err(|error| {
+            warn!(%chat_id, %error, "Could not queue the initial trajectory snapshot");
+            FreshChatError::Closing
         });
+        if result.is_ok() {
+            app.gcx.draft_settings.retire(&chat_id);
+            slot.insert(session.clone());
+            sessions.publish_fresh_entry(&mut unpublished);
+        }
     });
+    drop(roots);
     result?;
     let thread = unpublished.thread.clone();
     drop(unpublished);
     drop(map);
-    drop(caps);
 
     let hook_app = app.clone();
     let hook_id = chat_id.clone();
@@ -2100,9 +2094,18 @@ mod tests {
         assert!(live.runtime.interruption.is_none());
         drop(live);
         let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task).await.unwrap();
-        let held = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), board_execution(&app, &session)).await.unwrap().unwrap().is_some());
-        drop(held);
+        let held_board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+        let held_sessions = app.chat.sessions.write().await;
+        let execution = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            board_execution(&app, &session),
+        )
+        .await
+        .expect("board execution must not wait for unrelated registry writes")
+        .unwrap();
+        assert!(execution.is_some());
+        drop(held_sessions);
+        drop(held_board);
         let execution = crate::tasks::admission::current_execution(&app, &chat).unwrap();
         let wait = execution.begin_wait();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -2129,6 +2132,14 @@ mod tests {
         drop(wait);
         abort.store(false, Ordering::SeqCst);
         assert!(crate::tasks::admission::ExecutionUnavailable::Cancelled.persistent());
+        let replacement = Arc::new(AMutex::new(ChatSession::new(chat.clone())));
+        app.chat.sessions.write().await.insert(chat.clone(), replacement);
+        assert!(matches!(
+            board_execution(&app, &session).await,
+            Err(crate::tasks::admission::ExecutionUnavailable::StaleBinding(
+                crate::tasks::admission::StaleReason::SessionReplaced,
+            ))
+        ));
         crate::tasks::admission::end(&chat).await;
     }
 

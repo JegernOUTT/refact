@@ -1069,8 +1069,8 @@ pub fn redact_privacy_blocked_paths(value: &mut serde_json::Value, privacy: &Arc
 }
 
 async fn apply_privacy_filter(app: &AppState, payload: &mut HookPayload) {
-    let privacy = crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
     if let Some(input) = payload.tool_input.as_mut() {
+        let privacy = crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
         redact_privacy_blocked_paths(input, &privacy);
     }
 }
@@ -1105,6 +1105,27 @@ pub(crate) const STALE_PROMPT_HOOK_SCOPE: &str = "prompt hook authority changed 
 const CANCELLED_PROMPT_HOOK: &str = "prompt hook cancelled";
 const MAX_PINNED_HOOK_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_PROMPT_HOOK_STDIN_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptHookCaptureError {
+    MissingCheckout,
+    UnresolvedRegistration,
+    StaleScope,
+    Cancelled,
+}
+
+impl std::fmt::Display for PromptHookCaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MissingCheckout => "prompt hook checkout directory is missing",
+            Self::UnresolvedRegistration => "prompt hook worktree registration is unresolved",
+            Self::StaleScope => STALE_PROMPT_HOOK_SCOPE,
+            Self::Cancelled => CANCELLED_PROMPT_HOOK,
+        })
+    }
+}
+
+impl std::error::Error for PromptHookCaptureError {}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PromptHookCancellation {
@@ -1302,9 +1323,9 @@ impl PromptHookView {
         project: Option<PathBuf>,
         checkout: Option<(PathBuf, PathBuf)>,
         cancellation: PromptHookCancellation,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, PromptHookCaptureError> {
         let scope = app.workspace.documents_state.workspace_folders.clone();
-        let roots = scope.lock().map_err(|_| STALE_PROMPT_HOOK_SCOPE)?.clone();
+        let roots = scope.lock().map_err(|_| PromptHookCaptureError::StaleScope)?.clone();
         let shutdown = app.gcx.shutdown.clone();
         let config_dir = app.paths.config_dir.clone();
         let cache_dir = app.paths.cache_dir.clone();
@@ -1313,30 +1334,43 @@ impl PromptHookView {
         let cache = app.gcx.prompt_hook_metadata.clone();
         let view = tokio::select! {
             biased;
-            _ = prompt_hook_cancelled(&cancellation, &shutdown) => return Err(CANCELLED_PROMPT_HOOK),
+            _ = prompt_hook_cancelled(&cancellation, &shutdown) => return Err(PromptHookCaptureError::Cancelled),
             view = tokio::task::spawn_blocking({
                 let cancellation = cancellation.clone();
                 let shutdown = shutdown.clone();
                 move || {
                     let registry = checkout.as_ref().map(|_| refact_worktrees::service::registry_revision(&cache_dir));
                     let capture = || {
+                        if let Some((root, _)) = checkout.as_ref() {
+                            match fs::metadata(root) {
+                                Ok(metadata) if metadata.is_dir() => {}
+                                Ok(_) => return Err(PromptHookCaptureError::MissingCheckout),
+                                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                                    return Err(PromptHookCaptureError::MissingCheckout);
+                                }
+                                Err(_) => return Err(PromptHookCaptureError::StaleScope),
+                            }
+                        }
                         let projects = crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &roots);
                         if let Some((root, source)) = checkout {
-                            let source = dunce::canonicalize(source).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
-                            let root = dunce::canonicalize(root).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+                            let source = dunce::canonicalize(source).map_err(|_| PromptHookCaptureError::StaleScope)?;
+                            let root = dunce::canonicalize(root).map_err(|_| PromptHookCaptureError::StaleScope)?;
                             if project.as_ref().is_some_and(|p| !dunce::canonicalize(p).is_ok_and(|p| p == source))
                                 || !projects.contains(&source)
-                                || !crate::files_correction::registered_worktree_path_mappings_uncached(&cache_dir)
-                                    .iter().any(|entry| entry.root == root && entry.source_root == source)
                             {
-                                return Err(STALE_PROMPT_HOOK_SCOPE);
+                                return Err(PromptHookCaptureError::StaleScope);
+                            }
+                            if !crate::files_correction::registered_worktree_path_mappings_uncached(&cache_dir)
+                                .iter().any(|entry| entry.root == root && entry.source_root == source)
+                            {
+                                return Err(PromptHookCaptureError::UnresolvedRegistration);
                             }
                             return Ok((Some(source), Some(root)));
                         }
                         let project = match project {
                             Some(project) => {
-                                let root = dunce::canonicalize(project).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
-                                if !projects.contains(&root) { return Err(STALE_PROMPT_HOOK_SCOPE); }
+                                let root = dunce::canonicalize(project).map_err(|_| PromptHookCaptureError::StaleScope)?;
+                                if !projects.contains(&root) { return Err(PromptHookCaptureError::StaleScope); }
                                 Some(root)
                             }
                             None => projects.into_iter().next(),
@@ -1344,14 +1378,15 @@ impl PromptHookView {
                         Ok((project.clone(), project))
                     };
                     let (project, cwd) = if config.enabled { capture()? } else { (None, None) };
-                    let mut view = Self::capture_files(cwd, project, config, config_dir, global_claude, scope, roots, cancellation, shutdown, Some(cache))?;
+                    let mut view = Self::capture_files(cwd, project, config, config_dir, global_claude, scope, roots, cancellation, shutdown, Some(cache))
+                        .map_err(|_| PromptHookCaptureError::StaleScope)?;
                     if let Some(registry) = registry.filter(|_| view.has_hooks()) {
-                        if registry.try_read_current().is_none() { return Err(STALE_PROMPT_HOOK_SCOPE); }
+                        if registry.try_read_current().is_none() { return Err(PromptHookCaptureError::StaleScope); }
                         Arc::get_mut(&mut view.evidence).expect("new hook view has unique evidence").registry = Some(registry);
                     }
                     Ok(view)
                 }
-            }) => view.map_err(|_| STALE_PROMPT_HOOK_SCOPE)??,
+            }) => view.map_err(|_| PromptHookCaptureError::StaleScope)??,
         };
         Ok(view)
     }
@@ -2643,6 +2678,19 @@ mod tests {
         )
     }
 
+    fn worktree_checkout_paths(cache_dir: &Path, source: &Path) -> (PathBuf, PathBuf) {
+        let hash = refact_worktrees::service::project_hash_for_path(source);
+        let root = cache_dir.join("worktrees").join(hash).join("prompt-hook-test");
+        (root, source.to_path_buf())
+    }
+
+    fn write_worktree_registration(cache_dir: &Path, source: &Path, content: &[u8]) {
+        let hash = refact_worktrees::service::project_hash_for_path(source);
+        let registry_dir = cache_dir.join("worktrees").join(hash);
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::write(registry_dir.join("index.json"), content).unwrap();
+    }
+
     #[test]
     fn hook_metadata_caches_absence_until_an_authoritative_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -2699,6 +2747,101 @@ mod tests {
         let view = capture().unwrap();
         write_prompt_config(&config, &["echo old"]); // same length, different exact bytes
         assert!(!view.evidence.is_current());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_capture_classifies_missing_checkout_and_malformed_registration() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let source = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &source, true).await;
+        write_prompt_config(&config, &["echo prompt"]);
+        let (root, source) = worktree_checkout_paths(&app.paths.cache_dir, &source);
+        let capture = |root: PathBuf| {
+            PromptHookView::capture(
+                &app,
+                Some(source.clone()),
+                Some((root, source.clone())),
+                PromptHookCancellation::default(),
+            )
+        };
+
+        assert_eq!(
+            capture(root.clone()).await.err(),
+            Some(PromptHookCaptureError::MissingCheckout)
+        );
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        fs::write(&root, b"not a directory").unwrap();
+        assert_eq!(
+            capture(root.clone()).await.err(),
+            Some(PromptHookCaptureError::MissingCheckout)
+        );
+
+        fs::remove_file(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        write_worktree_registration(
+            &app.paths.cache_dir,
+            &source,
+            b"{malformed registry",
+        );
+        assert_eq!(
+            capture(root).await.err(),
+            Some(PromptHookCaptureError::UnresolvedRegistration)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_capture_accepts_a_registered_existing_checkout() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let source = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &source, true).await;
+        write_prompt_config(&config, &["echo prompt"]);
+        let (root, source) = worktree_checkout_paths(&app.paths.cache_dir, &source);
+        fs::create_dir_all(&root).unwrap();
+        let hash = refact_worktrees::service::project_hash_for_path(&source);
+        let registry = serde_json::json!({
+            "schema_version": 1,
+            "source_workspace_root": source,
+            "project_hash": hash,
+            "records": [{
+                "meta": {
+                    "id": "prompt-hook-test",
+                    "kind": "chat",
+                    "root": root,
+                    "source_workspace_root": source,
+                    "repo_root": source,
+                    "enforce": true
+                },
+                "created_at": "test",
+                "updated_at": "test",
+                "references": []
+            }]
+        });
+        write_worktree_registration(
+            &app.paths.cache_dir,
+            &source,
+            serde_json::to_vec(&registry).unwrap().as_slice(),
+        );
+
+        let view = PromptHookView::capture(
+            &app,
+            Some(source.clone()),
+            Some((root.clone(), source.clone())),
+            PromptHookCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(view.has_hooks());
+        assert_eq!(view.project_dir(), root.to_str().unwrap());
+        assert!(view.evidence.registry.is_some());
+        assert!(view.evidence.is_current());
     }
 
     #[cfg(unix)]

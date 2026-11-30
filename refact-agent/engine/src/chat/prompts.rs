@@ -363,10 +363,10 @@ fn models_info_snapshot_from(
 }
 
 pub(crate) async fn models_info_snapshot(app: &AppState) -> String {
-    let caps = app.gcx.caps_state.read().await.caps.clone();
+    let published = app.gcx.published_chat_caps.load();
     let policy_load = app.gcx.privacy_policy_load.read().unwrap().clone();
     models_info_snapshot_from(
-        caps.as_deref(),
+        published.as_ref().map(|published| published.caps.as_ref()),
         &policy_load.policy,
         policy_load.error.is_some(),
     )
@@ -1258,6 +1258,18 @@ mod tests {
             std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn models_info_uses_committed_caps_during_publication() {
+        let (_temp, app) = models_info_test_app().await;
+        install_models_info_caps(&app).await;
+        install_models_info_policy(&app);
+        let _publication = app.gcx.caps_state.write().await;
+        let result = futures::FutureExt::now_or_never(models_info_snapshot(&app))
+            .expect("prompt model info must not wait for the caps writer");
+        assert!(result.contains("default → anthropic/claude-sonnet-4.5"));
+        assert!(result.contains("light → openai/gpt-5-mini"));
     }
 
     fn install_models_info_policy(app: &AppState) {

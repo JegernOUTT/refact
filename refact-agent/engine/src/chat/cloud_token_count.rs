@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use futures::FutureExt;
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE};
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -23,29 +24,21 @@ use crate::providers::{oauth_refresh::resolve_live_oauth_model, ProviderRegistry
 use refact_core::model_caps::{ANTHROPIC_CLOUD_TOKENIZER, CLAUDE_CLOUD_TOKENIZER_ALIAS};
 
 const CLOUD_TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
-const CLOUD_TOKEN_COUNT_FALLBACK_WAIT: Duration = Duration::from_millis(200);
-
-pub(crate) async fn finish_input_token_count(
+pub(crate) fn take_ready_input_token_count(
     task: Option<tokio_util::task::AbortOnDropHandle<Option<CloudInputTokenCount>>>,
     stream_has_usage: bool,
-    abort_token: tokio_util::sync::CancellationToken,
 ) -> Option<CloudInputTokenCount> {
     let mut task = task?;
     if stream_has_usage {
         return None;
     }
-    tokio::select! {
-        biased;
-        result = tokio::task::unconstrained(&mut task) => match result {
-            Ok(usage) => usage,
-            Err(err) if !err.is_cancelled() => {
-                warn!(error = %err, "cloud token count task failed");
-                None
-            }
-            _ => None,
-        },
-        _ = super::stream_core::wait_for_abort_signal(Some(abort_token)) => None,
-        _ = tokio::time::sleep(CLOUD_TOKEN_COUNT_FALLBACK_WAIT) => None,
+    match tokio::task::unconstrained(&mut task).now_or_never()? {
+        Ok(usage) => usage,
+        Err(err) if !err.is_cancelled() => {
+            warn!(error = %err, "cloud token count task failed");
+            None
+        }
+        _ => None,
     }
 }
 
@@ -468,55 +461,42 @@ mod tests {
     use crate::call_validation::ChatMessage;
     use crate::llm::WireFormat;
 
-    #[tokio::test(start_paused = true)]
-    async fn ready_cloud_count_is_preserved_on_stop() {
-
-        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
-            Some(CloudInputTokenCount {
-                usage: ChatUsage {
-                    prompt_tokens: 42,
-                    total_tokens: 42,
-                    ..Default::default()
-                },
-                output_token_reserve: 8,
-            })
-        }));
-        while !task.is_finished() {
-            tokio::task::yield_now().await;
+    #[tokio::test]
+    async fn completed_cloud_count_is_used_only_without_stream_usage() {
+        for stream_has_usage in [true, false] {
+            let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+                Some(CloudInputTokenCount {
+                    usage: ChatUsage {
+                        prompt_tokens: 42,
+                        total_tokens: 42,
+                        ..Default::default()
+                    },
+                    output_token_reserve: 8,
+                })
+            }));
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let usage = take_ready_input_token_count(Some(task), stream_has_usage);
+            if stream_has_usage {
+                assert!(usage.is_none());
+            } else {
+                let usage = usage.expect("a completed count is available as fallback");
+                assert_eq!(usage.usage.prompt_tokens, 42);
+                assert_eq!(usage.output_token_reserve, 8);
+            }
         }
-        let started = tokio::time::Instant::now();
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        cancellation.cancel();
-        let usage = finish_input_token_count(Some(task), false, cancellation)
-        .await
-        .expect("Stop must preserve a completed count");
-        assert_eq!(usage.usage.prompt_tokens, 42);
-        assert_eq!(usage.output_token_reserve, 8);
-        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn slow_cloud_count_does_not_delay_stream_usage_or_stop() {
-        for (stream_usage, stopped, expected_ms) in
-            [(true, false, 0), (false, true, 0), (false, false, 200)]
-        {
-            let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                None
-            }));
-            let started = tokio::time::Instant::now();
-            let cancellation = tokio_util::sync::CancellationToken::new();
-            if stopped {
-                cancellation.cancel();
-            }
-            assert!(super::finish_input_token_count(Some(task), stream_usage, cancellation)
-            .await
-            .is_none());
-            assert_eq!(
-                started.elapsed(),
-                std::time::Duration::from_millis(expected_ms)
-            );
-        }
+    #[tokio::test]
+    async fn pending_cloud_count_is_cancelled_without_waiting() {
+        let (mut release, held) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            held.await.unwrap();
+            panic!("the pending count must be cancelled, not released")
+        }));
+        assert!(take_ready_input_token_count(Some(task), false).is_none());
+        release.closed().await;
     }
 
     #[tokio::test]
@@ -557,7 +537,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         {
             let mut registry = gcx.providers.write().await;
-            let live = registry.get_mut("claude_code").unwrap();
+            let mut live = registry.get_mut("claude_code").unwrap();
             live.as_any_mut()
                 .downcast_mut::<ClaudeCodeProvider>()
                 .unwrap()

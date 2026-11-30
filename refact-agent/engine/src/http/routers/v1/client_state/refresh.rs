@@ -234,6 +234,33 @@ enum LocalRefresh {
     Retry,
 }
 
+fn commit_local_refresh(
+    refresh: &MetadataRefresh,
+    file_generation: u64,
+    generation: u64,
+    defaults_changed: bool,
+    reconcile: impl FnOnce() -> Option<bool>,
+) -> Option<(u64, bool)> {
+    let mut committed = None;
+    refresh.provider_files.with_current(file_generation, || {
+        let mut current = refresh.caps.generation.write();
+        if *current != generation {
+            return;
+        }
+        let Some(provider_changed) = reconcile() else {
+            return;
+        };
+        let changed = provider_changed || defaults_changed;
+        if changed {
+            *current = current.wrapping_add(1);
+            refresh.legacy_caps.update();
+            refresh.caps_revisions.send_replace(());
+        }
+        committed = Some((*current, changed));
+    });
+    committed
+}
+
 async fn refresh_local_caps(
     gcx: &Arc<GlobalContext>,
     file_generation: u64,
@@ -270,53 +297,42 @@ async fn refresh_local_caps(
         }
     };
     let defaults = normalized_defaults(&observed);
-    let (registry_revision, providers, committed_generation, changed) = {
-        let mut registry = gcx.providers.write().await;
-        let mut committed = None;
-        refresh.provider_files.with_current(file_generation, || {
-            let mut current = refresh.caps.generation.write();
-            if *current != generation {
-                return;
-            }
-            let Some(provider_changed) =
-                registry.reconcile_disk(observed, observed_revision, &revisions)
-            else {
-                return;
-            };
-            let defaults_changed = defaults
-                .as_ref()
-                .is_ok_and(|defaults| previous_defaults.as_ref() != Some(defaults));
-            let changed = provider_changed || defaults_changed;
-            if changed {
-                *current = current.wrapping_add(1);
-                refresh.legacy_caps.update();
-                refresh.caps_revisions.send_replace(());
-            }
-            *projection_dirty |= changed;
-            committed = Some((*current, changed));
-        });
-        let Some((committed_generation, changed)) = committed else {
-            return LocalRefresh::Retry;
-        };
-        let providers = registry
-            .iter()
-            .filter_map(|(id, provider)| {
-                registry
-                    .instance_revisions()
-                    .get(id)
-                    .map(|revision| (*revision, provider.clone_box()))
-            })
-            .collect::<Vec<_>>();
-        (
-            registry.revision(),
-            providers,
-            committed_generation,
-            changed,
-        )
+    let defaults_changed = defaults
+        .as_ref()
+        .is_ok_and(|defaults| previous_defaults.as_ref() != Some(defaults));
+    let reader = gcx.providers.read().await;
+    let (registry, committed) = if reader.disk_reconcile_needs_write(&observed) {
+        drop(reader);
+        let mut writer = gcx.providers.write().await;
+        let committed = commit_local_refresh(
+            refresh, file_generation, generation, defaults_changed,
+            || writer.reconcile_disk(observed, observed_revision, &revisions),
+        );
+        (tokio::sync::RwLockWriteGuard::downgrade(writer), committed)
+    } else {
+        let committed = commit_local_refresh(
+            refresh, file_generation, generation, defaults_changed, || Some(false),
+        );
+        (reader, committed)
     };
+    let Some((committed_generation, changed)) = committed else {
+        return LocalRefresh::Retry;
+    };
+    *projection_dirty |= changed;
     if !*projection_dirty {
         return LocalRefresh::Applied;
     }
+    let registry_revision = registry.revision();
+    let providers = registry
+        .iter()
+        .filter_map(|(id, provider)| {
+            registry
+                .instance_revisions()
+                .get(id)
+                .map(|revision| (*revision, provider.clone_box()))
+        })
+        .collect::<Vec<_>>();
+    drop(registry);
     if let (true, Ok(defaults)) = (changed, &defaults) {
         *previous_defaults = Some(defaults.clone());
     }
@@ -561,6 +577,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn defaults_only_refresh_does_not_take_a_provider_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let provider_dir = gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&provider_dir).unwrap();
+        replace_yaml(&provider_dir.join("local.yaml"), "base_provider: vllm\nendpoint: http://127.0.0.1:1\n");
+        let refresh = &gcx.client_state_refresh;
+        let mut defaults = Some(ProviderDefaults::default());
+        let mut dirty = false;
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(tokio::time::timeout(timeout, refresh_local_caps(
+            &gcx, refresh.provider_files.current(), &mut defaults, &mut dirty,
+        )).await.unwrap(), LocalRefresh::Applied));
+        let live_provider = gcx.providers.read().await;
+        let revision = live_provider.instance_revisions()["local"];
+        let before = refresh.caps_generation();
+
+        for change_defaults in [false, true] {
+            if change_defaults {
+                replace_yaml(&provider_dir.join("defaults.yaml"), "chat:\n  model: local/example\n");
+            }
+            refresh.provider_files_changed();
+            let result = tokio::time::timeout(timeout, refresh_local_caps(
+                &gcx, refresh.provider_files.current(), &mut defaults, &mut dirty,
+            )).await.expect("a read-only provider scan must not require the registry writer");
+            assert!(matches!(result, LocalRefresh::Applied));
+            assert_eq!(refresh.caps_generation(), before + u64::from(change_defaults));
+            assert_eq!(live_provider.instance_revisions()["local"], revision);
+        }
+        assert_eq!(defaults.unwrap().chat.model.as_deref(), Some("local/example"));
+    }
+
+    #[tokio::test]
     async fn global_watcher_pushes_external_edits_and_deletes_without_caps_requests() {
         let dir = tempfile::tempdir().unwrap();
         let gcx =
@@ -756,9 +805,10 @@ pub(crate) mod tests {
         let revisions = registry.instance_revisions().clone();
         let revision = registry.revision();
         let stale = observe("stale");
-        let provider = registry.get_mut("custom").unwrap();
+        let mut provider = registry.get_mut("custom").unwrap();
         provider.set_model_enabled("initial", false);
         provider.set_model_enabled("committed", true);
+        drop(provider);
         assert_eq!(registry.reconcile_disk(stale, revision, &revisions), None);
         assert_eq!(
             registry.get("custom").unwrap().enabled_models(),

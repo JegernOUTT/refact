@@ -449,6 +449,37 @@ async fn approval_for_parent_with_agent_approval_still_goes_to_parent() {
 }
 
 #[tokio::test]
+async fn parent_replaced_at_approval_settlement_cannot_grant_the_old_request() {
+    let fixture = fixture().await;
+    let parent = parent(&fixture, true).await;
+    let call = fixture.call("shell");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut future = Box::pin(super::BEFORE_APPROVAL_SETTLEMENT.scope(
+        (entered.clone(), release.clone()),
+        request(&fixture.app, &fixture.ccx, &call, "needs approval"),
+    ));
+    let pending = ready(&fixture, &mut future, &parent).await;
+    let ledger = &fixture.app.agent_approvals;
+    ledger.decide("parent", pending.run_generation, &pending.id, true, now_ms()).unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut future => panic!("approval settled before the test barrier: {result:?}"),
+            _ = entered.notified() => {},
+        }
+    }).await.expect("decision must reach settlement");
+    let replacement = Arc::new(Mutex::new(ChatSession::new("parent".into())));
+    fixture.app.chat.sessions.write().await.insert("parent".into(), replacement);
+    release.notify_one();
+
+    assert_eq!(future.await.unwrap_err(), "parent session changed before recording approval");
+    assert!(fixture.ccx.lock().await.approved_executions.is_empty());
+    assert!(ledger.consume(&pending.id, &call.id, &pending.args, now_ms()).is_ok(),
+        "refusal must leave the ledger entry unconsumed");
+}
+
+#[tokio::test]
 async fn escalated_approval_is_never_auto_approved() {
     for answer in ["approve", "expire"] {
         let fixture = fixture().await;

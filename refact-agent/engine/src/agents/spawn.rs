@@ -336,6 +336,27 @@ pub(crate) struct RecoveredRun {
     pending_replacement: Option<ReplacementIntent>,
 }
 
+fn validate_committed_resume_model(app: &AppState, model: &str) -> Result<(), &'static str> {
+    let unavailable = "saved child model unavailable";
+    if model.trim().is_empty() {
+        return Err(unavailable);
+    }
+    let published = app.gcx.published_chat_caps.load();
+    let published = published.as_ref().ok_or(unavailable)?;
+    let record = crate::caps::resolve_chat_model(published.caps.clone(), model)
+        .map_err(|_| unavailable)?;
+    let provider_id = record.base.id.split('/').next().unwrap_or_default();
+    let authority = &app.gcx.provider_dispatch_authority;
+    let provider = authority.snapshot();
+    if authority.is_closed()
+        || provider.instance(provider_id).caps_revision
+            != published.provider_revisions.get(provider_id).copied()
+    {
+        return Err(unavailable);
+    }
+    Ok(())
+}
+
 pub(crate) async fn recover_run_config(
     app: &AppState,
     parent_chat_id: &str,
@@ -348,16 +369,16 @@ pub(crate) async fn recover_run_config(
     let parent = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(parent_chat_id)
-        .cloned()
+        .committed_session(parent_chat_id)
         .ok_or("parent session unavailable")?;
     let (source, parent_thread) = {
-        let parent = parent.lock().await;
+        let session = parent.lock().await;
+        if session.closed || !app.chat.sessions.is_committed_owner(parent_chat_id, &parent) {
+            return Err("parent session changed before recovery".into());
+        }
         (
-            crate::coordination::scope::session_source_root(&parent),
-            parent.thread.clone(),
+            crate::coordination::scope::session_source_root(&session),
+            session.thread.clone(),
         )
     };
     let root = trusted_project_root(app, source).await?;
@@ -600,11 +621,7 @@ pub(crate) async fn recover_run_config(
     };
     let authority_migrated = matches!(config.tools, crate::subchat::ToolsPolicy::All);
     config.tools = super::tool_authority::intersect(&config.tools, &ceiling);
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .map_err(|_| "saved child model unavailable")?;
-    crate::caps::resolve_chat_model(caps, &config.model)
-        .map_err(|_| "saved child model unavailable")?;
+    validate_committed_resume_model(app, &config.model)?;
     Ok(RecoveredRun {
         config,
         root,
@@ -1980,6 +1997,28 @@ mod accepted_launch_tests {
     use super::*;
 
     #[tokio::test]
+    async fn resume_model_validation_uses_committed_caps_and_rejects_provider_removal() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        app.gcx.providers.write().await.add(refact_providers::create_provider("openai").unwrap());
+        let model = "openai/gpt-4o";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = model.into();
+        caps.chat_models.insert(model.into(), Arc::new(crate::caps::ChatModelRecord {
+            base: crate::caps::BaseModelRecord { id: model.into(), ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
+        let legacy = app.gcx.caps_state.write().await;
+        let mut providers = app.gcx.providers.write().await;
+        assert_eq!(validate_committed_resume_model(&app, model), Ok(()));
+        assert!(validate_committed_resume_model(&app, "").is_err());
+        assert!(validate_committed_resume_model(&app, "openai/missing").is_err());
+        assert!(providers.remove("openai").is_some());
+        assert!(validate_committed_resume_model(&app, model).is_err());
+        drop(legacy);
+    }
+
+    #[tokio::test]
     #[serial_test::serial(test_runner)]
     async fn queued_launch_freezes_then_narrows_parent_authority_without_mutating_seed() {
         let (_gcx, app, parent, workspace) =
@@ -3234,25 +3273,24 @@ async fn resume_agent_for_parent_run(
     let parent = app
         .chat
         .sessions
-        .read()
-        .await
-        .get(parent_chat_id)
-        .cloned()
+        .committed_session(parent_chat_id)
         .ok_or("parent session is unavailable")?;
-    let parent = parent.lock().await.thread.clone();
-    config.autonomous_no_confirm &= parent.autonomous_no_confirm;
-    config.auto_approve_editing_tools &=
-        parent.auto_approve_editing_tools || parent.autonomous_no_confirm;
+    {
+        let session = parent.lock().await;
+        if session.closed
+            || !Arc::ptr_eq(&session.abort_flag, &parent_abort)
+            || !app.chat.sessions.is_committed_owner(parent_chat_id, &parent)
+        {
+            return Err("parent session changed before resume".into());
+        }
+        config.autonomous_no_confirm &= session.thread.autonomous_no_confirm;
+        config.auto_approve_editing_tools &=
+            session.thread.auto_approve_editing_tools || session.thread.autonomous_no_confirm;
+    }
     config.auto_approve_dangerous_commands &=
         super::approval::dangerous_confirmation_enabled(&app, parent_chat_id).await;
-    let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-        .await
-        .map_err(|_| {
-            "saved child model is unavailable; resume cannot silently change it".to_string()
-        })?;
-    crate::caps::resolve_chat_model(caps, &config.model).map_err(|_| {
-        "saved child model is unavailable; resume cannot silently change it".to_string()
-    })?;
+    validate_committed_resume_model(&app, &config.model)
+        .map_err(|_| "saved child model is unavailable; resume cannot silently change it")?;
     let generation = old
         .run_generation
         .checked_add(1)
@@ -3521,12 +3559,7 @@ async fn resume_agent_for_parent_run(
                 config.auto_approve_editing_tools &= current_config.auto_approve_editing_tools;
                 config.auto_approve_dangerous_commands &=
                     current_config.auto_approve_dangerous_commands;
-                let caps =
-                    crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-                        .await
-                        .map_err(|_| "saved child model unavailable")?;
-                crate::caps::resolve_chat_model(caps, &config.model)
-                    .map_err(|_| "saved child model unavailable")?;
+                validate_committed_resume_model(&app, &config.model)?;
                 let deliveries = super::delivery::drain_authorized(&app, &agent_id, true).await?;
                 let mut followup_messages = Vec::new();
                 for delivery in &deliveries {

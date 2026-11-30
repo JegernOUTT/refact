@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -79,6 +80,92 @@ pub fn create_provider(name: &str) -> Option<Box<dyn ProviderTrait>> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ProviderInstanceAuthority {
+    pub revision: Option<u64>,
+    pub caps_revision: Option<u64>,
+    pub auth_epoch: Option<u64>,
+}
+
+/// Only the access credential needed to dispatch; never holds a refresh token.
+/// Intentionally not serializable or printable.
+pub struct OAuthDispatchCredential {
+    pub base: &'static str,
+    pub access_token: String,
+    pub expires_at: i64,
+    pub claude_console: bool,
+}
+
+impl OAuthDispatchCredential {
+    fn from_provider(provider: &dyn ProviderTrait) -> Option<Self> {
+        let any = provider.as_any();
+        let (base, access_token, expires_at, claude_console) =
+            if let Some(provider) = any.downcast_ref::<OpenAICodexProvider>() {
+                let tokens = &provider.oauth_tokens;
+                ("openai_codex", &tokens.access_token, tokens.expires_at, false)
+            } else if let Some(provider) = any.downcast_ref::<XAIOAuthProvider>() {
+                let tokens = &provider.oauth_tokens;
+                ("xai_oauth", &tokens.access_token, tokens.expires_at, false)
+            } else if let Some(provider) = any.downcast_ref::<GoogleAntigravityProvider>() {
+                let tokens = &provider.oauth_tokens;
+                ("google_antigravity", &tokens.access_token, tokens.expires_at, false)
+            } else if let Some(provider) = any.downcast_ref::<ClaudeCodeProvider>() {
+                let mode = provider.oauth_mode()?;
+                let tokens = provider.active_oauth_tokens();
+                if tokens.oauth_mode.as_ref().is_some_and(|saved| saved != &mode) {
+                    return None;
+                }
+                ("claude_code", &tokens.access_token, tokens.expires_at, provider.is_console_oauth())
+            } else {
+                return None;
+            };
+        (provider.base_provider_name() == base).then(|| Self {
+            base,
+            access_token: access_token.clone(),
+            expires_at,
+            claude_console,
+        })
+    }
+}
+
+struct ProviderDispatchEntry {
+    authority: ProviderInstanceAuthority,
+    oauth: Option<OAuthDispatchCredential>,
+}
+
+#[derive(Default)]
+pub struct ProviderDispatchSnapshot(HashMap<String, ProviderDispatchEntry>);
+
+impl ProviderDispatchSnapshot {
+    pub fn instance(&self, id: &str) -> ProviderInstanceAuthority {
+        self.0.get(id).map(|entry| entry.authority).unwrap_or_default()
+    }
+
+    pub fn oauth_credential(&self, id: &str) -> Option<&OAuthDispatchCredential> {
+        self.0.get(id)?.oauth.as_ref()
+    }
+}
+
+/// Live dispatch authority, independent of the lock protecting provider objects.
+/// Revisions and OAuth access credentials are published together; observers
+/// never acquire the provider registry lock.
+#[derive(Clone)]
+pub struct ProviderDispatchAuthority(tokio::sync::watch::Receiver<ProviderDispatchSnapshot>);
+
+impl ProviderDispatchAuthority {
+    pub fn snapshot(&self) -> tokio::sync::watch::Ref<'_, ProviderDispatchSnapshot> {
+        self.0.borrow()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
 pub struct ProviderRegistry {
     providers: Vec<Box<dyn ProviderTrait>>,
     revision: u64,
@@ -89,7 +176,49 @@ pub struct ProviderRegistry {
     oauth_file_transactions: HashMap<String, std::sync::Weak<()>>,
     auth_epochs: HashMap<String, u64>,
     changes: tokio::sync::watch::Sender<u64>,
+    dispatch: tokio::sync::watch::Sender<ProviderDispatchSnapshot>,
     quota_observed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderMutationKind {
+    Structural,
+    OAuthRotation,
+    AuthRevocation,
+}
+
+/// Publishes the updated provider and its revision together when the edit ends.
+pub struct ProviderMutation<'a> {
+    registry: &'a mut ProviderRegistry,
+    index: usize,
+    id: String,
+    kind: ProviderMutationKind,
+}
+
+impl Deref for ProviderMutation<'_> {
+    type Target = dyn ProviderTrait;
+
+    fn deref(&self) -> &Self::Target {
+        self.registry.providers[self.index].as_ref()
+    }
+}
+
+impl DerefMut for ProviderMutation<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.registry.providers[self.index].as_mut()
+    }
+}
+
+impl Drop for ProviderMutation<'_> {
+    fn drop(&mut self) {
+        // An interrupted mutation is not a completed same-identity rotation.
+        let kind = if std::thread::panicking() {
+            ProviderMutationKind::AuthRevocation
+        } else {
+            self.kind
+        };
+        self.registry.finish_mutation(&self.id, kind);
+    }
 }
 
 fn same_oauth_settings(current: &dyn ProviderTrait, next: &dyn ProviderTrait) -> bool {
@@ -181,8 +310,31 @@ impl ProviderRegistry {
             oauth_file_transactions: HashMap::new(),
             auth_epochs: HashMap::new(),
             changes: tokio::sync::watch::channel(0).0,
+            dispatch: tokio::sync::watch::channel(ProviderDispatchSnapshot::default()).0,
             quota_observed: Default::default(),
         }
+    }
+
+    pub fn dispatch_authority(&self) -> ProviderDispatchAuthority {
+        ProviderDispatchAuthority(self.dispatch.subscribe())
+    }
+
+    fn publish_dispatch(&self, id: &str) {
+        let revision = self.instance_revisions.get(id).copied();
+        let authority = ProviderInstanceAuthority {
+            revision,
+            caps_revision: self.instance_caps_revision(id),
+            auth_epoch: self.auth_epoch(id),
+        };
+        let oauth = self.get(id).and_then(OAuthDispatchCredential::from_provider);
+        self.dispatch.send_modify(|snapshot| {
+            if revision.is_some() {
+                snapshot.0.insert(id.to_owned(), ProviderDispatchEntry { authority, oauth });
+            } else {
+                snapshot.0.remove(id);
+            }
+        });
+        self.changes.send_replace(self.revision);
     }
 
     pub fn add(&mut self, mut provider: Box<dyn ProviderTrait>) {
@@ -201,7 +353,7 @@ impl ProviderRegistry {
         }
         self.instance_caps_revisions
             .insert(name.clone(), self.revision);
-        self.instance_revisions.insert(name, self.revision);
+        self.instance_revisions.insert(name.clone(), self.revision);
         if let Some(provider) = provider.as_any_mut().downcast_mut::<XAIOAuthProvider>() {
             provider.notify_quota_observed(self.quota_observed.clone());
         }
@@ -210,7 +362,7 @@ impl ProviderRegistry {
         } else {
             self.providers.push(provider);
         }
-        self.changes.send_replace(self.revision);
+        self.publish_dispatch(&name);
     }
 
     pub fn remove(&mut self, instance_id: &str) -> Option<Box<dyn ProviderTrait>> {
@@ -224,8 +376,9 @@ impl ProviderRegistry {
         self.instance_caps_revisions.remove(instance_id);
         self.oauth_file_transactions.remove(instance_id);
         self.auth_epochs.remove(instance_id);
-        self.changes.send_replace(self.revision);
-        Some(self.providers.remove(index))
+        let removed = self.providers.remove(index);
+        self.publish_dispatch(instance_id);
+        Some(removed)
     }
 
     pub fn has_instance(&self, instance_id: &str) -> bool {
@@ -249,16 +402,26 @@ impl ProviderRegistry {
             .map(|p| p.as_ref())
     }
 
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut Box<dyn ProviderTrait>> {
-        let provider = self.providers.iter_mut().find(|p| p.name() == name)?;
+    fn finish_mutation(&mut self, id: &str, kind: ProviderMutationKind) {
         self.revision = self.revision.wrapping_add(1);
-        self.caps_revision = self.revision;
-        self.instance_caps_revisions
-            .insert(name.to_owned(), self.revision);
-        self.instance_revisions
-            .insert(name.to_owned(), self.revision);
-        self.changes.send_replace(self.revision);
-        Some(provider)
+        if !matches!(kind, ProviderMutationKind::OAuthRotation) {
+            self.caps_revision = self.revision;
+            self.instance_caps_revisions.insert(id.to_owned(), self.revision);
+        }
+        if matches!(kind, ProviderMutationKind::AuthRevocation) {
+            self.auth_epochs.insert(id.to_owned(), self.revision);
+        }
+        self.instance_revisions.insert(id.to_owned(), self.revision);
+        self.publish_dispatch(id);
+    }
+
+    fn mutation(&mut self, name: &str, kind: ProviderMutationKind) -> Option<ProviderMutation<'_>> {
+        let index = self.providers.iter().position(|p| p.name() == name)?;
+        Some(ProviderMutation { registry: self, index, id: name.to_owned(), kind })
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<ProviderMutation<'_>> {
+        self.mutation(name, ProviderMutationKind::Structural)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &dyn ProviderTrait)> {
@@ -268,13 +431,13 @@ impl ProviderRegistry {
     pub fn get_mut_for_oauth_rotation(
         &mut self,
         name: &str,
-    ) -> Option<&mut Box<dyn ProviderTrait>> {
-        let provider = self.providers.iter_mut().find(|p| p.name() == name)?;
-        self.revision = self.revision.wrapping_add(1);
-        self.instance_revisions
-            .insert(name.to_owned(), self.revision);
-        self.changes.send_replace(self.revision);
-        Some(provider)
+        same_identity: bool,
+    ) -> Option<ProviderMutation<'_>> {
+        self.mutation(name, if same_identity {
+            ProviderMutationKind::OAuthRotation
+        } else {
+            ProviderMutationKind::AuthRevocation
+        })
     }
 
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -321,14 +484,8 @@ impl ProviderRegistry {
     }
 
     pub fn advance_auth_epoch(&mut self, id: &str) {
-        if let Some(epoch) = self.auth_epochs.get_mut(id) {
-            self.revision = self.revision.wrapping_add(1);
-            self.caps_revision = self.revision;
-            *epoch = self.revision;
-            self.instance_caps_revisions
-                .insert(id.to_owned(), self.revision);
-            self.instance_revisions.insert(id.to_owned(), self.revision);
-            self.changes.send_replace(self.revision);
+        if self.auth_epochs.contains_key(id) {
+            self.finish_mutation(id, ProviderMutationKind::AuthRevocation);
         }
     }
 
@@ -345,15 +502,24 @@ impl ProviderRegistry {
         true
     }
 
+    fn disk_provider_needs_update(&self, id: &str, digest: &[u8; 32]) -> bool {
+        self.disk_digests.get(id) != Some(digest) || !self.has_instance(id)
+    }
+
+    pub fn disk_reconcile_needs_write(&self, observed: &LocalProviderConfig) -> bool {
+        observed.providers.iter().any(|(id, candidate)| {
+            candidate.as_ref().is_some_and(|(digest, _)| self.disk_provider_needs_update(id, digest))
+        }) || observed.deleted.iter().any(|id| {
+            self.disk_digests.contains_key(id) || self.has_instance(id)
+        })
+    }
+
     pub fn reconcile_disk(
         &mut self,
         observed: LocalProviderConfig,
         observed_revision: u64,
         expected: &HashMap<String, u64>,
     ) -> Option<bool> {
-        let updating = |id: &String, digest: &[u8; 32]| {
-            self.disk_digests.get(id) != Some(digest) || !self.has_instance(id)
-        };
         let conflicted = |id: &str| {
             self.oauth_file_transactions
                 .get(id)
@@ -366,7 +532,7 @@ impl ProviderRegistry {
         if observed.providers.iter().any(|(id, candidate)| {
             candidate
                 .as_ref()
-                .is_some_and(|(digest, _)| updating(id, digest))
+                .is_some_and(|(digest, _)| self.disk_provider_needs_update(id, digest))
                 && conflicted(id)
         }) || observed
             .deleted
@@ -380,7 +546,7 @@ impl ProviderRegistry {
             let Some((digest, provider)) = candidate else {
                 continue;
             };
-            if self.disk_digests.get(&id) == Some(&digest) && self.has_instance(&id) {
+            if !self.disk_provider_needs_update(&id, &digest) {
                 continue;
             }
             let mut visible_change = true;
@@ -401,13 +567,15 @@ impl ProviderRegistry {
                 })
             }) {
                 let (tokens, visibility_changed) = tokens;
-                let entry = if visibility_changed {
+                let mut entry = if visibility_changed {
                     self.get_mut(&id)
                 } else {
-                    self.get_mut_for_oauth_rotation(&id)
-                };
+                    self.get_mut_for_oauth_rotation(&id, true)
+                }
+                .expect("Claude provider checked immediately before mutation");
                 let current = entry
-                    .and_then(|current| current.as_any_mut().downcast_mut::<ClaudeCodeProvider>())
+                    .as_any_mut()
+                    .downcast_mut::<ClaudeCodeProvider>()
                     .expect("Claude provider checked immediately before mutation");
                 current.set_active_oauth_tokens(tokens);
                 visible_change = visibility_changed;
@@ -620,13 +788,6 @@ pub async fn load_providers_from_config(
             };
         }
 
-        registry
-            .disk_digests
-            .insert(provider.name().to_owned(), Sha256::digest(content).into());
-        registry.add(provider);
-    }
-
-    for provider in registry.providers.iter_mut() {
         let instance_id = provider.name().to_string();
         if let Err(e) = provider
             .startup_refresh_and_sync(http_client, config_dir, &instance_id)
@@ -638,6 +799,10 @@ pub async fn load_providers_from_config(
                 e
             );
         }
+        registry
+            .disk_digests
+            .insert(instance_id, Sha256::digest(content).into());
+        registry.add(provider);
     }
 
     Ok(registry)
