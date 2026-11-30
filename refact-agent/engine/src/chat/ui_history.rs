@@ -30,6 +30,8 @@ const PYTHON_SUMMARY_BYTES: usize = 10 * 1024;
 const PYTHON_PREVIEW_BYTES: usize = 256;
 const MESSAGE_ID_BYTES: usize = 1024;
 const LIVE_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 2048;
+const CHECKPOINT_METADATA_BYTES: usize = 1024 * 1024;
+const MIN_CHECKPOINT_HISTORY_BYTES: usize = 64 * 1024;
 
 struct Remaining(usize);
 
@@ -443,25 +445,69 @@ pub(super) fn checkpoint(session: &ChatSession, seq: u64) -> serde_json::Result<
     project_checkpoint(session, seq, &mut session.snapshot_without_messages())
 }
 
-fn project_checkpoint(session: &ChatSession, seq: u64, snapshot: &mut ChatEvent) -> serde_json::Result<Value> {
+fn project_checkpoint(
+    session: &ChatSession,
+    seq: u64,
+    snapshot: &mut ChatEvent,
+) -> serde_json::Result<Value> {
     let draft = session.visible_history_draft();
     let end = session.messages.len() + usize::from(draft.is_some());
-    let ChatEvent::Snapshot { messages: rows, .. } = snapshot else {
+    let ChatEvent::Snapshot {
+        messages: rows,
+        background_agents,
+        ..
+    } = snapshot
+    else {
         unreachable!("checkpoint projection requires a snapshot event");
     };
     let original = std::mem::take(rows);
+    let agents = std::mem::take(background_agents);
     let projected = serialize_event(session, seq, snapshot);
-    if let ChatEvent::Snapshot { messages: rows, .. } = snapshot {
-        *rows = original;
-    }
-    let mut payload = projected?;
-    payload["history"] = json!(Cursor { start: end, revision: &session.ui_history_revision });
-    payload["context_rebuild_reason"] = json!(context_rebuild_reason(&session.messages));
-    let Some(base_size) = wire_size(&payload, LIVE_PAYLOAD_BYTES) else {
-        return Err(serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, "chat checkpoint metadata exceeds wire budget")));
+    let ChatEvent::Snapshot {
+        messages: rows,
+        background_agents,
+        ..
+    } = snapshot
+    else {
+        unreachable!("checkpoint projection requires a snapshot event");
     };
-    let (start, messages) = collect_window(end, &session.messages, draft, LIVE_PAYLOAD_BYTES - base_size, 0);
-    payload["history"] = json!(Cursor { start, revision: &session.ui_history_revision });
+    *rows = original;
+    *background_agents = agents;
+    let mut payload = projected?;
+    payload["history"] = json!(Cursor {
+        start: end,
+        revision: &session.ui_history_revision,
+    });
+    payload["context_rebuild_reason"] = json!(context_rebuild_reason(&session.messages));
+    let Some(base_size) = wire_size(&payload, CHECKPOINT_METADATA_BYTES) else {
+        return Err(serde_json::Error::io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chat checkpoint metadata exceeds wire budget",
+        )));
+    };
+    let mut agent_budget = CHECKPOINT_METADATA_BYTES - base_size;
+    let mut inline_agents = Vec::new();
+    for agent in background_agents {
+        let Some(limit) = agent_budget.checked_sub(1) else {
+            break;
+        };
+        let Some(size) = wire_size(agent, limit) else {
+            continue;
+        };
+        agent_budget -= size + 1;
+        inline_agents.push(agent);
+    }
+    payload["background_agents"] = serde_json::to_value(inline_agents)?;
+    // Checkpoints may span event-bus records; keep history bounded independently of large rosters.
+    let metadata_size = CHECKPOINT_METADATA_BYTES - agent_budget;
+    let history_budget = LIVE_PAYLOAD_BYTES
+        .saturating_sub(metadata_size)
+        .max(MIN_CHECKPOINT_HISTORY_BYTES);
+    let (start, messages) = collect_window(end, &session.messages, draft, history_budget, 0);
+    payload["history"] = json!(Cursor {
+        start,
+        revision: &session.ui_history_revision,
+    });
     payload["messages"] = serde_json::to_value(messages)?;
     Ok(payload)
 }
@@ -786,6 +832,50 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(draft["message_id"], draft_id);
         assert_eq!(draft["content"], "visible draft");
+    }
+
+    #[test]
+    fn oversized_agent_roster_preserves_chat_checkpoint_and_recent_history() {
+        use refact_chat_api::BackgroundAgentSummary;
+
+        let mut chat = ChatSession::new("chat".into());
+        chat.add_message(ChatMessage::new("assistant".into(), "recent reply".into()));
+        let result = "x".repeat(16 * 1024);
+        for i in 0..20 {
+            chat.upsert_background_agent(BackgroundAgentSummary {
+                agent_id: format!("agent-{i}"),
+                change_seq: i,
+                status: "completed".into(),
+                result_summary: Some(result.clone()),
+                ..Default::default()
+            });
+        }
+
+        let snapshot = chat.ui_checkpoint().unwrap();
+        assert!(wire_size(&snapshot, LIVE_PAYLOAD_BYTES).is_none());
+        assert_eq!(snapshot["history"]["start"], 0);
+        assert_eq!(snapshot["messages"][0]["content"], "recent reply");
+        let inline = snapshot["background_agents"].as_array().unwrap();
+        assert_eq!(inline.len(), 20);
+        assert_eq!(inline[0]["agentId"], "agent-19");
+        assert_eq!(inline[0]["resultSummary"], result);
+        assert_eq!(inline[19]["agentId"], "agent-0");
+        assert_eq!(inline[19]["resultSummary"], result);
+
+        chat.upsert_background_agent(BackgroundAgentSummary {
+            agent_id: "too-large".into(),
+            change_seq: 20,
+            result_summary: Some("\n".repeat(CHECKPOINT_METADATA_BYTES / 2)),
+            ..Default::default()
+        });
+        let bounded = chat.ui_checkpoint().unwrap();
+        assert_eq!(bounded, snapshot);
+        assert_eq!(chat.background_agents.len(), 21);
+        assert!(chat.background_agents.contains_key("too-large"));
+        assert_eq!(
+            chat.background_agents["agent-0"].result_summary.as_deref(),
+            Some(result.as_str())
+        );
     }
 
     #[test]

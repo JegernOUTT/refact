@@ -625,6 +625,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_inline_agent_roster_keeps_the_chat_stream_open() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use refact_runtime_api::event_bus::{SnapshotBegin, SnapshotChunk, SnapshotEnd};
+
+        let worker = Worker::start().await;
+        let chat = worker.chat("agent-heavy").await;
+        {
+            let mut chat = chat.lock().await;
+            chat.add_message(refact_chat_api::ChatMessage::new(
+                "assistant".into(),
+                "Recent reply".into(),
+            ));
+            for i in 0..80 {
+                chat.upsert_background_agent(refact_chat_api::BackgroundAgentSummary {
+                    agent_id: format!("agent-{i}"),
+                    change_seq: i,
+                    result_summary: Some("x".repeat(4 * 1024)),
+                    status: "completed".into(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let (mut feed, id) = worker.open().await;
+        let key = thread(&worker.project(), "agent-heavy");
+        assert_eq!(
+            worker
+                .control(json!({"connection_id": id, "request_id": 1, "replace": [key]}))
+                .await,
+            StatusCode::OK,
+        );
+        let first = feed
+            .until(|record| match record {
+                WireRecord::Data(data) if data.topic == Topic::ChatThread => Some(data.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(first.data_type, DataType::SnapshotBegin);
+        let begin: SnapshotBegin = serde_json::from_value(first.payload).unwrap();
+        let mut bytes = Vec::new();
+        for index in 0..begin.chunk_count {
+            let frame = feed.data_for("agent-heavy", DataType::SnapshotChunk).await;
+            assert_eq!((frame.epoch, frame.seq), (first.epoch.clone(), first.seq));
+            let chunk: SnapshotChunk = serde_json::from_value(frame.payload).unwrap();
+            assert_eq!(chunk.index, index);
+            bytes.extend(STANDARD.decode(chunk.data).unwrap());
+        }
+        let end = feed.data_for("agent-heavy", DataType::SnapshotEnd).await;
+        assert_eq!((end.epoch, end.seq), (first.epoch.clone(), first.seq));
+        let end: SnapshotEnd = serde_json::from_value(end.payload).unwrap();
+        assert_eq!(end.chunk_count, begin.chunk_count);
+        assert_eq!(bytes.len(), begin.byte_length);
+        let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snapshot["messages"][0]["content"], "Recent reply");
+        assert_eq!(snapshot["background_agents"].as_array().unwrap().len(), 80);
+        assert_eq!(snapshot["background_agents"][79]["agentId"], "agent-0");
+        assert_eq!(
+            snapshot["background_agents"][79]["resultSummary"],
+            "x".repeat(4 * 1024)
+        );
+
+        chat.lock().await.emit_queue_update();
+        let delta = feed.data_for("agent-heavy", DataType::Delta).await;
+        assert_eq!(delta.epoch, first.epoch);
+        assert_eq!(delta.seq, Seq(first.seq.0 + 1));
+        assert_eq!(delta.payload["type"], "queue_updated");
+    }
+
+    #[tokio::test]
     async fn history_snapshot_rebuilds_after_last_subscriber_leaves() {
         let worker = Worker::start().await;
         let session = worker.chat("history-chat").await;
