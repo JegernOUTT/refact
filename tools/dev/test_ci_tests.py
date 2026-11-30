@@ -462,6 +462,13 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(Path(host), ci.ROOT / repository_path)
             self.assertTrue(Path(host).is_file())
             expected_mounts.extend(['--mount', f'type=bind,source={workspace}/{repository_path},target={container_path},readonly'])
+        gui_test = Path('src/services/refact/eventBus/eventBus.test.ts')
+        gui_source = (ci.ROOT / 'refact-agent/gui' / gui_test).read_text()
+        relative = re.search(r'import engineGolden from "([^"]+)"', gui_source).group(1)
+        host_fixture = Path(os.path.normpath(ci.ROOT / 'refact-agent/gui' / gui_test.parent / relative))
+        self.assertTrue(host_fixture.is_file())
+        container_fixture = os.path.normpath(Path('/gui') / gui_test.parent / relative)
+        expected_mounts.extend(['--mount', f'type=bind,source={workspace}/{host_fixture.relative_to(ci.ROOT)},target={container_fixture},readonly'])
         self.assertEqual(options, ['--volume', f'{workspace}/refact-agent/gui:/gui:rw',
                                    *expected_mounts, '--env', 'REFACT_BUILD_VERSION', '--env', 'REFACT_SOURCE_SHA'])
 
