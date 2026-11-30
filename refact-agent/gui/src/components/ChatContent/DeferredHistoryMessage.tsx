@@ -90,7 +90,7 @@ export function DeferredHistoryMessage({
   if (!loaded && !error) return null;
   const items = loaded ? buildDisplayItems([loaded], false) : [];
   return (
-    <Flex direction="column" gap="2" align="start">
+    <Flex direction="column" gap="2" align={loaded ? "stretch" : "start"}>
       {loaded ? (
         <>
           {items.length > 0 ? (

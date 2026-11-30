@@ -1490,6 +1490,47 @@ const queueChatRuntime: ChatThreadRuntime = {
   waiting_interruptible: queueParams.get("waiting") === "1",
 };
 
+const deferredHistoryLayout = new URLSearchParams(window.location.search).has(
+  "deferred-history-layout",
+);
+const deferredHistoryDetails: ChatMessages = [
+  {
+    role: "assistant",
+    message_id: "deferred-activity",
+    content: "",
+    reasoning_content: "Compare the before and after layouts at both widths",
+    tool_calls: [
+      {
+        id: "deferred-tool",
+        type: "function",
+        function: {
+          name: "process_start",
+          arguments: JSON.stringify({
+            command: "npm run build",
+            description:
+              "Check the chat transcript layout before the next build",
+          }),
+        },
+      },
+    ],
+  },
+  {
+    role: "summarization",
+    message_id: "deferred-summary",
+    content: "Earlier activity was compressed into this summary.",
+  },
+];
+if (deferredHistoryLayout) {
+  chatRuntime.thread.messages = deferredHistoryDetails.map(
+    ({ role, message_id }) => ({
+      role,
+      message_id,
+      content: "",
+      deferred_output: true,
+    }),
+  );
+}
+
 const rebuildRoute = new URLSearchParams(window.location.search).has("rebuild");
 const rebuildReport = (id: string, content: string): ChatMessages[number] => ({
   role: "compression_report",
@@ -2735,6 +2776,13 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
 
   if (path.startsWith("/v1/chats/")) {
+    if (deferredHistoryLayout && method === "GET") {
+      const detail = deferredHistoryDetails.find(
+        (message) =>
+          path === `/v1/chats/${chatId}/messages/${message.message_id}`,
+      );
+      if (detail) return jsonResponse(detail);
+    }
     if (init?.body) {
       try {
         showcaseCommandLog.push(JSON.parse(String(init.body)));
