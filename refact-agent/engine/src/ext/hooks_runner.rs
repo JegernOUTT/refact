@@ -1837,11 +1837,11 @@ where
     }))
     .await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut decision = resolve_control_decision(&outcomes);
-    if let Err(reason) = view.verify(check_authority).await {
-        if matches!(reason, PromptHookCheck::Busy) {
-            return Err(reason);
-        }
-        if !matches!(decision.verdict, ControlVerdict::Deny(_)) {
+    if !matches!(decision.verdict, ControlVerdict::Deny(_)) {
+        if let Err(reason) = view.verify(check_authority).await {
+            if matches!(reason, PromptHookCheck::Busy) {
+                return Err(reason);
+            }
             decision = ControlDecision {
                 verdict: ControlVerdict::Deny(reason.message().into()),
                 decided_by: None,
@@ -2920,6 +2920,69 @@ mod tests {
                 .trim_end(),
             root.to_str().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn completed_prompt_denial_does_not_recheck_busy_authority() {
+        for (command, expected) in [
+            (
+                "echo 'prompt denied by fixture' >&2; exit 2",
+                ControlVerdict::Deny("prompt denied by fixture".into()),
+            ),
+            ("exit 0", ControlVerdict::Allow),
+            (
+                r#"echo '{"decision":"rewrite","tool_input":{"prompt":"changed"}}'"#,
+                ControlVerdict::Rewrite(serde_json::json!({"prompt": "changed"})),
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(temp.path()).unwrap();
+            let config = root.join("config");
+            let workspace = root.join("workspace");
+            fs::create_dir(&workspace).unwrap();
+            write_prompt_config(&config, &[command]);
+            let app = test_app(&config, &workspace, true).await;
+            let denies = matches!(expected, ControlVerdict::Deny(_));
+            for busy in [false, true] {
+                let view = isolated_prompt_view(
+                    &app,
+                    Some(workspace.clone()),
+                    PromptHookCancellation::default(),
+                )
+                .unwrap();
+                assert!(view.has_hooks());
+                let checks = std::sync::atomic::AtomicUsize::new(0);
+                let verdict = super::run_pinned_prompt_hooks(
+                    app.clone(),
+                    view,
+                    HookPayload::new(
+                        &HookEvent::UserPromptSubmit,
+                        "postflight".into(),
+                        String::new(),
+                    ),
+                    std::future::ready(()),
+                    || {
+                        let count = checks.fetch_add(1, Ordering::Relaxed);
+                        std::future::ready(if busy && count >= 2 {
+                            Err(PromptHookCheck::Busy)
+                        } else {
+                            Ok(())
+                        })
+                    },
+                )
+                .await;
+
+                if busy && !denies {
+                    assert_eq!(verdict, Err(PromptHookCheck::Busy), "{command}");
+                    assert!(checks.load(Ordering::Relaxed) > 2, "{command}");
+                } else {
+                    assert_eq!(verdict, Ok(expected.clone()), "{command}");
+                    assert_eq!(checks.load(Ordering::Relaxed), if denies { 2 } else { 3 });
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
