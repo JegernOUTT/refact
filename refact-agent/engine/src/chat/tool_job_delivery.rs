@@ -712,6 +712,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn native_result_inspection_does_not_wait_for_caps_bookkeeping() {
+        let chat = "native-inspection-during-caps-write";
+        let (_temp, app, _session, receipt) = policy_fixture(chat).await;
+        app.gcx.tool_catalog_generations.advance_capabilities();
+        let writer = app.gcx.caps_state.write().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            checked_snapshot(&app, chat, &receipt.job_id),
+        )
+        .await;
+        drop(writer);
+        let snapshot = result.expect("native inspection waited for caps bookkeeping").unwrap();
+        assert_eq!(snapshot.receipt.job_id, receipt.job_id);
+        let messages = snapshot.result.unwrap().messages;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content.content_text_only(), "native race result");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_result_landing_does_not_wait_for_caps_bookkeeping() {
+        let chat = "native-landing-during-caps-write";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let writer = app.gcx.caps_state.write().await;
+        let result = tokio::time::timeout(Duration::from_secs(10), land_deferred_jobs(&app, &session)).await;
+        drop(writer);
+        result.expect("native landing waited for caps bookkeeping");
+        {
+            let live = session.lock().await;
+            assert!(live.pending_deliveries.is_empty());
+            assert_eq!(live.messages.len(), 1);
+            assert_eq!(live.messages[0].content.content_text_only(), "native race result");
+        }
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn released_result_receipt_does_not_require_capabilities() {
         let chat = "released-result-during-caps-write";
         let (_temp, app, _session, receipt) = policy_fixture(chat).await;
@@ -1319,11 +1357,30 @@ pub(crate) mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
+    async fn set_result_provider(app: &AppState, endpoint: &str) {
+        app.gcx.providers.write().await.add(Box::new(
+            crate::providers::instance::ProviderInstance::from_inner(
+                "model",
+                Box::new(crate::providers::custom::CustomProvider {
+                    enabled: true,
+                    chat_endpoint: endpoint.into(),
+                    ..Default::default()
+                }),
+            ),
+        ));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn parked_final_audit_leaves_chat_and_map_unlocked_and_rechecks_before_append() {
-        for change in ["title", "thread-model", "caps", "session-map", "cancel-delivery"] {
+        for change in ["title", "thread-model", "caps", "provider", "session-map", "cancel-delivery"] {
             let chat = format!("parked-job-audit-{change}");
             let (_temp, app, session, receipt) = policy_race_fixture(&chat).await;
+            if change == "provider" {
+                set_result_provider(&app, "http://127.0.0.1:1").await;
+                let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+                crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+                assert!(checked_snapshot(&app, &chat, &receipt.job_id).await.is_ok());
+            }
             let _reset = HookReset;
             let (entered, entered_rx) = tokio::sync::oneshot::channel();
             let (release, release_rx) = std::sync::mpsc::channel();
@@ -1348,9 +1405,14 @@ pub(crate) mod tests {
                         .set_title("Renamed chat".into(), true),
                     "thread-model" => session.try_lock().unwrap().thread.model = "other".into(),
                     "caps" => {
-                        let mut state = app.gcx.caps_state.try_write().unwrap();
-                        let updated = Arc::new((**state.caps.as_ref().unwrap()).clone());
-                        state.caps = Some(updated);
+                        let mut updated = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+                        updated.chat_models.remove("model").unwrap();
+                        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(updated), 0).await;
+                    }
+                    "provider" => {
+                        let published = app.gcx.published_chat_caps.load_full().unwrap();
+                        set_result_provider(&app, "http://127.0.0.1:2").await;
+                        assert!(Arc::ptr_eq(&app.gcx.published_chat_caps.load_full().unwrap(), &published));
                     }
                     "session-map" => {
                         let replacement = super::super::types::ChatSession::new(chat.clone());
@@ -1403,6 +1465,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .result
                 .is_some());
+            if matches!(change, "caps" | "provider") {
+                assert!(checked_snapshot(&app, &chat, &receipt.job_id).await.is_err());
+                land_deferred_jobs(&app, &session).await;
+                assert!(session.lock().await.messages.is_empty());
+            }
             app.runtime.tool_jobs.shutdown().await;
         }
     }
@@ -2073,37 +2140,33 @@ pub(crate) async fn checked_snapshot(
         (session.thread.clone(), DeliveryOwner::capture(&session)?)
     };
     let stamp = capture_current_clearance(app).await?;
-    let caps = if snapshot.result.is_some() {
-        Some(
-            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-                .await
-                .map_err(|_| "result destination unresolved")?,
-        )
+    let destination = if snapshot.result.is_some() {
+        Some(ResultDestination::resolve(app, &thread.model, &stamp).await?)
     } else {
         None
     };
     let customization =
         crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
     let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await;
-    current_tool_authority(
+    let authority = current_tool_authority(
         app,
         &thread,
         &thread.model,
         agent_id.as_deref(),
         &snapshot.receipt.binding.tool_name,
-    )
-    .await?;
+    );
+    if destination.is_some() {
+        super::handlers::instant_settings::with_cache_only_caps(authority).await?;
+    } else {
+        authority.await?;
+    }
     let gcx = app.gcx.clone();
-    let audit_caps = caps.clone();
+    let audit_model = destination.as_ref().map(|destination| destination.model.clone());
     let (checked, stamp) = tokio::task::spawn_blocking(move || {
         check_execution_scope(&thread, &snapshot.receipt.binding, &stamp)?;
         if let Some(result) = snapshot.result.as_ref() {
-            let model = crate::caps::resolve_chat_model(
-                audit_caps.ok_or("result destination unresolved")?,
-                &thread.model,
-            )
-            .map_err(|_| "result destination unresolved")?;
-            audit_native_result(&gcx, result, &model.base).map_err(|error| error.to_string())?;
+            let model = audit_model.ok_or("result destination unresolved")?;
+            audit_native_result(&gcx, result, &model).map_err(|error| error.to_string())?;
         }
         stamp.finish_audit(&gcx)?;
         Ok::<_, String>((snapshot, stamp))
@@ -2134,18 +2197,12 @@ pub(crate) async fn checked_snapshot(
         {
             return Err("job authority changed".into());
         }
-        let live_caps = caps
+        let _destination = destination
             .as_ref()
-            .map(|_| app.gcx.caps_state.try_read().map_err(|_| "result destination changed"))
+            .map(|destination| destination.try_pin(app).ok_or("result destination changed"))
             .transpose()?;
         if session.closed
             || !owner.matches(&session)
-            || caps.as_ref().is_some_and(|caps| {
-                !live_caps
-                    .as_ref()
-                    .and_then(|state| state.caps.as_ref())
-                    .is_some_and(|current| Arc::ptr_eq(caps, current))
-            })
             || !owner.allows(&checked.receipt.binding.tool_name)
         {
             return Err("job destination changed".into());
@@ -2158,6 +2215,58 @@ pub(crate) async fn checked_snapshot(
     match agent_id.as_deref() {
         Some(id) => app.agent_executions.with_config_read_scope(id, validate),
         None => validate(None),
+    }
+}
+
+struct ResultDestination {
+    caps: Arc<crate::caps::CodeAssistantCaps>,
+    model: crate::caps::BaseModelRecord,
+    provider_revision: Option<u64>,
+}
+
+impl ResultDestination {
+    async fn resolve(app: &AppState, requested: &str, stamp: &ClearanceStamp) -> Result<Self, String> {
+        let published = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .ok_or("result destination unresolved")?;
+        let caps = super::handlers::instant_settings::with_cache_only_caps(
+            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0),
+        )
+        .await
+        .map_err(|_| "result destination unresolved")?;
+        if !Arc::ptr_eq(&published.caps, &caps)
+            || published.raw_project_root.as_ref() != stamp.workspaces().first()
+        {
+            return Err("result destination changed".into());
+        }
+        let model = crate::caps::resolve_chat_model(caps.clone(), requested)
+            .map_err(|_| "result destination unresolved")?
+            .base
+            .clone();
+        let provider = model.id.split('/').next().unwrap_or_default();
+        let destination = Self {
+            provider_revision: published.provider_revisions.get(provider).copied(),
+            caps,
+            model,
+        };
+        if destination.try_pin(app).is_none() {
+            return Err("result destination changed".into());
+        }
+        Ok(destination)
+    }
+
+    fn try_pin<'a>(&self, app: &'a AppState) -> Option<(
+        parking_lot::RwLockReadGuard<'a, ()>,
+        tokio::sync::watch::Ref<'a, refact_providers::ProviderDispatchSnapshot>,
+    )> {
+        let caps = app.gcx.try_pin_chat_caps(&self.caps)?;
+        let authority = &app.gcx.provider_dispatch_authority;
+        let providers = authority.snapshot();
+        let provider = self.model.id.split('/').next().unwrap_or_default();
+        (!authority.is_closed() && providers.instance(provider).caps_revision == self.provider_revision)
+            .then_some((caps, providers))
     }
 }
 
@@ -2721,32 +2830,27 @@ async fn land_deferred_jobs_matching(
         if !owner.allows(&reference.tool_name) {
             continue;
         }
-        let Ok(caps) =
-            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0).await
-        else {
-            continue;
-        };
-        let Ok(model) = crate::caps::resolve_chat_model(caps.clone(), &thread.model) else {
-            continue;
-        };
-        let model = model.base.clone();
-        let customization =
-            crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
         let Ok(stamp) = capture_current_clearance(app).await else {
             continue;
         };
+        let Ok(destination) = ResultDestination::resolve(app, &thread.model, &stamp).await else {
+            continue;
+        };
+        let model = destination.model.clone();
+        let customization =
+            crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
         let policy_model_id = if thread.model.is_empty() {
-            &caps.defaults.chat_default_model
+            &destination.caps.defaults.chat_default_model
         } else {
             &thread.model
         };
-        if current_tool_authority(
+        if super::handlers::instant_settings::with_cache_only_caps(current_tool_authority(
             app,
             &thread,
             policy_model_id,
             agent_id.as_deref(),
             &reference.tool_name,
-        )
+        ))
         .await
         .is_err()
         {
@@ -2867,16 +2971,9 @@ async fn land_deferred_jobs_matching(
             {
                 return false;
             }
-            let Ok(current_caps) = app.gcx.caps_state.try_read() else {
+            let Some(_destination) = destination.try_pin(app) else {
                 return false;
             };
-            if !current_caps
-                .caps
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &caps))
-            {
-                return false;
-            }
             let Some(_privacy) = stamp.try_commit_scope(&app.gcx) else {
                 return false;
             };

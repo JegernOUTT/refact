@@ -404,6 +404,7 @@ pub struct GlobalContext {
     pub config_dir: PathBuf,
     pub caps_state: Arc<ARwLock<CapsState>>,
     pub(crate) published_chat_caps: arc_swap::ArcSwapOption<PublishedChatCaps>,
+    chat_caps_publication: parking_lot::RwLock<()>,
     pub caps_config_probe: Arc<StdMutex<Option<CapsConfigProbe>>>,
     pub tokenizer_state: Arc<StdRwLock<TokenizerState>>,
     pub(crate) tokenizer_prewarm: crate::tokens::TokenizerPrewarm,
@@ -672,6 +673,24 @@ fn published_custom_pricing(
     }).collect()
 }
 
+impl GlobalContext {
+    fn publish_chat_caps(&self, caps: PublishedChatCaps) {
+        let _publication = self.chat_caps_publication.write();
+        self.published_chat_caps.store(Some(Arc::new(caps)));
+        self.tool_catalog_generations.advance_capabilities();
+    }
+
+    pub(crate) fn try_pin_chat_caps(
+        &self,
+        expected: &Arc<CodeAssistantCaps>,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        let publication = self.chat_caps_publication.try_read()?;
+        self.published_chat_caps.load().as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.caps, expected))
+            .then_some(publication)
+    }
+}
+
 /// Publish configured models from local state before chat traffic can arrive.
 /// Do not populate CapsState: its first full rebuild must still run discovery.
 pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
@@ -710,13 +729,12 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
         let provider_id = record.base.id.split('/').next().unwrap_or_default();
         Arc::make_mut(record).base.provider_caps_revision = authorities.get(provider_id).copied();
     }
-    gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+    gcx.publish_chat_caps(PublishedChatCaps {
         custom_pricing: published_custom_pricing(&caps, &providers),
         caps: Arc::new(caps),
         raw_project_root: probe.project_root,
         provider_revisions: authorities,
-    })));
-    gcx.tool_catalog_generations.advance_capabilities();
+    });
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1101,13 +1119,12 @@ async fn publish_caps_rebuild(
                     state.provider_revisions = authorities;
                     state.loaded_project_root = Some(probe.project_root.clone());
                     state.last_error.clear();
-                    gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+                    gcx.publish_chat_caps(PublishedChatCaps {
                         caps: caps.clone(),
                         raw_project_root: probe.project_root,
                         provider_revisions: state.provider_revisions.clone(),
                         custom_pricing: published_custom_pricing(&caps, &providers),
-                    })));
-                    gcx.tool_catalog_generations.advance_capabilities();
+                    });
                     if let Some(metadata) = metadata {
                         gcx.client_state.publish(
                             crate::http::routers::v1::client_state::SectionUpdate::Caps(metadata),
@@ -1315,6 +1332,7 @@ pub async fn create_global_context(
             loaded_project_root: None,
         })),
         published_chat_caps: Default::default(),
+        chat_caps_publication: Default::default(),
         caps_config_probe: Arc::new(StdMutex::new(None)),
         tokenizer_prewarm: Default::default(),
         tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
@@ -1423,12 +1441,12 @@ pub mod tests {
         state.loaded_project_root = Some(probe.project_root.clone());
         state.last_attempted_ts = loaded_at;
         *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
-        gcx.published_chat_caps.store(Some(Arc::new(PublishedChatCaps {
+        gcx.publish_chat_caps(PublishedChatCaps {
             custom_pricing: published_custom_pricing(&caps, &providers),
             caps,
             raw_project_root: probe.project_root,
             provider_revisions: state.provider_revisions.clone(),
-        })));
+        });
     }
 
     #[tokio::test]
@@ -1911,6 +1929,7 @@ pub mod tests {
                 loaded_project_root: None,
             })),
             published_chat_caps: Default::default(),
+            chat_caps_publication: Default::default(),
             caps_config_probe: Arc::new(StdMutex::new(None)),
             tokenizer_prewarm: Default::default(),
             tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
