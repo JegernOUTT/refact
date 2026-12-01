@@ -785,6 +785,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn lagged_destination_recovery_does_not_wait_for_unrelated_map_writer() {
+        let chat = "stranded-after-destination-lag";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        session.lock().await.add_message(receipt_message(&receipt));
+        app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id);
+        assert!(!app.runtime.tool_jobs.knows(chat, &receipt.job_id));
+        bridge_scan(&app).await;
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+
+        let writer = app.chat.sessions.write().await;
+        let done = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        let destinations = &app.runtime.tool_jobs.delivery_destinations;
+        let mut witness = destinations.subscribe();
+        destinations.send(chat.into()).unwrap();
+        for _ in 0..512 {
+            destinations.send("unrelated-destination".into()).unwrap();
+        }
+        assert!(matches!(witness.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))));
+        let recovered = tokio::time::timeout(Duration::from_secs(10), done.notified()).await;
+        drop(writer);
+        recovered.expect("lag recovery must not wait for the global session-map writer");
+
+        {
+            let live = session.lock().await;
+            assert!(live.pending_deliveries.is_empty());
+            assert_eq!(not_kept_notices(&live, &receipt.job_id), 1);
+            assert!(live.delivery_wake_sources.is_empty());
+        }
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn deferred_envelope_whose_record_is_gone_is_retired_once() {
         let chat = "stranded-delivery";
         let (temp, app, session, receipt) = policy_fixture(chat).await;
@@ -2229,9 +2263,10 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 ready.extend(app.runtime.tool_jobs.background_terminal_refs());
-                                let sessions: Vec<_> = app.chat.sessions.read().await.values().cloned().collect();
-                                for session in sessions {
-                                    land_stranded_deferred_jobs(&app, &session).await;
+                                for chat in app.chat.sessions.committed_session_candidates() {
+                                    if let Some(session) = open_session(&app, &chat) {
+                                        land_stranded_deferred_jobs(&app, &session).await;
+                                    }
                                 }
                             },
                             Err(_) => break,

@@ -546,6 +546,11 @@ impl SessionStore {
         let owner = self.owner_guard(chat_id)?;
         owner.owner.as_ref()?.upgrade()
     }
+
+    /// Candidate IDs for recovery; resolve the committed owner again before acting.
+    pub(super) fn committed_session_candidates(&self) -> Vec<String> {
+        self.4.lock().keys().cloned().collect()
+    }
 }
 
 /// The owner is stored weakly, so registry bookkeeping never affects session idle eviction.
