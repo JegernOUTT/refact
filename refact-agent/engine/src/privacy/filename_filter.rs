@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, TryLockError};
 
 use refact_core::chat_types::{ChatContent, ChatMessage};
 use refact_privacy::{CompiledPolicy, Destination, DestinationId, PolicyLoad, PrivacyPolicy};
@@ -20,9 +20,21 @@ pub(crate) struct FilenameCache(Mutex<Option<Decisions>>);
 
 struct Decisions {
     policy: Arc<PrivacyPolicy>,
-    compiled: CompiledPolicy,
+    compiled: Arc<CompiledPolicy>,
     inputs: MatchingInputs,
     paths: HashMap<DecisionKey, bool>,
+}
+
+impl FilenameCache {
+    fn try_access(&self) -> Result<Option<MutexGuard<'_, Option<Decisions>>>, PathCheckError> {
+        match self.0.try_lock() {
+            Ok(cache) => Ok(Some(cache)),
+            Err(TryLockError::WouldBlock) if !self.0.is_poisoned() => Ok(None),
+            Err(_) => {
+                Err(PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))
+            }
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -106,10 +118,11 @@ pub(crate) fn check_paths<'a>(
     let inputs = policy
         .filename_filter_enabled()
         .then(|| MatchingInputs::new(stamp.mappings().clone(), stamp.workspaces()));
+    let mut compiled = None;
     let result = paths.try_for_each(|path| {
         check_builtin_path(gcx, path)?;
         if let Some(inputs) = &inputs {
-            check(gcx, policy, inputs, destination, path)?;
+            check(gcx, policy, inputs, &mut compiled, destination, path)?;
         }
         Ok(())
     });
@@ -152,6 +165,7 @@ fn check(
     gcx: &SharedGlobalContext,
     policy: &Arc<PrivacyPolicy>,
     inputs: &MatchingInputs,
+    compiled: &mut Option<Arc<CompiledPolicy>>,
     destination: &Destination,
     path: &Path,
 ) -> Result<(), PathCheckError> {
@@ -168,44 +182,45 @@ fn check(
             .map(PathBuf::into_os_string)
             .collect(),
     };
-    let mut cache = gcx
-        .filename_privacy
-        .0
-        .lock()
-        .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?;
-    if cache
-        .as_ref()
-        .is_none_or(|cache| !Arc::ptr_eq(&cache.policy, policy))
-    {
-        *cache = Some(Decisions {
-            policy: policy.clone(),
-            compiled: policy
-                .compile()
-                .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?,
-            inputs: inputs.clone(),
-            paths: HashMap::new(),
-        });
-    }
-    let cache = cache.as_mut().unwrap();
-    if cache.inputs != *inputs {
-        cache.inputs = inputs.clone();
-        cache.paths.clear();
-    }
-    let allowed = if let Some(&allowed) = cache.paths.get(&key) {
+    let memo = &gcx.filename_privacy;
+    let cached = memo.try_access()?.and_then(|cache| {
+        let cache = cache.as_ref().filter(|cache| Arc::ptr_eq(&cache.policy, policy))?;
+        compiled.get_or_insert_with(|| cache.compiled.clone());
+        (cache.inputs == *inputs).then(|| cache.paths.get(&key).copied()).flatten()
+    });
+    let allowed = if let Some(allowed) = cached {
         allowed
     } else {
-        let zone = cache.compiled.strictest_zone_for_paths_with_roots(
+        if compiled.is_none() {
+            *compiled = Some(Arc::new(policy.compile()
+                .map_err(|_| PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))?));
+        }
+        let compiled = compiled.as_ref().expect("compiled policy for this audit");
+        let zone = compiled.strictest_zone_for_paths_with_roots(
             key.candidates.iter().map(Path::new),
             &inputs.roots,
         );
         let allowed = destination.matches_send_to(&zone.send_to);
         let key_bytes =
             key.destination.0.len() + key.candidates.iter().map(|path| path.len()).sum::<usize>();
-        if key_bytes <= MAX_CACHED_PATH_BYTES {
-            if cache.paths.len() >= MAX_DECISIONS {
-                cache.paths.clear();
+        if let Some(mut slot) = memo.try_access()? {
+            if slot.as_ref().is_none_or(|cache| {
+                !Arc::ptr_eq(&cache.policy, policy) || cache.inputs != *inputs
+            }) {
+                *slot = Some(Decisions {
+                    policy: policy.clone(),
+                    compiled: compiled.clone(),
+                    inputs: inputs.clone(),
+                    paths: HashMap::new(),
+                });
             }
-            cache.paths.insert(key, allowed);
+            if key_bytes <= MAX_CACHED_PATH_BYTES {
+                let paths = &mut slot.as_mut().expect("decision cache for this audit").paths;
+                if paths.len() >= MAX_DECISIONS {
+                    paths.clear();
+                }
+                paths.insert(key, allowed);
+            }
         }
         allowed
     };
@@ -231,4 +246,77 @@ pub(crate) fn check_messages(
         context_file_paths(messages),
     )
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn held_poisoned_filename_memo_still_refuses_audit() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            ..Default::default()
+        });
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = gcx.filename_privacy.0.lock().unwrap();
+            panic!("fixture poisons the filename memo");
+        }));
+        assert!(poisoned.is_err());
+        let _held = match gcx.filename_privacy.0.lock() {
+            Err(poisoned) => poisoned.into_inner(),
+            Ok(_) => panic!("filename memo should be poisoned"),
+        };
+        let path = gcx.cache_dir.join("ordinary.txt");
+        let destination = super::super::records::provider_destination("test/model");
+        assert!(matches!(
+            check_paths(&gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Unavailable(reason)) if reason == POLICY_UNAVAILABLE
+        ));
+    }
+
+    #[tokio::test]
+    async fn filename_audit_does_not_wait_for_the_decision_cache() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let destination = super::super::records::provider_destination("test/model");
+        let blocked = gcx.cache_dir.join("blocked.txt");
+        let ordinary = gcx.cache_dir.join("ordinary.txt");
+        let install = |blocked| {
+            gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+                enabled: Some(true),
+                blocked,
+                ..Default::default()
+            });
+        };
+        install(vec![]);
+        check_paths(&gcx, &destination, [blocked.as_path()]).unwrap();
+        install(vec!["**/blocked.txt".into()]);
+
+        let held = gcx.filename_privacy.0.lock().unwrap();
+        let (started, start) = tokio::sync::oneshot::channel();
+        let mut audit = tokio::task::spawn_blocking({
+            let gcx = gcx.clone();
+            move || {
+                started.send(()).unwrap();
+                let allowed = check_paths(&gcx, &destination, [ordinary.as_path()]);
+                let denied = check_paths(&gcx, &destination, [blocked.as_path()]);
+                (allowed, denied)
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            start.await.unwrap();
+            (&mut audit).await
+        }).await;
+        drop(held);
+        let (allowed, denied) = match result {
+            Ok(result) => result.unwrap(),
+            Err(_) => {
+                drop(audit.await.unwrap());
+                panic!("enabled filename audit waited for an unrelated decision-cache holder");
+            }
+        };
+        allowed.unwrap();
+        assert!(matches!(denied, Err(PathCheckError::Denied(reason)) if reason.contains("blocked.txt")));
+    }
 }
