@@ -1473,7 +1473,11 @@ impl PromptHookView {
         self.config.enabled && !self.hooks.is_empty()
     }
 
-    async fn verify<F, Fut, G>(&self, check_authority: &F) -> Result<G, PromptHookCheck>
+    async fn verify<F, Fut, G>(
+        &self,
+        check_authority: &F,
+        retry_busy: bool,
+    ) -> Result<G, PromptHookCheck>
     where
         F: Fn() -> Fut + Send + Sync,
         Fut: Future<Output = Result<G, PromptHookCheck>> + Send,
@@ -1490,7 +1494,7 @@ impl PromptHookView {
                         return Err(PromptHookCheck::Stale);
                     }
                     match check_authority().await {
-                        Err(PromptHookCheck::Busy) if tokio::time::Instant::now() < deadline => {
+                        Err(PromptHookCheck::Busy) if retry_busy && tokio::time::Instant::now() < deadline => {
                             tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(5))).await;
                         }
                         result => return result,
@@ -1785,7 +1789,10 @@ where
     if !view.has_hooks() {
         return Ok(ControlVerdict::Allow);
     }
-    view.verify(&check_authority).await?;
+    match view.verify(&check_authority, false).await {
+        Ok(_) | Err(PromptHookCheck::Busy) => {}
+        Err(reason) => return Err(reason),
+    }
     let limits = HookLimits::from(&view.config);
     use crate::ext::hooks::{
         validate_hook_output_bytes, validate_hook_recursion_depth, validate_hook_timeout_secs,
@@ -1838,7 +1845,7 @@ where
     .await.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut decision = resolve_control_decision(&outcomes);
     if !matches!(decision.verdict, ControlVerdict::Deny(_)) {
-        if let Err(reason) = view.verify(check_authority).await {
+        if let Err(reason) = view.verify(check_authority, true).await {
             if matches!(reason, PromptHookCheck::Busy) {
                 return Err(reason);
             }
@@ -2223,7 +2230,7 @@ where
         if let Some(probe) = probe.as_ref() {
             probe.before_launch(&config.command).await;
         }
-        let authority = view.verify(check_authority).await?;
+        let authority = view.verify(check_authority, true).await?;
         Ok::<_, PromptHookCheck>((permit, authority))
     };
     let (_permit, authority) = tokio::select! {
@@ -2920,6 +2927,56 @@ mod tests {
                 .trim_end(),
             root.to_str().unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn busy_prompt_preflight_does_not_stop_an_authorized_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let config = root.join("config");
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        write_prompt_config(&config, &["cat > received-prompt.json; exit 0"]);
+        let app = test_app(&config, &workspace, true).await;
+        let received_path = workspace.join("received-prompt.json");
+        for launch_authority in [Err(PromptHookCheck::Stale), Ok(())] {
+            let view = isolated_prompt_view(
+                &app,
+                Some(workspace.clone()),
+                PromptHookCancellation::default(),
+            )
+            .unwrap();
+            assert!(view.has_hooks());
+            let started = std::sync::atomic::AtomicBool::new(false);
+            let preliminary_checks = std::sync::atomic::AtomicUsize::new(0);
+            let verdict = super::run_pinned_prompt_hooks(
+                app.clone(),
+                view,
+                HookPayload::new(&HookEvent::UserPromptSubmit, "busy-early".into(), String::new())
+                    .with_user_prompt("exact submitted prompt".into()),
+                async { started.store(true, Ordering::Relaxed) },
+                || {
+                    std::future::ready(if started.load(Ordering::Relaxed) {
+                        launch_authority
+                    } else {
+                        preliminary_checks.fetch_add(1, Ordering::Relaxed);
+                        Err(PromptHookCheck::Busy)
+                    })
+                },
+            )
+            .await;
+            assert_eq!(verdict, launch_authority.map(|()| ControlVerdict::Allow));
+            assert_eq!(preliminary_checks.load(Ordering::Relaxed), 1);
+            if launch_authority.is_ok() {
+                let received: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&received_path).unwrap()).unwrap();
+                assert_eq!(received["user_prompt"], "exact submitted prompt");
+            } else {
+                assert!(!received_path.exists(), "stale authority must prevent launch");
+            }
+        }
     }
 
     #[cfg(unix)]

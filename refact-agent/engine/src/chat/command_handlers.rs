@@ -2792,12 +2792,11 @@ async fn run_send_prompt_hooks(
     };
     let payload = HookPayload::new(&HookEvent::UserPromptSubmit, chat_id, view.project_dir().to_owned())
         .with_user_prompt(prompt_text);
+    let progress_pending = AtomicBool::new(false);
     let verdict = run_pinned_prompt_hooks(app.clone(), view, payload, async {
-        if let Some(id) = turn_id {
-            session_arc.lock().await.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
-        }
+        progress_pending.store(turn_id.is_some(), Ordering::Relaxed);
     }, || async {
-        let current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
+        let mut current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
         let owner = app.chat.sessions.owner_guard(&current.chat_id)
             .filter(|owner| owner.is_owner(session_arc))
             .ok_or(PromptHookCheck::Stale)?;
@@ -2812,6 +2811,9 @@ async fn run_send_prompt_hooks(
             })
         {
             return Err(PromptHookCheck::Stale);
+        }
+        if let Some(id) = turn_id.filter(|_| progress_pending.swap(false, Ordering::Relaxed)) {
+            current.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
         }
         Ok((current, owner))
     }).await;
