@@ -1709,9 +1709,9 @@ fn python_input_schema_and_description_contract_are_pinned() {
     let validate = |value: Value| refact_tool_api::schema_validate::validate(schema, &value);
     assert!(validate(json!({"code":"1","restart":true})).is_ok());
     assert!(validate(json!({"action":"hard_restart"})).is_ok());
-    assert!(validate(json!({})).is_err());
-    assert!(validate(json!({"action":"hard_restart","code":"1"})).is_err());
+    assert!(validate(json!({"code":""})).is_err());
     assert!(validate(json!({"action":"unknown"})).is_err());
+    assert!(validate(json!({"code":"1","unknown":true})).is_err());
     assert_eq!(
         description.input_schema["properties"]["code"]["minLength"],
         1
@@ -1729,6 +1729,37 @@ fn python_input_schema_and_description_contract_are_pinned() {
         ["action", "code", "description", "restart", "run_in_background"]
     );
 }
+
+#[tokio::test]
+async fn python_rejects_missing_code_and_recovery_with_extra_arguments() {
+    let (_dir, _app, ccx) = fixture().await;
+    for (args, expected) in [
+        (
+            json!({}),
+            "Invalid Python arguments: provide code or action",
+        ),
+        (
+            json!({"restart":true}),
+            "Invalid Python arguments: provide code or action",
+        ),
+        (
+            json!({"action":"hard_restart","code":"1"}),
+            "Python recovery accepts only the action argument",
+        ),
+        (
+            json!({"action":"hard_restart","restart":false}),
+            "Python recovery accepts only the action argument",
+        ),
+    ] {
+        let args = serde_json::from_value(args).unwrap();
+        let error = ToolPython::default()
+            .tool_execute(ccx.clone(), &uuid::Uuid::new_v4().to_string(), &args)
+            .await
+            .unwrap_err();
+        assert_eq!(error, expected);
+    }
+}
+
 async fn python_action(
     ccx: Arc<AMutex<AtCommandsContext>>,
     action: &str,

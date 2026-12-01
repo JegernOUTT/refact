@@ -3419,7 +3419,7 @@ async fn run_llm_generation_with_progress(
     let system_prompt = first_system_prompt(&messages);
     let canonical_value = serde_json::Value::Array(canonical_tools.tools);
     let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
-        super::prepare::frozen_has_retired_tools(prefix)
+        super::prepare::frozen_has_stale_tools(prefix)
             || prefix.code_mode != code_mode_active
             || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
             || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)

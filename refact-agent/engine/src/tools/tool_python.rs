@@ -275,10 +275,18 @@ impl Tool for ToolPython {
             &json!(args),
         )
         .map_err(|e| format!("Invalid Python arguments: {e:?}"))?;
-        let recovery = RecoveryAction::from_args(args);
-        if recovery.is_some() && args.len() != 1 {
-            return Err("Python recovery accepts only the action argument".into());
-        }
+        let code = if RecoveryAction::from_args(args).is_some() {
+            if args.len() != 1 {
+                return Err("Python recovery accepts only the action argument".into());
+            }
+            None
+        } else {
+            Some(
+                args.get("code")
+                    .and_then(Value::as_str)
+                    .ok_or("Invalid Python arguments: provide code or action")?,
+            )
+        };
         let (mut app, chat, scope, model, execution_cancellation) = {
             let c = ccx.lock().await;
             (
@@ -314,17 +322,20 @@ impl Tool for ToolPython {
                 "Python tool is disabled for this project (python_tool_enabled=false)".into(),
             );
         }
-        if recovery.is_some() {
+        let Some(code) = code else {
             recover_python(&app, &chat, id, root, &execution_cancellation).await?;
             let text = "Python worker restarted. Variables were cleared; artifacts were kept.";
-            return Ok((false, vec![ContextEnum::ChatMessage(ChatMessage {
-                role: "tool".into(),
-                tool_call_id: id.clone(),
-                tool_failed: Some(false),
-                content: ChatContent::SimpleText(text.into()),
-                ..Default::default()
-            })]));
-        }
+            return Ok((
+                false,
+                vec![ContextEnum::ChatMessage(ChatMessage {
+                    role: "tool".into(),
+                    tool_call_id: id.clone(),
+                    tool_failed: Some(false),
+                    content: ChatContent::SimpleText(text.into()),
+                    ..Default::default()
+                })],
+            ));
+        };
         let run = format!("{:08x}", rand::random::<u32>());
         let guard = app.python_tool.register_run_with_token(&chat, id, &run, execution_cancellation.child_token());
         let cancel = guard.cancellation_token();
@@ -368,7 +379,7 @@ impl Tool for ToolPython {
         let requested_background = args.get("run_in_background") == Some(&Value::Bool(true));
         let foreground_only = INVOCATION.try_with(|i| i.foreground).unwrap_or(false);
         let background = requested_background && !foreground_only;
-        let code = args["code"].as_str().unwrap().to_owned();
+        let code = code.to_owned();
         let labels = crate::python_tool::render::run_labels(
             args.get("description").and_then(Value::as_str),
             &code,
@@ -1447,7 +1458,7 @@ impl Tool for ToolPython {
                 source_type: refact_tool_api::ToolSourceType::Builtin,
                 config_path: String::new(),
             },
-            input_schema: json!({"type":"object","additionalProperties":false,"oneOf":[{"required":["code"]},{"required":["action"]}],"properties":{"action":{"type":"string","enum":["hard_restart"],"description":"Use without code, description, restart, or run_in_background. Replaces the current chat worker and clears variables. Artifacts are kept."},"code":{"type":"string","minLength":1,"description":"Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
+            input_schema: json!({"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["hard_restart"],"description":"Use without code, description, restart, or run_in_background. Replaces the current chat worker and clears variables. Artifacts are kept."},"code":{"type":"string","minLength":1,"description":"Required unless action is set. Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."},"description":{"type":"string","description":"What this script does, in one short sentence. The user sees it as the title of the run."},"restart":{"type":"boolean","default":false,"description":"Discard this chat's Python variables first. Files are kept."},"run_in_background":{"type":"boolean","default":false,"description":"Return a job receipt now; the result arrives later in this chat."}}}),
             output_schema: None,
             annotations: None,
         }

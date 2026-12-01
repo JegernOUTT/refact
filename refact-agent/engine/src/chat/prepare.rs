@@ -314,13 +314,20 @@ impl Default for ChatPrepareOptions {
     }
 }
 
-pub(super) fn frozen_has_retired_tools(prefix: &FrozenRequestPrefix) -> bool {
-    prefix.tools_canonical.as_ref().and_then(Value::as_array).is_some_and(|tools| {
-        tools.iter().any(|tool| matches!(
-            tool.pointer("/function/name").and_then(Value::as_str),
-            Some("handoff_to_mode" | "tasks_set" | "task_done")
-        ))
-    })
+pub(super) fn frozen_has_stale_tools(prefix: &FrozenRequestPrefix) -> bool {
+    prefix
+        .tools_canonical
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().any(
+                |tool| match tool.pointer("/function/name").and_then(Value::as_str) {
+                    Some("handoff_to_mode" | "tasks_set" | "task_done") => true,
+                    Some("python") => tool.pointer("/function/parameters/oneOf").is_some(),
+                    _ => false,
+                },
+            )
+        })
 }
 
 fn frozen_openai_tools(prefix: Option<&FrozenRequestPrefix>) -> Option<Vec<Value>> {
@@ -339,9 +346,8 @@ async fn select_canonical_openai_tools(
     code_mode: bool,
     execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
-    let prefix = frozen_request_prefix.filter(|prefix| {
-        prefix.code_mode == code_mode && !frozen_has_retired_tools(prefix)
-    });
+    let prefix = frozen_request_prefix
+        .filter(|prefix| prefix.code_mode == code_mode && !frozen_has_stale_tools(prefix));
     if code_mode {
         let alias_registry = build_registry_from_names(
             &execution_tools
@@ -1639,6 +1645,80 @@ mod tests {
             )
             .await;
             assert_eq!(selected.tools, vec![current.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn python_tool_schema_sent_to_claude_has_no_root_combinators() {
+        use crate::tools::tools_description::Tool;
+        use refact_llm::adapter::{get_adapter, AdapterSettings};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
+        let mut legacy = tools[0].clone().into_openai_style(false);
+        legacy["function"]["parameters"]["oneOf"] =
+            json!([{"required": ["code"]}, {"required": ["action"]}]);
+        legacy["function"]["parameters"]["properties"]["code"]["description"] = json!(
+            "Python 3 (Monty subset). Top-level await allowed. The last expression's value is returned."
+        );
+        let settings = AdapterSettings {
+            api_key: "test".into(),
+            auth_token: String::new(),
+            endpoint: "https://api.anthropic.com/v1/messages".into(),
+            extra_headers: Default::default(),
+            model_name: "claude".into(),
+            supports_tools: true,
+            supports_reasoning: false,
+            reasoning_type: None,
+            supports_temperature: true,
+            supports_max_completion_tokens: false,
+            eof_is_done: false,
+            native_web_search_enabled: false,
+            supports_cache_control: false,
+        };
+        for code_mode in [true, false] {
+            let prefix = FrozenRequestPrefix {
+                code_mode,
+                tools_canonical: Some(json!([legacy.clone()])),
+                ..Default::default()
+            };
+            for frozen in [None, Some(&prefix)] {
+                let canonical = select_canonical_openai_tools(
+                    gcx.clone(),
+                    &tools,
+                    false,
+                    true,
+                    frozen,
+                    code_mode,
+                    &tools,
+                )
+                .await;
+                let mut req = LlmRequest::new(
+                    "test/claude".into(),
+                    vec![ChatMessage::new("user".into(), "hello".into())],
+                );
+                req.tools = Some(canonical.tools);
+                let body = get_adapter(WireFormat::AnthropicMessages)
+                    .build_http(&req, &settings)
+                    .unwrap()
+                    .body;
+                let tool = &body["tools"][0];
+                assert_eq!(tool["name"], "python");
+                let schema = &tool["input_schema"];
+                assert_eq!(schema["type"], "object");
+                assert_eq!(schema["properties"]["code"]["type"], "string");
+                assert_eq!(
+                    schema["properties"]["action"]["enum"],
+                    json!(["hard_restart"])
+                );
+                for keyword in ["oneOf", "allOf", "anyOf"] {
+                    assert!(
+                        schema.get(keyword).is_none(),
+                        "invalid root keyword {keyword}: {schema}; code_mode={code_mode}, frozen={}",
+                        frozen.is_some()
+                    );
+                }
+            }
         }
     }
 
