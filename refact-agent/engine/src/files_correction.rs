@@ -120,9 +120,19 @@ fn registered_worktree_path_mappings_with_reader(
     Arc::new(read())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BEFORE_COLD_MAPPING_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub(crate) fn registered_worktree_path_mappings_uncached(
     cache_dir: &Path,
 ) -> Vec<RegisteredWorktreePathMapping> {
+    #[cfg(test)]
+    if let Some(before_read) = BEFORE_COLD_MAPPING_READ.with(|slot| slot.borrow_mut().take()) {
+        before_read();
+    }
     let worktrees_root = canonicalize_normalized_path(cache_dir.join("worktrees"));
     let Ok(project_dirs) = std::fs::read_dir(&worktrees_root) else {
         return Vec::new();

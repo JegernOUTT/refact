@@ -112,7 +112,7 @@ pub(crate) fn check_paths<'a>(
             return paths.try_for_each(|path| check_builtin_path(gcx, path));
         }
     }
-    let stamp = super::classification_cache::ClearanceStamp::capture(gcx)
+    let stamp = super::classification_cache::ClearanceStamp::capture_filename(gcx)
         .map_err(PathCheckError::Unavailable)?;
     let policy = stamp.policy();
     let inputs = policy
@@ -251,6 +251,72 @@ pub(crate) fn check_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_filename_mapping_read_does_not_block_policy_publication() {
+        use crate::files_correction::BEFORE_COLD_MAPPING_READ;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            ..Default::default()
+        });
+        let visited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        BEFORE_COLD_MAPPING_READ.with(|slot| {
+            let gcx = gcx.clone();
+            let visited = visited.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let mut installed = gcx.privacy_policy_load.try_write()
+                    .expect("cold mapping read must not hold the policy lock");
+                installed.policy = Arc::new(PrivacyPolicy {
+                    enabled: Some(true),
+                    blocked: vec!["**/tightened.txt".into()],
+                    ..Default::default()
+                });
+                visited.store(true, std::sync::atomic::Ordering::Relaxed);
+            }));
+        });
+        let path = gcx.cache_dir.join("tightened.txt");
+        let destination = super::super::records::provider_destination("test/model");
+        let result = check_paths(&gcx, &destination, [path.as_path()]);
+        assert!(visited.load(std::sync::atomic::Ordering::Relaxed), "expected a cold mapping read");
+        assert!(matches!(result, Err(PathCheckError::Unavailable(reason))
+            if reason == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED));
+        assert!(matches!(check_paths(&gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Denied(reason)) if reason.contains("tightened.txt")));
+    }
+
+    #[tokio::test]
+    async fn cold_filename_audit_rejects_workspace_change_even_after_returning() {
+        use crate::files_correction::BEFORE_COLD_MAPPING_READ;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let first = gcx.cache_dir.join("first");
+        let second = gcx.cache_dir.join("second");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first.clone()];
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            ..Default::default()
+        });
+        BEFORE_COLD_MAPPING_READ.with(|slot| {
+            let gcx = gcx.clone();
+            let first = first.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                for root in [second, first] {
+                    let mut roots = gcx.documents_state.workspace_folders.try_lock().unwrap();
+                    *roots = vec![root];
+                    gcx.client_state_refresh.workspace_changed(&gcx);
+                }
+            }));
+        });
+        let path = first.join("ordinary.txt");
+        let destination = super::super::records::provider_destination("test/model");
+        assert!(matches!(check_paths(&gcx, &destination, [path.as_path()]),
+            Err(PathCheckError::Unavailable(reason))
+                if reason == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED));
+        assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![first]);
+        check_paths(&gcx, &destination, [path.as_path()]).unwrap();
+    }
 
     #[tokio::test]
     async fn held_poisoned_filename_memo_still_refuses_audit() {

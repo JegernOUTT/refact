@@ -12,6 +12,7 @@ pub struct PrivacyKey {
     base: PathBuf,
     epoch: u64,
     mappings: WorktreePathMappings,
+    filename_workspace_generation: Option<u64>,
 }
 
 impl PartialEq for PrivacyKey {
@@ -27,6 +28,7 @@ impl PrivacyKey {
             && self.workspaces == other.workspaces
             && self.base == other.base
             && Arc::ptr_eq(&self.mappings, &other.mappings)
+            && self.filename_workspace_generation == other.filename_workspace_generation
     }
 
     pub fn epoch(&self) -> u64 {
@@ -35,6 +37,10 @@ impl PrivacyKey {
 }
 
 pub fn privacy_key(gcx: &GlobalContext) -> Result<PrivacyKey, String> {
+    capture_key(gcx, false)
+}
+
+fn capture_key(gcx: &GlobalContext, filename_only: bool) -> Result<PrivacyKey, String> {
     let load = gcx
         .privacy_policy_load
         .read()
@@ -42,17 +48,27 @@ pub fn privacy_key(gcx: &GlobalContext) -> Result<PrivacyKey, String> {
     if load.error.is_some() {
         return Err("privacy policy unavailable".into());
     }
+    let policy = load.policy.clone();
+    let roots = gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .map_err(|_| "privacy workspace unavailable")?;
+    let workspaces = roots.clone();
+    let filename_workspace_generation = filename_only.then(|| gcx.client_state.workspace_generation());
+    let base = std::env::current_dir().map_err(|_| "privacy base unavailable")?;
+    let epoch = gcx.privacy_classification.epoch.load(Ordering::SeqCst);
+    if filename_only {
+        drop(roots);
+        drop(load);
+    }
     Ok(PrivacyKey {
-        policy: load.policy.clone(),
-        workspaces: gcx
-            .documents_state
-            .workspace_folders
-            .lock()
-            .map_err(|_| "privacy workspace unavailable")?
-            .clone(),
-        base: std::env::current_dir().map_err(|_| "privacy base unavailable")?,
-        epoch: gcx.privacy_classification.epoch.load(Ordering::SeqCst),
+        policy,
+        workspaces,
+        base,
+        epoch,
         mappings: registered_worktree_path_mappings(&gcx.cache_dir),
+        filename_workspace_generation,
     })
 }
 
@@ -99,8 +115,16 @@ struct FilenameInputsGuard<'a> {
 
 impl ClearanceStamp {
     pub(crate) fn capture(gcx: &GlobalContext) -> Result<Self, String> {
+        Self::capture_for(gcx, false)
+    }
+
+    pub(crate) fn capture_filename(gcx: &GlobalContext) -> Result<Self, String> {
+        Self::capture_for(gcx, true)
+    }
+
+    fn capture_for(gcx: &GlobalContext, filename_only: bool) -> Result<Self, String> {
         let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
-        let key = privacy_key(gcx)?;
+        let key = capture_key(gcx, filename_only)?;
         if registry.try_read_current().is_none() {
             return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
         }
@@ -130,7 +154,7 @@ impl ClearanceStamp {
     }
 
     pub(crate) fn finish_filename_audit(&self, gcx: &GlobalContext) -> Result<(), String> {
-        if !self.key.same_filename_inputs(&privacy_key(gcx)?)
+        if !self.key.same_filename_inputs(&capture_key(gcx, true)?)
             || self.try_lock_filename_inputs(gcx).is_none()
         {
             return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
@@ -148,6 +172,8 @@ impl ClearanceStamp {
         if policy.error.is_some()
             || !Arc::ptr_eq(&policy.policy, &self.key.policy)
             || *workspaces != self.key.workspaces
+            || self.key.filename_workspace_generation
+                .is_some_and(|generation| gcx.client_state.workspace_generation() != generation)
         {
             return None;
         }
