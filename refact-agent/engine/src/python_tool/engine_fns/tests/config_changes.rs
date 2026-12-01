@@ -234,6 +234,71 @@ async fn modes_save_merges_classifies_and_refuses_widening_this_chats_mode() {
 }
 
 #[tokio::test]
+async fn fresh_chat_remains_available_after_unrelated_python_save() {
+    use axum::extract::State;
+    use hyper::StatusCode;
+    use crate::http::routers::v1::client_state::refresh;
+
+    let (dir, app, _) = fixture().await;
+    install(&app).await;
+    let config = project(&dir).join(".refact");
+    std::fs::create_dir_all(config.join("modes")).unwrap();
+    std::fs::create_dir_all(config.join("subagents")).unwrap();
+    std::fs::write(
+        config.join("modes/zone-mode.yaml"),
+        "schema_version: 1\nid: zone-mode\ntitle: Original mode\n",
+    ).unwrap();
+    std::fs::write(
+        config.join("subagents/zone-agent.yaml"),
+        "schema_version: 1\nid: zone-agent\ntitle: Original agent\n",
+    ).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let subagent_title = || async {
+        crate::yaml_configs::customization_registry::get_subagent_config(
+            app.gcx.clone(), "zone-agent", None,
+        )
+        .await
+        .unwrap()
+        .title
+    };
+    assert_eq!(subagent_title().await, "Original agent");
+
+    let create = |id: &str| {
+        let body = json!({
+            "client_request_id": id,
+            "seed": {"mode": "zone-mode", "model": "model"},
+        });
+        crate::chat::handle_v1_create_chat(State(app.clone()), body.to_string().into())
+    };
+    assert_eq!(create("before-save").await.status(), StatusCode::OK);
+    let (_, saved) = approve(
+        &app,
+        "(await engine('modes.save', kind='subagents', id='zone-agent', config={'title': 'Updated agent'}))['data']",
+    ).await;
+    assert_eq!(result(&saved)["created"], false, "{}", result(&saved));
+    assert_eq!(subagent_title().await, "Updated agent");
+    let response = create("after-subagent-save").await;
+    let status = response.status();
+    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let (_, saved) = approve(
+        &app,
+        "(await engine('modes.save', kind='modes', id='zone-mode', config={'title': 'Updated mode'}))['data']",
+    ).await;
+    assert_eq!(result(&saved)["created"], false, "{}", result(&saved));
+    let response = create("after-mode-save").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "chat_settings_not_ready");
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (_, modes) = app.gcx.client_state_refresh.fresh_chat_modes().unwrap();
+    assert_eq!(modes.registry.modes["zone-mode"].title, "Updated mode");
+    assert_eq!(create("after-mode-publication").await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn modes_project_info_and_skills_trigger() {
     let (dir, app, _) = fixture().await;
     let (request, _) = approve(

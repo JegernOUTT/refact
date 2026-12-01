@@ -416,6 +416,7 @@ const SECTIONS: &[&str] = &[
 struct SavePlan {
     path: PathBuf,
     scope: String,
+    affects_modes: bool,
     expected: Option<String>,
     bytes: Vec<u8>,
     created: bool,
@@ -825,6 +826,7 @@ fn save_preview<'a>(
                 SavePlan {
                     path: path.clone(),
                     scope: scope.clone(),
+                    affects_modes: kind == "modes",
                     expected: version.clone(),
                     bytes: yaml.into_bytes(),
                     created,
@@ -885,8 +887,9 @@ fn save<'a>(
             .map_err(failed)?
             .map_err(|e| EngineError::Failed(format!("{kind}/{id} was not saved: {e}")))?;
         let gcx = ctx.app.gcx.clone();
-        crate::yaml_configs::customization_registry::invalidate_all_registry_caches(gcx.clone())
-            .await;
+        crate::yaml_configs::customization_registry::invalidate_customization_caches(
+            &gcx, plan.affects_modes,
+        );
         let root = project_root(ctx).await;
         let registry = crate::yaml_configs::customization_registry::load_merged_registry(
             &gcx.config_dir,
@@ -909,7 +912,9 @@ fn save<'a>(
                     .map_err(failed)?,
                 None => tokio::fs::remove_file(&plan.path).await.map_err(failed)?,
             }
-            crate::yaml_configs::customization_registry::invalidate_all_registry_caches(gcx).await;
+            crate::yaml_configs::customization_registry::invalidate_customization_caches(
+                &gcx, plan.affects_modes,
+            );
             return Err(EngineError::Failed(format!(
                 "{kind}/{id} does not load ({}); the previous file was restored",
                 broken.join("; ")
