@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
@@ -12,6 +12,29 @@ use crate::chat::types::{ChatSession, GoalStatus, PendingDelivery, PushMode};
 const GOAL_CONTROL_SOURCE: &str = "tool.goal_pursuit";
 const MIN_SNOOZE_MINUTES: u64 = 1;
 const MAX_SNOOZE_MINUTES: u64 = 24 * 60;
+
+#[derive(Clone, Default)]
+pub(crate) struct GoalPauseReceipt(Arc<Mutex<Option<(u32, Option<u64>)>>>);
+
+impl GoalPauseReceipt {
+    pub(crate) fn matches(&self, session: &ChatSession) -> bool {
+        let Some((version, until_ms)) = *self.0.lock().unwrap() else {
+            return false;
+        };
+        session.goal.as_ref().is_some_and(|goal| {
+            goal.active
+                && goal.version == version
+                && match until_ms {
+                    Some(until) => {
+                        goal.status == GoalStatus::Active
+                            && goal.snoozed_until_ms == Some(until)
+                            && until > epoch_ms_now()
+                    }
+                    None => goal.status == GoalStatus::Paused,
+                }
+        })
+    }
+}
 
 fn epoch_ms_now() -> u64 {
     std::time::SystemTime::now()
@@ -86,11 +109,15 @@ pub(crate) async fn control_goal(
             Ok(until)
         })
         .transpose()?;
-    let gcx = ccx.lock().await.app.gcx.clone();
+    let (gcx, pause_receipt) = {
+        let context = ccx.lock().await;
+        (context.app.gcx.clone(), context.goal_pause_receipt.clone())
+    };
     let session_arc = session_for_chat(ccx).await?;
     crate::tasks::goal::hydrate_session_task_goal_for_mutation(gcx.clone(), &session_arc).await?;
     let mut session = session_arc.lock().await;
     require_pursuable_goal(&session, resume)?;
+    let version = session.goal.as_ref().unwrap().version;
     if resume
         && !session
             .goal
@@ -130,6 +157,9 @@ pub(crate) async fn control_goal(
     }
     drop(session);
     crate::tasks::goal::commit_session_task_goal(gcx, &session_arc).await?;
+    if let Some(receipt) = pause_receipt {
+        *receipt.0.lock().unwrap() = (!resume).then_some((version, until_ms));
+    }
     tool_message(
         tool_call_id,
         json!({"target":"goal","status":kind,"until_ms":until_ms,

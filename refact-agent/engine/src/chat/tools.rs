@@ -83,6 +83,7 @@ pub struct ExecuteToolsOptions {
     /// tool text. Set only by the python dispatcher, whose envelope cap bounds the size.
     pub(crate) results_for_script: bool,
     pub(crate) direct_result: Option<Arc<GuiDirectResult>>,
+    pub(crate) goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
 }
 
 fn tool_execution_messages(
@@ -3463,6 +3464,20 @@ source:
     }
 }
 
+fn tool_result_allows_goal_pause_stop(result: &ChatMessage) -> bool {
+    if result.tool_failed == Some(true) {
+        return false;
+    }
+    let Some(python) = result.extra.get("python") else {
+        return true;
+    };
+    python["status"] == "completed"
+        && python["calls_truncated"] == false
+        && python["calls"]
+            .as_array()
+            .is_some_and(|calls| calls.iter().all(|call| call["status"] == "ok"))
+}
+
 pub async fn process_tool_calls_once(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -3974,12 +3989,13 @@ pub async fn process_tool_calls_once(
         tools_to_execute.retain(|call| !denied.contains(&call.id));
     }
 
-    let (tool_interrupt_flag, execution_abort) = {
+    let (tool_interrupt_flag, execution_abort, goal_pause_receipt) = {
         let mut session = session_arc.lock().await;
         session.set_runtime_state(SessionState::ExecutingTools, None);
         (
             session.user_interrupt_flag.clone(),
             session.execution_abort.clone(),
+            session.goal_wake_turn.then(Default::default),
         )
     };
     let execution_wait_span = perf_diagnostics::span(PerfComponent::ToolExecutionWait, None, None);
@@ -3997,6 +4013,7 @@ pub async fn process_tool_calls_once(
             catalog: Some(catalog),
             turn_tool_pool,
             execution_context: approval_context,
+            goal_pause_receipt: goal_pause_receipt.clone(),
             ..Default::default()
         },
     );
@@ -4082,6 +4099,7 @@ pub async fn process_tool_calls_once(
     }
     let request_id = super::goal_completion::request_id(&tools_to_execute, &tool_results);
     let mut verify_completion = false;
+    let goal_pause_stops_turn;
     {
         let mut session = session_arc.lock().await;
         if execution_abort.load(Ordering::Acquire)
@@ -4092,6 +4110,14 @@ pub async fn process_tool_calls_once(
         if thread.task_meta.is_none() && execution_abort.load(Ordering::SeqCst) {
             was_aborted |= remove_interrupted_inline_python(&mut tool_results, &tools_to_execute);
         }
+        goal_pause_stops_turn = goal_pause_receipt.is_some_and(|receipt| receipt.matches(&session))
+            && tools_to_execute.len() == tool_calls.len()
+            && tool_results.iter().all(tool_result_allows_goal_pause_stop)
+            && tools_to_execute.iter().all(|call| {
+                tool_results
+                    .iter()
+                    .any(|result| result.role == "tool" && result.tool_call_id == call.id)
+            });
         if !was_interrupted || tool_initiated_stop {
             for result_msg in tool_results {
                 session.add_message(result_msg);
@@ -4173,7 +4199,7 @@ pub async fn process_tool_calls_once(
     }
     checkpoint_span.finish_tool(PerfOutcome::Success, 1, 1, None);
 
-    if was_aborted || tool_initiated_stop {
+    if was_aborted || tool_initiated_stop || goal_pause_stops_turn {
         ToolStepOutcome::Stop
     } else {
         ToolStepOutcome::Continue
@@ -4799,6 +4825,7 @@ pub async fn execute_tools_with_session(
     {
         let mut cgcx = ccx.lock().await;
         cgcx.tokens_for_rag = (n_ctx / 2).max(4096);
+        cgcx.goal_pause_receipt = options.goal_pause_receipt.take();
         if let Some(ref params) = options.subchat_tool_parameters {
             cgcx.subchat_tool_parameters = params.clone();
         }

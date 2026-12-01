@@ -63,6 +63,8 @@ pub struct AtCommandsContext {
     pub execution_abort: Arc<AtomicBool>,
     pub execution_cancellation: tokio_util::sync::CancellationToken,
     pub activity_stamp: Option<Arc<AtomicU64>>,
+    pub(crate) goal_pause_receipt:
+        Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
 }
 
 impl AtCommandsContext {
@@ -245,6 +247,7 @@ impl AtCommandsContext {
             execution_abort,
             execution_cancellation,
             activity_stamp: None,
+            goal_pause_receipt: None,
         }
     }
 
@@ -298,6 +301,7 @@ impl AtCommandsContext {
             execution_abort: self.execution_abort.clone(),
             execution_cancellation: self.execution_cancellation.clone(),
             activity_stamp: self.activity_stamp.clone(),
+            goal_pause_receipt: self.goal_pause_receipt.clone(),
         })
     }
 

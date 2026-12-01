@@ -66,8 +66,12 @@ pub(super) async fn read_provider_request(socket: &mut tokio::net::TcpStream) ->
 
 pub(super) async fn serve_statuses(
     listener: tokio::net::TcpListener,
-    statuses: Vec<(u16, Option<&'static str>, &'static str)>,
+    statuses: Vec<(u16, Option<&'static str>, impl Into<String>)>,
 ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let statuses: Vec<_> = statuses
+        .into_iter()
+        .map(|(status, retry, body)| (status, retry, body.into()))
+        .collect();
     let hits = Arc::new(AtomicUsize::new(0));
     let server_hits = hits.clone();
     let task = tokio::spawn(async move {
@@ -122,6 +126,13 @@ async fn run_generation(
 pub(super) async fn generation_fixture(
     address: std::net::SocketAddr,
 ) -> (AppState, Arc<AMutex<ChatSession>>) {
+    generation_fixture_with_tools(address, false).await
+}
+
+pub(super) async fn generation_fixture_with_tools(
+    address: std::net::SocketAddr,
+    supports_tools: bool,
+) -> (AppState, Arc<AMutex<ChatSession>>) {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = AppState::from_gcx(gcx.clone()).await;
     *gcx.privacy_policy_load.write().unwrap() = PolicyLoad::default();
@@ -133,10 +144,11 @@ pub(super) async fn generation_fixture(
             endpoint: format!("http://{address}/v1/chat/completions"),
             wire_format: WireFormat::OpenaiChatCompletions,
             tokenizer: "fake".to_string(),
-            n_ctx: 8192,
+            n_ctx: if supports_tools { 128_000 } else { 8192 },
             ..Default::default()
         },
-        supports_tools: false,
+        supports_tools,
+        supports_agent: supports_tools,
         supports_temperature: false,
         ..Default::default()
     });

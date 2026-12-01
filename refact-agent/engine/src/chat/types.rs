@@ -310,6 +310,7 @@ pub struct ChatSession {
     pub(crate) commands_taken: usize,
     /// Who started the current turn, latched when it started; `None` until a turn starts.
     pub(crate) turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
+    pub(crate) goal_wake_turn: bool,
     pub(crate) runner_lease: Option<(String, Arc<AtomicBool>)>,
     pub(crate) runner_message_digest: Option<[u8; 32]>,
     pub recovery_policy_source: refact_core::recovery::RecoveryPolicySource,

@@ -1784,6 +1784,7 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
             .is_some_and(|marker| marker.get("http_transition").is_some())
         || crate::chat::context_rebuild::compression_attempt_active(&session);
 
+    let mut goal_wake_turn = false;
     let (command, waiter) = if is_busy {
         session
             .queue_processor_counters
@@ -1858,6 +1859,8 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
             .as_ref()
             .is_some_and(|r| r.holds_goal())
     {
+        goal_wake_turn = session.delivery_wake_sources.len() == 1
+            && session.delivery_wake_sources.contains("goal");
         session.delivery_wake_sources.clear();
         session.abort_flag.store(false, Ordering::SeqCst);
         session.user_interrupt_flag.store(false, Ordering::SeqCst);
@@ -1899,6 +1902,20 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
     };
 
     if let Some(request) = &command {
+        if command_triggers_generation(&request.command)
+            || matches!(
+                request.command,
+                ChatCommand::UpdateMessage {
+                    regenerate: true,
+                    ..
+                } | ChatCommand::RemoveMessage {
+                    regenerate: true,
+                    ..
+                } | ChatCommand::DeliverMessages { .. }
+            )
+        {
+            session.goal_wake_turn = goal_wake_turn;
+        }
         session
             .settings
             .get_mut()
@@ -3002,6 +3019,145 @@ async fn execute_regular_tool_calls(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn python_goal_snooze_ends_only_successful_goal_wake_turns() {
+        use super::super::generation_retry_tests::{generation_fixture_with_tools, serve_statuses};
+        use super::super::goal_monitor::{
+            try_apply_goal_nudge, GoalNudgeConfig, GoalNudgeOutcome, GoalNudgeTrigger,
+        };
+        use std::sync::atomic::Ordering;
+
+        for (automatic, valid_pause, nested_failure, expected_sends) in [
+            (true, true, false, 1),
+            (false, true, false, 2),
+            (true, false, false, 2),
+            (true, true, true, 2),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut app, session) =
+                generation_fixture_with_tools(listener.local_addr().unwrap(), true).await;
+            let project = tempfile::tempdir().unwrap();
+            *app.workspace
+                .documents_state
+                .workspace_folders
+                .lock()
+                .unwrap() = vec![project.path().to_path_buf()];
+            app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
+                registry: crate::python_tool::registry::KernelRegistry::new(
+                    crate::python_tool::registry::WorkerBackend::InThread,
+                ),
+                ..Default::default()
+            });
+            let now = super::epoch_ms_now();
+            let until = if valid_pause { now + 300_000 } else { 0 };
+            let mut code = format!(
+                "await pause(target={{'kind': 'goal'}}, until_ms={until}, push='when_idle')"
+            );
+            if nested_failure {
+                code.push_str("\nawait pause(target={'kind': 'goal'}, until_ms=0)");
+            }
+            let tool_args = json!({"code": code});
+            let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-snooze","type":"function","function":{"name":"python","arguments":tool_args.to_string()}}]},"finish_reason":"tool_calls"}]});
+            let script = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            let (hits, provider) = serve_statuses(
+                listener,
+                vec![
+                    (200, None, script),
+                    (200, None, concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    ).to_owned()),
+                ],
+            )
+            .await;
+            let _provider = tokio_util::task::AbortOnDropHandle::new(provider);
+            {
+                let mut session = session.lock().await;
+                session.thread.mode = "agent".into();
+                session.thread.code_mode_enabled = Some(true);
+                session.install_goal("agent", "monitor the build", true, Default::default());
+                if automatic {
+                    assert!(matches!(
+                        try_apply_goal_nudge(
+                            &mut session,
+                            GoalNudgeTrigger::InlineTurnEnd,
+                            now,
+                            std::time::Instant::now(),
+                            GoalNudgeConfig::default(),
+                            None,
+                        ),
+                        GoalNudgeOutcome::Nudged(_)
+                    ));
+                } else {
+                    session.enqueue_command(make_request(ChatCommand::Regenerate {}));
+                }
+            }
+            let request = select_next_command(&session)
+                .await
+                .unwrap()
+                .command
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                command_handlers::handle_queue_command(app, session.clone(), request),
+            )
+            .await
+            .expect("the turn should finish");
+            let session = session.lock().await;
+            let result = session
+                .messages
+                .iter()
+                .find(|message| message.role == "tool" && message.tool_call_id == "call-snooze")
+                .expect("the provider tool call must receive a result");
+            let result_text = result.content.content_text_only();
+            assert_eq!(
+                session.goal.as_ref().unwrap().snoozed_until_ms,
+                valid_pause.then_some(until),
+                "{result_text}"
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                expected_sends,
+                "automatic={automatic}, valid_pause={valid_pause}, goal_wake={}: {result_text}",
+                session.goal_wake_turn
+            );
+            if nested_failure {
+                let calls = result.extra["python"]["calls"].as_array().unwrap();
+                assert_eq!(result.tool_failed, Some(false));
+                assert_eq!(calls[0]["status"], "ok");
+                assert_eq!(calls[1]["status"], "failed");
+            }
+            if expected_sends == 1 {
+                assert_eq!(session.runtime.state, SessionState::Idle);
+                assert!(session.runtime.error.is_none());
+                assert!(session.runtime.recovery.is_none());
+                assert!(session
+                    .messages
+                    .iter()
+                    .all(|message| message.role != "error"));
+                assert!(session
+                    .messages
+                    .iter()
+                    .any(|message| message.role == "event"
+                        && message
+                            .content
+                            .content_text_only()
+                            .contains("Goal pursuit snoozed")));
+            } else {
+                assert_eq!(session.runtime.state, SessionState::Error);
+                assert!(session
+                    .messages
+                    .iter()
+                    .any(|message| message.role == "error"
+                        && message
+                            .content
+                            .content_text_only()
+                            .contains("without a usable response")));
+            }
+        }
+    }
+
     #[test]
     fn errors_retain_all_extra_through_restore_and_branch() {
         let mut error = super::super::diagnostics::make_ui_only_error_message("expired token");
