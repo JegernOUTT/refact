@@ -193,6 +193,7 @@ pub async fn request_with_parking(
         .sessions
         .committed_session(&target.parent_id)
         .ok_or("parent session unavailable for approval")?;
+    let parent_run = app.agents.live_delivery_parent_run(&target.parent_id).await;
     let mandatory_human = crate::chat::tools::requires_actual_human_approval(reason);
     let cold_thread = {
         let parent = parent_session.lock().await;
@@ -338,6 +339,7 @@ pub async fn request_with_parking(
         app.clone(),
         &target.parent_id,
         parent_session.clone(),
+        parent_run.as_ref(),
         refact_core::chat_types::PendingDelivery::new(
             vec![notice],
             refact_core::chat_types::PushMode::Append,

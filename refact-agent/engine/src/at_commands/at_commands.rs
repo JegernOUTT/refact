@@ -50,6 +50,7 @@ pub struct AtCommandsContext {
     pub(crate) child_tool_ceiling: Option<crate::subchat::ToolsPolicy>,
     // An unregistered history owner for a continuing, in-memory subchat.
     pub(crate) local_subchat_history: Option<Arc<AMutex<crate::chat::types::ChatSession>>>,
+    pub(crate) runner_delivery_lease: Option<String>,
     pub approved_executions: HashMap<String, crate::agents::command_approval::ApprovedExecution>,
 
     pub at_commands: HashMap<String, Arc<dyn AtCommand + Send>>,
@@ -214,6 +215,7 @@ impl AtCommandsContext {
             native_edit_scope,
             native_edit_required,
             local_subchat_history: None,
+            runner_delivery_lease: None,
             native_job_fence: background_agent_id.as_ref().and_then(|id| {
                 app.agent_executions
                     .saved_config(id)
@@ -286,6 +288,7 @@ impl AtCommandsContext {
             native_edit_required: self.native_edit_required,
             native_job_fence: self.native_job_fence.clone(),
             local_subchat_history: None,
+            runner_delivery_lease: None,
             subchat_depth: self.subchat_depth,
             tool_access_bypass: false,
             background_agent_id: self.background_agent_id.clone(),

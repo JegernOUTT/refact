@@ -9,7 +9,7 @@ use tokio::sync::{watch, Mutex, Notify, RwLock};
 use uuid::Uuid;
 use refact_chat_api::{
     AskQuestion, DeliveryOutcome, DeliveryStatus, DeliveryStatusRecord, PendingDelivery, PushMode,
-    QuestionKind, QuestionLimits, QuestionRegistry,
+    QuestionKind, QuestionLimits, QuestionRegistry, RunnerDeliveryRecipient,
 };
 
 use crate::storage;
@@ -477,6 +477,18 @@ impl BackgroundAgentRegistry {
     ) -> Result<(), String> {
         let records = self.records.read().await;
         validate_parent_run(&records, chat_id, parent)
+    }
+
+    pub async fn live_delivery_parent_run(&self, chat_id: &str) -> Option<ParentRun> {
+        let records = self.records.read().await;
+        let agent_id = records.by_child.get(chat_id)?;
+        let runtime = self.runtime.read().await;
+        let active = runtime.get(agent_id)?;
+        Some(ParentRun {
+            agent_id: agent_id.clone(),
+            generation: records.by_id[agent_id].run_generation,
+            abort_flag: active.abort_flag.clone(),
+        })
     }
 
     pub async fn create_for_parent_run(
@@ -2184,9 +2196,28 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<DeliveryOutcome, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, false)
+        self.enqueue_delivery_inner(agent_id, delivery, false, None, || Ok(()))
             .await
             .map(|receipt| receipt.outcome)
+    }
+
+    pub async fn enqueue_delivery_for_parent<G>(
+        &self,
+        chat_id: &str,
+        parent: &ParentRun,
+        incarnation: Uuid,
+        delivery: PendingDelivery,
+        admit: impl FnOnce() -> Result<G, String> + Send,
+    ) -> Result<(String, DeliveryOutcome), String> {
+        self.enqueue_delivery_inner(
+            &parent.agent_id,
+            delivery,
+            false,
+            Some((chat_id, parent, incarnation)),
+            admit,
+        )
+        .await
+        .map(|receipt| (parent.agent_id.clone(), receipt.outcome))
     }
 
     pub async fn enqueue_agent_message(
@@ -2194,15 +2225,20 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         delivery: PendingDelivery,
     ) -> Result<AgentMessageReceipt, String> {
-        self.enqueue_delivery_inner(agent_id, delivery, true).await
+        self.enqueue_delivery_inner(agent_id, delivery, true, None, || Ok(())).await
     }
 
-    async fn enqueue_delivery_inner(
+    async fn enqueue_delivery_inner<G>(
         &self,
         agent_id: &str,
         mut delivery: PendingDelivery,
         allow_followup: bool,
+        expected: Option<(&str, &ParentRun, Uuid)>,
+        admit: impl FnOnce() -> Result<G, String> + Send,
     ) -> Result<AgentMessageReceipt, String> {
+        if delivery.runner_recipient.is_some() {
+            return Err("runner recipient is assigned at admission".into());
+        }
         let generation = self.get_any(agent_id).await?.run_generation;
         let runtime = self.runtime.read().await.get(agent_id).cloned();
         let state = match &runtime {
@@ -2225,6 +2261,24 @@ impl BackgroundAgentRegistry {
         self.update_record(agent_id, |record, now| {
             if record.run_generation != generation {
                 return Err("agent moved to another generation before message acceptance".into());
+            }
+            let _owner = admit()?;
+            if let Some((chat_id, parent, incarnation)) = expected {
+                if record.child_chat_id.as_deref() != Some(chat_id)
+                    || record.run_generation != parent.generation
+                    || parent.abort_flag.load(Ordering::Acquire)
+                    || runtime.as_ref().is_none_or(|active| {
+                        !Arc::ptr_eq(&active.abort_flag, &parent.abort_flag)
+                            || active.abort_token.is_cancelled()
+                    })
+                    || delivery.push != PushMode::Append
+                {
+                    return Err("parent runner changed before delivery acceptance".into());
+                }
+                delivery.runner_recipient = Some(RunnerDeliveryRecipient {
+                    incarnation,
+                    run_generation: parent.generation,
+                });
             }
             if record.delivery_ids.contains(&delivery.id)
                 || record
@@ -2323,6 +2377,9 @@ impl BackgroundAgentRegistry {
                 .iter()
                 .position(|delivery| delivery.id == id)
                 .ok_or_else(|| "pending delivery not found".to_string())?;
+            if record.pending_deliveries[index].runner_recipient.is_some() {
+                return Err("runner-owned approval notices cannot be edited by chat ID".into());
+            }
             if cancel {
                 let cancelled = record.pending_deliveries.remove(index);
                 record_dropped_delivery(record, cancelled.id, DeliveryStatus::Failed);
@@ -2416,12 +2473,14 @@ impl BackgroundAgentRegistry {
             .unwrap_or(DeliveryStatus::Unknown)
     }
 
-    async fn claim_pending_deliveries(
+    async fn claim_pending_deliveries<R>(
         &self,
         agent_id: &str,
         seal: bool,
+        incarnation: Option<Uuid>,
         filter: impl Fn(&PendingDelivery) -> bool,
-    ) -> Result<Vec<PendingDelivery>, String> {
+        apply: impl FnOnce(Vec<PendingDelivery>) -> Result<R, String>,
+    ) -> Result<R, String> {
         let runtime = self
             .runtime
             .read()
@@ -2439,19 +2498,38 @@ impl BackgroundAgentRegistry {
         if record.status.is_terminal() {
             return Err("agent already finished".into());
         }
+        let _runtimes = if incarnation.is_some() {
+            let runtimes = self.runtime.read().await;
+            if runtimes.get(agent_id).is_none_or(|current| {
+                !Arc::ptr_eq(&runtime.delivery_state, &current.delivery_state)
+                    || current.abort_token.is_cancelled()
+                    || current.abort_flag.load(Ordering::Acquire)
+            }) {
+                return Err("runner changed or was cancelled before delivery consumption".into());
+            }
+            Some(runtimes)
+        } else {
+            None
+        };
         let deliveries = record
             .pending_deliveries
             .iter()
-            .filter(|delivery| filter(delivery) && !state.claimed.contains(&delivery.id))
+            .filter(|delivery| {
+                delivery.runner_recipient.is_none_or(|recipient| {
+                    Some(recipient.incarnation) == incarnation
+                        && recipient.run_generation == record.run_generation
+                }) && filter(delivery) && !state.claimed.contains(&delivery.id)
+            })
             .cloned()
             .collect::<Vec<_>>();
-        state
-            .claimed
-            .extend(deliveries.iter().map(|delivery| delivery.id.clone()));
+        let ids = deliveries.iter().map(|delivery| delivery.id.clone()).collect::<Vec<_>>();
+        let wake = deliveries.iter().any(|delivery| delivery.wake);
+        let result = apply(deliveries)?;
+        state.claimed.extend(ids);
         if seal {
-            state.sealed = !deliveries.iter().any(|delivery| delivery.wake);
+            state.sealed = !wake;
         }
-        Ok(deliveries)
+        Ok(result)
     }
 
     pub async fn record_delivery_status(
@@ -2522,9 +2600,9 @@ impl BackgroundAgentRegistry {
         agent_id: &str,
         idle: bool,
     ) -> Result<Vec<PendingDelivery>, String> {
-        self.claim_pending_deliveries(agent_id, false, |delivery| {
+        self.claim_pending_deliveries(agent_id, false, None, |delivery| {
             idle || delivery.push != PushMode::WhenIdle
-        })
+        }, Ok)
         .await
     }
 
@@ -2534,8 +2612,22 @@ impl BackgroundAgentRegistry {
         &self,
         agent_id: &str,
     ) -> Result<Vec<PendingDelivery>, String> {
-        self.claim_pending_deliveries(agent_id, true, |_| true)
+        self.claim_pending_deliveries(agent_id, true, None, |_| true, Ok)
             .await
+    }
+
+    pub async fn apply_session_deliveries<R>(
+        &self,
+        agent_id: &str,
+        idle: bool,
+        finish: bool,
+        incarnation: Uuid,
+        apply: impl FnOnce(Vec<PendingDelivery>) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.claim_pending_deliveries(agent_id, finish, Some(incarnation), |delivery| {
+            idle || finish || delivery.push != PushMode::WhenIdle
+        }, apply)
+        .await
     }
 
     pub async fn inbox_for(&self, agent_id: &str) -> Option<Arc<Mutex<VecDeque<InboxMessage>>>> {
@@ -3024,6 +3116,7 @@ fn normalize_delivery_state(records: &mut HashMap<String, BackgroundAgent>) {
     let settings = refact_work_core::coordination_settings();
     let now_ms = now_ms();
     for record in records.values_mut() {
+        discard_bound_deliveries(record);
         trim_followups(record);
         let mut superseded = Vec::new();
         let mut expired = Vec::new();
@@ -3059,11 +3152,29 @@ fn normalize_delivery_state(records: &mut HashMap<String, BackgroundAgent>) {
     }
 }
 
+fn discard_bound_deliveries(record: &mut BackgroundAgent) {
+    let mut discarded = Vec::new();
+    for deliveries in [&mut record.pending_deliveries, &mut record.followups] {
+        deliveries.retain(|delivery| {
+            if delivery.runner_recipient.is_some() {
+                discarded.push(delivery.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for id in discarded {
+        record_dropped_delivery(record, id, DeliveryStatus::Failed);
+    }
+}
+
 fn settle_terminal_record(
     questions: &QuestionRegistry,
     record: &mut BackgroundAgent,
     now: DateTime<Utc>,
 ) {
+    discard_bound_deliveries(record);
     let now_ms = now.timestamp_millis().max(0) as u64;
     let pending = std::mem::take(&mut record.pending_deliveries);
     for delivery in pending {
@@ -3948,6 +4059,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answered.questions[0].answer.as_deref(), Some("yes"));
+    }
+
+    #[tokio::test]
+    async fn refused_runner_application_neither_claims_mail_nor_seals_queue() {
+        let (_temp, registry) = registry().await;
+        let (record, _, _) = registry.create(request("parent")).await.unwrap();
+        let agent_id = &record.agent_id;
+        let mut first = delivery(PushMode::Append);
+        first.wake = false;
+        first.set_ttl_secs(3600);
+        registry.enqueue_delivery(agent_id, first.clone()).await.unwrap();
+        let incarnation = Uuid::new_v4();
+        let refused = registry.apply_session_deliveries(agent_id, true, true, incarnation, |batch| {
+            assert_eq!(batch, vec![first.clone()]);
+            Err::<(), _>("owner changed".to_string())
+        }).await;
+        assert_eq!(refused, Err("owner changed".to_string()));
+        let second = PendingDelivery::new(first.messages.clone(), PushMode::Append, "later", false);
+        registry.enqueue_delivery(agent_id, second.clone()).await.unwrap();
+        let applied = registry.apply_session_deliveries(agent_id, true, true, incarnation, Ok)
+            .await.unwrap();
+        assert_eq!(applied.iter().map(|mail| &mail.id).collect::<Vec<_>>(), vec![&first.id, &second.id]);
+        assert!(registry.apply_session_deliveries(agent_id, true, false, incarnation, Ok)
+            .await.unwrap().is_empty());
     }
 
     #[tokio::test]

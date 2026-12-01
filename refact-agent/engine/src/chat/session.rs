@@ -3608,6 +3608,9 @@ impl ChatSession {
         &mut self,
         mut delivery: PendingDelivery,
     ) -> Result<DeliveryOutcome, String> {
+        if delivery.runner_recipient.is_some() {
+            return Err("runner recipient is assigned at admission".into());
+        }
         for message in &mut delivery.messages {
             super::tools::redact_tool_message_urls(message);
         }
@@ -3928,6 +3931,7 @@ impl ChatSession {
         self.pending_deliveries
             .iter()
             .chain(self.runner_pending_deliveries.iter())
+            .filter(|delivery| delivery.runner_recipient.is_none())
             .filter(|delivery| seen.insert(delivery.id.clone()))
             .cloned()
             .collect()
@@ -3951,7 +3955,8 @@ impl ChatSession {
             .map(|delivery| delivery.id.clone())
             .collect();
         for mut delivery in deliveries {
-            if (delivery.messages.is_empty() && delivery.deferred_job.is_none())
+            if delivery.runner_recipient.is_some()
+                || (delivery.messages.is_empty() && delivery.deferred_job.is_none())
                 || self.delivered_delivery_ids.contains(&delivery.id)
                 || !seen.insert(delivery.id.clone())
             {

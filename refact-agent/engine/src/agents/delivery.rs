@@ -3,7 +3,16 @@ use std::sync::Arc;
 use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 
 use crate::app_state::AppState;
+use crate::chat::types::ChatSession;
+use refact_agents_core::registry::ParentRun;
+use tokio::sync::Mutex;
 use crate::coordination::peer_authority::PeerAuthority;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_BOUND_RUNNER_ENQUEUE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static BEFORE_RUNNER_QUEUE_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
 
 /// Consent is re-checked here, not only when the message was prepared: a grant
 /// revoked or expired while the delivery sat in the queue stops it before it
@@ -28,17 +37,27 @@ async fn retain_authorized(
     agent_id: &str,
     deliveries: Vec<PendingDelivery>,
 ) -> Vec<PendingDelivery> {
-    let mut authorized = Vec::with_capacity(deliveries.len());
-    for delivery in deliveries {
-        if crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(&delivery) {
+    let (authorized, rejected) = partition_authorized(app, agent_id, deliveries);
+    record_rejected_deliveries(app, agent_id, rejected).await;
+    authorized
+}
+
+fn partition_authorized(
+    app: &AppState,
+    agent_id: &str,
+    deliveries: Vec<PendingDelivery>,
+) -> (Vec<PendingDelivery>, Vec<PendingDelivery>) {
+    deliveries.into_iter().partition(|delivery| {
+        let planner_reply = crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(delivery);
+        if planner_reply {
             tracing::warn!(%agent_id, delivery_id = %delivery.id, "Rejected runner planner reply: authenticated board acceptance required; not consumed");
         }
-        if !crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(&delivery)
-            && peer_delivery_authorized(app, &delivery)
-        {
-            authorized.push(delivery);
-            continue;
-        }
+        !planner_reply && peer_delivery_authorized(app, delivery)
+    })
+}
+
+async fn record_rejected_deliveries(app: &AppState, agent_id: &str, rejected: Vec<PendingDelivery>) {
+    for delivery in rejected {
         if let Err(error) = app
             .agents
             .record_delivery_status(
@@ -51,7 +70,6 @@ async fn retain_authorized(
             tracing::warn!(%agent_id, %error, "Failed to reject an unauthorized runner delivery");
         }
     }
-    authorized
 }
 
 /// The only drain a runner may use: identical to the registry drain except a
@@ -65,12 +83,31 @@ pub async fn drain_authorized(
     Ok(retain_authorized(app, agent_id, deliveries).await)
 }
 
-pub async fn finish_authorized_turn(
+pub(crate) async fn apply_authorized_for_session<R>(
     app: &AppState,
     agent_id: &str,
-) -> Result<Vec<PendingDelivery>, String> {
-    let deliveries = app.agents.finish_delivery_turn(agent_id).await?;
-    Ok(retain_authorized(app, agent_id, deliveries).await)
+    idle: bool,
+    finish: bool,
+    incarnation: Option<uuid::Uuid>,
+    apply: impl FnOnce(Vec<PendingDelivery>) -> Result<R, String>,
+) -> Result<R, String> {
+    if let Some(id) = incarnation {
+        let (result, rejected) = app.agents.apply_session_deliveries(
+            agent_id, idle, finish, id, |deliveries| {
+                let (authorized, rejected) = partition_authorized(app, agent_id, deliveries);
+                Ok((apply(authorized)?, rejected))
+            },
+        ).await?;
+        record_rejected_deliveries(app, agent_id, rejected).await;
+        Ok(result)
+    } else {
+        let deliveries = if finish {
+            app.agents.finish_delivery_turn(agent_id).await?
+        } else {
+            app.agents.drain_deliveries(agent_id, idle).await?
+        };
+        apply(retain_authorized(app, agent_id, deliveries).await)
+    }
 }
 
 async fn live_runner(app: &AppState, chat_id: &str) -> Option<String> {
@@ -87,12 +124,55 @@ pub async fn route_to_runner(
     Some(deliver_to_agent(app.clone(), &agent_id, delivery).await)
 }
 
+pub(crate) async fn route_to_expected_runner(
+    app: &AppState,
+    chat_id: &str,
+    session: &Arc<Mutex<ChatSession>>,
+    runner: Option<&ParentRun>,
+    delivery: PendingDelivery,
+) -> Option<Result<DeliveryOutcome, String>> {
+    let Some(runner) = runner else {
+        return live_runner(app, chat_id).await.map(|_| Err("parent runner changed before delivery acceptance".into()));
+    };
+    Some(async {
+        validate_runner_delivery(&delivery)?;
+        let (incarnation, closed) = {
+            let state = session.lock().await;
+            if state.closed || !app.chat.sessions.is_committed_owner(chat_id, session) {
+                return Err("chat lifecycle changed".into());
+            }
+            (state.delivery_save_id, state.closed_flag.clone())
+        };
+        #[cfg(test)]
+        if let Ok((entered, release)) = BEFORE_BOUND_RUNNER_ENQUEUE.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let (agent_id, outcome) = app.agents.enqueue_delivery_for_parent(
+            chat_id, runner, incarnation, delivery, || {
+                app.chat.sessions.owner_guard(chat_id)
+                    .filter(|owner| owner.is_owner(session) && !closed.load(std::sync::atomic::Ordering::Relaxed))
+                    .ok_or_else(|| "chat lifecycle changed".into())
+            },
+        ).await?;
+        publish_accepted_runner_delivery(app, &agent_id).await;
+        Ok(outcome)
+    }.await)
+}
+
 pub async fn deliver_to_agent(
     app: AppState,
     agent_id: &str,
     delivery: PendingDelivery,
 ) -> Result<DeliveryOutcome, String> {
-    if crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(&delivery) {
+    validate_runner_delivery(&delivery)?;
+    let outcome = app.agents.enqueue_delivery(agent_id, delivery).await?;
+    publish_accepted_runner_delivery(&app, agent_id).await;
+    Ok(outcome)
+}
+
+fn validate_runner_delivery(delivery: &PendingDelivery) -> Result<(), String> {
+    if crate::tools::tool_agent_planner_qna::is_planner_reply_delivery(delivery) {
         return Err(
             "Planner replies require authenticated board session acceptance, not a runner".into(),
         );
@@ -102,9 +182,16 @@ pub async fn deliver_to_agent(
             "thread parameter overrides are not supported by a live background runner".to_string(),
         );
     }
-    let outcome = app.agents.enqueue_delivery(agent_id, delivery).await?;
-    publish_runner_queue(&app, agent_id).await;
-    Ok(outcome)
+    Ok(())
+}
+
+async fn publish_accepted_runner_delivery(app: &AppState, agent_id: &str) {
+    #[cfg(test)]
+    if let Ok((entered, release)) = BEFORE_RUNNER_QUEUE_PUBLICATION.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    publish_runner_queue(app, agent_id).await;
 }
 
 pub async fn update_runner_delivery(
@@ -154,7 +241,14 @@ pub async fn publish_runner_queue(app: &AppState, agent_id: &str) {
             return;
         }
         if app.agents.revision() == revision {
-            state.set_runner_pending_deliveries(record.pending_deliveries);
+            let incarnation = state.delivery_save_id;
+            let generation = record.run_generation;
+            let deliveries = record.pending_deliveries.into_iter().filter(|delivery| {
+                delivery.runner_recipient.is_none_or(|recipient| {
+                    recipient.incarnation == incarnation && recipient.run_generation == generation
+                })
+            }).collect();
+            state.set_runner_pending_deliveries(deliveries);
             return;
         }
     }

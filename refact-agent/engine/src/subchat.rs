@@ -123,6 +123,43 @@ fn append_runner_deliveries(
     wake
 }
 
+pub(crate) async fn append_authorized_runner_batch(
+    app: &AppState,
+    agent_id: &str,
+    chat_id: &str,
+    lease: Option<&str>,
+    session: Option<(&Arc<AMutex<ChatSession>>, &ChatSession)>,
+    idle: bool,
+    finish: bool,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<bool, String> {
+    let incarnation = match lease {
+        Some(lease) => {
+            let (owner, state) = session.ok_or("Runner session is no longer available")?;
+            if state.closed || !state.runner_owned_by(Some(lease))
+                || !app.chat.sessions.is_committed_owner(chat_id, owner)
+            {
+                return Err("Runner no longer owns the current session".into());
+            }
+            Some(state.delivery_save_id)
+        }
+        None => None,
+    };
+    crate::agents::delivery::apply_authorized_for_session(
+        app, agent_id, idle, finish, incarnation, |deliveries| {
+            let _owner = if incarnation.is_some() {
+                let (owner, _) = session.ok_or("Runner session is no longer available")?;
+                Some(app.chat.sessions.owner_guard(chat_id)
+                    .filter(|guard| guard.is_owner(owner))
+                    .ok_or("Runner no longer owns the current session")?)
+            } else {
+                None
+            };
+            Ok(append_runner_deliveries(messages, deliveries))
+        },
+    ).await
+}
+
 fn runner_tool_window_closed(messages: &[ChatMessage]) -> bool {
     crate::chat::delivery::pending_tool_call_ids(messages, 0).is_empty()
 }
@@ -186,13 +223,14 @@ pub(crate) async fn drain_background_agent_inbox(
     if !runner_tool_window_closed(messages) {
         return;
     }
-    let (app, agent_id, chat_id, model) = {
+    let (app, agent_id, chat_id, model, runner_lease) = {
         let ccx = ccx.lock().await;
         (
             ccx.app.clone(),
             ccx.background_agent_id.clone(),
             ccx.chat_id.clone(),
             ccx.current_model.clone(),
+            ccx.runner_delivery_lease.clone(),
         )
     };
     let Some(agent_id) = agent_id else {
@@ -200,8 +238,8 @@ pub(crate) async fn drain_background_agent_inbox(
     };
     import_runner_local_deliveries(&app, &agent_id, &chat_id, messages).await;
     {
-        let session = app.chat.sessions.read().await.get(&chat_id).cloned();
-        let mut session = match session.as_ref() {
+        let session_arc = app.chat.sessions.read().await.get(&chat_id).cloned();
+        let mut session = match session_arc.as_ref() {
             Some(session) => Some(session.lock().await),
             None => None,
         };
@@ -210,9 +248,11 @@ pub(crate) async fn drain_background_agent_inbox(
         let include_when_idle = session
             .as_ref()
             .is_some_and(|session| session.wait_delivery_boundary);
-        match crate::agents::delivery::drain_authorized(&app, &agent_id, include_when_idle).await {
-            Ok(deliveries) => {
-                append_runner_deliveries(messages, deliveries);
+        match append_authorized_runner_batch(
+            &app, &agent_id, &chat_id, runner_lease.as_deref(),
+            session_arc.as_ref().zip(session.as_deref()), include_when_idle, false, messages,
+        ).await {
+            Ok(_) => {
                 if let Some(session) = session.as_mut() {
                     session.wait_delivery_boundary = false;
                 }
@@ -2588,6 +2628,7 @@ async fn run_subchat_with_lease_scoped(
     if let Some(token) = config.abort_token.clone() {
         ccx.lock().await.execution_cancellation = token;
     }
+    ccx.lock().await.runner_delivery_lease = config.runner_lease_token.clone().filter(|_| config.stateful);
     ccx.lock().await.subchat_depth = config.subchat_depth;
     ccx.lock().await.background_agent_id = config.background_agent_id.clone();
     ccx.lock().await.activity_stamp = config.activity_stamp.clone();
@@ -2640,9 +2681,16 @@ async fn run_subchat_with_lease_scoped(
                     // with this drain so a successful enqueue cannot be stranded on exit.
                     let wake = if let Some(agent_id) = config.background_agent_id.as_deref() {
                         import_runner_local_deliveries(&app, agent_id, &chat_id, &completed).await;
-                        let deliveries =
-                            crate::agents::delivery::finish_authorized_turn(&app, agent_id).await?;
-                        let wake = append_runner_deliveries(&mut completed, deliveries);
+                        let session_arc = app.chat.sessions.committed_session(&chat_id);
+                        let session = match session_arc.as_ref() {
+                            Some(session) => Some(session.lock().await),
+                            None => None,
+                        };
+                        let wake = append_authorized_runner_batch(
+                            &app, agent_id, &chat_id, config.runner_lease_token.as_deref().filter(|_| config.stateful),
+                            session_arc.as_ref().zip(session.as_deref()), true, true, &mut completed,
+                        ).await?;
+                        drop(session);
                         crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
                         wake
                     } else {
@@ -3429,9 +3477,15 @@ async fn runner_model_turn_with_phase(
             if app.agents.has_preempt(agent_id).await {
                 // A concurrent new preemption can retry, but never busy-spin on
                 // a failed durable drain: let the registry error reach the caller.
-                let deliveries =
-                    crate::agents::delivery::drain_authorized(&app, agent_id, false).await?;
-                append_runner_deliveries(messages, deliveries);
+                let session = match history_session.as_ref() {
+                    Some(session) => Some(session.lock().await),
+                    None => None,
+                };
+                append_authorized_runner_batch(
+                    &app, agent_id, &chat_id, config.runner_lease_token.as_deref().filter(|_| config.stateful),
+                    history_session.as_ref().zip(session.as_deref()), false, false, messages,
+                ).await?;
+                drop(session);
                 crate::agents::delivery::publish_runner_queue(&app, agent_id).await;
             }
         }

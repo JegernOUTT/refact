@@ -1351,6 +1351,8 @@ pub struct DeferredJobRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingDelivery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_recipient: Option<RunnerDeliveryRecipient>,
     /// Source-free identity only. Native payload must never enter a pending queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_job: Option<DeferredJobRef>,
@@ -1389,11 +1391,18 @@ pub struct PendingDelivery {
     pub causal: Option<CausalStamp>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerDeliveryRecipient {
+    pub incarnation: uuid::Uuid,
+    pub run_generation: u64,
+}
+
 /// Narrow equality: compares metadata directly and messages by their JSON
 /// form, since `ChatMessage` intentionally does not implement `PartialEq`.
 impl PartialEq for PendingDelivery {
     fn eq(&self, other: &Self) -> bool {
-        self.deferred_job == other.deferred_job
+        self.runner_recipient == other.runner_recipient
+            && self.deferred_job == other.deferred_job
             && self.after_tool_call_id == other.after_tool_call_id
             && self.thread_patch == other.thread_patch
             && self.expires_at_ms == other.expires_at_ms
@@ -1464,6 +1473,7 @@ impl PendingDelivery {
             thread_patch: None,
             after_tool_call_id: None,
             deferred_job: None,
+            runner_recipient: None,
         }
     }
 

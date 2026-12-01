@@ -125,9 +125,10 @@ pub(crate) async fn deliver_to_chat_with_expected_session(
     app: AppState,
     chat_id: &str,
     session: Arc<AMutex<ChatSession>>,
+    runner: Option<&refact_agents_core::registry::ParentRun>,
     delivery: PendingDelivery,
 ) -> Result<DeliveryOutcome, String> {
-    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::RunnerOrSession(session), None)
+    deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::RunnerOrSession(session, runner), None)
         .await
         .map(|receipt| receipt.outcome)
 }
@@ -170,19 +171,22 @@ pub(crate) async fn deliver_to_chat_admitted(
     deliver_to_chat_internal(app, chat_id, delivery, DeliveryTarget::ById, Some(admit)).await
 }
 
-enum DeliveryTarget {
+enum DeliveryTarget<'a> {
     ById,
     Open(Arc<AMutex<ChatSession>>),
-    RunnerOrSession(Arc<AMutex<ChatSession>>),
+    RunnerOrSession(Arc<AMutex<ChatSession>>, Option<&'a refact_agents_core::registry::ParentRun>),
 }
 
 async fn deliver_to_chat_internal(
     app: AppState,
     chat_id: &str,
     delivery: PendingDelivery,
-    target: DeliveryTarget,
+    target: DeliveryTarget<'_>,
     admit: Option<&DeliveryAdmission>,
 ) -> Result<DeliveryReceipt, String> {
+    if delivery.runner_recipient.is_some() {
+        return Err("runner recipient is assigned at admission".into());
+    }
     if delivery.deferred_job.is_some() && !matches!(&target, DeliveryTarget::Open(_)) {
         return Err("deferred tool job delivery requires an already open chat".into());
     }
@@ -209,14 +213,15 @@ async fn deliver_to_chat_internal(
         && !planner_reply
         && (!delivery.wake || !crate::agents::seal::is_sealed(&app, chat_id).await)
     {
-        if let DeliveryTarget::RunnerOrSession(session) = &target {
-            if !sessions.is_committed_owner(chat_id, session) {
-                return Err("chat lifecycle changed".into());
+        let routed = match &target {
+            DeliveryTarget::RunnerOrSession(session, runner) => {
+                crate::agents::delivery::route_to_expected_runner(
+                    &app, chat_id, session, *runner, delivery.clone(),
+                ).await
             }
-        }
-        if let Some(result) =
-            crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await
-        {
+            _ => crate::agents::delivery::route_to_runner(&app, chat_id, delivery.clone()).await,
+        };
+        if let Some(result) = routed {
             return result.map(|outcome| DeliveryReceipt {
                 outcome,
                 delivery_id: delivery.id.clone(),
@@ -229,7 +234,7 @@ async fn deliver_to_chat_internal(
 
     let pinned_session = !matches!(&target, DeliveryTarget::ById);
     let session_arc = match target {
-        DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session) => session,
+        DeliveryTarget::Open(session) | DeliveryTarget::RunnerOrSession(session, _) => session,
         DeliveryTarget::ById => {
             let existing = { sessions.read().await.get(chat_id).cloned() };
             if let Some(existing) = existing {
