@@ -1,5 +1,6 @@
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 use refact_core::chat_types::ChatUsage;
 use crate::adapter::{
@@ -105,6 +106,23 @@ impl LlmWireAdapter for OpenAiChatAdapter {
         req: &LlmRequest,
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
+        let (mut http, order) = self.build_http_before_tool_result_order(req, settings)?;
+        order.apply(&mut http);
+        Ok(http)
+    }
+
+    fn parse_stream_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
+        self.parse_chunk(data)
+    }
+}
+
+impl OpenAiChatAdapter {
+    // Image projection uses the pre-repair indices of persisted requests.
+    pub fn build_http_before_tool_result_order(
+        &self,
+        req: &LlmRequest,
+        settings: &AdapterSettings,
+    ) -> Result<(HttpParts, ToolResultOrder), String> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if !settings.api_key.is_empty() {
@@ -124,7 +142,8 @@ impl LlmWireAdapter for OpenAiChatAdapter {
         crate::provider_quirks::apply_github_copilot_request_headers(&mut headers, req, settings);
 
         let litellm = is_litellm(settings);
-        let mut messages = convert_messages_to_openai(&req.messages, litellm, req.append_only_history);
+        let (mut messages, order) =
+            convert_messages_to_openai(&req.messages, litellm, req.append_only_history);
 
         // OpenRouter Anthropic targets use provider automatic caching via the top-level field only.
         let use_top_level_cache_control = matches!(req.cache_control, CacheControl::Ephemeral)
@@ -283,14 +302,14 @@ impl LlmWireAdapter for OpenAiChatAdapter {
             "openai chat adapter request"
         );
 
-        Ok(HttpParts {
+        Ok((HttpParts {
             url: settings.endpoint.clone(),
             headers,
             body,
-        })
+        }, order))
     }
 
-    fn parse_stream_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
+    fn parse_chunk(&self, data: &str) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
         let trimmed = data.trim();
 
         if trimmed.is_empty() {
@@ -455,11 +474,95 @@ fn nonempty_thinking_blocks(value: &Value) -> Option<&Vec<Value>> {
         })
 }
 
+#[derive(Default)]
+pub struct ToolResultOrder {
+    original_to_wire: Vec<usize>,
+}
+
+impl ToolResultOrder {
+    fn from_messages(messages: &[Value], supplemental: &HashSet<usize>) -> Self {
+        let mut order = Self::default();
+        if supplemental.is_empty() {
+            return order;
+        }
+        for (index, assistant) in messages.iter().enumerate() {
+            if assistant["role"] != "assistant" {
+                continue;
+            }
+            let Some(calls) = assistant["tool_calls"].as_array() else {
+                continue;
+            };
+            let mut remaining: HashSet<_> = calls
+                .iter()
+                .filter_map(|call| call["id"].as_str())
+                .collect();
+            if remaining.len() != calls.len() || remaining.is_empty() {
+                continue;
+            }
+            let start = index + 1;
+            let mut split = false;
+            for (end, message) in messages.iter().enumerate().skip(start) {
+                if supplemental.contains(&end) {
+                    split = true;
+                    continue;
+                }
+                if message["role"] != "tool"
+                    || !message["tool_call_id"]
+                        .as_str()
+                        .is_some_and(|id| remaining.remove(id))
+                {
+                    break;
+                }
+                if remaining.is_empty() {
+                    if split {
+                        if order.original_to_wire.is_empty() {
+                            order.original_to_wire.extend(0..messages.len());
+                        }
+                        let mut wire = start;
+                        for is_supplemental in [false, true] {
+                            for original in start..=end {
+                                if supplemental.contains(&original) == is_supplemental {
+                                    order.original_to_wire[original] = wire;
+                                    wire += 1;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        order
+    }
+
+    pub fn apply(&self, http: &mut HttpParts) {
+        if self.original_to_wire.is_empty() {
+            return;
+        }
+        let messages = http.body["messages"]
+            .as_array_mut()
+            .expect("OpenAI chat messages");
+        let original = std::mem::take(messages);
+        messages.resize_with(original.len(), || Value::Null);
+        for (message, &wire) in original.into_iter().zip(&self.original_to_wire) {
+            messages[wire] = message;
+        }
+    }
+
+    pub fn legacy_prefix(&self, len: usize) -> Option<&[usize]> {
+        let indices = self.original_to_wire.get(..len)?;
+        // Never migrate a checkpoint that cuts through a reordered batch.
+        (indices.iter().all(|&index| index < len)
+            && indices.iter().enumerate().any(|(i, &index)| i != index))
+        .then_some(indices)
+    }
+}
+
 fn convert_messages_to_openai(
     messages: &[refact_core::chat_types::ChatMessage],
     is_litellm: bool,
     append_only: bool,
-) -> Vec<Value> {
+) -> (Vec<Value>, ToolResultOrder) {
     use super::render_extra::{
         append_text_to_tool_json, is_context_role, is_event_role, is_goal_role, is_plan_role,
         render_context_message, render_event_message, render_goal_message, render_plan_message,
@@ -467,6 +570,8 @@ fn convert_messages_to_openai(
 
     let mut result: Vec<Value> = Vec::new();
     let mut pending_user_content: Vec<Value> = Vec::new();
+    let mut supplemental = HashSet::new();
+    let repair_tool_order = is_litellm && append_only;
 
     for msg in messages {
         if refact_core::chat_types::is_never_model_visible(msg) {
@@ -487,6 +592,9 @@ fn convert_messages_to_openai(
                 render_plan_message(msg)
             };
             if let Some(text) = text {
+                if repair_tool_order {
+                    supplemental.insert(result.len());
+                }
                 result.push(json!({"role": "user", "content": text}));
             }
             continue;
@@ -502,6 +610,9 @@ fn convert_messages_to_openai(
                 continue;
             };
             if append_only {
+                if repair_tool_order {
+                    supplemental.insert(result.len());
+                }
                 result.push(json!({"role": "user", "content": text}));
             } else if is_context_role(&msg.role) && !pending_user_content.is_empty() {
                 pending_user_content.push(json!({"type": "text", "text": text}));
@@ -673,6 +784,9 @@ fn convert_messages_to_openai(
             }
         }
         if append_only && !pending_user_content.is_empty() {
+            if repair_tool_order {
+                supplemental.insert(result.len());
+            }
             result.push(json!({
                 "role": "user",
                 "content": std::mem::take(&mut pending_user_content),
@@ -687,7 +801,8 @@ fn convert_messages_to_openai(
         }));
     }
 
-    result
+    let order = ToolResultOrder::from_messages(&result, &supplemental);
+    (result, order)
 }
 
 fn tool_choice_to_openai(choice: &CanonicalToolChoice) -> Value {
@@ -932,6 +1047,82 @@ mod tests {
         }
     }
 
+    fn append_only_litellm_messages(messages: Value) -> Vec<Value> {
+        let mut request = LlmRequest::new(
+            "litellm/claude-opus-5-5".into(),
+            serde_json::from_value(messages).unwrap(),
+        );
+        request.append_only_history = true;
+        let mut settings = default_settings();
+        settings.model_name = "claude-opus-5-5".into();
+        settings
+            .extra_headers
+            .insert(BASE_PROVIDER_HEADER.into(), "litellm".into());
+        OpenAiChatAdapter
+            .build_http(&request, &settings)
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn append_only_litellm_keeps_review_open_result_before_worktree_notice() {
+        let wire = append_only_litellm_messages(json!([
+            {"role":"user", "content":"Review the changes"},
+            {"role":"assistant", "content":"", "tool_calls":[
+                {"id":"call_review", "type":"function", "function":{"name":"review_open", "arguments":"{}"}}
+            ]},
+            {"role":"cd_instruction", "content":"WORKTREE_ENABLED", "tool_call_id":"worktree_enabled"},
+            {"role":"tool", "content":"Review opened", "tool_call_id":"call_review"}
+        ]));
+        assert_eq!(wire.len(), 4);
+        assert_eq!(wire[1]["tool_calls"][0]["id"], "call_review");
+        assert_eq!(
+            wire[2],
+            json!({"role":"tool", "content":"Review opened", "tool_call_id":"call_review"})
+        );
+        assert_eq!(
+            wire[3],
+            json!({"role":"user", "content":"WORKTREE_ENABLED"})
+        );
+    }
+
+    #[test]
+    fn append_only_litellm_keeps_parallel_results_together_and_respects_user_turns() {
+        let first = json!({"id":"first", "type":"function", "function":{"name":"first_tool", "arguments":"{}"}});
+        let second = json!({"id":"second", "type":"function", "function":{"name":"second_tool", "arguments":"{}"}});
+        let wire = append_only_litellm_messages(json!([
+            {"role":"user", "content":"Run both tools"},
+            {"role":"assistant", "content":"", "tool_calls":[first.clone(), second]},
+            {"role":"cd_instruction", "content":"Before results"},
+            {"role":"tool", "content":[{"m_type":"image/png", "m_content":"aW1hZ2U="}], "tool_call_id":"first"},
+            {"role":"plain_text", "content":"Between results"},
+            {"role":"diff", "content":"Second result", "tool_call_id":"second"},
+            {"role":"assistant", "content":"", "tool_calls":[first]},
+            {"role":"cd_instruction", "content":"Leave here without a matching result"},
+            {"role":"user", "content":"A real user turn"},
+            {"role":"tool", "content":"Not part of the prior turn", "tool_call_id":"first"}
+        ]));
+        assert_eq!(wire.len(), 11);
+        assert_eq!(wire[2]["tool_call_id"], "first");
+        assert_eq!(
+            wire[3],
+            json!({"role":"tool", "content":"Edit result: excerpt unavailable.", "tool_call_id":"second"})
+        );
+        assert_eq!(wire[4]["content"], "Before results");
+        assert_eq!(
+            wire[5]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,aW1hZ2U="
+        );
+        assert_eq!(wire[6]["content"], "Between results");
+        assert_eq!(wire[7]["tool_calls"][0]["id"], "first");
+        assert_eq!(wire[8]["content"], "Leave here without a matching result");
+        assert_eq!(wire[9]["content"], "A real user turn");
+        assert_eq!(wire[10]["content"], "Not part of the prior turn");
+    }
+
     #[test]
     fn openrouter_extra_body_header_protected_fields_are_rejected() {
         let req = LlmRequest::new(
@@ -1008,7 +1199,7 @@ mod tests {
             plan_message("agent", 1, "Do the thing"),
         ];
 
-        let converted = convert_messages_to_openai(&messages, false, false);
+        let converted = convert_messages_to_openai(&messages, false, false).0;
         let serialized = json!({"messages": converted}).to_string();
 
         assert_eq!(serialized.matches("<goal mode=").count(), 1);
@@ -1493,7 +1684,7 @@ mod tests {
             },
         ];
 
-        let converted = convert_messages_to_openai(&messages, false, false);
+        let converted = convert_messages_to_openai(&messages, false, false).0;
 
         // Should have 3 messages: user, assistant (with only regular tool call), tool result (only regular)
         assert_eq!(converted.len(), 3);
@@ -1747,7 +1938,7 @@ mod edit_projection_wire_tests {
             {"role":"assistant", "content":"answer"}
         ]))
         .unwrap();
-        let wire = json!(convert_messages_to_openai(&messages, false, false)).to_string();
+        let wire = json!(convert_messages_to_openai(&messages, false, false).0).to_string();
         assert!(wire.contains("question"));
         assert!(wire.contains("answer"));
         assert!(!wire.contains("sensitive diagnostic"));
@@ -1778,7 +1969,7 @@ mod edit_projection_wire_tests {
             };
             let before = serde_json::to_vec(&diff).unwrap();
             let messages = vec![call.clone(), diff];
-            let wire = serde_json::to_value(convert_messages_to_openai(&messages, false, false))
+            let wire = serde_json::to_value(convert_messages_to_openai(&messages, false, false).0)
                 .unwrap()
                 .to_string();
             assert!(wire.contains(expected), "{wire}");

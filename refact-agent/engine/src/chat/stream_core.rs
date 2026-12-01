@@ -3643,7 +3643,7 @@ async fn prepare_owned_llm_stream_request(
         None
     };
     let flattened_paths = FLATTENED_CONTEXT_PATHS.try_with(Arc::clone).unwrap_or_default();
-    let (mut http_parts, adapter_settings, filename) = tokio::select! {
+    let (mut http_parts, adapter_settings, filename, tool_order) = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
@@ -3654,13 +3654,20 @@ async fn prepare_owned_llm_stream_request(
                 &crate::privacy::records::provider_destination(&model.id),
                 flattened_paths.iter().map(std::path::PathBuf::as_path),
             ).map_err(|error| error.to_string())?;
-            let http_parts = if audit_secondary_request {
-                build_audited_secondary_http(&gcx, &request, &model, adapter, &adapter_settings)?
+            let (http_parts, tool_order) = if append_only && litellm && wire_format == WireFormat::OpenaiChatCompletions {
+                filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
+                let (parts, order) = crate::llm::adapters::openai_chat::OpenAiChatAdapter
+                    .build_http_before_tool_result_order(&request, &adapter_settings)
+                    .map_err(|error| format!("Failed to build LLM request: {error}"))?;
+                (parts, Some(order))
+            } else if audit_secondary_request {
+                (build_audited_secondary_http(&gcx, &request, &model, adapter, &adapter_settings)?, None)
             } else {
                 filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
-                adapter
+                let parts = adapter
                     .build_http(&request, &adapter_settings)
-                    .map_err(|error| format!("Failed to build LLM request: {error}"))?
+                    .map_err(|error| format!("Failed to build LLM request: {error}"))?;
+                (parts, None)
             };
             check_wire_cancellation(cancellation)?;
             let filename = FilenameDispatch {
@@ -3670,7 +3677,7 @@ async fn prepare_owned_llm_stream_request(
                     .collect(),
                 model: model.id,
             };
-            Ok((http_parts, adapter_settings, filename))
+            Ok((http_parts, adapter_settings, filename, tool_order))
         }) => prepared?,
     };
     let mut fence = RequestFence {
@@ -3735,9 +3742,12 @@ async fn prepare_owned_llm_stream_request(
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
         prepared = prepare_wire_on_worker(move |cancellation| {
+            if let Some(order) = &tool_order {
+                order.apply(&mut http_parts);
+            }
             let sent_history = if record_history {
-                let prepared = super::cache_diagnostics::prepare_sent_history(
-                    route, &http_parts.body, wire_format, litellm, previous_history.as_ref(),
+                let prepared = super::cache_diagnostics::prepare_sent_history_with_tool_order(
+                    route, &http_parts.body, wire_format, litellm, previous_history.as_ref(), tool_order.as_ref(),
                     || check_wire_cancellation(cancellation).map_err(String::from),
                 )?;
                 Some(Arc::new(prepared.with_image_projection_start(image_start.or(mutated.then_some(start)))))
