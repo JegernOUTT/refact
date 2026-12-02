@@ -728,10 +728,10 @@ pub async fn project_model_defaults_state(
 }
 
 #[allow(deprecated)]
-pub async fn load_caps(
+pub(crate) async fn load_caps(
     _cmdline: crate::global_context::CommandLine,
     gcx: Arc<GlobalContext>,
-) -> Result<Arc<CodeAssistantCaps>, String> {
+) -> Result<(Arc<CodeAssistantCaps>, RootNeutralDefaults, ProjectDefaults), String> {
     let (config_dir, cmdline_api_key, experimental) = {
         (
             gcx.config_dir.clone(),
@@ -792,30 +792,121 @@ pub async fn load_caps(
         .into_iter()
         .next();
 
-    match ProviderDefaults::load(&config_dir).await {
-        Ok(mut user_defaults) => {
-            if let Some(root) = project_root.as_deref() {
-                match ProjectModelDefaults::load(root).await {
-                    Ok(project_defaults) => {
-                        user_defaults.apply_project_overrides(&project_defaults)
-                    }
-                    Err(error) => warn!(
-                        "Failed to load project model defaults from {}: {}",
-                        project_model_defaults_path(root).display(),
-                        error
-                    ),
-                }
-            }
-            apply_model_defaults(&mut caps, user_defaults);
-        }
-        Err(e) => warn!(
-            "Failed to load user defaults from providers.d/defaults.yaml: {}",
-            e
-        ),
+    let user_defaults = ProviderDefaults::load(&config_dir).await.unwrap_or_else(|error| {
+        warn!("Failed to load user defaults from providers.d/defaults.yaml: {error}");
+        ProviderDefaults::default()
+    });
+    let global_defaults = RootNeutralDefaults::new(&caps, user_defaults, false);
+    let project = ProjectDefaults::load(project_root).await;
+    global_defaults.apply(&mut caps, &project.overrides);
+    validate_default_models(&caps)?;
+    Ok((Arc::new(caps), global_defaults, project))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ProjectDefaults {
+    pub(crate) root: Option<std::path::PathBuf>,
+    pub(crate) overrides: ProjectModelDefaults,
+}
+
+impl ProjectDefaults {
+    pub(crate) async fn load(root: Option<std::path::PathBuf>) -> Self {
+        let overrides = load_project_defaults(root.as_deref()).await;
+        Self { root, overrides }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RootNeutralDefaults {
+    models: DefaultModels,
+    user: ProviderDefaults,
+    discovery_pending: bool,
+}
+
+impl RootNeutralDefaults {
+    pub(crate) fn new(
+        caps: &CodeAssistantCaps,
+        user: ProviderDefaults,
+        discovery_pending: bool,
+    ) -> Self {
+        Self { models: caps.defaults.clone(), user, discovery_pending }
     }
 
-    validate_default_models(&caps)?;
-    Ok(Arc::new(caps))
+    pub(crate) fn apply(&self, caps: &mut CodeAssistantCaps, project: &ProjectModelDefaults) {
+        caps.defaults = self.models.clone();
+        let mut user = self.user.clone();
+        user.apply_project_overrides(project);
+        apply_model_defaults(caps, user);
+        if self.discovery_pending {
+            // A bare ID must not bind to the wrong provider before discovery completes.
+            let user = &caps.user_defaults;
+            for (resolved, configured) in [
+                (&mut caps.defaults.chat_default_model, &user.chat),
+                (&mut caps.defaults.chat_model_2, &user.chat_model_2),
+                (&mut caps.defaults.task_planner_agent_model, &user.task_planner_agent_model),
+                (&mut caps.defaults.chat_light_model, &user.chat_light),
+                (&mut caps.defaults.chat_thinking_model, &user.chat_thinking),
+                (&mut caps.defaults.chat_buddy_model, &user.chat_buddy),
+            ] {
+                if configured.model.as_ref().is_some_and(|model| !model.contains('/')) {
+                    resolved.clear();
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn load_project_defaults(root: Option<&std::path::Path>) -> ProjectModelDefaults {
+    let Some(root) = root else {
+        return ProjectModelDefaults::default();
+    };
+    let root = root.to_owned();
+    let read = tokio::task::spawn_blocking(move || {
+        use std::io::{self, Read};
+        let path = project_model_defaults_path(&root);
+        let target = match dunce::canonicalize(path) {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ProjectModelDefaults::default());
+            }
+            Err(error) => return Err(error),
+        };
+        if !std::fs::symlink_metadata(&target)?.is_file() {
+            return Ok(ProjectModelDefaults::default());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = options.open(target)?;
+        if !file.metadata()?.is_file() {
+            return Ok(ProjectModelDefaults::default());
+        }
+        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let mut content = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut content)?;
+        if content.len() as u64 > MAX_BYTES {
+            return Err(io::Error::other("model defaults exceed the size limit"));
+        }
+        let mut parsed: ProjectModelDefaults = serde_yaml::from_slice(&content)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        parsed.normalize();
+        Ok(parsed)
+    });
+    match read.await {
+        Ok(Ok(defaults)) => defaults,
+        Ok(Err(error)) => {
+            warn!("Failed to load project model defaults: {error}");
+            ProjectModelDefaults::default()
+        }
+        Err(error) => {
+            warn!("Project model defaults reader failed: {error}");
+            ProjectModelDefaults::default()
+        }
+    }
 }
 
 fn apply_model_defaults(caps: &mut CodeAssistantCaps, user_defaults: ProviderDefaults) {
@@ -862,8 +953,8 @@ pub(crate) async fn project_local_caps(
     gcx: Arc<GlobalContext>,
     providers: Vec<(u64, Box<dyn crate::providers::traits::ProviderTrait>)>,
     previous: Option<(Arc<CodeAssistantCaps>, HashMap<String, u64>)>,
-    mut defaults: ProviderDefaults,
-) -> Result<(CodeAssistantCaps, Vec<String>), String> {
+    defaults: ProviderDefaults,
+) -> Result<(CodeAssistantCaps, Vec<String>, RootNeutralDefaults, ProjectDefaults), String> {
     use refact_core::provider_types::ModelSource;
 
     let mut caps = CodeAssistantCaps::default();
@@ -925,58 +1016,10 @@ pub(crate) async fn project_local_caps(
         .await
         .into_iter()
         .next();
-    if let Some(root) = project_root {
-        let project_defaults = tokio::task::spawn_blocking(move || {
-            use refact_core::provider_types::{PROJECT_CONFIG_DIR, PROJECT_MODEL_DEFAULTS_FILE};
-            let mut files = crate::files_in_workspace::read_config_yaml_dir(
-                &root,
-                PROJECT_CONFIG_DIR,
-                |name| name == PROJECT_MODEL_DEFAULTS_FILE,
-            )
-            .ok()?;
-            let content = files.remove(PROJECT_MODEL_DEFAULTS_FILE)?.ok()?;
-            let mut parsed: ProjectModelDefaults = serde_yaml::from_str(&content).ok()?;
-            parsed.normalize();
-            Some(parsed)
-        })
-        .await
-        .map_err(|_| "Could not read local project model defaults")?;
-        if let Some(project_defaults) = project_defaults {
-            defaults.apply_project_overrides(&project_defaults);
-        }
-    }
-    let bare_default_slots = [
-        defaults.chat.model.as_deref(),
-        defaults.chat_model_2.model.as_deref(),
-        defaults.task_planner_agent_model.model.as_deref(),
-        defaults.chat_light.model.as_deref(),
-        defaults.chat_thinking.model.as_deref(),
-        defaults.chat_buddy.model.as_deref(),
-    ]
-    .map(|model| model.is_some_and(|model| !model.contains('/')));
-    apply_model_defaults(&mut caps, defaults);
-    if !pending.is_empty() {
-        // A bare default may match a model that is only added after API/local
-        // discovery. Resolving it against this partial projection could silently
-        // bind the default to a different provider and credential. Keep explicitly
-        // qualified defaults intact; leave bare defaults unset until full caps load.
-        for (model, was_bare_default) in [
-            &mut caps.defaults.chat_default_model,
-            &mut caps.defaults.chat_model_2,
-            &mut caps.defaults.task_planner_agent_model,
-            &mut caps.defaults.chat_light_model,
-            &mut caps.defaults.chat_thinking_model,
-            &mut caps.defaults.chat_buddy_model,
-        ]
-        .into_iter()
-        .zip(bare_default_slots)
-        {
-            if was_bare_default {
-                model.clear();
-            }
-        }
-    }
-    Ok((caps, pending))
+    let global_defaults = RootNeutralDefaults::new(&caps, defaults, !pending.is_empty());
+    let project = ProjectDefaults::load(project_root).await;
+    global_defaults.apply(&mut caps, &project.overrides);
+    Ok((caps, pending, global_defaults, project))
 }
 
 fn validate_default_models(caps: &CodeAssistantCaps) -> Result<(), String> {

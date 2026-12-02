@@ -430,7 +430,8 @@ async fn prepared_draft_http_fixture() -> (
     crate::caps::CodeAssistantCaps, PreparedLlmStreamRequest,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (app, params, mut scope, count) = http_fixture(&listener, "versioned-http", false).await;
+    let (app, mut params, mut scope, count) = http_fixture(&listener, "versioned-http", false).await;
+    params.llm_request.params.max_tokens = 4096;
     let mut caps = crate::caps::CodeAssistantCaps::default();
     let model = &params.model_rec;
     caps.chat_models.insert(model.id.clone(), Arc::new(crate::caps::ChatModelRecord {
@@ -477,23 +478,56 @@ async fn draft_http_transport_admits_while_caps_state_writer_is_held() {
 }
 
 #[tokio::test]
-async fn draft_http_transport_refuses_republished_model_limits_after_preparation() {
+async fn draft_http_transport_keeps_prepared_limits_after_caps_republication() {
     let (listener, app, params, scope, mut count, mut caps, mut prepared) =
         prepared_draft_http_fixture().await;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
-    Arc::make_mut(caps.chat_models.get_mut(&params.model_rec.id).unwrap()).max_output_tokens = Some(2048);
+    Arc::make_mut(caps.chat_models.get_mut(&params.model_rec.id).unwrap()).max_output_tokens =
+        Some(2048);
     crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
     let send = with_provider_scope(
-        Some(scope.clone()), send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+        Some(scope.clone()),
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
+    );
+    let (result, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(send, async {
+            let (mut socket, request) = read_request(&listener).await;
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["max_output_tokens"], 4096);
+            assert_eq!(count.try_recv(), Ok(()));
+            reply(&mut socket, "200 OK", SSE, COMPLETED).await;
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok());
+    assert!(scope.admitted.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn x1_draft_http_transport_refuses_a_changed_endpoint_after_preparation() {
+    let (listener, app, params, scope, mut count, _, mut prepared) =
+        prepared_draft_http_fixture().await;
+    let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/responses", replacement.local_addr().unwrap());
+    install_endpoint(&app, &params.model_rec, endpoint).await;
+    let send = with_provider_scope(
+        Some(scope.clone()),
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, None),
     );
     let error = tokio::time::timeout(DEADLINE, async {
         tokio::select! {
             biased;
-            _ = listener.accept() => panic!("changed caps reached the provider"),
-            result = send => result.err().expect("changed caps must refuse dispatch"),
+            _ = listener.accept() => panic!("draft reached the superseded endpoint"),
+            _ = replacement.accept() => panic!("draft was redirected to the replacement endpoint"),
+            result = send => result.err().expect("changed endpoint must refuse dispatch"),
         }
-    }).await.unwrap();
-    assert_eq!(error.message, SETTINGS_DISPATCH_REFUSED);
+    })
+    .await
+    .unwrap();
+    assert!(error.message == SETTINGS_DISPATCH_REFUSED
+        || error.message.contains("Provider configuration changed before dispatch"), "{error:?}");
     assert_not_dispatched(&scope, &mut count, &listener);
 }
 

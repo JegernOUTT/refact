@@ -25,6 +25,11 @@ pub async fn with_trajectory_mutation_lock<F: std::future::Future>(future: F) ->
     scoped.await
 }
 
+#[cfg(test)]
+pub(super) fn trajectory_mutation_scope_held() -> bool {
+    HELD.try_with(|_| ()).is_ok()
+}
+
 pub(super) fn try_with_trajectory_mutation_lock<T>(commit: impl FnOnce() -> T) -> Option<T> {
     if HELD.try_with(|_| ()).is_ok() {
         return Some(commit());

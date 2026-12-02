@@ -2024,13 +2024,13 @@ async fn admit_send(
         if let Some(existing) = existing {
             existing
         } else if let Ok(receipt) = app.gcx.draft_settings.get(&chat_id, token) {
-            if let Err(error) = super::draft_settings::verify_for_send(&app, &receipt) {
-                return Ok(draft_error(error));
-            }
             let draft = DraftAdmission { receipt, digest, request_id: request_id.clone() };
             match open_draft_send_session(app.clone(), &chat_id, draft).await {
                 Ok(open) => open.session,
                 Err(SessionOpenError::DraftStale) => return Ok(draft_error(DraftError::Stale)),
+                Err(SessionOpenError::DraftModesUnreadable(reason)) => {
+                    return Ok(draft_error(DraftError::ModesUnreadable(reason)));
+                }
                 Err(error) => return Err(error.into()),
             }
         } else {
@@ -2059,6 +2059,13 @@ async fn admit_send(
             .await;
     }
     let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
+    let draft_scope = send.draft_settings_token.as_ref().map(|_| {
+        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+            &app.gcx, &folders,
+        );
+        (folders, effective)
+    });
     let mut session = session_arc.clone().lock_owned().await;
     if let Some(reason) = sealed {
         let payload = json!({"code":"chat_sealed", "error":reason.message()});
@@ -2112,9 +2119,15 @@ async fn admit_send(
         return Err(SessionOpenError::Busy.into());
     }
     let draft = session.settings.get_mut().unwrap().draft_admission.clone();
+    let draft_roots = draft_scope.as_ref().map(|_| {
+        app.gcx.documents_state.workspace_folders.lock().unwrap()
+    });
     if send.draft_settings_token.is_some() {
-        if !draft.as_ref().is_some_and(|draft| {
-            draft.request_id == request_id && draft.digest == digest
+        if !draft.as_ref().zip(draft_roots.as_ref()).zip(draft_scope.as_ref())
+            .is_some_and(|((draft, roots), (folders, effective))| {
+            roots.as_slice() == folders
+                && *effective == draft.receipt.effective_project_root
+                && draft.request_id == request_id && draft.digest == digest
                 && super::draft_settings::ordinary_thread(&session.thread)
                 && super::draft_settings::confirmed_fields_equal(&session.thread, &draft.receipt.thread)
         }) {
@@ -2161,6 +2174,7 @@ async fn admit_send(
         timing.mark(super::request_timing::Stage::Queued);
     }
     session.enqueue_admitted_send(instant_settings::AdmittedSend::new(request, pin, digest));
+    drop(draft_roots);
     let payload = json!({"status":"queued", "client_request_id":request_id});
     session.remember_accepted_request(&request_id);
     session.emit(ChatEvent::Ack {
@@ -2191,6 +2205,11 @@ async fn admit_send(
     spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
 
     Ok(json_command_response(StatusCode::ACCEPTED, payload))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_VERSIONED_SETTINGS_STAGE: fn(&crate::global_context::GlobalContext);
 }
 
 async fn handle_versioned_settings_command(
@@ -2242,6 +2261,8 @@ async fn handle_versioned_settings_command(
             require_pin,
         )
         .await;
+        #[cfg(test)]
+        let _ = AFTER_VERSIONED_SETTINGS_STAGE.try_with(|hook| hook(&app.gcx));
         let mut session = session_arc.clone().lock_owned().await;
         let busy = super::session_runtime::SessionOpenError::Busy;
         let live = sessions.try_read().map_err(|_| super::session_runtime::SessionOpenError::Busy)?;
@@ -2297,12 +2318,16 @@ async fn handle_versioned_settings_command(
             ));
         }
         let staged = match staged {
-            Ok(staged)
-                if staged.base == session.settings_revision()
-                    && (!require_pin || staged.caps_are_current(&app.gcx)) =>
-            {
-                staged
+            Ok(staged) if require_pin && !staged.caps_are_current(&app.gcx) => {
+                let reason = "model_configuration_changed";
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "mutation",
+                );
+                return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
             }
+            Ok(staged) if staged.base == session.settings_revision() => staged,
             Ok(_) if attempt < STAGE_ATTEMPTS => continue,
             Ok(_) => {
                 let reason = "model_configuration_changed";

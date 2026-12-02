@@ -325,11 +325,329 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
 }
 
 #[tokio::test]
-async fn create_chat_rejects_unready_and_invalid_seed_without_publishing() {
+async fn x1_r4_repaired_cold_modes_are_not_poisoned_by_stale_error() {
+    use crate::http::routers::v1::client_state::refresh::AFTER_COLD_MODE_LOAD;
+
+    let (root, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let dir = root.path().join(".refact/modes");
+    overfill_modes_dir(&dir);
+    let (status, body) = AFTER_COLD_MODE_LOAD.scope(
+        Box::new(move |gcx| {
+            std::fs::remove_dir_all(&dir).unwrap();
+            gcx.client_state_refresh.modes_changed();
+        }),
+        create(&app, json!({"client_request_id":"unreadable","seed":{"model":model}})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_modes_unreadable");
+    let (status, body) = create(&app, json!({"client_request_id":"repaired","seed":{"model":model}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn x1_r3_cold_modes_under_invalidation_report_actual_read_outcome() {
+    use crate::http::routers::v1::client_state::refresh::MODE_LOAD_COUNT;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    for unreadable in [true, false] {
+        let (root, app) = app_with_workspace().await;
+        let model = seed_model(&app).await;
+        if unreadable {
+            overfill_modes_dir(&root.path().join(".refact/modes"));
+        }
+        let result = MODE_LOAD_COUNT.scope(Cell::new(0), async {
+            let result = create(&app, json!({"client_request_id":"cold","seed":{"model":model}}))
+                .await;
+            (result, MODE_LOAD_COUNT.with(Cell::get))
+        });
+        let ((status, body), reads) = tokio::time::timeout(Duration::from_secs(2), result)
+            .await
+            .expect("invalidation must not loop on a stable root");
+        assert_eq!(reads, 1, "{body}");
+        if unreadable {
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "chat_modes_unreadable");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn x1_r3_project_defaults_follow_symlinks_but_ignore_fifos() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    for layout in ["directory", "file", "fifo"] {
+        let root = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let config = root.path().join(".refact");
+        let source = target.path().join("model_defaults.yaml");
+        std::fs::write(&source, "chat:\n  model: test/second\n").unwrap();
+        if layout == "directory" {
+            symlink(target.path(), &config).unwrap();
+        } else {
+            std::fs::create_dir(&config).unwrap();
+            let entry = config.join("model_defaults.yaml");
+            if layout == "file" {
+                symlink(&source, &entry).unwrap();
+            } else {
+                let name = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+        }
+        let defaults = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::caps::load_project_defaults(Some(root.path())),
+        )
+        .await
+        .expect("defaults reader must not block opening a FIFO");
+        let expected = (layout != "fifo").then_some("test/second");
+        assert_eq!(defaults.chat.as_ref().and_then(|slot| slot.model.as_deref()), expected, "{layout}");
+    }
+}
+
+#[tokio::test]
+async fn x1_r3_create_does_not_reuse_modes_after_effective_secondary_changes() {
+    let (missing, app) = app_with_workspace().await;
+    let missing = missing.keep();
+    std::fs::remove_dir(&missing).unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for (root, mode) in [(first.path(), "mode-b"), (second.path(), "mode-c")] {
+        let dir = root.join(".refact/modes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{mode}.yaml")), format!("schema_version: 1\nid: {mode}\n"))
+            .unwrap();
+    }
+    let switch = |root: &std::path::Path| {
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![missing.clone(), root.to_owned()];
+    };
+    switch(first.path());
+    let model = seed_model(&app).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    switch(second.path());
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"new-effective-root","seed":{"model":model,"mode":"mode-c"}}),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    assert_eq!(session.lock().await.thread.mode, "mode-c");
+}
+
+#[tokio::test]
+async fn x1_r2_create_uses_caps_published_before_the_commit() {
+    use crate::chat::session_runtime::BEFORE_FRESH_CHAT_COMMIT;
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+
     let (_workspace, app) = app_with_workspace().await;
-    let (status, body) = create(&app, json!({"client_request_id":"before-publication"})).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "chat_settings_not_ready");
+    configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+    publish_startup_local_chat_caps(&app.gcx).await;
+    let (status, body) = BEFORE_FRESH_CHAT_COMMIT.scope(
+        crate::global_context::tests::republish_test_default_on_create,
+        create(&app, json!({"client_request_id":"reseed-on-commit"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    assert_eq!(session.lock().await.thread.model, "test/second");
+}
+
+#[tokio::test]
+async fn x1_r2_cold_create_publishes_despite_invalidation_and_held_discovery() {
+    use crate::global_context::{AFTER_STARTUP_CAPS_PROBE, tests::configure_local_test_models};
+
+    let (_workspace, app) = app_with_workspace().await;
+    configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+    let discovery = app.gcx.caps_state.read().await.reading_lock.clone();
+    let _held = discovery.lock().await;
+    assert!(app.gcx.published_chat_caps.load().is_none());
+    let result = AFTER_STARTUP_CAPS_PROBE.scope(
+        |gcx| gcx.client_state_refresh.caps_changed(),
+        create(&app, json!({"client_request_id":"cold-create"})),
+    );
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), result)
+        .await
+        .expect("cold create must not wait for discovery");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(app.gcx.published_chat_caps.load().is_some());
+}
+
+#[tokio::test]
+async fn x1_r2_missing_primary_defaults_do_not_leak_into_effective_secondary() {
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+    use refact_core::provider_types::{ModelTypeDefaults, ProjectModelDefaults};
+
+    let (first, app) = app_with_workspace().await;
+    let first = first.keep();
+    let second = tempfile::tempdir().unwrap();
+    let modes = second.path().join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    std::fs::write(modes.join("second.yaml"), "schema_version: 1\nid: second\n").unwrap();
+    configure_local_test_models(&app.gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+    ProjectModelDefaults {
+        chat: Some(ModelTypeDefaults { model: Some("test/second".into()), ..Default::default() }),
+        ..Default::default()
+    }
+    .save(&first)
+    .await
+    .unwrap();
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+        vec![first.clone(), second.path().to_owned()];
+    publish_startup_local_chat_caps(&app.gcx).await;
+    let published = app.gcx.published_chat_caps.load_full().unwrap();
+    assert_eq!(published.caps.defaults.chat_default_model, "test/second");
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    let draft_id = uuid::Uuid::new_v4().to_string();
+    let preview = handle_v1_chat_command(
+        State(app.clone()),
+        Path(draft_id.clone()),
+        json!({"type":"resolve_draft_settings","client_request_id":"primary-preview"})
+            .to_string().into(),
+    ).await.unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview: Value = serde_json::from_slice(
+        &hyper::body::to_bytes(preview.into_body()).await.unwrap(),
+    ).unwrap();
+    assert_eq!(preview["settings"]["model"], "test/second");
+    std::fs::remove_dir_all(&first).unwrap();
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"effective-secondary","seed":{"mode":"second"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = app.chat.sessions.committed_session(body["chat_id"].as_str().unwrap()).unwrap();
+    let session = session.lock().await;
+    assert_eq!(session.thread.mode, "second");
+    assert_eq!(session.thread.model, "test/first");
+    drop(session);
+    let send = handle_v1_chat_command(
+        State(app.clone()),
+        Path(draft_id),
+        json!({"type":"user_message","client_request_id":"send","content":"hello",
+               "draft_settings_token":preview["draft_settings_token"]}).to_string().into(),
+    ).await.unwrap();
+    assert_eq!(send.status(), StatusCode::CONFLICT);
+    let refusal: Value = serde_json::from_slice(
+        &hyper::body::to_bytes(send.into_body()).await.unwrap(),
+    ).unwrap();
+    assert_eq!(refusal["code"], "draft_settings_stale");
+}
+
+#[tokio::test]
+async fn x1_create_publishes_local_inputs_on_cold_start() {
+    let (_workspace, app) = app_with_workspace().await;
+    crate::global_context::tests::configure_local_test_models(
+        &app.gcx,
+        "http://127.0.0.1:1/v1/chat/completions".into(),
+    )
+    .await;
+    assert!(app.gcx.published_chat_caps.load().is_none());
+    assert!(app.gcx.client_state_refresh.fresh_chat_modes().is_none());
+    let (status, body) = create(&app, json!({"client_request_id":"cold-create"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn x1_create_activates_current_root_without_caps_or_modes_refresh() {
+    use crate::chat::generation_retry_tests::serve_statuses;
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+    use crate::http::routers::v1::client_state::refresh;
+    use refact_core::provider_types::{ModelTypeDefaults, ProjectModelDefaults};
+
+    let (first, app) = app_with_workspace().await;
+    let second = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    configure_local_test_models(&app.gcx, endpoint).await;
+    for (root, id, model, temperature) in [
+        (first.path(), "first-mode", "test/first", 0.2),
+        (second.path(), "second-mode", "test/second", 0.7),
+    ] {
+        let directory = root.join(".refact/modes");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join(format!("{id}.yaml")),
+            format!("schema_version: 1\nid: {id}\n"),
+        )
+        .unwrap();
+        ProjectModelDefaults {
+            chat: Some(ModelTypeDefaults {
+                model: Some(model.into()),
+                temperature: Some(temperature),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .save(root)
+        .await
+        .unwrap();
+    }
+    publish_startup_local_chat_caps(&app.gcx).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let committed = app.gcx.published_chat_caps.load_full().unwrap();
+    assert_eq!(committed.caps.user_defaults.chat.temperature, Some(0.2));
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![second.path().to_owned()];
+    app.gcx.client_state_refresh.workspace_changed(&app.gcx);
+
+    let request = |id: &str, mode: &str| json!({"client_request_id":id,"seed":{"mode":mode}});
+    let (status, body) = create(&app, request("second-root", "second-mode")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chat_id = body["chat_id"].as_str().unwrap();
+    let session = app.chat.sessions.committed_session(chat_id).unwrap();
+    let thread = session.lock().await.thread.clone();
+    assert_eq!(thread.model, "test/second");
+    assert_eq!(thread.mode, "second-mode");
+    assert_eq!(thread.generation_baseline.unwrap().temperature, Some(0.7));
+    let (status, refused) = create(&app, request("removed-mode", "first-mode")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "mode_unavailable");
+    assert!(Arc::ptr_eq(&committed, &app.gcx.published_chat_caps.load_full().unwrap()));
+    let (hits, provider) = serve_statuses(listener, vec![(200, None, "data: [DONE]\n\n")]).await;
+    let mut provider = tokio_util::task::AbortOnDropHandle::new(provider);
+    let response = handle_v1_chat_command(
+        State(app.clone()),
+        Path(chat_id.into()),
+        json!({"type":"user_message", "client_request_id":"first-send", "content":"hello",
+               "suppress_auto_enrichment":true}).to_string().into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(std::time::Duration::from_secs(10), &mut provider)
+        .await
+        .expect("first turn must reach the provider")
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn x1_create_ignores_modes_error_committed_for_previous_root() {
+    use crate::http::routers::v1::client_state::refresh;
+
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    overfill_modes_dir(&workspace.path().join(".refact/modes"));
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    assert!(app.gcx.client_state_refresh.fresh_chat_modes().unwrap().is_err());
+    let second = tempfile::tempdir().unwrap();
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![second.path().to_owned()];
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"other-root","seed":{"mode":"ask","model":model}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn create_chat_rejects_invalid_seed_without_publishing() {
+    let (_workspace, app) = app_with_workspace().await;
     let model = seed_model(&app).await;
     crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
     for (payload, expected) in [
@@ -664,13 +982,11 @@ async fn fresh_chat_never_binds_another_workspace_modes() {
         .workspace_folders
         .lock()
         .unwrap() = vec![other.path().to_path_buf()];
-    seed_model(&app).await;
-    let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":"ask"}});
-    let (status, body) = create(&app, request("other-root-before-modes")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(app.chat.sessions.read().await.is_empty());
-    refresh::publish_current_modes_for_test(&app.gcx).await;
-    let (status, body) = create(&app, request("other-root")).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"other-root","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let session = app
         .chat

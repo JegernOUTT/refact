@@ -460,11 +460,12 @@ impl SendPin {
         }
         self.ordinary = Arc::new(PinnedOrdinary::capture(&prepared));
         self.settings.compression_cap = session.compression_cap_fence();
+        let caps = self.settings.draft_receipt.as_ref().map_or(caps, |receipt| {
+            Ok(receipt.caps.clone())
+        });
         let resolved = caps.and_then(|caps| {
             if let Some(receipt) = &self.settings.draft_receipt {
-                if !crate::chat::draft_settings::confirmed_fields_equal(&prepared, &receipt.thread)
-                    || receipt.verify_caps(&caps).is_err()
-                {
+                if !crate::chat::draft_settings::confirmed_fields_equal(&prepared, &receipt.thread) {
                     return Err(crate::custom_error::ScratchError::new(hyper::StatusCode::CONFLICT, "Draft settings changed before contacting the provider. Resolve and confirm the settings again.".into()));
                 }
             }
@@ -728,14 +729,6 @@ pub(crate) fn guarded_claude_transport_allowed(config: &ClaudeTransportConfig) -
 }
 
 impl ProviderScope {
-    pub(crate) fn verify_draft_caps_for_dispatch(&self) -> Result<(), String> {
-        if let Some(receipt) = &self.pin.draft_receipt {
-            crate::chat::draft_settings::verify_for_send(&self.app, receipt)
-                .map_err(|_| SETTINGS_DISPATCH_REFUSED.to_owned())?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn commit_admission_locked(&self, session: &mut ChatSession) {
         if self.admitted.load(Ordering::Acquire) {
             return;
@@ -918,17 +911,12 @@ pub(crate) async fn published_caps(
 pub(crate) async fn published_caps_with_authority(
     gcx: &crate::global_context::GlobalContext,
 ) -> Result<(Arc<crate::caps::CodeAssistantCaps>, Arc<HashMap<String, u64>>), crate::custom_error::ScratchError> {
-    let published = gcx.published_chat_caps.load();
     if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx)) {
         if let Some(receipt) = &scope.pin.draft_receipt {
-            if !published.as_ref().is_some_and(|published| receipt.verify_caps(&published.caps).is_ok()) {
-                return Err(crate::custom_error::ScratchError::new(
-                    hyper::StatusCode::CONFLICT,
-                    SETTINGS_DISPATCH_REFUSED.into(),
-                ));
-            }
+            return Ok((receipt.caps.clone(), receipt.provider_revisions.clone()));
         }
     }
+    let published = gcx.published_chat_caps.load();
     published
         .as_ref()
         .map(|published| (published.caps.clone(), published.provider_revisions.clone()))
@@ -1020,8 +1008,9 @@ pub(crate) struct StagedSettings {
 
 #[derive(Clone)]
 pub(crate) struct StagedModel {
-    pub(crate) caps: Arc<crate::caps::CodeAssistantCaps>,
-    pub(crate) caps_generation: u64,
+    id: String,
+    capabilities: Value,
+    raw_project_root: Option<std::path::PathBuf>,
     baseline: Option<refact_chat_api::GenerationBaseline>,
 }
 
@@ -1043,12 +1032,13 @@ pub(crate) enum StageError {
 impl StagedSettings {
     pub(crate) fn caps_are_current(&self, gcx: &crate::global_context::GlobalContext) -> bool {
         self.model.as_ref().is_none_or(|model| {
-            gcx.client_state_refresh.caps_generation() == model.caps_generation
-                && gcx.caps_state.try_read().is_ok_and(|state| {
-                    state
-                        .caps
-                        .as_ref()
-                        .is_some_and(|caps| Arc::ptr_eq(caps, &model.caps))
+            let roots = gcx.documents_state.workspace_folders.lock().unwrap();
+            roots.first() == model.raw_project_root.as_ref()
+                && gcx.published_chat_caps.load().as_ref().is_some_and(|published| {
+                    crate::chat::draft_settings::resolve_model(&published.caps, &model.id)
+                        .is_some_and(|record| {
+                            crate::chat::draft_settings::capabilities(&record) == model.capabilities
+                        })
                 })
         })
     }
@@ -1110,13 +1100,28 @@ pub(crate) async fn stage_settings(
         .unwrap_or(&model)
         .to_owned();
     let staged_model = if require_model || patch.and_then(OrdinaryPatch::model).is_some() {
-        let caps_generation = app.gcx.client_state_refresh.caps_generation();
-        let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
-            .await
-            .map_err(|_| StageError::Conflict("model_unavailable"))?;
+        let published = app.gcx.published_chat_caps.load_full()
+            .ok_or(StageError::Conflict("model_unavailable"))?;
+        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let cache_dir = app.gcx.cache_dir.clone();
+        let raw_project_root = folders.first().cloned();
+        let project_root = tokio::task::spawn_blocking(move || {
+            crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &folders)
+                .into_iter()
+                .next()
+        })
+        .await
+        .map_err(|_| StageError::Conflict("model_unavailable"))?;
+        let defaults = published.project_defaults_for(project_root.as_deref()).await;
+        let caps = published.for_project(&defaults);
+        let resolved = if require_model {
+            crate::chat::draft_settings::resolve_model(&caps, &proposed_model)
+                .ok_or(StageError::Conflict("model_unavailable"))?
+        } else {
+            crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
+                .map_err(|_| StageError::Conflict("model_unavailable"))?
+        };
         let baseline = if require_model && model != proposed_model && crate::chat::draft_settings::ordinary_thread(&thread) {
-            let resolved = crate::chat::draft_settings::resolve_model(&caps, &proposed_model)
-                .ok_or(StageError::Conflict("model_unavailable"))?;
             let mut proposed = thread;
             crate::chat::draft_settings::clear_generation_overrides(&mut proposed);
             if let Some(patch) = patch {
@@ -1127,11 +1132,14 @@ pub(crate) async fn stage_settings(
                 .map_err(|_| StageError::Conflict("draft_settings_limits"))?;
             proposed.generation_baseline
         } else {
-            crate::caps::resolve_chat_model(caps.clone(), &proposed_model)
-                .map_err(|_| StageError::Conflict("model_unavailable"))?;
             None
         };
-        Some(StagedModel { caps, caps_generation, baseline })
+        Some(StagedModel {
+            id: resolved.base.id.clone(),
+            capabilities: crate::chat::draft_settings::capabilities(&resolved),
+            raw_project_root,
+            baseline,
+        })
     } else {
         None
     };

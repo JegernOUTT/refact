@@ -30,6 +30,9 @@ pub(in crate::chat) struct DraftReceipt {
     chat_id: String,
     pub(super) thread: ThreadParams,
     pub(super) capabilities: Value,
+    pub(super) caps: Arc<CodeAssistantCaps>,
+    pub(super) provider_revisions: Arc<HashMap<String, u64>>,
+    pub(super) effective_project_root: Option<std::path::PathBuf>,
     token: Uuid,
 }
 
@@ -96,6 +99,7 @@ pub(super) enum DraftError {
     Discovering,
     Unavailable(String),
     Mode,
+    ModesUnreadable(String),
     Limits,
     Patch(PatchError),
 }
@@ -107,6 +111,11 @@ impl DraftError {
             Self::Discovering => (StatusCode::SERVICE_UNAVAILABLE, "draft_model_discovering", "Model discovery is not ready. Try resolving the draft settings again shortly.".into()),
             Self::Unavailable(model) => (StatusCode::CONFLICT, "draft_model_unavailable", if model.is_empty() { "No default chat model is configured. Choose a model.".into() } else { format!("The chat model '{model}' is unavailable. Choose a model or restore its provider.") }),
             Self::Mode => (StatusCode::CONFLICT, "mode_unavailable", "The requested chat mode is unavailable.".into()),
+            Self::ModesUnreadable(reason) => (
+                StatusCode::CONFLICT,
+                "chat_modes_unreadable",
+                format!("Chat modes could not be loaded ({reason}). Fix the mode configuration, then try again."),
+            ),
             Self::Limits => (StatusCode::CONFLICT, "draft_settings_limits", "The draft settings exceed the selected model's limits. Adjust the chat settings before sending.".into()),
             Self::Patch(PatchError::DisallowedField) => (StatusCode::FORBIDDEN, "settings_field_not_allowed", "This setting is not allowed in an ordinary draft.".into()),
             Self::Patch(_) => (StatusCode::BAD_REQUEST, "invalid_settings_patch", "Invalid draft settings patch.".into()),
@@ -235,23 +244,6 @@ pub(super) fn seed_fresh_thread(
     Ok(())
 }
 
-pub(super) fn verify_for_send(app: &AppState, receipt: &DraftReceipt) -> Result<(), DraftError> {
-    let published = app.gcx.published_chat_caps.load();
-    let published = published.as_ref().ok_or(DraftError::Stale)?;
-    receipt.verify_caps(&published.caps)
-}
-
-impl DraftReceipt {
-    pub(super) fn verify_caps(&self, caps: &Arc<CodeAssistantCaps>) -> Result<(), DraftError> {
-        let model = resolve_model(caps, &self.thread.model).ok_or(DraftError::Stale)?;
-        if capabilities(&model) != self.capabilities {
-            return Err(DraftError::Stale);
-        }
-        effective_sampling(caps, &self.thread, &model).map_err(|_| DraftError::Stale)?;
-        Ok(())
-    }
-}
-
 fn normalize_patch(request: &ResolveDraftSettingsRequest) -> Result<Option<OrdinaryPatch>, DraftError> {
     let mut fields = match request.patch.as_ref() {
         None => serde_json::Map::new(),
@@ -279,8 +271,21 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     let previous = request.draft_settings_token.as_deref()
         .map(|token| app.gcx.draft_settings.get(chat_id, token)).transpose()?;
+    use crate::http::routers::v1::client_state::refresh::{
+        activate_fresh_chat_modes, effective_fresh_chat_root,
+    };
+
     let published = app.gcx.published_chat_caps.load_full().ok_or(DraftError::Discovering)?;
-    let caps = &published.caps;
+    let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+    let modes = activate_fresh_chat_modes(&app.gcx, &folders).await
+        .ok_or(DraftError::Stale)?.map_err(DraftError::ModesUnreadable)?;
+    if previous.as_ref().is_some_and(|receipt| {
+        receipt.effective_project_root != modes.effective_project_root
+    }) {
+        return Err(DraftError::Stale);
+    }
+    let defaults = published.project_defaults_for(modes.effective_project_root.as_deref()).await;
+    let caps = &published.for_project(&defaults);
     let mut thread = previous.as_ref().map_or_else(|| ThreadParams {
         id: chat_id.to_owned(),
         auto_enrichment_enabled: Some(true),
@@ -307,7 +312,9 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     thread.model = selected.clone();
     let mode = patch.as_ref().and_then(OrdinaryPatch::mode).unwrap_or(&thread.mode).to_owned();
-    let config = crate::yaml_configs::customization_registry::get_mode_config(app.gcx.clone(), &mode, Some(&selected)).await.ok_or(DraftError::Mode)?;
+    let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
+        &modes.registry, &mode, Some(&selected),
+    ).ok_or(DraftError::Mode)?;
     if previous.is_none() || thread.mode != mode {
         if let Some(value) = config.thread_defaults.include_project_info {
             thread.include_project_info = value;
@@ -321,6 +328,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     thread.resolve_pending_compression_cap(Some(effective_context_window(model.base.n_ctx, None)));
     let sampling = effective_sampling(caps, &thread, &model)?;
+    let effective = effective_fresh_chat_root(&app.gcx, &folders);
     let receipt = super::trajectory_archive::with_trajectory_mutation_lock(async {
         if super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id).await.is_some() {
             return Err(DraftError::Stale);
@@ -331,7 +339,7 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
         }
         // Hold the sessions read guard across issuance; guarded insertion retires under the write guard.
         let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        if roots.first() != published.raw_project_root.as_ref() {
+        if *roots != folders || effective != modes.effective_project_root {
             return Err(DraftError::Stale);
         }
         let authority = &app.gcx.provider_dispatch_authority;
@@ -340,7 +348,13 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             return Err(DraftError::Unavailable(selected.clone()));
         }
         app.gcx.draft_settings.issue(&epoch, DraftReceipt {
-            chat_id: chat_id.to_owned(), thread, capabilities: signature, token: Uuid::nil(),
+            chat_id: chat_id.to_owned(),
+            thread,
+            capabilities: signature,
+            caps: caps.clone(),
+            provider_revisions: published.provider_revisions.clone(),
+            effective_project_root: modes.effective_project_root.clone(),
+            token: Uuid::nil(),
         })
     }).await?;
     let thread = &receipt.thread;

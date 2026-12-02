@@ -3368,9 +3368,6 @@ async fn admit_model_send(
         if let (Some(fence), Some(authority)) = (&fence, &authority) {
             fence.verify_snapshot(authority)?;
         }
-        let verify_draft_caps = || {
-            scope.as_ref().map_or(Ok(()), |scope| scope.verify_draft_caps_for_dispatch())
-        };
         if let Some((fence, history)) = fence.as_ref().and_then(|fence| {
             fence.sent_history.as_ref().map(|history| (fence, history))
         }) {
@@ -3410,7 +3407,6 @@ async fn admit_model_send(
             };
             let mut checkpoint = checkpoint.clone();
             checkpoint.terminal_without_tools = runner.is_some_and(|runner| runner.terminal_without_tools);
-            verify_draft_caps()?;
             if let Some(confirmed) = &fence.confirmed_history {
                 if !confirmed.consumed.swap(true, Ordering::AcqRel) {
                     live.sent_history_confirmation = None;
@@ -3421,8 +3417,6 @@ async fn admit_model_send(
                 live.mark_persisted_runtime_changed();
             }
             drop(registered_owner);
-        } else {
-            verify_draft_caps()?;
         }
         if let (Some(scope), Some(session)) = (&scope, session.as_deref_mut()) {
             if let (Some(handoff), Some(fence)) = (&handoff, &fence) {

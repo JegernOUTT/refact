@@ -609,6 +609,7 @@ pub enum SessionOpenError {
     Closed,
     Busy,
     DraftStale,
+    DraftModesUnreadable(String),
     SeedConflict {
         reason: &'static str,
         revision: refact_chat_api::versioned_settings::SettingsRevision,
@@ -624,7 +625,7 @@ impl SessionOpenError {
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
             Self::Closed | Self::Busy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Self::DraftStale | Self::SeedConflict {
+            Self::DraftStale | Self::DraftModesUnreadable(_) | Self::SeedConflict {
                 ..
             } => axum::http::StatusCode::CONFLICT,
             Self::Failed(_) => {
@@ -646,6 +647,7 @@ impl std::fmt::Display for SessionOpenError {
             Self::Closed => f.write_str("chat is closing or the engine is shutting down; retry"),
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
             Self::DraftStale => f.write_str("draft settings are no longer valid"),
+            Self::DraftModesUnreadable(reason) => f.write_str(reason),
             Self::SeedConflict { reason, .. } => f.write_str(reason),
             Self::Failed(_) => f.write_str(SESSION_OPEN_FAILED_TEXT),
         }
@@ -795,6 +797,13 @@ pub(super) enum FreshChatError {
     Closing,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BEFORE_FRESH_CHAT_COMMIT: fn(&crate::global_context::GlobalContext);
+    pub(super) static DRAFT_OPEN_SCOPE_HOOK: Box<dyn Fn(bool) + Send>;
+    pub(super) static DRAFT_INSERT_PROBE_LOCK_HELD: std::cell::Cell<Option<bool>>;
+}
+
 pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
@@ -803,11 +812,13 @@ pub(super) async fn create_fresh_ordinary_chat(
     use crate::http::routers::v1::client_state::refresh::FreshChatModes;
     use std::collections::hash_map::Entry;
 
-    let committed_modes = || match app.gcx.client_state_refresh.fresh_chat_modes() {
-        Some(Ok(modes)) => Ok(modes),
-        Some(Err(error)) => Err(FreshChatError::ModesUnreadable(error)),
-        None => Err(FreshChatError::NotReady),
+    use crate::http::routers::v1::client_state::refresh::{
+        activate_fresh_chat_modes, effective_fresh_chat_root,
     };
+
+    if app.gcx.published_chat_caps.load().is_none() {
+        crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
+    }
     let storage_ready = |modes: &FreshChatModes| -> Result<(), FreshChatError> {
         let mut storage = std::path::PathBuf::new();
         if modes.has_workspace {
@@ -824,23 +835,60 @@ pub(super) async fn create_fresh_ordinary_chat(
         }
         Ok(())
     };
-    let checked = committed_modes()?;
-    storage_ready(&checked)?;
     let sessions = &app.chat.sessions;
-    let mut map = sessions.fresh_entries().await;
-    let modes = committed_modes()?;
-    if modes.storage_root != checked.storage_root || modes.has_workspace != checked.has_workspace {
-        storage_ready(&modes)?;
-    }
-    let published = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
-    let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
-    if roots.first() != published.raw_project_root.as_ref()
-        || roots.first() != modes.raw_project_root.as_ref()
-    {
-        return Err(FreshChatError::NotReady);
-    }
+    let mut checked = None;
+    let (mut map, roots, modes, published, caps) = loop {
+        if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Err(FreshChatError::Closing);
+        }
+        let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let Some(modes) = activate_fresh_chat_modes(&app.gcx, &folders).await else {
+            continue;
+        };
+        let modes = match modes {
+            Ok(modes) => modes,
+            Err(error) => {
+                let live = app.gcx.documents_state.workspace_folders.lock().unwrap();
+                if *live != folders {
+                    continue;
+                }
+                return Err(FreshChatError::ModesUnreadable(error));
+            }
+        };
+        let destination = (modes.storage_root.clone(), modes.has_workspace);
+        if checked.as_ref().is_none_or(|(previous, _)| previous != &destination) {
+            checked = Some((destination.clone(), storage_ready(&modes)));
+        }
+        let publication = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
+        let defaults = publication
+            .project_defaults_for(modes.effective_project_root.as_deref())
+            .await;
+        #[cfg(test)]
+        let _ = BEFORE_FRESH_CHAT_COMMIT.try_with(|hook| hook(&app.gcx));
+        let effective_root = effective_fresh_chat_root(&app.gcx, &folders);
+        let map = sessions.fresh_entries().await;
+        let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
+        if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Err(FreshChatError::Closing);
+        }
+        if *roots != folders || effective_root != modes.effective_project_root {
+            continue;
+        }
+        let Some(modes) = app.gcx.client_state_refresh.fresh_chat_modes_for_root(effective_root.as_ref())
+        else {
+            continue;
+        };
+        let modes = modes.map_err(FreshChatError::ModesUnreadable)?;
+        if modes.storage_root != destination.0 || modes.has_workspace != destination.1 {
+            continue;
+        }
+        checked.take().unwrap().1?;
+        let published = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
+        let caps = published.for_project(&defaults);
+        break (map, roots, modes, published, caps);
+    };
     let mut candidate = ChatSession::new(String::new());
-    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &published.caps, &modes.registry, seed)
+    super::draft_settings::seed_fresh_thread(&mut candidate.thread, &caps, &modes.registry, seed)
         .map_err(FreshChatError::Invalid)?;
     if let Some(title) = title {
         candidate.thread.title = title;
@@ -1338,10 +1386,16 @@ async fn get_or_create_session_under_transition(
         (session, false, transition_repair_patch)
     } else {
         let mut s = ChatSession::new(chat_id.to_string());
-        s.work_project_root =
-            crate::coordination::roots::resolve_source_workspace_root(gcx.clone(), None)
-                .await
-                .ok();
+        #[cfg(test)]
+        if draft.is_some() {
+            let _ = DRAFT_OPEN_SCOPE_HOOK.try_with(|hook| hook(false));
+        }
+        if draft.is_none() {
+            s.work_project_root =
+                crate::coordination::roots::resolve_source_workspace_root(gcx.clone(), None)
+                    .await
+                    .ok();
+        }
         s.increment_version();
         s.trajectory_dirty = false;
         (s, true, None)
@@ -1418,17 +1472,30 @@ async fn get_or_create_session_under_transition(
     let draft_receipt = draft.as_ref().map(|draft| draft.receipt.clone());
     let draft_open = draft_receipt.is_some();
     if let Some(draft) = draft {
+        #[cfg(test)]
+        let _ = DRAFT_OPEN_SCOPE_HOOK.try_with(|hook| hook(true));
         if !gcx.draft_settings.is_live(chat_id, &draft.receipt)
             || !super::draft_settings::ordinary_thread(&session.thread)
             || crate::agents::seal::seal_reason(&app, chat_id).await.is_some()
         {
             return Err(SessionOpenError::DraftStale);
         }
-        let config = crate::yaml_configs::customization_registry::get_mode_config(
-            gcx.clone(), &draft.receipt.thread.mode, Some(&draft.receipt.thread.model),
-        ).await.ok_or(SessionOpenError::DraftStale)?;
+        let folders = gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let modes = crate::http::routers::v1::client_state::refresh::activate_fresh_chat_modes(
+            &gcx, &folders,
+        )
+        .await
+        .ok_or(SessionOpenError::DraftStale)?
+        .map_err(SessionOpenError::DraftModesUnreadable)?;
+        if modes.effective_project_root != draft.receipt.effective_project_root {
+            return Err(SessionOpenError::DraftStale);
+        }
+        let config = crate::yaml_configs::customization_registry::resolve_mode_for_model(
+            &modes.registry, &draft.receipt.thread.mode, Some(&draft.receipt.thread.model),
+        ).ok_or(SessionOpenError::DraftStale)?;
         // Ordinary fields come only from the confirmed preview. Permissions still
         // come from trusted mode configuration, never from a client patch.
+        session.work_project_root = modes.effective_project_root.clone();
         session.thread = draft.receipt.thread.clone();
         session.thread.auto_approve_editing_tools = config.thread_defaults.auto_approve_editing_tools.unwrap_or(false);
         session.thread.auto_approve_dangerous_commands = config.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false);
@@ -1445,12 +1512,31 @@ async fn get_or_create_session_under_transition(
     let code_mode = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
     candidate.lock().await.runtime.code_mode = code_mode;
     let draft_settings = &gcx.draft_settings;
+    let workspace_folders = &gcx.documents_state.workspace_folders;
+    let draft_scope = draft_receipt.as_ref().map(|_| {
+        #[cfg(test)]
+        let _ = DRAFT_INSERT_PROBE_LOCK_HELD.try_with(|observed| {
+            observed.set(Some(super::trajectory_archive::trajectory_mutation_scope_held()));
+        });
+        let folders = workspace_folders.lock().unwrap().clone();
+        let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+            &gcx, &folders,
+        );
+        (folders, effective)
+    });
     let insert = async move {
         let mut sessions_write = sessions.write().await;
         Ok(match sessions_write.entry(chat_id.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                if let Some(receipt) = &draft_receipt {
-                    if reserved_for_delete(sessions, chat_id) || !draft_settings.is_live(chat_id, receipt) {
+                let roots = draft_receipt.as_ref().map(|_| workspace_folders.lock().unwrap());
+                if let (Some(receipt), Some(roots), Some((folders, effective))) =
+                    (&draft_receipt, &roots, &draft_scope)
+                {
+                    if roots.as_slice() != folders
+                        || *effective != receipt.effective_project_root
+                        || reserved_for_delete(sessions, chat_id)
+                        || !draft_settings.is_live(chat_id, receipt)
+                    {
                         return Err(SessionOpenError::DraftStale);
                     }
                 }

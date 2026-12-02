@@ -341,6 +341,9 @@ pub(super) async fn handle_queue_command(
             model,
         } => {
             if let Some(model) = &model {
+                if context.app.gcx.published_chat_caps.load().is_none() {
+                    crate::global_context::publish_startup_local_chat_caps(&context.app.gcx).await;
+                }
                 let resolution = match published_caps(&context.app.gcx).await {
                     Ok(caps) => crate::caps::resolve_chat_model(caps, model).map(|_| ()),
                     Err(error) => Err(error.message),
@@ -4004,6 +4007,87 @@ mod recovery_acceptance_regressions {
         let session = context.session_arc.lock().await;
         assert_eq!(session.runtime.recovery.as_ref().unwrap().revision, 7);
         assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn x1_recovery_retry_publishes_local_caps_for_a_cold_model_override() {
+        use crate::chat::generation_retry_tests::serve_statuses;
+        use crate::global_context::tests::configure_local_test_models;
+        use refact_core::recovery::RecoveryState;
+
+        let context = context("cold-recovery-override").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        configure_local_test_models(&context.app.gcx, endpoint).await;
+        assert!(context.app.gcx.published_chat_caps.load().is_none());
+        let discovery = context.app.gcx.caps_state.read().await.reading_lock.clone();
+        let _held = discovery.lock().await;
+        let (mut events, history, model) = {
+            let mut session = context.session_arc.lock().await;
+            let mut record = waiting_recovery();
+            record.state = RecoveryState::NeedsAction;
+            session.update_recovery(Some(record));
+            (session.subscribe(), serde_json::to_value(&session.messages).unwrap(),
+             session.thread.model.clone())
+        };
+        let retry = |id: &str, model: &str| {
+            Box::pin(handle_queue_command(
+                context.app.clone(),
+                context.session_arc.clone(),
+                CommandRequest {
+                    client_request_id: id.into(),
+                    priority: false,
+                    native_approval_guard: None,
+                    supervision_guard: None,
+                    command: ChatCommand::RecoveryRetry {
+                        run_id: "run".into(),
+                        expected_revision: 7,
+                        options: refact_core::recovery::RecoveryPolicy {
+                            delay_ms: 0,
+                            ..Default::default()
+                        },
+                        model: Some(model.into()),
+                    },
+                },
+            ))
+        };
+        let invalid = tokio::time::timeout(std::time::Duration::from_secs(5),
+                                            retry("invalid-model", "test/missing"))
+            .await
+            .expect("cold recovery validation must not wait for discovery");
+        assert!(matches!(invalid, QueueCommandOutcome::Continue));
+        assert!(context.app.gcx.published_chat_caps.load().is_some());
+        let mut rejection = None;
+        while let Ok(raw) = events.try_recv() {
+            if let ChatEvent::Ack { client_request_id, accepted: false, result } =
+                serde_json::from_str::<EventEnvelope>(&raw).unwrap().event
+            {
+                if client_request_id == "invalid-model" {
+                    rejection = result;
+                }
+            }
+        }
+        let rejection = rejection.unwrap();
+        assert!(rejection["error"].as_str().unwrap().starts_with("Model 'test/missing' not found."),
+                "{rejection}");
+        {
+            let session = context.session_arc.lock().await;
+            assert_eq!(session.thread.model, model);
+            assert_eq!(session.runtime.recovery.as_ref().unwrap().revision, 7);
+            assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);
+        }
+        // Exercise the valid override without reusing the publication from the invalid command.
+        context.app.gcx.published_chat_caps.store(None);
+        let (hits, provider) = serve_statuses(listener, vec![(200, None, "data: [DONE]\n\n")]).await;
+        let _provider = tokio_util::task::AbortOnDropHandle::new(provider);
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(10),
+                                            retry("valid-model", "test/first"))
+            .await
+            .expect("a configured model retry must finish");
+        assert!(matches!(accepted, QueueCommandOutcome::Finished));
+        assert_eq!(context.session_arc.lock().await.thread.model, "test/first");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
