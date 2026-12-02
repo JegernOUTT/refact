@@ -944,12 +944,12 @@ mod tests {
         )));
         let initial = data(&mut conn).await;
         assert_eq!(initial.data_type, DataType::Snapshot);
-        assert_eq!(initial.payload["history"]["start"], 30);
+        assert_eq!(initial.payload["history"]["start"], 0);
         let revision = initial.payload["history"]["revision"].as_str().unwrap();
         let tail = initial.payload["messages"].as_array().unwrap();
-        assert_eq!(tail.len(), 100);
-        assert_eq!(tail[0]["message_id"], "tool-30");
-        assert_eq!(tail[99]["message_id"], "tool-129");
+        assert_eq!(tail.len(), 130);
+        assert_eq!(tail[0]["message_id"], "tool-0");
+        assert_eq!(tail[129]["message_id"], "tool-129");
         assert!(tail.iter().all(|row| row["content"] == "" && row["deferred_output"] == true));
         {
             let mut live = session.lock().await;

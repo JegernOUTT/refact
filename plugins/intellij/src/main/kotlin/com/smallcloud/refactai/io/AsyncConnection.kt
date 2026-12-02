@@ -59,7 +59,6 @@ class AsyncConnection : Disposable {
                 }
             }
         )
-        .evictIdleConnections(TimeValue.ofSeconds(10))
         .setIOReactorConfig(
             IOReactorConfig.custom()
                 .setSoTimeout(30, TimeUnit.SECONDS)

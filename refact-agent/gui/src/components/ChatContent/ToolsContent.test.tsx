@@ -13,6 +13,7 @@ import {
   fireEvent,
   render,
   screen,
+  sentUserMessages,
 } from "../../utils/test-utils";
 import type {
   BackgroundAgentSummary,
@@ -283,10 +284,12 @@ describe("ToolsContent Python calls", () => {
   });
 
   it("uses dedicated check_agents actions for the nested result’s card IDs", async () => {
-    const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
-      status: "queued",
-      client_request_id: "fixture",
-    });
+    const send = vi
+      .spyOn(chatCommands, "sendCapturedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+      });
     const record = {
       ...nestedCall("check_agents", CHECK_AGENTS_OUTPUT),
       line: 1,
@@ -305,13 +308,13 @@ describe("ToolsContent Python calls", () => {
     expect(cancel).toBeEnabled();
     fireEvent.click(pulse);
     await waitFor(() =>
-      expect(send).toHaveBeenCalledWith(
-        selectCurrentThreadId(store.getState()),
-        formatAgentActionCommand("pulse", "T-1"),
-        expect.anything(),
+      expect(sentUserMessages(send)).toContainEqual(
         expect.objectContaining({
+          chatId: selectCurrentThreadId(store.getState()),
+          type: "user_message",
+          content: formatAgentActionCommand("pulse", "T-1"),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       ),
     );

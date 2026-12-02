@@ -11,6 +11,7 @@ import {
   createChatWithId,
   switchToThread,
 } from "../../features/Chat/Thread";
+import { isLocalDraftChatId } from "../../features/Chat/Thread/draftSettings";
 import { push } from "../../features/Pages/pagesSlice";
 import { openTask } from "../../features/Tasks";
 import {
@@ -27,6 +28,19 @@ const baseConfig = {
   lspUrl: "http://127.0.0.1:8001/v1/ping/Refact",
   themeProps: { appearance: "dark" as const },
 };
+
+function recordChatCreationRequests() {
+  const requests = vi.fn<(path: string) => void>();
+  const record = ({ request }: { request: Request }) => {
+    requests(new URL(request.url).pathname);
+    return HttpResponse.json({}, { status: 500 });
+  };
+  server.use(
+    http.post("*/v1/chats", record),
+    http.post("*/v1/chats/:id/commands", record),
+  );
+  return requests;
+}
 
 const chatModesResponse = {
   modes: [
@@ -264,20 +278,7 @@ describe("Toolbar pane-only workspace navigation", () => {
 
   it("creates a review-mode chat atomically from New Review and focuses its workspace pane", async () => {
     useToolbarHandlers();
-    const commands = vi.fn();
-    server.use(
-      http.post("*/v1/chats/:id/commands", async ({ request }) => {
-        const body = (await request.json()) as { client_request_id: string };
-        commands(body);
-        const incarnation = "12345678123442348223123456789abc";
-        return HttpResponse.json({
-          status: "created",
-          client_request_id: body.client_request_id,
-          incarnation,
-          settings_revision: `${incarnation}.0000000000000000`,
-        });
-      }),
-    );
+    const engineRequests = recordChatCreationRequests();
     const view = renderToolbar({ type: "dashboard" });
     arrangeFocusedWorkspaceChatWithHiddenCurrent(view);
     rerenderToolbar(view, { type: "dashboard" });
@@ -311,14 +312,11 @@ describe("Toolbar pane-only workspace navigation", () => {
       makeSurfaceKey("chat", reviewId),
     );
     expect(state.pages.at(-1)).toEqual({ name: "chat" });
-    await vi.waitFor(() =>
-      expect(commands).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          type: "open_chat",
-          seed: { mode: "review" },
-        }),
-      ),
-    );
+    expect(isLocalDraftChatId(reviewId)).toBe(true);
+    expect(state.chat.threads[reviewId]?.draft_settings?.seed).toEqual({
+      mode: "review",
+    });
+    expect(engineRequests).not.toHaveBeenCalled();
   });
 
   it("creates a New Task from the split button menu and opens the task workspace", async () => {
@@ -454,6 +452,7 @@ describe("Toolbar pane-only workspace navigation", () => {
 
   it("keeps New Chat, New Task, theme, and menu actions functional", async () => {
     useToolbarHandlers();
+    const engineRequests = recordChatCreationRequests();
     const activeTab = { type: "chat" as const, id: "chat-a" };
     const view = renderToolbar(activeTab);
     const initialThreadId = view.store.getState().chat.current_thread_id;
@@ -478,17 +477,19 @@ describe("Toolbar pane-only workspace navigation", () => {
     );
     expect(view.store.getState().pages.at(-1)?.name).toBe("chat");
 
+    const newChatId = view.store.getState().chat.current_thread_id;
+    expect(isLocalDraftChatId(newChatId)).toBe(true);
     expect(
-      view.store.getState().chat.threads[
-        view.store.getState().chat.current_thread_id
-      ]?.thread.mode,
-    ).toBe("agent");
+      view.store.getState().chat.threads[newChatId]?.draft_settings?.seed,
+    ).toEqual({});
+    expect(engineRequests).not.toHaveBeenCalled();
 
     await view.user.click(screen.getByRole("button", { name: "Menu" }));
     await view.user.click(
       await screen.findByRole("menuitem", { name: "Toggle Dark Mode" }),
     );
     expect(view.store.getState().config.themeProps.appearance).toBe("light");
+    expect(engineRequests).not.toHaveBeenCalled();
   });
 
   it("hides the theme toggle menu item on IDE hosts", async () => {

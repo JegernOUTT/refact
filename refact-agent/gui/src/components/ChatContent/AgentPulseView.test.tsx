@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
   within,
+  sentUserMessages,
 } from "../../utils/test-utils";
 import * as chatCommands from "../../services/refact/chatCommands";
 import type { ToolCall, ToolMessage } from "../../services/refact/types";
@@ -109,7 +110,7 @@ describe("AgentPulseView parsing", () => {
 describe("AgentPulseContent", () => {
   it("dispatches action commands", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendUserMessage")
+      .spyOn(chatCommands, "sendCapturedUserMessage")
       .mockResolvedValue({
         status: "queued",
         client_request_id: "fixture",
@@ -121,13 +122,17 @@ describe("AgentPulseContent", () => {
 
     fireEvent.click(screen.getByText("Pause"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand("pause", "T-29", DEFAULT_PAUSE_REASON),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand(
+            "pause",
+            "T-29",
+            DEFAULT_PAUSE_REASON,
+          ),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -135,13 +140,13 @@ describe("AgentPulseContent", () => {
     fireEvent.click(screen.getByText("Close"));
     fireEvent.click(screen.getByText("Diff"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand("diff", "T-29"),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand("diff", "T-29"),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -153,17 +158,17 @@ describe("AgentPulseContent", () => {
     });
     fireEvent.click(screen.getByText("Send steer"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand(
-          "steer",
-          "T-29",
-          "Please add the renderer tests",
-        ),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand(
+            "steer",
+            "T-29",
+            "Please add the renderer tests",
+          ),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -173,13 +178,17 @@ describe("AgentPulseContent", () => {
     expect(onSubmitCommand).toHaveBeenCalledTimes(3);
     fireEvent.click(screen.getByText("Confirm cancel"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand("cancel", "T-29", DEFAULT_CANCEL_REASON),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand(
+            "cancel",
+            "T-29",
+            DEFAULT_CANCEL_REASON,
+          ),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -266,10 +275,12 @@ describe("AgentPulseView transcript route", () => {
   ])(
     "keeps absent/malformed/failed transport honest: %s",
     (content, failed, waiting, status, pillText) => {
-      const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
-        status: "queued",
-        client_request_id: "fixture",
-      });
+      const send = vi
+        .spyOn(chatCommands, "sendCapturedUserMessage")
+        .mockResolvedValue({
+          status: "queued",
+          client_request_id: "fixture",
+        });
       renderPulse(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

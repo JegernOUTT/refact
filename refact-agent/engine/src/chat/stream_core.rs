@@ -5315,19 +5315,20 @@ mod tests {
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
         let mut model = model_record("openai_codex");
         model.extra_headers.insert(crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(), "0".into());
-        let registry = app.model.providers.write().await;
+        let _refreshing_registry = app.model.providers.write().await;
         let params = controlled_params(&model, None, None);
         let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
         let release = tokio_util::sync::CancellationToken::new();
         let _release_on_failure = release.clone().drop_guard();
         let mut collector = ReplayCollector::default();
         let send = WIRE_PREPARATION_GATE.scope((entered, release.clone()), run_llm_stream(app.clone(), params, &mut collector));
-        tokio::pin!(send);
-        assert!(futures::poll!(&mut send).is_pending());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+            .await
+            .expect("OAuth validation must finish without registry refresh or wire preparation")
+            .err()
+            .unwrap();
+        assert_eq!(error.message, "OAuth credentials for provider 'openai_codex' changed or are unavailable");
         assert!(entry.try_recv().is_err());
-        drop(registry);
-        release.cancel();
-        assert!(send.await.err().unwrap().message.contains("OAuth credentials"));
     }
 
     #[tokio::test(start_paused = true)]

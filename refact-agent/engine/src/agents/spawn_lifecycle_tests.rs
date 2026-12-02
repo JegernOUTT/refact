@@ -3026,6 +3026,21 @@ async fn closed_child_releases_its_slot_and_resumes_the_same_trajectory_next_gen
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
+async fn publish_caps_with(app: &AppState, edit: impl FnOnce(&mut crate::caps::CodeAssistantCaps)) {
+    let current = app.gcx.caps_state.read().await.caps.clone().unwrap();
+    let mut caps = (*current).clone();
+    edit(&mut caps);
+    crate::global_context::tests::install_stamped_caps(
+        &app.gcx,
+        Arc::new(caps),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .await;
+}
+
 #[serial(test_runner)]
 #[tokio::test]
 async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recovery_does_not() {
@@ -3040,15 +3055,13 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
             };
         }
         fixture.install_parent(&request).await;
-        {
-            let mut state = fixture.app.gcx.caps_state.write().await;
-            let mut caps = (**state.caps.as_ref().unwrap()).clone();
+        publish_caps_with(&fixture.app, |caps| {
             let mut alternate = (**caps.chat_models.get("openai/gpt-4o").unwrap()).clone();
             alternate.base.id = "test/live-model".into();
             caps.chat_models
                 .insert("test/live-model".into(), Arc::new(alternate));
-            state.caps = Some(Arc::new(caps));
-        }
+        })
+        .await;
         request.parent_inherited_launch = Some(crate::agents::spawn::ParentInheritedLaunch {
             thread: ThreadParams {
                 mode: "agent".into(),
@@ -3220,13 +3233,11 @@ async fn inherited_continuation_accepts_live_model_mode_and_cap_but_legacy_recov
         let parent_id = "legacy-live-config-parent";
         let request = spawn_request(parent_id, BgAgentKind::Subagent);
         fixture.install_parent(&request).await;
-        {
-            let mut state = fixture.app.gcx.caps_state.write().await;
-            let mut caps = (**state.caps.as_ref().unwrap()).clone();
+        publish_caps_with(&fixture.app, |caps| {
             let alternate = caps.chat_models.get("openai/gpt-4o").unwrap().clone();
             caps.chat_models.insert("test/live-model".into(), alternate);
-            state.caps = Some(Arc::new(caps));
-        }
+        })
+        .await;
         let _runner = crate::agents::spawn::install_test_runner(Arc::new(|_, messages, config| {
             Box::pin(async move { Ok(completed_result(messages, config)) })
         }));

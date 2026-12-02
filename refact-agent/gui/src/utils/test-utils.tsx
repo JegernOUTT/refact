@@ -144,6 +144,36 @@ export function postMessage(data: unknown) {
 //   postMessage(systemPromptsMessage);
 // }
 
+export type SentUserMessage = {
+  chatId: unknown;
+  type?: unknown;
+  content?: unknown;
+  priority?: unknown;
+  client_message_id?: unknown;
+  app_context_ids?: unknown;
+};
+
+export function sentUserMessages(send: {
+  mock: { calls: unknown[][] };
+}): SentUserMessage[] {
+  return send.mock.calls.map((call) => {
+    const request = call[3];
+    if (call[1] === undefined || call[1] === null)
+      throw new Error("expected an engine connection for the user message");
+    if (
+      typeof request !== "object" ||
+      request === null ||
+      !("body" in request) ||
+      typeof request.body !== "string"
+    )
+      throw new Error("expected a captured user message request");
+    return {
+      ...(JSON.parse(request.body) as Omit<SentUserMessage, "chatId">),
+      chatId: call[0],
+    };
+  });
+}
+
 export function stubResizeObserver() {
   const ResizeObserverMock = vi.fn(() => ({
     observe: vi.fn(),

@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
   within,
+  sentUserMessages,
 } from "../../utils/test-utils";
 import * as chatCommands from "../../services/refact/chatCommands";
 import type { ToolCall, ToolMessage } from "../../services/refact/types";
@@ -179,7 +180,7 @@ describe("AgentStatusContent", () => {
 
   it("dispatches action commands on button clicks", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendUserMessage")
+      .spyOn(chatCommands, "sendCapturedUserMessage")
       .mockResolvedValue({
         status: "queued",
         client_request_id: "fixture",
@@ -191,13 +192,13 @@ describe("AgentStatusContent", () => {
 
     fireEvent.click(screen.getByLabelText("View pulse T-1"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand("pulse", "T-1"),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand("pulse", "T-1"),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -205,13 +206,13 @@ describe("AgentStatusContent", () => {
     fireEvent.click(screen.getByText("Close"));
     fireEvent.click(screen.getByLabelText("View diff T-1"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand("diff", "T-1"),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand("diff", "T-1"),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -223,17 +224,17 @@ describe("AgentStatusContent", () => {
     });
     fireEvent.click(screen.getByText("Send steer"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand(
-          "steer",
-          "T-1",
-          "Please check the failing test",
-        ),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand(
+            "steer",
+            "T-1",
+            "Please check the failing test",
+          ),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -243,17 +244,17 @@ describe("AgentStatusContent", () => {
     expect(onSubmitCommand).toHaveBeenCalledTimes(3);
     fireEvent.click(screen.getByText("Confirm cancel"));
     await waitFor(() => {
-      expect(onSubmitCommand).toHaveBeenCalledWith(
-        expect.any(String),
-        formatAgentActionCommand(
-          "cancel",
-          "T-1",
-          "Cancelled from agent status view.",
-        ),
-        expect.anything(),
+      expect(sentUserMessages(onSubmitCommand)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: formatAgentActionCommand(
+            "cancel",
+            "T-1",
+            "Cancelled from agent status view.",
+          ),
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       );
     });
@@ -283,10 +284,12 @@ describe("AgentStatusView transcript route", () => {
   });
 
   it("keeps queued, parked and planner-paused A/B rows distinct without inventing approval", async () => {
-    const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
-      status: "queued",
-      client_request_id: "fixture",
-    });
+    const send = vi
+      .spyOn(chatCommands, "sendCapturedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+      });
     const output = `⚠️  Alerts: 0 stuck, 0 failed, 1 needing approval, 1 needing attention
 
 Delta since seq 42
@@ -340,26 +343,26 @@ showing 3 of 8; pass offset=3 for next page
     expect(send).not.toHaveBeenCalled();
     await user.click(screen.getByLabelText("View pulse T-AB/a"));
     await waitFor(() =>
-      expect(send).toHaveBeenCalledWith(
-        expect.any(String),
-        'agent_pulse(card_id="T-AB/a")',
-        expect.anything(),
+      expect(sentUserMessages(send)).toContainEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: 'agent_pulse(card_id="T-AB/a")',
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       ),
     );
     await user.click(screen.getByRole("button", { name: "Close" }));
     await user.click(screen.getByLabelText("View diff T-AB/b"));
     await waitFor(() =>
-      expect(send).toHaveBeenLastCalledWith(
-        expect.any(String),
-        'agent_diff(card_id="T-AB/b")',
-        expect.anything(),
+      expect(sentUserMessages(send).at(-1)).toEqual(
         expect.objectContaining({
+          chatId: expect.any(String) as unknown,
+          type: "user_message",
+          content: 'agent_diff(card_id="T-AB/b")',
           priority: true,
-          clientMessageId: expect.any(String) as unknown,
+          client_message_id: expect.any(String) as unknown,
         }),
       ),
     );
@@ -570,10 +573,12 @@ T-AB: ⚠ needs attention: summary attention sentinel (since 2026-05-21T23:30:00
   ])(
     "keeps empty, missing and malformed results distinct: %s",
     (content, failed, waiting, target, status, pillText) => {
-      const send = vi.spyOn(chatCommands, "sendUserMessage").mockResolvedValue({
-        status: "queued",
-        client_request_id: "fixture",
-      });
+      const send = vi
+        .spyOn(chatCommands, "sendCapturedUserMessage")
+        .mockResolvedValue({
+          status: "queued",
+          client_request_id: "fixture",
+        });
       renderStatus(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

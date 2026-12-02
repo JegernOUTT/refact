@@ -14,6 +14,7 @@ import {
   render,
   waitFor,
   createDefaultChatState,
+  sentUserMessages,
 } from "../../utils/test-utils";
 import { ChatForm } from "./ChatForm";
 import { useChatActions } from "../../hooks/useChatActions";
@@ -38,7 +39,7 @@ import {
 const commandMocks = vi.hoisted(() => {
   vi.resetModules();
   return {
-    sendUserMessage: vi.fn<
+    sendCapturedUserMessage: vi.fn<
       (...args: unknown[]) => Promise<{ status: "queued" }>
     >(() => Promise.resolve({ status: "queued" })),
     updateChatParams: vi.fn(() => Promise.resolve()),
@@ -50,7 +51,7 @@ vi.mock("../../services/refact/chatCommands", async (importOriginal) => {
     await importOriginal<typeof import("../../services/refact/chatCommands")>();
   return {
     ...original,
-    sendUserMessage: commandMocks.sendUserMessage,
+    sendCapturedUserMessage: commandMocks.sendCapturedUserMessage,
     updateChatParams: commandMocks.updateChatParams,
   };
 });
@@ -131,17 +132,15 @@ function context(patch: Partial<StagedAppContext> = {}): StagedAppContext {
 }
 
 function sentContent(call: number): string {
-  const content = commandMocks.sendUserMessage.mock.calls[call]?.[1];
+  const content = sentUserMessages(commandMocks.sendCapturedUserMessage)[call]
+    ?.content;
   if (typeof content !== "string") throw new Error("expected text content");
   return content;
 }
 
 function sentIds(call: number): unknown {
-  return (
-    commandMocks.sendUserMessage.mock.calls[call]?.[3] as
-      | { appContextIds?: unknown }
-      | undefined
-  )?.appContextIds;
+  return sentUserMessages(commandMocks.sendCapturedUserMessage)[call]
+    ?.app_context_ids;
 }
 
 const stores: import("../../app/store").AppStore[] = [];
@@ -158,8 +157,8 @@ describe("ChatForm app context staging", () => {
         sections: { caps: STUB_CAPS_RESPONSE },
       },
     });
-    commandMocks.sendUserMessage.mockReset();
-    commandMocks.sendUserMessage.mockResolvedValue({
+    commandMocks.sendCapturedUserMessage.mockReset();
+    commandMocks.sendCapturedUserMessage.mockResolvedValue({
       status: "queued",
     });
   });
@@ -190,7 +189,7 @@ describe("ChatForm app context staging", () => {
 
     await user.click(screen.getByLabelText("Send message"));
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(1),
     );
     const text = sentContent(0);
     expect(text.trim()).toBe("my draft");
@@ -206,7 +205,9 @@ describe("ChatForm app context staging", () => {
   });
 
   test("a failed send retains the chip and the same snapshot revision", async () => {
-    commandMocks.sendUserMessage.mockRejectedValueOnce(new Error("offline"));
+    commandMocks.sendCapturedUserMessage.mockRejectedValueOnce(
+      new Error("offline"),
+    );
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
@@ -221,7 +222,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "try{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(store.getState().apps.stagedByChat[id]).toEqual([context()]);
     expect(
@@ -232,7 +233,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "again{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(2),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(2),
     );
     expect(sentIds(1)).toEqual([TICKET]);
     expect(sentContent(1)).not.toContain("Card body");
@@ -243,7 +244,7 @@ describe("ChatForm app context staging", () => {
 
   test("restaging a newer revision during the send keeps the new chip", async () => {
     let release: () => void = () => undefined;
-    commandMocks.sendUserMessage.mockImplementationOnce(
+    commandMocks.sendCapturedUserMessage.mockImplementationOnce(
       () =>
         new Promise<{ status: "queued" }>((resolve) => {
           release = () => resolve({ status: "queued" });
@@ -262,7 +263,7 @@ describe("ChatForm app context staging", () => {
     });
     await user.type(screen.getByTestId("chat-form-textarea"), "go{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(1),
     );
 
     act(() => {
@@ -322,7 +323,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "plain{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(sentIds(0)).toBeUndefined();
     expect(store.getState().apps.stagedByChat["other-chat"]).toHaveLength(1);
@@ -345,7 +346,7 @@ describe("ChatForm app context staging", () => {
     });
     await user.click(await screen.findByLabelText("Send message"));
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendCapturedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(sentContent(0).trim()).toBe("");
     expect(sentIds(0)).toEqual([TICKET]);
