@@ -173,9 +173,8 @@ describe("provider bootstrap gate", () => {
     expect(
       await screen.findByRole("heading", { name: "Connection Problem" }),
     ).toBeInTheDocument();
-    expect(
-      screen.getAllByText("Backend server unreachable").length,
-    ).toBeGreaterThan(0);
+    expect(screen.getAllByText(/not reachable/i)).toHaveLength(1);
+    expect(screen.getAllByRole("heading")).toHaveLength(1);
     expect(
       screen.queryByRole("heading", { name: "Set Up Providers" }),
     ).not.toBeInTheDocument();
@@ -333,9 +332,9 @@ describe("provider bootstrap gate", () => {
     expect(
       await screen.findByRole("heading", { name: "Setting up Refact" }),
     ).toBeInTheDocument();
-    expect(screen.getAllByText("Downloading engine…").length).toBeGreaterThan(
-      0,
-    );
+    expect(
+      screen.getAllByText("Downloading the local engine (first run only)…"),
+    ).toHaveLength(1);
     expect(
       screen.queryByRole("heading", { name: "Connection Problem" }),
     ).not.toBeInTheDocument();

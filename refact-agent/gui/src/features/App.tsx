@@ -597,13 +597,6 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   const showWorkspaceShell =
     canAccessApp && isLoggedIn && renderedPage.name !== "login page";
 
-  const startupSplashMessage =
-    providerBootstrap.status === "backend_installing"
-      ? "Downloading Refact engine…"
-      : backendStatus === "online"
-        ? "Loading your providers…"
-        : "Starting local Refact engine…";
-
   return (
     <Flex
       ref={rootRef}
@@ -614,7 +607,10 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
       data-element="app-root"
     >
       {showStartupSplash ? (
-        <SplashScreen message={startupSplashMessage} />
+        <SplashScreen
+          status={providerBootstrap.status}
+          issue={providerBootstrap.connectionIssue}
+        />
       ) : (
         <>
           <MaybeWorkspaceShell
@@ -627,7 +623,10 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
             <PageWrapper
               host={config.host}
               style={pageWrapperStyle}
-              flush={renderedPage.name === "chat"}
+              flush={
+                renderedPage.name === "chat" ||
+                renderedPage.name === "login page"
+              }
             >
               {renderedPage.name === "login page" && <LoginPage />}
               {navigation.pending && (

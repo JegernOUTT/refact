@@ -392,6 +392,12 @@ class EventsTest {
     }
 
     @Test
+    fun stringifyOpenDaemonDiagnostics() {
+        val result = com.google.gson.JsonParser.parseString(Events.stringify(Events.OpenDaemonDiagnostics)).asJsonObject
+        assertEquals("ide/openDaemonDiagnostics", result.get("type").asString)
+    }
+
+    @Test
     fun stringifyToolCallResponse() {
         val chatId = "test_chat_id"
         val toolCallId = "test_tool_call_id"

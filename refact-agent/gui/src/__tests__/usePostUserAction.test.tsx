@@ -6,7 +6,10 @@ import { newChatAction } from "../features/Chat/Thread/actions";
 import { selectCurrentRuntime } from "../features/Chat/Thread/selectors";
 import { setFileInfo } from "../features/Chat/activeFile";
 import { setSelectedSnippet } from "../features/Chat/selectedSnippet";
-import { useEventBusForApp } from "../hooks/useEventBusForApp";
+import {
+  ideOpenDaemonDiagnostics,
+  useEventBusForApp,
+} from "../hooks/useEventBusForApp";
 import { usePostUserAction } from "../hooks/usePostUserAction";
 import { server } from "../utils/mockServer";
 import { postMessage, render } from "../utils/test-utils";
@@ -44,6 +47,21 @@ it("opens an IDE ordinary chat with a supplied model as a local draft", () => {
   const runtime = selectCurrentRuntime(store.getState());
   expect(runtime?.draft_settings).toBeDefined();
   expect(runtime?.thread.model).toBe("local/model");
+});
+
+it("opens daemon diagnostics once when the IDE asks for it", () => {
+  const { store } = render(<EventBusHarness />, {
+    preloadedState: CONFIG_STATE,
+  });
+  act(() => {
+    postMessage(ideOpenDaemonDiagnostics());
+  });
+  expect(store.getState().pages.at(-1)).toEqual({ name: "refact daemon" });
+  const depth = store.getState().pages.length;
+  act(() => {
+    postMessage(ideOpenDaemonDiagnostics());
+  });
+  expect(store.getState().pages).toHaveLength(depth);
 });
 
 describe("usePostUserAction", () => {

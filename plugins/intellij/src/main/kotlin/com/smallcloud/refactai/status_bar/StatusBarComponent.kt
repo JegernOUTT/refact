@@ -4,8 +4,6 @@ import com.intellij.ide.ui.UISettings.Companion.setupAntialiasing
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.wm.impl.status.TextPanel
 import com.intellij.ui.scale.JBUIScale
-import com.intellij.util.ui.UIUtil
-import java.awt.Color
 import java.awt.Dimension
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -17,21 +15,17 @@ class StatusBarComponent: TextPanel {
     }
 
     var icon: Icon? = null
-    var bottomLineColor: Color = UIUtil.getPanelBackground()
 
-    constructor() : super(null)
-    constructor(toolTipTextSupplier: (() -> String?)?) : super(toolTipTextSupplier)
+    constructor() : super(null) {
+        isOpaque = false
+    }
 
     override fun paintComponent(g: Graphics) {
-        val panelWidth = width
-        val panelHeight = height
         g as Graphics2D
         setupAntialiasing(g)
-        g.setColor(bottomLineColor)
-        g.fillRect(0, panelHeight - GAP, panelWidth, GAP)
         super.paintComponent(g)
         val icon = if (icon == null || isEnabled) icon else IconLoader.getDisabledIcon(icon!!)
-        icon?.paintIcon(this, g, getIconX(g), height / 2 - icon.iconHeight / 2 - 1)
+        icon?.paintIcon(this, g, getIconX(g), height / 2 - icon.iconHeight / 2)
     }
 
     override fun getPreferredSize(): Dimension {
@@ -39,7 +33,7 @@ class StatusBarComponent: TextPanel {
         return if (icon == null) {
             preferredSize
         } else {
-            Dimension((preferredSize.width + icon!!.iconWidth + GAP).coerceAtLeast(height), preferredSize.height)
+            Dimension(preferredSize.width + icon!!.iconWidth + GAP, preferredSize.height)
         }
     }
 
@@ -62,8 +56,6 @@ class StatusBarComponent: TextPanel {
             else -> x
         }
     }
-
-
 
     fun hasIcon(): Boolean = icon != null
 }

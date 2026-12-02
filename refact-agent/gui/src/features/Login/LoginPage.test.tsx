@@ -59,7 +59,7 @@ beforeEach(() => {
 });
 
 describe("LoginPage provider error recovery", () => {
-  it("offers an enabled Retry and keeps Continue disabled when caps fails", async () => {
+  it("offers an enabled Retry and no Continue while caps fails", async () => {
     catalogEventBus({
       "provider.catalog": { providers: [inactiveProvider] },
       "provider.readiness": { providers: [inactiveProvider] },
@@ -72,7 +72,9 @@ describe("LoginPage provider error recovery", () => {
     renderLoginPage();
 
     expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Continue" }),
+    ).not.toBeInTheDocument();
   });
 
   it("re-issues providers and caps on Retry and continues after success", async () => {
@@ -167,7 +169,9 @@ describe("plugin startup prerequisites", () => {
         screen.getByRole("button", { name: "Open daemon diagnostics" }),
       );
       expect(store.getState().pages.at(-1)).toEqual({ name: "refact daemon" });
-      expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: "Continue" }),
+      ).not.toBeInTheDocument();
     },
   );
 
@@ -192,7 +196,7 @@ describe("plugin startup prerequisites", () => {
           return HttpResponse.text("pong");
         }),
       );
-      const { container, user } = renderLoginPage({
+      const { container } = renderLoginPage({
         backendReady: false,
         connectionStatus: "failed",
         lspPort: 0,
@@ -209,9 +213,10 @@ describe("plugin startup prerequisites", () => {
         screen.queryByRole("button", { name: /retry|restart|kill/i }),
       ).not.toBeInTheDocument();
       expect(container.querySelector('[aria-busy="true"]')).toBeNull();
-      const continueButton = screen.getByRole("button", { name: "Continue" });
-      expect(continueButton).toBeDisabled();
-      await user.click(continueButton);
+      expect(
+        screen.queryByRole("button", { name: "Continue" }),
+      ).not.toBeInTheDocument();
+      expect(screen.getAllByRole("heading")).toHaveLength(1);
       if (code === "workspace_busy") {
         expect(
           screen.getByText("PID 4082485 · HTTP port 8005"),
@@ -258,7 +263,9 @@ describe("plugin startup prerequisites", () => {
           `${description} Open daemon diagnostics or check your IDE logs for details.`,
         ),
       ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: "Continue" }),
+      ).not.toBeInTheDocument();
       await user.click(
         screen.getByRole("button", { name: "Open daemon diagnostics" }),
       );
@@ -289,9 +296,11 @@ describe("plugin startup prerequisites", () => {
     expect(
       screen.getByRole("heading", { name: "Connection Problem" }),
     ).toBeInTheDocument();
+    expect(screen.getAllByRole("heading")).toHaveLength(1);
+    expect(screen.getAllByText(/not reachable/i)).toHaveLength(1);
     expect(
-      screen.getAllByText("Backend server unreachable").length,
-    ).toBeGreaterThan(0);
+      screen.queryByRole("button", { name: "Continue" }),
+    ).not.toBeInTheDocument();
   });
 
   it("supports old hosts omitting the additive fields and blocks cached readiness on an issue", async () => {
@@ -315,7 +324,9 @@ describe("plugin startup prerequisites", () => {
         name: "Another Refact engine is using this folder",
       }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Continue" }),
+    ).not.toBeInTheDocument();
     act(() => {
       store.dispatch(
         updateConfig({

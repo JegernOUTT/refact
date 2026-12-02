@@ -25,6 +25,8 @@ const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Deserialize)]
 struct ShutdownRequest {
     reason: String,
+    #[serde(default)]
+    only_if_older_than: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,9 +309,18 @@ async fn wait_for_shutdown(state: Arc<DaemonState>) {
 async fn shutdown(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     Json(request): Json<ShutdownRequest>,
-) -> Json<serde_json::Value> {
+) -> Response {
+    if let Some(requester) = request.only_if_older_than.as_deref() {
+        if !super::client::version_is_older(crate::version::VERSION, requester) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "daemon is not older than the requester", "version": crate::version::VERSION})),
+            )
+                .into_response();
+        }
+    }
     state.request_shutdown(request.reason);
-    Json(json!({"success": true}))
+    Json(json!({"success": true})).into_response()
 }
 
 async fn restart(State((state, _)): State<(Arc<DaemonState>, u16)>) -> Response {

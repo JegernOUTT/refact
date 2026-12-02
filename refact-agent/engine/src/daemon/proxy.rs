@@ -952,13 +952,13 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body>
         .unwrap()
 }
 
-struct ProxyStreamGuard {
+pub(super) struct ProxyStreamGuard {
     state: Arc<DaemonState>,
     project_id: String,
 }
 
 impl ProxyStreamGuard {
-    fn new(state: Arc<DaemonState>, project_id: String) -> Self {
+    pub(super) fn new(state: Arc<DaemonState>, project_id: String) -> Self {
         Self {
             state,
             project_id,

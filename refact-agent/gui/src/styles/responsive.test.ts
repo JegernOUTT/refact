@@ -14,13 +14,14 @@ describe("mobile viewport contract", () => {
     expect(appCss).toContain("height: 100dvh;");
   });
 
-  it("lets the startup splash fit inside the safe-area padded app shell", () => {
-    const splashCss = readProjectFile(
-      "src/features/Splash/SplashScreen.module.css",
+  it("lets the startup screen fit inside the safe-area padded app shell", () => {
+    const startupCss = readProjectFile(
+      "src/features/Splash/StartupScreen.module.css",
     );
 
-    expect(splashCss).toContain("min-height: 0;");
-    expect(splashCss).not.toContain("min-height: 100dvh;");
+    expect(startupCss).toContain("min-height: 0;");
+    expect(startupCss).not.toContain("min-height: 100dvh;");
+    expect(startupCss).not.toContain("min-height: 100%;");
   });
 
   it("keeps safe-area insets available to the app root", () => {

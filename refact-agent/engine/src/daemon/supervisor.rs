@@ -1068,6 +1068,20 @@ impl Supervisor {
         f().await
     }
 
+    pub(crate) async fn with_existing_project_op_lock<F, Fut, T>(&self, project_id: &str, f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        match self.get_slot(project_id).await {
+            Some(slot) => {
+                let _guard = slot.op_lock.lock().await;
+                f().await
+            }
+            None => f().await,
+        }
+    }
+
     async fn wants_alive(&self, project_id: &str) -> bool {
         if self.automation_suspended.lock().contains(project_id) {
             return false;

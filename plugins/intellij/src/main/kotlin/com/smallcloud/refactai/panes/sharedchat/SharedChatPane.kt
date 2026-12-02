@@ -1097,6 +1097,10 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
         postMessage(action)
     }
 
+    fun openDaemonDiagnostics() {
+        browser.openDaemonDiagnostics()
+    }
+
     private suspend fun handleEvent(event: Events.FromChat) {
 //        logger.warn("${event.toString()} ${event.payload.toString()}")
         when (event) {
@@ -1162,10 +1166,9 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
     }
 
     private val browserLazy = lazy {
-        val webView = ChatWebView(this.editor) { event ->
+        val webView = ChatWebView(this.editor, daemonGuiUrlOrNull()) { event ->
             paneScope.launch { handleEvent(event) }
         }
-        daemonGuiUrlOrNull()?.let { webView.loadDaemonGuiUrl(it) }
         webView
     }
     private val browser by browserLazy

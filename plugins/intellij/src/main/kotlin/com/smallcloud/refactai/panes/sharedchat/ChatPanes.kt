@@ -21,6 +21,7 @@ class ChatPanes(val project: Project) : Disposable {
         it.layout = BorderLayout()
     }
     private val isRecreating = AtomicBoolean(false)
+    private var pendingDaemonDiagnostics = false
 
     private fun setupPanes() {
         invokeLater {
@@ -34,6 +35,10 @@ class ChatPanes(val project: Project) : Disposable {
                 // Set up mode switch callback for dynamic crash recovery
                 pane?.chatWebView?.setModeSwitchCallback {
                     recreateWithOsrMode()
+                }
+                if (pendingDaemonDiagnostics) {
+                    pendingDaemonDiagnostics = false
+                    pane?.openDaemonDiagnostics()
                 }
 
                 holder.revalidate()
@@ -141,6 +146,11 @@ class ChatPanes(val project: Project) : Disposable {
 
     fun switchToThread(chatId: String) {
         pane?.switchToThread(chatId)
+    }
+
+    fun openDaemonDiagnostics() {
+        val current = pane
+        if (current == null) pendingDaemonDiagnostics = true else current.openDaemonDiagnostics()
     }
 
     override fun dispose() {

@@ -8,17 +8,14 @@ import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.EditorFactoryEvent
 import com.intellij.openapi.editor.event.EditorFactoryListener
-import com.intellij.openapi.keymap.KeymapUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
 import com.smallcloud.refactai.PluginState
 import com.smallcloud.refactai.RefactAIBundle
 import com.smallcloud.refactai.Resources
-import com.smallcloud.refactai.Resources.refactAIAdvancedSettingsID
 import com.smallcloud.refactai.Resources.refactAIRootSettingsID
 import com.smallcloud.refactai.panes.RefactAIToolboxPaneFactory
 import com.smallcloud.refactai.utils.getLastUsedProject
@@ -68,52 +65,6 @@ fun startup() {
         }
 
     }, PluginState.instance)
-}
-
-fun emitRegular(project: Project, editor: Editor) {
-    removeLastRegularNotification()
-    val notification =
-        NotificationGroupManager.getInstance().getNotificationGroup("Refact AI Notification Group").createNotification(
-            Resources.titleStr, NotificationType.INFORMATION
-        )
-    notification.icon = Resources.Icons.LOGO_RED_16x16
-
-    notification.addAction(NotificationAction.createSimple(RefactAIBundle.message("notifications.settingsAndPrivacy")) {
-        notification.expire()
-        showSettingsDialog(project, refactAIRootSettingsID)
-    })
-
-    val chat = ToolWindowManager.getInstance(project).getToolWindow("Refact")
-    if (chat != null) {
-        val chatShortcut = KeymapUtil.getShortcutText("ActivateRefactChatToolWindow")
-        notification.addAction(NotificationAction.createSimple("Chat ($chatShortcut)") {
-            chat.activate {
-                RefactAIToolboxPaneFactory.chat?.requestFocus()
-            }
-            notification.expire()
-        })
-    }
-
-
-    notification.notify(project)
-    lastRegularNotification = notification
-}
-
-fun emitWarning(project: Project, msg: String) {
-    removeLastRegularNotification()
-    val notification =
-        NotificationGroupManager.getInstance().getNotificationGroup("Refact AI Notification Group").createNotification(
-            Resources.titleStr, msg, NotificationType.INFORMATION
-        )
-    notification.icon = Resources.Icons.LOGO_RED_16x16
-
-    notification.addAction(NotificationAction.createSimple(RefactAIBundle.message("notifications.settingsAndPrivacy")) {
-        notification.expire()
-        showSettingsDialog(project, refactAIAdvancedSettingsID)
-    })
-
-    notification.notify(project)
-    lastRegularNotification = notification
 }
 
 fun emitInfo(msg: String, needToDeleteLast: Boolean = true) {

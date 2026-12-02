@@ -1,4 +1,6 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
+import classNames from "classnames";
+import { ChevronDown } from "lucide-react";
 import { Button } from "../../components/ui";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectHost, selectRuntimeVersions } from "../Config/configSlice";
@@ -46,8 +48,10 @@ function Observation({ value }: { value?: RuntimeVersionObservation | null }) {
 
 export function RuntimeVersionsSummary({
   daemonOverride,
+  align = "start",
 }: {
   daemonOverride?: RuntimeVersionObservation | null;
+  align?: "start" | "center";
 }) {
   const versions = useAppSelector(selectRuntimeVersions);
   const host = useAppSelector(selectHost);
@@ -69,9 +73,16 @@ export function RuntimeVersionsSummary({
     ["Project engine", versions?.worker],
   ] as const;
   return (
-    <Collapsible.Root className={styles.root}>
+    <Collapsible.Root
+      className={classNames(styles.root, align === "center" && styles.centered)}
+    >
       <Collapsible.Trigger asChild>
-        <Button variant="plain" size="sm">
+        <Button
+          variant="plain"
+          size="sm"
+          rightIcon={ChevronDown}
+          className={styles.trigger}
+        >
           Component versions
         </Button>
       </Collapsible.Trigger>

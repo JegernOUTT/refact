@@ -1,6 +1,12 @@
 package com.smallcloud.refactai.status_bar
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.DataManager
+import com.intellij.ide.actions.ShowSettingsUtilImpl
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
@@ -8,20 +14,24 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.CustomStatusBarWidget
 import com.intellij.openapi.wm.StatusBarWidget.WidgetPresentation
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.openapi.wm.WindowManager
 import com.intellij.openapi.wm.impl.status.EditorBasedWidget
 import com.intellij.ui.AnimatedIcon
-import com.intellij.ui.JBColor
+import com.intellij.ui.awt.RelativePoint
 import com.intellij.util.Consumer
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.intellij.util.ui.JBUI
 import com.smallcloud.refactai.ExtraInfoChangedNotifier
 import com.smallcloud.refactai.RefactAIBundle
 import com.smallcloud.refactai.Resources.Icons.LOGO_RED_16x16
+import com.smallcloud.refactai.Resources.refactAIAdvancedSettingsID
+import com.smallcloud.refactai.Resources.refactAIRootSettingsID
 import com.smallcloud.refactai.Resources.titleStr
 import com.smallcloud.refactai.io.ConnectionChangedNotifier
 import com.smallcloud.refactai.io.ConnectionStatus
@@ -31,10 +41,8 @@ import com.smallcloud.refactai.lsp.IndexingClientState
 import com.smallcloud.refactai.lsp.IndexingRefreshResult
 import com.smallcloud.refactai.lsp.LSPProcessHolder
 import com.smallcloud.refactai.lsp.LSPProcessHolderChangedNotifier
-import com.smallcloud.refactai.notifications.emitRegular
-import com.smallcloud.refactai.notifications.emitWarning
-import java.awt.BorderLayout
-import java.awt.Color
+import com.smallcloud.refactai.panes.RefactAIToolboxPaneFactory
+import java.awt.Point
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.net.URI
@@ -42,9 +50,7 @@ import java.util.*
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Icon
-import javax.swing.JButton
 import javax.swing.JComponent
-import javax.swing.JPanel
 import com.smallcloud.refactai.io.InferenceGlobalContext.Companion.instance as InferenceGlobalContext
 
 data class StatusBarState(
@@ -84,7 +90,6 @@ internal fun indexingTooltip(status: IndexingClientState?): String {
 }
 
 class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomStatusBarWidget, WidgetPresentation {
-    private var container: JComponent? = null
     private var component: StatusBarComponent? = null
     private var logger: Logger = Logger.getInstance(javaClass)
     private val spinIcon = AnimatedIcon.Default.INSTANCE
@@ -194,31 +199,73 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
 
     // Compatability implementation. DO NOT ADD @Override.
     override fun getComponent(): JComponent {
-        container?.let { return it }
+        component?.let { return it }
         val newComponent = StatusBarComponent()
         newComponent.icon = getIcon()
         newComponent.text = getText()
         newComponent.toolTipText = titleStr
-        newComponent.bottomLineColor = getBackgroundColor()
         newComponent.addMouseListener(
             object : MouseAdapter() {
-                override fun mousePressed(e: MouseEvent) {
+                override fun mouseClicked(e: MouseEvent) {
                     Objects.requireNonNull(getClickConsumer())?.consume(e)
                 }
             })
         this.component = newComponent
-        val refreshButton = JButton(AllIcons.Actions.Refresh).apply {
-            accessibleContext.accessibleName = RefactAIBundle.message("statusBar.refreshIndexing")
-            toolTipText = RefactAIBundle.message("statusBar.refreshIndexingTooltip")
-            margin = JBUI.emptyInsets()
-            addActionListener { refreshIndexingStatus() }
+        return newComponent
+    }
+
+    private fun statusBarActions(): DefaultActionGroup {
+        val group = DefaultActionGroup()
+        if (statusbarStateRef.get().codegraphLimitHit) {
+            group.add(statusBarAction(RefactAIBundle.message("statusBar.actionCodegraphLimit"), AllIcons.General.Warning) {
+                showSettings(refactAIAdvancedSettingsID)
+            })
+            group.addSeparator()
         }
-        return JPanel(BorderLayout()).apply {
-            isOpaque = false
-            add(newComponent, BorderLayout.CENTER)
-            add(refreshButton, BorderLayout.LINE_END)
-            container = this
+        group.add(statusBarAction(RefactAIBundle.message("statusBar.actionOpenChat"), LOGO_RED_16x16) {
+            openRefactToolWindow()
+        })
+        group.add(statusBarAction(RefactAIBundle.message("statusBar.refreshIndexing"), AllIcons.Actions.Refresh) {
+            refreshIndexingStatus()
+        })
+        group.add(statusBarAction(RefactAIBundle.message("statusBar.actionDiagnostics"), AllIcons.General.ShowInfos) {
+            openRefactToolWindow { RefactAIToolboxPaneFactory.chatForProject(project)?.openDaemonDiagnostics() }
+        })
+        group.addSeparator()
+        group.add(statusBarAction(RefactAIBundle.message("statusBar.actionSettings"), AllIcons.General.Settings) {
+            showSettings(refactAIRootSettingsID)
+        })
+        return group
+    }
+
+    private fun statusBarAction(text: String, icon: Icon?, perform: () -> Unit): AnAction =
+        object : DumbAwareAction(text, null, icon) {
+            override fun getActionUpdateThread() = ActionUpdateThread.BGT
+            override fun actionPerformed(e: AnActionEvent) = perform()
         }
+
+    private fun showActionsPopup(e: MouseEvent) {
+        val source = e.component ?: return
+        val popup = JBPopupFactory.getInstance().createActionGroupPopup(
+            titleStr,
+            statusBarActions(),
+            DataManager.getInstance().getDataContext(source),
+            JBPopupFactory.ActionSelectionAid.SPEEDSEARCH,
+            false,
+        )
+        val size = popup.content.preferredSize
+        popup.show(RelativePoint(source, Point(0, -size.height)))
+    }
+
+    private fun openRefactToolWindow(then: (() -> Unit)? = null) {
+        val toolWindow = ToolWindowManager.getInstance(project).getToolWindow("Refact") ?: return
+        toolWindow.activate({ then?.invoke() }, true)
+    }
+
+    private fun showSettings(settingsId: String) {
+        ApplicationManager.getApplication().invokeLater({
+            if (!project.isDisposed) ShowSettingsUtilImpl.showSettingsDialog(project, settingsId, null)
+        }, ModalityState.defaultModalityState())
     }
 
     private fun refreshIndexingStatus() {
@@ -232,26 +279,25 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
         cancelRefresh.set(null)
         if (disposed || project.isDisposed) return
         val message = when (result) {
-            IndexingRefreshResult.CHECKED -> RefactAIBundle.message("statusBar.refreshIndexingChecked")
+            IndexingRefreshResult.CHECKED -> return
             IndexingRefreshResult.UNAVAILABLE -> RefactAIBundle.message("statusBar.refreshIndexingUnavailable")
             IndexingRefreshResult.FAILED -> RefactAIBundle.message("statusBar.refreshIndexingFailed")
         }
-        val type = if (result == IndexingRefreshResult.CHECKED) NotificationType.INFORMATION else NotificationType.WARNING
         NotificationGroupManager.getInstance().getNotificationGroup("Refact AI Notification Group")
-            .createNotification(titleStr, message, type).notify(project)
+            .createNotification(titleStr, message, NotificationType.WARNING).notify(project)
     }
 
     private fun getIcon(): Icon {
         val state = statusbarStateRef.get()
-        if (state.codegraphLimitHit) {
-            return AllIcons.Debugger.ThreadStates.Socket
+        if (state.codegraphLimitHit || state.codegraphWarning.isNotEmpty()) {
+            return AllIcons.General.Warning
         }
 
         if (state.indexing?.state == "indexing") return spinIcon
 
         return when (InferenceGlobalContext.status) {
             ConnectionStatus.DISCONNECTED -> AllIcons.Debugger.ThreadStates.Socket
-            ConnectionStatus.ERROR -> AllIcons.Debugger.ThreadStates.Socket
+            ConnectionStatus.ERROR -> AllIcons.General.Warning
             ConnectionStatus.CONNECTED -> LOGO_RED_16x16
             ConnectionStatus.PENDING -> spinIcon
         }
@@ -293,27 +339,8 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
 
     override fun getClickConsumer(): Consumer<MouseEvent> {
         return Consumer { e: MouseEvent ->
-            if (!e.isPopupTrigger && MouseEvent.BUTTON1 == e.button) {
-                val state = statusbarStateRef.get()
-                if (state.codegraphLimitHit) {
-                    emitWarning(project, RefactAIBundle.message("statusBar.notificationIndexLimitMsg"))
-                    return@Consumer
-                }
-                getEditor()?.let { emitRegular(project, it) }
-            }
+            if (!e.isPopupTrigger && MouseEvent.BUTTON1 == e.button) showActionsPopup(e)
         }
-    }
-
-    fun getBackgroundColor(): Color {
-        val state = statusbarStateRef.get()
-        if (state.codegraphWarning.isNotEmpty()
-            || state.codegraphLimitHit
-            || InferenceGlobalContext.status == ConnectionStatus.ERROR
-        ) {
-            return JBColor.YELLOW
-        }
-
-        return JBColor.background()
     }
 
     private fun getText(): String {
@@ -336,7 +363,6 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                 val icon = getIcon()
                 val tooltip = getTooltipText()
                 val text = getText()
-                val bgColor = getBackgroundColor()
                 ApplicationManager.getApplication()
                     .invokeLater(
                         {
@@ -347,7 +373,6 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                             comp.icon = icon
                             comp.text = text
                             comp.toolTipText = newMsg ?: tooltip
-                            comp.bottomLineColor = bgColor
                             myStatusBar?.updateWidget(ID())
                         },
                         ModalityState.any()

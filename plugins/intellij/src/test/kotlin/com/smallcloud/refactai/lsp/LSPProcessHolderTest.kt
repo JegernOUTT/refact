@@ -1753,14 +1753,11 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             }
             assertTrue(holder.ensureStartedBlockingEntered.await(2, TimeUnit.SECONDS))
 
-            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+            assertEquals(LSPBackendConnectionStatus.CONNECTING, holder.backendConnectionStatus())
             assertFalse(holder.isWorking)
             assertNull(holder.baseUrlOrNull())
             assertEquals(1, fake.detachProjectCalls.get())
-            assertEquals(
-                LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK),
-                holder.connectionIssue(),
-            )
+            assertNull("a routine worker restart is not reported as a startup failure", holder.connectionIssue())
 
             holder.bus.openError = null
             holder.releaseEnsureStartedBlocking.countDown()
@@ -1807,6 +1804,75 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(2, fake.openProjectCalls.get())
             assertEquals(1, fake.detachProjectCalls.get())
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testARoutineWorkerRestartStaysConnectingWhileTheDaemonBringsItBack() {
+        val publisher = RecordingStatusPublisher()
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath, publisher), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("routine-restart") }
+            val stream = holder.bus.streams.single()
+            val connection = holder.helloFromWorker(stream)
+            publisher.statuses.clear()
+            fake.openProjectError = DaemonHttpStatusException(502, "{\"error\":\"worker stopped\"}", URI("http://127.0.0.1"), "POST")
+            stream.push(frame(key("worker.health"), "snapshot", "0", holder.bus.revisionOf(connection), json("""{"state":"offline","instance_id":null}""")))
+            waitForLifecycle(holder)
+            repeat(2) {
+                holder.advanceClock(60_000)
+                holder.fireStartupRetryForTest()
+                waitForLifecycle(holder)
+            }
+            assertEquals(3, fake.openProjectCalls.get() - 1)
+            assertEquals(LSPBackendConnectionStatus.CONNECTING, holder.backendConnectionStatus())
+            assertNull(holder.connectionIssue())
+
+            fake.openProjectError = null
+            holder.advanceClock(60_000)
+            holder.fireStartupRetryForTest()
+            waitForLifecycle(holder)
+            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            assertFalse("a routine restart never reports that the engine could not start", publisher.statuses.contains(LSPBackendConnectionStatus.FAILED))
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testAWorkerThatDoesNotComeBackIsReportedAfterItsQuietRetries() {
+        val publisher = RecordingStatusPublisher()
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath, publisher), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("lasting-failure") }
+            val stream = holder.bus.streams.single()
+            val connection = holder.helloFromWorker(stream)
+            publisher.statuses.clear()
+            fake.openProjectError = DaemonHttpStatusException(502, "{\"error\":\"worker stopped\"}", URI("http://127.0.0.1"), "POST")
+            stream.push(frame(key("worker.health"), "snapshot", "0", holder.bus.revisionOf(connection), json("""{"state":"offline","instance_id":null}""")))
+            waitForLifecycle(holder)
+            repeat(4) {
+                assertFalse(publisher.statuses.contains(LSPBackendConnectionStatus.FAILED))
+                holder.advanceClock(60_000)
+                holder.fireStartupRetryForTest()
+                waitForLifecycle(holder)
+            }
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+            assertEquals(
+                LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.PROJECT_OPEN),
+                holder.connectionIssue(),
+            )
+
+            fake.openProjectError = RuntimeException("not an HTTP status")
+            holder.settingsChanged("explicit-retry")
+            waitForLifecycle(holder)
+            assertEquals("outside a recovery episode a failure is reported at once", LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
         } finally {
             holder.dispose()
         }

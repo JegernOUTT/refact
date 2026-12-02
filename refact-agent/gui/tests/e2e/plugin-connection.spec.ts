@@ -19,7 +19,7 @@ const startupCases = [
     title: "Another Refact engine is using this folder",
   },
   { issue: "connecting", title: "Connecting to Refact" },
-  { issue: "installing", title: "Refact" },
+  { issue: "installing", title: "Setting up Refact" },
 ] as const;
 
 for (const host of ["vscode", "jetbrains"]) {
@@ -78,13 +78,11 @@ for (const host of ["vscode", "jetbrains"]) {
             page.getByRole("heading", { name: startup.title, exact: true }),
           ).toBeVisible();
           await expect(
-            page.getByText("Backend server unreachable", { exact: true }),
+            page.getByRole("heading", { name: "Connection Problem" }),
           ).toHaveCount(0);
-          if (!transient) {
-            await expect(
-              page.getByRole("button", { name: "Continue", exact: true }),
-            ).toBeDisabled();
-          }
+          await expect(
+            page.getByRole("button", { name: "Continue", exact: true }),
+          ).toHaveCount(0);
           await page
             .getByRole("button", { name: "Component versions", exact: true })
             .click();
@@ -172,11 +170,9 @@ for (const host of ["vscode", "jetbrains"]) {
           await expect(
             page.getByRole("heading", { name: startup.title, exact: true }),
           ).toBeVisible();
-          if (!transient) {
-            await expect(
-              page.getByRole("button", { name: "Continue", exact: true }),
-            ).toBeDisabled();
-          }
+          await expect(
+            page.getByRole("button", { name: "Continue", exact: true }),
+          ).toHaveCount(0);
           await page.waitForLoadState("networkidle");
           await Promise.all(credentialInspections);
           expect(mutations).toEqual([]);

@@ -1218,6 +1218,40 @@ class RefactDaemonClientTest {
     }
 
     @Test
+    fun startupAdoptsADifferentCompatibleDaemonWhenTheChildDefersWithExitZero() {
+        withIsolatedDaemon { root, server ->
+            val signals = ManualDaemonSignals()
+            val launched = LinkedBlockingQueue<String>()
+            val child = FakeDaemonProcess()
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                repeat(2) { server.enqueue(MockResponse.Builder().code(503).build()) }
+                val client = HttpRefactDaemonClient(
+                    portProvider = { server.port }, pluginVersionProvider = { "8.1.0" }, signals = signals,
+                    spawnPortProvider = { null },
+                    launchProcess = { _, nonce -> child.also { launched.add(nonce) } },
+                )
+                val pending = executor.submit(Callable { client.ensureDaemon(root.resolve("fake-refact").toString()) })
+                val ownNonce = requireNotNull(launched.poll(3, TimeUnit.SECONDS))
+                repeat(2) {
+                    assertEquals("/daemon/v1/event-bus", requireNotNull(server.takeRequest(3, TimeUnit.SECONDS)).path)
+                }
+                assertFalse(pending.isDone)
+                val winnerNonce = "concurrent-winner"
+                assertFalse(ownNonce == winnerNonce)
+                writeDaemonJson(root, server.port, "winner-token", nonce = winnerNonce)
+                server.enqueueDaemonBus("8.1.0", helloNonce = winnerNonce)
+                child.finish(0)
+                assertEquals(winnerNonce, pending.get(3, TimeUnit.SECONDS).launchNonce)
+                server.assertDaemonBus("winner-token")
+                assertNull("the winning daemon is adopted before any fallback spawn", launched.poll())
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
     fun awaitDaemonEventChecksOnlyAfterAFileSignalOrProcessExit() {
         val signals = ManualDaemonSignals()
         val checks = LinkedBlockingQueue<Int>()

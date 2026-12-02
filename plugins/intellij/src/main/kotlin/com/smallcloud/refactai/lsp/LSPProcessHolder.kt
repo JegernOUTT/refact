@@ -106,6 +106,7 @@ private const val STARTUP_RETRY_MAX_MS = 30_000L
 private const val WORKSPACE_BUSY_RETRY_BASE_MS = 5_000L
 private const val WORKSPACE_BUSY_RETRY_MAX_MS = 60_000L
 private const val CUSTOMIZATION_WAIT_MS = 10_000L
+private const val RECOVERY_QUIET_ATTEMPTS = 4
 
 enum class IndexingRefreshResult { CHECKED, UNAVAILABLE, FAILED }
 
@@ -153,6 +154,8 @@ open class LSPProcessHolder(val project: Project) : Disposable {
     private val lifecycleRestartRequested = AtomicBoolean(false)
     private val lifecycleRecovery = AtomicReference<Pair<Long, DaemonProject?>?>(null)
     private val recoveryAttempted = AtomicBoolean(false)
+    @Volatile
+    private var quietRecoveryAttempts = 0
     private val lifecycleReason = AtomicReference("initial")
     private val processStartLock = Any()
     @Volatile
@@ -308,7 +311,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         return true
     }
 
-    private fun recordStartupFailure(issue: LSPConnectionIssue) {
+    private fun recordStartupFailure(issue: LSPConnectionIssue, cause: Throwable? = null) {
         val busy = issue.code == LSPConnectionIssueCode.WORKSPACE_BUSY
         val base = if (busy) WORKSPACE_BUSY_RETRY_BASE_MS else STARTUP_RETRY_BASE_MS
         val cap = if (busy) WORKSPACE_BUSY_RETRY_MAX_MS else STARTUP_RETRY_MAX_MS
@@ -317,12 +320,20 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         val retryAfterMs = clockMs() + delayMs
         startupRetryAfterMs = retryAfterMs
         scheduleStartupRetry(delayMs)
+        if (quietRecoveryAttempts > 0 && issue.code == LSPConnectionIssueCode.ENGINE_START_FAILED && isRecoverableHttpStatus(cause)) {
+            quietRecoveryAttempts -= 1
+            logger.info("Worker is restarting; retrying the attach in ${delayMs}ms")
+            setBackendConnectionStatus(LSPBackendConnectionStatus.CONNECTING)
+            return
+        }
+        quietRecoveryAttempts = 0
         publishFailed(issue)
     }
 
     private fun clearStartupRetryHold() {
         startupRetryAfterMs = null
         startupFailureCount = 0
+        quietRecoveryAttempts = 0
     }
 
     private fun startupFailureIssue(error: Exception, stage: LSPStartupStage): LSPConnectionIssue {
@@ -739,7 +750,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
                 return
             }
             clearAttachedProjectState(preserveConfig = true, detach = true)
-            recordStartupFailure(startupFailureIssue(e, stage))
+            recordStartupFailure(startupFailureIssue(e, stage), e)
         } finally {
             startupInProgress = false
         }
@@ -928,7 +939,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
                 return false
             }
             clearAttachedProjectState(preserveConfig = true, detach = true)
-            recordStartupFailure(startupFailureIssue(e, stage))
+            recordStartupFailure(startupFailureIssue(e, stage), e)
             false
         }
     }
@@ -1003,7 +1014,8 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         if (!versionOwnerIsCurrent(generation, attachment)) return
         logger.warn("Attached worker is unhealthy; restarting")
         clearAttachedProjectState(preserveConfig = true, detach = true)
-        publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK))
+        quietRecoveryAttempts = RECOVERY_QUIET_ATTEMPTS
+        setBackendConnectionStatus(LSPBackendConnectionStatus.CONNECTING)
         lifecycleReason.set("event-bus-worker-unhealthy")
         lifecycleStartRequested.set(true)
     }

@@ -107,6 +107,7 @@ async fn stream(
             return error(ErrorCode::NotFound);
         }
     }
+    let live_project = access.route_project.clone();
     let mut connection = match state.event_bus.hub.open(
         access.principal,
         state.event_bus.identity(access.route_project),
@@ -114,7 +115,20 @@ async fn stream(
         Ok(connection) => connection,
         Err(code) => return error(code),
     };
+    let live_stream = match live_project {
+        Some(project) => {
+            state
+                .supervisor
+                .with_existing_project_op_lock(&project, || {
+                    state.increment_live_proxy_stream(&project)
+                })
+                .await;
+            Some(super::proxy::ProxyStreamGuard::new(state.clone(), project))
+        }
+        None => None,
+    };
     let records = async_stream::stream! {
+        let _live_stream = live_stream;
         loop {
             let record = tokio::select! {
                 _ = shutdown.recv() => {
@@ -1946,7 +1960,66 @@ mod tests {
             assert_eq!(result.status(), StatusCode::UNAUTHORIZED);
         }
         assert!(state.supervisor.worker_infos().await.is_empty());
-        assert!(state.proxy_activity.read().is_empty());
+        let activity = state.proxy_activity.read().clone();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(
+            activity
+                .get(&project)
+                .map(|activity| activity.live_proxy_streams),
+            Some(1)
+        );
+        drop(response);
+        assert_eq!(
+            state
+                .proxy_activity
+                .read()
+                .get(&project)
+                .map(|activity| activity.live_proxy_streams),
+            Some(0)
+        );
+        assert!(state.supervisor.worker_infos().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_feed_keeps_its_worker_live_until_the_client_leaves() {
+        use hyper::body::HttpBody;
+        let (_dir, state, project) = fixture().await;
+        let router = super::super::server::make_router(state.clone(), 8488);
+        let cookie = format!(
+            "{}={}",
+            super::super::auth::DAEMON_AUTH_COOKIE,
+            super::super::auth::project_cookie_value(&project, "fixture-auth")
+        );
+        let activity = || {
+            state
+                .proxy_activity
+                .read()
+                .get(&project)
+                .map(|activity| (activity.live_proxy_streams, activity.last_proxy_activity_ms))
+                .unwrap_or_default()
+        };
+        assert_eq!(activity().0, 0);
+
+        let path = format!("/p/{project}/v1/event-bus");
+        let mut response = router
+            .clone()
+            .oneshot(remote(&path, "GET", Body::empty(), Some(&cookie), None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        timeout(Duration::from_secs(2), response.body_mut().data())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (live, opened_at) = activity();
+        assert_eq!(live, 1);
+        assert!(opened_at > 0);
+
+        drop(response);
+        let (live, closed_at) = activity();
+        assert_eq!(live, 0);
+        assert!(closed_at >= opened_at);
     }
 
     #[tokio::test]

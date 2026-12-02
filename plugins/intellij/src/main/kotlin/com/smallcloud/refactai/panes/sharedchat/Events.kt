@@ -65,7 +65,9 @@ class EventNames {
         @SerializedName("ide/switchToThread")
         SWITCH_TO_THREAD("ide/switchToThread"),
         @SerializedName("ide/logLines")
-        IDE_LOG_LINES("ide/logLines")
+        IDE_LOG_LINES("ide/logLines"),
+        @SerializedName("ide/openDaemonDiagnostics")
+        OPEN_DAEMON_DIAGNOSTICS("ide/openDaemonDiagnostics")
     }
 }
 
@@ -289,6 +291,8 @@ class Events {
     }
 
     object NewChat : ToChat<Unit>(EventNames.ToChat.NEW_CHAT, Unit)
+
+    object OpenDaemonDiagnostics : ToChat<Unit>(EventNames.ToChat.OPEN_DAEMON_DIAGNOSTICS, Unit)
 
     data class CodeLensCommandPayload(
         val value: String = "",

@@ -7,7 +7,7 @@ use std::time::Duration;
 use refact_runtime_api::event_bus::Identity;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::state::DaemonInfo;
@@ -192,26 +192,143 @@ pub async fn shutdown_for_upgrade_if_stale(my_version: &str) -> Result<Option<Da
     let Some(upgrade_reason) = daemon_upgrade_reason(&info, my_version) else {
         return Ok(None);
     };
-    match ping_daemon(&info).await {
-        DaemonPingStatus::Alive => {
-            eprintln!(
-                "{}",
-                daemon_takeover_warning(&info, my_version, upgrade_reason)
-            );
-            post_shutdown(&info, "upgrade").await?;
-            wait_until_dead(&info, STARTUP_TIMEOUT).await?;
-        }
-        DaemonPingStatus::NotRunning {
-            ..
-        } => {}
-        DaemonPingStatus::Error {
-            message,
-        } => {
-            return Err(format!("daemon reachable but unhealthy: {message}"));
+    if upgrade_reason == DaemonUpgradeReason::OlderVersion {
+        let path = crate::daemon::paths::daemon_json_path();
+        let Some(retired) = retire_older_daemon(&path, my_version).await? else {
+            return Ok(None);
+        };
+        eprintln!(
+            "{}",
+            daemon_takeover_warning(&retired, my_version, upgrade_reason)
+        );
+        wait_until_dead(&retired, STARTUP_TIMEOUT).await?;
+    } else {
+        match ping_daemon(&info).await {
+            DaemonPingStatus::Alive => {
+                eprintln!(
+                    "{}",
+                    daemon_takeover_warning(&info, my_version, upgrade_reason)
+                );
+                post_shutdown(&info, "upgrade").await?;
+                wait_until_dead(&info, STARTUP_TIMEOUT).await?;
+            }
+            DaemonPingStatus::NotRunning {
+                ..
+            } => {}
+            DaemonPingStatus::Error {
+                message,
+            } => {
+                return Err(format!("daemon reachable but unhealthy: {message}"));
+            }
         }
     }
-    let upgraded = ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), spawn_detached_daemon).await?;
+    let upgraded = ensure_daemon_running_with_starter(
+        Some(uuid::Uuid::new_v4().to_string()),
+        spawn_detached_daemon,
+    )
+    .await?;
     Ok(Some(upgraded))
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyDaemonStatus {
+    pid: u32,
+    version: String,
+}
+
+async fn bus_endpoint_absent(info: &DaemonInfo) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(CONTROL_CONNECT_TIMEOUT)
+        .timeout(CONTROL_TOTAL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    let url = format!(
+        "{}/daemon/v1/event-bus",
+        super::chat_client::daemon_base_url(info)
+    );
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "text/event-stream");
+    if let Some(token) = info.auth_token.as_deref() {
+        request = request.bearer_auth(token);
+    }
+    matches!(request.send().await, Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
+async fn legacy_daemon_matches(info: &DaemonInfo) -> bool {
+    get_json::<LegacyDaemonStatus>(info, "/daemon/v1/status")
+        .await
+        .is_ok_and(|status| status.pid == info.pid && status.version.trim() == info.version.trim())
+}
+
+async fn upgrade_target_status(info: &DaemonInfo) -> DaemonPingStatus {
+    let status = ping_daemon(info).await;
+    if matches!(status, DaemonPingStatus::Error { .. })
+        && info.launch_nonce.is_none()
+        && bus_endpoint_absent(info).await
+        && legacy_daemon_matches(info).await
+    {
+        return DaemonPingStatus::Alive;
+    }
+    status
+}
+
+async fn request_upgrade_shutdown(info: &DaemonInfo, my_version: &str) -> Result<bool, String> {
+    let response = send_control_request(
+        daemon_request(info, reqwest::Method::POST, "/daemon/v1/shutdown")
+            .json(&serde_json::json!({"reason": "upgrade", "only_if_older_than": my_version})),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    match response.status() {
+        status if status.is_success() => Ok(true),
+        reqwest::StatusCode::CONFLICT => Ok(false),
+        status => Err(format!(
+            "daemon shutdown failed with status {}",
+            status.as_u16()
+        )),
+    }
+}
+
+pub(crate) async fn retire_older_daemon(
+    daemon_json_path: &Path,
+    my_version: &str,
+) -> Result<Option<DaemonInfo>, String> {
+    let Some(info) = read_daemon_json_path(daemon_json_path)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    if !version_is_older(&info.version, my_version) {
+        return Ok(None);
+    }
+    match upgrade_target_status(&info).await {
+        DaemonPingStatus::Alive => Ok(request_upgrade_shutdown(&info, my_version)
+            .await?
+            .then_some(info)),
+        DaemonPingStatus::NotRunning {
+            ..
+        } => Ok(None),
+        DaemonPingStatus::Error {
+            message,
+        } => Err(format!("daemon reachable but unhealthy: {message}")),
+    }
+}
+
+pub(crate) async fn superseded_by_current_daemon(
+    daemon_json_path: &Path,
+    retired: &DaemonInfo,
+    my_version: &str,
+) -> bool {
+    matches!(
+        read_daemon_json_path(daemon_json_path).await,
+        Ok(Some(current)) if current.pid != retired.pid && !version_is_older(&current.version, my_version)
+    )
 }
 
 fn daemon_needs_upgrade(info: &DaemonInfo, my_version: &str) -> bool {
@@ -627,7 +744,7 @@ async fn post_shutdown(info: &DaemonInfo, reason: &str) -> Result<(), String> {
     })
 }
 
-fn version_is_older(current: &str, mine: &str) -> bool {
+pub(crate) fn version_is_older(current: &str, mine: &str) -> bool {
     compare_versions(current, mine) == Ordering::Less
 }
 

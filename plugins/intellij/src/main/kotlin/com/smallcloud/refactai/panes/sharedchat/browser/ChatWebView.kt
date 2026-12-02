@@ -122,6 +122,13 @@ private fun daemonGuiIdentity(canonicalUrl: String?): String? {
     return java.net.URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null).toString()
 }
 
+/** An aborted navigation to the pending daemon GUI is retried once per target until a daemon GUI page loads. */
+internal fun shouldRetryAbortedDaemonGui(pending: String?, failedUrl: String?, alreadyRetried: String?): Boolean {
+    if (pending == null || pending == alreadyRetried) return false
+    val failed = daemonGuiIdentity(daemonGuiDocumentUrl(failedUrl)) ?: return false
+    return failed == daemonGuiIdentity(pending)
+}
+
 internal fun daemonRelayNavigationUrl(canonicalUrl: String): String =
     canonicalUrl + (if ('?' in canonicalUrl) "&" else "?") + DAEMON_RELAY_HINT
 
@@ -130,14 +137,17 @@ internal fun daemonRelayBootstrapProject(
     documentUrl: String?,
     attachedProjectUrl: String?,
     request: String,
+    trusted: Boolean = false,
 ): String? {
     if (!isMain || request != "project") return null
     val docUrl = documentUrl?.substringBefore('#') ?: return null
     val document = canonicalizeDaemonGuiUrl(docUrl) ?: return null
-    val approved = canonicalizeDaemonGuiUrl(attachedProjectUrl)?.let(::URI) ?: return null
-    val uri = URI(document)
-    if (uri.scheme != approved.scheme || uri.rawAuthority != approved.rawAuthority || uri.rawPath != approved.rawPath) {
-        return null
+    if (!trusted) {
+        val approved = canonicalizeDaemonGuiUrl(attachedProjectUrl)?.let(::URI) ?: return null
+        val uri = URI(document)
+        if (uri.scheme != approved.scheme || uri.rawAuthority != approved.rawAuthority || uri.rawPath != approved.rawPath) {
+            return null
+        }
     }
     return daemonProjectDocumentPath.matchEntire(URI(docUrl).rawPath)?.groupValues?.get(1)
 }
@@ -162,9 +172,40 @@ internal fun hasTimedOutOutstandingPing(
     return pingInFlight && nowMs - lastPingSentAtMs > JCEF_UNRESPONSIVE_PONG_TIMEOUT_MS
 }
 
-internal class ChatBusPageBridge(private val open: ((String) -> Boolean) -> ViewRelay) {
+internal const val BUS_PAGE_OUTBOX_LIMIT_CHARS = 32L * 1024 * 1024
+internal const val BUS_PAGE_BATCH_LIMIT_CHARS = 2L * 1024 * 1024
+
+internal enum class BusQueryOutcome { ACKNOWLEDGED, PENDING, ANSWERED, REJECTED }
+
+internal fun completeBusQuery(outcome: BusQueryOutcome, success: (String) -> Unit, failure: (Int, String) -> Unit) {
+    when (outcome) {
+        BusQueryOutcome.ACKNOWLEDGED -> success("")
+        BusQueryOutcome.PENDING, BusQueryOutcome.ANSWERED -> Unit
+        BusQueryOutcome.REJECTED -> failure(1, "Unsupported event-bus document or query")
+    }
+}
+
+/** Scheme, authority and path of a page; same-document route, hash and query changes keep it. */
+internal fun busDocumentIdentity(url: String?): String? {
+    val uri = url?.let { runCatching { URI(it.trim()) }.getOrNull() } ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    val authority = uri.rawAuthority?.lowercase() ?: return null
+    return "$scheme://$authority${uri.rawPath.orEmpty()}"
+}
+
+internal class ChatBusPageBridge(
+    private val open: ((String) -> Boolean) -> ViewRelay,
+    private val outboxLimitChars: Long = BUS_PAGE_OUTBOX_LIMIT_CHARS,
+    private val batchLimitChars: Long = BUS_PAGE_BATCH_LIMIT_CHARS,
+) {
+    private class Waiter(val queryId: Long, val approved: () -> Boolean, val respond: (String) -> Unit)
+
     private var relay: ViewRelay? = null
-    private var delivery: Pair<Long, (String) -> Unit>? = null
+    private var waiter: Waiter? = null
+    private var listening = false
+    private var trustedDocument: String? = null
+    private val outbox = ArrayDeque<String>()
+    private var outboxChars = 0L
     @Volatile private var generation = 0L
     private var documentFrame: String? = null
     private var disposed = false
@@ -174,52 +215,131 @@ internal class ChatBusPageBridge(private val open: ((String) -> Boolean) -> View
         if (disposed) return null
         val page = ++generation
         documentFrame = frame
-        delivery = null
+        stopListening()
         relay?.dispose()
-        relay = open { message -> deliver(page, message) }
+        relay = openRelay(page)
         return page
     }
 
     fun currentGeneration(): Long = generation
 
+    /** Trusts a document the IDE chose itself; while detached it may only bootstrap and hear attachment notices. */
     @Synchronized
-    fun handleQuery(frame: String, queryId: Long, request: String, persistent: Boolean, send: (String) -> Unit): Boolean {
-        if (disposed || documentFrame != frame || request.length >= 64 * 1024) return false
-        val envelope = try { parseStrictJson(request) as? JsonObject } catch (_: BusProtocolException) { null } ?: return false
-        if (envelope.get("viewGeneration") != JsonPrimitive(generation.toString())) return false
-        if (persistent) {
-            if (delivery != null || envelope.get("type") != JsonPrimitive("listen")) return false
-            delivery = queryId to send
-            return true
+    fun trust(url: String?) {
+        if (disposed) return
+        busDocumentIdentity(url)?.let { trustedDocument = it }
+    }
+
+    @Synchronized
+    fun isTrusted(url: String?): Boolean = !disposed && busDocumentIdentity(url)?.let { it == trustedDocument } == true
+
+    @Synchronized
+    fun handleQuery(
+        frame: String,
+        queryId: Long,
+        request: String,
+        document: String?,
+        approved: () -> Boolean,
+        respond: (String) -> Unit,
+    ): BusQueryOutcome {
+        if (disposed || documentFrame != frame || request.length >= 64 * 1024) return BusQueryOutcome.REJECTED
+        val envelope = try { parseStrictJson(request) as? JsonObject } catch (_: BusProtocolException) { null }
+            ?: return BusQueryOutcome.REJECTED
+        if (envelope.get("viewGeneration") != JsonPrimitive(generation.toString())) return BusQueryOutcome.REJECTED
+        val approvedNow = approved()
+        if (envelope.get("type") == JsonPrimitive("listen")) {
+            if (waiter != null) return BusQueryOutcome.REJECTED
+            val identity = busDocumentIdentity(document)
+            if (!approvedNow && (identity == null || identity != trustedDocument)) return BusQueryOutcome.REJECTED
+            if (approvedNow) trustedDocument = identity
+            listening = true
+            val listener = Waiter(queryId, approved, respond)
+            if (outbox.isNotEmpty()) {
+                answer(listener)
+                return BusQueryOutcome.ANSWERED
+            }
+            waiter = listener
+            return BusQueryOutcome.PENDING
         }
-        return delivery != null && relay?.handleMessage(request) == true
+        if (!approvedNow || !listening) return BusQueryOutcome.REJECTED
+        return if (relay?.handleMessage(request) == true) BusQueryOutcome.ACKNOWLEDGED else BusQueryOutcome.REJECTED
     }
 
     @Synchronized
     fun cancelQuery(queryId: Long) {
-        if (delivery?.first != queryId) return
-        delivery = null
+        if (waiter?.queryId != queryId) return
+        stopListening()
         relay?.dispose()
-        relay = null
+        relay = if (disposed) null else openRelay(generation)
     }
 
     @Synchronized
     private fun deliver(page: Long, message: String): Boolean {
-        if (page != generation) return false
-        val send = delivery?.second ?: return false
-        send(message)
+        if (disposed || page != generation || !listening) return false
+        if (outboxChars + message.length > outboxLimitChars) {
+            outbox.clear()
+            outboxChars = 0
+            relay?.dispose()
+            relay = openRelay(page)
+            return false
+        }
+        outbox.addLast(message)
+        outboxChars += message.length
+        val pending = waiter ?: return true
+        waiter = null
+        answer(pending)
         return true
+    }
+
+    private fun answer(listener: Waiter) {
+        val batch = drain()
+        try {
+            val deliverable = if (listener.approved()) batch else batch.filter(::isBusAttachmentMessage)
+            listener.respond(busBatchJson(deliverable))
+        } catch (_: Exception) {
+            for (index in batch.indices.reversed()) outbox.addFirst(batch[index])
+            outboxChars += batch.sumOf { it.length.toLong() }
+        }
+    }
+
+    private fun openRelay(page: Long): ViewRelay = open { message -> deliver(page, message) }
+
+    private fun drain(): List<String> {
+        val batch = ArrayList<String>()
+        var bytes = 0L
+        while (outbox.isNotEmpty()) {
+            val next = outbox.first()
+            if (batch.isNotEmpty() && bytes + next.length > batchLimitChars) break
+            outbox.removeFirst()
+            bytes += next.length
+            batch.add(next)
+        }
+        outboxChars -= bytes
+        return batch
+    }
+
+    private fun stopListening() {
+        waiter = null
+        listening = false
+        outbox.clear()
+        outboxChars = 0
     }
 
     @Synchronized
     fun dispose() {
         disposed = true
         ++generation
-        delivery = null
+        stopListening()
+        trustedDocument = null
         relay?.dispose()
         relay = null
     }
 }
+
+internal fun busBatchJson(batch: List<String>): String = batch.joinToString(",", "[", "]")
+
+internal fun isBusAttachmentMessage(message: String): Boolean =
+    message.startsWith("{\"type\":\"$BUS_ATTACHMENT_MESSAGE\",")
 
 internal fun buildBusDocumentScript(generation: Long, query: String = BUS_DOCUMENT_QUERY) = """
     if (window === window.top && !window.refactIntellijEventBusV1) {
@@ -232,18 +352,41 @@ internal fun buildBusDocumentScript(generation: Long, query: String = BUS_DOCUME
             };
             let receiver;
             let listening = false;
+            let retryDelay = 0;
+            let retryTimer;
+            const retry = function() {
+                listening = false;
+                if (!receiver || retryTimer !== undefined) return;
+                retryDelay = Math.min(retryDelay ? retryDelay * 2 : 250, 5000);
+                retryTimer = setTimeout(function() { retryTimer = undefined; arm(); }, retryDelay);
+            };
+            const listen = function() {
+                call({request: request({type: 'listen'}), persistent: false,
+                    onSuccess: function(raw) {
+                        let batch = null;
+                        try { batch = JSON.parse(raw); } catch (_) {}
+                        if (!Array.isArray(batch)) { retry(); return; }
+                        retryDelay = 0;
+                        listen();
+                        for (let i = 0; i < batch.length; i++) {
+                            try { if (receiver) receiver(batch[i]); } catch (_) {}
+                        }
+                    },
+                    onFailure: function() { retry(); }});
+            };
+            const arm = function() {
+                if (listening || !receiver) return;
+                listening = true;
+                listen();
+            };
             window.refactIntellijEventBusV1 = Object.freeze({
                 subscribe: function(receive) {
                     receiver = receive;
-                    if (!listening) {
-                        listening = true;
-                        call({request: request({type: 'listen'}), persistent: true,
-                            onSuccess: function(raw) { if (receiver) receiver(JSON.parse(raw)); },
-                            onFailure: function() { listening = false; }});
-                    }
+                    arm();
                     return function() { if (receiver === receive) receiver = undefined; };
                 },
                 send: function(message) {
+                    arm();
                     call({request: request(message), persistent: false, onSuccess: function() {}, onFailure: function() {}});
                 }
             });
@@ -287,7 +430,11 @@ internal fun buildChatBridgeScript(injectMessage: (String) -> String, injectLink
     """.trimIndent()
 }
 
-class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromChat) -> Unit) : Disposable {
+class ChatWebView(
+    val editor: Editor,
+    initialDaemonGuiUrl: String? = null,
+    val messageHandler: (event: Events.FromChat) -> Unit,
+) : Disposable {
     private val logger = Logger.getInstance(ChatWebView::class.java)
 
     // 0=not loaded, 1=page loaded, 2=setup in progress, 3=React ready
@@ -302,7 +449,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
     private val lastPingSentAt = AtomicLong(System.currentTimeMillis())
     private val lastPongAt = AtomicLong(System.currentTimeMillis())
     private val pingInFlight = AtomicBoolean(false)
-    private val busBridge = ChatBusPageBridge { post -> LSPProcessHolder.getInstance(editor.project).openBusView(post) }
+    private val busBridge = ChatBusPageBridge(open = { post -> LSPProcessHolder.getInstance(editor.project).openBusView(post) })
     private lateinit var pingQuery: JBCefJSQuery
     private lateinit var readyQuery: JBCefJSQuery
 
@@ -436,6 +583,10 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
     private val syntheticResizeInFlight = AtomicBoolean(false)
     private val currentLoadedUrl = AtomicReference<String>(REFACT_BOOTSTRAP_URL)
     private val pendingDaemonGuiUrl = AtomicReference<String?>(null)
+    private val abortedDaemonGuiUrl = AtomicReference<String?>(null)
+    private val retriedDaemonGuiUrl = AtomicReference<String?>(null)
+    private val pendingDaemonDiagnostics = AtomicBoolean(false)
+    private val bootstrapDaemonDiagnostics = AtomicBoolean(false)
     private val daemonGuiMode = AtomicBoolean(false)
 
     private fun dispatchCefVisibilitySignals() {
@@ -574,7 +725,9 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
             setupLoadHandler()
             registerSchemeHandlerOnce()
             jbcefBrowser.createImmediately()
-            jbcefBrowser.loadURL(REFACT_BOOTSTRAP_URL)
+            val initialDaemonGui = canonicalizeDaemonGuiUrl(initialDaemonGuiUrl)?.takeIf { pendingDaemonGuiUrl.compareAndSet(null, it) }
+            initialDaemonGui?.let(busBridge::trust)
+            jbcefBrowser.loadURL(initialDaemonGui?.let(::daemonRelayNavigationUrl) ?: REFACT_BOOTSTRAP_URL)
 
             logger.info("ChatWebView initialization completed successfully")
 
@@ -655,8 +808,12 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                 val loadedUrl = url ?: return
                 currentLoadedUrl.set(loadedUrl)
                 daemonGuiMode.set(selectChatStartupMode(loadedUrl) == ChatStartupMode.DAEMON_GUI)
-                if (daemonGuiMode.get()) {
-                    pendingDaemonGuiUrl.set(null)
+                val pending = pendingDaemonGuiUrl.get()
+                if (daemonGuiMode.get() && pending != null &&
+                    daemonGuiIdentity(daemonGuiDocumentUrl(loadedUrl)) == daemonGuiIdentity(pending) &&
+                    pendingDaemonGuiUrl.compareAndSet(pending, null)
+                ) {
+                    retriedDaemonGuiUrl.set(null)
                 }
             }
 
@@ -957,6 +1114,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                         documentUrl = frame.url,
                         attachedProjectUrl = LSPProcessHolder.getInstance(editor.project).embeddedBrowserUrlOrNull()?.toString(),
                         request = request,
+                        trusted = busBridge.isTrusted(frame.url),
                     ) else null
                     if (projectId != null) callback?.success(projectId)
                     else callback?.failure(1, "Unsupported event-bus bootstrap document")
@@ -980,13 +1138,12 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                 persistent: Boolean, callback: CefQueryCallback?,
             ): Boolean {
                 val documentUrl = frame?.url
-                if (browser === cefBrowser && frame?.isMain == true && request != null && callback != null &&
-                    isBusDocumentApproved(documentUrl) && busBridge.handleQuery(frame.identifier, queryId, request, persistent, { reply ->
-                        if (isBusDocumentApproved(documentUrl) || reply.startsWith("{\"type\":\"$BUS_ATTACHMENT_MESSAGE\",")) callback.success(reply)
-                    })
-                ) {
-                    if (!persistent) callback.success("")
-                } else callback?.failure(1, "Unsupported event-bus document or query")
+                val outcome = if (browser === cefBrowser && frame?.isMain == true && request != null && callback != null && !persistent) {
+                    busBridge.handleQuery(frame.identifier, queryId, request, documentUrl, { isBusDocumentApproved(documentUrl) }) { batch ->
+                        callback.success(batch)
+                    }
+                } else BusQueryOutcome.REJECTED
+                completeBusQuery(outcome, { callback?.success(it) }) { code, message -> callback?.failure(code, message) }
                 return true
             }
 
@@ -1108,7 +1265,14 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
             }
 
             override fun onLoadEnd(browser: CefBrowser?, frame: CefFrame?, httpStatusCode: Int) {
-                if (browser === cefBrowser && frame?.isMain == true) injectBridgeEarly(frame, busBridge.currentGeneration())
+                if (browser === cefBrowser && frame?.isMain == true) {
+                    injectBridgeEarly(frame, busBridge.currentGeneration())
+                    val aborted = abortedDaemonGuiUrl.getAndSet(null)
+                    if (aborted != null && !disposing.get() && loadDaemonGuiUrl(aborted)) {
+                        logger.info("Retrying the daemon project GUI navigation that an earlier load aborted")
+                        return
+                    }
+                }
                 logger.info("Load end event - HTTP status: $httpStatusCode, state: ${initializationState.get()}")
                 if (!disposing.get() && initializationState.get() == 1) {
                     runStartupForCurrentMode()
@@ -1124,6 +1288,15 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
             ) {
                 if (errorCode == CefLoadHandler.ErrorCode.ERR_ABORTED) {
                     logger.debug("Load aborted (normal during navigation): $failedUrl")
+                    val pending = pendingDaemonGuiUrl.get()
+                    if (frame?.isMain == true && pending != null &&
+                        daemonGuiIdentity(daemonGuiDocumentUrl(failedUrl)) == daemonGuiIdentity(pending) &&
+                        pendingDaemonGuiUrl.compareAndSet(pending, null) &&
+                        shouldRetryAbortedDaemonGui(pending, failedUrl, retriedDaemonGuiUrl.get())
+                    ) {
+                        retriedDaemonGuiUrl.set(pending)
+                        abortedDaemonGuiUrl.set(pending)
+                    }
                     return
                 }
 
@@ -1134,10 +1307,18 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
                 logger.error("JCEF load error: code=$errorCode, text=$errorText, url=$failedUrl")
 
-                if (selectChatStartupMode(failedUrl) == ChatStartupMode.DAEMON_GUI) {
-                    pendingDaemonGuiUrl.set(null)
+                if (frame?.isMain == true && selectChatStartupMode(failedUrl) == ChatStartupMode.DAEMON_GUI) {
+                    val pending = pendingDaemonGuiUrl.get()
+                    if (pending != null && daemonGuiIdentity(daemonGuiDocumentUrl(failedUrl)) == daemonGuiIdentity(pending)) {
+                        pendingDaemonGuiUrl.compareAndSet(pending, null)
+                    }
                     daemonGuiMode.set(false)
                     currentLoadedUrl.set(REFACT_BOOTSTRAP_URL)
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!disposing.get() && !jbcefBrowser.isDisposed && pendingDaemonGuiUrl.get() == null && !daemonGuiMode.get()) {
+                            jbcefBrowser.loadURL(REFACT_BOOTSTRAP_URL)
+                        }
+                    }
                 }
 
                 val errorMsg = "Browser load failed: $errorText (code: $errorCode, url: $failedUrl)"
@@ -1303,6 +1484,18 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
     fun isReady(): Boolean = initializationState.get() >= 3 && !jbcefBrowser.isDisposed
 
+    fun openDaemonDiagnostics() {
+        if (disposing.get()) return
+        pendingDaemonDiagnostics.set(true)
+        if (isReady()) flushDaemonDiagnostics()
+    }
+
+    private fun flushDaemonDiagnostics() {
+        if (disposing.get() || !::postMessageTemplate.isInitialized || !pendingDaemonDiagnostics.getAndSet(false)) return
+        bootstrapDaemonDiagnostics.set(!daemonGuiMode.get())
+        postMessageString(Events.stringify(Events.OpenDaemonDiagnostics))
+    }
+
     fun currentUrlForTest(): String = currentLoadedUrl.get()
 
     fun isDaemonGuiMode(): Boolean = daemonGuiMode.get()
@@ -1321,7 +1514,9 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                 return@invokeLater
             }
             logger.info("Navigating chat webview to daemon project GUI")
+            if (bootstrapDaemonDiagnostics.getAndSet(false)) pendingDaemonDiagnostics.set(true)
             try {
+                busBridge.trust(canonical)
                 jbcefBrowser.loadURL(daemonRelayNavigationUrl(canonical))
             } catch (e: Exception) {
                 pendingDaemonGuiUrl.compareAndSet(canonical, null)
@@ -1362,6 +1557,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
         browserHealthy.set(true)
         markRendererResponsive()
         refreshAfterVisibilityChange()
+        flushDaemonDiagnostics()
     }
 
     private fun resetReactSetup(reason: String) {

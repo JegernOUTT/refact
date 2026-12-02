@@ -48,6 +48,10 @@ const DAEMON_SHUTDOWN_DRAIN: Duration = Duration::from_millis(500);
 const DAEMON_PROXY_DRAIN: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const DAEMON_PROXY_DRAIN: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const DAEMON_TAKEOVER_LOCK_WAIT: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const DAEMON_TAKEOVER_LOCK_WAIT: Duration = Duration::from_secs(2);
 const DEFAULT_LOG_FILTER_LEVEL: &str = "info";
 const NOISY_LOG_TARGETS: &[&str] = &[
     "hyper",
@@ -149,13 +153,51 @@ pub(crate) async fn run_daemon_entry_with_paths(
         .map(|value| value == "1")
         .unwrap_or(false);
     let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut takeover: Option<(std::time::Instant, state::DaemonInfo)> = None;
     let _lock_guard = loop {
         match lock::try_lock(&mut lock_file) {
             Ok(guard) => break guard,
             Err(error) if lock::is_already_locked(&error) => {
-                if relaunch_wait && std::time::Instant::now() < lock_deadline {
+                let now = std::time::Instant::now();
+                if relaunch_wait && now < lock_deadline {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     continue;
+                }
+                if let Some((deadline, retired)) = &takeover {
+                    if client::superseded_by_current_daemon(
+                        &paths.daemon_json_path,
+                        retired,
+                        crate::version::VERSION,
+                    )
+                    .await
+                    {
+                        print_already_running(&paths.daemon_json_path).await;
+                        return 0;
+                    }
+                    if now < *deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    eprintln!(
+                        "the older daemon did not release {} in time",
+                        paths.lock_path.display()
+                    );
+                    return 1;
+                }
+                match client::retire_older_daemon(&paths.daemon_json_path, crate::version::VERSION)
+                    .await
+                {
+                    Ok(Some(retired)) => {
+                        println!(
+                            "replacing older daemon {} (pid {}, port {})",
+                            retired.version, retired.pid, retired.port
+                        );
+                        takeover =
+                            Some((std::time::Instant::now() + DAEMON_TAKEOVER_LOCK_WAIT, retired));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("could not replace the running daemon: {error}"),
                 }
                 print_already_running(&paths.daemon_json_path).await;
                 return 0;
@@ -900,5 +942,458 @@ mod tests {
 
         assert!(tokio::time::Instant::now().duration_since(start) >= Duration::from_secs(1));
         assert_eq!(state.proxy_activity("project").await.live_proxy_streams, 1);
+    }
+
+    struct HeldLock {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HeldLock {
+        fn hold(path: &Path) -> Self {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let path = path.to_path_buf();
+            let thread = std::thread::spawn(move || {
+                let mut file = lock::open_lock(&path).unwrap();
+                let guard = lock::try_lock(&mut file).unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                drop(guard);
+            });
+            locked_rx.recv().unwrap();
+            Self {
+                release: Some(release_tx),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for HeldLock {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct OlderDaemon {
+        status_pid: u32,
+        status_version: &'static str,
+        daemon_json: PathBuf,
+        lock: Arc<Mutex<Option<HeldLock>>>,
+        shutdowns: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        bus_status: axum::http::StatusCode,
+        successor: Arc<Mutex<Option<serde_json::Value>>>,
+        release_delay: Duration,
+    }
+
+    impl OlderDaemon {
+        fn new(paths: &RuntimePaths, status_pid: u32, status_version: &'static str) -> Self {
+            Self {
+                status_pid,
+                status_version,
+                daemon_json: paths.daemon_json_path.clone(),
+                lock: Arc::new(Mutex::new(Some(HeldLock::hold(&paths.lock_path)))),
+                shutdowns: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                bus_status: axum::http::StatusCode::NOT_FOUND,
+                successor: Arc::new(Mutex::new(None)),
+                release_delay: Duration::ZERO,
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn serve_pre_bus_api(&self) -> (u16, tokio::task::JoinHandle<()>) {
+            use axum::extract::State;
+            use axum::routing::{get, post};
+            let app = axum::Router::new()
+                .route(
+                    "/daemon/v1/status",
+                    get(|State(daemon): State<OlderDaemon>| async move {
+                        daemon
+                            .requests
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "pid": daemon.status_pid,
+                            "version": daemon.status_version,
+                        }))
+                    }),
+                )
+                .route(
+                    "/daemon/v1/shutdown",
+                    post(
+                        |State(daemon): State<OlderDaemon>,
+                         headers: axum::http::HeaderMap,
+                         axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            daemon
+                                .requests
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned);
+                            daemon.shutdowns.lock().unwrap().push((auth, body));
+                            let successor = daemon.successor.lock().unwrap().take();
+                            if let Some(successor) = successor {
+                                std::fs::write(
+                                    &daemon.daemon_json,
+                                    serde_json::to_vec(&successor).unwrap(),
+                                )
+                                .unwrap();
+                            } else if daemon.release_delay.is_zero() {
+                                let _ = std::fs::remove_file(&daemon.daemon_json);
+                                let held = daemon.lock.lock().unwrap().take();
+                                tokio::task::spawn_blocking(move || drop(held))
+                                    .await
+                                    .unwrap();
+                            } else {
+                                let held = daemon.lock.lock().unwrap().take();
+                                let daemon_json = daemon.daemon_json.clone();
+                                let delay = daemon.release_delay;
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    let _ = std::fs::remove_file(&daemon_json);
+                                    tokio::task::spawn_blocking(move || drop(held))
+                                        .await
+                                        .unwrap();
+                                });
+                            }
+                            axum::Json(serde_json::json!({"ok": true}))
+                        },
+                    ),
+                )
+                .route(
+                    "/daemon/v1/event-bus",
+                    get(|State(daemon): State<OlderDaemon>| async move {
+                        daemon
+                            .requests
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        daemon.bus_status
+                    }),
+                )
+                .fallback(|State(daemon): State<OlderDaemon>| async move {
+                    daemon
+                        .requests
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::NOT_FOUND
+                })
+                .with_state(self.clone());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(app.into_make_service());
+            (
+                port,
+                tokio::spawn(async move {
+                    server.await.unwrap();
+                }),
+            )
+        }
+    }
+
+    fn write_pre_bus_daemon_json(path: &Path, pid: u32, port: u16, version: &str) {
+        let info = serde_json::json!({
+            "pid": pid,
+            "port": port,
+            "bind": "127.0.0.1",
+            "version": version,
+            "executable_sha256": null,
+            "auth_token": "older-daemon-token",
+            "started_at_ms": 1,
+            "hostname_local": "older.local",
+            "urls": {
+                "loopback": format!("http://127.0.0.1:{port}/"),
+                "mdns": format!("http://older.local:{port}/"),
+            },
+        });
+        fs::write(path, serde_json::to_vec(&info).unwrap()).unwrap();
+    }
+
+    fn loopback_config() -> config::DaemonConfig {
+        config::DaemonConfig {
+            bind: "127.0.0.1".to_string(),
+            port: 0,
+            ..config::DaemonConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_daemon_retires_an_older_pre_bus_daemon_and_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let older = OlderDaemon::new(&paths, 4242, "0.0.1");
+        let (older_port, older_task) = older.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, older_port, "0.0.1");
+
+        let task_paths = paths.clone();
+        let task = tokio::spawn(async move {
+            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+        });
+        let info = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(Some(info)) = state::read_daemon_info(&paths.daemon_json_path).await {
+                    if info.version == crate::version::VERSION {
+                        return info;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the newer daemon did not take over");
+
+        let shutdowns = older.shutdowns.lock().unwrap().clone();
+        assert_eq!(
+            shutdowns,
+            vec![(
+                Some("Bearer older-daemon-token".to_string()),
+                serde_json::json!({"reason": "upgrade", "only_if_older_than": crate::version::VERSION})
+            )]
+        );
+        assert_eq!(info.pid, std::process::id());
+        assert_ne!(info.port, older_port);
+        let client = reqwest::Client::new();
+        let hello = chat_client::bus_hello(
+            &client,
+            &format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port),
+            info.auth_token.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            hello.identity,
+            refact_runtime_api::event_bus::Identity::Daemon {
+                project_id: None,
+                ..
+            }
+        ));
+        let response = client
+            .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
+            .json(&serde_json::json!({"reason": "test"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(task.await.unwrap(), 0);
+        older_task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_never_replaces_an_equal_or_newer_running_daemon() {
+        for running_version in ["999.0.0", crate::version::VERSION] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = RuntimePaths::in_dir(dir.path());
+            let running = OlderDaemon::new(&paths, 4242, "unused");
+            let (port, server) = running.serve_pre_bus_api().await;
+            write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, running_version);
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(code, 0, "{running_version}");
+            assert_eq!(running.requests(), 0, "{running_version}");
+            assert!(running.shutdowns.lock().unwrap().is_empty());
+            assert!(paths.daemon_json_path.exists());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_does_not_shut_down_a_process_that_is_not_the_recorded_older_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let other = OlderDaemon::new(&paths, 9999, "0.0.1");
+        let (port, server) = other.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert!(other.requests() > 0);
+        assert!(other.shutdowns.lock().unwrap().is_empty());
+        assert!(paths.daemon_json_path.exists());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_gives_up_when_the_older_daemon_keeps_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let older = OlderDaemon::new(&paths, 4242, "0.0.1");
+        let stuck = older.lock.lock().unwrap().take();
+        let (port, server) = older.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+
+        let code = tokio::time::timeout(
+            DAEMON_TAKEOVER_LOCK_WAIT + Duration::from_secs(10),
+            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 1);
+        assert_eq!(older.shutdowns.lock().unwrap().len(), 1);
+        drop(stuck);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_takeover_loser_reports_the_daemon_that_won() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let older = OlderDaemon::new(&paths, 4242, "0.0.1");
+        let (port, server) = older.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+        *older.successor.lock().unwrap() = Some(serde_json::json!({
+            "pid": 5151,
+            "port": port,
+            "bind": "127.0.0.1",
+            "version": crate::version::VERSION,
+            "executable_sha256": null,
+            "auth_token": "winner-token",
+            "launch_nonce": "winner",
+            "started_at_ms": 2,
+            "hostname_local": "winner.local",
+            "urls": {"loopback": "", "mdns": ""},
+        }));
+
+        let started = std::time::Instant::now();
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert!(started.elapsed() < DAEMON_TAKEOVER_LOCK_WAIT);
+        assert_eq!(older.shutdowns.lock().unwrap().len(), 1);
+        let winner = state::read_daemon_info(&paths.daemon_json_path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(winner.pid, 5151);
+        drop(older.lock.lock().unwrap().take());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_a_daemon_without_an_event_bus_is_treated_as_pre_bus() {
+        for bus_status in [
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::http::StatusCode::OK,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = RuntimePaths::in_dir(dir.path());
+            let mut older = OlderDaemon::new(&paths, 4242, "0.0.1");
+            older.bus_status = bus_status;
+            let (port, server) = older.serve_pre_bus_api().await;
+            write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_daemon_entry_with_paths(loopback_config(), paths.clone(), false, false),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(code, 0, "{bus_status}");
+            assert!(older.shutdowns.lock().unwrap().is_empty(), "{bus_status}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_current_daemon_refuses_a_guarded_shutdown_unless_it_is_older() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let task_paths = paths.clone();
+        let task = tokio::spawn(async move {
+            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+        });
+        let info = wait_for_info(&paths.daemon_json_path).await;
+        let client = reqwest::Client::new();
+        let shutdown = |only_if_older_than: &str| {
+            client
+                .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
+                .json(&serde_json::json!({"reason": "upgrade", "only_if_older_than": only_if_older_than}))
+                .send()
+        };
+        for requester in ["0.0.1", crate::version::VERSION] {
+            let refused = shutdown(requester).await.unwrap();
+            assert_eq!(
+                refused.status(),
+                reqwest::StatusCode::CONFLICT,
+                "{requester}"
+            );
+        }
+        let hello = chat_client::bus_hello(
+            &client,
+            &format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port),
+            info.auth_token.as_deref(),
+        )
+        .await;
+        assert!(hello.is_ok());
+        assert!(!task.is_finished());
+
+        let accepted = shutdown("999.0.0").await.unwrap();
+        assert!(accepted.status().is_success());
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_waits_while_the_older_daemon_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path());
+        let mut older = OlderDaemon::new(&paths, 4242, "0.0.1");
+        older.release_delay = Duration::from_millis(600);
+        let (port, server) = older.serve_pre_bus_api().await;
+        write_pre_bus_daemon_json(&paths.daemon_json_path, 4242, port, "0.0.1");
+
+        let task_paths = paths.clone();
+        let task = tokio::spawn(async move {
+            run_daemon_entry_with_paths(loopback_config(), task_paths, false, false).await
+        });
+        let info = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(Some(info)) = state::read_daemon_info(&paths.daemon_json_path).await {
+                    if info.version == crate::version::VERSION {
+                        return info;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the newer daemon did not wait for the older one to drain");
+        assert_eq!(older.shutdowns.lock().unwrap().len(), 1);
+        assert_eq!(info.pid, std::process::id());
+        let response = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
+            .json(&serde_json::json!({"reason": "test"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(task.await.unwrap(), 0);
+        server.abort();
     }
 }

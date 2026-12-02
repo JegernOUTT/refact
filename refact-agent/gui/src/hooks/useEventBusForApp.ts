@@ -28,6 +28,9 @@ import {
 } from "../features/BugReport/ideLog";
 
 export const ideAttachFileToChat = createAction<string>("ide/attachFileToChat");
+export const ideOpenDaemonDiagnostics = createAction(
+  "ide/openDaemonDiagnostics",
+);
 
 export function useEventBusForApp() {
   const config = useConfig();
@@ -85,6 +88,13 @@ export function useEventBusForApp() {
 
       if (setCurrentProjectInfo.match(event.data)) {
         dispatch(setCurrentProjectInfo(event.data.payload));
+      }
+
+      if (
+        ideOpenDaemonDiagnostics.match(event.data) &&
+        pagesRef.current.at(-1)?.name !== "refact daemon"
+      ) {
+        dispatch(push({ name: "refact daemon" }));
       }
 
       if (ideToolCallResponse.match(event.data)) {

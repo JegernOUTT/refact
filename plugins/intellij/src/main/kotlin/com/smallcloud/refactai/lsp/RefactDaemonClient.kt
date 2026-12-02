@@ -489,7 +489,8 @@ class HttpRefactDaemonClient(
     /**
      * Waits for the spawned daemon to introduce itself on its bus: file events, process exit, one deadline.
      * While the child this client launched is still running only a daemon carrying its launch nonce is accepted;
-     * once that child has failed (it lost the race for the workspace lock), a compatible running daemon is adopted.
+     * once that child has exited, with an error or with 0 because another daemon already holds the lock,
+     * a compatible running daemon is adopted.
      */
     private fun awaitDaemonReady(
         expectedVersion: String,
@@ -510,7 +511,7 @@ class HttpRefactDaemonClient(
                     .onFailure { lastError = it }
                     .getOrNull()
                     ?.takeIf { spawnedDaemonStatusAccepted(it, expectedVersion, rejectedPid, expectedExecutableSha256) }
-                    ?.takeIf { spawned == null || exited?.takeIf { f -> f.isDone }?.getNow(null) != null || it.launchNonce == launchNonce }
+                    ?.takeIf { spawned == null || exited?.isDone == true || it.launchNonce == launchNonce }
             },
             signals = signals,
             dir = daemonDir(),
