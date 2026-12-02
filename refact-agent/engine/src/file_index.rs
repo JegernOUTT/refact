@@ -16,6 +16,7 @@ const INCOMPLETE_WALK_BACKOFF_MS: [u64; 4] = [5_000, 15_000, 60_000, 300_000];
 const CAP_LIMITED_WALK_INTERVAL_MS: u64 = 15 * 60_000;
 const IMMEDIATE_RETRY_MAX_WALK_MS: u64 = 1_000;
 const MAX_REREAD_PATHS_BEFORE_PUBLISH: usize = 256;
+const MAX_REREAD_ROUNDS_BEFORE_PUBLISH: usize = 4;
 const MAX_PENDING_SUBTREE_SCANS: usize = 64;
 const SUBTREE_SCAN_WAIT_STEP_MS: u64 = 50;
 const MAX_SUBTREE_SCAN_PAUSE_MS: u64 = 2_000;
@@ -84,6 +85,10 @@ enum SubtreeScanEnqueue {
 
 #[cfg(test)]
 pub(crate) type SubtreeScanHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+type TouchedRereadHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+type MergeBatchHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct TouchedDuringWalk {
@@ -216,6 +221,10 @@ pub struct FileIndex {
     subtree_scans: std::sync::Mutex<SubtreeScanQueue>,
     #[cfg(test)]
     subtree_scan_hook: std::sync::Mutex<Option<SubtreeScanHook>>,
+    #[cfg(test)]
+    touched_reread_hook: std::sync::Mutex<Option<TouchedRereadHook>>,
+    #[cfg(test)]
+    merge_batch_hook: std::sync::Mutex<Option<MergeBatchHook>>,
     generation: AtomicU64,
     built_roots: StdRwLock<Vec<PathBuf>>,
     attempt_roots: StdRwLock<Vec<PathBuf>>,
@@ -249,6 +258,10 @@ impl FileIndex {
             subtree_scans: std::sync::Mutex::new(SubtreeScanQueue::default()),
             #[cfg(test)]
             subtree_scan_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            touched_reread_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            merge_batch_hook: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             built_roots: StdRwLock::new(Vec::new()),
             attempt_roots: StdRwLock::new(Vec::new()),
@@ -597,6 +610,31 @@ impl FileIndex {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         std::mem::replace(&mut *touched, active.then(TouchedDuringWalk::default))
+    }
+
+    /// Takes the paths touched so far while tracking stays active.
+    fn take_touched(&self) -> TouchedDuringWalk {
+        let mut touched = self
+            .touched_during_walk
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        touched.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Ends tracking unless a path was touched since the last take.
+    fn end_touched_tracking_if_idle(&self) -> bool {
+        let mut touched = self
+            .touched_during_walk
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if touched
+            .as_ref()
+            .is_some_and(|touched| touched.overflow || !touched.paths.is_empty())
+        {
+            return false;
+        }
+        *touched = None;
+        true
     }
 
     fn identity_record(&self, path: &Path, facts: &FileFacts) {
@@ -1167,48 +1205,78 @@ fn build_attempt(
     let skipped = staged.skipped_over_cap.load(Ordering::Relaxed);
     let cap_limited = skipped > 0;
     if walk_error || staged.state() == FileIndexState::Degraded {
-        let mut entries = index.entries.write().unwrap_or_else(|p| p.into_inner());
-        if generation != index.generation() {
+        // Merge in bounded batches so readers never wait for the whole staged inventory.
+        let mut expected = generation;
+        let mut capped = cap_limited;
+        let mut pending = staged
+            .entries
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+            .into_iter()
+            .peekable();
+        loop {
+            let mut entries = index.entries.write().unwrap_or_else(|p| p.into_inner());
+            if expected != index.generation() {
+                index.set_state(FileIndexState::Degraded);
+                index.end_attempt(if capped {
+                    FileIndexWalkOutcome::CapLimited
+                } else {
+                    invalidated(index)
+                });
+                return !capped && !shutdown.load(Ordering::Relaxed);
+            }
+            for (path, facts) in pending.by_ref().take(MERGE_BATCH) {
+                if entries.contains_key(&path) {
+                    continue;
+                }
+                let cost = entry_cost(&path);
+                if index.bytes.load(Ordering::Relaxed) + cost
+                    > index.cap_bytes.load(Ordering::Relaxed)
+                {
+                    index.skipped_over_cap.fetch_add(1, Ordering::Relaxed);
+                    capped = true;
+                    continue;
+                }
+                entries.insert(path.clone(), facts);
+                index.bytes.fetch_add(cost, Ordering::Relaxed);
+                if let Some(facts) = facts {
+                    index.file_count.fetch_add(1, Ordering::Relaxed);
+                    index.identity_record(&path, &facts);
+                }
+            }
+            expected = index.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if pending.peek().is_some() {
+                drop(entries);
+                #[cfg(test)]
+                {
+                    let hook = index
+                        .merge_batch_hook
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                continue;
+            }
+            index
+                .scanned
+                .store(staged.scanned.load(Ordering::Relaxed), Ordering::Relaxed);
+            index.skipped_over_cap.fetch_max(skipped, Ordering::Relaxed);
             index.set_state(FileIndexState::Degraded);
-            index.end_attempt(if cap_limited {
-                FileIndexWalkOutcome::CapLimited
-            } else {
-                invalidated(index)
-            });
-            return !cap_limited && !shutdown.load(Ordering::Relaxed);
+            drop(entries);
+            index.end_attempt(
+                if cap_limited || index.skipped_over_cap.load(Ordering::Relaxed) > 0 {
+                    FileIndexWalkOutcome::CapLimited
+                } else if walk_error {
+                    FileIndexWalkOutcome::WalkError
+                } else {
+                    FileIndexWalkOutcome::Invalidated
+                },
+            );
+            return false;
         }
-        for (path, facts) in staged.snapshot() {
-            if entries.contains_key(&path) {
-                continue;
-            }
-            let cost = entry_cost(&path);
-            if index.bytes.load(Ordering::Relaxed) + cost > index.cap_bytes.load(Ordering::Relaxed)
-            {
-                index.skipped_over_cap.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            entries.insert(path.clone(), facts);
-            index.bytes.fetch_add(cost, Ordering::Relaxed);
-            if let Some(facts) = facts {
-                index.file_count.fetch_add(1, Ordering::Relaxed);
-                index.identity_record(&path, &facts);
-            }
-        }
-        index.generation.fetch_add(1, Ordering::SeqCst);
-        index.scanned.store(staged.scanned.load(Ordering::Relaxed), Ordering::Relaxed);
-        index.skipped_over_cap.fetch_max(skipped, Ordering::Relaxed);
-        index.set_state(FileIndexState::Degraded);
-        drop(entries);
-        index.end_attempt(
-            if cap_limited || index.skipped_over_cap.load(Ordering::Relaxed) > 0 {
-                FileIndexWalkOutcome::CapLimited
-            } else if walk_error {
-                FileIndexWalkOutcome::WalkError
-            } else {
-                FileIndexWalkOutcome::Invalidated
-            },
-        );
-        return false;
     }
     if generation != index.generation() {
         // Keeping the previous identities is conservative for privacy and avoids
@@ -1217,19 +1285,45 @@ fn build_attempt(
         index.end_attempt(invalidated(index));
         return !shutdown.load(Ordering::Relaxed);
     }
-    let mut entries = index.entries.write().unwrap_or_else(|p| p.into_inner());
-    let mut identities = index.identities.write().unwrap_or_else(|p| p.into_inner());
-    let touched = index.set_touched_tracking(false).unwrap_or_default();
-    if generation != index.generation() || touched.overflow {
-        index.set_state(FileIndexState::Degraded);
-        drop(identities);
-        drop(entries);
-        index.end_attempt(invalidated(index));
-        return !shutdown.load(Ordering::Relaxed);
-    }
-    for path in &touched.paths {
-        staged.refresh(path);
-    }
+    // Touched paths are re-read into the private staged index without live locks; publication
+    // needs a brief locked check that the generation is unchanged and nothing newer was touched.
+    let mut rounds = 0;
+    let mut rereads = 0;
+    let (mut entries, mut identities) = loop {
+        let touched = index.take_touched();
+        rereads += touched.paths.len();
+        let overflow = touched.overflow || rereads > MAX_REREAD_PATHS_BEFORE_PUBLISH;
+        if !overflow {
+            for path in &touched.paths {
+                #[cfg(test)]
+                {
+                    let hook = index
+                        .touched_reread_hook
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook(path);
+                    }
+                }
+                staged.refresh(path);
+            }
+        }
+        rounds += 1;
+        let entries = index.entries.write().unwrap_or_else(|p| p.into_inner());
+        let identities = index.identities.write().unwrap_or_else(|p| p.into_inner());
+        let current = generation == index.generation() && !overflow;
+        if current && index.end_touched_tracking_if_idle() {
+            break (entries, identities);
+        }
+        if !current || rounds == MAX_REREAD_ROUNDS_BEFORE_PUBLISH {
+            index.set_state(FileIndexState::Degraded);
+            drop(identities);
+            drop(entries);
+            index.end_attempt(invalidated(index));
+            return !shutdown.load(Ordering::Relaxed);
+        }
+    };
     if staged.skipped_over_cap.load(Ordering::Relaxed) > 0 {
         index.set_state(FileIndexState::Degraded);
         drop(identities);
@@ -1237,14 +1331,20 @@ fn build_attempt(
         index.end_attempt(FileIndexWalkOutcome::CapLimited);
         return false;
     }
-    *entries = staged
-        .entries
-        .into_inner()
-        .unwrap_or_else(|p| p.into_inner());
-    *identities = staged
-        .identities
-        .into_inner()
-        .unwrap_or_else(|p| p.into_inner());
+    let previous_entries = std::mem::replace(
+        &mut *entries,
+        staged
+            .entries
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    let previous_identities = std::mem::replace(
+        &mut *identities,
+        staged
+            .identities
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
     index.file_count.store(staged.file_count.load(Ordering::Relaxed), Ordering::Relaxed);
     index
         .bytes
@@ -1262,6 +1362,10 @@ fn build_attempt(
     } else {
         FileIndexWalkOutcome::Complete
     });
+    drop(identities);
+    drop(entries);
+    // Free the replaced generation only after readers are released.
+    drop((previous_entries, previous_identities));
     false
 }
 
@@ -2258,5 +2362,607 @@ mod tests {
         build_blocking(&index, &[temp.path().to_path_buf()], &shutdown);
 
         assert_eq!(index.len(), 0);
+    }
+
+    const UNBLOCKED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Parks each touched-path re-read of a publication until `release` sends or is dropped.
+    fn park_touched_rereads(
+        index: &FileIndex,
+    ) -> (
+        std::sync::mpsc::Receiver<PathBuf>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *index.touched_reread_hook.lock().unwrap() = Some(Arc::new(move |path: &Path| {
+            let _ = parked_tx.send(path.to_path_buf());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(60));
+        }));
+        (parked_rx, release_tx)
+    }
+
+    /// Parks the degraded merge between batches until `release` sends or is dropped.
+    fn park_merge_batches(
+        index: &FileIndex,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        *index.merge_batch_hook.lock().unwrap() = Some(Arc::new(move || {
+            let _ = parked_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(60));
+        }));
+        (parked_rx, release_tx)
+    }
+
+    /// Runs `work` beside a parked publication; None means it waited for the publication.
+    fn finishes_while_parked<'scope, T: Send + 'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        work: impl FnOnce() -> T + Send + 'scope,
+    ) -> Option<T> {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = done_tx.send(work());
+        });
+        done_rx.recv_timeout(UNBLOCKED_WITHIN).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn touched_path_reread_does_not_block_index_readers() {
+        let temp = crate::test_paths::tempdir();
+        let secret = temp.path().join(".env");
+        let alias = temp.path().join("alias.txt");
+        let touched = temp.path().join("touched.txt");
+        std::fs::write(&secret, "private").unwrap();
+        std::fs::hard_link(&secret, &alias).unwrap();
+        std::fs::write(&touched, "t").unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        let facts = index.get(&alias).unwrap();
+        let (parked, release) = park_touched_rereads(&index);
+        let (parked_path, during, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| {}),
+                    &mut Some(|| index.refresh(&touched)),
+                )
+            });
+            let parked_path = parked.recv_timeout(UNBLOCKED_WITHIN).ok();
+            let during = finishes_while_parked(scope, || {
+                (index.get(&alias), index.aliases_of(&facts, &alias))
+            });
+            drop(release);
+            (parked_path, during, walker.join().unwrap())
+        });
+        assert_eq!(parked_path, Some(touched));
+        assert_eq!(
+            during,
+            Some((Some(facts), vec![secret.clone()])),
+            "get and aliases_of must not wait for the touched-path re-read"
+        );
+        assert!(!retry);
+        assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::Complete);
+        assert_eq!(index.aliases_of(&facts, &alias), vec![secret]);
+        assert!(index.status().complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn off_lock_reread_publishes_complete_identities_for_touched_paths() {
+        let temp = crate::test_paths::tempdir();
+        let secret = temp.path().join(".env");
+        let alias = temp.path().join("alias.txt");
+        std::fs::write(&secret, "private").unwrap();
+        std::fs::hard_link(&secret, &alias).unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        let facts = index.get(&alias).unwrap();
+        let (parked, release) = park_touched_rereads(&index);
+        let (parked_path, during, (retry, relinked)) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                let mut relinked = None;
+                // The walk misses the unlinked alias; only the re-read restores its identity.
+                let retry = build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| std::fs::remove_file(&alias).unwrap()),
+                    &mut Some(|| {
+                        std::fs::hard_link(&secret, &alias).unwrap();
+                        relinked = facts_for(&alias);
+                        index.refresh(&secret);
+                        index.refresh(&alias);
+                    }),
+                );
+                (retry, relinked)
+            });
+            let parked_path = parked.recv_timeout(UNBLOCKED_WITHIN).ok();
+            let during = finishes_while_parked(scope, || index.aliases_of(&facts, &alias));
+            drop(release);
+            (parked_path, during, walker.join().unwrap())
+        });
+        assert!(parked_path.is_some());
+        assert_eq!(relinked, Some(facts));
+        assert_eq!(
+            during,
+            Some(vec![secret.clone()]),
+            "the live identity map must stay readable and complete during the re-read"
+        );
+        assert!(!retry);
+        assert_eq!(index.last_attempt_outcome(), FileIndexWalkOutcome::Complete);
+        assert_eq!(index.get(&alias), Some(facts));
+        assert_eq!(index.aliases_of(&facts, &alias), vec![secret.clone()]);
+        assert_eq!(index.aliases_of(&facts, &secret), vec![alias]);
+        assert!(index.status().complete);
+    }
+
+    #[test]
+    fn touch_during_off_lock_reread_is_reread_before_publication() {
+        let temp = crate::test_paths::tempdir();
+        let first = temp.path().join("first.txt");
+        let late = temp.path().join("late.txt");
+        std::fs::write(&first, "f").unwrap();
+        std::fs::write(&late, "a").unwrap();
+        let original_mtime = std::fs::metadata(&late).unwrap().modified().unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        let live = index.get(&late).unwrap();
+        let (parked, release) = park_touched_rereads(&index);
+        let (parked_path, restored, touched_late, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| std::fs::write(&late, "bb").unwrap()),
+                    &mut Some(|| index.refresh(&first)),
+                )
+            });
+            let parked_path = parked.recv_timeout(UNBLOCKED_WITHIN).ok();
+            std::fs::write(&late, "a").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&late)
+                .unwrap()
+                .set_modified(original_mtime)
+                .unwrap();
+            let restored = facts_for(&late);
+            let touched_late = finishes_while_parked(scope, || index.refresh(&late));
+            drop(release);
+            (parked_path, restored, touched_late, walker.join().unwrap())
+        });
+        assert_eq!(parked_path, Some(first));
+        assert_eq!(restored, Some(live));
+        assert!(
+            touched_late.is_some(),
+            "a watcher refresh must not wait for the touched-path re-read"
+        );
+        assert!(!retry);
+        assert_eq!(
+            index.get(&late),
+            Some(live),
+            "a path touched during the re-read must be re-read before publication"
+        );
+        assert!(index.status().complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn change_during_off_lock_reread_degrades_without_replacing_identities() {
+        let temp = crate::test_paths::tempdir();
+        let secret = temp.path().join(".env");
+        let alias = temp.path().join("alias.txt");
+        let changed = temp.path().join("changed.txt");
+        std::fs::write(&secret, "private").unwrap();
+        std::fs::hard_link(&secret, &alias).unwrap();
+        std::fs::write(&changed, "old").unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        let facts = index.get(&alias).unwrap();
+        let (parked, release) = park_touched_rereads(&index);
+        let (parked_path, refreshed, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                // The walk misses the unlinked alias, so publishing it would drop a known identity.
+                build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| std::fs::remove_file(&alias).unwrap()),
+                    &mut Some(|| index.refresh(&changed)),
+                )
+            });
+            let parked_path = parked.recv_timeout(UNBLOCKED_WITHIN).ok();
+            std::fs::write(&changed, "new bytes").unwrap();
+            let refreshed = finishes_while_parked(scope, || index.refresh(&changed));
+            drop(release);
+            (parked_path, refreshed, walker.join().unwrap())
+        });
+        assert_eq!(parked_path, Some(changed.clone()));
+        assert!(
+            refreshed.is_some(),
+            "a watcher refresh must not wait for the touched-path re-read"
+        );
+        assert!(retry);
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::Invalidated
+        );
+        assert_eq!(index.state(), FileIndexState::Degraded);
+        assert_eq!(index.aliases_of(&facts, &alias), vec![secret.clone()]);
+        assert_eq!(index.get(&changed).unwrap().size, 9);
+        std::fs::hard_link(&secret, &alias).unwrap();
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        assert!(index.status().complete);
+        assert_eq!(index.aliases_of(&facts, &alias), vec![secret]);
+        assert_eq!(index.get(&changed).unwrap().size, 9);
+    }
+
+    #[test]
+    fn touches_during_every_reread_round_degrade_instead_of_publishing() {
+        let temp = crate::test_paths::tempdir();
+        let first = temp.path().join("first.txt");
+        std::fs::write(&first, "f").unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        let (parked, release) = park_touched_rereads(&index);
+        let (rounds, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| {}),
+                    &mut Some(|| index.refresh(&first)),
+                )
+            });
+            let mut rounds = 0;
+            while rounds < MAX_REREAD_ROUNDS_BEFORE_PUBLISH
+                && parked.recv_timeout(UNBLOCKED_WITHIN).is_ok()
+            {
+                rounds += 1;
+                index.record_touched(&[temp.path().join(format!("late-{rounds}"))]);
+                let _ = release.send(());
+            }
+            drop(release);
+            (rounds, walker.join().unwrap())
+        });
+        assert_eq!(rounds, MAX_REREAD_ROUNDS_BEFORE_PUBLISH);
+        assert_eq!(
+            parked.try_iter().count(),
+            0,
+            "no re-read happens after the last allowed round"
+        );
+        assert!(
+            retry,
+            "an unsettled publication is retried like an invalidated walk"
+        );
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::Invalidated
+        );
+        assert_eq!(index.state(), FileIndexState::Degraded);
+        build_blocking(&index, &[temp.path().into()], &shutdown);
+        assert!(index.status().complete);
+    }
+
+    #[test]
+    fn degraded_walk_merges_every_batch_when_nothing_changes() {
+        let temp = crate::test_paths::tempdir();
+        for i in 0..=MERGE_BATCH {
+            std::fs::write(temp.path().join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let index = FileIndex::default();
+        let roots = [temp.path().to_path_buf(), temp.path().join("missing")];
+        let retry = build_attempt(
+            &index,
+            &roots,
+            &AtomicBool::new(false),
+            &mut Some(|| {}),
+            &mut Some(|| {}),
+        );
+        assert!(!retry);
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::WalkError
+        );
+        assert_eq!(index.state(), FileIndexState::Degraded);
+        assert_eq!(index.len(), MERGE_BATCH + 1);
+    }
+
+    #[test]
+    fn degraded_merge_yields_between_batches_and_stops_on_a_live_change() {
+        let temp = crate::test_paths::tempdir();
+        for i in 0..=MERGE_BATCH {
+            std::fs::write(temp.path().join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let index = FileIndex::default();
+        let roots = [temp.path().to_path_buf(), temp.path().join("missing")];
+        let (parked, release) = park_merge_batches(&index);
+        let (merged, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &roots,
+                    &AtomicBool::new(false),
+                    &mut Some(|| {}),
+                    &mut Some(|| {}),
+                )
+            });
+            let parked = parked.recv_timeout(UNBLOCKED_WITHIN).ok();
+            // Removing every merged entry is a live change; later batches must not resurrect them.
+            let merged = parked.and_then(|_| {
+                finishes_while_parked(scope, || {
+                    let merged = index.snapshot();
+                    for (path, _) in &merged {
+                        index.remove(path);
+                    }
+                    merged.len()
+                })
+            });
+            drop(release);
+            (merged, walker.join().unwrap())
+        });
+        assert_eq!(
+            merged,
+            Some(MERGE_BATCH),
+            "readers and writers must proceed between merge batches"
+        );
+        assert!(retry);
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::Invalidated
+        );
+        assert!(
+            index.snapshot().is_empty(),
+            "a later batch must not resurrect removed entries"
+        );
+    }
+
+    #[test]
+    fn rereads_share_one_path_budget_across_rounds() {
+        let temp = crate::test_paths::tempdir();
+        std::fs::write(temp.path().join("a.txt"), "a").unwrap();
+        let index = FileIndex::default();
+        let shutdown = AtomicBool::new(false);
+        let (parked, release) = park_touched_rereads(&index);
+        let (rereading, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &[temp.path().into()],
+                    &shutdown,
+                    &mut Some(|| {}),
+                    &mut Some(|| {
+                        let paths: Vec<_> = (0..MAX_REREAD_PATHS_BEFORE_PUBLISH)
+                            .map(|i| temp.path().join(format!("missing-{i}")))
+                            .collect();
+                        index.record_touched(&paths);
+                    }),
+                )
+            });
+            let rereading = parked.recv_timeout(UNBLOCKED_WITHIN).is_ok();
+            if rereading {
+                index.record_touched(&[temp.path().join("late")]);
+            }
+            drop(release);
+            (rereading, walker.join().unwrap())
+        });
+        assert!(rereading, "a full budget is still re-read");
+        assert_eq!(
+            1 + parked.try_iter().count(),
+            MAX_REREAD_PATHS_BEFORE_PUBLISH,
+            "no path beyond the budget is re-read"
+        );
+        assert!(
+            retry,
+            "one more path after a full budget invalidates like an overflow"
+        );
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::Invalidated
+        );
+    }
+
+    #[test]
+    fn interrupted_merge_after_live_cap_skips_is_not_retried() {
+        let temp = crate::test_paths::tempdir();
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        let mut costs = Vec::new();
+        for root in [&old, &new] {
+            std::fs::create_dir(root).unwrap();
+            let mut cost = entry_cost(root);
+            for i in 0..=MERGE_BATCH {
+                let file = root.join(format!("f{i}.txt"));
+                std::fs::write(&file, "x").unwrap();
+                cost += entry_cost(&file);
+            }
+            costs.push(cost);
+        }
+        // The new tree fits a fresh stage, but only about half of it fits beside the old tree.
+        let index = FileIndex::new(costs[0] + costs[1] / 2);
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, std::slice::from_ref(&old), &shutdown);
+        assert!(index.status().complete);
+        let (parked, release) = park_merge_batches(&index);
+        let roots = [new, temp.path().join("missing")];
+        let (interrupted, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(
+                    &index,
+                    &roots,
+                    &shutdown,
+                    &mut Some(|| {}),
+                    &mut Some(|| {}),
+                )
+            });
+            let interrupted = parked
+                .recv_timeout(UNBLOCKED_WITHIN)
+                .ok()
+                .and_then(|_| finishes_while_parked(scope, || index.mark_degraded()));
+            drop(release);
+            (interrupted, walker.join().unwrap())
+        });
+        assert!(
+            interrupted.is_some(),
+            "a live change lands between merge batches"
+        );
+        assert!(index.skipped_over_cap.load(Ordering::Relaxed) > 0);
+        assert!(
+            !retry,
+            "a merge that hit the live cap is not retried immediately"
+        );
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::CapLimited
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn degraded_merge_never_relaxes_hard_link_candidates_between_batches() {
+        use crate::privacy::records::record_path_candidates_with_workspaces;
+        // A first batch of 2,047 or 2,048 linked paths can never hold whole triples only.
+        assert_eq!(MERGE_BATCH % 3, 2);
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let index: &FileIndex = &gcx.file_index;
+        let temp = crate::test_paths::tempdir();
+        let external = crate::test_paths::tempdir();
+        let triples: Vec<[PathBuf; 3]> = (0..(2 * MERGE_BATCH).div_ceil(3))
+            .map(|i| {
+                let triple = ["a", "b", "c"].map(|name| temp.path().join(format!("{name}{i}.txt")));
+                std::fs::write(&triple[0], "linked").unwrap();
+                for alias in &triple[1..] {
+                    std::fs::hard_link(&triple[0], alias).unwrap();
+                }
+                triple
+            })
+            .collect();
+        // A live pair under a previous root never enters the degraded stage.
+        let outside = external.path().join("outside.txt");
+        let outside_alias = external.path().join("outside-alias.txt");
+        std::fs::write(&outside, "private").unwrap();
+        std::fs::hard_link(&outside, &outside_alias).unwrap();
+        let shutdown = AtomicBool::new(false);
+        build_blocking(index, &[external.path().to_path_buf()], &shutdown);
+        assert!(index.status().complete);
+        let candidates = |path: &Path| record_path_candidates_with_workspaces(&gcx, path, &[], &[]);
+        let linked: Vec<&PathBuf> = triples.iter().flatten().collect();
+        let before: Vec<Vec<PathBuf>> = linked.iter().map(|path| candidates(path)).collect();
+        let outside_before = candidates(&outside);
+        let parks = (linked.len() + 1).div_ceil(MERGE_BATCH) - 1;
+        let roots = [temp.path().to_path_buf(), temp.path().join("missing")];
+        let (parked, release) = park_merge_batches(index);
+        let (snapshots, retry) = std::thread::scope(|scope| {
+            let walker = scope.spawn(|| {
+                build_attempt(index, &roots, &shutdown, &mut Some(|| {}), &mut Some(|| {}))
+            });
+            let mut snapshots = Vec::new();
+            for _ in 0..parks {
+                // Audit while some batches are merged and the next one is parked.
+                let snapshot = parked.recv_timeout(UNBLOCKED_WITHIN).ok().and_then(|_| {
+                    finishes_while_parked(scope, || {
+                        let status = index.status();
+                        let merged: Vec<bool> = linked
+                            .iter()
+                            .map(|path| index.get(path).is_some())
+                            .collect();
+                        let during: Vec<_> = linked.iter().map(|path| candidates(path)).collect();
+                        (status, merged, during, candidates(&outside))
+                    })
+                });
+                snapshots.push(snapshot);
+                let _ = release.send(());
+            }
+            drop(release);
+            (snapshots, walker.join().unwrap())
+        });
+        let snapshots: Vec<_> = snapshots
+            .into_iter()
+            .map(|snapshot| snapshot.expect("readers proceed between merge batches"))
+            .collect();
+        assert_eq!(snapshots.len(), 2);
+        let (allowed, blocked) = triples
+            .iter()
+            .zip(snapshots[0].1.chunks(3))
+            .find_map(|(triple, merged)| {
+                let allowed = merged.iter().position(|merged| *merged)?;
+                let blocked = merged.iter().position(|merged| !*merged)?;
+                Some((&triple[allowed], &triple[blocked]))
+            })
+            .expect("the first batch splits a triple");
+        let mut policy = refact_privacy::PrivacyPolicy::default();
+        policy
+            .blocked
+            .push(outside_alias.to_string_lossy().into_owned());
+        policy.blocked.push(blocked.to_string_lossy().into_owned());
+        let policy = policy.compile().unwrap();
+        let strict = |paths: &[PathBuf]| {
+            policy
+                .strictest_zone_for_paths_with_roots(paths, [temp.path()])
+                .name
+                == "blocked"
+        };
+        assert!(
+            outside_before.contains(&outside_alias) && strict(&outside_before),
+            "the live alias denies its pair before the merge"
+        );
+        for (status, _, during, outside_now) in &snapshots {
+            assert!(
+                !status.complete && status.state != FileIndexState::Ready,
+                "an inventory with split hard-link groups is never reported complete"
+            );
+            assert!(
+                outside_now.contains(&outside_alias) && strict(outside_now),
+                "a live alias outside the stage survives every merge batch"
+            );
+            for (was, now) in before.iter().zip(during) {
+                assert!(
+                    was.iter().all(|path| now.contains(path)),
+                    "a merge batch never drops a privacy candidate"
+                );
+                assert!(
+                    was == now || strict(now) || !strict(was),
+                    "a merge batch never relaxes the audit"
+                );
+            }
+        }
+        assert!(!retry);
+        assert_eq!(
+            index.last_attempt_outcome(),
+            FileIndexWalkOutcome::WalkError
+        );
+        let outside_after = candidates(&outside);
+        assert!(
+            outside_after.contains(&outside_alias) && strict(&outside_after),
+            "a live alias outside the stage survives the merge"
+        );
+        let after = candidates(allowed);
+        assert!(
+            after.contains(blocked),
+            "the completed merge links the group"
+        );
+        assert!(strict(&after));
+        for triple in &triples {
+            let group = candidates(&triple[0]);
+            assert!(triple.iter().all(|path| group.contains(path)));
+        }
     }
 }
