@@ -708,7 +708,7 @@ async fn plain_send_reaches_provider_and_keeps_follow_up_queued_until_reply_fini
     {
         let session = session.lock().await;
         assert_eq!(session.commands_taken, 1);
-        assert_eq!(session.thread.auto_compression_cap, Some(7_372));
+        assert_eq!(session.thread.auto_compression_cap, Some(6_553));
         assert!(!session.thread.auto_compression_cap_pending);
         let settings = session.settings.lock().unwrap();
         assert!(settings.dispatched);

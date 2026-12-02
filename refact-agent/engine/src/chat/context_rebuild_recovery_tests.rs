@@ -576,12 +576,15 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
         "data: [DONE]\n\n",
     );
-    for (label, confirmed, stale) in [
-        ("fresh", true, false),
-        ("stale", true, true),
-        ("restored", false, false),
+    // An unset cap is 80% of the 64,000 window (51,200): 55,000 reported input
+    // compacts there but would not at 90% (57,600) or at the window itself.
+    for (label, cap, reported, confirmed, stale, compacts) in [
+        ("fresh", Some(30_000), 31_000, true, false, true),
+        ("stale", Some(30_000), 31_000, true, true, false),
+        ("restored", Some(30_000), 31_000, false, false, false),
+        ("default cap", None, 55_000, true, false, true),
+        ("below default cap", None, 46_000, true, false, false),
     ] {
-        let compacts = label == "fresh";
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -615,7 +618,7 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
         s.thread.model = model.into();
         s.thread.mode = "ask".into();
         s.thread.auto_compact_enabled = Some(true);
-        s.thread.auto_compression_cap = Some(30_000);
+        s.thread.auto_compression_cap = cap;
         s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
             code_mode: false,
@@ -637,8 +640,8 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
             reply.usage = Some(crate::call_validation::ChatUsage {
                 prompt_tokens: 1_000,
                 completion_tokens: 400,
-                total_tokens: 31_400,
-                cache_read_tokens: Some(30_000),
+                total_tokens: reported + 400,
+                cache_read_tokens: Some(reported - 1_000),
                 ..Default::default()
             });
             s.add_message(reply);

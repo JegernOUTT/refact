@@ -8837,7 +8837,7 @@ use crate::chat::trajectories::save_trajectory_as;
         let thread = stateful_thread_from_config("child", &implicit);
         assert_eq!(implicit.n_ctx, 1_000_000);
         assert_eq!(thread.context_tokens_cap, None);
-        assert_eq!(thread.auto_compression_cap, Some(900_000));
+        assert_eq!(thread.auto_compression_cap, Some(800_000));
         let saved: SubchatConfig =
             serde_json::from_value(serde_json::to_value(&implicit).unwrap()).unwrap();
         assert_eq!(saved.context_tokens_cap(), None);
@@ -8845,7 +8845,7 @@ use crate::chat::trajectories::save_trajectory_as;
         let explicit = launched(Some(300_000)).unwrap();
         let thread = stateful_thread_from_config("child", &explicit);
         assert_eq!(thread.context_tokens_cap, Some(300_000));
-        assert_eq!(thread.auto_compression_cap, Some(270_000));
+        assert_eq!(thread.auto_compression_cap, Some(240_000));
         let mut legacy = serde_json::to_value(&explicit).unwrap();
         legacy
             .as_object_mut()
@@ -9099,9 +9099,9 @@ use crate::chat::trajectories::save_trajectory_as;
 
         assert_eq!(thread.id, "subchat-1");
         assert_eq!(thread.context_tokens_cap, Some(4096));
-        assert_eq!(thread.auto_compression_cap, Some(3686));
+        assert_eq!(thread.auto_compression_cap, Some(3276));
         assert!(!thread.auto_compression_cap_pending);
-        assert_eq!(thread.auto_compression_cap, Some(3686));
+        assert_eq!(thread.auto_compression_cap, Some(3276));
         assert!(!thread.auto_compression_cap_pending);
         assert_eq!(thread.task_meta, Some(task_meta));
         assert_eq!(thread.worktree, Some(worktree));

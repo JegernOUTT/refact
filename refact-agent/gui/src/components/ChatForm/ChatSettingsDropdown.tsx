@@ -62,6 +62,12 @@ import {
 } from "../ComposerKit";
 import styles from "./ChatSettingsDropdown.module.css";
 import { RecoveryPolicySettings } from "./RecoveryPolicySettings";
+import {
+  DEFAULT_AUTO_COMPRESSION_CAP_PERCENT,
+  UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
+  defaultAutoCompressionCap,
+  defaultOutputTokens,
+} from "../../utils/tokenDefaults";
 
 const MIN_OUTPUT_TOKENS = 1024;
 const MIN_COMPRESSION_TOKENS = 1024;
@@ -325,22 +331,6 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
   >(null);
   const displayThinkingBudget = localThinkingBudget ?? threadThinkingBudget;
   const displayMaxTokens = localMaxTokens ?? threadMaxTokens;
-  const maxOutputTokens = Math.max(
-    selectedModelDetail?.maxOutputTokens ?? 16384,
-    MIN_OUTPUT_TOKENS,
-  );
-  const defaultMaxTokens =
-    generationBaseline?.max_tokens ??
-    selectedModelDetail?.defaultMaxTokens ??
-    4096;
-  const maxTokensOverridden = caps.draft
-    ? caps.draft.seed.max_tokens != null
-    : threadMaxTokens != null;
-  const effectiveMaxTokens = displayMaxTokens ?? defaultMaxTokens;
-  const clampedMaxTokens = Math.min(
-    Math.max(effectiveMaxTokens, MIN_OUTPUT_TOKENS),
-    maxOutputTokens,
-  );
   const modelContextTokens =
     selectedModelDetail?.nCtx ?? MIN_COMPRESSION_TOKENS;
   const displayContextTokensCap = localContextTokensCap ?? contextTokensCap;
@@ -355,7 +345,29 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     contextTokensCap != null && contextTokensCap > 0
       ? Math.min(modelContextTokens, contextTokensCap)
       : modelContextTokens;
-  const defaultCompressionCap = Math.floor(0.9 * effectiveContextTokens);
+  const defaultMaxTokens =
+    generationBaseline?.max_tokens ??
+    defaultOutputTokens({
+      defaultMaxTokens: selectedModelDetail?.defaultMaxTokens,
+      maxOutputTokens: selectedModelDetail?.maxOutputTokens,
+      contextWindow: selectedModelDetail ? effectiveContextTokens : undefined,
+    });
+  const maxOutputTokens = Math.max(
+    selectedModelDetail?.maxOutputTokens ??
+      Math.max(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, defaultMaxTokens),
+    MIN_OUTPUT_TOKENS,
+  );
+  const maxTokensOverridden = caps.draft
+    ? caps.draft.seed.max_tokens != null
+    : threadMaxTokens != null;
+  const effectiveMaxTokens = displayMaxTokens ?? defaultMaxTokens;
+  const clampedMaxTokens = Math.min(
+    Math.max(effectiveMaxTokens, MIN_OUTPUT_TOKENS),
+    maxOutputTokens,
+  );
+  const defaultCompressionCap = defaultAutoCompressionCap(
+    effectiveContextTokens,
+  );
   const maxCompressionTokens = effectiveContextTokens;
   const minCompressionTokens = Math.min(
     MIN_COMPRESSION_TOKENS,
@@ -365,7 +377,7 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
     localAutoCompressionCap ?? threadAutoCompressionCap;
   const clampedAutoCompressionCap = Math.min(
     Math.max(
-      displayAutoCompressionCap ?? maxCompressionTokens,
+      displayAutoCompressionCap ?? defaultCompressionCap,
       minCompressionTokens,
     ),
     maxCompressionTokens,
@@ -791,13 +803,15 @@ export const ChatSettingsDropdown: React.FC<ChatSettingsDropdownProps> = ({
                   </Text>
                   <Text size="1" weight="medium">
                     {displayAutoCompressionCap ??
-                      `${formatTokens(maxCompressionTokens)} (no cap)`}
+                      `${formatTokens(defaultCompressionCap)} (default)`}
                   </Text>
                 </div>
                 <Text size="1" color="gray" className={styles.helperText}>
-                  New chats and Reset use 90% of the effective model/request
-                  context window ({formatTokens(defaultCompressionCap)}).
-                  Existing caps are retained; unset means no cap.
+                  New chats, Reset and unset caps use{" "}
+                  {DEFAULT_AUTO_COMPRESSION_CAP_PERCENT}% of the effective
+                  model/request context window (
+                  {formatTokens(defaultCompressionCap)}). Existing caps are
+                  retained.
                 </Text>
                 <div
                   className={classNames(

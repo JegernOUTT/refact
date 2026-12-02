@@ -123,6 +123,9 @@ pub(super) fn effective_context_window(model_n_ctx: usize, cap: Option<usize>) -
         .map_or(model_n_ctx, |cap| cap.min(model_n_ctx))
 }
 
+/// Output budget for chats without a per-chat, model-slot or model default.
+pub(super) const DEFAULT_OUTPUT_TOKENS: usize = 32_768;
+
 pub(super) fn requested_output_tokens(
     requested: usize,
     model: &ChatModelRecord,
@@ -135,8 +138,8 @@ pub(super) fn requested_output_tokens(
         model
             .default_max_tokens
             .filter(|limit| *limit > 0)
-            .or(model_limit.filter(|limit| *limit < context_window))
-            .unwrap_or_else(|| CommonParams::default().max_tokens)
+            // The implicit default never claims more than half of the request window.
+            .unwrap_or_else(|| DEFAULT_OUTPUT_TOKENS.min((context_window / 2).max(1)))
     };
     requested.min(model_limit.unwrap_or(usize::MAX))
 }
@@ -1138,6 +1141,32 @@ mod tests {
         crate::chat::internal_roles::plan(mode, version, content, None)
     }
 
+    #[test]
+    fn default_output_budget_is_32k_within_model_and_window_limits() {
+        let model = |max_output: Option<usize>, default: Option<usize>| ChatModelRecord {
+            max_output_tokens: max_output,
+            default_max_tokens: default,
+            ..Default::default()
+        };
+        for (requested, max_output, default, window, expected) in [
+            (0, None, None, 1_000_000, 32_768),
+            (0, Some(128_000), None, 1_000_000, 32_768),
+            (0, Some(8_192), None, 1_000_000, 8_192),
+            (0, None, None, 16_384, 8_192),
+            (0, Some(500_000), None, 12_000, 6_000),
+            (0, Some(16_000), Some(8_192), 1_000_000, 8_192),
+            (0, Some(4_096), Some(8_192), 1_000_000, 4_096),
+            (50_000, Some(128_000), None, 1_000_000, 50_000),
+            (200_000, Some(128_000), None, 1_000_000, 128_000),
+        ] {
+            assert_eq!(
+                requested_output_tokens(requested, &model(max_output, default), window),
+                expected,
+                "requested {requested}, model max {max_output:?}, model default {default:?}, window {window}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn request_output_fits_grok_context_with_frozen_prompt_and_tools() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -1158,11 +1187,6 @@ mod tests {
             model: id.into(),
             ..Default::default()
         };
-        let meta = ChatMeta {
-            chat_id: "grok-budget-test".into(),
-            context_tokens_cap: Some(12_000),
-            ..Default::default()
-        };
         let system = "system prompt ".repeat(700);
         let schema = json!({"type":"function","function":{"name":"test_tool","description":"description ".repeat(900)}});
         let options = ChatPrepareOptions {
@@ -1178,11 +1202,23 @@ mod tests {
             }),
             ..Default::default()
         };
-        for (requested, expected) in [(0, 4096), (1_000, 1_000), (500_000, 0)] {
+        let mut sent = Vec::new();
+        for (request_cap, requested) in [
+            (Some(12_000), 0),
+            (Some(12_000), 1_000),
+            (Some(12_000), 500_000),
+            (None, 0),
+        ] {
+            let meta = ChatMeta {
+                chat_id: "grok-budget-test".into(),
+                context_tokens_cap: request_cap,
+                ..Default::default()
+            };
+            let window = request_cap.unwrap_or(256_000);
             let messages = vec![ChatMessage::new("user".into(), "hello".into())];
             let ccx = AtCommandsContext::new_from_app(
                 app.clone(),
-                12_000,
+                window,
                 1,
                 false,
                 messages.clone(),
@@ -1217,15 +1253,20 @@ mod tests {
                 panic!("unexpected pending request")
             };
             let req = prepared.llm_request;
-            assert_eq!(req.params.n_ctx, Some(12_000));
+            assert_eq!(req.params.n_ctx, Some(window));
             assert_eq!(req.messages[0].content.content_text_only(), system);
             assert_eq!(req.tools.as_deref(), Some(std::slice::from_ref(&schema)));
-            if expected == 0 {
-                assert!((4_096..5_200).contains(&req.params.max_tokens));
-            } else {
-                assert_eq!(req.params.max_tokens, expected);
-            }
+            sent.push(req.params.max_tokens);
         }
+        // The room left in the 12K request window by the frozen prompt and tools.
+        let room = sent[2];
+        assert!((4_097..5_200).contains(&room), "{room}");
+        // The implicit default (32K, at most half of the window: 6,000) and the
+        // inherited 500K ceiling are both clamped to that room.
+        assert_eq!(sent[0], room.min(6_000));
+        assert_eq!(sent[1], 1_000);
+        // Without the request cap the implicit default is the full 32K.
+        assert_eq!(sent[3], DEFAULT_OUTPUT_TOKENS);
     }
 
     #[tokio::test]

@@ -74,14 +74,16 @@ test("rebuilt disclosures, archive, legacy gate, cap reset and navigation", asyn
     .getByRole("button", { name: /openai_codex_personal\/gpt-5\.5 · 128K/ })
     .click();
   await page.getByRole("button", { name: "Token limits", exact: true }).click();
-  await expect(page.getByText(/New chats and Reset use 90%/)).toBeVisible();
+  await expect(
+    page.getByText(/New chats, Reset and unset caps use 80%/),
+  ).toBeVisible();
   await page
     .getByRole("button", { name: "Reset auto-compression cap", exact: true })
     .click();
   await expect(
     page.getByRole("slider", { name: "Auto-compression cap", exact: true }),
-  ).toHaveAttribute("aria-valuenow", "115200");
-  await testInfo.attach("ninety-percent-reset", {
+  ).toHaveAttribute("aria-valuenow", "102400");
+  await testInfo.attach("eighty-percent-reset", {
     body: await page.locator("body").ariaSnapshot(),
     contentType: "text/plain",
   });

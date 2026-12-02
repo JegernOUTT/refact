@@ -4,6 +4,10 @@ import { RotateCcw } from "lucide-react";
 import { IconButton, FieldSlider, FieldSwitch, SegmentedControl } from "../ui";
 import { useGetCapsQuery } from "../../services/refact/caps";
 import { ReasoningIcon } from "../../features/Providers/ProviderForm/ProviderModelsList/components/CapabilityIcons";
+import {
+  UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
+  defaultOutputTokens,
+} from "../../utils/tokenDefaults";
 import styles from "./ModelSamplingParams.module.css";
 
 export type SamplingValues = {
@@ -55,8 +59,14 @@ export const ModelSamplingParams: React.FC<ModelSamplingParamsProps> = ({
     return m ?? null;
   }, [model, capsData]);
 
-  const defaultMaxTokens = modelDetail?.default_max_tokens ?? 4096;
-  const maxOutputTokens = modelDetail?.max_output_tokens ?? 16384;
+  const defaultMaxTokens = defaultOutputTokens({
+    defaultMaxTokens: modelDetail?.default_max_tokens,
+    maxOutputTokens: modelDetail?.max_output_tokens,
+    contextWindow: modelDetail?.n_ctx,
+  });
+  const maxOutputTokens =
+    modelDetail?.max_output_tokens ??
+    Math.max(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, defaultMaxTokens);
   const reasoningEffortOptions = modelDetail?.reasoning_effort_options;
   const supportsThinkingBudget = modelDetail?.supports_thinking_budget ?? false;
   const supportsReasoning =

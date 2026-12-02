@@ -130,7 +130,7 @@ describe("ChatSettingsDropdown", () => {
     );
   });
 
-  test("shows the 90% default and resets auto-compression cap", async () => {
+  test("shows the 80% default and resets auto-compression cap", async () => {
     const chat = chatStateWithReasoning(false);
     const runtime = chat.threads[chat.current_thread_id];
     runtime.thread.auto_compression_cap = 8192;
@@ -142,7 +142,7 @@ describe("ChatSettingsDropdown", () => {
     await user.click(screen.getByRole("button", { name: /Token limits/ }));
     expect(screen.getByText("Auto-compression cap")).toBeInTheDocument();
     expect(
-      screen.getByText(/90% of the effective model\/request/i),
+      screen.getByText(/80% of the effective model\/request/i),
     ).toBeInTheDocument();
     expect(screen.getAllByText("200K").length).toBeGreaterThan(0);
     expect(
@@ -156,9 +156,43 @@ describe("ChatSettingsDropdown", () => {
     expect(
       store.getState().chat.threads[chat.current_thread_id]?.thread
         .auto_compression_cap,
-    ).toBe(180000);
-    expect(screen.getByText("180000")).toBeInTheDocument();
+    ).toBe(160000);
+    expect(screen.getByText("160000")).toBeInTheDocument();
   });
+
+  test.each([
+    [undefined, undefined, 32768],
+    [8192, undefined, 8192],
+    [undefined, 20000, 10000],
+  ])(
+    "defaults max output tokens to 32K within model limit %s and request cap %s",
+    async (maxOutputTokens, requestCap, expected) => {
+      caps = {
+        ...STUB_CAPS_RESPONSE,
+        chat_models: {
+          ...STUB_CAPS_RESPONSE.chat_models,
+          "openai/o1": {
+            ...STUB_CAPS_RESPONSE.chat_models["openai/o1"],
+            max_output_tokens: maxOutputTokens,
+          },
+        },
+      };
+      const chat = chatStateWithReasoning(false);
+      chat.threads[chat.current_thread_id].thread.context_tokens_cap =
+        requestCap;
+      const { user } = render(<ChatSettingsDropdown />, {
+        preloadedState: { chat, config },
+      });
+      await user.click(
+        await screen.findByRole("button", { name: /openai\/o1/ }),
+      );
+      await user.click(screen.getByRole("button", { name: /Token limits/ }));
+      expect(screen.getByText(`${expected} (default)`)).toBeInTheDocument();
+      expect(
+        screen.getByRole("slider", { name: "Max output tokens" }),
+      ).toHaveAttribute("aria-valuenow", String(expected));
+    },
+  );
 
   test("allows auto-compression cap changes while waiting but not while streaming", async () => {
     const chat = chatStateWithReasoning(false);
@@ -181,7 +215,7 @@ describe("ChatSettingsDropdown", () => {
     expect(
       store.getState().chat.threads[chat.current_thread_id]?.thread
         .auto_compression_cap,
-    ).toBe(180000);
+    ).toBe(160000);
 
     await user.keyboard("{Escape}");
     store.dispatch(
@@ -206,12 +240,15 @@ describe("ChatSettingsDropdown", () => {
     await user.click(await screen.findByRole("button", { name: /openai\/o1/ }));
     await user.click(screen.getByRole("button", { name: /Token limits/ }));
 
-    // Restored unset caps remain uncapped until the user explicitly resets.
+    // An unset cap compresses at the 80% default rather than running uncapped.
     expect(
       store.getState().chat.threads[chat.current_thread_id]?.thread
         .auto_compression_cap,
     ).toBeUndefined();
-    expect(screen.getByText("200K (no cap)")).toBeInTheDocument();
+    expect(screen.getByText("160K (default)")).toBeInTheDocument();
+    expect(
+      screen.getByRole("slider", { name: "Auto-compression cap" }),
+    ).toHaveAttribute("aria-valuenow", "160000");
     expect(
       screen.getByRole("button", { name: "Reset auto-compression cap" }),
     ).toBeInTheDocument();
@@ -225,7 +262,7 @@ describe("ChatSettingsDropdown", () => {
       store.getState().chat.threads[chat.current_thread_id]?.thread
         .auto_compression_cap;
     expect(typeof cap).toBe("number");
-    expect(cap).toBeLessThan(200000);
+    expect(cap).toBeLessThan(160000);
 
     await user.click(
       screen.getByRole("button", { name: "Reset auto-compression cap" }),
@@ -233,18 +270,18 @@ describe("ChatSettingsDropdown", () => {
     expect(
       store.getState().chat.threads[chat.current_thread_id]?.thread
         .auto_compression_cap,
-    ).toBe(180000);
-    expect(screen.getByText("180000")).toBeInTheDocument();
+    ).toBe(160000);
+    expect(screen.getByText("160000")).toBeInTheDocument();
   });
 
   test.each([
-    [512, 460],
-    [100001, 90000],
-    [300000, 180000],
-    [0, 180000],
-    [-1, 180000],
+    [512, 409],
+    [100001, 80000],
+    [300000, 160000],
+    [0, 160000],
+    [-1, 160000],
   ])(
-    "reset respects positive request cap %s and floors 90%% to %s",
+    "reset respects positive request cap %s and floors 80%% to %s",
     async (requestCap, expectedCap) => {
       const chat = chatStateWithReasoning(false);
       const thread = chat.threads[chat.current_thread_id].thread;
@@ -352,7 +389,7 @@ describe("ChatSettingsDropdown", () => {
       );
       expect(
         store.getState().chat.threads[threadId]?.thread.auto_compression_cap,
-      ).toBe(900000);
+      ).toBe(800000);
     },
   );
 

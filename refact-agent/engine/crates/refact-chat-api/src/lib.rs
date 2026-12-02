@@ -731,7 +731,8 @@ pub struct ThreadParams {
     pub context_tokens_cap: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compression_cap: Option<usize>,
-    /// Only new chats opt in; missing persisted fields must remain legacy/unset.
+    /// Only new chats persist a resolved default; missing persisted fields stay
+    /// unset, and the gate then applies the default share of the window.
     #[serde(default)]
     pub auto_compression_cap_pending: bool,
     pub include_project_info: bool,
@@ -787,18 +788,23 @@ impl refact_core::worktree_meta::WorktreeThread for ThreadParams {
     }
 }
 
-/// Ninety percent of the smallest known positive context window. Unknown windows
+/// Share of the context window at which proactive compression starts when a chat
+/// has no explicit cap.
+pub const DEFAULT_AUTO_COMPRESSION_CAP_PERCENT: usize = 80;
+
+/// Eighty percent of the smallest known positive context window. Unknown windows
 /// remain unset; integer arithmetic avoids rounding and overflow surprises.
 pub fn default_auto_compression_cap(
     model_window: Option<usize>,
     request_window: Option<usize>,
 ) -> Option<usize> {
+    const PERCENT: usize = DEFAULT_AUTO_COMPRESSION_CAP_PERCENT;
     [model_window, request_window]
         .into_iter()
         .flatten()
         .filter(|window| *window > 0)
         .min()
-        .map(|window| window / 10 * 9 + window % 10 * 9 / 10)
+        .map(|window| window / 100 * PERCENT + window % 100 * PERCENT / 100)
 }
 
 impl ThreadParams {
@@ -834,6 +840,23 @@ impl ThreadParams {
 
     pub fn auto_compact_enabled_effective(&self) -> bool {
         self.auto_compact_enabled.unwrap_or(true)
+    }
+
+    /// Token threshold for proactive compression against a model window. A positive
+    /// explicit cap wins (bounded by the request window), an unset cap uses the
+    /// default share of that window, and an explicit zero leaves only the window.
+    pub fn effective_auto_compression_cap(&self, model_window: usize) -> usize {
+        let window = [Some(model_window), self.context_tokens_cap]
+            .into_iter()
+            .flatten()
+            .filter(|window| *window > 0)
+            .min()
+            .unwrap_or(model_window);
+        match self.auto_compression_cap {
+            Some(0) => window,
+            Some(cap) => cap.min(window),
+            None => default_auto_compression_cap(Some(window), None).unwrap_or(window),
+        }
     }
 }
 
@@ -2494,28 +2517,28 @@ mod tests {
     }
 
     #[test]
-    fn new_chat_cap_is_90_percent_of_smallest_positive_window() {
+    fn new_chat_cap_is_80_percent_of_smallest_positive_window() {
         assert_eq!(
             default_auto_compression_cap(Some(1000), Some(800)),
-            Some(720)
+            Some(640)
         );
-        assert_eq!(default_auto_compression_cap(Some(0), Some(1000)), Some(900));
+        assert_eq!(default_auto_compression_cap(Some(0), Some(1000)), Some(800));
         assert_eq!(default_auto_compression_cap(None, Some(0)), None);
         assert_eq!(default_auto_compression_cap(Some(1), None), Some(0));
         let mut params = ThreadParams::default();
         params.initialize_new_chat_compression_cap(Some(1000), None);
-        assert_eq!(params.auto_compression_cap, Some(900));
+        assert_eq!(params.auto_compression_cap, Some(800));
         params.initialize_new_chat_compression_cap(Some(2000), None);
         assert_eq!(
             params.auto_compression_cap,
-            Some(900),
+            Some(800),
             "model switch preserves stored cap"
         );
         params.auto_compression_cap = None;
         params.initialize_new_chat_compression_cap(Some(2000), None);
         assert_eq!(
             params.auto_compression_cap,
-            Some(1800),
+            Some(1600),
             "explicit reset recomputes"
         );
         params.auto_compression_cap = Some(0);
@@ -2559,14 +2582,16 @@ mod tests {
         let mut params: ThreadParams =
             serde_json::from_value(serde_json::to_value(params).unwrap()).unwrap();
         assert!(params.resolve_pending_compression_cap(Some(1000)));
-        assert_eq!(params.auto_compression_cap, Some(720));
+        assert_eq!(params.auto_compression_cap, Some(640));
         assert!(!params.auto_compression_cap_pending);
         assert!(!params.resolve_pending_compression_cap(Some(2000)));
-        assert_eq!(params.auto_compression_cap, Some(720));
-        assert_eq!(default_auto_compression_cap(Some(19), None), Some(17));
+        assert_eq!(params.auto_compression_cap, Some(640));
+        assert_eq!(default_auto_compression_cap(Some(19), None), Some(15));
+        assert_eq!(default_auto_compression_cap(Some(512), None), Some(409));
+        assert_eq!(default_auto_compression_cap(Some(8192), None), Some(6553));
         assert_eq!(
             default_auto_compression_cap(Some(usize::MAX), None),
-            Some(usize::MAX / 10 * 9 + usize::MAX % 10 * 9 / 10)
+            Some(usize::MAX / 100 * 80 + usize::MAX % 100 * 80 / 100)
         );
     }
 
@@ -2583,6 +2608,45 @@ mod tests {
             assert!(!params.resolve_pending_compression_cap(Some(1000)));
             assert_eq!(params.auto_compression_cap, Some(cap));
         }
+    }
+
+    #[test]
+    fn effective_cap_defaults_unset_chats_to_80_percent_of_the_request_window() {
+        let unset = ThreadParams {
+            auto_compression_cap: None,
+            auto_compression_cap_pending: false,
+            ..Default::default()
+        };
+        assert_eq!(unset.effective_auto_compression_cap(1_000_000), 800_000);
+        let request_capped = ThreadParams {
+            context_tokens_cap: Some(200_000),
+            ..unset.clone()
+        };
+        assert_eq!(
+            request_capped.effective_auto_compression_cap(1_000_000),
+            160_000
+        );
+        let explicit = ThreadParams {
+            auto_compression_cap: Some(665_600),
+            ..unset.clone()
+        };
+        assert_eq!(explicit.effective_auto_compression_cap(1_000_000), 665_600);
+        assert_eq!(
+            ThreadParams {
+                context_tokens_cap: Some(500_000),
+                ..explicit.clone()
+            }
+            .effective_auto_compression_cap(1_000_000),
+            500_000
+        );
+        let opted_out = ThreadParams {
+            auto_compression_cap: Some(0),
+            ..unset
+        };
+        assert_eq!(
+            opted_out.effective_auto_compression_cap(1_000_000),
+            1_000_000
+        );
     }
 
     #[test]

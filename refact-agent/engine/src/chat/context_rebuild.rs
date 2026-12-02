@@ -2272,16 +2272,7 @@ pub async fn apply_context_rebuild_with_reason(
         } else {
             super::config::tokens().default_n_ctx
         };
-        let cap = [
-            Some(n_ctx),
-            thread.context_tokens_cap,
-            thread.auto_compression_cap,
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|v| *v > 0)
-        .min()
-        .unwrap_or(n_ctx);
+        let cap = thread.effective_auto_compression_cap(n_ctx);
         let fallback_mandatory = tokenizer
             .is_none()
             .then(|| frozen_request_cost(thread, None).ok())
@@ -2871,15 +2862,14 @@ mod tests {
         let window = 256_000;
         let mandatory = mandatory_request_tokens(&thread, None).unwrap();
         let automatic = super::super::prepare::requested_output_tokens(0, &model, window);
-        assert_eq!(automatic, 4096);
-        let expected = window - mandatory - automatic;
+        assert_eq!(automatic, super::super::prepare::DEFAULT_OUTPUT_TOKENS);
         assert_eq!(
             payload_request_cap(&thread, window, automatic, None),
-            Ok(expected)
+            Ok(window - mandatory - automatic)
         );
         assert_eq!(
             payload_request_cap(&thread, window, 8192, None),
-            Ok(expected - 4096)
+            Ok(window - mandatory - 8192)
         );
         let room = window - mandatory;
         for desired in [room - 1, room, room + 1, 500_000] {

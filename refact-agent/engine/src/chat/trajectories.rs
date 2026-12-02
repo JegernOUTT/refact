@@ -14354,10 +14354,10 @@ mod tests {
         assert!(!loaded.thread.resolve_pending_compression_cap(None));
         assert_eq!(loaded.thread.auto_compression_cap, None);
         assert!(loaded.thread.resolve_pending_compression_cap(Some(80_000)));
-        assert_eq!(loaded.thread.auto_compression_cap, Some(72_000));
+        assert_eq!(loaded.thread.auto_compression_cap, Some(64_000));
         save_trajectory_as(gcx.clone(), &loaded.thread, &loaded.messages).await;
         let restored = load_trajectory_for_chat(gcx, chat_id).await.unwrap();
-        assert_eq!(restored.thread.auto_compression_cap, Some(72_000));
+        assert_eq!(restored.thread.auto_compression_cap, Some(64_000));
         assert!(!restored.thread.auto_compression_cap_pending);
     }
 

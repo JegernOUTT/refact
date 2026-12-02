@@ -42,6 +42,10 @@ import {
 } from "../../services/refact/providers";
 import { useGetCapsQuery } from "../../services/refact/caps";
 import { useGetDraftQuery } from "../../services/refact/buddy";
+import {
+  UNKNOWN_MODEL_MAX_OUTPUT_TOKENS,
+  defaultOutputTokens,
+} from "../../utils/tokenDefaults";
 
 import type { Config } from "../Config/configSlice";
 import { BuddyDraftPreview } from "../Buddy/BuddyDraftPreview";
@@ -153,6 +157,7 @@ const ModelTypeSection: React.FC<{
   const modelDetail = effectiveModel
     ? (chatModels?.[effectiveModel] as
         | {
+            n_ctx?: number;
             default_max_tokens?: number | null;
             max_output_tokens?: number | null;
             reasoning_effort_options?: string[] | null;
@@ -161,8 +166,14 @@ const ModelTypeSection: React.FC<{
           }
         | undefined)
     : undefined;
-  const defaultMaxTokens = modelDetail?.default_max_tokens ?? 4096;
-  const maxOutputTokens = modelDetail?.max_output_tokens ?? 16384;
+  const defaultMaxTokens = defaultOutputTokens({
+    defaultMaxTokens: modelDetail?.default_max_tokens,
+    maxOutputTokens: modelDetail?.max_output_tokens,
+    contextWindow: modelDetail?.n_ctx,
+  });
+  const maxOutputTokens =
+    modelDetail?.max_output_tokens ??
+    Math.max(UNKNOWN_MODEL_MAX_OUTPUT_TOKENS, defaultMaxTokens);
   const reasoningEffortOptions = modelDetail?.reasoning_effort_options;
   const supportsThinkingBudget = modelDetail?.supports_thinking_budget ?? false;
   const supportsReasoning =
