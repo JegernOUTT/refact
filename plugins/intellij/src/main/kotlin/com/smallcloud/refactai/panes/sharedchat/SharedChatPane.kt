@@ -48,7 +48,10 @@ import com.smallcloud.refactai.modes.diff.waitingDiff
 import com.smallcloud.refactai.notifications.emitChat
 import com.smallcloud.refactai.panes.sharedchat.Events.ActiveFile.ActiveFileToChat
 import com.smallcloud.refactai.panes.sharedchat.Events.Editor
+import com.smallcloud.refactai.panes.sharedchat.browser.BOOTSTRAP_DEFERRAL_MS
 import com.smallcloud.refactai.panes.sharedchat.browser.ChatWebView
+import com.smallcloud.refactai.panes.sharedchat.browser.StartupPage
+import com.smallcloud.refactai.panes.sharedchat.browser.startupPageFor
 import com.smallcloud.refactai.settings.AppSettingsConfigurable
 import com.smallcloud.refactai.struct.ChatMessage
 import com.smallcloud.refactai.utils.EventDebouncer
@@ -342,6 +345,19 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
         }
     }
 
+    private fun lspHolderOrNull() = runCatching { project.service<com.smallcloud.refactai.lsp.LSPProcessHolder>() }.getOrNull()
+
+    private fun syncStartupPage() {
+        if (project.isDisposed || !browserLazy.isInitialized()) return
+        val holder = lspHolderOrNull()
+        val status = holder?.backendConnectionStatus()
+        when (startupPageFor(daemonGuiUrlOrNull(), status, holder?.connectionIssue())) {
+            StartupPage.DAEMON_GUI -> maybeNavigateToDaemonGui()
+            StartupPage.BOOTSTRAP -> browser.loadBootstrapIfDeferred("engine is ${status?.wireName}")
+            StartupPage.HOLD -> Unit
+        }
+    }
+
     private fun handleOpenChatInBrowser() {
         ApplicationManager.getApplication().invokeLater {
             val holder = project.service<com.smallcloud.refactai.lsp.LSPProcessHolder>()
@@ -442,9 +458,7 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
 
                 override fun backendConnectionStatusChanged(newStatus: LSPBackendConnectionStatus) {
                     this@SharedChatPane.sendUserConfig()
-                    if (newStatus == LSPBackendConnectionStatus.READY) {
-                        this@SharedChatPane.maybeNavigateToDaemonGui()
-                    }
+                    this@SharedChatPane.syncStartupPage()
                 }
             })
 
@@ -1166,10 +1180,16 @@ class SharedChatPane(val project: Project) : JPanel(), Disposable {
     }
 
     private val browserLazy = lazy {
-        val webView = ChatWebView(this.editor, daemonGuiUrlOrNull()) { event ->
+        val holder = lspHolderOrNull()
+        val status = holder?.backendConnectionStatus()
+        val issue = holder?.connectionIssue()
+        val daemonGuiUrl = daemonGuiUrlOrNull() // after the status, so an attach completing in between yields the URL
+        val hold = startupPageFor(daemonGuiUrl, status, issue) == StartupPage.HOLD
+        // The status listener skips changes published while the browser is being built.
+        ApplicationManager.getApplication().invokeLater { syncStartupPage() }
+        ChatWebView(this.editor, daemonGuiUrl, BOOTSTRAP_DEFERRAL_MS.takeIf { hold }) { event ->
             paneScope.launch { handleEvent(event) }
         }
-        webView
     }
     private val browser by browserLazy
 

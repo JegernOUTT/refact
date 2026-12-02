@@ -7,6 +7,7 @@ import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
@@ -25,6 +26,8 @@ import com.smallcloud.refactai.eventbus.BusProtocolException
 import com.smallcloud.refactai.eventbus.ViewRelay
 import com.smallcloud.refactai.eventbus.parseStrictJson
 import com.smallcloud.refactai.eventbus.isBusRequest
+import com.smallcloud.refactai.lsp.LSPBackendConnectionStatus
+import com.smallcloud.refactai.lsp.LSPConnectionIssue
 import com.smallcloud.refactai.lsp.LSPProcessHolder
 import com.smallcloud.refactai.modes.ModeProvider
 import com.smallcloud.refactai.panes.sharedchat.Editor
@@ -110,6 +113,25 @@ private fun daemonGuiDocumentUrl(rawUrl: String?): String? = canonicalizeDaemonG
 internal fun selectChatStartupMode(documentUrl: String?): ChatStartupMode {
     return if (daemonGuiDocumentUrl(documentUrl) != null) ChatStartupMode.DAEMON_GUI else ChatStartupMode.BOOTSTRAP
 }
+
+internal const val BOOTSTRAP_DEFERRAL_MS = 5_000L
+
+internal enum class StartupPage { DAEMON_GUI, HOLD, BOOTSTRAP }
+
+/** While a clean attach is in flight the bundled page is held back, so the daemon GUI can be the only boot. */
+internal fun startupPageFor(
+    daemonGuiUrl: String?,
+    status: LSPBackendConnectionStatus?,
+    issue: LSPConnectionIssue?,
+): StartupPage = when {
+    canonicalizeDaemonGuiUrl(daemonGuiUrl) != null -> StartupPage.DAEMON_GUI
+    issue == null && (status == LSPBackendConnectionStatus.CONNECTING || status == LSPBackendConnectionStatus.STARTING) -> StartupPage.HOLD
+    else -> StartupPage.BOOTSTRAP
+}
+
+/** The daemon rejected the project GUI document (stale project or token); it can never boot, so the bundled page takes over. */
+internal fun isRejectedDaemonGuiDocument(documentUrl: String?, httpStatusCode: Int): Boolean =
+    httpStatusCode in 400..499 && selectChatStartupMode(documentUrl) == ChatStartupMode.DAEMON_GUI
 
 internal fun shouldNavigateToDaemonGui(currentUrl: String?, targetDaemonGuiUrl: String?): Boolean {
     val canonicalTarget = canonicalizeDaemonGuiUrl(targetDaemonGuiUrl) ?: return false
@@ -433,6 +455,7 @@ internal fun buildChatBridgeScript(injectMessage: (String) -> String, injectLink
 class ChatWebView(
     val editor: Editor,
     initialDaemonGuiUrl: String? = null,
+    deferBootstrapMs: Long? = null,
     val messageHandler: (event: Events.FromChat) -> Unit,
 ) : Disposable {
     private val logger = Logger.getInstance(ChatWebView::class.java)
@@ -449,6 +472,11 @@ class ChatWebView(
     private val lastPingSentAt = AtomicLong(System.currentTimeMillis())
     private val lastPongAt = AtomicLong(System.currentTimeMillis())
     private val pingInFlight = AtomicBoolean(false)
+    private val firstPage = FirstPageHold { url ->
+        initializationState.set(0)
+        jbcefBrowser.loadURL(url)
+    }
+    private var bootstrapFallbackTimer: Timer? = null
     private val busBridge = ChatBusPageBridge(open = { post -> LSPProcessHolder.getInstance(editor.project).openBusView(post) })
     private lateinit var pingQuery: JBCefJSQuery
     private lateinit var readyQuery: JBCefJSQuery
@@ -727,7 +755,11 @@ class ChatWebView(
             jbcefBrowser.createImmediately()
             val initialDaemonGui = canonicalizeDaemonGuiUrl(initialDaemonGuiUrl)?.takeIf { pendingDaemonGuiUrl.compareAndSet(null, it) }
             initialDaemonGui?.let(busBridge::trust)
-            jbcefBrowser.loadURL(initialDaemonGui?.let(::daemonRelayNavigationUrl) ?: REFACT_BOOTSTRAP_URL)
+            when {
+                initialDaemonGui != null -> requestPage(daemonRelayNavigationUrl(initialDaemonGui))
+                deferBootstrapMs != null -> deferBootstrap(deferBootstrapMs)
+                else -> requestPage(REFACT_BOOTSTRAP_URL)
+            }
 
             logger.info("ChatWebView initialization completed successfully")
 
@@ -1272,6 +1304,11 @@ class ChatWebView(
                         logger.info("Retrying the daemon project GUI navigation that an earlier load aborted")
                         return
                     }
+                    if (isRejectedDaemonGuiDocument(frame.url, httpStatusCode)) {
+                        logger.warn("Daemon project GUI answered HTTP $httpStatusCode; showing the bundled startup page")
+                        fallBackFromDaemonGui(frame.url)
+                        return
+                    }
                 }
                 logger.info("Load end event - HTTP status: $httpStatusCode, state: ${initializationState.get()}")
                 if (!disposing.get() && initializationState.get() == 1) {
@@ -1308,17 +1345,7 @@ class ChatWebView(
                 logger.error("JCEF load error: code=$errorCode, text=$errorText, url=$failedUrl")
 
                 if (frame?.isMain == true && selectChatStartupMode(failedUrl) == ChatStartupMode.DAEMON_GUI) {
-                    val pending = pendingDaemonGuiUrl.get()
-                    if (pending != null && daemonGuiIdentity(daemonGuiDocumentUrl(failedUrl)) == daemonGuiIdentity(pending)) {
-                        pendingDaemonGuiUrl.compareAndSet(pending, null)
-                    }
-                    daemonGuiMode.set(false)
-                    currentLoadedUrl.set(REFACT_BOOTSTRAP_URL)
-                    ApplicationManager.getApplication().invokeLater {
-                        if (!disposing.get() && !jbcefBrowser.isDisposed && pendingDaemonGuiUrl.get() == null && !daemonGuiMode.get()) {
-                            jbcefBrowser.loadURL(REFACT_BOOTSTRAP_URL)
-                        }
-                    }
+                    fallBackFromDaemonGui(failedUrl)
                 }
 
                 val errorMsg = "Browser load failed: $errorText (code: $errorCode, url: $failedUrl)"
@@ -1342,8 +1369,23 @@ class ChatWebView(
         }, cefBrowser)
     }
 
+    private fun fallBackFromDaemonGui(failedUrl: String?) {
+        val pending = pendingDaemonGuiUrl.get()
+        if (pending != null && daemonGuiIdentity(daemonGuiDocumentUrl(failedUrl)) == daemonGuiIdentity(pending)) {
+            pendingDaemonGuiUrl.compareAndSet(pending, null)
+        }
+        daemonGuiMode.set(false)
+        initializationState.set(0)
+        currentLoadedUrl.set(REFACT_BOOTSTRAP_URL)
+        ApplicationManager.getApplication().invokeLater {
+            if (!disposing.get() && !jbcefBrowser.isDisposed && pendingDaemonGuiUrl.get() == null && !daemonGuiMode.get()) {
+                jbcefBrowser.loadURL(REFACT_BOOTSTRAP_URL)
+            }
+        }
+    }
+
     private fun runStartupForCurrentMode() {
-        if (disposing.get()) return
+        if (disposing.get() || !firstPage.requested) return
         if (daemonGuiMode.get()) {
             logger.info("Setting up daemon project GUI (self-rendering)")
             setupDaemonGuiReady()
@@ -1500,6 +1542,32 @@ class ChatWebView(
 
     fun isDaemonGuiMode(): Boolean = daemonGuiMode.get()
 
+    private fun requestPage(url: String) = firstPage.request(url)
+
+    fun isPageRequested(): Boolean = firstPage.requested
+
+    /** EDT only: runs [listener] once the first page load is issued. */
+    fun whenPageRequested(listener: () -> Unit) = firstPage.whenRequested(listener)
+
+    private fun deferBootstrap(delayMs: Long) {
+        firstPage.hold()
+        logger.info("Holding the bundled startup page for up to ${delayMs}ms while the engine attaches")
+        bootstrapFallbackTimer = Timer(delayMs.toInt()) { loadBootstrapIfDeferred("the engine is still attaching after ${delayMs}ms") }.apply {
+            isRepeats = false
+            start()
+        }
+    }
+
+    /** Loads the bundled startup page if it is still held back for a fast attach. */
+    fun loadBootstrapIfDeferred(reason: String) {
+        if (disposing.get() || !firstPage.held) return
+        ApplicationManager.getApplication().invokeLater({
+            if (disposing.get() || jbcefBrowser.isDisposed || !firstPage.held) return@invokeLater
+            logger.info("Loading the bundled startup page: $reason")
+            runCatching { firstPage.release() }.onFailure { logger.warn("Failed to load the bundled startup page", it) }
+        }, ModalityState.any())
+    }
+
     fun loadDaemonGuiUrl(rawUrl: String?): Boolean {
         if (disposing.get()) return false
         val canonical = canonicalizeDaemonGuiUrl(rawUrl) ?: return false
@@ -1508,21 +1576,23 @@ class ChatWebView(
 
         initializationState.set(0)
 
-        ApplicationManager.getApplication().invokeLater {
+        ApplicationManager.getApplication().invokeLater({
             if (disposing.get() || jbcefBrowser.isDisposed) {
                 pendingDaemonGuiUrl.compareAndSet(canonical, null)
                 return@invokeLater
             }
-            logger.info("Navigating chat webview to daemon project GUI")
+            val first = !firstPage.requested
+            logger.info(if (first) "Opening the daemon project GUI as the first page" else "Navigating chat webview to daemon project GUI")
             if (bootstrapDaemonDiagnostics.getAndSet(false)) pendingDaemonDiagnostics.set(true)
             try {
                 busBridge.trust(canonical)
-                jbcefBrowser.loadURL(daemonRelayNavigationUrl(canonical))
+                requestPage(daemonRelayNavigationUrl(canonical))
             } catch (e: Exception) {
                 pendingDaemonGuiUrl.compareAndSet(canonical, null)
                 logger.warn("Failed to navigate chat webview to daemon project GUI", e)
+                if (first) runCatching { requestPage(REFACT_BOOTSTRAP_URL) }.onFailure { logger.warn("Failed to load the bundled startup page", it) }
             }
-        }
+        }, ModalityState.any())
         return true
     }
 
@@ -1596,6 +1666,9 @@ class ChatWebView(
     override fun dispose() {
         disposing.set(true)
         logger.info("Disposing ChatWebView")
+        bootstrapFallbackTimer?.stop()
+        bootstrapFallbackTimer = null
+        firstPage.clear()
 
         try {
             busBridge.dispose()

@@ -7,6 +7,9 @@ import com.intellij.openapi.application.invokeLater
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.ui.components.JBLoadingPanel
+import com.smallcloud.refactai.RefactAIBundle
 import com.smallcloud.refactai.struct.ChatMessage
 import java.awt.BorderLayout
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,15 +25,14 @@ class ChatPanes(val project: Project) : Disposable {
     }
     private val isRecreating = AtomicBoolean(false)
     private var pendingDaemonDiagnostics = false
+    private var focusOnMount = false
 
     private fun setupPanes() {
         invokeLater {
             holder.removeAll()
             try {
                 pane = SharedChatPane(project).also { Disposer.register(this, it) }
-                component = pane?.webView?.component
-                component?.let { pane?.attachMountedComponent(it) }
-                holder.add(component)
+                pane?.let { mount(it) }
 
                 // Set up mode switch callback for dynamic crash recovery
                 pane?.chatWebView?.setModeSwitchCallback {
@@ -77,9 +79,7 @@ class ChatPanes(val project: Project) : Disposable {
                 holder.removeAll()
 
                 pane = SharedChatPane(project).also { Disposer.register(this, it) }
-                component = pane?.webView?.component
-                component?.let { pane?.attachMountedComponent(it) }
-                holder.add(component)
+                pane?.let { mount(it) }
 
                 pane?.chatWebView?.setModeSwitchCallback {
                     logger.warn("Mode switch requested but already switched, attempting reload")
@@ -99,6 +99,34 @@ class ChatPanes(val project: Project) : Disposable {
                 showErrorPanel("Recovery failed: ${e.message}")
             } finally {
                 isRecreating.set(false)
+            }
+        }
+    }
+
+    /** Shows a native loading indicator until the webview issues its first page load. */
+    private fun mount(mounted: SharedChatPane) {
+        val browserComponent = mounted.webView.component
+        component = browserComponent
+        mounted.attachMountedComponent(browserComponent)
+        if (mounted.chatWebView.isPageRequested()) {
+            holder.add(browserComponent)
+            return
+        }
+        val loading = JBLoadingPanel(BorderLayout(), mounted).apply {
+            setLoadingText(RefactAIBundle.message("chat.connecting"))
+            startLoading()
+        }
+        holder.add(loading)
+        mounted.chatWebView.whenPageRequested {
+            if (pane !== mounted) return@whenPageRequested
+            loading.stopLoading()
+            holder.remove(loading)
+            holder.add(browserComponent)
+            holder.revalidate()
+            holder.repaint()
+            if (focusOnMount) {
+                focusOnMount = false
+                if (ToolWindowManager.getInstance(project).getToolWindow("Refact")?.isActive == true) browserComponent.requestFocus()
             }
         }
     }
@@ -137,7 +165,8 @@ class ChatPanes(val project: Project) : Disposable {
     }
 
     fun requestFocus() {
-        component?.requestFocus()
+        val target = component ?: return
+        if (target.parent == null) focusOnMount = true else target.requestFocus()
     }
 
     fun newChat() {
