@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc};
 use std::time::Duration;
 
 use refact_runtime_api::event_bus::{ErrorCode, Scope, Topic, TopicKey};
@@ -485,7 +485,9 @@ pub(crate) fn paths_changed(event: &notify::Event) {
     for path in &event.paths {
         if path.file_name().is_some_and(|file| file == "board.yaml") {
             let _ = board_events().send(path.clone());
-        } else if path.ends_with(".refact/tasks/index.json") || path.ends_with(".refact/tasks") {
+        } else if path.ends_with(".refact/tasks")
+            || path.parent().is_some_and(|parent| parent.ends_with(".refact/tasks"))
+        {
             let _ = board_events().send(path.clone());
         } else if path.ends_with(".refact/organization.sqlite") {
             ORGANIZATION_CHANGED.bump();
@@ -494,59 +496,244 @@ pub(crate) fn paths_changed(event: &notify::Event) {
 }
 
 pub(crate) fn start_board_changes(gcx: &Arc<GlobalContext>) {
+    watch_board_changes(gcx, board_events().subscribe(), true, Duration::from_secs(30));
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BOARD_REFRESH_ATTEMPTED: Arc<tokio::sync::Notify>;
+    static BOARD_RETRY_DISCARDED: Arc<tokio::sync::Notify>;
+}
+
+#[cfg(test)]
+pub(crate) fn listen_for_board_changes(
+    gcx: &Arc<GlobalContext>,
+    events: tokio::sync::broadcast::Receiver<PathBuf>,
+) {
+    watch_board_changes(gcx, events, false, Duration::from_secs(30));
+}
+
+fn watch_board_changes(
+    gcx: &Arc<GlobalContext>,
+    mut events: tokio::sync::broadcast::Receiver<PathBuf>,
+    mut startup: bool,
+    global_interval: Duration,
+) {
     let weak = Arc::downgrade(gcx);
     let closed = gcx.client_state.cancellation();
-    let mut events = board_events().subscribe();
-    keyed::spawn(gcx, async move {
+    let mut membership = gcx.client_state.watch_indexing_workspace();
+    #[cfg(test)]
+    let attempted = BOARD_REFRESH_ATTEMPTED.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let discarded = BOARD_RETRY_DISCARDED.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let contended = crate::tasks::board_lock::BOARD_LOCK_CONTENDED.try_with(Clone::clone).ok();
+    let shutdown = gcx.shutdown.clone();
+    let listener = async move {
+        let mut pending: HashMap<BoardKey, RetryBoard> = HashMap::new();
+        let mut ready = ReadyBoards::new();
+        let mut known_local = HashSet::new();
+        let mut prefer_retry = false;
+        let mut global_check = tokio::time::Instant::now() + global_interval;
         loop {
-            let received = tokio::select! {
-                _ = closed.cancelled() => return,
-                received = events.recv() => received,
+            let Some(gcx) = weak.upgrade() else { return };
+            let reconcile = gcx.task_card_states.reconcile_changed.clone();
+            drop(gcx);
+            let next_check = pending.values().map(|retry| retry.due)
+                .min().map_or(global_check, |due| due.min(global_check));
+            let received = if std::mem::take(&mut startup) {
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(0)))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    _ = closed.cancelled() => return,
+                    changed = membership.changed() => {
+                        if changed.is_err() { return; }
+                        None
+                    }
+                    received = events.recv() => Some(received),
+                    _ = reconcile.notified() => None,
+                    _ = std::future::ready(()), if !ready.is_empty() => None,
+                    _ = tokio::time::sleep_until(next_check) => None,
+                }
             };
             let Some(gcx) = weak.upgrade() else { return };
             if gcx.shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
+            let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone())
+                .await.into_iter()
+                .map(crate::files_correction::canonicalize_normalized_path)
+                .collect::<Vec<_>>();
+            let global = global_tasks_root(&gcx);
+            let local = roots.iter().map(|root| root.join(".refact/tasks")).collect::<HashSet<_>>();
+            let mut scan = local.difference(&known_local).cloned().collect::<HashSet<_>>();
+            known_local = local;
+            let allowed = known_local.iter().cloned()
+                .chain(std::iter::once(global.clone())).collect::<HashSet<_>>();
+            for dir in gcx.task_card_states.take_reconcile_requests() {
+                if let Some(root) = dir.parent().filter(|root| allowed.contains(*root)) {
+                    if let Some(id) = task_for_board_event(&dir, root) {
+                        ready.insert((root.to_path_buf(), id.to_owned()));
+                        if let Some(project) = crate::coordination::board_index::project_root(&dir) {
+                            gcx.work_boards.mark_for_reload(project, Some(&dir));
+                        }
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
             match received {
-                Ok(path) => {
-                    if path.file_name().is_some_and(|name| name == "board.yaml") {
-                        if let Some(task) = path.parent() {
-                            let allowed_roots = roots.iter().cloned()
-                                .map(crate::files_correction::canonicalize_normalized_path)
-                                .map(|root| root.join(".refact/tasks"))
-                                .chain(std::iter::once(crate::files_correction::canonicalize_normalized_path(gcx.config_dir.clone()).join("tasks")));
-                            if let Some(tasks_root) = allowed_roots.into_iter().find(|root| task.parent() == Some(root.as_path())) {
-                                if let Some(task_id) = task.file_name().and_then(|name| name.to_str()) {
-                                    let _ = crate::tasks::storage::refresh_execution_board_at(&gcx, &tasks_root, task_id).await;
-                                }
-                            }
+                Some(Ok(path)) => {
+                    for tasks in &allowed {
+                        if path == *tasks || path == tasks.join("index.json") {
+                            scan.insert(tasks.clone());
+                        } else if let Some(task) = task_for_board_event(&path, tasks) {
+                            ready.insert((tasks.clone(), task.to_owned()));
                         }
                     }
-                    for root in roots {
-                        let root = crate::files_correction::canonicalize_normalized_path(root);
+                    for root in &roots {
                         let tasks = root.join(".refact/tasks");
-                        if path == tasks || path == tasks.join("index.json") {
-                            gcx.work_boards.invalidate(&root, None).await;
-                        } else if let Some(task) = path
-                            .parent()
-                            .filter(|task| task.parent() == Some(tasks.as_path()))
-                        {
-                            gcx.work_boards.invalidate(&root, Some(task)).await;
+                        if scan.contains(&tasks) {
+                            gcx.work_boards.mark_for_reload(root, None);
+                        } else if let Some(task) = task_for_board_event(&path, &tasks) {
+                            gcx.work_boards.mark_for_reload(root, Some(&tasks.join(task)));
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    for root in roots {
-                        let root = crate::files_correction::canonicalize_normalized_path(root);
-                        gcx.task_card_states.invalidate_execution(&root);
-                        gcx.work_boards.invalidate(&root, None).await;
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    scan.extend(allowed.iter().cloned());
+                    for root in &roots {
+                        gcx.work_boards.mark_for_reload(root, None);
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
+                None => {}
+            }
+            if now >= global_check {
+                scan.insert(global);
+                global_check = now + global_interval;
+            }
+            for tasks in scan {
+                let ids = tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = closed.cancelled() => return,
+                    ids = crate::tasks::storage::execution_refresh_candidates(&gcx, &tasks) => ids,
+                };
+                ready.extend(ids.into_iter().map(|id| (tasks.clone(), id)));
+            }
+            #[cfg(test)]
+            let before = pending.len();
+            pending.retain(|(root, _), _: &mut RetryBoard| allowed.contains(root));
+            #[cfg(test)]
+            if pending.len() < before {
+                if let Some(discarded) = &discarded {
+                    discarded.notify_one();
+                }
+            }
+            ready.retain(|(root, _)| allowed.contains(root));
+            if let Some(task) = next_board_refresh(&mut ready, &pending, now, &mut prefer_retry) {
+                reconcile_execution_board(
+                    &gcx, &closed, &shutdown, task, &mut pending,
+                    #[cfg(test)] attempted.as_deref(),
+                ).await;
+            } else {
+                ready.retain(|task| !pending.contains_key(task));
             }
         }
-    });
+    };
+    #[cfg(test)]
+    if let Some(contended) = contended {
+        keyed::spawn(gcx, crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(contended, listener));
+        return;
+    }
+    keyed::spawn(gcx, listener);
+}
+
+type BoardKey = (PathBuf, String);
+type ReadyBoards = indexmap::IndexSet<BoardKey>;
+
+fn next_board_refresh(
+    ready: &mut ReadyBoards,
+    pending: &HashMap<BoardKey, RetryBoard>,
+    now: tokio::time::Instant,
+    prefer_retry: &mut bool,
+) -> Option<BoardKey> {
+    let fresh = || ready.iter().find(|task| !pending.contains_key(*task));
+    let retry = || pending.iter().filter(|(_, retry)| retry.due <= now)
+        .min_by_key(|(_, retry)| retry.due).map(|(task, _)| task);
+    let selected = if *prefer_retry { retry().or_else(fresh) } else { fresh().or_else(retry) }?;
+    let selected = selected.clone();
+    *prefer_retry = !pending.contains_key(&selected);
+    ready.shift_remove(&selected);
+    Some(selected)
+}
+
+struct RetryBoard {
+    due: tokio::time::Instant,
+    delay: Duration,
+    warned: tokio::time::Instant,
+}
+
+fn global_tasks_root(gcx: &GlobalContext) -> PathBuf {
+    crate::files_correction::canonicalize_normalized_path(gcx.config_dir.clone()).join("tasks")
+}
+
+fn task_for_board_event<'a>(path: &'a std::path::Path, root: &std::path::Path) -> Option<&'a str> {
+    let task = if path.file_name().is_some_and(|name| name == "board.yaml") {
+        path.parent()?
+    } else {
+        path
+    };
+    if task.parent()? != root {
+        return None;
+    }
+    let id = task.file_name()?.to_str()?;
+    crate::tasks::storage::validate_task_id(id).ok()?;
+    Some(id)
+}
+
+async fn reconcile_execution_board(
+    gcx: &GlobalContext,
+    closed: &tokio_util::sync::CancellationToken,
+    shutdown: &tokio_util::sync::CancellationToken,
+    task: (PathBuf, String),
+    pending: &mut HashMap<(PathBuf, String), RetryBoard>,
+    #[cfg(test)] attempted: Option<&tokio::sync::Notify>,
+) {
+    use crate::tasks::storage::{refresh_execution_board, ExecutionRefreshError};
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        _ = closed.cancelled() => return,
+        result = refresh_execution_board(
+            gcx, &task.0, &task.1, Some(Duration::from_millis(250)), Some(closed),
+        ) => result,
+    };
+    match result {
+        Ok(()) | Err(ExecutionRefreshError::Invalid(_)) => { pending.remove(&task); }
+        Err(ExecutionRefreshError::Retry(error)) => {
+            let now = tokio::time::Instant::now();
+            let previous = pending.get(&task);
+            let delay = previous.map_or(Duration::from_millis(500), |retry| {
+                (retry.delay * 2).min(Duration::from_secs(10))
+            });
+            let warned = match previous {
+                Some(retry) if now.duration_since(retry.warned) < Duration::from_secs(60) => {
+                    retry.warned
+                }
+                _ => {
+                    tracing::warn!(task_id = %task.1, %error, "Task board refresh deferred");
+                    now
+                }
+            };
+            pending.insert(task, RetryBoard { due: now + delay, delay, warned });
+        }
+    }
+    #[cfg(test)]
+    if let Some(attempted) = attempted {
+        attempted.notify_one();
+    }
 }
 
 fn start_attention_deadline(gcx: &Arc<GlobalContext>) {

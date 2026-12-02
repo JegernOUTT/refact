@@ -3415,6 +3415,374 @@ mod tests {
         (temp, app, session, calls, model_calls, server)
     }
 
+    #[tokio::test]
+    async fn task_board_freshness_keeps_queued_send_admitted_during_refresh() {
+        let (_temp, app, session, _, model_calls, server) = restore_gate_fixture().await;
+        let (chat_id, task_id) = {
+            let mut session = session.lock().await;
+            session.messages.pop().unwrap();
+            (
+                session.chat_id.clone(),
+                session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+            )
+        };
+        crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+            .await
+            .unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id)
+            .await
+            .unwrap();
+        let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task_id)
+            .await
+            .unwrap();
+        let held_board = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(
+            started.clone(),
+            {
+                let gcx = app.gcx.clone();
+                async move {
+                    crate::tasks::storage::refresh_execution_board_at(
+                        &gcx,
+                        task_dir.parent().unwrap(),
+                        &task_id,
+                    )
+                    .await
+                }
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("refresh must contend on the held board lock");
+        let request = crate::chat::queued_user_message(
+            "board-refresh-send",
+            json!({"content": "Send while the board is refreshing"}),
+        );
+        crate::chat::enqueue_live_test_send(&app, &session, request).await;
+        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            command_handlers::handle_queue_command(app.clone(), session.clone(), selected),
+        )
+        .await
+        .expect("send must not wait for a board refresh");
+        let appended = session.lock().await.messages.iter().any(|message| {
+            message.role == "user"
+                && message.content.content_text_only() == "Send while the board is refreshing"
+        });
+        let dispatched = model_calls.load(Ordering::SeqCst);
+        drop(held_board);
+        refresh.await.unwrap().unwrap();
+        crate::tasks::admission::end(&chat_id).await;
+        server.abort();
+        assert!(appended, "a blocked board refresh rejected the queued send");
+        assert_eq!(dispatched, 1, "send must dispatch during the blocked refresh");
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_accepts_send_while_valid_external_edit_is_pending() {
+        use crate::tasks::storage;
+
+        let mut outcomes = Vec::new();
+        for (writing, malformed) in [(false, false), (true, false), (true, true)] {
+            let (_temp, app, session, _, model_calls, server) = restore_gate_fixture().await;
+            let (chat_id, id, root) = {
+                let mut session = session.lock().await;
+                session.messages.pop().unwrap();
+                (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+                    session.work_project_root.clone().unwrap())
+            };
+            let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+            let (rows, unavailable) = app.gcx.work_boards.rows(&root).await;
+            assert!(!unavailable && !rows.is_empty());
+            let revision = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
+                .unwrap().rev;
+            crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+                .await.unwrap();
+            crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let work = tokio::spawn({
+                let gcx = app.gcx.clone();
+                let id = id.clone();
+                let root = root.clone();
+                let gate = (entered.clone(), resume.clone());
+                async move {
+                    if writing {
+                        storage::BOARD_AFTER_WRITE.scope(gate, storage::update_board_atomic(gcx, &id, |board| {
+                            board.cards[0].title = "Attempted write".to_owned();
+                            Ok(())
+                        })).await.unwrap();
+                    } else {
+                        storage::REFRESH_BOARD_READ_GATE.scope(gate,
+                            storage::test_load_bound_board(gcx, &root, &id)).await;
+                    }
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+            let mut replacement = storage::load_board_unlocked(app.gcx.clone(), &id).await.unwrap();
+            replacement.rev += 1;
+            replacement.cards[0].title = "External edit".into();
+            let contents = if malformed { "cards: [".into() } else { serde_yaml::to_string(&replacement).unwrap() };
+            tokio::fs::write(dir.join("board.yaml"), contents).await.unwrap();
+            resume.notify_one();
+            work.await.unwrap();
+            let current = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
+                .map(|board| board.rev);
+            let requested = app.gcx.task_card_states.take_reconcile_requests().contains(&dir);
+            let (rows, _) = app.gcx.work_boards.rows(&root).await;
+            let has_attempted_row = rows.iter().any(|row| row.title.as_deref() == Some("Attempted write"));
+            let has_external_row = rows.iter().any(|row| row.title.as_deref() == Some("External edit"));
+            let request = crate::chat::queued_user_message(
+                "replacement-window-send", json!({"content": "Send during a board replacement"}),
+            );
+            crate::chat::enqueue_live_test_send(&app, &session, request).await;
+            let selected = select_next_command(&session).await.unwrap().command.unwrap();
+            command_handlers::handle_queue_command(app.clone(), session.clone(), selected).await;
+            let dispatches = model_calls.load(Ordering::SeqCst);
+            if !malformed {
+                storage::refresh_execution_board_at(&app.gcx, dir.parent().unwrap(), &id).await.unwrap();
+                assert_eq!(app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
+                    .unwrap().rev, replacement.rev);
+            }
+            crate::tasks::admission::end(&chat_id).await;
+            server.abort();
+            outcomes.push((writing, malformed, current == (!malformed).then_some(revision),
+                requested, dispatches, has_attempted_row, has_external_row));
+        }
+        assert_eq!(outcomes, vec![(false, false, true, true, 1, false, false),
+            (true, false, true, true, 1, false, true), (true, true, true, true, 0, false, false)]);
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_seeds_a_new_workspace_before_idle_send() {
+        use crate::event_bus::work_topics::listen_for_board_changes;
+        use crate::tasks::storage;
+
+        let (_temp, app, session, _, model_calls, server) = restore_gate_fixture().await;
+        let (chat_id, id, root) = {
+            let mut session = session.lock().await;
+            session.messages.pop().unwrap();
+            (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+                session.work_project_root.clone().unwrap())
+        };
+        let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+        app.gcx.task_card_states.invalidate_execution(&dir);
+        app.gcx.documents_state.workspace_folders.lock().unwrap().clear();
+        let (_sender, events) = tokio::sync::broadcast::channel(1);
+        listen_for_board_changes(&app.gcx, events);
+        app.gcx.documents_state.workspace_folders.lock().unwrap().push(root.clone());
+        app.gcx.client_state_refresh.workspace_changed(&app.gcx);
+        app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
+            board.is_some()
+        }).await;
+        crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+            .await.unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+        let request = crate::chat::queued_user_message(
+            "late-workspace-send", json!({"content": "Use the newly added workspace"}),
+        );
+        crate::chat::enqueue_live_test_send(&app, &session, request).await;
+        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        command_handlers::handle_queue_command(app.clone(), session.clone(), selected).await;
+        assert_eq!(model_calls.load(Ordering::SeqCst), 1);
+        crate::tasks::admission::end(&chat_id).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_lag_and_absence_preserve_send_authority() {
+        use crate::event_bus::work_topics::listen_for_board_changes;
+        use crate::tasks::{board_lock, storage};
+
+        for lagged in [true, false] {
+            let (_temp, app, session, tools, model_calls, server) = restore_gate_fixture().await;
+            let (chat_id, id) = {
+                let mut session = session.lock().await;
+                session.messages.pop().unwrap();
+                (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone())
+            };
+            crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+                .await.unwrap();
+            crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+            let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+            let held = board_lock::acquire_board(&dir).await.unwrap();
+            let (sender, events) = tokio::sync::broadcast::channel(1);
+            if lagged {
+                let contended = Arc::new(tokio::sync::Notify::new());
+                sender.send(dir.join("board.yaml")).unwrap();
+                sender.send(dir.join("unrelated")).unwrap();
+                board_lock::BOARD_LOCK_CONTENDED.scope(contended.clone(), async {
+                    listen_for_board_changes(&app.gcx, events);
+                }).await;
+                tokio::time::timeout(std::time::Duration::from_secs(5), contended.notified())
+                    .await.unwrap();
+            } else {
+                app.gcx.task_card_states.invalidate_execution(&dir);
+            }
+            let request = crate::chat::queued_user_message(
+                "lag-or-absence", json!({"content": "Check committed board authority"}),
+            );
+            crate::chat::enqueue_live_test_send(&app, &session, request).await;
+            let selected = select_next_command(&session).await.unwrap().command.unwrap();
+            let mut receipts = session.lock().await.event_tx.subscribe();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                command_handlers::handle_queue_command(app.clone(), session.clone(), selected),
+            ).await.unwrap();
+            let session = session.lock().await;
+            assert_eq!(session.messages.iter().any(|message| {
+                message.content.content_text_only() == "Check committed board authority"
+            }), lagged);
+            assert_eq!(model_calls.load(Ordering::SeqCst), usize::from(lagged));
+            assert_eq!(tools.load(Ordering::SeqCst), 0);
+            if !lagged {
+                let mut refused = false;
+                while let Ok(event) = receipts.try_recv() {
+                    let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+                    refused |= event["type"] == "ack"
+                        && event["client_request_id"] == "lag-or-absence"
+                        && event["accepted"] == false
+                        && event["result"]["error"].as_str().is_some_and(|error| {
+                            error.contains("board_unreadable")
+                        });
+                }
+                assert!(refused, "a missing projection must refuse the exact queued Send");
+            }
+            drop(session);
+            drop(held);
+            crate::tasks::admission::end(&chat_id).await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_fence_checks_equal_revision_claim_and_disappearance() {
+        use crate::tasks::admission::{ExecutionUnavailable, StaleReason};
+        use crate::tasks::storage;
+
+        let (_temp, app, session, _, _, server) = restore_gate_fixture().await;
+        let (chat_id, id) = {
+            let session = session.lock().await;
+            (session.chat_id.clone(), session.thread.task_meta.as_ref().unwrap().task_id.clone())
+        };
+        crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+            .await.unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id).await.unwrap();
+        let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+        let original = storage::load_board(app.gcx.clone(), &id).await.unwrap();
+        for update in ["foreign", "released", "missing"] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let pending = tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
+                (entered.clone(), resume.clone()), {
+                    let app = app.clone();
+                    let session = session.clone();
+                    async move {
+                        super::super::session_runtime::board_execution(&app, &session).await
+                    }
+                },
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await.unwrap();
+            let result = if update == "missing" {
+                app.gcx.task_card_states.invalidate_execution(&dir);
+                Err(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))
+            } else {
+                let mut replacement = original.clone();
+                let expected = if update == "foreign" {
+                    replacement.card_claims.get_mut("T-1").unwrap().claimant_chat_id = "other".into();
+                    Err(ExecutionUnavailable::StaleBinding(StaleReason::ClaimHeldByOther))
+                } else {
+                    replacement.card_claims.remove("T-1");
+                    Ok(true)
+                };
+                tokio::fs::write(dir.join("board.yaml"), serde_yaml::to_string(&replacement).unwrap())
+                    .await.unwrap();
+                storage::refresh_execution_board_at(&app.gcx, dir.parent().unwrap(), &id)
+                    .await.unwrap();
+                expected
+            };
+            resume.notify_one();
+            assert_eq!(pending.await.unwrap().map(|execution| execution.is_some()), result);
+        }
+        crate::tasks::admission::end(&chat_id).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn task_board_freshness_rechecks_committed_revision_at_execution_fence() {
+        use crate::tasks::admission::{ExecutionUnavailable, StaleReason};
+
+        let (_temp, app, session, _, _, server) = restore_gate_fixture().await;
+        let (chat_id, task_id) = {
+            let session = session.lock().await;
+            (
+                session.chat_id.clone(),
+                session.thread.task_meta.as_ref().unwrap().task_id.clone(),
+            )
+        };
+        crate::tasks::admission::reserve(&app, &chat_id, "restore-project", "restore-root", 0)
+            .await
+            .unwrap();
+        crate::tasks::admission::wait_for_permit(&chat_id)
+            .await
+            .unwrap();
+        let mut outcomes = Vec::new();
+        for (update, reason) in [
+            ("unrelated", None),
+            ("custody", Some(StaleReason::PlannerNotInCustody)),
+            ("binding", Some(StaleReason::CardBindingMismatch)),
+        ] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let pending = tokio::spawn(super::super::session_runtime::EXECUTION_FENCE_GATE.scope(
+                (entered.clone(), resume.clone()),
+                {
+                    let app = app.clone();
+                    let session = session.clone();
+                    async move {
+                        super::super::session_runtime::board_execution(&app, &session).await
+                    }
+                },
+            ));
+            entered.notified().await;
+            let original_owner = session.lock().await.thread.task_meta.as_ref().unwrap()
+                .planner_chat_id.clone();
+            crate::tasks::storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
+                match update {
+                    "unrelated" => {
+                        let mut other_card = crate::tools::tool_spawn_ab::tests::test_card();
+                        other_card.id = "T-2".into();
+                        board.cards.push(other_card);
+                    }
+                    "custody" => board.owner_chat_id = None,
+                    "binding" => board.get_card_mut("T-1").unwrap().agent_chat_id = None,
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            resume.notify_one();
+            outcomes.push((update, pending.await.unwrap().map(|execution| execution.is_some()),
+                reason.map(ExecutionUnavailable::StaleBinding).map_or(Ok(true), Err)));
+            if update == "custody" {
+                crate::tasks::storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
+                    board.owner_chat_id = original_owner;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        }
+        crate::tasks::admission::end(&chat_id).await;
+        server.abort();
+        for (update, actual, expected) in outcomes {
+            assert_eq!(actual, expected, "execution fence after {update} publication");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn expired_recovery_does_not_dispatch_without_a_board_projection() {
         use refact_core::recovery::{

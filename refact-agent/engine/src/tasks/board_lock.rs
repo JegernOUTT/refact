@@ -54,7 +54,7 @@ fn settings_override_cell() -> &'static SyncRwLock<HashMap<PathBuf, BoardLockSet
 
 #[cfg(test)]
 #[must_use]
-struct BoardLockSettingsOverride {
+pub(crate) struct BoardLockSettingsOverride {
     dir: PathBuf,
     previous: Option<BoardLockSettings>,
 }
@@ -77,7 +77,7 @@ impl Drop for BoardLockSettingsOverride {
 }
 
 #[cfg(test)]
-fn set_board_lock_settings_override(
+pub(crate) fn set_board_lock_settings_override(
     dir: &Path,
     settings: BoardLockSettings,
 ) -> BoardLockSettingsOverride {
@@ -261,11 +261,20 @@ async fn acquire_os_lock(
 }
 
 pub async fn acquire(dir: &Path, lock_file: &str) -> Result<BoardLockGuard, String> {
+    acquire_with_limit(dir, lock_file, None).await
+}
+
+pub(crate) async fn acquire_with_limit(
+    dir: &Path,
+    lock_file: &str,
+    limit: Option<Duration>,
+) -> Result<BoardLockGuard, String> {
     #[cfg(not(test))]
     let settings = board_lock_settings();
     #[cfg(test)]
     let settings = board_lock_settings_for(dir);
-    let deadline = Instant::now() + Duration::from_millis(settings.wait_timeout_ms);
+    let wait = Duration::from_millis(settings.wait_timeout_ms);
+    let deadline = Instant::now() + limit.map_or(wait, |limit| wait.min(limit));
     let poll = Duration::from_millis(settings.poll_interval_ms);
 
     let canonical = canonical_dir(dir).await?;

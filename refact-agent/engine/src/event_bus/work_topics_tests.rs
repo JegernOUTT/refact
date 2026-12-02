@@ -567,6 +567,344 @@ async fn organization_inventory_uses_one_key_and_omits_foreign_items() {
     assert!(page.get("source_records").is_none());
 }
 
+#[test]
+fn board_reconcile_due_retry_is_served_with_continuous_fresh_work() {
+    let now = tokio::time::Instant::now();
+    let a = (PathBuf::from("tasks"), "fresh".to_owned());
+    let b = (PathBuf::from("tasks"), "retry".to_owned());
+    let mut ready = ReadyBoards::from_iter([a.clone()]);
+    let pending = HashMap::from([(b.clone(), RetryBoard {
+        due: now, delay: Duration::from_secs(1), warned: now,
+    })]);
+    let mut prefer_retry = false;
+    assert!((0..2).any(|_| {
+        ready.insert(a.clone());
+        next_board_refresh(&mut ready, &pending, now, &mut prefer_retry) == Some(b.clone())
+    }), "due retry was starved by fresh events");
+}
+
+#[test]
+fn board_reconcile_fresh_boards_keep_their_turn_when_a_board_requeues() {
+    let now = tokio::time::Instant::now();
+    let mut ready = ReadyBoards::from_iter([
+        (PathBuf::from("tasks"), "a".to_owned()),
+        (PathBuf::from("tasks"), "b".to_owned()),
+    ]);
+    let mut prefer_retry = false;
+    let pending = HashMap::new();
+    let hot = next_board_refresh(&mut ready, &pending, now, &mut prefer_retry).unwrap();
+    let waiting = ready.iter().next().unwrap().clone();
+    for _ in 0..5 {
+        ready.insert(hot.clone());
+    }
+    assert_eq!(next_board_refresh(&mut ready, &pending, now, &mut prefer_retry), Some(waiting),
+        "a requeued hot board overtook an already-ready board");
+}
+
+#[tokio::test]
+async fn board_reconcile_background_seeds_local_and_rereads_global() {
+    use crate::tasks::{storage, types::TaskBoard};
+
+    let f = Fixture::new(Some(TOKEN)).await;
+    let root = dunce::canonicalize(f.dir.path()).unwrap();
+    let global = global_tasks_root(&f.app.gcx).join("global-board");
+    let local = root.join(".refact/tasks/local-board");
+    for dir in [&global, &local] {
+        tokio::fs::create_dir_all(dir).await.unwrap();
+        tokio::fs::write(dir.join("board.yaml"), serde_yaml::to_string(&TaskBoard::default()).unwrap())
+            .await.unwrap();
+    }
+    let (_sender, events) = tokio::sync::broadcast::channel(1);
+    watch_board_changes(&f.app.gcx, events, true, Duration::from_millis(250));
+    for id in ["local-board", "global-board"] {
+        f.app.gcx.task_card_states.wait_execution_board(&f.app.gcx.config_dir, &root, id, |board| {
+            board.is_some()
+        }).await;
+    }
+    let mut board = TaskBoard::default();
+    board.rev = 3;
+    tokio::fs::write(global.join("board.yaml"), serde_yaml::to_string(&board).unwrap())
+        .await.unwrap();
+    f.app.gcx.task_card_states.wait_execution_board(&f.app.gcx.config_dir, &root, "global-board", |board| {
+        board.is_some_and(|board| board.rev == 3)
+    }).await;
+    assert!(storage::load_board(f.app.gcx.clone(), "local-board").await.is_ok());
+}
+
+#[tokio::test]
+async fn board_reconcile_drops_retries_for_removed_roots_and_shuts_down() {
+    use crate::tasks::{board_lock, storage};
+
+    for remove_root in [true, false] {
+        let (workspace, app, id, _, _, _) =
+            crate::chat::task_agent_monitor::tests::setup_monitor_case(
+                "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+            ).await;
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+        let held = board_lock::acquire_board(&dir).await.unwrap();
+        let (sender, events) = tokio::sync::broadcast::channel(1);
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        let discarded = Arc::new(tokio::sync::Notify::new());
+        BOARD_RETRY_DISCARDED.scope(discarded.clone(), BOARD_REFRESH_ATTEMPTED.scope(
+            attempted.clone(), async { listen_for_board_changes(&app.gcx, events) },
+        )).await;
+        sender.send(dir.join("board.yaml")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), attempted.notified()).await.unwrap();
+        if remove_root {
+            app.gcx.documents_state.workspace_folders.lock().unwrap().clear();
+            sender.send(root.join("unrelated")).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), discarded.notified()).await.unwrap();
+        }
+        app.gcx.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sender.receiver_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn board_reconcile_lag_revokes_deleted_task() {
+    use crate::tasks::storage;
+
+    let (workspace, app, id, _, _, _) =
+        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+        ).await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (sender, events) = tokio::sync::broadcast::channel(1);
+    sender.send(dir.join("board.yaml")).unwrap();
+    sender.send(root.join("unrelated")).unwrap();
+    listen_for_board_changes(&app.gcx, events);
+    app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
+        board.is_none()
+    }).await;
+}
+
+#[tokio::test]
+async fn board_reconcile_parent_only_event_revokes_removed_task() {
+    use crate::tasks::storage;
+
+    let (workspace, app, id, _, _, _) =
+        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+        ).await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+    listen_for_board_changes(&app.gcx, board_events().subscribe());
+    std::fs::remove_dir_all(&dir).unwrap();
+    paths_changed(&notify::Event::new(notify::EventKind::Remove(
+        notify::event::RemoveKind::Folder,
+    )).add_path(dir));
+    app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
+        board.is_none()
+    }).await;
+}
+
+#[tokio::test]
+async fn board_reconcile_listener_progresses_while_inventory_bootstrap_is_held() {
+    use crate::tasks::storage;
+
+    let mut outcomes = Vec::new();
+    for route in ["publisher", "board.yaml", "index.json"] {
+        let (workspace, app, id, _, _, _) =
+            crate::chat::task_agent_monitor::tests::setup_monitor_case(
+                "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+            ).await;
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+        let path = dir.join("board.yaml");
+        let (rows, unavailable) = app.gcx.work_boards.rows(&root).await;
+        assert!(!unavailable && !rows.is_empty());
+        let (sender, events) = tokio::sync::broadcast::channel(1);
+        let attempted = Arc::new(tokio::sync::Notify::new());
+        BOARD_REFRESH_ATTEMPTED.scope(attempted.clone(), async {
+            listen_for_board_changes(&app.gcx, events);
+        }).await;
+        sender.send(root.join("unrelated")).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), attempted.notified()).await.unwrap();
+        let held = app.gcx.work_boards.hold_bootstrap_gate(&root).await;
+        let expected_rev = if route == "publisher" {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let gcx = app.gcx.clone();
+            let write_id = id.clone();
+            let write = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                storage::BOARD_AFTER_WRITE.scope(
+                    (entered.clone(), resume.clone()),
+                    async move { storage::update_board_atomic(gcx, &write_id, |_| Ok(())).await },
+                ),
+            ));
+            tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+            let mut board = storage::load_board_unlocked(app.gcx.clone(), &id).await.unwrap();
+            board.rev += 1;
+            tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), write).await.unwrap().unwrap().unwrap();
+            board.rev
+        } else {
+            let mut board = storage::load_board_unlocked(app.gcx.clone(), &id).await.unwrap();
+            board.rev += 1;
+            tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+            let event_path = if route == "index.json" {
+                dir.parent().unwrap().join("index.json")
+            } else {
+                path
+            };
+            sender.send(event_path).unwrap();
+            board.rev
+        };
+        let progressed = tokio::time::timeout(Duration::from_secs(4), async {
+            app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
+                board.is_some_and(|board| board.rev == expected_rev)
+            }).await;
+        }).await.is_ok();
+        app.gcx.shutdown.cancel();
+        drop(held);
+        outcomes.push((route, progressed));
+    }
+    assert_eq!(outcomes, [("publisher", true), ("board.yaml", true), ("index.json", true)],
+        "execution refresh waited for inventory");
+}
+
+#[tokio::test]
+async fn board_reconcile_inventory_keeps_replacement_after_a_verified_write() {
+    use crate::tasks::{board_lock, storage};
+
+    let (workspace, app, id, _, _, _) =
+        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+        ).await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+    let path = dir.join("board.yaml");
+    let (rows, unavailable) = app.gcx.work_boards.rows(&root).await;
+    assert!(!unavailable && !rows.is_empty());
+
+    let (sender, events) = tokio::sync::broadcast::channel(1);
+    let attempted = Arc::new(tokio::sync::Notify::new());
+    let contended = Arc::new(tokio::sync::Notify::new());
+    BOARD_REFRESH_ATTEMPTED.scope(attempted.clone(), board_lock::BOARD_LOCK_CONTENDED.scope(
+        contended.clone(), async { listen_for_board_changes(&app.gcx, events); },
+    )).await;
+    sender.send(root.join("unrelated")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), attempted.notified()).await.unwrap();
+    let held = app.gcx.work_boards.hold_bootstrap_gate(&root).await;
+    let verified = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let write = {
+        let gcx = app.gcx.clone();
+        let id = id.clone();
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(storage::BOARD_AFTER_WRITE_VERIFIED.scope(
+            (verified.clone(), resume.clone()), async move {
+                storage::update_board_atomic(gcx, &id, |board| {
+                    board.cards[0].title = "Verified local write".into();
+                    Ok(())
+                }).await
+            },
+        )))
+    };
+    tokio::time::timeout(Duration::from_secs(5), verified.notified()).await.unwrap();
+    let mut replacement = storage::load_board_unlocked(app.gcx.clone(), &id).await.unwrap();
+    assert_eq!(replacement.cards[0].title, "Verified local write");
+    replacement.rev += 1;
+    replacement.cards[0].title = "External replacement".into();
+    tokio::fs::write(&path, serde_yaml::to_string(&replacement).unwrap()).await.unwrap();
+    sender.send(path).unwrap();
+    // The listener marks the inventory before entering the refresh that contends on our writer.
+    tokio::time::timeout(Duration::from_secs(5), contended.notified()).await.unwrap();
+    resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), write).await.unwrap().unwrap().unwrap();
+    app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |board| {
+        board.is_some_and(|board| board.rev == replacement.rev)
+    }).await;
+    drop(held);
+    let (rows, unavailable) = app.gcx.work_boards.rows(&root).await;
+    app.gcx.shutdown.cancel();
+    assert!(!unavailable);
+    assert_eq!(rows.iter().filter_map(|row| row.title.as_deref()).collect::<Vec<_>>(),
+        ["External replacement"]);
+}
+
+#[tokio::test]
+async fn board_reconcile_retries_a_timed_out_watcher_event() {
+    use crate::tasks::{board_lock, storage};
+
+    let (workspace, app, id, _, _, _) =
+        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            "doing", crate::chat::types::SessionState::Idle, Duration::ZERO, vec![],
+        ).await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let dir = storage::find_task_dir(app.gcx.clone(), &id).await.unwrap();
+    let mut board = storage::load_board(app.gcx.clone(), &id).await.unwrap();
+    let held = board_lock::acquire_board(&dir).await.unwrap();
+    let settings = board_lock::set_board_lock_settings_override(&dir, board_lock::BoardLockSettings {
+        wait_timeout_ms: 100, poll_interval_ms: 5,
+    });
+    board.rev += 1;
+    let path = dir.join("board.yaml");
+    std::fs::write(&path, serde_yaml::to_string(&board).unwrap()).unwrap();
+    let (sender, events) = tokio::sync::broadcast::channel(1);
+    let attempted = Arc::new(tokio::sync::Notify::new());
+    BOARD_REFRESH_ATTEMPTED.scope(attempted.clone(), async {
+        listen_for_board_changes(&app.gcx, events);
+    }).await;
+    sender.send(path).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), attempted.notified()).await.unwrap();
+    assert_eq!(app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&root), &id)
+        .unwrap().rev, board.rev - 1);
+    drop(settings);
+    drop(held);
+    app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, &id, |current| {
+        current.is_some_and(|current| current.rev == board.rev)
+    }).await;
+}
+
+#[tokio::test]
+async fn task_board_freshness_rereads_committed_boards_after_watcher_lag() {
+    use crate::tasks::storage;
+
+    let (workspace, app, task_id, _, _, _) =
+        crate::chat::task_agent_monitor::tests::setup_monitor_case(
+            "doing",
+            crate::chat::types::SessionState::Idle,
+            Duration::ZERO,
+            vec![],
+        )
+        .await;
+    let root = dunce::canonicalize(workspace.path()).unwrap();
+    let task_dir = storage::find_task_dir(app.gcx.clone(), &task_id).await.unwrap();
+    assert!(task_dir.starts_with(root.join(".refact/tasks")));
+    let board_path = task_dir.join("board.yaml");
+    let mut board = storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+    board.get_card_mut("T-1").unwrap().column = "done".into();
+    board.rev += 1;
+    std::fs::write(&board_path, serde_yaml::to_string(&board).unwrap()).unwrap();
+
+    let unprojected = task_dir.with_file_name("unprojected").join("board.yaml");
+    std::fs::create_dir_all(unprojected.parent().unwrap()).unwrap();
+    std::fs::write(&unprojected, serde_yaml::to_string(&board).unwrap()).unwrap();
+
+    let (sender, events) = tokio::sync::broadcast::channel(1);
+    sender.send(board_path).unwrap();
+    sender.send(unprojected).unwrap();
+    sender.send(root.join("unrelated")).unwrap();
+    listen_for_board_changes(&app.gcx, events);
+    for id in [task_id.as_str(), "unprojected"] {
+        app.gcx
+            .task_card_states
+            .wait_execution_board(&app.gcx.config_dir, &root, id, |current| {
+                current.is_some_and(|current| current.rev == board.rev)
+            })
+            .await;
+    }
+}
+
 #[tokio::test]
 async fn external_board_repair_publishes_without_polling() {
     let f = Fixture::new(Some(TOKEN)).await;

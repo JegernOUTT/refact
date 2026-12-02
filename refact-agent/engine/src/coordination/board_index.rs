@@ -40,7 +40,7 @@ pub struct WorkBoardIndex {
 
 #[derive(Default)]
 struct Project {
-    bootstrap_gate: AsyncMutex<()>,
+    bootstrap_gate: Arc<AsyncMutex<()>>,
     state: Mutex<State>,
 }
 
@@ -48,6 +48,7 @@ struct Project {
 struct State {
     entries: BTreeMap<PathBuf, Entry>,
     epoch: u64,
+    reload_generation: u64,
     unavailable: bool,
     initialized: bool,
     bootstrapping: bool,
@@ -95,7 +96,42 @@ impl WorkBoardIndex {
         Some(project)
     }
 
+    fn existing_project(&self, root: &Path) -> Option<Arc<Project>> {
+        self.projects.lock().unwrap_or_else(|e| e.into_inner()).get(root).cloned()
+    }
+
+    pub(crate) fn write_generation(&self, task_dir: &Path) -> Option<u64> {
+        let project = self.existing_project(project_root(task_dir)?)?;
+        let state = project.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(state.reload_generation)
+    }
+
+    pub(crate) fn publish_verified_write(
+        &self,
+        task_dir: &Path,
+        board: &TaskBoard,
+        provenance: &BoardProvenance,
+        generation: Option<u64>,
+    ) {
+        if let Some(generation) = generation {
+            self.publish_at_generation(task_dir, Some((board, provenance)), Some(generation));
+        } else if let Some(root) = project_root(task_dir) {
+            // Let the first read load from disk, or invalidate a view that was
+            // created while verification was in flight.
+            self.mark_for_reload(root, Some(task_dir));
+        }
+    }
+
     pub(crate) fn publish(&self, task_dir: &Path, board: Option<(&TaskBoard, &BoardProvenance)>) {
+        self.publish_at_generation(task_dir, board, None);
+    }
+
+    fn publish_at_generation(
+        &self,
+        task_dir: &Path,
+        board: Option<(&TaskBoard, &BoardProvenance)>,
+        expected_generation: Option<u64>,
+    ) {
         let Some(root) = project_root(task_dir) else {
             return;
         };
@@ -115,6 +151,14 @@ impl WorkBoardIndex {
             })
             .unwrap_or_else(|| Some(vec![]));
         let mut state = project.state.lock().unwrap_or_else(|e| e.into_inner());
+        if expected_generation.is_some_and(|expected| state.reload_generation != expected) {
+            // The mark may have targeted another task or already been consumed by a
+            // bootstrap. Force this task to be read from disk rather than retaining
+            // an older cached row or inserting the superseded publication.
+            state.mark_for_reload(Some(task_dir));
+            super::catalog_cache::invalidate_sources();
+            return;
+        }
         state.epoch = state.epoch.saturating_add(1);
         let epoch = state.epoch;
         if board.is_none() && state.initialized && !state.bootstrapping {
@@ -126,19 +170,18 @@ impl WorkBoardIndex {
         super::catalog_cache::invalidate_sources();
     }
 
-    pub(crate) async fn invalidate(&self, root: &Path, task_dir: Option<&Path>) {
-        let project = self.projects.lock().unwrap_or_else(|error| error.into_inner()).get(root).cloned();
-        if let Some(project) = project {
-            let _gate = project.bootstrap_gate.lock().await;
+    pub(crate) fn mark_for_reload(&self, root: &Path, task_dir: Option<&Path>) {
+        if let Some(project) = self.existing_project(root) {
             let mut state = project.state.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(task_dir) = task_dir {
-                state.entries.remove(task_dir);
-            } else {
-                state.entries.clear();
-            }
-            state.initialized = false;
+            state.mark_for_reload(task_dir);
         }
         super::catalog_cache::invalidate_sources();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_bootstrap_gate(&self, root: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+        let project = self.project(root).unwrap();
+        project.bootstrap_gate.clone().lock_owned().await
     }
 
     pub async fn rows(&self, root: &Path) -> (Vec<WorkRow>, bool) {
@@ -205,30 +248,32 @@ impl WorkBoardIndex {
                     .retain(|_, entry| entry.epoch > 0 && !entry.failed);
                 state.unavailable = false;
             }
-            needed
+            needed.then_some(state.reload_generation)
         };
-        if bootstrap {
+        if let Some(generation) = bootstrap {
             let mut guard = BootstrapGuard {
                 project: &project,
                 committed: false,
             };
             let (loaded, failure) = super::board_bootstrap::load(root).await;
+            #[cfg(test)]
+            let _ = AFTER_BOOTSTRAP_LOAD.try_with(|hook| hook());
             let mut state = project.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.bootstrap(loaded, failure.is_some(), &settings);
-            state.record_failure(failure, std::time::Instant::now());
-            state.attempted_limits = limits;
-            state.initialized = true;
+            if state.reload_generation == generation {
+                state.bootstrap(loaded, failure.is_some(), &settings);
+                state.record_failure(failure, std::time::Instant::now());
+                state.attempted_limits = limits;
+                state.initialized = true;
+                state.entries.retain(|_, entry| entry.failed || !entry.rows.is_empty());
+            }
             state.bootstrapping = false;
-            state
-                .entries
-                .retain(|_, entry| entry.failed || !entry.rows.is_empty());
             guard.committed = true;
         }
         drop(gate);
         let state = project.state.lock().unwrap_or_else(|e| e.into_inner());
         let settings = crate::file_activity::settings();
         let health = state.health(&settings, std::time::Instant::now());
-        if state.is_unavailable() || !state.within_limits(&settings) {
+        if health.unavailable {
             return BoardIndexSnapshot {
                 rows: vec![],
                 health,
@@ -246,6 +291,16 @@ impl WorkBoardIndex {
 }
 
 impl State {
+    fn mark_for_reload(&mut self, task_dir: Option<&Path>) {
+        if let Some(task_dir) = task_dir {
+            self.entries.remove(task_dir);
+        } else {
+            self.entries.clear();
+        }
+        self.initialized = false;
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+    }
+
     fn record_failure(
         &mut self,
         failure: Option<super::board_bootstrap::BootstrapFailure>,
@@ -269,12 +324,14 @@ impl State {
         settings: &refact_work_core::CoordinationSettings,
         now: std::time::Instant,
     ) -> BoardIndexHealth {
-        let unavailable = self.is_unavailable() || !self.within_limits(settings);
+        let unavailable = !self.initialized || self.is_unavailable() || !self.within_limits(settings);
         let reason = self
             .failure
             .as_ref()
             .map(|failure| failure.reason)
-            .or_else(|| unavailable.then_some(BoardIndexFailure::ProjectionLimit));
+            .or_else(|| {
+                (self.initialized && unavailable).then_some(BoardIndexFailure::ProjectionLimit)
+            });
         let timed = matches!(
             reason,
             Some(BoardIndexFailure::Read | BoardIndexFailure::Parse)
@@ -403,10 +460,92 @@ pub(crate) fn project_root(task_dir: &Path) -> Option<&Path> {
 }
 
 #[cfg(test)]
+tokio::task_local! {
+    static AFTER_BOOTSTRAP_LOAD: Box<dyn Fn() + Send + Sync>;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use refact_work_core::CoordinationSettings;
     use crate::coordination::board_rows::tests::board;
+
+    #[tokio::test]
+    async fn reload_during_bootstrap_does_not_resurrect_stale_rows() {
+        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let path = root.path().join(".refact/tasks/task-a");
+        tokio::fs::create_dir_all(&path).await.unwrap();
+        tokio::fs::write(path.join("board.yaml"), serde_yaml::to_string(&board()).unwrap())
+            .await.unwrap();
+        let index = Arc::new(WorkBoardIndex::default());
+        let hook_index = index.clone();
+        let hook_root = root.path().to_path_buf();
+        let hook_path = path.clone();
+        let mut replacement = board();
+        replacement.cards[0].title = "Replacement title".into();
+        let replacement = serde_yaml::to_string(&replacement).unwrap();
+        let (rows, unavailable) = AFTER_BOOTSTRAP_LOAD.scope(Box::new(move || {
+            std::fs::write(hook_path.join("board.yaml"), &replacement).unwrap();
+            hook_index.mark_for_reload(&hook_root, Some(&hook_path));
+        }), index.rows(root.path())).await;
+        assert!(unavailable && rows.is_empty(), "discard the invalidated bootstrap result");
+        let (rows, unavailable) = index.rows(root.path()).await;
+        assert!(!unavailable);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title.as_deref(), Some("Replacement title"));
+    }
+
+    #[tokio::test]
+    async fn rejecting_a_write_after_an_unrelated_reload_still_reloads_its_task() {
+        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let task = root.path().join(".refact/tasks/task-a");
+        let path = task.join("board.yaml");
+        let index = WorkBoardIndex::default();
+        tokio::fs::create_dir_all(&task).await.unwrap();
+        let mut board = board();
+        board.cards[0].title = "Old title".into();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        let provenance = BoardProvenance::default();
+        index.publish(&task, Some((&board, &provenance)));
+        assert_eq!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Old title"));
+
+        let generation = index.write_generation(&task);
+        assert!(generation.is_some());
+        board.cards[0].title = "New title".into();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        index.mark_for_reload(root.path(), Some(&task.with_file_name("task-b")));
+        assert_eq!(index.rows(root.path()).await.0[0].title.as_deref(), Some("Old title"));
+
+        index.publish_verified_write(&task, &board, &provenance, generation);
+        let (rows, unavailable) = index.rows(root.path()).await;
+        assert!(!unavailable);
+        assert_eq!(rows[0].title.as_deref(), Some("New title"));
+    }
+
+    #[tokio::test]
+    async fn cold_write_does_not_claim_inventory_capacity_and_reloads_a_concurrent_view() {
+        let root = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let task = root.path().join(".refact/tasks/task-a");
+        let path = task.join("board.yaml");
+        let index = WorkBoardIndex::default();
+        tokio::fs::create_dir_all(&task).await.unwrap();
+        let mut board = board();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        let generation = index.write_generation(&task);
+        assert!(generation.is_none());
+        assert!(index.projects.lock().unwrap().is_empty());
+
+        // The durable write preceded token capture. A concurrent reader can
+        // still finish a snapshot before publication, without an existing mark.
+        let local = board.clone();
+        assert_eq!(index.rows(root.path()).await.0.len(), 1);
+        board.cards[0].title = "Replacement title".into();
+        tokio::fs::write(&path, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        index.publish_verified_write(&task, &local, &BoardProvenance::default(), generation);
+        let (rows, unavailable) = index.rows(root.path()).await;
+        assert!(!unavailable);
+        assert_eq!(rows[0].title.as_deref(), Some("Replacement title"));
+    }
 
     #[tokio::test]
     async fn cancelled_retry_bootstrap_stays_unavailable_and_retries_on_next_read() {

@@ -62,40 +62,139 @@ impl CachedCardStates {
 
 #[derive(Default)]
 pub(crate) struct CardStateCache {
-    execution: std::sync::RwLock<std::collections::HashMap<PathBuf, Arc<TaskBoard>>>,
+    execution: std::sync::RwLock<std::collections::HashMap<PathBuf, ExecutionProjection>>,
     tasks: std::sync::Mutex<
         std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<CachedCardStates>>>,
     >,
     parsed:
         std::sync::Mutex<std::collections::HashMap<PathBuf, (String, TaskBoard, BoardProvenance)>>,
+    reconcile_requested: std::sync::Mutex<HashSet<PathBuf>>,
+    pub(crate) reconcile_changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     execution_changed: tokio::sync::Notify,
 }
 
-impl CardStateCache {
-    fn publish_execution(&self, task_dir: &Path, board: &TaskBoard) {
-        let mut entries = self.execution.write().unwrap_or_else(|error| error.into_inner());
-        if entries.get(task_dir).is_some_and(|current| current.rev > board.rev) {
-            return;
+#[derive(Default)]
+struct ExecutionProjection {
+    board: Option<Arc<TaskBoard>>,
+    publication: Option<Arc<()>>,
+}
+
+struct BoardPublication<'a> {
+    cache: &'a CardStateCache,
+    guard: &'a BoardLockGuard,
+    token: Arc<()>,
+    previous: Option<Arc<TaskBoard>>,
+}
+
+impl BoardPublication<'_> {
+    fn verification_failed(&self, gcx: &GlobalContext, error: std::io::Error) {
+        let dir = self.guard.dir();
+        if source_unavailable(&error) {
+            revoke_board(gcx, dir, self.previous.as_ref(), &error).ok();
         }
-        entries.insert(task_dir.to_path_buf(), Arc::new(board.clone()));
+        self.cache.request_reconcile(dir);
+    }
+
+    async fn reconcile_failed_operation(&self, gcx: &GlobalContext) {
+        match read_verified_board(gcx, self.guard).await {
+            Ok(_) => self.cache.request_reconcile(self.guard.dir()),
+            Err(error) => self.verification_failed(gcx, error),
+        }
+    }
+
+    fn publish(&self, board: &TaskBoard) -> bool {
+        let mut entries = self.cache.execution.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get_mut(self.guard.dir()) else { return false };
+        if !entry.publication.as_ref().is_some_and(|token| Arc::ptr_eq(token, &self.token)) {
+            return false;
+        }
+        entry.board = Some(Arc::new(board.clone()));
+        #[cfg(test)]
+        self.cache.execution_changed.notify_waiters();
+        true
+    }
+}
+
+impl Drop for BoardPublication<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.cache.execution.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(self.guard.dir()) {
+            if entry.publication.as_ref().is_some_and(|token| Arc::ptr_eq(token, &self.token)) {
+                entry.publication = None;
+                if entry.board.is_none() {
+                    entries.remove(self.guard.dir());
+                }
+            }
+        }
+    }
+}
+
+impl CardStateCache {
+    pub(crate) fn take_reconcile_requests(&self) -> HashSet<PathBuf> {
+        std::mem::take(&mut *self.reconcile_requested.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn request_reconcile(&self, dir: &Path) {
+        self.reconcile_requested.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_path_buf());
+        self.reconcile_changed.notify_one();
+    }
+
+    fn begin_execution_publication<'a>(&'a self, guard: &'a BoardLockGuard) -> BoardPublication<'a> {
+        debug_assert!(guard.guards(BOARD_LOCK_FILE));
+        let token = Arc::new(());
+        let mut entries = self.execution.write().unwrap_or_else(|e| e.into_inner());
+        let entry = entries.entry(guard.dir().to_path_buf()).or_default();
+        entry.publication = Some(token.clone());
+        BoardPublication { cache: self, guard, token, previous: entry.board.clone() }
+    }
+
+    pub(crate) fn invalidate_execution(&self, directory: &Path) {
+        self.execution.write().unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| !key.starts_with(directory));
         #[cfg(test)]
         self.execution_changed.notify_waiters();
     }
 
-    pub(crate) fn invalidate_execution(&self, directory: &Path) {
-        self.execution.write().unwrap_or_else(|error| error.into_inner()).retain(|key, _| !key.starts_with(directory));
+    fn projected_tasks(&self, tasks_root: &Path) -> HashSet<String> {
+        self.execution.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(task, entry)| entry.board.is_some() && task.parent() == Some(tasks_root))
+            .filter_map(|(task, _)| task.file_name()?.to_str().map(str::to_owned))
+            .filter(|id| validate_task_id(id).is_ok())
+            .collect()
+    }
+
+    fn execution_at(&self, task_dir: &Path) -> Option<Arc<TaskBoard>> {
+        self.execution.read().unwrap_or_else(|e| e.into_inner())
+            .get(task_dir).and_then(|entry| entry.board.clone())
+    }
+
+    fn revoke_execution_if_current(
+        &self,
+        task_dir: &Path,
+        expected: Option<&Arc<TaskBoard>>,
+    ) -> Result<bool, ()> {
+        let mut entries = self.execution.write().unwrap_or_else(|e| e.into_inner());
+        let current = entries.get(task_dir).and_then(|entry| entry.board.as_ref());
+        match (expected, current) {
+            (None, None) => {},
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {},
+            _ => return Err(()),
+        }
+        entries.remove(task_dir);
         #[cfg(test)]
         self.execution_changed.notify_waiters();
+        Ok(expected.is_some())
     }
 
     pub(crate) fn execution_board(&self, config: &Path, source: Option<&Path>, id: &str) -> Option<Arc<TaskBoard>> {
         validate_task_id(id).ok()?;
         let entries = self.execution.read().unwrap_or_else(|error| error.into_inner());
-        let global = entries.get(&config.join("tasks").join(id));
-        let local = source.and_then(|source| entries.get(&source.join(".refact/tasks").join(id)));
+        let global = entries.get(&config.join("tasks").join(id)).and_then(|entry| entry.board.as_ref());
+        let local = source.and_then(|source| entries.get(&source.join(".refact/tasks").join(id)).and_then(|entry| entry.board.as_ref()));
         match (local, global) {
             (Some(_), Some(_)) => None,
             (Some(board), None) | (None, Some(board)) => Some(board.clone()),
@@ -139,14 +238,14 @@ impl CardStateCache {
     }
 }
 
-async fn board_stamp(path: &Path) -> Result<Option<BoardStamp>, String> {
+async fn board_stamp(path: &Path) -> std::io::Result<Option<BoardStamp>> {
     match fs::metadata(path).await {
         Ok(meta) => Ok(Some(BoardStamp {
-            modified: meta.modified().map_err(|error| error.to_string())?,
+            modified: meta.modified()?,
             len: meta.len(),
         })),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -161,7 +260,7 @@ pub(crate) async fn card_seal_state(
     let entry = gcx.task_card_states.task(&task_dir);
     {
         let cached = entry.lock().await;
-        if let Some(stamp) = board_stamp(&board_path).await? {
+        if let Some(stamp) = board_stamp(&board_path).await.map_err(|error| error.to_string())? {
             if cached.stamp.as_ref() == Some(&stamp) {
                 return Ok(cached.cards.get(card_id).cloned());
             }
@@ -169,7 +268,7 @@ pub(crate) async fn card_seal_state(
     }
     let _guard = board_lock::acquire_board(&task_dir).await?;
     let mut cached = entry.lock().await;
-    let stamp = board_stamp(&board_path).await?;
+    let stamp = board_stamp(&board_path).await.map_err(|error| error.to_string())?;
     if stamp.is_none() || cached.stamp != stamp {
         let board = read_board_from_dir(&gcx, &task_dir).await?;
         cached.replace(stamp, &board);
@@ -1118,32 +1217,48 @@ pub(crate) fn same_directory_identity(
 }
 
 async fn require_regular_directory(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .await
-        .map_err(|e| e.to_string())?;
+    check_regular_directory(path).await.map_err(|error| error.to_string())
+}
+
+async fn check_regular_directory(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path).await?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err("Unsafe accepted task directory alias".into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Unsafe accepted task directory alias",
+        ));
     }
     Ok(())
 }
 
 pub(crate) async fn require_regular_task_file(path: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .await
-        .map_err(|e| e.to_string())?;
+    check_regular_task_file(path).await.map_err(|error| error.to_string())
+}
+
+async fn check_regular_task_file(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path).await?;
     if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err("Accepted task file is not a regular non-symlink file".into());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Accepted task file is not a regular non-symlink file",
+        ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if meta.nlink() != 1 {
-            return Err("Accepted task file has an unsafe hardlink alias".into());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Accepted task file has an unsafe hardlink alias",
+            ));
         }
     }
     #[cfg(windows)]
-    if task_meta_windows_link_count(path).await? != 1 {
-        return Err("Accepted task file has an unsafe hardlink alias".into());
+    if task_meta_windows_link_count(path).await.map_err(std::io::Error::other)? != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Accepted task file has an unsafe hardlink alias",
+        ));
     }
     Ok(())
 }
@@ -1339,6 +1454,18 @@ pub async fn load_task_meta(gcx: Arc<GlobalContext>, task_id: &str) -> Result<Ta
 async fn task_meta_windows_link_count(path: &Path) -> Result<u32, String> {
     use std::os::windows::io::AsRawHandle;
 
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path)?;
+        windows_file_link_count(file.as_raw_handle())
+    })
+    .await
+    .map_err(|error| format!("Failed to query task metadata links: {error}"))?
+    .map_err(|error| format!("Failed to query task metadata links: {error}"))
+}
+
+#[cfg(windows)]
+fn windows_file_link_count(handle: std::os::windows::io::RawHandle) -> std::io::Result<u32> {
     #[repr(C)]
     #[derive(Default)]
     struct FileStandardInfo {
@@ -1360,26 +1487,19 @@ async fn task_meta_windows_link_count(path: &Path) -> Result<u32, String> {
     }
 
     const FILE_STANDARD_INFO_CLASS: i32 = 1;
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || -> std::io::Result<u32> {
-        let file = std::fs::File::open(path)?;
-        let mut info = FileStandardInfo::default();
-        let result = unsafe {
-            GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FILE_STANDARD_INFO_CLASS,
-                std::ptr::from_mut(&mut info).cast(),
-                std::mem::size_of::<FileStandardInfo>() as u32,
-            )
-        };
-        if result == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(info.number_of_links)
-    })
-    .await
-    .map_err(|error| format!("Failed to query task metadata links: {error}"))?
-    .map_err(|error| format!("Failed to query task metadata links: {error}"))
+    let mut info = FileStandardInfo::default();
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_STANDARD_INFO_CLASS,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.number_of_links)
 }
 
 pub async fn save_task_meta(
@@ -1497,12 +1617,52 @@ pub(crate) async fn load_board_locked(
     guard: &BoardLockGuard,
 ) -> Result<TaskBoard, String> {
     validate_task_id(task_id)?;
-    let board = validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
-    verify_locked_location(gcx.clone(), task_id, guard.dir()).await?;
-    match board {
-        Some(checked) => Ok(checked),
-        None => read_board_from_dir(&gcx, guard.dir()).await,
+    if !guard.guards(BOARD_LOCK_FILE) {
+        return Err("Task validation requires its board lock".into());
     }
+    let publication = gcx.task_card_states.begin_execution_publication(guard);
+    let result: Result<_, String> = async {
+        let board = validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
+        verify_locked_location(gcx.clone(), task_id, guard.dir()).await?;
+        Ok(board)
+    }.await;
+    let board = match result {
+        Ok(board) => board,
+        Err(error) => {
+            publication.reconcile_failed_operation(&gcx).await;
+            return Err(error);
+        }
+    };
+    let board = match board {
+        Some(checked) => {
+            match read_verified_board(&gcx, guard).await {
+                Ok((observed, _)) if serde_yaml::to_value(&observed).ok()
+                    == serde_yaml::to_value(&checked).ok() => {
+                    #[cfg(test)]
+                    board_test_gate(&BOARD_BEFORE_PUBLISH).await;
+                    if !publication.publish(&observed) {
+                        publication.cache.request_reconcile(guard.dir());
+                    }
+                }
+                Ok(_) => publication.verification_failed(&gcx, board_replaced()),
+                Err(error) => publication.verification_failed(&gcx, error),
+            }
+            return Ok(checked);
+        }
+        None => match read_verified_board(&gcx, guard).await {
+            Ok((board, _)) => board,
+            Err(error) => {
+                publication.verification_failed(&gcx, error);
+                return read_board_from_dir(&gcx, guard.dir()).await;
+            }
+        },
+    };
+    #[cfg(test)]
+    board_test_gate(&BOARD_BEFORE_PUBLISH).await;
+    if !publication.publish(&board) {
+        publication.cache.request_reconcile(guard.dir());
+    }
+    Ok(board)
 }
 
 async fn verify_locked_location(
@@ -1523,28 +1683,358 @@ async fn read_board_from_dir(gcx: &GlobalContext, task_dir: &Path) -> Result<Tas
         .map(|(board, _)| board)
 }
 
+pub(crate) async fn execution_refresh_candidates(
+    gcx: &GlobalContext,
+    tasks_root: &Path,
+) -> HashSet<String> {
+    let mut tasks = gcx.task_card_states.projected_tasks(tasks_root);
+    if check_regular_directory(tasks_root).await.is_err() {
+        return tasks;
+    }
+    if let Ok(mut entries) = fs::read_dir(tasks_root).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let Some(task_id) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if validate_task_id(&task_id).is_ok()
+                && entry.file_type().await.is_ok_and(|kind| kind.is_dir())
+                && fs::symlink_metadata(entry.path().join("board.yaml"))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file())
+            {
+                tasks.insert(task_id);
+            }
+        }
+    }
+    tasks
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static REFRESH_BOARD_READ_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static BOARD_INVALID_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static BOARD_BEFORE_PUBLISH: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static BOARD_AFTER_WRITE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static BOARD_AFTER_WRITE_VERIFIED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static BOARD_WORKSPACE_NORMALIZE: Box<dyn Fn() + Send + Sync>;
+    static BOARD_TRANSIENT_READ: bool;
+    static BOARD_FINAL_IDENTITY: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static UNLOCKED_BOARD_READ_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+pub(crate) async fn test_load_bound_board(gcx: Arc<GlobalContext>, root: &Path, id: &str) {
+    let binding = TaskDirectoryBinding::capture_as(gcx.clone(), root, id, TaskPrincipal::Internal)
+        .await.unwrap();
+    let guard = board_lock::acquire_board(&binding.task_dir).await.unwrap();
+    BOUND_TASK.scope(BoundTaskAccess { binding, reconciliation: true },
+        load_board_locked(gcx, id, &guard)).await.unwrap();
+}
+
+#[derive(Debug)]
+pub(crate) enum ExecutionRefreshError {
+    Invalid(String),
+    Retry(String),
+}
+
+#[cfg(test)]
 pub(crate) async fn refresh_execution_board_at(
     gcx: &GlobalContext,
     tasks_root: &Path,
     task_id: &str,
-) -> Result<(), String> {
-    validate_task_id(task_id)?;
+) -> Result<(), ExecutionRefreshError> {
+    refresh_execution_board(gcx, tasks_root, task_id, None, None).await
+}
+
+pub(crate) async fn refresh_execution_board(
+    gcx: &GlobalContext,
+    tasks_root: &Path,
+    task_id: &str,
+    lock_limit: Option<std::time::Duration>,
+    watcher: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), ExecutionRefreshError> {
+    use ExecutionRefreshError::{Invalid, Retry};
+
+    validate_task_id(task_id).map_err(Invalid)?;
     let task_dir = tasks_root.join(task_id);
-    let previous = gcx.task_card_states.execution.read().unwrap_or_else(|e| e.into_inner())
-        .get(&task_dir).map(|board| (board.rev, board.owner_epoch));
-    gcx.task_card_states.invalidate_execution(&task_dir);
-    require_regular_directory(tasks_root).await?;
-    require_regular_directory(&task_dir).await?;
-    let guard = board_lock::acquire_board(&task_dir).await?;
-    if guard.dir() != task_dir {
-        return Err("Board refresh escaped its task directory".into());
+    let cache = &gcx.task_card_states;
+    let previous = cache.execution_at(&task_dir);
+    let resolve_error = |error: std::io::Error, expected: Option<&Arc<TaskBoard>>| {
+        if source_unavailable(&error) {
+            match revoke_board(gcx, &task_dir, expected, &error) {
+                Ok(()) => Invalid(error.to_string()),
+                Err(()) => Retry(format!("Projection changed during source check: {error}")),
+            }
+        } else {
+            Retry(error.to_string())
+        }
+    };
+    let check_directories = || async {
+        check_regular_directory(tasks_root).await?;
+        check_regular_directory(&task_dir).await
+    };
+    let checked = check_directories().await;
+    #[cfg(test)]
+    if checked.is_err() {
+        board_test_gate(&BOARD_INVALID_GATE).await;
     }
-    require_regular_task_file(&task_dir.join("board.yaml")).await?;
-    let board = read_board_from_dir(gcx, &task_dir).await?;
-    if previous != Some((board.rev, board.owner_epoch)) {
+    checked.map_err(|error| resolve_error(error, previous.as_ref()))?;
+    let guard = match board_lock::acquire_with_limit(&task_dir, BOARD_LOCK_FILE, lock_limit).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            let current = cache.execution_at(&task_dir);
+            let source = async {
+                check_directories().await?;
+                check_regular_task_file(&task_dir.join("board.yaml")).await
+            }
+            .await;
+            source.map_err(|error| resolve_error(error, current.as_ref()))?;
+            return Err(Retry(error));
+        }
+    };
+    let publication = cache.begin_execution_publication(&guard);
+    let previous = cache.execution_at(&task_dir);
+    let result = async {
+        if guard.dir() != task_dir {
+            return Err(unsafe_board_source());
+        }
+        check_directories().await?;
+        read_verified_board(gcx, &guard).await
+    }.await;
+    let (board, _) = result.map_err(|error| resolve_error(error, previous.as_ref()))?;
+    let published = if let Some(closed) = watcher {
+        let raw = gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        #[cfg(test)]
+        let _ = BOARD_WORKSPACE_NORMALIZE.try_with(|gate| gate());
+        let global = crate::files_correction::canonicalize_normalized_path(gcx.config_dir.clone());
+        let allowed = tasks_root == global.join("tasks")
+            || crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &raw)
+                .iter().any(|root| root.join(".refact/tasks") == tasks_root);
+        let current = gcx.documents_state.workspace_folders.lock().unwrap();
+        if closed.is_cancelled() || gcx.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        if *current != raw {
+            return Err(Retry("Workspace changed during task board reconciliation".into()));
+        }
+        if !allowed {
+            return Ok(());
+        }
+        publication.publish(&board)
+    } else {
+        publication.publish(&board)
+    };
+    if !published {
+        return Err(Retry("Board authority was revoked during the read".into()));
+    }
+    if previous.as_ref().map(|board| (board.rev, board.owner_epoch))
+        != Some((board.rev, board.owner_epoch))
+    {
         crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+async fn board_test_gate(
+    gate: &'static tokio::task::LocalKey<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+) {
+    if let Ok((entered, resume)) = gate.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
+}
+
+fn source_unavailable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidData)
+}
+
+fn revoke_board(
+    gcx: &GlobalContext,
+    dir: &Path,
+    expected: Option<&Arc<TaskBoard>>,
+    error: &std::io::Error,
+) -> Result<(), ()> {
+    if gcx.task_card_states.revoke_execution_if_current(dir, expected)? {
+        crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
+        tracing::info!(task = ?dir.file_name(), %error, "Task board authority revoked");
+    }
+    Ok(())
+}
+
+fn unsafe_board_source() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "Board source changed or escaped its task directory",
+    )
+}
+
+async fn read_verified_board(
+    gcx: &GlobalContext,
+    guard: &BoardLockGuard,
+) -> std::io::Result<(TaskBoard, BoardProvenance)> {
+    let (path, content) = read_verified_board_content(guard).await?;
+    read_board_content(gcx, path, &content)
+}
+
+async fn read_verified_board_content(guard: &BoardLockGuard) -> std::io::Result<(PathBuf, String)> {
+    use tokio::io::AsyncReadExt;
+
+    let path = guard.dir().join("board.yaml");
+    #[cfg(test)]
+    if BOARD_TRANSIENT_READ.try_with(|fail| *fail).unwrap_or(false) {
+        return Err(board_replaced());
+    }
+    if !fs::symlink_metadata(&path).await?.is_file() || dunce::canonicalize(&path)? != path {
+        return Err(unsafe_board_source());
+    }
+    #[cfg(test)]
+    if let Ok((entered, resume)) = REFRESH_BOARD_READ_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options.open(&path).await?;
+    let opened = file.metadata().await?;
+    #[cfg(windows)]
+    let opened_links = {
+        use std::os::windows::io::AsRawHandle;
+        windows_file_link_count(file.as_raw_handle()).ok().map(u64::from)
+    };
+    if !opened.is_file() {
+        return Err(unsafe_board_source());
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).await?;
+    if !fs::symlink_metadata(&path).await?.is_file() {
+        return Err(unsafe_board_source());
+    }
+    #[cfg(test)]
+    board_test_gate(&BOARD_FINAL_IDENTITY).await;
+    let current = fs::symlink_metadata(&path).await?;
+    if dunce::canonicalize(&path)? != path || !current.is_file() {
+        return Err(unsafe_board_source());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        verify_board_identity(Ok(((opened.dev(), opened.ino()), opened.nlink())),
+            Ok(((current.dev(), current.ino()), current.nlink())), None)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        let mut current_file = fs::File::open(&path).await?;
+        let current_links = windows_file_link_count(current_file.as_raw_handle()).ok();
+        let independent_links = opened_links.into_iter().chain(current_links.map(u64::from))
+            .filter(|&links| links != 1)
+            .max();
+        let verified = verify_board_identity(
+            windows_board_identity(file.as_raw_handle()).map(|(id, links)| (id, u64::from(links))),
+            windows_board_identity(current_file.as_raw_handle())
+                .map(|(id, links)| (id, u64::from(links))),
+            independent_links,
+        )?;
+        if !verified {
+            warn_board_identity_unavailable();
+            let mut current_content = String::new();
+            current_file.read_to_string(&mut current_content).await?;
+            if current_content != content {
+                return Err(board_replaced());
+            }
+        }
+        if !fs::symlink_metadata(&path).await?.is_file() || dunce::canonicalize(&path)? != path {
+            return Err(unsafe_board_source());
+        }
+    }
+    if !same_board_file(&opened, &current) {
+        return Err(board_replaced());
+    }
+    Ok((path, content))
+}
+
+fn verify_board_identity<T: Eq>(
+    opened: std::io::Result<(T, u64)>,
+    current: std::io::Result<(T, u64)>,
+    independent_links: Option<u64>,
+) -> std::io::Result<bool> {
+    let links = [
+        independent_links,
+        opened.as_ref().ok().map(|(_, links)| *links),
+        current.as_ref().ok().map(|(_, links)| *links),
+    ];
+    if links.into_iter().flatten().any(|links| links > 1) {
+        return Err(unsafe_board_source());
+    }
+    // A handle to the previous file can report no links after an atomic replacement.
+    if links.contains(&Some(0)) {
+        return Err(board_replaced());
+    }
+    match (opened, current) {
+        (Ok((opened, _)), Ok((current, _))) if opened != current => Err(board_replaced()),
+        (Ok(_), Ok(_)) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+#[cfg(windows)]
+fn warn_board_identity_unavailable() {
+    static LAST_WARNING: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST_WARNING.lock().unwrap_or_else(|error| error.into_inner());
+    if last.is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(60)) {
+        *last = Some(now);
+        tracing::warn!("Board file identity unavailable; verifying source bytes instead");
+    }
+}
+
+fn board_replaced() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::WouldBlock, "Board source changed during read")
+}
+
+#[cfg(windows)]
+fn windows_board_identity(
+    handle: std::os::windows::io::RawHandle,
+) -> std::io::Result<((u32, u32, u32), u32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInformation {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            handle: std::os::windows::io::RawHandle,
+            info: *mut FileInformation,
+        ) -> i32;
+    }
+    let mut info = FileInformation::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+    }
+    Ok(((info.volume_serial, info.index_high, info.index_low), info.links))
+}
+
+fn same_board_file(opened: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
+    current.is_file()
+        && opened.len() == current.len()
+        && opened.created().ok() == current.created().ok()
+        && opened.modified().ok() == current.modified().ok()
 }
 
 async fn read_board_with_provenance(
@@ -1558,8 +2048,21 @@ async fn read_board_with_provenance(
     let content = fs::read_to_string(&board_path)
         .await
         .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if let Ok((entered, resume)) = UNLOCKED_BOARD_READ_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
     let key = dunce::canonicalize(&board_path).map_err(|error| error.to_string())?;
-    let digest = crate::file_activity::digest_of(&content);
+    read_board_content(gcx, key, &content).map_err(|error| error.to_string())
+}
+
+fn read_board_content(
+    gcx: &GlobalContext,
+    key: PathBuf,
+    content: &str,
+) -> std::io::Result<(TaskBoard, BoardProvenance)> {
+    let digest = crate::file_activity::digest_of(content);
     if let Some((_, board, provenance)) = gcx
         .task_card_states
         .parsed
@@ -1568,7 +2071,6 @@ async fn read_board_with_provenance(
         .get(&key)
         .filter(|(cached, _, _)| cached == &digest)
     {
-        gcx.task_card_states.publish_execution(key.parent().unwrap_or(task_dir), board);
         return Ok((board.clone(), provenance.clone()));
     }
     #[cfg(test)]
@@ -1577,8 +2079,9 @@ async fn read_board_with_provenance(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let _ = gcx;
-    let value: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| e.to_string())?;
-    let board: TaskBoard = serde_yaml::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let invalid = |error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let value: serde_yaml::Value = serde_yaml::from_str(content).map_err(invalid)?;
+    let board: TaskBoard = serde_yaml::from_value(value.clone()).map_err(invalid)?;
     let provenance: BoardProvenance = value
         .get("work_provenance")
         .and_then(|value| serde_yaml::from_value(value.clone()).ok())
@@ -1591,7 +2094,6 @@ async fn read_board_with_provenance(
     if parsed.len() >= 16 {
         parsed.clear();
     }
-    gcx.task_card_states.publish_execution(key.parent().unwrap_or(task_dir), &board);
     parsed.insert(key, (digest, board.clone(), provenance.clone()));
     Ok((board, provenance))
 }
@@ -1625,15 +2127,46 @@ async fn write_board_locked(
     let content = serde_yaml::to_string(&value).map_err(|e| e.to_string())?;
     let entry = gcx.task_card_states.task(task_dir);
     let mut cached = entry.lock().await;
-    crate::file_activity::write_file_durably(
+    let publication = gcx.task_card_states.begin_execution_publication(guard);
+    if let Err(error) = crate::file_activity::write_file_durably(
         &board_path,
         content.as_bytes(),
         crate::file_activity::ReplaceMode::Replace,
-    )
-    .await?;
-    cached.replace(board_stamp(&board_path).await.unwrap_or(None), board);
-    gcx.task_card_states.publish_execution(task_dir, board);
-    gcx.work_boards.publish(task_dir, Some((board, provenance)));
+    ).await {
+        publication.reconcile_failed_operation(gcx).await;
+        return Err(error);
+    }
+    #[cfg(test)]
+    board_test_gate(&BOARD_AFTER_WRITE).await;
+    let inventory_generation = gcx.work_boards.write_generation(task_dir);
+    let verified = async {
+        let stamp = board_stamp(&board_path).await?;
+        let stamp = stamp.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let (path, actual) = read_verified_board_content(guard).await?;
+        if actual != content {
+            read_board_content(gcx, path, &actual)?;
+            return Err(board_replaced());
+        }
+        Ok(stamp)
+    }.await;
+    match verified {
+        Ok(stamp) => {
+            #[cfg(test)]
+            board_test_gate(&BOARD_AFTER_WRITE_VERIFIED).await;
+            cached.replace(Some(stamp), board);
+            if !publication.publish(board) {
+                publication.cache.request_reconcile(task_dir);
+            }
+            gcx.work_boards.publish_verified_write(task_dir, board, provenance, inventory_generation);
+        }
+        Err(error) => {
+            cached.replace(None, board);
+            if let Some(root) = crate::coordination::board_index::project_root(task_dir) {
+                gcx.work_boards.mark_for_reload(root, Some(task_dir));
+            }
+            publication.verification_failed(gcx, error);
+        }
+    }
     Ok(())
 }
 
@@ -3664,6 +4197,329 @@ mod tests {
         claim_card(gcx, task_id, "T-1", "new-chat", "new-key")
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn board_reconcile_identity_api_failure_does_not_mask_real_mismatch() {
+        let unavailable = || std::io::Error::new(std::io::ErrorKind::Unsupported, "identity unavailable");
+        assert_eq!(verify_board_identity(Ok((1, 1)), Ok((2, 1)), None).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock);
+        assert_eq!(verify_board_identity(Err(unavailable()), Ok((1, 2)), None).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData);
+        assert!(!verify_board_identity(Err(unavailable()), Ok((1, 1)), None).unwrap());
+        assert!(verify_board_identity(Ok((1, 1)), Ok((1, 1)), None).unwrap());
+        assert_eq!(verify_board_identity(Ok((1, 0)), Ok((2, 1)), None).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock);
+        assert_eq!(verify_board_identity(Err(unavailable()), Ok((1, 1)), Some(2))
+            .unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(verify_board_identity(Ok((1, 0)), Err(unavailable()), Some(2))
+            .unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_publishers_report_source_loss_without_watcher() {
+        let mut outcomes = Vec::new();
+        for action in ["writer", "writer-directory", "reader", "reader-directory", "transient"] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "publisher-observation";
+            let gcx = task_with_board(root.path(), id).await;
+            let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+            if action.starts_with("writer") {
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let resume = Arc::new(tokio::sync::Notify::new());
+                let write = tokio::spawn(BOARD_AFTER_WRITE.scope(
+                    (entered.clone(), resume.clone()), update_board_atomic(gcx.clone(), id, |_| Ok(())),
+                ));
+                entered.notified().await;
+                if action == "writer-directory" {
+                    fs::remove_dir_all(&dir).await.unwrap();
+                    fs::write(&dir, "not a directory").await.unwrap();
+                } else {
+                    fs::remove_file(dir.join("board.yaml")).await.unwrap();
+                }
+                resume.notify_one();
+                write.await.unwrap().unwrap();
+            } else {
+                let held = board_lock::acquire_board(&dir).await.unwrap();
+                if action == "reader-directory" {
+                    fs::remove_dir_all(&dir).await.unwrap();
+                } else if action == "reader" {
+                    fs::remove_file(dir.join("board.yaml")).await.unwrap();
+                }
+                let result = BOARD_TRANSIENT_READ.scope(
+                    action == "transient", load_board_locked(gcx.clone(), id, &held),
+                ).await;
+                assert_eq!(result.is_err(), action == "reader-directory");
+            }
+            outcomes.push((action, gcx.task_card_states.execution_at(&dir).is_some(),
+                gcx.task_card_states.reconcile_requested.lock().unwrap().contains(&dir)));
+        }
+        assert_eq!(outcomes, vec![("writer", false, true), ("writer-directory", false, true),
+            ("reader", false, true), ("reader-directory", false, true), ("transient", true, true)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn board_reconcile_normalization_does_not_hold_workspace_mutex() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "normalization-lock";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate_entered = entered.clone();
+        let (resume, gate_resume) = std::sync::mpsc::channel();
+        let gate_resume = std::sync::Mutex::new(gate_resume);
+        let watcher = tokio::spawn(BOARD_WORKSPACE_NORMALIZE.scope(Box::new(move || {
+            gate_entered.notify_one();
+            gate_resume.lock().unwrap().recv().unwrap();
+        }), {
+            let gcx = gcx.clone();
+            async move { refresh_execution_board(&gcx, dir.parent().unwrap(), id, None,
+                Some(&tokio_util::sync::CancellationToken::new())).await }
+        }));
+        entered.notified().await;
+        let available = gcx.documents_state.workspace_folders.try_lock().is_ok();
+        resume.send(()).unwrap();
+        watcher.await.unwrap().unwrap();
+        assert!(available, "workspace mutex held during normalization");
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_cas_miss_preserves_newer_but_requests_recheck() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "revocation-cas";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let moved = dir.with_file_name("parked-board");
+        fs::rename(&dir, &moved).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(BOARD_INVALID_GATE.scope((entered.clone(), resume.clone()), {
+            let gcx = gcx.clone();
+            let dir = dir.clone();
+            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+        }));
+        entered.notified().await;
+        fs::rename(&moved, &dir).await.unwrap();
+        let (newer, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
+        fs::remove_dir_all(&dir).await.unwrap();
+        resume.notify_one();
+        let outcome = refresh.await.unwrap();
+        assert_eq!(gcx.task_card_states.execution_at(&dir).unwrap().rev, newer.rev);
+        assert!(matches!(outcome, Err(ExecutionRefreshError::Retry(_))), "{outcome:?}");
+        assert!(refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await.is_err());
+        assert!(gcx.task_card_states.execution_at(&dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_valid_stamp_cannot_restore_revoked_permit() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "revoked-writer-stamp";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let write = tokio::spawn(BOARD_AFTER_WRITE.scope(
+            (entered.clone(), resume.clone()), update_board_atomic(gcx.clone(), id, |_| Ok(())),
+        ));
+        entered.notified().await;
+        assert!(board_stamp(&dir.join("board.yaml")).await.unwrap().is_some());
+        let previous = gcx.task_card_states.execution_at(&dir).unwrap();
+        assert_eq!(gcx.task_card_states.revoke_execution_if_current(&dir, Some(&previous)), Ok(true));
+        resume.notify_one();
+        let (written, ()) = write.await.unwrap().unwrap();
+        assert_eq!(load_board_unlocked(gcx.clone(), id).await.unwrap().rev, written.rev);
+        assert!(gcx.task_card_states.execution_at(&dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_revocation_fences_read_and_write_publishers() {
+        let mut retained = Vec::new();
+        for writing in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let id = "publisher-source-loss";
+            let gcx = task_with_board(root.path(), id).await;
+            let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+            let _settings = board_lock::set_board_lock_settings_override(
+                &dir,
+                board_lock::BoardLockSettings { wait_timeout_ms: 100, poll_interval_ms: 5 },
+            );
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let worker = tokio::spawn({
+                let gcx = gcx.clone();
+                let dir = dir.clone();
+                let gate = (entered.clone(), resume.clone());
+                async move {
+                    if writing {
+                        BOARD_AFTER_WRITE.scope(gate, update_board_atomic(gcx, id, |_| Ok(())))
+                            .await.map(|_| ())
+                    } else {
+                        let guard = board_lock::acquire_board(&dir).await.unwrap();
+                        BOARD_BEFORE_PUBLISH.scope(gate, load_board_locked(gcx, id, &guard))
+                            .await.map(|_| ())
+                    }
+                }
+            });
+            entered.notified().await;
+            fs::remove_file(dir.join("board.yaml")).await.unwrap();
+            assert!(matches!(refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await,
+                Err(ExecutionRefreshError::Invalid(_))));
+            assert!(gcx.task_card_states.execution_at(&dir).is_none());
+            resume.notify_one();
+            let _ = worker.await.unwrap();
+            if gcx.task_card_states.execution_at(&dir).is_some() {
+                retained.push(writing);
+            }
+        }
+        assert!(retained.is_empty(), "resurrected authority (writing): {retained:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn board_reconcile_rejects_a_late_hardlink() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "late-hardlink";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(BOARD_FINAL_IDENTITY.scope((entered.clone(), resume.clone()), {
+            let gcx = gcx.clone();
+            let dir = dir.clone();
+            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+        }));
+        entered.notified().await;
+        fs::hard_link(dir.join("board.yaml"), root.path().join("alias.yaml")).await.unwrap();
+        resume.notify_one();
+        assert!(matches!(refresh.await.unwrap(), Err(ExecutionRefreshError::Invalid(_))));
+        assert!(gcx.task_card_states.execution_at(&dir).is_none());
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_rollback_publishes_restore_and_next_write() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "rollback-board";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let original = load_board(gcx.clone(), id).await.unwrap();
+        for _ in 0..3 {
+            update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
+        }
+        fs::write(dir.join("board.yaml"), serde_yaml::to_string(&original).unwrap())
+            .await.unwrap();
+        refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await.unwrap();
+        let restored = gcx.task_card_states.execution_at(&dir).unwrap().rev;
+        let (next, ()) = update_board_atomic(gcx.clone(), id, |_| Ok(())).await.unwrap();
+        assert_eq!(restored, original.rev, "locked refresh must publish the restored revision");
+        assert_eq!(gcx.task_card_states.execution_at(&dir).unwrap().rev, next.rev);
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_malformed_cannot_be_defeated_by_unlocked_read() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "malformed-race";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let reader_ready = Arc::new(tokio::sync::Notify::new());
+        let reader_resume = Arc::new(tokio::sync::Notify::new());
+        let reader = tokio::spawn(UNLOCKED_BOARD_READ_GATE.scope(
+            (reader_ready.clone(), reader_resume.clone()), load_board_unlocked(gcx.clone(), id),
+        ));
+        reader_ready.notified().await;
+        fs::write(dir.join("board.yaml"), "cards: [invalid").await.unwrap();
+        let refresh_ready = Arc::new(tokio::sync::Notify::new());
+        let refresh_resume = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(REFRESH_BOARD_READ_GATE.scope(
+            (refresh_ready.clone(), refresh_resume.clone()),
+            {
+                let gcx = gcx.clone();
+                let dir = dir.clone();
+                async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+            },
+        ));
+        refresh_ready.notified().await;
+        reader_resume.notify_one();
+        reader.await.unwrap().unwrap();
+        refresh_resume.notify_one();
+        assert!(refresh.await.unwrap().is_err());
+        assert!(gcx.task_card_states.execution_at(&dir).is_none(), "stale bytes cannot keep authority");
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_revokes_when_directory_disappears_in_acquire() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "deleted-during-acquire";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let held = board_lock::acquire_board(&dir).await.unwrap();
+        let contended = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(board_lock::BOARD_LOCK_CONTENDED.scope(contended.clone(), {
+            let gcx = gcx.clone();
+            let dir = dir.clone();
+            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+        }));
+        contended.notified().await;
+        fs::remove_dir_all(&dir).await.unwrap();
+        drop(held);
+        assert!(refresh.await.unwrap().is_err());
+        assert!(gcx.task_card_states.execution_at(&dir).is_none(), "deleted task retains authority");
+    }
+
+    #[tokio::test]
+    async fn board_reconcile_revokes_missing_file_after_lock_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "file-deleted-during-acquire";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let held = board_lock::acquire_board(&dir).await.unwrap();
+        let _settings = board_lock::set_board_lock_settings_override(
+            &dir,
+            board_lock::BoardLockSettings { wait_timeout_ms: 100, poll_interval_ms: 5 },
+        );
+        fs::remove_file(dir.join("board.yaml")).await.unwrap();
+        let contended = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(board_lock::BOARD_LOCK_CONTENDED.scope(contended.clone(), {
+            let gcx = gcx.clone();
+            let dir = dir.clone();
+            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+        }));
+        contended.notified().await;
+        let result = refresh.await.unwrap();
+        assert!(matches!(result, Err(ExecutionRefreshError::Invalid(_))), "{result:?}");
+        assert!(gcx.task_card_states.execution_at(&dir).is_none());
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn board_reconcile_does_not_publish_bytes_from_swapped_path() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let id = "board-alias-swap";
+        let gcx = task_with_board(root.path(), id).await;
+        let dir = find_task_dir(gcx.clone(), id).await.unwrap();
+        let path = dir.join("board.yaml");
+        let outside = root.path().join("outside.yaml");
+        let mut board = load_board(gcx.clone(), id).await.unwrap();
+        board.rev += 1;
+        board.owner_chat_id = Some("outside".into());
+        fs::write(&outside, serde_yaml::to_string(&board).unwrap()).await.unwrap();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let refresh = tokio::spawn(REFRESH_BOARD_READ_GATE.scope((ready.clone(), resume.clone()), {
+            let gcx = gcx.clone();
+            let dir = dir.clone();
+            async move { refresh_execution_board_at(&gcx, dir.parent().unwrap(), id).await }
+        }));
+        ready.notified().await;
+        fs::remove_file(&path).await.unwrap();
+        symlink(outside, path).unwrap();
+        resume.notify_one();
+        refresh.await.unwrap().ok();
+        assert!(!gcx.task_card_states.execution_at(&dir).is_some_and(|board| {
+            board.owner_chat_id.as_deref() == Some("outside")
+        }), "foreign bytes became execution authority");
     }
 
     #[tokio::test]

@@ -188,6 +188,7 @@ async fn reconcile_loaded_card_pause(app: &AppState, session_arc: &Arc<AMutex<Ch
 #[cfg(test)]
 tokio::task_local! {
     static EXECUTION_SNAPSHOT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static EXECUTION_FENCE_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static OPERATION_WAIT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
@@ -326,18 +327,87 @@ async fn board_execution_inner(
     if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
         return Err(ExecutionUnavailable::Held);
     }
-    let board = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id)
-        .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))?;
+    let committed_board = || {
+        app.gcx
+            .task_card_states
+            .execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id)
+            .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))
+    };
+    let board = committed_board()?;
+    let checked = validate_board_execution_binding(&board, &meta, &chat_id);
+    #[cfg(test)]
+    if let Ok((entered, resume)) = EXECUTION_FENCE_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
+    let session = session_arc.lock().await;
+    let _owner = app
+        .chat
+        .sessions
+        .owner_guard(&chat_id)
+        .filter(|owner| owner.is_owner(session_arc))
+        .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::SessionReplaced))?;
+    if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
+        return Err(ExecutionUnavailable::Held);
+    }
+    let latest = committed_board()?;
+    if Arc::ptr_eq(&board, &latest) {
+        checked?;
+    } else {
+        validate_board_execution_binding(&latest, &meta, &chat_id)?;
+    }
+    if session.closed
+        || session.chat_id != chat_id
+        || !session
+            .thread
+            .task_meta
+            .as_ref()
+            .is_some_and(|current| custody_equivalent_meta(&latest, &meta, current))
+        || crate::coordination::scope::session_source_root(&session) != source
+    {
+        return Err(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::SessionIdentityDrift,
+        ));
+    }
+    let current = current_execution(app, &chat_id).map_err(|reason| {
+        if reason == ExecutionUnavailable::Cancelled
+            && (abort.load(Ordering::SeqCst)
+                || app.runtime.shutdown_flag.load(Ordering::Relaxed))
+        {
+            tracing::debug!(
+                chat_id = %chat_id,
+                "Local abort/shutdown interrupted execution fence"
+            );
+            ExecutionUnavailable::Held
+        } else {
+            reason
+        }
+    })?;
+    if !Arc::ptr_eq(&execution, &current) {
+        return Err(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::ExecutionReplaced,
+        ));
+    }
+    Ok(Some(execution))
+}
+
+fn validate_board_execution_binding(
+    board: &crate::tasks::types::TaskBoard,
+    meta: &TaskMeta,
+    chat_id: &str,
+) -> Result<(), crate::tasks::admission::ExecutionUnavailable> {
+    use crate::tasks::admission::{ExecutionUnavailable, StaleReason};
+
     let planner = meta
         .planner_chat_id
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or(ExecutionUnavailable::StaleBinding(
-            crate::tasks::admission::StaleReason::PlannerUnbound,
+            StaleReason::PlannerUnbound,
         ))?;
     if !board.planner_binding_is_current(planner) {
         return Err(ExecutionUnavailable::StaleBinding(
-            crate::tasks::admission::StaleReason::PlannerNotInCustody,
+            StaleReason::PlannerNotInCustody,
         ));
     }
     let card = meta
@@ -346,11 +416,11 @@ async fn board_execution_inner(
         .and_then(|id| board.get_card(id))
         .filter(|card| card.column == "doing")
         .ok_or(ExecutionUnavailable::StaleBinding(
-            crate::tasks::admission::StaleReason::CardNotDoing,
+            StaleReason::CardNotDoing,
         ))?;
     let agent = meta.agent_id.as_deref().filter(|id| !id.is_empty()).ok_or(
         ExecutionUnavailable::StaleBinding(
-            crate::tasks::admission::StaleReason::AgentUnbound,
+            StaleReason::AgentUnbound,
         ),
     )?;
     let bound = if let Some(variants) = &card.ab_variants {
@@ -363,9 +433,9 @@ async fn board_execution_inner(
     } else if !card.team_members.is_empty() {
         card.team_members
             .iter()
-            .any(|member| member.agent_chat_id.as_deref() == Some(chat_id.as_str()))
+            .any(|member| member.agent_chat_id.as_deref() == Some(chat_id))
     } else {
-        card.agent_chat_id.as_deref() == Some(chat_id.as_str())
+        card.agent_chat_id.as_deref() == Some(chat_id)
             && card.assignee.as_deref() == Some(agent)
     };
     if !bound {
@@ -380,47 +450,10 @@ async fn board_execution_inner(
             .is_some_and(|claim| claim.claimant_chat_id != chat_id)
     {
         return Err(ExecutionUnavailable::StaleBinding(
-            crate::tasks::admission::StaleReason::ClaimHeldByOther,
+            StaleReason::ClaimHeldByOther,
         ));
     }
-        let session = session_arc.lock().await;
-        let _owner = app.chat.sessions.owner_guard(&chat_id)
-            .filter(|owner| owner.is_owner(session_arc))
-            .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::SessionReplaced))?;
-        let latest = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id);
-        if !latest.is_some_and(|current| current.rev == board.rev && current.owner_epoch == board.owner_epoch) {
-            return Err(ExecutionUnavailable::Held);
-        }
-        if session.closed
-            || session.chat_id != chat_id
-            || !session
-                .thread
-                .task_meta
-                .as_ref()
-                .is_some_and(|current| custody_equivalent_meta(&board, &meta, current))
-            || crate::coordination::scope::session_source_root(&session) != source
-        {
-            return Err(ExecutionUnavailable::StaleBinding(
-                crate::tasks::admission::StaleReason::SessionIdentityDrift,
-            ));
-        }
-        let current = current_execution(app, &chat_id).map_err(|reason| {
-            if reason == ExecutionUnavailable::Cancelled
-                && (abort.load(Ordering::SeqCst)
-                    || app.runtime.shutdown_flag.load(Ordering::Relaxed))
-            {
-                tracing::debug!(chat_id = %chat_id, "Local abort/shutdown interrupted execution fence");
-                ExecutionUnavailable::Held
-            } else {
-                reason
-            }
-        })?;
-        if !Arc::ptr_eq(&execution, &current) {
-            return Err(ExecutionUnavailable::StaleBinding(
-                crate::tasks::admission::StaleReason::ExecutionReplaced,
-            ));
-        }
-        Ok(Some(execution))
+    Ok(())
 }
 
 fn custody_equivalent_meta(
