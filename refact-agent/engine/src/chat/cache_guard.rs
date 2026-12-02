@@ -548,6 +548,9 @@ fn is_anthropic_cache_prefix_inner(
                     let allow_content_append = key == "content" && a.get("role") == b.get("role");
                     b.get(key)
                         .map(|new_v| {
+                            if top_level && key == "messages" {
+                                return is_anthropic_messages_prefix(old_v, new_v);
+                            }
                             is_anthropic_cache_prefix_inner(
                                 old_v,
                                 new_v,
@@ -561,6 +564,40 @@ fn is_anthropic_cache_prefix_inner(
         }
         _ => false,
     }
+}
+
+// The previous request's last message may be cut at its cache marker; a lone text block left
+// there is collapsed to its text, and the next request may carry the blocks that followed it.
+fn is_anthropic_messages_prefix(prev: &Value, next: &Value) -> bool {
+    let (Value::Array(a), Value::Array(b)) = (prev, next) else {
+        return is_anthropic_cache_prefix_inner(prev, next, Some("messages"), false, false);
+    };
+    a.len() <= b.len()
+        && a.iter()
+            .zip(b.iter())
+            .enumerate()
+            .all(|(index, (old_item, new_item))| {
+                let expanded = (index + 1 == a.len())
+                    .then(|| expand_collapsed_content(old_item, new_item))
+                    .flatten();
+                is_anthropic_cache_prefix_inner(
+                    expanded.as_ref().unwrap_or(old_item),
+                    new_item,
+                    None,
+                    false,
+                    false,
+                )
+            })
+}
+
+fn expand_collapsed_content(prev: &Value, next: &Value) -> Option<Value> {
+    let Value::String(text) = prev.get("content")? else {
+        return None;
+    };
+    next.get("content")?.as_array()?;
+    let mut expanded = prev.clone();
+    expanded["content"] = serde_json::json!([{"type": "text", "text": text}]);
+    Some(expanded)
 }
 
 pub fn unified_json_diff(prev: &Value, next: &Value) -> String {
@@ -1234,6 +1271,221 @@ mod tests {
         assert!(matches!(outcome, CacheGuardOutcome::Paused { .. }));
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.pause_reasons.len(), 1);
+    }
+
+    fn screenshot_message(text: &str) -> Value {
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+            ]
+        })
+    }
+
+    fn with_marker_on_first_block(mut message: Value) -> Value {
+        message["content"][0]["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
+        message
+    }
+
+    fn tool_round_after(first: Value) -> Value {
+        json!({
+            "model": "test",
+            "messages": [
+                first,
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "cat", "input": {"paths": "a.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+            ]
+        })
+    }
+
+    async fn guard_pauses(prev_body: Value, next_body: Value) -> bool {
+        let app = app_with_cache_priced_model("test/model-with-cache").await;
+        let session_arc = Arc::new(tokio::sync::Mutex::new(session_with_task_role(None)));
+        session_arc.lock().await.cache_guard_snapshot = Some(body_for_cache_guard(&prev_body));
+        let outcome = check_or_pause_cache_guard(
+            app,
+            session_arc.clone(),
+            "test/model-with-cache",
+            &next_body,
+        )
+        .await
+        .unwrap();
+        let pause_reasons = session_arc.lock().await.runtime.pause_reasons.len();
+        match outcome {
+            CacheGuardOutcome::Pass(Some(_)) => {
+                assert_eq!(pause_reasons, 0);
+                false
+            }
+            CacheGuardOutcome::Paused {
+                ..
+            } => {
+                assert_eq!(pause_reasons, 1);
+                true
+            }
+            _ => panic!("unexpected cache guard outcome"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_guard_allows_the_turn_after_a_screenshot_cached_through_its_text() {
+        let prev_body = json!({
+            "model": "test",
+            "messages": [with_marker_on_first_block(screenshot_message("what is wrong here?"))]
+        });
+        let next_body = tool_round_after(screenshot_message("what is wrong here?"));
+        assert!(!guard_pauses(prev_body, next_body).await);
+    }
+
+    #[tokio::test]
+    async fn cache_guard_allows_a_cached_lone_text_to_gain_blocks() {
+        let prev_body = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}
+            ]}]
+        });
+        let next_body = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "text", "text": "continue", "cache_control": {"type": "ephemeral"}}
+            ]}]
+        });
+        assert!(!guard_pauses(prev_body, next_body).await);
+    }
+
+    #[tokio::test]
+    async fn cache_guard_pauses_when_text_cached_before_a_screenshot_changes() {
+        let prev_body = json!({
+            "model": "test",
+            "messages": [with_marker_on_first_block(screenshot_message("what is wrong here?"))]
+        });
+        let image = screenshot_message("")["content"][1].clone();
+        let reordered = json!({
+            "role": "user",
+            "content": [image, {"type": "text", "text": "what is wrong here?"}]
+        });
+        let mut reassigned = screenshot_message("what is wrong here?");
+        reassigned["role"] = json!("assistant");
+        for next_first in [
+            screenshot_message("what is wrong there?"),
+            reordered,
+            reassigned,
+        ] {
+            let next_body = tool_round_after(next_first.clone());
+            assert!(
+                guard_pauses(prev_body.clone(), next_body).await,
+                "{next_first}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_guard_pauses_when_earlier_or_nested_text_gains_blocks() {
+        let marker = json!({"type": "ephemeral", "ttl": "1h"});
+        let image = screenshot_message("")["content"][1].clone();
+        let system_grows = (
+            json!({
+                "model": "test",
+                "system": "rules",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hello", "cache_control": marker}
+                ]}]
+            }),
+            json!({
+                "model": "test",
+                "system": [{"type": "text", "text": "rules"}, {"type": "text", "text": "more rules"}],
+                "messages": [
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": "hi"},
+                    {"role": "user", "content": [{"type": "text", "text": "next", "cache_control": marker}]}
+                ]
+            }),
+        );
+        let earlier_message_grows = (
+            json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "assistant", "content": "reply"},
+                    {"role": "user", "content": [{"type": "text", "text": "second", "cache_control": marker}]}
+                ]
+            }),
+            json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "first"}, image.clone()]},
+                    {"role": "assistant", "content": "reply"},
+                    {"role": "user", "content": "second"},
+                    {"role": "assistant", "content": "more"},
+                    {"role": "user", "content": [{"type": "text", "text": "third", "cache_control": marker}]}
+                ]
+            }),
+        );
+        let nested_result_grows = (
+            json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "ok", "cache_control": marker}
+                ]}]
+            }),
+            json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [{"type": "text", "text": "ok"}, image]
+                    }]},
+                    {"role": "assistant", "content": "seen"},
+                    {"role": "user", "content": [{"type": "text", "text": "next", "cache_control": marker}]}
+                ]
+            }),
+        );
+        let tool_input = |content: Value| {
+            json!({"role": "assistant", "content": [{
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "delegate",
+                "input": {"messages": [{"role": "user", "content": content}]}
+            }]})
+        };
+        let answered_then_marked = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_1", "content": "done"},
+            {"type": "text", "text": "next", "cache_control": marker}
+        ]});
+        let tool_input_messages_grow = (
+            json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "start"},
+                    tool_input(json!("prompt")),
+                    answered_then_marked.clone()
+                ]
+            }),
+            json!({
+                "model": "test",
+                "messages": [
+                    {"role": "user", "content": "start"},
+                    tool_input(json!([
+                        {"type": "text", "text": "prompt"},
+                        {"type": "text", "text": "extra"}
+                    ])),
+                    answered_then_marked,
+                    {"role": "assistant", "content": "more"},
+                    {"role": "user", "content": [{"type": "text", "text": "again", "cache_control": marker}]}
+                ]
+            }),
+        );
+        for (name, (prev_body, next_body)) in [
+            ("system", system_grows),
+            ("earlier message", earlier_message_grows),
+            ("nested tool result", nested_result_grows),
+            ("messages inside tool input", tool_input_messages_grow),
+        ] {
+            assert!(guard_pauses(prev_body, next_body).await, "{name}");
+        }
     }
 
     #[test]

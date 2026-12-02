@@ -1596,6 +1596,23 @@ async fn finish_restored_open(
         Ok(()) => {}
         Err(error) => warn!(%chat_id, %error, "Task goal hydration on open refused"),
     }
+    let agent_child = app
+        .agents
+        .find_agent_id_by_child_chat_id(chat_id)
+        .await
+        .is_some();
+    let closed = {
+        let mut session = session_arc.lock().await;
+        if agent_child || super::cache_guard::is_non_interactive_thread(&session.thread) {
+            0
+        } else {
+            session.close_tool_calls_cut_off_by_restart()
+        }
+    };
+    if closed > 0 {
+        info!(%chat_id, closed, "Closed tool calls a stopped engine left without results");
+        super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
+    }
     Box::pin(super::tool_job_delivery::report_orphan_receipts(
         &app,
         &session_arc,
@@ -2993,8 +3010,17 @@ mod tests {
         }
     }
 
+    fn cut_off_results(session: &ChatSession, tool_call_id: &str) -> Vec<ChatMessage> {
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == "tool" && message.tool_call_id == tool_call_id)
+            .cloned()
+            .collect()
+    }
+
     #[tokio::test]
-    async fn opening_stored_chat_with_unanswered_tool_calls_executes_nothing() {
+    async fn opening_stored_chat_with_unanswered_tool_calls_closes_them_and_executes_nothing() {
         let workspace = tempfile::tempdir().unwrap();
         let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
         super::super::tool_job_delivery::ensure_bridge(&app);
@@ -3024,8 +3050,27 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         {
             let locked = session.lock().await;
-            assert!(locked.has_pending_tool_result_window());
-            assert!(!locked.messages.iter().any(|message| message.role == "tool"));
+            assert!(!locked.has_pending_tool_result_window());
+            let results: Vec<_> = locked
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .map(|message| {
+                    (
+                        message.tool_call_id.clone(),
+                        message.tool_failed,
+                        message.content.content_text_only(),
+                    )
+                })
+                .collect();
+            let notice = super::super::session::TOOL_CALL_CUT_OFF_BY_RESTART.to_string();
+            assert_eq!(
+                results,
+                [
+                    ("pending-shell".to_string(), Some(true), notice.clone()),
+                    ("pending-cat".to_string(), Some(true), notice),
+                ]
+            );
             assert!(locked.command_queue.is_empty());
             assert!(!locked.queue_processor_running.load(Ordering::SeqCst));
             assert!(matches!(
@@ -3035,6 +3080,172 @@ mod tests {
         }
         assert_eq!(app.runtime.tool_jobs.jobs_for_chat(chat_id), 0);
         assert!(!workspace.path().join("must-not-exist").exists());
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn chat_stopped_mid_tool_call_reopens_able_to_continue() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
+        let chat_id = "stopped-mid-call";
+        let mut session = ChatSession::new(chat_id.into());
+        session.add_message(ChatMessage::new("user".into(), "compile, then wait".into()));
+        session.add_message(assistant_calls(&[("compile-call", "python")]));
+        session.add_message(super::super::tool_job_delivery::receipt_message(
+            &crate::tool_jobs::JobReceipt {
+                job_id: "tooljob_lost".into(),
+                binding: crate::tool_jobs::JobBinding {
+                    scope_keys: vec![],
+                    chat_id: chat_id.into(),
+                    tool_call_id: "compile-call".into(),
+                    tool_name: "python".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                status: crate::tool_jobs::JobStatus::Accepted,
+                result_url: String::new(),
+                cancel_url: String::new(),
+            },
+        ));
+        session.add_message(assistant_calls(&[("job-wait", "tool_job")]));
+        session.append_error_message_deduped("an earlier send failed");
+        assert!(session.has_pending_tool_result_window());
+        store_and_forget(&app, session).await;
+
+        let opened =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
+        {
+            let locked = opened.lock().await;
+            let closed = cut_off_results(&locked, "job-wait");
+            assert_eq!(closed.len(), 1);
+            assert_eq!(closed[0].tool_failed, Some(true));
+            assert_eq!(
+                closed[0].content.content_text_only(),
+                super::super::session::TOOL_CALL_CUT_OFF_BY_RESTART
+            );
+            assert!(!locked.has_pending_tool_result_window());
+            assert!(locked.delivery_boundary_open(PushMode::Append));
+            assert_eq!(orphan_notices(&locked).len(), 1);
+            assert!(locked.pending_deliveries.is_empty());
+            crate::chat::history_limit::validate_chat_history(&locked.messages).unwrap();
+        }
+        assert_eq!(app.runtime.tool_jobs.jobs_for_chat(chat_id), 0);
+
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &opened).await;
+        let persisted =
+            super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            persisted
+                .messages
+                .iter()
+                .filter(|message| message.role == "tool" && message.tool_call_id == "job-wait")
+                .count(),
+            1
+        );
+
+        opened.lock().await.closed = true;
+        app.chat.sessions.write().await.remove(chat_id);
+        drop(opened);
+        let reopened =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
+        assert_eq!(
+            cut_off_results(&*reopened.lock().await, "job-wait").len(),
+            1
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn finishing_a_restore_closes_cut_off_calls_only_in_interactive_chats() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
+        let task = |role: &str| TaskMeta {
+            task_id: "task-1".into(),
+            role: role.into(),
+            agent_id: None,
+            card_id: None,
+            planner_chat_id: None,
+        };
+        let registered = "restored-registered-child";
+        let (record, _, _) = app
+            .agents
+            .create(crate::agents::types::CreateAgentRequest {
+                parent_chat_id: "parent".into(),
+                parent_root_chat_id: Some("parent".into()),
+                parent_tool_call_id: None,
+                kind: crate::agents::types::BgAgentKind::Subagent,
+                config_name: "test".into(),
+                title: "child".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
+            .await
+            .unwrap();
+        app.agents
+            .mark_running(&record.agent_id, registered.into())
+            .await
+            .unwrap();
+        let cases: [(&str, Option<TaskMeta>, Option<&str>, bool); 9] = [
+            ("restored-ordinary", None, None, true),
+            ("restored-branch", None, Some("branch"), true),
+            ("restored-handoff", None, Some("handoff"), true),
+            (
+                "restored-mode-transition",
+                None,
+                Some("mode_transition"),
+                true,
+            ),
+            ("restored-subagent", None, Some("subagent"), false),
+            ("restored-planner", Some(task("planner")), None, false),
+            ("restored-agent", Some(task("agent")), None, false),
+            ("restored-agents", Some(task("agents")), None, false),
+            (registered, None, None, false),
+        ];
+        for (chat_id, task_meta, link_type, closes) in cases {
+            let mut session = ChatSession::new(chat_id.into());
+            session.thread.task_meta = task_meta;
+            session.thread.link_type = link_type.map(Into::into);
+            session.add_message(ChatMessage::new("user".into(), "run".into()));
+            session.add_message(assistant_calls(&[("pending-shell", "shell")]));
+            let session_arc = Arc::new(AMutex::new(session));
+            finish_restored_open(app.clone(), session_arc.clone(), chat_id, None).await;
+            let locked = session_arc.lock().await;
+            assert_eq!(
+                cut_off_results(&locked, "pending-shell").len(),
+                usize::from(closes),
+                "{chat_id}"
+            );
+            assert_eq!(
+                locked.has_pending_tool_result_window(),
+                !closes,
+                "{chat_id}"
+            );
+        }
+        let mut answered = ChatSession::new("restored-answered".into());
+        answered.add_message(ChatMessage::new("user".into(), "run".into()));
+        answered.add_message(assistant_calls(&[("done-shell", "shell")]));
+        let mut result = ChatMessage::new("tool".into(), "ok".into());
+        result.tool_call_id = "done-shell".into();
+        answered.add_message(result);
+        let before = answered.messages.clone();
+        let answered = Arc::new(AMutex::new(answered));
+        finish_restored_open(app.clone(), answered.clone(), "restored-answered", None).await;
+        assert_eq!(
+            serde_json::to_value(&answered.lock().await.messages).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
         app.runtime.tool_jobs.shutdown().await;
     }
 

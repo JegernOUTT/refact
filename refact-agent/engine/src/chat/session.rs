@@ -179,6 +179,9 @@ impl std::fmt::Display for AutoSubGoalLaneRefusal {
     }
 }
 
+pub(crate) const TOOL_CALL_CUT_OFF_BY_RESTART: &str =
+    "Tool call has no result: the engine stopped before it finished. It was not retried; any effects it had are unknown.";
+
 const GOAL_EVIDENCE_EXEMPT_TOOLS: &[&str] = &["wait", "get_goal", "pause", "resume"];
 
 fn tool_result_counts_as_goal_evidence(message: &ChatMessage, history: &[ChatMessage]) -> bool {
@@ -5349,15 +5352,25 @@ impl ChatSession {
     }
 
     pub fn clear_pending_tool_calls_for_interruption(&mut self) {
-        for tool_call_id in self.pending_tool_call_ids() {
+        self.close_pending_tool_calls("Tool call cancelled by interruption.");
+    }
+
+    pub(crate) fn close_tool_calls_cut_off_by_restart(&mut self) -> usize {
+        self.close_pending_tool_calls(TOOL_CALL_CUT_OFF_BY_RESTART)
+    }
+
+    fn close_pending_tool_calls(&mut self, content: &str) -> usize {
+        let pending = self.pending_tool_call_ids();
+        for tool_call_id in &pending {
             self.add_message(ChatMessage {
                 role: "tool".into(),
-                content: ChatContent::SimpleText("Tool call cancelled by interruption.".into()),
-                tool_call_id,
+                content: ChatContent::SimpleText(content.into()),
+                tool_call_id: tool_call_id.clone(),
                 tool_failed: Some(true),
                 ..Default::default()
             });
         }
+        pending.len()
     }
 
     pub fn discard_draft_for_pause(&mut self) {
