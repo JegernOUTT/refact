@@ -16,6 +16,7 @@ pub(crate) struct FreshChatModes {
     pub(crate) registry: ProjectRegistry,
     pub(crate) storage_root: PathBuf,
     pub(crate) has_workspace: bool,
+    pub(crate) raw_project_root: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -27,7 +28,8 @@ pub(crate) struct MetadataRefresh {
     pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
     provider_files: RefreshSection,
     modes: RefreshSection,
-    fresh_chat_modes: RwLock<Option<(u64, Arc<FreshChatModes>)>>,
+    fresh_chat_modes: RwLock<Option<(u64, Result<Arc<FreshChatModes>, String>)>>,
+    modes_publication: Mutex<()>,
     pub(crate) privacy_matches_changed: Notify,
     pub(crate) project_projections: tokio::sync::Notify,
     pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
@@ -79,15 +81,20 @@ impl MetadataRefresh {
         self.provider_files.update();
     }
 
-    pub(crate) fn fresh_chat_modes(&self) -> Option<(u64, Arc<FreshChatModes>)> {
-        let generation = self.modes.generation.read();
-        self.fresh_chat_modes.read().as_ref()
-            .filter(|(published, _)| published == &*generation)
-            .cloned()
+    pub(crate) fn fresh_chat_modes(&self) -> Option<Result<Arc<FreshChatModes>, String>> {
+        self.fresh_chat_modes
+            .read()
+            .as_ref()
+            .map(|(_, modes)| modes.clone())
     }
 
-    pub(crate) fn with_current_modes(&self, generation: u64, f: impl FnOnce()) -> bool {
-        self.modes.with_current(generation, f)
+    #[cfg(test)]
+    pub(crate) fn modes_publication_pending(&self) -> bool {
+        let current = self.modes.current();
+        self.fresh_chat_modes
+            .read()
+            .as_ref()
+            .is_none_or(|(published, _)| *published != current)
     }
 
     pub(crate) fn request_caps_refresh(&self, max_age_seconds: u64) {
@@ -384,29 +391,73 @@ pub(crate) use publish_startup_modes as publish_current_modes_for_test;
 
 async fn publish_modes(gcx: &Arc<GlobalContext>, generation: u64) {
     let section = &gcx.client_state_refresh.modes;
-    let loaded = crate::yaml_configs::customization_registry::load_unscoped_modes(gcx).await;
-    let (metadata, authority) = match loaded {
-        Ok((registry, workspace)) => {
-            let metadata = ModesMetadata::from_modes(registry.modes.values());
-            let authority = tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&gcx.config_dir))
-                .await
-                .ok()
-                .map(|storage_root| Arc::new(FreshChatModes {
-                    registry,
-                    storage_root,
-                    has_workspace: workspace.is_some(),
-                }));
-            (Some(metadata), authority)
+    let raw_folders = gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clone();
+    let raw_project_root = raw_folders.first().cloned();
+    let loaded =
+        match crate::yaml_configs::customization_registry::load_unscoped_modes(gcx, &raw_folders)
+            .await
+        {
+            Ok((registry, workspace)) => {
+                tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&gcx.config_dir))
+                    .await
+                    .map(|storage_root| FreshChatModes {
+                        registry,
+                        storage_root,
+                        has_workspace: workspace.is_some(),
+                        raw_project_root: raw_project_root.clone(),
+                    })
+            }
+            Err(error) => Err(error),
+        };
+    let publish = |loaded: std::io::Result<FreshChatModes>, only_if_unpublished: bool| {
+        let refresh = &gcx.client_state_refresh;
+        let _publication = refresh.modes_publication.lock();
+        let previous = refresh
+            .fresh_chat_modes
+            .read()
+            .as_ref()
+            .map(|(_, modes)| modes.clone());
+        if only_if_unpublished && previous.is_some() {
+            return;
         }
-        Err(_) => (None, None),
+        match loaded {
+            Ok(modes) => {
+                let metadata = ModesMetadata::from_modes(modes.registry.modes.values());
+                *refresh.fresh_chat_modes.write() = Some((generation, Ok(Arc::new(modes))));
+                gcx.client_state.publish(SectionUpdate::Modes(metadata));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "Could not load chat modes, keeping the last committed modes: {error}"
+                );
+                let kept = previous
+                    .and_then(Result::ok)
+                    .filter(|modes| modes.raw_project_root == raw_project_root);
+                match kept {
+                    Some(modes) => {
+                        let metadata = ModesMetadata::from_modes(modes.registry.modes.values());
+                        *refresh.fresh_chat_modes.write() = Some((generation, Ok(modes)));
+                        gcx.client_state.publish(SectionUpdate::Modes(metadata));
+                    }
+                    None => {
+                        *refresh.fresh_chat_modes.write() =
+                            Some((generation, Err(error.to_string())));
+                        gcx.client_state.invalidate(Section::Modes);
+                    }
+                }
+            }
+        }
     };
-    section.with_current(generation, || {
-        *gcx.client_state_refresh.fresh_chat_modes.write() = authority.map(|modes| (generation, modes));
-        match metadata {
-            Some(metadata) => gcx.client_state.publish(SectionUpdate::Modes(metadata)),
-            None => gcx.client_state.invalidate(Section::Modes),
-        }
-    });
+    let mut loaded = Some(loaded);
+    let current = section.with_current(generation, || publish(loaded.take().unwrap(), false));
+    if let Some(loaded) = loaded.filter(|_| !current) {
+        publish(loaded, true);
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +477,50 @@ pub(crate) mod tests {
     use crate::yaml_configs::customization_registry::{
         get_project_registry_for_root, invalidate_all_registry_caches,
     };
+
+    #[tokio::test]
+    async fn first_mode_publication_commits_even_if_a_newer_generation_is_pending() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let refresh = &gcx.client_state_refresh;
+        let stale = refresh.modes.current();
+        refresh.modes_changed();
+        publish_modes(&gcx, stale).await;
+        let committed = refresh.fresh_chat_modes().unwrap().unwrap();
+        assert!(refresh.modes_publication_pending());
+        publish_modes(&gcx, stale).await;
+        assert!(Arc::ptr_eq(
+            &committed,
+            &refresh.fresh_chat_modes().unwrap().unwrap()
+        ));
+        publish_modes(&gcx, refresh.modes.current()).await;
+        assert!(!refresh.modes_publication_pending());
+    }
+
+    #[tokio::test]
+    async fn failed_mode_reload_republishes_the_kept_modes_after_a_workspace_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let project = dir.path().join("project");
+        write_mode(&project, "kept_project_mode", "Kept");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
+        publish_modes(&gcx, gcx.client_state_refresh.modes.current()).await;
+        gcx.client_state.reset_workspace();
+        let mut body = Sse::new(gcx.client_state.subscribe(None).unwrap())
+            .into_response()
+            .into_body();
+        assert!(frame(&mut body).await["sections"]["modes"].is_null());
+        for index in 0..1025 {
+            let filler = project
+                .join(".refact/modes")
+                .join(format!("filler-{index:04}.yaml"));
+            std::fs::write(filler, "schema_version: 1\n").unwrap();
+        }
+        gcx.client_state_refresh.modes_changed();
+        publish_modes(&gcx, gcx.client_state_refresh.modes.current()).await;
+        let metadata = frame(&mut body).await["value"].clone();
+        assert_eq!(mode_title(&metadata, "kept_project_mode"), Some("Kept"));
+    }
 
     #[tokio::test]
     async fn burst_coalesces_and_superseded_generation_cannot_publish() {

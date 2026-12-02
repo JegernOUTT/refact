@@ -367,20 +367,706 @@ async fn fresh_chat_ignores_non_mode_editor_save_but_not_mode_removal() {
     let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":mode}});
     let (status, body) = create(&app, request("after-editor")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!app.gcx.client_state_refresh.modes_publication_pending());
 
     std::fs::remove_file(&mode_path).unwrap();
     crate::files_in_workspace::file_watcher_event(
         Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(mode_path),
         Arc::downgrade(&app.gcx),
     ).await;
-    let (status, body) = create(&app, request("removed-mode-before-publication")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "chat_settings_not_ready");
+    assert!(app.gcx.client_state_refresh.modes_publication_pending());
     refresh::publish_current_modes_for_test(&app.gcx).await;
     let (status, body) = create(&app, request("removed-mode-after-publication")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "mode_unavailable");
     assert_eq!(app.chat.sessions.read().await.len(), 1);
+}
+
+fn overfill_modes_dir(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for index in 0..1025 {
+        std::fs::write(
+            dir.join(format!("filler-{index:04}.yaml")),
+            "schema_version: 1\n",
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn fresh_chat_uses_committed_modes_while_a_republish_is_pending() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (_workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    app.gcx.client_state_refresh.modes_changed();
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"pending","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn fresh_chat_refuses_a_removed_mode_once_modes_are_republished() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let mode = "removed-later-mode";
+    let mode_path = workspace
+        .path()
+        .join(".refact/modes")
+        .join(format!("{mode}.yaml"));
+    std::fs::create_dir_all(mode_path.parent().unwrap()).unwrap();
+    std::fs::write(&mode_path, format!("schema_version: 1\nid: {mode}\n")).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    std::fs::remove_file(&mode_path).unwrap();
+    crate::yaml_configs::customization_registry::invalidate_customization_caches(&app.gcx, true);
+    let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":mode}});
+    let (status, body) = create(&app, request("committed")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(&app, request("republished")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "mode_unavailable");
+}
+
+#[tokio::test]
+async fn failed_mode_reload_keeps_the_last_committed_modes() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let mode = "kept-mode";
+    let modes_dir = workspace.path().join(".refact/modes");
+    std::fs::create_dir_all(&modes_dir).unwrap();
+    std::fs::write(
+        modes_dir.join(format!("{mode}.yaml")),
+        format!("schema_version: 1\nid: {mode}\n"),
+    )
+    .unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    overfill_modes_dir(&modes_dir);
+    app.gcx.client_state_refresh.modes_changed();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"kept","seed":{"model":model,"mode":mode}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn unreadable_modes_without_a_committed_set_report_a_specific_refusal() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    overfill_modes_dir(&workspace.path().join(".refact/modes"));
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"unreadable","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_modes_unreadable");
+}
+
+#[tokio::test]
+async fn failed_mode_reload_for_another_root_does_not_keep_the_previous_root_modes() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (_workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let other = tempfile::tempdir().unwrap();
+    overfill_modes_dir(&other.path().join(".refact/modes"));
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![other.path().to_path_buf()];
+    seed_model(&app).await;
+    app.gcx.client_state_refresh.modes_changed();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"other-root-unreadable","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_modes_unreadable");
+    assert!(app.chat.sessions.read().await.is_empty());
+}
+
+async fn wait_until_saved(app: &AppState, body: &Value) {
+    let session = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
+    {
+        let session = session.lock().await;
+        assert!(
+            session.persistence_binding.is_some() && session.persistence_source.is_some(),
+            "Create must bind the chat's writer"
+        );
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::super::trajectories::wait_live_writer_for_test(app, &session),
+    )
+    .await
+    .expect("the new chat must be stored");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_project_config_gets_a_specific_storage_refusal() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(elsewhere.path().join("modes")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), workspace.path().join(".refact")).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"linked","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_storage_unavailable");
+    assert!(app.chat.sessions.read().await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_project_modes_directory_is_followed() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        elsewhere.path().join("linked-mode.yaml"),
+        "schema_version: 1\nid: linked-mode\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.path().join(".refact")).unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path(),
+        workspace.path().join(".refact").join("modes"),
+    )
+    .unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"linked","seed":{"model":model,"mode":"linked-mode"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_until_saved(&app, &body).await;
+}
+
+#[tokio::test]
+async fn regular_file_project_config_gets_a_specific_storage_refusal() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    std::fs::write(workspace.path().join(".refact"), "not a directory").unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"file","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_storage_unavailable");
+}
+
+#[tokio::test]
+async fn regular_file_modes_leaf_does_not_block_fresh_chats() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    std::fs::create_dir_all(workspace.path().join(".refact")).unwrap();
+    std::fs::write(
+        workspace.path().join(".refact").join("modes"),
+        "not a directory",
+    )
+    .unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"modes-file","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn trajectories_file_gets_a_specific_storage_refusal() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    std::fs::create_dir_all(workspace.path().join(".refact")).unwrap();
+    std::fs::write(
+        workspace.path().join(".refact").join("trajectories"),
+        "not a directory",
+    )
+    .unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"leaf","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_storage_unavailable");
+    assert!(app.chat.sessions.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn global_trajectories_file_gets_a_specific_storage_refusal() {
+    use crate::http::routers::v1::client_state::refresh;
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    std::fs::write(gcx.config_dir.join("trajectories"), "not a directory").unwrap();
+    let app = AppState::from_gcx(gcx).await;
+    app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clear();
+    let model = seed_model(&app).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"global-leaf","seed":{"model":model,"mode":"ask"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "chat_storage_unavailable");
+    assert!(app.chat.sessions.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn fresh_chat_never_binds_another_workspace_modes() {
+    use crate::http::routers::v1::client_state::refresh;
+    let (_workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let other = tempfile::tempdir().unwrap();
+    let other_root =
+        crate::files_correction::canonicalize_normalized_path(other.path().to_path_buf());
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![other.path().to_path_buf()];
+    seed_model(&app).await;
+    let request = |id: &str| json!({"client_request_id":id,"seed":{"model":model,"mode":"ask"}});
+    let (status, body) = create(&app, request("other-root-before-modes")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(app.chat.sessions.read().await.is_empty());
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(&app, request("other-root")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = app
+        .chat
+        .sessions
+        .committed_session(body["chat_id"].as_str().unwrap())
+        .unwrap();
+    let destination = session
+        .lock()
+        .await
+        .persistence_binding
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    assert!(
+        destination.starts_with(&other_root),
+        "{}",
+        destination.display()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_global_config_does_not_block_fresh_chats() {
+    use crate::http::routers::v1::client_state::refresh;
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real-config");
+    std::fs::create_dir_all(real.join("modes")).unwrap();
+    std::fs::write(
+        real.join("modes/global-linked.yaml"),
+        "schema_version: 1\nid: global-linked\n",
+    )
+    .unwrap();
+    let link = dir.path().join("config");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let gcx =
+        crate::global_context::tests::make_test_gcx_with_dirs(dir.path().join("cache"), link).await;
+    let app = AppState::from_gcx(gcx).await;
+    let workspace = tempfile::tempdir().unwrap();
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![workspace.path().to_path_buf()];
+    let model = seed_model(&app).await;
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let (status, body) = create(
+        &app,
+        json!({"client_request_id":"global","seed":{"model":model,"mode":"global-linked"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_until_saved(&app, &body).await;
+}
+
+async fn project_mode_app(
+    mode: &str,
+) -> (
+    tempfile::TempDir,
+    AppState,
+    &'static str,
+    std::path::PathBuf,
+) {
+    let (workspace, app) = app_with_workspace().await;
+    let model = seed_model(&app).await;
+    let root =
+        crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
+    let modes = root.join(".refact").join("modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    std::fs::write(
+        modes.join(format!("{mode}.yaml")),
+        format!("schema_version: 1\nid: {mode}\n"),
+    )
+    .unwrap();
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    (workspace, app, model, root)
+}
+
+async fn deliver(app: &AppState, events: Vec<notify::Event>) {
+    for event in events {
+        crate::files_in_workspace::file_watcher_event(event, Arc::downgrade(&app.gcx)).await;
+    }
+}
+
+async fn create_with_mode(
+    app: &AppState,
+    model: &str,
+    mode: &str,
+    id: &str,
+) -> (StatusCode, Value) {
+    create(
+        app,
+        json!({"client_request_id":id,"seed":{"model":model,"mode":mode}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn project_config_moves_and_restores_refresh_modes_for_every_event_shape() {
+    use crate::http::routers::v1::client_state::refresh;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    let mode = "moved-project-mode";
+    let renamed = |kind: RenameMode| Event::new(EventKind::Modify(ModifyKind::Name(kind)));
+    for shape in ["both", "from-to", "any", "remove-create"] {
+        let (_workspace, app, model, root) = project_mode_app(mode).await;
+        let config = root.join(".refact");
+        let moved = root.join("moved-config");
+        let pending = || app.gcx.client_state_refresh.modes_publication_pending();
+        std::fs::rename(&config, &moved).unwrap();
+        let away = match shape {
+            "both" => vec![renamed(RenameMode::Both)
+                .add_path(config.clone())
+                .add_path(moved.clone())],
+            "from-to" => vec![
+                renamed(RenameMode::From).add_path(config.clone()),
+                renamed(RenameMode::To).add_path(moved.clone()),
+            ],
+            "any" => vec![renamed(RenameMode::Any).add_path(config.clone())],
+            _ => vec![Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(config.clone())],
+        };
+        assert!(!pending(), "{shape}");
+        deliver(&app, away).await;
+        assert!(
+            pending(),
+            "{shape}: moving the project config away must refresh modes"
+        );
+        refresh::publish_current_modes_for_test(&app.gcx).await;
+        let (status, body) = create_with_mode(&app, model, mode, "away").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{shape}: {body}");
+        assert_eq!(body["code"], "mode_unavailable", "{shape}");
+
+        std::fs::rename(&moved, &config).unwrap();
+        let back = match shape {
+            "both" => vec![renamed(RenameMode::Both)
+                .add_path(moved.clone())
+                .add_path(config.clone())],
+            "from-to" => vec![
+                renamed(RenameMode::From).add_path(moved.clone()),
+                renamed(RenameMode::To).add_path(config.clone()),
+            ],
+            "any" => vec![renamed(RenameMode::Any).add_path(config.clone())],
+            _ => vec![Event::new(EventKind::Create(CreateKind::Folder)).add_path(config.clone())],
+        };
+        deliver(&app, back).await;
+        assert!(
+            pending(),
+            "{shape}: restoring the project config must refresh modes"
+        );
+        refresh::publish_current_modes_for_test(&app.gcx).await;
+        let (status, body) = create_with_mode(&app, model, mode, "restored").await;
+        assert_eq!(status, StatusCode::OK, "{shape}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn project_config_removal_counts_even_after_an_empty_config_is_recreated() {
+    use crate::http::routers::v1::client_state::refresh;
+    use notify::event::{ModifyKind, RemoveKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    let mode = "recreated-project-mode";
+    let renamed = |kind: RenameMode| Event::new(EventKind::Modify(ModifyKind::Name(kind)));
+    for shape in ["both", "from", "any", "remove"] {
+        let (_workspace, app, model, root) = project_mode_app(mode).await;
+        let config = root.join(".refact");
+        let moved = root.join("moved-config");
+        std::fs::rename(&config, &moved).unwrap();
+        std::fs::create_dir_all(config.join("trajectories")).unwrap();
+        let away = match shape {
+            "both" => renamed(RenameMode::Both)
+                .add_path(config.clone())
+                .add_path(moved.clone()),
+            "from" => renamed(RenameMode::From).add_path(config.clone()),
+            "any" => renamed(RenameMode::Any).add_path(config.clone()),
+            _ => Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(config.clone()),
+        };
+        assert!(
+            !app.gcx.client_state_refresh.modes_publication_pending(),
+            "{shape}"
+        );
+        deliver(&app, vec![away]).await;
+        assert!(
+            app.gcx.client_state_refresh.modes_publication_pending(),
+            "{shape}: removing the configured project config must refresh modes"
+        );
+        refresh::publish_current_modes_for_test(&app.gcx).await;
+        let (status, body) = create_with_mode(&app, model, mode, "recreated").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{shape}: {body}");
+        assert_eq!(body["code"], "mode_unavailable", "{shape}");
+    }
+}
+
+#[tokio::test]
+async fn unrelated_config_directory_changes_never_fail_fresh_chats() {
+    use crate::http::routers::v1::client_state::refresh;
+    use notify::event::{ModifyKind, RemoveKind, RenameMode};
+    use notify::{Event, EventKind};
+    use std::sync::atomic::Ordering;
+
+    let (workspace, app) = app_with_workspace().await;
+    let secondary = tempfile::tempdir().unwrap();
+    let secondary_root =
+        crate::files_correction::canonicalize_normalized_path(secondary.path().to_path_buf());
+    app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .push(secondary_root.clone());
+    let model = seed_model(&app).await;
+    let root =
+        crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
+    std::fs::create_dir_all(root.join(".refact").join("trajectories")).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    let customization = || {
+        app.gcx
+            .tool_catalog_generations
+            .customization
+            .load(Ordering::Acquire)
+    };
+    let pending = || app.gcx.client_state_refresh.modes_publication_pending();
+    let renamed = |from: std::path::PathBuf, to: std::path::PathBuf| {
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(from)
+            .add_path(to)
+    };
+
+    let before = customization();
+    deliver(
+        &app,
+        vec![
+            Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(root.join(".refact")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        customization(),
+        before,
+        "a .refact holding only engine state is not configuration"
+    );
+    assert!(!pending());
+
+    let nested = root.join("nested").join(".refact");
+    std::fs::create_dir_all(&nested).unwrap();
+    let before = customization();
+    deliver(
+        &app,
+        vec![renamed(nested, root.join("nested").join("moved-config"))],
+    )
+    .await;
+    assert_eq!(
+        customization(),
+        before,
+        "a nested .refact is not project configuration"
+    );
+    assert!(!pending());
+
+    let created = |path: &std::path::Path, content: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(path.to_path_buf())
+    };
+    let neutral = root
+        .join(".refact")
+        .join("tasks")
+        .join("modes")
+        .join("plan.md");
+    let nested_mode = root
+        .join("nested")
+        .join(".refact")
+        .join("modes")
+        .join("nested.yaml");
+    let before = customization();
+    deliver(
+        &app,
+        vec![
+            created(&neutral, "notes\n"),
+            created(&nested_mode, "schema_version: 1\nid: nested\n"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        customization(),
+        before,
+        "registry names outside a root's registry are not configuration"
+    );
+    assert!(!pending());
+
+    let governing_mode = root.join(".refact").join("modes").join("governing.yaml");
+    let before = customization();
+    deliver(
+        &app,
+        vec![created(
+            &governing_mode,
+            "schema_version: 1\nid: governing\n",
+        )],
+    )
+    .await;
+    assert!(
+        customization() > before,
+        "a governing mode edit refreshes the live registry"
+    );
+    assert!(
+        pending(),
+        "a governing mode edit refreshes fresh-chat modes"
+    );
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+
+    let before = customization();
+    deliver(
+        &app,
+        vec![Event::new(EventKind::Remove(RemoveKind::Folder))
+            .add_path(secondary_root.join(".refact"))],
+    )
+    .await;
+    assert!(
+        customization() > before,
+        "a secondary root's .refact refreshes the live registry"
+    );
+    assert!(!pending(), "secondary roots never govern fresh chats");
+
+    let secondary_mode = secondary_root
+        .join(".refact")
+        .join("modes")
+        .join("secondary.yaml");
+    std::fs::create_dir_all(secondary_mode.parent().unwrap()).unwrap();
+    std::fs::write(&secondary_mode, "schema_version: 1\nid: secondary\n").unwrap();
+    let before = customization();
+    deliver(
+        &app,
+        vec![
+            Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(secondary_mode),
+        ],
+    )
+    .await;
+    assert!(
+        customization() > before,
+        "a secondary root's mode edit refreshes the live registry"
+    );
+    assert!(
+        !pending(),
+        "a secondary root's mode edit never governs fresh chats"
+    );
+
+    let moved = root.join("moved-config");
+    std::fs::rename(root.join(".refact"), &moved).unwrap();
+    deliver(&app, vec![renamed(root.join(".refact"), moved)]).await;
+    assert!(pending());
+    let (status, body) = create_with_mode(&app, model, "ask", "content-neutral").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn one_rename_of_the_governing_config_into_a_secondary_registry_refreshes_modes() {
+    use crate::http::routers::v1::client_state::refresh;
+    use notify::event::{ModifyKind, RenameMode};
+    use notify::{Event, EventKind};
+
+    let (workspace, app) = app_with_workspace().await;
+    let secondary = tempfile::tempdir().unwrap();
+    let secondary_root =
+        crate::files_correction::canonicalize_normalized_path(secondary.path().to_path_buf());
+    app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .push(secondary_root.clone());
+    seed_model(&app).await;
+    let root =
+        crate::files_correction::canonicalize_normalized_path(workspace.path().to_path_buf());
+    std::fs::create_dir_all(root.join(".refact").join("modes")).unwrap();
+    refresh::publish_current_modes_for_test(&app.gcx).await;
+    assert!(!app.gcx.client_state_refresh.modes_publication_pending());
+    let stash = secondary_root
+        .join(".refact")
+        .join("modes")
+        .join("stash.yaml");
+    std::fs::create_dir_all(stash.parent().unwrap()).unwrap();
+    std::fs::rename(root.join(".refact"), &stash).unwrap();
+    deliver(
+        &app,
+        vec![
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join(".refact"))
+                .add_path(stash),
+        ],
+    )
+    .await;
+    assert!(
+        app.gcx.client_state_refresh.modes_publication_pending(),
+        "the governing config moved away"
+    );
 }
 
 #[tokio::test]

@@ -756,6 +756,8 @@ async fn get_or_create_session(
 
 pub(super) enum FreshChatError {
     NotReady,
+    ModesUnreadable(String),
+    StorageUnavailable(String),
     Invalid(super::draft_settings::DraftError),
     Closing,
 }
@@ -765,15 +767,43 @@ pub(super) async fn create_fresh_ordinary_chat(
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
 ) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+    use crate::http::routers::v1::client_state::refresh::FreshChatModes;
     use std::collections::hash_map::Entry;
 
-    let refresh = &app.gcx.client_state_refresh;
-    let (mode_generation, modes) = refresh.fresh_chat_modes().ok_or(FreshChatError::NotReady)?;
+    let committed_modes = || match app.gcx.client_state_refresh.fresh_chat_modes() {
+        Some(Ok(modes)) => Ok(modes),
+        Some(Err(error)) => Err(FreshChatError::ModesUnreadable(error)),
+        None => Err(FreshChatError::NotReady),
+    };
+    let storage_ready = |modes: &FreshChatModes| -> Result<(), FreshChatError> {
+        let mut storage = std::path::PathBuf::new();
+        if modes.has_workspace {
+            storage.push(".refact");
+        }
+        storage.push("trajectories");
+        let storage = super::trajectory_archive::checked_path(&modes.storage_root, &storage)
+            .map_err(FreshChatError::StorageUnavailable)?;
+        if std::fs::symlink_metadata(&storage).is_ok_and(|metadata| !metadata.is_dir()) {
+            return Err(FreshChatError::StorageUnavailable(format!(
+                "{} is not a directory",
+                storage.display()
+            )));
+        }
+        Ok(())
+    };
+    let checked = committed_modes()?;
+    storage_ready(&checked)?;
     let sessions = &app.chat.sessions;
     let mut map = sessions.fresh_entries().await;
+    let modes = committed_modes()?;
+    if modes.storage_root != checked.storage_root || modes.has_workspace != checked.has_workspace {
+        storage_ready(&modes)?;
+    }
     let published = app.gcx.published_chat_caps.load_full().ok_or(FreshChatError::NotReady)?;
     let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
-    if roots.first() != published.raw_project_root.as_ref() {
+    if roots.first() != published.raw_project_root.as_ref()
+        || roots.first() != modes.raw_project_root.as_ref()
+    {
         return Err(FreshChatError::NotReady);
     }
     let mut candidate = ChatSession::new(String::new());
@@ -801,8 +831,7 @@ pub(super) async fn create_fresh_ordinary_chat(
     let revision = candidate.settings_revision();
     let session = Arc::new(AMutex::new(candidate));
     let mut unpublished = session.try_lock().expect("fresh session is private");
-    let mut result = Err(FreshChatError::NotReady);
-    refresh.with_current_modes(mode_generation, || {
+    let result = 'commit: {
         let authority = &app.gcx.provider_dispatch_authority;
         let provider = authority.snapshot();
         let model = &unpublished.thread.model;
@@ -810,10 +839,9 @@ pub(super) async fn create_fresh_ordinary_chat(
         if authority.is_closed()
             || provider.instance(provider_id).caps_revision != published.provider_revisions.get(provider_id).copied()
         {
-            result = Err(FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(model.clone())));
-            return;
+            break 'commit Err(FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(model.clone())));
         }
-        result = super::trajectories::bind_fresh_writer(
+        let result = super::trajectories::bind_fresh_writer(
             app, &mut unpublished, Arc::downgrade(&session), &modes.storage_root, modes.has_workspace,
         ).map_err(|error| {
             warn!(%chat_id, %error, "Could not queue the initial trajectory snapshot");
@@ -824,7 +852,8 @@ pub(super) async fn create_fresh_ordinary_chat(
             slot.insert(session.clone());
             sessions.publish_fresh_entry(&mut unpublished);
         }
-    });
+        result
+    };
     drop(roots);
     result?;
     let thread = unpublished.thread.clone();

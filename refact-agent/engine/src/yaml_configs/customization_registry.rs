@@ -574,14 +574,51 @@ pub async fn get_project_registry(gcx: Arc<GlobalContext>) -> Option<ProjectRegi
         .ok()
 }
 
+fn read_modes_dir(
+    modes: &Path,
+) -> std::io::Result<std::collections::BTreeMap<String, std::io::Result<String>>> {
+    let resolved = match dunce::canonicalize(modes) {
+        Ok(resolved) => resolved,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Default::default());
+        }
+        Err(error) => return Err(error),
+    };
+    let (Some(parent), Some(name)) = (
+        resolved.parent(),
+        resolved.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: unsupported modes directory", resolved.display()),
+        ));
+    };
+    match crate::files_in_workspace::read_config_yaml_dir(parent, name, |_| true) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(Default::default()),
+        result => result.map_err(|error| {
+            std::io::Error::new(error.kind(), format!("{}: {error}", modes.display()))
+        }),
+    }
+}
+
 pub(crate) async fn load_unscoped_modes(
     gcx: &Arc<GlobalContext>,
+    raw_folders: &[PathBuf],
 ) -> std::io::Result<(ProjectRegistry, Option<PathBuf>)> {
-    let project_root = get_project_dirs(gcx.clone()).await.into_iter().next();
+    let project_root = crate::files_correction::project_dirs_for_unscoped_paths(
+        gcx.cache_dir.as_path(),
+        raw_folders,
+    )
+    .into_iter()
+    .next();
     let config_dir = gcx.config_dir.clone();
     tokio::task::spawn_blocking(move || {
-        use crate::files_in_workspace::read_config_yaml_dir;
-        let mut global = read_config_yaml_dir(&config_dir, "modes", |_| true)?;
+        let mut global = read_modes_dir(&config_dir.join("modes"))?;
         for (filename, content) in crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes") {
             global.entry(filename).or_insert(Ok(content));
         }
@@ -599,11 +636,7 @@ pub(crate) async fn load_unscoped_modes(
             registry
         };
         let local = match project_root.as_ref() {
-            Some(root) => match read_config_yaml_dir(&root.join(".refact"), "modes", |_| true) {
-                Ok(files) => parse(files, true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectRegistry::default(),
-                Err(error) => return Err(error),
-            },
+            Some(root) => parse(read_modes_dir(&root.join(".refact").join("modes"))?, true),
             None => ProjectRegistry::default(),
         };
         Ok((merge_registries(parse(global, false), local), project_root))

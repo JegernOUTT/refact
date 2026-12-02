@@ -987,6 +987,14 @@ pub async fn handle_v1_create_chat(
         Err(FreshChatError::NotReady) => command_error_response(
             StatusCode::SERVICE_UNAVAILABLE, "chat_settings_not_ready", "Published chat settings are not ready yet.".into(),
         ),
+        Err(FreshChatError::ModesUnreadable(reason)) => command_error_response(
+            StatusCode::CONFLICT, "chat_modes_unreadable",
+            format!("Chat modes could not be loaded ({reason}). Fix the mode configuration, then try again."),
+        ),
+        Err(FreshChatError::StorageUnavailable(reason)) => command_error_response(
+            StatusCode::CONFLICT, "chat_storage_unavailable",
+            format!("Chat history cannot be stored ({reason}). Make sure the trajectories folder is a real directory, then try again."),
+        ),
         Err(FreshChatError::Closing) => command_error_response(
             StatusCode::SERVICE_UNAVAILABLE, "chat_storage_closing", "Chat storage is closing.".into(),
         ),

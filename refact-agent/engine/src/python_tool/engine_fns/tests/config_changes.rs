@@ -281,19 +281,22 @@ async fn fresh_chat_remains_available_after_unrelated_python_save() {
     let status = response.status();
     let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(!app.gcx.client_state_refresh.modes_publication_pending());
 
     let (_, saved) = approve(
         &app,
         "(await engine('modes.save', kind='modes', id='zone-mode', config={'title': 'Updated mode'}))['data']",
     ).await;
     assert_eq!(result(&saved)["created"], false, "{}", result(&saved));
-    let response = create("after-mode-save").await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-    let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["code"], "chat_settings_not_ready");
+    assert!(app.gcx.client_state_refresh.modes_publication_pending());
+    assert_eq!(create("after-mode-save").await.status(), StatusCode::OK);
     refresh::publish_current_modes_for_test(&app.gcx).await;
-    let (_, modes) = app.gcx.client_state_refresh.fresh_chat_modes().unwrap();
+    let modes = app
+        .gcx
+        .client_state_refresh
+        .fresh_chat_modes()
+        .unwrap()
+        .unwrap();
     assert_eq!(modes.registry.modes["zone-mode"].title, "Updated mode");
     assert_eq!(create("after-mode-publication").await.status(), StatusCode::OK);
 }
