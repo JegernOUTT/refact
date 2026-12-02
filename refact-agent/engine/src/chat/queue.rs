@@ -6057,6 +6057,197 @@ mod tests {
         }
     }
 
+    async fn prompt_hook_send_fixture(
+        dir: &Path,
+        chat_id: &str,
+        hook: Option<String>,
+        project: Option<std::path::PathBuf>,
+    ) -> (
+        AppState,
+        Arc<AMutex<ChatSession>>,
+        tokio_util::task::AbortOnDropHandle<()>,
+    ) {
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.join("cache"),
+            dir.join("config"),
+        )
+        .await;
+        std::fs::create_dir_all(&gcx.config_dir).unwrap();
+        if let Some(command) = hook {
+            let hooks = json!({"type": "command", "command": command});
+            let body = json!({"hooks": {"UserPromptSubmit": [{"hooks": [hooks]}]}});
+            std::fs::write(gcx.config_dir.join("hooks.yaml"), body.to_string()).unwrap();
+        }
+        let workspace = dir.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace];
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let app = AppState::from_gcx(gcx).await;
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = provider.local_addr().unwrap();
+        let provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = provider.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    let _ = socket.read(&mut buffer).await;
+                    let body = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},",
+                        "\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{},",
+                        "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        }));
+        let model_id = "test/prompt-hook-send";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model_id.into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: model_id.into(),
+                    name: "prompt-hook-send".into(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    n_ctx: 8192,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        caps.defaults.chat_default_model = model_id.into();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+        let mut session = ChatSession::new(chat_id.into());
+        session.thread.model = model_id.into();
+        session.thread.mode = "ask".into();
+        session.thread.include_project_info = false;
+        session.work_project_root = project;
+        session.add_message(ChatMessage::new("system".into(), "system".into()));
+        let session_arc = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.into(), session_arc.clone());
+        crate::chat::enqueue_live_test_send(
+            &app,
+            &session_arc,
+            CommandRequest {
+                native_approval_guard: None,
+                supervision_guard: None,
+                client_request_id: format!("{chat_id}-send"),
+                priority: false,
+                command: user_message_command("hello", None),
+            },
+        )
+        .await;
+        (app, session_arc, provider)
+    }
+
+    async fn start_prompt_hook_send(
+        app: &AppState,
+        session_arc: &Arc<AMutex<ChatSession>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let running = session_arc.lock().await.queue_processor_running.clone();
+        running.store(true, Ordering::SeqCst);
+        tokio::spawn(process_command_queue(
+            app.clone(),
+            session_arc.clone(),
+            running,
+        ))
+    }
+
+    /// Errors and answers once the queued Send has either failed or been answered.
+    async fn prompt_hook_send_outcome(
+        session_arc: &Arc<AMutex<ChatSession>>,
+    ) -> (Vec<String>, usize) {
+        tokio::time::timeout(QUEUE_TEST_TIMEOUT, async {
+            loop {
+                {
+                    let session = session_arc.lock().await;
+                    let errors: Vec<_> = session
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "error")
+                        .map(|m| m.content.content_text_only())
+                        .collect();
+                    let answers = session
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "assistant")
+                        .count();
+                    if session.command_queue.is_empty() && (answers > 0 || !errors.is_empty()) {
+                        return (errors, answers);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Send neither failed nor was answered")
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn hookless_send_dispatches_after_its_project_leaves_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let removed = dunce::canonicalize(dir.path()).unwrap().join("removed");
+        std::fs::create_dir(&removed).unwrap();
+        let (app, session_arc, _provider) =
+            prompt_hook_send_fixture(dir.path(), "hookless-send", None, Some(removed)).await;
+        assert!(app.gcx.hooks_config.enabled);
+        let handle = start_prompt_hook_send(&app, &session_arc).await;
+        let (errors, answers) = prompt_hook_send_outcome(&session_arc).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(answers, 1);
+        close_processor(&session_arc, handle).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn allowed_prompt_hook_waits_for_a_busy_session_and_dispatches() {
+        use crate::ext::hooks_runner::prompt_hook_launch_fixture::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("hook-ran");
+        let hook = format!("cat >/dev/null; touch '{}'", marker.display());
+        let chat_id = "busy-session-hook-send";
+        let (app, session_arc, _provider) =
+            prompt_hook_send_fixture(dir.path(), chat_id, Some(hook), None).await;
+        let barrier = Barrier::install_matching(chat_id, None);
+        let handle = start_prompt_hook_send(&app, &session_arc).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), barrier.entered())
+            .await
+            .expect("hook must reach its launch barrier");
+        // Hold the session until the launch is observed waiting for it, then let it go.
+        let held = session_arc.lock().await;
+        barrier.release();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            barrier.authority_waiting(),
+        )
+        .await
+        .expect("the launch must wait for the busy session");
+        assert!(!marker.exists());
+        drop(held);
+        let (errors, answers) = prompt_hook_send_outcome(&session_arc).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(marker.exists());
+        assert_eq!(answers, 1);
+        drop(barrier);
+        close_processor(&session_arc, handle).await;
+    }
+
     #[tokio::test]
     async fn sequential_sends_keep_their_client_message_ids_during_caps_publication() {
         let gcx = crate::global_context::tests::make_test_gcx().await;

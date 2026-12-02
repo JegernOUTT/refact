@@ -2796,7 +2796,7 @@ async fn run_send_prompt_hooks(
     let verdict = run_pinned_prompt_hooks(app.clone(), view, payload, async {
         progress_pending.store(turn_id.is_some(), Ordering::Relaxed);
     }, || async {
-        let mut current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
+        let mut current = session_arc.lock().await;
         let owner = app.chat.sessions.owner_guard(&current.chat_id)
             .filter(|owner| owner.is_owner(session_arc))
             .ok_or(PromptHookCheck::Stale)?;

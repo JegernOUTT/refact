@@ -141,50 +141,14 @@ pub(crate) fn registered_worktree_path_mappings_uncached(
     let mut mappings = Vec::new();
     let mut seen = HashSet::new();
     for project_dir in project_dirs.filter_map(Result::ok) {
-        let registry_cache_root = canonicalize_normalized_path(project_dir.path());
-        let Some(project_hash) = registry_cache_root
-            .file_name()
-            .and_then(|name| name.to_str())
+        let Ok(ProjectRegistry::Mappings(project)) =
+            registered_worktree_project_mappings(&project_dir.path())
         else {
             continue;
         };
-        let registry_path = project_dir.path().join("index.json");
-        let Ok(content) = std::fs::read_to_string(&registry_path) else {
-            continue;
-        };
-        let Ok(registry) =
-            serde_json::from_str::<refact_worktrees::types::WorktreeRegistry>(&content)
-        else {
-            continue;
-        };
-        if registry.project_hash != project_hash {
-            continue;
-        }
-        let registry_source = canonicalize_normalized_path(registry.source_workspace_root.clone());
-        let source_hash_matches = [&registry_source, &registry.source_workspace_root]
-            .into_iter()
-            .any(|candidate| {
-                refact_worktrees::service::project_hash_for_path(candidate) == registry.project_hash
-            });
-        if !registry_source.is_dir() || !source_hash_matches {
-            continue;
-        }
-        for record in registry.records {
-            let root = canonicalize_normalized_path(record.meta.root);
-            let expected_root =
-                canonicalize_normalized_path(registry_cache_root.join(&record.meta.id));
-            if root != expected_root {
-                continue;
-            }
-            let source_root = canonicalize_normalized_path(record.meta.source_workspace_root);
-            if source_root != registry_source || !source_root.is_dir() {
-                continue;
-            }
-            if seen.insert((root.clone(), source_root.clone())) {
-                mappings.push(RegisteredWorktreePathMapping {
-                    root,
-                    source_root,
-                });
+        for mapping in project {
+            if seen.insert((mapping.root.clone(), mapping.source_root.clone())) {
+                mappings.push(mapping);
             }
         }
     }
@@ -197,6 +161,79 @@ pub(crate) fn registered_worktree_path_mappings_uncached(
             .then_with(|| a.source_root.cmp(&b.source_root))
     });
     mappings
+}
+
+/// One project's registry, as read from its directory.
+pub(crate) enum ProjectRegistry {
+    /// There is no registry file, or the source project it serves is gone.
+    Absent,
+    /// The mappings its valid records declare.
+    Mappings(Vec<RegisteredWorktreePathMapping>),
+}
+
+/// One project's registered worktree mappings. `Err` only when the registry or its source
+/// exists but cannot be read, checked or parsed; a missing one is `Absent`.
+pub(crate) fn registered_worktree_project_mappings(
+    project_dir: &Path,
+) -> std::io::Result<ProjectRegistry> {
+    let registry_cache_root = canonicalize_normalized_path(project_dir.to_path_buf());
+    let Some(project_hash) = registry_cache_root
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return Ok(ProjectRegistry::Absent);
+    };
+    let content = match std::fs::read_to_string(project_dir.join("index.json")) {
+        Ok(content) => content,
+        Err(error) if is_missing_path(&error) => return Ok(ProjectRegistry::Absent),
+        Err(error) => return Err(error),
+    };
+    let registry = serde_json::from_str::<refact_worktrees::types::WorktreeRegistry>(&content)
+        .map_err(std::io::Error::other)?;
+    if registry.project_hash != project_hash {
+        return Ok(ProjectRegistry::Mappings(Vec::new()));
+    }
+    let registry_source = canonicalize_normalized_path(registry.source_workspace_root.clone());
+    match std::fs::metadata(&registry_source) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(ProjectRegistry::Absent),
+        Err(error) if is_missing_path(&error) => return Ok(ProjectRegistry::Absent),
+        Err(error) => return Err(error),
+    }
+    let source_hash_matches = [&registry_source, &registry.source_workspace_root]
+        .into_iter()
+        .any(|candidate| {
+            refact_worktrees::service::project_hash_for_path(candidate) == registry.project_hash
+        });
+    if !source_hash_matches {
+        return Ok(ProjectRegistry::Mappings(Vec::new()));
+    }
+    let mut mappings = Vec::new();
+    for record in registry.records {
+        let root = canonicalize_normalized_path(record.meta.root);
+        let expected_root = canonicalize_normalized_path(registry_cache_root.join(&record.meta.id));
+        if root != expected_root {
+            continue;
+        }
+        // Every kept record shares the registry's source, whose directory was checked above.
+        let source_root = canonicalize_normalized_path(record.meta.source_workspace_root);
+        if source_root != registry_source {
+            continue;
+        }
+        mappings.push(RegisteredWorktreePathMapping {
+            root,
+            source_root,
+        });
+    }
+    Ok(ProjectRegistry::Mappings(mappings))
+}
+
+/// The path does not exist, including when an ancestor of it is no longer a directory.
+fn is_missing_path(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn map_registered_worktree_path(
