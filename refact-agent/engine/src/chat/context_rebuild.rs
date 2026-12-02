@@ -814,6 +814,26 @@ impl HistoryTokenCounts {
         };
         messages.total().saturating_add(tools).saturating_add(output)
     }
+
+    /// Fresh provider usage covers input the local estimate cannot see, such as preserved
+    /// reasoning, so it can raise the estimate but never lowers it.
+    fn next_request(
+        self,
+        prefix: Option<(MessageTokenCost, usize)>,
+        output: usize,
+        fresh_usage: bool,
+    ) -> usize {
+        let local = self.current_request(prefix, output);
+        let Some((input, tail)) = self.anchored.filter(|_| fresh_usage) else {
+            return local;
+        };
+        let mandatory = prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
+        input
+            .max(mandatory)
+            .saturating_add(tail.total())
+            .saturating_add(output)
+            .max(local)
+    }
 }
 
 fn message_token_cost(
@@ -1089,7 +1109,7 @@ impl HistoryCountInput {
     }
 }
 
-fn reported_prompt_tokens(message: &ChatMessage) -> Option<usize> {
+pub(crate) fn reported_prompt_tokens(message: &ChatMessage) -> Option<usize> {
     if message.role != "assistant" {
         return None;
     }
@@ -1216,6 +1236,13 @@ fn proven_below_auto_cap(
 
 fn at_auto_cap(used: usize, cap: usize) -> bool {
     cap > 0 && used >= cap
+}
+
+fn fallback_proves_below_budget(stored: &[ChatMessage], fresh_usage: bool, budget: usize) -> bool {
+    let below = |fresh| {
+        auto_compaction_token_upper_bound(stored, None, fresh).is_some_and(|bound| bound < budget)
+    };
+    below(false) && (!fresh_usage || below(true))
 }
 
 /// A prefix can budget the next request only when both mandatory parts are present
@@ -1637,6 +1664,7 @@ pub async fn rebuild_session(
 
 struct AutoBudgetFence {
     thread: serde_json::Value,
+    provider_usage_fresh: bool,
     output_boost: Option<usize>,
 }
 
@@ -1648,7 +1676,8 @@ impl AutoBudgetFence {
             session.active_command.model_override.as_deref(),
         )
         .to_owned();
-        session.pending_max_new_tokens_boost == self.output_boost
+        session.provider_usage_fresh() == self.provider_usage_fresh
+            && session.pending_max_new_tokens_boost == self.output_boost
             && serde_json::to_value(&effective).is_ok_and(|thread| thread == self.thread)
     }
 }
@@ -2266,6 +2295,7 @@ pub async fn apply_context_rebuild_with_reason(
             let s = session.lock().await;
             let fence = AutoBudgetFence {
                 thread: checked_thread,
+                provider_usage_fresh: s.provider_usage_fresh(),
                 output_boost: s.pending_max_new_tokens_boost,
             };
             if !idle(&s)
@@ -2286,9 +2316,7 @@ pub async fn apply_context_rebuild_with_reason(
                 let mandatory = system.total().saturating_add(tools);
                 let reserve = compression_output_reserve(boosted_output, cap, mandatory);
                 let budget = cap.saturating_sub(mandatory.saturating_add(reserve));
-                if auto_compaction_token_upper_bound(&s.messages, None, false)
-                    .is_some_and(|bound| bound < budget)
-                {
+                if fallback_proves_below_budget(&s.messages, s.provider_usage_fresh(), budget) {
                     return CompactionOutcome::NothingToCompact;
                 }
             }
@@ -2332,9 +2360,10 @@ pub async fn apply_context_rebuild_with_reason(
             }
             cache_history_counts(session, history.clone());
             let mandatory = prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
+            let fresh_usage = fence.provider_usage_fresh;
             let used = |desired: usize| {
                 let reserve = compression_output_reserve(desired, cap, mandatory);
-                history.counts.current_request(prefix, reserve)
+                history.counts.next_request(prefix, reserve, fresh_usage)
             };
             if !at_auto_cap(used(output), cap) {
                 if boosted_output > output && at_auto_cap(used(boosted_output), cap) {
@@ -2940,6 +2969,54 @@ mod tests {
         let cap = 160_000;
         assert!(!at_auto_cap(fresh, cap), "{fresh}");
         assert!(at_auto_cap(counted.counts.current_request(None, 0), cap));
+        assert!(at_auto_cap(counted.counts.next_request(None, 0, true), cap));
+    }
+
+    #[test]
+    fn fresh_provider_usage_reaches_a_cap_the_local_estimate_misses() {
+        let mut answer = ChatMessage::new("assistant".into(), "answer".into());
+        answer.usage = Some(crate::call_validation::ChatUsage {
+            prompt_tokens: 2,
+            completion_tokens: 126,
+            total_tokens: 950_088,
+            cache_creation_tokens: Some(945),
+            cache_read_tokens: Some(949_015),
+            ..Default::default()
+        });
+        let messages = vec![
+            ChatMessage::new("system".into(), "s".repeat(4_000)),
+            ChatMessage::new("user".into(), "u".repeat(40_000)),
+            answer,
+            ChatMessage::new("user".into(), "continue".into()),
+        ];
+        let counts =
+            HistoryCountInput::prepare(&messages, 1, None, &None, ImageTokenMode::default())
+                .unwrap()
+                .count(1, None, ImageTokenMode::default(), message_token_cost)
+                .unwrap()
+                .counts;
+        let cap = 784_800;
+        assert!(!at_auto_cap(counts.current_request(None, 256), cap));
+        assert!(!at_auto_cap(counts.next_request(None, 256, false), cap));
+        assert!(at_auto_cap(counts.next_request(None, 256, true), cap));
+
+        let mut tail = MessageTokenCost::default();
+        tail.add(message_token_cost(&messages[2], &None));
+        tail.add(message_token_cost(&messages[3], &None));
+        let prefix = (
+            MessageTokenCost {
+                structural: 0,
+                encoded: 10_000,
+            },
+            5_000,
+        );
+        assert_eq!(
+            counts.next_request(Some(prefix), 256, true),
+            949_962 + tail.total() + 256
+        );
+
+        assert!(fallback_proves_below_budget(&messages, false, cap));
+        assert!(!fallback_proves_below_budget(&messages, true, cap));
     }
 
     #[test]

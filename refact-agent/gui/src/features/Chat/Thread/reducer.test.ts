@@ -218,6 +218,171 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         revision: "r3",
       });
     });
+
+    test("requests a checkpoint when an unloaded row is removed from a metered prefix", () => {
+      const first = snapshot(4, ["m4", "m5"]);
+      if (first.type !== "snapshot") throw new Error("Expected snapshot");
+      first.history = {
+        start: 4,
+        revision: "r1",
+        usage_before: {
+          prompt_tokens: 40,
+          completion_tokens: 1,
+          total_tokens: 41,
+        },
+      };
+      let state = chatReducer(initialState, applyChatEvent(first));
+      expect(state.sse_refresh_requested).toBeNull();
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "message_removed",
+          chat_id: chatId,
+          seq: "2",
+          index: 1,
+          message_id: "m1",
+          history_revision: "r2",
+        }),
+      );
+      expect(state.threads[chatId]?.history?.start).toBe(3);
+      expect(state.sse_refresh_requested).toBe(chatId);
+
+      const refreshed = snapshot(4, ["m5", "m6"], "3", "r2");
+      if (refreshed.type !== "snapshot") throw new Error("Expected snapshot");
+      refreshed.history = {
+        start: 4,
+        revision: "r2",
+        usage_before: {
+          prompt_tokens: 45,
+          completion_tokens: 1,
+          total_tokens: 46,
+        },
+      };
+      state = chatReducer(state, applyChatEvent(refreshed));
+      expect(state.threads[chatId]?.history).toEqual(refreshed.history);
+      expect(
+        state.threads[chatId]?.thread.messages.map((m) => m.message_id),
+      ).toEqual(["m5", "m6"]);
+    });
+
+    test("requests a checkpoint when an unloaded assistant row changes", () => {
+      const first = snapshot(4, ["m4", "m5"]);
+      if (first.type !== "snapshot") throw new Error("Expected snapshot");
+      first.history = {
+        start: 4,
+        revision: "r1",
+        usage_before: {
+          prompt_tokens: 40,
+          completion_tokens: 1,
+          total_tokens: 41,
+        },
+      };
+      let state = chatReducer(initialState, applyChatEvent(first));
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "message_updated",
+          chat_id: chatId,
+          seq: "2",
+          index: 1,
+          message_id: "tool-1",
+          message: { role: "tool", tool_call_id: "c1", content: "trimmed" },
+          history_revision: "r2",
+        }),
+      );
+      expect(state.sse_refresh_requested).toBeNull();
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "message_updated",
+          chat_id: chatId,
+          seq: "3",
+          index: 2,
+          message_id: "a2",
+          message: {
+            role: "assistant",
+            message_id: "a2",
+            content: "edited",
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          },
+          history_revision: "r3",
+        }),
+      );
+      expect(state.sse_refresh_requested).toBe(chatId);
+    });
+
+    test("keeps the usage before the loaded window across prepend, reconnect and truncation", () => {
+      const usage = (prompt: number) => ({
+        prompt_tokens: prompt,
+        completion_tokens: 1,
+        total_tokens: prompt + 1,
+      });
+      const first = snapshot(4, ["m4", "m5"]);
+      if (first.type !== "snapshot") throw new Error("Expected snapshot");
+      first.history = { start: 4, revision: "r1", usage_before: usage(40) };
+      let state = chatReducer(initialState, applyChatEvent(first));
+      expect(state.threads[chatId]?.history?.usage_before).toEqual(usage(40));
+
+      state = chatReducer(
+        state,
+        prependChatHistory({
+          chatId,
+          before: 4,
+          start: 2,
+          revision: "r1",
+          usage_before: usage(20),
+          messages: [user("m2"), user("m3")],
+        }),
+      );
+      expect(state.threads[chatId]?.history).toEqual({
+        start: 2,
+        revision: "r1",
+        usage_before: usage(20),
+      });
+
+      const reconnect = snapshot(5, ["m5"], "3");
+      if (reconnect.type !== "snapshot") throw new Error("Expected snapshot");
+      reconnect.history = { start: 5, revision: "r1", usage_before: usage(50) };
+      state = chatReducer(state, applyChatEvent(reconnect));
+      expect(
+        state.threads[chatId]?.thread.messages.map((m) => m.message_id),
+      ).toEqual(["m2", "m3", "m4", "m5"]);
+      expect(state.threads[chatId]?.history).toEqual({
+        start: 2,
+        revision: "r1",
+        usage_before: usage(20),
+      });
+
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "messages_truncated",
+          chat_id: chatId,
+          seq: "4",
+          from_index: 3,
+          history_revision: "r2",
+          usage_before: usage(99),
+        }),
+      );
+      expect(state.threads[chatId]?.history?.usage_before).toEqual(usage(20));
+
+      state = chatReducer(
+        state,
+        applyChatEvent({
+          type: "messages_truncated",
+          chat_id: chatId,
+          seq: "5",
+          from_index: 1,
+          history_revision: "r3",
+          usage_before: usage(10),
+        }),
+      );
+      expect(state.threads[chatId]?.history).toEqual({
+        start: 1,
+        revision: "r3",
+        usage_before: usage(10),
+      });
+    });
   });
 
   describe("inherited reasoning settings", () => {

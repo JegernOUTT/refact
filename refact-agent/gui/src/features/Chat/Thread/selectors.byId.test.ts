@@ -316,6 +316,7 @@ const state = {
     sse_refresh_requested: null,
     stream_version: 0,
   },
+  eventBus: { status: "idle", byKey: {} },
 } as unknown as RootState;
 
 type CurrentSelector = (state: RootState) => unknown;

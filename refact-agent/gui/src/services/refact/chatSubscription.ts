@@ -21,6 +21,7 @@ import type {
   PendingQuestionSet,
   GoalStatus,
 } from "./types";
+import type { Usage } from "./chat";
 import type { ExecStatus } from "./exec";
 import type { WorktreeMeta } from "./worktrees";
 
@@ -573,6 +574,7 @@ export type EventEnvelope =
       from_index: number;
       history_revision?: string;
       context_rebuild_reason?: ContextRebuildReason | null;
+      usage_before?: Usage;
     }
   | {
       chat_id: string;
@@ -722,7 +724,34 @@ export type ContextRebuildReason =
   | "unsupported_schema_version"
   | "malformed_payload";
 
-export type ChatHistoryCursor = { start: number; revision: string };
+export type ChatHistoryCursor = {
+  start: number;
+  revision: string;
+  usage_before?: Usage;
+};
+
+function isUsageTotals(value: unknown): value is Usage {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "prompt_tokens" in value &&
+    typeof value.prompt_tokens === "number" &&
+    "completion_tokens" in value &&
+    typeof value.completion_tokens === "number" &&
+    "total_tokens" in value &&
+    typeof value.total_tokens === "number" &&
+    (!("metering_usd" in value) ||
+      value.metering_usd === undefined ||
+      (value.metering_usd !== null &&
+        typeof value.metering_usd === "object" &&
+        "prompt_usd" in value.metering_usd &&
+        typeof value.metering_usd.prompt_usd === "number" &&
+        "generated_usd" in value.metering_usd &&
+        typeof value.metering_usd.generated_usd === "number" &&
+        "total_usd" in value.metering_usd &&
+        typeof value.metering_usd.total_usd === "number"))
+  );
+}
 
 export function isChatHistoryCursor(
   value: unknown,
@@ -777,6 +806,23 @@ export function decodeChatThreadEvent(
   )
     return null;
   if (isSnapshot) wire.runtime = { ...(wire.runtime as object) };
+  if (
+    isSnapshot &&
+    isChatHistoryCursor(wire.history) &&
+    wire.history.usage_before !== undefined &&
+    !isUsageTotals(wire.history.usage_before)
+  ) {
+    wire.history = {
+      start: wire.history.start,
+      revision: wire.history.revision,
+    };
+  }
+  if (
+    wire.type === "messages_truncated" &&
+    wire.usage_before !== undefined &&
+    !isUsageTotals(wire.usage_before)
+  )
+    delete wire.usage_before;
   if (wire.type === "python_run_update" && typeof wire.update === "object")
     wire.update = { ...wire.update };
   if (!isValidChatEventBasic(wire)) return null;

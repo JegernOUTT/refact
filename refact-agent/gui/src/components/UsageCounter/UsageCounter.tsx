@@ -232,7 +232,11 @@ function ContextSummary({
       />
       <KitKeyValue
         label="Maximum"
-        value={formatNumberToFixed(maxContextTokens)}
+        value={
+          maxContextTokens > 0
+            ? formatNumberToFixed(maxContextTokens)
+            : "Unknown"
+        }
       />
       {inputTokens > 0 || outputTokens > 0 ? (
         <>
@@ -319,7 +323,11 @@ const DefaultHoverTriggerContent: React.FC<{
         {...hover.contentProps}
       >
         <KitPanel>
-          <KitHeader title="Context usage" meta={`${percentage}%`} metaStrong />
+          <KitHeader
+            title="Context usage"
+            meta={maxContextTokens > 0 ? `${percentage}%` : undefined}
+            metaStrong
+          />
           <KitProgress
             value={percentage}
             tone={contextTone(percentage)}

@@ -86,9 +86,10 @@ function hasUsdMetering(message: ChatMessage): boolean {
 
 export function getTotalUsdMeteringForMessages(
   messages: ChatMessages,
+  before?: MeteringUsd,
 ): MeteringUsd | null {
   const meteringMessages = messages.filter(hasUsdMetering);
-  if (meteringMessages.length === 0) return null;
+  if (meteringMessages.length === 0 && !before) return null;
 
   return meteringMessages.reduce<MeteringUsd>(
     (acc, message) => {
@@ -105,7 +106,7 @@ export function getTotalUsdMeteringForMessages(
         total_usd: acc.total_usd + usd.total_usd,
       };
     },
-    { prompt_usd: 0, generated_usd: 0, total_usd: 0 },
+    before ?? { prompt_usd: 0, generated_usd: 0, total_usd: 0 },
   );
 }
 

@@ -65,6 +65,78 @@ describe("chat.thread inner envelope", () => {
   });
 });
 
+describe("history usage before the loaded window", () => {
+  const usage = { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 };
+
+  it("keeps valid usage and drops malformed usage without rejecting the event", () => {
+    const valid = decodeChatThreadEvent(
+      {
+        ...chatSnapshot(chat_id),
+        history: { start: 4, revision: "r1", usage_before: usage },
+      },
+      chat_id,
+      "snapshot",
+    )?.envelope;
+    expect(valid?.type === "snapshot" && valid.history).toEqual({
+      start: 4,
+      revision: "r1",
+      usage_before: usage,
+    });
+
+    const malformed = decodeChatThreadEvent(
+      {
+        ...chatSnapshot(chat_id),
+        history: {
+          start: 4,
+          revision: "r1",
+          usage_before: { prompt_tokens: "7" },
+        },
+      },
+      chat_id,
+      "snapshot",
+    )?.envelope;
+    expect(malformed?.type === "snapshot" && malformed.history).toEqual({
+      start: 4,
+      revision: "r1",
+    });
+
+    const badCost = decodeChatThreadEvent(
+      {
+        ...chatSnapshot(chat_id),
+        history: {
+          start: 4,
+          revision: "r1",
+          usage_before: { ...usage, metering_usd: { total_usd: "1" } },
+        },
+      },
+      chat_id,
+      "snapshot",
+    )?.envelope;
+    expect(badCost?.type === "snapshot" && badCost.history).toEqual({
+      start: 4,
+      revision: "r1",
+    });
+
+    const truncated = decodeChatThreadEvent(
+      {
+        chat_id,
+        seq: "2",
+        type: "messages_truncated",
+        from_index: 1,
+        usage_before: "unknown",
+      },
+      chat_id,
+      "delta",
+    )?.envelope;
+    expect(truncated).toEqual({
+      chat_id,
+      seq: "2",
+      type: "messages_truncated",
+      from_index: 1,
+    });
+  });
+});
+
 describe("DeltaOp Application - merge_extra", () => {
   it("should merge extra fields into message.extra", () => {
     const message: ChatMessage = {

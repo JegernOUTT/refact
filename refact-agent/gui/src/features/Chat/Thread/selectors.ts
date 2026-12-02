@@ -43,6 +43,7 @@ import {
   type ChatActivity,
 } from "../../../utils/chatActivity";
 import type { WorktreeMeta } from "../../../services/refact/worktrees";
+import { selectCapsModelSnapshot } from "../../../services/refact/caps";
 import type {
   AgentQuestion,
   BackgroundAgentSummary,
@@ -693,12 +694,18 @@ export const selectLastAssistantMessageWithTokensById = createSelector(
 // Cumulative usage billed across the whole thread. Every assistant turn resends
 // the context, so summing per-turn usage is what "total tokens" means — reading
 // only the newest turn reports one request instead of the session.
+export const selectHistoryUsageBeforeById = (
+  state: RootState,
+  chatId: string,
+) => selectRuntimeById(state, chatId)?.history?.usage_before;
+
 export const selectThreadTotalUsageById = createSelector(
-  [selectMessagesById],
-  (messages) =>
-    mergeUsages(
-      messages.filter(isAssistantMessage).map((message) => message.usage),
-    ),
+  [selectMessagesById, selectHistoryUsageBeforeById],
+  (messages, usageBefore) =>
+    mergeUsages([
+      usageBefore,
+      ...messages.filter(isAssistantMessage).map((message) => message.usage),
+    ]),
 );
 
 const SERVER_EXECUTED_TOOL_NAMES = new Set([
@@ -985,7 +992,13 @@ export const selectEffectiveMaxContextTokensById = (
 ) => {
   const thread = state.chat.threads[chatId]?.thread;
   if (!thread) return undefined;
-  const modelMax = thread.currentMaximumContextTokens;
+  const caps = selectCapsModelSnapshot(state);
+  const catalogMax =
+    caps?.chat_models[thread.model || caps.chat_default_model]?.n_ctx;
+  const modelMax =
+    catalogMax && catalogMax > 0
+      ? catalogMax
+      : thread.currentMaximumContextTokens;
   const cap = thread.context_tokens_cap;
   if (cap && cap > 0) {
     return modelMax && modelMax > 0 ? Math.min(cap, modelMax) : cap;

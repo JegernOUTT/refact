@@ -1761,6 +1761,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
       ...rt.thread.messages,
     ];
     rt.history.start = payload.start;
+    rt.history.usage_before = payload.usage_before;
     rt.message_index_by_id = rebuildMessageIndexById(rt.thread.messages);
   });
 
@@ -2245,6 +2246,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
         let history = event.history;
         if (
           history &&
+          !existingRuntime?.history_resync &&
           priorHistory?.revision === history.revision &&
           priorHistory.start < history.start &&
           existing
@@ -2255,7 +2257,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
               ...existing.messages.slice(0, prefixLength),
               ...snapshotMessages,
             ];
-            history = { ...history, start: priorHistory.start };
+            history = {
+              ...history,
+              start: priorHistory.start,
+              usage_before: priorHistory.usage_before,
+            };
           }
         }
         const backgroundAgents = {
@@ -2871,9 +2877,18 @@ export const chatReducer = createReducer(initialState, (builder) => {
           rt.context_rebuild_reason = event.context_rebuild_reason;
         }
         const idx = findHistoryMutationIndex(rt, event.message_id, event.index);
+        const updated = normalizeMessage(event.message);
         if (idx >= 0) {
-          setIndexedMessage(rt, idx, normalizeMessage(event.message));
+          setIndexedMessage(rt, idx, updated);
           prunePythonRuns(rt);
+        } else if (
+          rt.history?.usage_before &&
+          event.index !== undefined &&
+          event.index < rt.history.start &&
+          isAssistantMessage(updated)
+        ) {
+          rt.history_resync = true;
+          queueSseRefresh(state, chat_id);
         }
         rt.last_applied_seq = event.seq;
         break;
@@ -2902,6 +2917,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
           event.index < rt.history.start
         ) {
           rt.history.start--;
+          // The removed row is not loaded, so only a checkpoint can correct usage_before.
+          if (rt.history.usage_before) {
+            rt.history_resync = true;
+            queueSseRefresh(state, chat_id);
+          }
         }
         rt.last_applied_seq = event.seq;
         break;
@@ -2922,8 +2942,10 @@ export const chatReducer = createReducer(initialState, (builder) => {
           rt.context_rebuild_reason = event.context_rebuild_reason;
         }
         const start = rt.history?.start ?? 0;
-        if (rt.history && event.from_index < start)
+        if (rt.history && event.from_index < start) {
           rt.history.start = Math.max(0, event.from_index);
+          rt.history.usage_before = event.usage_before;
+        }
         const clampedIndex = Math.max(
           0,
           Math.min(event.from_index - start, rt.thread.messages.length),

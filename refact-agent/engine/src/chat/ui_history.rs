@@ -7,6 +7,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use refact_chat_api::{ChatEvent, ChatMessage};
+use crate::call_validation::{ChatUsage, MeteringUsd};
 use refact_core::active_context::{is_boundary_candidate, is_legacy_summary, parse_reconstruction_report, ActiveContextError};
 use refact_runtime_api::event_bus::MAX_RECORD_BYTES;
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,7 @@ fn summarize_message(message: &ChatMessage) -> (usize, ChatMessage) {
         tool_failed: message.tool_failed,
         finish_reason: message.finish_reason.as_ref().filter(|s| s.len() <= 128).cloned(),
         summarized_range: message.summarized_range,
+        usage: message.usage.clone(),
         ..Default::default()
     };
     summary.extra.insert("deferred_output".into(), Value::Bool(true));
@@ -301,13 +303,55 @@ fn collect_window(
 struct Cursor<'a> {
     start: usize,
     revision: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_before: Option<ChatUsage>,
 }
 
 #[derive(Serialize)]
 struct Page {
     start: usize,
     revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_before: Option<ChatUsage>,
     messages: Vec<ChatMessage>,
+}
+
+/// Clients total usage over loaded rows, so they need the usage of rows outside the window.
+fn usage_before(messages: &[ChatMessage]) -> Option<ChatUsage> {
+    let mut total: Option<ChatUsage> = None;
+    for usage in messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.usage.as_ref())
+    {
+        let total = total.get_or_insert_with(ChatUsage::default);
+        total.prompt_tokens = total.prompt_tokens.saturating_add(usage.prompt_tokens);
+        total.completion_tokens = total
+            .completion_tokens
+            .saturating_add(usage.completion_tokens);
+        total.total_tokens = total.total_tokens.saturating_add(usage.total_tokens);
+        if let Some(value) = usage.cache_creation_tokens {
+            let field = total.cache_creation_tokens.get_or_insert(0);
+            *field = field.saturating_add(value);
+        }
+        if let Some(value) = usage.cache_read_tokens {
+            let field = total.cache_read_tokens.get_or_insert(0);
+            *field = field.saturating_add(value);
+        }
+        if let Some(cost) = &usage.metering_usd {
+            let sum = total.metering_usd.get_or_insert_with(MeteringUsd::default);
+            sum.prompt_usd += cost.prompt_usd;
+            sum.generated_usd += cost.generated_usd;
+            sum.total_usd += cost.total_usd;
+            if let Some(value) = cost.cache_read_usd {
+                *sum.cache_read_usd.get_or_insert(0.0) += value;
+            }
+            if let Some(value) = cost.cache_creation_usd {
+                *sum.cache_creation_usd.get_or_insert(0.0) += value;
+            }
+        }
+    }
+    total
 }
 
 #[derive(Deserialize)]
@@ -376,6 +420,7 @@ pub(super) fn event_payload(
     source: &mut ChatEvent,
     change: Change,
 ) -> serde_json::Result<Value> {
+    let truncated = matches!(source, ChatEvent::MessagesTruncated { .. });
     let live_message_event = matches!(
         source,
         ChatEvent::MessageAdded { .. }
@@ -422,6 +467,11 @@ pub(super) fn event_payload(
     }
     if let Some(index) = change.index {
         payload["index"] = json!(index);
+    }
+    if truncated {
+        if let Some(usage) = usage_before(&session.messages) {
+            payload["usage_before"] = json!(usage);
+        }
     }
     if live_message_event && wire_size(&payload, LIVE_PAYLOAD_BYTES).is_none() {
         return checkpoint(session, seq);
@@ -477,6 +527,7 @@ fn project_checkpoint(
     payload["history"] = json!(Cursor {
         start: end,
         revision: &session.ui_history_revision,
+        usage_before: usage_before(&session.messages),
     });
     payload["context_rebuild_reason"] = json!(context_rebuild_reason(&session.messages));
     let Some(base_size) = wire_size(&payload, CHECKPOINT_METADATA_BYTES) else {
@@ -507,6 +558,7 @@ fn project_checkpoint(
     payload["history"] = json!(Cursor {
         start,
         revision: &session.ui_history_revision,
+        usage_before: usage_before(&session.messages[..start.min(session.messages.len())]),
     });
     payload["messages"] = serde_json::to_value(messages)?;
     Ok(payload)
@@ -558,9 +610,10 @@ pub(crate) async fn get_history(
         return no_store(StatusCode::BAD_REQUEST.into_response());
     };
     let (start, messages) = collect_window(query.before, prefix, None, PAGE_BYTES, old_history_end(&live.messages));
+    let usage_before = usage_before(&prefix[..start]);
     let revision = live.ui_history_revision.clone();
     drop(live);
-    no_store(Json(Page { start, revision, messages }).into_response())
+    no_store(Json(Page { start, revision, usage_before, messages }).into_response())
 }
 
 pub(crate) async fn get_history_message(
@@ -628,6 +681,115 @@ mod tests {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn deferred_rows_keep_usage() {
+        let mut reply = ChatMessage::new("assistant".into(), "x".repeat(PAGE_BYTES));
+        reply.message_id = "large-reply".into();
+        reply.usage = Some(ChatUsage {
+            prompt_tokens: 7,
+            completion_tokens: 3,
+            total_tokens: 1_010,
+            cache_read_tokens: Some(1_000),
+            ..Default::default()
+        });
+        let (_, row) = bounded_message(&reply, PAGE_BYTES - 1);
+        assert_eq!(row.extra.get("deferred_output"), Some(&Value::Bool(true)));
+        assert_eq!(json!(row.usage), json!(reply.usage));
+    }
+
+    #[tokio::test]
+    async fn checkpoints_and_pages_carry_usage_before_their_window() {
+        let mut gcx = crate::global_context::tests::make_test_gcx().await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("fixture-token".into());
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let router = Router::new()
+            .route("/chats/:chat_id/history", axum::routing::get(get_history))
+            .with_state(app);
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root_path.clone()];
+        let mut chat = ChatSession::new("chat".into());
+        chat.work_project_root = Some(root_path);
+        let usage = |i: usize| ChatUsage {
+            prompt_tokens: i,
+            completion_tokens: 2,
+            total_tokens: i + 1_002,
+            cache_read_tokens: Some(1_000),
+            cache_creation_tokens: (i % 4 == 3).then_some(10),
+            metering_usd: (i % 4 == 1).then(|| MeteringUsd {
+                prompt_usd: 0.5,
+                generated_usd: 0.25,
+                cache_read_usd: Some(0.125),
+                total_usd: 0.875,
+                ..Default::default()
+            }),
+        };
+        for i in 0..(WINDOW_ROWS * 2 + 5) {
+            let role = if i % 2 == 1 { "assistant" } else { "user" };
+            let mut message = ChatMessage::new(role.into(), format!("message {i}"));
+            message.message_id = format!("row-{i}");
+            message.usage = Some(usage(i));
+            chat.add_message(message);
+        }
+        let expected = |end: usize| {
+            let rows: Vec<_> = (1..end).step_by(2).collect();
+            if rows.is_empty() {
+                return Value::Null;
+            }
+            let priced = rows.iter().filter(|i| *i % 4 == 1).count() as f64;
+            let mut usage = json!({
+                "prompt_tokens": rows.iter().sum::<usize>(),
+                "completion_tokens": 2 * rows.len(),
+                "total_tokens": rows.iter().map(|i| i + 1_002).sum::<usize>(),
+                "cache_read_input_tokens": 1_000 * rows.len(),
+                "metering_usd": {
+                    "prompt_usd": 0.5 * priced,
+                    "generated_usd": 0.25 * priced,
+                    "cache_read_usd": 0.125 * priced,
+                    "total_usd": 0.875 * priced,
+                },
+            });
+            let created = rows.iter().filter(|i| *i % 4 == 3).count();
+            if created > 0 {
+                usage["cache_creation_input_tokens"] = json!(10 * created);
+            }
+            usage
+        };
+        let snapshot = chat.ui_checkpoint().unwrap();
+        let revision = snapshot["history"]["revision"].as_str().unwrap().to_owned();
+        let mut before = snapshot["history"]["start"].as_u64().unwrap() as usize;
+        assert_eq!(before, WINDOW_ROWS + 5);
+        assert_eq!(snapshot["history"]["usage_before"], expected(before));
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert("chat".into(), Arc::new(Mutex::new(chat)));
+        while before > 0 {
+            let (status, page) = get(
+                &router,
+                &format!("/chats/chat/history?before={before}&revision={revision}"),
+                true,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let start = page["start"].as_u64().unwrap() as usize;
+            assert!(start < before);
+            assert_eq!(
+                page.get("usage_before").cloned().unwrap_or(Value::Null),
+                expected(start)
+            );
+            before = start;
+        }
+        let session = gcx.chat_sessions.read().await.get("chat").cloned().unwrap();
+        let mut live = session.lock().await;
+        let mut stream = live.subscribe_ui_thread();
+        live.truncate_messages(41);
+        let truncated = std::iter::from_fn(|| stream.try_recv().ok())
+            .find(|event| event["type"] == "messages_truncated")
+            .unwrap();
+        assert_eq!(truncated["usage_before"], expected(41));
     }
 
     #[tokio::test]

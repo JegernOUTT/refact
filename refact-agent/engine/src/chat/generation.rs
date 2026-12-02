@@ -1885,6 +1885,7 @@ struct GenerationAttemptContext {
     chat_id: String,
     chat_label: String,
     abort_flag: Arc<AtomicBool>,
+    message_id: Option<String>,
 }
 
 fn active_progress_turn(session: &ChatSession) -> Option<u32> {
@@ -2116,6 +2117,7 @@ async fn start_generation_iteration(
                 chat_id,
                 chat_label,
                 abort_flag,
+                message_id: None,
             },
             result: Err(error.into()),
         };
@@ -2168,7 +2170,8 @@ async fn start_generation_iteration(
             }
         }
     };
-    let progress = turn_id.map(|turn_id| StreamProgress::new(&session_arc, turn_id, message_id));
+    let progress =
+        turn_id.map(|turn_id| StreamProgress::new(&session_arc, turn_id, message_id.clone()));
     let stream_prepare_started_at = perf_diagnostics::is_enabled().then(Instant::now);
 
     {
@@ -2220,6 +2223,7 @@ async fn start_generation_iteration(
             chat_id,
             chat_label,
             abort_flag,
+            message_id: Some(message_id),
         },
         result: generation_result,
     };
@@ -2318,6 +2322,7 @@ async fn process_successful_generation(
     let GenerationAttemptContext {
         chat_id,
         abort_flag,
+        message_id,
         ..
     } = context;
 
@@ -2326,7 +2331,9 @@ async fn process_successful_generation(
     }
     {
         let mut session = session_arc.lock().await;
-        session.provider_usage_stale = false;
+        if let Some(message_id) = message_id {
+            session.confirm_provider_usage(message_id);
+        }
         if session.thread.reactive_compact_attempts.take().is_some() {
             session.increment_version();
             session.touch();
@@ -2826,6 +2833,7 @@ fn start_generation_inner(
                         thread,
                         chat_id,
                         abort_flag: session.abort_flag.clone(),
+                        message_id: None,
                     }
                 };
                 let (effective_n_ctx, image_token_mode) = generation_context_budget(
@@ -6642,6 +6650,7 @@ mod tests {
             chat_id: session.chat_id.clone(),
             chat_label: "accounting".into(),
             abort_flag: session.abort_flag.clone(),
+            message_id: None,
         };
         let session = Arc::new(AMutex::new(session));
         for turn in 1..=2 {

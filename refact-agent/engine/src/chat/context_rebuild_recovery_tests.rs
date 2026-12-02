@@ -565,6 +565,118 @@ async fn automatic_compression_does_not_send_files_to_a_denied_analyzer() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_estimate() {
+    use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+    use crate::llm::WireFormat;
+
+    let answer = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<summary>Earlier work reviewed.</summary><handoff_message>Continue the current task.</handoff_message>\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    for (label, confirmed, stale) in [
+        ("fresh", true, false),
+        ("stale", true, true),
+        ("restored", false, false),
+    ] {
+        let compacts = label == "fresh";
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let model = "test-primary/provider-usage";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    name: model.into(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    n_ctx: 64_000,
+                    ..Default::default()
+                },
+                max_output_tokens: Some(256),
+                ..Default::default()
+            }),
+        );
+        caps.defaults.chat_default_model = model.into();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+
+        let mut s = ChatSession::new(format!("provider-usage-{label}"));
+        s.thread.model = model.into();
+        s.thread.mode = "ask".into();
+        s.thread.auto_compact_enabled = Some(true);
+        s.thread.auto_compression_cap = Some(30_000);
+        s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
+            schema_version: 1,
+            code_mode: false,
+            created_at: String::new(),
+            system_prompt: Some("Be concise.".into()),
+            tools_canonical: Some(serde_json::json!([])),
+        });
+        for i in 0..20 {
+            s.add_message(msg(
+                &format!("u{i}"),
+                "user",
+                &"An older discussion. ".repeat(80),
+            ));
+            let mut reply = msg(
+                &format!("a{i}"),
+                "assistant",
+                &"An older answer. ".repeat(80),
+            );
+            reply.usage = Some(crate::call_validation::ChatUsage {
+                prompt_tokens: 1_000,
+                completion_tokens: 400,
+                total_tokens: 31_400,
+                cache_read_tokens: Some(30_000),
+                ..Default::default()
+            });
+            s.add_message(reply);
+        }
+        s.add_message(msg("current", "user", "Continue the current task."));
+        s.provider_usage_confirmed = confirmed;
+        s.provider_usage_stale = stale;
+        let thread = s.thread.clone();
+        let session = Arc::new(Mutex::new(s));
+
+        let (calls, server) =
+            super::generation_retry_tests::serve_statuses(listener, vec![(200, None, answer)])
+                .await;
+        let outcome = apply_context_rebuild_with_reason(gcx, &session, &thread, false, None).await;
+        server.abort();
+        let _ = server.await;
+
+        let session = session.lock().await;
+        let expected = if compacts {
+            CompactionOutcome::Applied
+        } else {
+            CompactionOutcome::NothingToCompact
+        };
+        assert_eq!(outcome, expected, "{label} {:?}", session.runtime.error);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(compacts)
+        );
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .any(refact_core::active_context::is_reconstruction_report),
+            compacts
+        );
+    }
+}
+
 async fn check_automatic_compression(scenario: AnalyzerScenario) {
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
     use crate::llm::WireFormat;

@@ -1,6 +1,10 @@
 import { createSelector } from "@reduxjs/toolkit";
 import { shallowEqual } from "react-redux";
-import { selectMessagesById, useThreadId } from "../features/Chat/Thread";
+import {
+  selectHistoryUsageBeforeById,
+  selectMessagesById,
+  useThreadId,
+} from "../features/Chat/Thread";
 import {
   getTotalTokenMeteringForMessages,
   getTotalUsdMeteringForMessages,
@@ -12,8 +16,9 @@ const selectTokenMetering = createSelector(
   getTotalTokenMeteringForMessages,
 );
 const selectUsdMetering = createSelector(
-  [selectMessagesById],
-  getTotalUsdMeteringForMessages,
+  [selectMessagesById, selectHistoryUsageBeforeById],
+  (messages, usageBefore) =>
+    getTotalUsdMeteringForMessages(messages, usageBefore?.metering_usd),
 );
 
 export const useTotalTokenMeteringForChat = () => {

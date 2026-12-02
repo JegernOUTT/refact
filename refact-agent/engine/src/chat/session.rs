@@ -1245,6 +1245,7 @@ impl ChatSession {
             cache_guard_force_next: false,
             sent_history_confirmation: None,
             provider_usage_stale: false,
+            provider_usage_confirmed: false,
             task_agent_error: None,
             pending_browser_message: None,
             post_tool_side_effects: VecDeque::new(),
@@ -1429,6 +1430,7 @@ impl ChatSession {
             cache_guard_force_next: false,
             sent_history_confirmation: None,
             provider_usage_stale: false,
+            provider_usage_confirmed: false,
             task_agent_error: None,
             pending_browser_message: None,
             post_tool_side_effects: VecDeque::new(),
@@ -2277,6 +2279,22 @@ impl ChatSession {
         self.thread.frozen_request_prefix = None;
         self.thread.previous_response_id = None;
         self.reset_cache_guard_snapshot();
+    }
+
+    pub(crate) fn provider_usage_fresh(&self) -> bool {
+        self.provider_usage_confirmed && !self.provider_usage_stale
+    }
+
+    pub(crate) fn confirm_provider_usage(&mut self, message_id: &str) {
+        let reported = self.messages.last().is_some_and(|message| {
+            message.role == "assistant"
+                && message.message_id == message_id
+                && super::context_rebuild::reported_prompt_tokens(message).is_some()
+        });
+        self.provider_usage_confirmed = reported;
+        if reported {
+            self.provider_usage_stale = false;
+        }
     }
 
     pub fn reset_compaction_runtime_state(&mut self) {
@@ -5627,6 +5645,63 @@ mod tests {
 
     fn registered_session(chat_id: &str) -> Arc<AMutex<ChatSession>> {
         Arc::new(AMutex::new(ChatSession::new(chat_id.to_string())))
+    }
+
+    #[test]
+    fn provider_usage_anchors_only_after_reported_input_in_this_process() {
+        let reply = |usage: Option<crate::call_validation::ChatUsage>| {
+            let mut message = ChatMessage::new("assistant".into(), "reply".into());
+            message.usage = usage;
+            message
+        };
+        let reported = crate::call_validation::ChatUsage {
+            prompt_tokens: 2,
+            completion_tokens: 5,
+            total_tokens: 900_007,
+            cache_read_tokens: Some(900_000),
+            ..Default::default()
+        };
+        let restored = ChatSession::new_with_trajectory(
+            "restored".into(),
+            vec![reply(Some(reported.clone()))],
+            ThreadParams::default(),
+            String::new(),
+            None,
+            Vec::new(),
+            None,
+        );
+        assert!(!restored.provider_usage_stale);
+        assert!(!restored.provider_usage_fresh());
+
+        let mut session = ChatSession::new("live".into());
+        session.provider_usage_stale = true;
+        let mut generate = |usage: Option<crate::call_validation::ChatUsage>| {
+            let mut message = reply(usage);
+            message.message_id = format!("reply-{}", session.messages.len());
+            let id = message.message_id.clone();
+            session.messages.push(message);
+            session.confirm_provider_usage(&id);
+            session.provider_usage_fresh()
+        };
+        assert!(!generate(None));
+        assert!(!generate(Some(crate::call_validation::ChatUsage::default())));
+        assert!(generate(Some(reported.clone())));
+        assert!(!generate(None));
+        assert!(generate(Some(reported.clone())));
+
+        session.messages.push(ChatMessage::new("user".into(), "no reply".into()));
+        session.confirm_provider_usage("empty-reply");
+        assert!(!session.provider_usage_fresh());
+        let older = session.messages.len() - 2;
+        let older_id = session.messages[older].message_id.clone();
+        session.messages.truncate(older + 1);
+        session.provider_usage_stale = true;
+        session.confirm_provider_usage("empty-reply");
+        assert!(!session.provider_usage_fresh());
+        session.confirm_provider_usage(&older_id);
+        assert!(session.provider_usage_fresh());
+        session.provider_usage_stale = true;
+        assert!(!session.provider_usage_fresh());
     }
 
     #[tokio::test]

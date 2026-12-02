@@ -8,6 +8,7 @@ import {
   screen,
   within,
 } from "../../utils/test-utils";
+import { makeChatBusState } from "../../__stories__/chatBusState";
 import { useContextPressure } from "./useUsageCounter";
 import { UsageCounter } from "./UsageCounter";
 
@@ -166,5 +167,115 @@ describe("usage and first-send subscriptions", () => {
     ).toHaveTextContent("950");
     await user.click(screen.getByRole("tab", { name: "Summary" }));
     expect(screen.getAllByText(/\$0\.31/).length).toBeGreaterThan(0);
+  });
+});
+
+const RESTORED_MODEL = "claude_code/claude-opus-5-5";
+
+function catalog(nCtx: number) {
+  return makeChatBusState({
+    caps: {
+      caps_version: 1,
+      chat_default_model: RESTORED_MODEL,
+      chat_model_2: "",
+      task_planner_agent_model: "",
+      chat_thinking_model: "",
+      chat_light_model: "",
+      chat_buddy_model: "",
+      metadata: { features: [] },
+      chat_models: {
+        [RESTORED_MODEL]: {
+          id: RESTORED_MODEL,
+          type: "chat",
+          name: "claude-opus-5-5",
+          n_ctx: nCtx,
+          enabled: true,
+          supports_tools: true,
+          supports_multimodality: true,
+          supports_clicks: false,
+          supports_agent: true,
+        },
+      },
+    },
+  });
+}
+
+function restoredChat(model = RESTORED_MODEL) {
+  const chat = createDefaultChatState();
+  const id = chat.current_thread_id;
+  const runtime = chat.threads[id];
+  runtime.thread.model = model;
+  runtime.thread.currentMaximumContextTokens = undefined;
+  runtime.thread.modelMaximumContextTokens = undefined;
+  runtime.thread.messages = [
+    {
+      role: "assistant",
+      message_id: "latest",
+      content: "Done",
+      usage: {
+        prompt_tokens: 2,
+        completion_tokens: 658,
+        total_tokens: 949_675,
+        cache_creation_input_tokens: 1_081,
+        cache_read_input_tokens: 947_934,
+        metering_usd: { prompt_usd: 0.25, generated_usd: 0.25, total_usd: 0.5 },
+      },
+    },
+  ];
+  return { chat, runtime };
+}
+
+describe("context usage for a chat restored after caps arrived", () => {
+  it("uses the chat model window from the caps catalog", async () => {
+    const { chat } = restoredChat();
+    const { user } = render(<UsageCounter />, {
+      preloadedState: { chat, eventBus: catalog(1_000_000) },
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Context usage details" }),
+    );
+    expect(await screen.findByText("95%")).toBeInTheDocument();
+    expect(screen.getByText("1M")).toBeInTheDocument();
+    expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
+  });
+
+  it("reports an unknown maximum instead of zero", async () => {
+    const { chat } = restoredChat("unlisted/model");
+    const { user } = render(<UsageCounter />, {
+      preloadedState: { chat, eventBus: catalog(1_000_000) },
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Context usage details" }),
+    );
+    expect(await screen.findByText("Unknown")).toBeInTheDocument();
+    expect(screen.queryByText("0%")).not.toBeInTheDocument();
+    expect(screen.queryByText("0")).not.toBeInTheDocument();
+  });
+
+  it("totals usage and cost before the loaded history window", async () => {
+    const { chat, runtime } = restoredChat();
+    runtime.history = {
+      start: 1_124,
+      revision: "r1",
+      usage_before: {
+        prompt_tokens: 1_110,
+        completion_tokens: 381_356,
+        total_tokens: 248_689_800,
+        cache_creation_input_tokens: 884_851,
+        cache_read_input_tokens: 247_408_723,
+        metering_usd: { prompt_usd: 1, generated_usd: 0.5, total_usd: 1.5 },
+      },
+    };
+    const { user } = render(<UsageCounter />, {
+      preloadedState: { chat, eventBus: catalog(1_000_000) },
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Context usage details" }),
+    );
+    expect(await screen.findByText("249.24M")).toBeInTheDocument();
+    expect(screen.getByText("248.36M")).toBeInTheDocument();
+    expect(screen.getByText("885.93k")).toBeInTheDocument();
+    expect(screen.getByText("382.01k")).toBeInTheDocument();
+    expect(screen.getAllByText(/\$2\.00/).length).toBeGreaterThan(0);
   });
 });

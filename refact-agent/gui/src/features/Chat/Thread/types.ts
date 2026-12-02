@@ -289,7 +289,9 @@ export type ChatThreadRuntime = {
   confirmation: ThreadConfirmation;
   /** Whether the initial snapshot has been received from the backend */
   snapshot_received: boolean;
-  history?: { start: number; revision: string };
+  history?: import("../../../services/refact/chatSubscription").ChatHistoryCursor;
+  /** An unloaded row changed; the next checkpoint replaces the loaded window. */
+  history_resync?: boolean;
   context_rebuild_reason?:
     | import("../../../services/refact/chatSubscription").ContextRebuildReason
     | null;

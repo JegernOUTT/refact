@@ -15,7 +15,10 @@ import {
 } from "./types";
 import type { ToolConfirmationPauseReason } from "../../../services/refact";
 import { type ChatMessages } from "../../../services/refact/types";
-import type { ChatEventEnvelope } from "../../../services/refact/chatSubscription";
+import type {
+  ChatEventEnvelope,
+  ChatHistoryCursor,
+} from "../../../services/refact/chatSubscription";
 import type { WorktreeMeta } from "../../../services/refact/worktrees";
 import type { AppDispatch, AppStore, RootState } from "../../../app/store";
 import { type SystemPrompts } from "../../../services/refact/prompts";
@@ -112,6 +115,7 @@ export const prependChatHistory = createAction<{
   before: number;
   start: number;
   revision: string;
+  usage_before?: ChatHistoryCursor["usage_before"];
   messages: ChatMessages;
 }>("chatThread/prependChatHistory");
 

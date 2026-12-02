@@ -1,13 +1,13 @@
 import type { AppDispatch, RootState } from "../../app/store";
 import { createApi, fakeBaseQuery } from "@reduxjs/toolkit/query/react";
-import { createAction } from "@reduxjs/toolkit";
+import { createAction, createSelector } from "@reduxjs/toolkit";
 import { useCallback, useState } from "react";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { isRecord } from "../../utils/isRecord";
 import type { CodeChatModel } from "./models";
 import { buildApiUrl, hasUsableEngineEndpoint } from "./apiUrl";
 import { readMetadataSection } from "./clientState";
-import { subscribeToBus } from "./eventBus/store";
+import { selectBusProjection, subscribeToBus } from "./eventBus/store";
 import type { ModelPricing } from "./providers";
 
 export const capsInterest = { topic: "catalog.caps" };
@@ -274,6 +274,12 @@ export function readCapsSnapshot(
     chat_models: Object.fromEntries(validModels),
   };
 }
+
+// Pushed caps snapshots only update the current chat, so other chats read the catalog.
+export const selectCapsModelSnapshot = createSelector(
+  [(state: RootState) => selectBusProjection<unknown>(state, capsInterest)],
+  (payload) => readCapsSnapshot(readMetadataSection(payload, "caps")),
+);
 
 export function isCapsResponse(json: unknown): json is CapsResponse {
   if (!json) return false;
