@@ -390,6 +390,37 @@ pub async fn wait_for_retry(
     ready
 }
 
+/// A failed operation the conversation has already moved past: a user turn or an accepted
+/// assistant reply follows its latest error. Restored chats drop such records so a stale
+/// failure does not keep holding the goal and deliveries.
+pub(crate) fn superseded_by_later_turn(
+    record: &RecoveryRecord,
+    messages: &[crate::call_validation::ChatMessage],
+) -> bool {
+    if !matches!(
+        record.state,
+        RecoveryState::NeedsAction | RecoveryState::Exhausted | RecoveryState::Cancelled
+    ) {
+        return false;
+    }
+    let Some(host) = messages.iter().rposition(|message| {
+        message.role == refact_chat_api::internal_roles::ERROR_ROLE
+            && message
+                .extra
+                .get("recovery_operation_id")
+                .and_then(|id| id.as_str())
+                == Some(record.operation_id.as_str())
+    }) else {
+        return false;
+    };
+    messages[host + 1..].iter().any(|message| {
+        message.role == "user"
+            || (message.role == "assistant"
+                && !super::diagnostics::is_ui_only_message(message)
+                && message.finish_reason.as_deref() != Some("interrupted"))
+    })
+}
+
 pub fn succeeded(session: &mut ChatSession) {
     if let Some(mut record) = session.runtime.recovery.clone() {
         if matches!(
@@ -415,6 +446,12 @@ pub fn succeeded(session: &mut ChatSession) {
             record.next_retry_at_ms = None;
             record.terminal_reason = Some("succeeded".into());
             session.update_recovery(Some(record));
+        } else if record.state != RecoveryState::Succeeded {
+            // A request that was not a retry of this failed operation succeeded, so the
+            // conversation has moved past it: keep the failure where it happened and stop
+            // treating it as live (it would otherwise keep holding the goal and deliveries).
+            session.archive_recovery();
+            session.update_recovery(None);
         }
     }
     session.recovery_budget = None;
@@ -727,5 +764,104 @@ mod tests {
             "superseded"
         );
         assert_eq!(session.messages[1].role, "user");
+    }
+
+    #[test]
+    fn later_success_releases_a_failed_recovery_and_keeps_its_error_in_place() {
+        use super::super::types::{ChatEvent, EventEnvelope};
+        for state in [
+            RecoveryState::NeedsAction,
+            RecoveryState::Exhausted,
+            RecoveryState::Cancelled,
+        ] {
+            let mut session = ChatSession::new("recovery-moved-on".into());
+            let mut recovery = record(RecoveryPolicy::default());
+            recovery.state = state;
+            recovery.next_retry_at_ms = None;
+            session.update_recovery(Some(recovery.clone()));
+            session.add_message(crate::call_validation::ChatMessage::new(
+                "assistant".into(),
+                "continued without retrying".into(),
+            ));
+            session.recovery_budget =
+                Some(Arc::new(RecoveryBudget::new(RecoveryPolicy::default())));
+            let mut events = session.subscribe();
+
+            succeeded(&mut session);
+
+            assert!(session.runtime.recovery.is_none(), "{state:?}");
+            assert!(session.recovery_budget.is_none());
+            assert_eq!(session.messages.len(), 2);
+            assert_eq!(session.messages[0].role, "error");
+            assert_eq!(
+                session.messages[0].extra["recovery_record"],
+                stamped_value(&recovery)
+            );
+            let mut released = false;
+            while let Ok(json) = events.try_recv() {
+                let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
+                released |= matches!(
+                    envelope.event,
+                    ChatEvent::RecoveryUpdated {
+                        recovery: None
+                    }
+                );
+            }
+            assert!(released, "{state:?} must be released to clients");
+        }
+
+        let mut retried = ChatSession::new("recovery-retried".into());
+        retried.update_recovery(Some(record(RecoveryPolicy::default())));
+        succeeded(&mut retried);
+        assert_eq!(
+            retried.runtime.recovery.as_ref().unwrap().state,
+            RecoveryState::Succeeded
+        );
+    }
+
+    #[test]
+    fn only_a_later_accepted_turn_supersedes_a_failed_recovery() {
+        use crate::call_validation::ChatMessage;
+        let mut session = ChatSession::new("recovery-superseded".into());
+        let mut recovery = record(RecoveryPolicy::default());
+        recovery.state = RecoveryState::NeedsAction;
+        session.update_recovery(Some(recovery.clone()));
+        let host = session.messages[0].clone();
+        assert_eq!(host.role, "error");
+
+        let mut interrupted = ChatMessage::new("assistant".into(), "partial".into());
+        interrupted.finish_reason = Some("interrupted".into());
+        let mut notice = ChatMessage::new("assistant".into(), "notice".into());
+        notice
+            .extra
+            .insert("_ui_only".into(), serde_json::Value::Bool(true));
+        let quiet = vec![
+            host.clone(),
+            interrupted,
+            notice,
+            ChatMessage::new("event".into(), "background agent finished".into()),
+        ];
+        assert!(!superseded_by_later_turn(&recovery, &quiet));
+
+        for role in ["assistant", "user"] {
+            let mut moved = quiet.clone();
+            moved.push(ChatMessage::new(role.into(), "next".into()));
+            assert!(superseded_by_later_turn(&recovery, &moved), "{role}");
+            for state in [RecoveryState::Waiting, RecoveryState::Attempting] {
+                let in_flight = RecoveryRecord {
+                    state,
+                    ..recovery.clone()
+                };
+                assert!(!superseded_by_later_turn(&in_flight, &moved));
+            }
+            let other = RecoveryRecord {
+                operation_id: "other-operation".into(),
+                ..recovery.clone()
+            };
+            assert!(!superseded_by_later_turn(&other, &moved));
+
+            moved.push(host.clone());
+            assert!(!superseded_by_later_turn(&recovery, &moved), "{role}");
+        }
     }
 }

@@ -251,10 +251,18 @@ export function collectErrorTexts(
   return collectErrorEntries(errors, recoveries).map((entry) => entry.text);
 }
 
+/**
+ * Splits transcript errors into the recovery episode and history. `live` says
+ * whether the recovery still needs its card: a failed operation stops being live
+ * once the conversation moves past it — its latest error precedes the last turn,
+ * or it lies in older history (`olderHistory`: rows before the loaded window)
+ * while the loaded window already holds a later turn.
+ */
 export function partitionTranscriptErrors(
   messages: ChatMessages,
   recovery: RecoveryRecord | null | undefined,
-): { episode: ErrorMessage[]; boundary: number } {
+  olderHistory = false,
+): { episode: ErrorMessage[]; boundary: number; live: boolean } {
   let boundary = -1;
   messages.forEach((message, index) => {
     if (
@@ -265,12 +273,21 @@ export function partitionTranscriptErrors(
     )
       boundary = index;
   });
-  if (!recovery) return { episode: [], boundary };
-  const live = recovery.state !== "succeeded";
+  if (!recovery) return { episode: [], boundary, live: false };
   const linked = (message: ErrorMessage) =>
     recoveryOperationIdFromError(message) === recovery.operation_id ||
     recoveryRunIdFromError(message) === recovery.run_id ||
     recoveryRecordFromError(message)?.run_id === recovery.run_id;
+  const host = messages.reduce(
+    (last, message, index) =>
+      message.role === "error" && linked(message) ? index : last,
+    -1,
+  );
+  const live =
+    recovery.state === "waiting" ||
+    recovery.state === "attempting" ||
+    (recovery.state !== "succeeded" &&
+      (host >= 0 ? host > boundary : !olderHistory || boundary < 0));
   const errors = messages.flatMap((message, index) =>
     message.role === "error" &&
     recoveryRecordFromError(message)?.state !== "succeeded"
@@ -285,7 +302,7 @@ export function partitionTranscriptErrors(
         : linked(message),
     )
     .map(({ message }) => message);
-  return { episode, boundary };
+  return { episode, boundary, live };
 }
 
 function retryableErrors(

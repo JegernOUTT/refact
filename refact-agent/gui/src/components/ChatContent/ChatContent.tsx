@@ -258,9 +258,13 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     setSubmissionVersion((version) => version + 1);
   }, [userSubmissions]);
   const submissionKey = `${renderChatId}:${submissionVersion}`;
-  const { episode: episodeErrors, boundary: turnBoundary } = useMemo(
-    () => partitionTranscriptErrors(messages, recovery),
-    [messages, recovery],
+  const {
+    episode: episodeErrors,
+    boundary: turnBoundary,
+    live: recoveryLive,
+  } = useMemo(
+    () => partitionTranscriptErrors(messages, recovery, hasOlderHistory),
+    [messages, recovery, hasOlderHistory],
   );
   const isStreaming = useAppSelector((s) =>
     selectIsStreamingById(s, renderChatId),
@@ -516,8 +520,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
   const initialScrollIndex =
     chatListItems.length > 0 ? chatListItems.length - 1 : undefined;
 
-  const liveRecovery =
-    recovery && recovery.state !== "succeeded" ? recovery : null;
+  const liveRecovery = recoveryLive ? recovery : null;
   const statusHosts = useMemo(() => recoveryStatusHosts(messages), [messages]);
   const archivedEpisodeRecords = useMemo(
     () =>

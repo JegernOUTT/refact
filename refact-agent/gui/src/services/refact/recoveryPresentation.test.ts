@@ -261,24 +261,25 @@ describe("recovery diagnostics", () => {
     expect(partitionTranscriptErrors(messages, null)).toEqual({
       episode: [],
       boundary: 2,
+      live: false,
     });
     expect(
       partitionTranscriptErrors(messages, { ...recovery, run_id: "live" }),
-    ).toEqual({ episode: [old, tail], boundary: 2 });
+    ).toEqual({ episode: [old, tail], boundary: 2, live: true });
     expect(
       partitionTranscriptErrors(messages, {
         ...recovery,
         operation_id: "other",
         run_id: "live",
       }),
-    ).toEqual({ episode: [tail], boundary: 2 });
+    ).toEqual({ episode: [tail], boundary: 2, live: true });
     expect(
       partitionTranscriptErrors(messages, {
         ...recovery,
         run_id: "live",
         state: "succeeded",
       }),
-    ).toEqual({ episode: [old], boundary: 2 });
+    ).toEqual({ episode: [old], boundary: 2, live: false });
 
     const items = [
       { messageIndex: 1, errors: [old] },
@@ -401,7 +402,7 @@ describe("recovery diagnostics", () => {
     ];
     expect(
       partitionTranscriptErrors(messages, { ...recovery, state: "waiting" }),
-    ).toEqual({ episode: [linked], boundary: 1 });
+    ).toEqual({ episode: [linked], boundary: 1, live: true });
     expect(
       normalizeRecoveryErrorMetadata({
         role: "error",
@@ -409,5 +410,70 @@ describe("recovery diagnostics", () => {
         recovery_operation_id: "operation",
       } as ErrorMessage).extra,
     ).toEqual({ recovery_operation_id: "operation" });
+  });
+
+  it("stops presenting a failed recovery as live once a later turn has moved past it", () => {
+    const failed: ErrorMessage = {
+      role: "error",
+      content: timeout,
+      extra: { recovery_operation_id: "operation", recovery_run_id: "run" },
+    };
+    const later: ErrorMessage = { role: "error", content: transport };
+    const needsAction: RecoveryRecord = { ...recovery, state: "needs_action" };
+    const moved: ChatMessages = [
+      { role: "user", content: "Start" },
+      failed,
+      { role: "assistant", content: "Continued anyway" },
+      later,
+    ];
+    expect(partitionTranscriptErrors(moved, needsAction)).toEqual({
+      episode: [failed],
+      boundary: 2,
+      live: false,
+    });
+    expect(
+      retryableErrorIndex(
+        [
+          { messageIndex: 1, errors: [failed] },
+          { messageIndex: 3, errors: [later] },
+        ],
+        2,
+        [failed],
+      ),
+    ).toBe(3);
+    expect(partitionTranscriptErrors(moved.slice(0, 2), needsAction)).toEqual({
+      episode: [failed],
+      boundary: 0,
+      live: true,
+    });
+    expect(
+      partitionTranscriptErrors(moved, { ...needsAction, state: "attempting" })
+        .live,
+    ).toBe(true);
+
+    const loadedTail: ChatMessages = [
+      { role: "assistant", content: "Reading files" },
+      { role: "assistant", content: "Still reading" },
+    ];
+    expect(partitionTranscriptErrors(loadedTail, needsAction, true)).toEqual({
+      episode: [],
+      boundary: 1,
+      live: false,
+    });
+    expect(partitionTranscriptErrors(loadedTail, needsAction).live).toBe(true);
+    expect(
+      partitionTranscriptErrors(
+        [
+          {
+            role: "event",
+            content: "Background agent finished",
+            subkind: "system_notice",
+            source: "chat.agents",
+          },
+        ],
+        needsAction,
+        true,
+      ).live,
+    ).toBe(true);
   });
 });

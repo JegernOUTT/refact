@@ -4030,6 +4030,12 @@ async fn load_trajectory_candidate_with_delivery_view(
             }
         }
     }
+    if recovery
+        .as_ref()
+        .is_some_and(|record| super::recovery::superseded_by_later_turn(record, &messages))
+    {
+        recovery = None;
+    }
     Some(LoadedTrajectory {
         persistence,
         source_pin,
@@ -22346,6 +22352,48 @@ mod tests {
             assert_eq!(recovery.revision, 2);
             assert_eq!(recovery.terminal_reason.as_deref(), Some("interrupted"));
             assert!(recovery.next_retry_at_ms.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_releases_a_failed_recovery_the_conversation_moved_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gcx, _) = make_app_with_workspace(dir.path()).await;
+        for continued in [false, true] {
+            let chat_id = format!("recovery-superseded-{continued}");
+            let mut session = ChatSession::new(chat_id.clone());
+            session.created_at = "2024-01-01T00:00:00Z".to_string();
+            session.add_message(ChatMessage::new("user".into(), "hello".into()));
+            session.update_recovery(Some(
+                serde_json::from_value(json!({
+                    "operation_id": "operation", "run_id": "run", "revision": 1,
+                    "state": "needs_action", "policy": refact_core::recovery::RecoveryPolicy::default(),
+                    "policy_source": "global", "manual": false, "retries_used": 0,
+                    "latest_error": {"category": "Unknown", "title": "Unknown error",
+                        "explanation": "No known pattern", "suggested_action": "none",
+                        "is_retryable": false, "raw_error": "tool call left unanswered"},
+                    "next_retry_at_ms": null, "deadline_at_ms": 456,
+                    "terminal_reason": null, "attempts": []
+                }))
+                .unwrap(),
+            ));
+            if continued {
+                session.add_message(ChatMessage::new("assistant".into(), "kept working".into()));
+            }
+            save_trajectory_snapshot(gcx.clone(), trajectory_snapshot_from_session(&session))
+                .await
+                .unwrap();
+            let loaded = load_trajectory_for_chat(gcx.clone(), &chat_id)
+                .await
+                .unwrap();
+            let error = loaded.messages.iter().find(|m| m.role == "error").unwrap();
+            assert_eq!(error.extra["recovery_operation_id"], "operation");
+            assert_eq!(error.extra["recovery_record"]["state"], "needs_action");
+            assert_eq!(
+                loaded.recovery.is_none(),
+                continued,
+                "continued: {continued}"
+            );
         }
     }
 
