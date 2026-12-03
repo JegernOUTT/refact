@@ -278,12 +278,23 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     let published = app.gcx.published_chat_caps.load_full().ok_or(DraftError::Discovering)?;
     let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
     let modes = activate_fresh_chat_modes(&app.gcx, &folders).await
-        .ok_or(DraftError::Stale)?.map_err(DraftError::ModesUnreadable)?;
+        .ok_or(DraftError::Stale)?
+        .map_err(|error| {
+            if previous.as_ref().is_some_and(|receipt| {
+                receipt.effective_project_root != error.effective_project_root
+            }) {
+                DraftError::Stale
+            } else {
+                DraftError::ModesUnreadable(error.detail)
+            }
+        })?;
     if previous.as_ref().is_some_and(|receipt| {
         receipt.effective_project_root != modes.effective_project_root
     }) {
         return Err(DraftError::Stale);
     }
+    #[cfg(test)]
+    crate::http::routers::v1::client_state::refresh::before_scope_commit("issue-defaults").await;
     let defaults = published.project_defaults_for(modes.effective_project_root.as_deref()).await;
     let caps = &published.for_project(&defaults);
     let mut thread = previous.as_ref().map_or_else(|| ThreadParams {
@@ -328,7 +339,10 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
     }
     thread.resolve_pending_compression_cap(Some(effective_context_window(model.base.n_ctx, None)));
     let sampling = effective_sampling(caps, &thread, &model)?;
+    let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
     let effective = effective_fresh_chat_root(&app.gcx, &folders);
+    #[cfg(test)]
+    crate::http::routers::v1::client_state::refresh::before_scope_commit("issue").await;
     let receipt = super::trajectory_archive::with_trajectory_mutation_lock(async {
         if super::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id).await.is_some() {
             return Err(DraftError::Stale);
@@ -339,7 +353,11 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
         }
         // Hold the sessions read guard across issuance; guarded insertion retires under the write guard.
         let roots = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        if *roots != folders || effective != modes.effective_project_root {
+        if effective != modes.effective_project_root
+            || !publication.scope_is_current(
+                &app.gcx, effective.as_deref(), &folders, &roots,
+            )
+        {
             return Err(DraftError::Stale);
         }
         let authority = &app.gcx.provider_dispatch_authority;

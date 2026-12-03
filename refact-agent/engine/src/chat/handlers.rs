@@ -2382,11 +2382,16 @@ async fn admit_send(
     let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
     let draft_scope = send.draft_settings_token.as_ref().map(|_| {
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+        let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
         let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
             &app.gcx, &folders,
         );
-        (folders, effective)
+        (folders, effective, publication)
     });
+    #[cfg(test)]
+    if draft_scope.is_some() {
+        crate::http::routers::v1::client_state::refresh::before_scope_commit("admit").await;
+    }
     let mut session = session_arc.clone().lock_owned().await;
     if let Some(reason) = sealed {
         let payload = json!({"code":"chat_sealed", "error":reason.message()});
@@ -2440,9 +2445,11 @@ async fn admit_send(
     });
     if send.draft_settings_token.is_some() {
         if !draft.as_ref().zip(draft_roots.as_ref()).zip(draft_scope.as_ref())
-            .is_some_and(|((draft, roots), (folders, effective))| {
-            roots.as_slice() == folders
-                && *effective == draft.receipt.effective_project_root
+            .is_some_and(|((draft, roots), (folders, effective, publication))| {
+            *effective == draft.receipt.effective_project_root
+                && publication.scope_is_current(
+                    &app.gcx, effective.as_deref(), folders, roots,
+                )
                 && draft.request_id == request_id && draft.digest == digest
                 && super::draft_settings::ordinary_thread(&session.thread)
                 && super::draft_settings::confirmed_fields_equal(
@@ -2583,6 +2590,16 @@ async fn handle_versioned_settings_command(
         .await;
         #[cfg(test)]
         let _ = AFTER_VERSIONED_SETTINGS_STAGE.try_with(|hook| hook(&app.gcx));
+        let model_scope = require_pin.then(|| {
+            let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
+            let publication = crate::http::routers::v1::client_state::refresh::ScopePublications::capture(&app.gcx);
+            let effective = crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root(
+                &app.gcx, &folders,
+            );
+            (folders, effective, publication)
+        });
+        #[cfg(test)]
+        crate::http::routers::v1::client_state::refresh::before_scope_commit("set-params").await;
         let mut session = session_arc.clone().lock_owned().await;
         let busy = super::session_runtime::SessionOpenError::Busy;
         let live = sessions
@@ -2642,15 +2659,6 @@ async fn handle_versioned_settings_command(
             ));
         }
         let staged = match staged {
-            Ok(staged) if require_pin && !staged.caps_are_current(&app.gcx) => {
-                let reason = "model_configuration_changed";
-                let payload = instant_settings::conflict_payload(
-                    reason,
-                    session.settings_revision(),
-                    "mutation",
-                );
-                return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
-            }
             Ok(staged) if staged.base == session.settings_revision() => staged,
             Ok(_) if attempt < STAGE_ATTEMPTS => continue,
             Ok(_) => {
@@ -2683,6 +2691,27 @@ async fn handle_versioned_settings_command(
                 instant_settings::conflict_payload(reason, session.settings_revision(), "mutation");
             return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
         }
+        let provider_thread = session.thread.clone();
+        let mut prepared =
+            instant_settings::PreparedSettingsCommit::new(&session, &mutation, &staged);
+        let model_roots = model_scope.as_ref().map(|_| {
+            app.gcx.documents_state.workspace_folders.lock().unwrap()
+        });
+        if model_scope.as_ref().zip(model_roots.as_ref()).is_some_and(
+            |((folders, effective, publication), roots)| {
+                !staged.caps_are_current(&app.gcx, effective.as_deref())
+                    || !publication.scope_is_current(&app.gcx, effective.as_deref(), folders, roots)
+            },
+        ) {
+            drop(model_roots);
+            let reason = "model_configuration_changed";
+            let payload = instant_settings::conflict_payload(
+                reason,
+                session.settings_revision(),
+                "mutation",
+            );
+            return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+        }
         if let Err(error) = super::queue::apply_guarded_command_authority(&session, &request) {
             let payload = json!({"code":"authority_changed", "error":error});
             return Ok(reject(
@@ -2692,10 +2721,12 @@ async fn handle_versioned_settings_command(
                 "authority_changed",
             ));
         }
-        let provider_thread = session.thread.clone();
+        let outcome = prepared.commit(&mut session, &mutation);
+        drop(model_roots);
         let (status, payload, changed) =
-            match instant_settings::apply_versioned_locked(&mut session, &mutation, &staged) {
+            match outcome {
                 Ok(outcome) => {
+                    prepared.finish(&mut session, &mutation, &staged, &outcome);
                     let changed = matches!(
                         outcome.status,
                         MutationStatus::Applied {

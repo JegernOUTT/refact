@@ -690,6 +690,10 @@ fn published_custom_pricing(
 }
 
 impl PublishedChatCaps {
+    pub(crate) fn effective_project_root(&self) -> Option<&Path> {
+        self.project_defaults.root.as_deref()
+    }
+
     pub(crate) async fn project_defaults_for(
         &self,
         root: Option<&Path>,
@@ -1661,6 +1665,22 @@ pub mod tests {
             .expect("unscoped agent model checks must not wait for discovery")
             .unwrap();
         assert_eq!(model, "test/first");
+    }
+
+    #[tokio::test]
+    async fn x1b_empty_uncontended_legacy_caps_skip_discovery() {
+        let gcx = make_test_gcx().await;
+        configure_local_test_models(&gcx, "http://127.0.0.1:1/v1/chat/completions".into()).await;
+        publish_startup_local_chat_caps(&gcx).await;
+        let expected = gcx.published_chat_caps.load_full().unwrap();
+        assert!(gcx.caps_state.try_read().unwrap().caps.is_none());
+        let discovery = gcx.caps_state.read().await.reading_lock.clone();
+        let _discovery = discovery.lock().await;
+        let actual = tokio::time::timeout(
+            Duration::from_secs(2),
+            try_load_caps_quickly_if_not_present(gcx, 0),
+        ).await.expect("cold legacy read must not wait for discovery").unwrap();
+        assert!(Arc::ptr_eq(&expected.caps, &actual));
     }
 
     #[tokio::test]

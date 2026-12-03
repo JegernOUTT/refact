@@ -9,7 +9,9 @@ use tokio::sync::Notify;
 
 use super::{CapsMetadata, ModesMetadata, Section, SectionUpdate};
 use crate::caps::CodeAssistantCaps;
-use crate::global_context::{CAPS_BACKGROUND_RELOAD, CAPS_RELOAD_BACKOFF, GlobalContext};
+use crate::global_context::{
+    CAPS_BACKGROUND_RELOAD, CAPS_RELOAD_BACKOFF, GlobalContext, PublishedChatCaps,
+};
 use crate::yaml_configs::customization_types::ProjectRegistry;
 
 pub(crate) struct FreshChatModes {
@@ -28,7 +30,7 @@ pub(crate) struct MetadataRefresh {
     pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
     provider_files: RefreshSection,
     modes: RefreshSection,
-    fresh_chat_modes: RwLock<Option<CommittedModes>>,
+    fresh_chat_modes: RwLock<Option<Arc<CommittedModes>>>,
     fresh_modes_activation: tokio::sync::Mutex<()>,
     modes_publication: Mutex<()>,
     pub(crate) privacy_matches_changed: Notify,
@@ -40,9 +42,50 @@ pub(crate) struct MetadataRefresh {
     observed_provider_files: RefreshSection,
 }
 
+pub(crate) struct ScopePublications {
+    modes: Option<Arc<CommittedModes>>,
+    caps: Option<Arc<PublishedChatCaps>>,
+}
+
+impl ScopePublications {
+    pub(crate) fn capture(gcx: &GlobalContext) -> Self {
+        Self {
+            modes: gcx.client_state_refresh.fresh_chat_modes.read().clone(),
+            caps: gcx.published_chat_caps.load_full(),
+        }
+    }
+
+    pub(crate) fn scope_is_current(
+        &self,
+        gcx: &GlobalContext,
+        root: Option<&std::path::Path>,
+        probed_folders: &[PathBuf],
+        live_folders: &[PathBuf],
+    ) -> bool {
+        // This check orders the in-memory commit before later publications; it does not pin them.
+        let caps = gcx.published_chat_caps.load();
+        if caps.as_ref().is_some_and(|current| {
+            self.caps.as_ref().is_none_or(|prior| !Arc::ptr_eq(prior, current))
+                && current.effective_project_root() != root
+        }) {
+            return false;
+        }
+        let modes = gcx.client_state_refresh.fresh_chat_modes.read();
+        let newer_modes = modes.as_ref().filter(|current| {
+            self.modes.as_ref().is_none_or(|prior| !Arc::ptr_eq(prior, current))
+        });
+        if newer_modes.is_some_and(|current| current.effective_project_root.as_deref() != root) {
+            return false;
+        }
+        probed_folders == live_folders
+            || newer_modes.is_some_and(|current| current.folders == live_folders)
+    }
+}
+
 struct CommittedModes {
     generation: u64,
     effective_project_root: Option<PathBuf>,
+    folders: Vec<PathBuf>,
     modes: Result<Arc<FreshChatModes>, String>,
 }
 
@@ -405,37 +448,57 @@ pub(crate) async fn publish_startup_modes(gcx: &Arc<GlobalContext>) {
 #[cfg(test)]
 pub(crate) use publish_startup_modes as publish_current_modes_for_test;
 
+/// Changes after this probe are observed by the next operation or publication.
 pub(crate) fn effective_fresh_chat_root(gcx: &GlobalContext, folders: &[PathBuf]) -> Option<PathBuf> {
     crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, folders)
         .into_iter()
         .next()
 }
 
+pub(crate) struct FreshChatModesError {
+    pub(crate) effective_project_root: Option<PathBuf>,
+    pub(crate) detail: String,
+}
+
 pub(crate) async fn activate_fresh_chat_modes(
     gcx: &Arc<GlobalContext>,
     raw_folders: &[PathBuf],
-) -> Option<Result<Arc<FreshChatModes>, String>> {
+) -> Option<Result<Arc<FreshChatModes>, FreshChatModesError>> {
+    let tag = |root, modes: Result<_, _>| {
+        modes.map_err(|detail| FreshChatModesError { effective_project_root: root, detail })
+    };
     let refresh = &gcx.client_state_refresh;
     let root = effective_fresh_chat_root(gcx, raw_folders);
     if let Some(modes) = refresh.fresh_chat_modes_for_root(root.as_ref()) {
-        return Some(modes);
+        return Some(tag(root, modes));
     }
     let _activation = refresh.fresh_modes_activation.lock().await;
     let root = effective_fresh_chat_root(gcx, raw_folders);
     if let Some(modes) = refresh.fresh_chat_modes_for_root(root.as_ref()) {
-        return Some(modes);
+        return Some(tag(root, modes));
     }
     let generation = refresh.modes.current();
     let loaded = load_fresh_chat_modes(gcx, raw_folders).await;
     #[cfg(test)]
     let _ = AFTER_COLD_MODE_LOAD.try_with(|hook| hook(gcx));
     commit_modes(gcx, raw_folders, root.as_ref(), generation, loaded, true)
+        .map(|modes| tag(root, modes))
 }
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static MODE_LOAD_COUNT: std::cell::Cell<usize>;
     pub(crate) static AFTER_COLD_MODE_LOAD: Box<dyn Fn(&GlobalContext) + Send>;
+    pub(crate) static BEFORE_SCOPE_COMMIT: Box<
+        dyn Fn(&'static str) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+    >;
+}
+
+#[cfg(test)]
+pub(crate) async fn before_scope_commit(boundary: &'static str) {
+    if let Ok(future) = BEFORE_SCOPE_COMMIT.try_with(|hook| hook(boundary)) {
+        future.await;
+    }
 }
 
 async fn load_fresh_chat_modes(
@@ -506,11 +569,12 @@ fn commit_modes(
     let metadata = modes.as_ref().ok().map(|modes| {
         ModesMetadata::from_modes(modes.registry.modes.values())
     });
-    *refresh.fresh_chat_modes.write() = Some(CommittedModes {
+    *refresh.fresh_chat_modes.write() = Some(Arc::new(CommittedModes {
         generation,
         effective_project_root: root.cloned(),
+        folders: captured_folders.to_vec(),
         modes: modes.clone(),
-    });
+    }));
     match metadata {
         Some(metadata) => gcx.client_state.publish(SectionUpdate::Modes(metadata)),
         None => gcx.client_state.invalidate(Section::Modes),
@@ -535,6 +599,92 @@ pub(crate) mod tests {
     use crate::yaml_configs::customization_registry::{
         get_project_registry_for_root, invalidate_all_registry_caches,
     };
+
+    #[tokio::test]
+    async fn x1d_scope_accepts_same_root_modes_during_folder_aba() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let third = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(first.path()).unwrap();
+        let probed = vec![first.path().to_owned(), second.path().to_owned()];
+        let changed = vec![first.path().to_owned(), third.path().to_owned()];
+        let set_folders = |folders: &[PathBuf]| {
+            *gcx.documents_state.workspace_folders.lock().unwrap() = folders.to_vec();
+        };
+        set_folders(&probed);
+        publish_current_modes_for_test(&gcx).await;
+        let publication = ScopePublications::capture(&gcx);
+
+        set_folders(&changed);
+        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
+            "a raw folder change without a newer matching publication must be refused");
+        publish_current_modes_for_test(&gcx).await;
+        assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &changed),
+            "a newer same-root publication can confirm changed folders");
+        set_folders(&probed);
+        assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a newer same-root publication must not invalidate a restored folder list");
+    }
+
+    #[tokio::test]
+    async fn x1d_scope_refuses_different_root_publications_even_when_folders_match() {
+        use crate::global_context::tests::install_stamped_caps;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(first.path()).unwrap();
+        let probed = vec![first.path().to_owned(), second.path().to_owned()];
+        let set_folders = |folders: &[PathBuf]| {
+            *gcx.documents_state.workspace_folders.lock().unwrap() = folders.to_vec();
+        };
+        let caps = Arc::new(CodeAssistantCaps::default());
+        set_folders(&probed);
+        publish_current_modes_for_test(&gcx).await;
+        install_stamped_caps(&gcx, caps.clone(), 0).await;
+        let publication = ScopePublications::capture(&gcx);
+
+        let changed = &probed[1..];
+        set_folders(changed);
+        publish_current_modes_for_test(&gcx).await;
+        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, changed),
+            "matching publication folders cannot override a different modes root");
+        set_folders(&probed);
+        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a different modes root must override matching probe folders");
+
+        publish_current_modes_for_test(&gcx).await;
+        assert!(publication.scope_is_current(&gcx, Some(&root), &probed, &probed));
+        set_folders(changed);
+        install_stamped_caps(&gcx, caps, 0).await;
+        set_folders(&probed);
+        assert!(!publication.scope_is_current(&gcx, Some(&root), &probed, &probed),
+            "a different caps root must override matching probe and modes folders");
+    }
+
+    #[tokio::test]
+    async fn x1b_stale_activation_error_is_not_committed() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let refresh = &gcx.client_state_refresh;
+        let generation = refresh.modes.current();
+        refresh.modes_changed();
+        let result = commit_modes(&gcx, &[], None, generation, Err(std::io::Error::other("cold load")), true);
+        assert_eq!(result.unwrap().err().as_deref(), Some("cold load"));
+        assert!(refresh.fresh_chat_modes().is_none());
+    }
+
+    #[tokio::test]
+    async fn x1b_cached_error_is_visible_only_in_its_generation() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let refresh = &gcx.client_state_refresh;
+        let generation = refresh.modes.current();
+        commit_modes(&gcx, &[], None, generation, Err(std::io::Error::other("cold load")), true);
+        assert_eq!(refresh.fresh_chat_modes_for_root(None).unwrap().err().as_deref(), Some("cold load"));
+        refresh.modes_changed();
+        assert!(refresh.fresh_chat_modes().is_some());
+        assert!(refresh.fresh_chat_modes_for_root(None).is_none());
+    }
 
     #[tokio::test]
     async fn x1_r2_stale_background_modes_error_does_not_beat_cold_activation() {

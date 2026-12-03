@@ -269,6 +269,402 @@ async fn x1_set_params_uses_current_root_baseline_without_caps_republication() {
     assert!(Arc::ptr_eq(&published, &app.gcx.published_chat_caps.load_full().unwrap()));
 }
 
+async fn x1b_scope_fixture() -> (tempfile::TempDir, tempfile::TempDir, AppState) {
+    let (first, app) = fixture().await;
+    let second = tempfile::tempdir().unwrap();
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+        vec![first.path().to_owned(), second.path().to_owned()];
+    install_caps(&app, "test/first", 2048, 0.25, 0.75).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    (first, second, app)
+}
+
+fn x1b_publish_replacement_root_hook(
+    app: &AppState,
+    second: &std::path::Path,
+    boundary: &'static str,
+    caps_only: bool,
+) -> Box<dyn Fn(&'static str) -> futures::future::BoxFuture<'static, ()> + Send + Sync> {
+    use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+
+    let gcx = app.gcx.clone();
+    let second = second.to_owned();
+    Box::new(move |phase| {
+        let (gcx, second) = (gcx.clone(), second.clone());
+        Box::pin(async move {
+            if phase != boundary {
+                return;
+            }
+            let expected = dunce::canonicalize(&second).unwrap();
+            // A pending trajectory writer can recreate the first directory if we delete it.
+            let original = std::mem::replace(
+                &mut *gcx.documents_state.workspace_folders.lock().unwrap(),
+                vec![second],
+            );
+            if caps_only {
+                let caps = gcx.published_chat_caps.load_full().unwrap().caps.clone();
+                crate::global_context::tests::install_stamped_caps(&gcx, caps, 0).await;
+                let published = gcx.published_chat_caps.load_full().unwrap();
+                assert_eq!(published.effective_project_root(), Some(expected.as_path()));
+            } else {
+                publish_current_modes_for_test(&gcx).await;
+                gcx.client_state_refresh.fresh_chat_modes_for_root(Some(&expected))
+                    .expect("replacement modes must be committed")
+                    .expect("replacement modes must load successfully");
+            }
+            // The final check must reject the publication, not the raw folder list.
+            *gcx.documents_state.workspace_folders.lock().unwrap() = original;
+        })
+    })
+}
+
+#[tokio::test]
+async fn x1b_draft_admission_observes_published_replacement() {
+    x1b_draft_boundary("admit", false).await;
+}
+
+#[tokio::test]
+async fn x1b_draft_insertion_observes_published_replacement() {
+    x1b_draft_boundary("insert", false).await;
+}
+
+#[tokio::test]
+async fn x1b_draft_issuance_observes_published_replacement() {
+    x1b_draft_boundary("issue", false).await;
+}
+
+#[tokio::test]
+async fn x1c_draft_admission_observes_caps_only_replacement() {
+    x1b_draft_boundary("admit", true).await;
+}
+
+#[tokio::test]
+async fn x1c_draft_insertion_observes_caps_only_replacement() {
+    x1b_draft_boundary("insert", true).await;
+}
+
+#[tokio::test]
+async fn x1c_draft_issuance_observes_caps_only_replacement() {
+    x1b_draft_boundary("issue", true).await;
+}
+
+async fn x1b_draft_boundary(boundary: &'static str, caps_only: bool) {
+    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+
+    let (_first, second, app) = x1b_scope_fixture().await;
+    let id = Uuid::new_v4().to_string();
+    let hook = x1b_publish_replacement_root_hook(&app, second.path(), boundary, caps_only);
+    let (status, body) = if boundary == "issue" {
+        BEFORE_SCOPE_COMMIT.scope(hook, preview(&app, &id, json!({"mode":"ask"}))).await
+    } else {
+        let (status, receipt) = preview(&app, &id, json!({"mode":"ask"})).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        let (sessions, chat_id) = (app.chat.sessions.clone(), id.clone());
+        let hook = Box::new(move |phase: &'static str| -> futures::future::BoxFuture<'static, ()> {
+            let (sessions, chat_id) = (sessions.clone(), chat_id.clone());
+            let publish = hook(phase);
+            Box::pin(async move {
+                if phase == "admit" && boundary == "admit" {
+                    let session = sessions.committed_session(&chat_id).unwrap();
+                    // No processor can drain an erroneous enqueue before the assertions.
+                    session.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+                }
+                publish.await;
+            })
+        });
+        BEFORE_SCOPE_COMMIT.scope(hook, command(&app, &id, json!({
+            "type":"user_message", "client_request_id":"send", "content":"hello",
+            "draft_settings_token":receipt["draft_settings_token"],
+        }))).await
+    };
+    assert_eq!(status, StatusCode::CONFLICT, "{boundary}: {body}");
+    assert_eq!(body["code"], "draft_settings_stale");
+    if boundary != "admit" {
+        assert!(app.chat.sessions.committed_session(&id).is_none());
+    } else {
+        let session = app.chat.sessions.committed_session(&id).unwrap();
+        let session = session.lock().await;
+        assert!(session.messages.is_empty());
+        assert!(session.command_queue.is_empty());
+        assert!(!session.has_queued_settings_pin("send"));
+        assert!(session.settings.lock().unwrap().sends.receipt("send").is_none());
+    }
+}
+
+#[tokio::test]
+async fn x1c_issuance_uses_publication_at_final_probe() {
+    use crate::http::routers::v1::client_state::refresh::{
+        BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
+    };
+
+    let (first, _second, app) = x1b_scope_fixture().await;
+    let gcx = app.gcx.clone();
+    let first = first.path().to_owned();
+    let hook = Box::new(move |phase| {
+        let (gcx, first) = (gcx.clone(), first.clone());
+        let future: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            if phase == "issue-defaults" {
+                std::fs::remove_dir_all(&first).unwrap();
+                publish_current_modes_for_test(&gcx).await;
+                std::fs::create_dir(&first).unwrap();
+            }
+        });
+        future
+    });
+    let id = Uuid::new_v4().to_string();
+    let (status, body) = BEFORE_SCOPE_COMMIT
+        .scope(hook, preview(&app, &id, json!({"mode":"ask"})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn x1c_draft_refuses_modes_error_from_a_replacement_root() {
+    use crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test;
+
+    let (first, second, app) = x1b_scope_fixture().await;
+    let send_id = Uuid::new_v4().to_string();
+    let resolve_id = Uuid::new_v4().to_string();
+    let (status, send) = preview(&app, &send_id, json!({"mode":"ask"})).await;
+    assert_eq!(status, StatusCode::OK, "{send}");
+    let (status, resolve) = preview(&app, &resolve_id, json!({"mode":"ask"})).await;
+    assert_eq!(status, StatusCode::OK, "{resolve}");
+    std::fs::remove_dir_all(first.path()).unwrap();
+    let modes = second.path().join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    for index in 0..1025 {
+        std::fs::write(modes.join(format!("{index}.yaml")), "{}\n").unwrap();
+    }
+    publish_current_modes_for_test(&app.gcx).await;
+    let (status, opened) = command(&app, &send_id, json!({
+        "type":"user_message", "client_request_id":"send", "content":"hello",
+        "draft_settings_token":send["draft_settings_token"],
+    })).await;
+    let (resolved_status, resolved) = preview(&app, &resolve_id, json!({
+        "mode":"ask", "draft_settings_token":resolve["draft_settings_token"],
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{opened}");
+    assert_eq!(resolved_status, StatusCode::CONFLICT, "{resolved}");
+    assert_eq!((opened["code"].as_str(), resolved["code"].as_str()),
+               (Some("draft_settings_stale"), Some("draft_settings_stale")));
+}
+
+#[tokio::test]
+async fn x1c_same_root_caps_publication_keeps_admission_valid() {
+    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+
+    let (_first, _second, app) = x1b_scope_fixture().await;
+    let id = Uuid::new_v4().to_string();
+    let (status, receipt) = preview(&app, &id, json!({"mode":"ask"})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let gcx = app.gcx.clone();
+    let (status, body) = BEFORE_SCOPE_COMMIT.scope(
+        Box::new(move |phase| {
+            let gcx = gcx.clone();
+            Box::pin(async move {
+                if phase == "admit" {
+                    let caps = gcx.published_chat_caps.load_full().unwrap().caps.clone();
+                    crate::global_context::tests::install_stamped_caps(&gcx, caps, 0).await;
+                }
+            })
+        }),
+        command(&app, &id, json!({
+            "type":"user_message", "client_request_id":"send", "content":"hello",
+            "draft_settings_token":receipt["draft_settings_token"],
+        })),
+    ).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn x1b_set_params_refuses_published_effective_root_replacement() {
+    x1b_set_params_scope(false, false).await;
+}
+
+#[tokio::test]
+async fn x1b_set_params_accepts_raw_only_root_change() {
+    x1b_set_params_scope(true, false).await;
+}
+
+#[tokio::test]
+async fn x1c_set_params_refuses_caps_only_replacement() {
+    x1b_set_params_scope(false, true).await;
+}
+
+async fn x1b_set_params_scope(raw_only: bool, caps_only: bool) {
+    use crate::http::routers::v1::client_state::refresh::{
+        BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
+    };
+
+    let (first, second, app) = x1b_scope_fixture().await;
+    if raw_only {
+        std::fs::remove_dir_all(first.path()).unwrap();
+        publish_current_modes_for_test(&app.gcx).await;
+    }
+    let id = Uuid::new_v4().to_string();
+    let (status, opened) = command(&app, &id, json!({
+        "type":"open_chat", "client_request_id":"open", "seed":{"model":"test/first"},
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let hook = if raw_only {
+        let gcx = app.gcx.clone();
+        let second = second.path().to_owned();
+        let hook: Box<dyn Fn(&'static str) -> futures::future::BoxFuture<'static, ()> + Send + Sync> =
+            Box::new(move |phase| {
+                let (gcx, second) = (gcx.clone(), second.clone());
+                Box::pin(async move {
+                    if phase == "set-params" {
+                        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![second];
+                        publish_current_modes_for_test(&gcx).await;
+                    }
+                })
+            });
+        hook
+    } else {
+        x1b_publish_replacement_root_hook(&app, second.path(), "set-params", caps_only)
+    };
+    let (status, body) = BEFORE_SCOPE_COMMIT.scope(hook, command(&app, &id, json!({
+        "type":"set_params_versioned", "client_request_id":"switch",
+        "mutation":{"expected_revision":opened["settings_revision"],
+                    "mutation_id":Uuid::new_v4(), "patch":{"model":"test/second"}},
+    }))).await;
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    let session = session.lock().await;
+    if raw_only {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(session.thread.model, "test/second");
+    } else {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["reason"], "model_configuration_changed");
+        assert_eq!(session.thread.model, "test/first");
+    }
+}
+
+#[tokio::test]
+async fn x1d_set_params_accepts_same_root_modes_during_folder_aba() {
+    use crate::http::routers::v1::client_state::refresh::{
+        BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
+    };
+
+    let (first, _second, app) = x1b_scope_fixture().await;
+    let third = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let opened = x1d_open_for_model_switch(&app, &id).await;
+    let gcx = app.gcx.clone();
+    let changed = vec![first.path().to_owned(), third.path().to_owned()];
+    let (status, body) = BEFORE_SCOPE_COMMIT.scope(
+        Box::new(move |phase| {
+            let (gcx, changed) = (gcx.clone(), changed.clone());
+            Box::pin(async move {
+                assert_eq!(phase, "set-params");
+                let probed = std::mem::replace(
+                    &mut *gcx.documents_state.workspace_folders.lock().unwrap(), changed,
+                );
+                publish_current_modes_for_test(&gcx).await;
+                *gcx.documents_state.workspace_folders.lock().unwrap() = probed;
+            })
+        }),
+        command(&app, &id, x1d_model_switch(&opened["settings_revision"], "test/second")),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "applied");
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    assert_eq!(session.lock().await.thread.model, "test/second");
+}
+
+async fn x1d_open_for_model_switch(app: &AppState, id: &str) -> Value {
+    let (status, opened) = command(app, id, json!({
+        "type":"open_chat", "client_request_id":"open", "seed":{"model":"test/first"},
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    opened
+}
+
+fn x1d_model_switch(revision: &Value, model: &str) -> Value {
+    json!({
+        "type":"set_params_versioned", "client_request_id":Uuid::new_v4(),
+        "mutation":{"expected_revision":revision, "mutation_id":Uuid::new_v4(),
+                    "patch":{"model":model}},
+    })
+}
+
+fn x1d_unsanitized_history() -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::new("user".into(), "question".into()),
+        ChatMessage {
+            reasoning_content: Some("old model reasoning".into()),
+            ..ChatMessage::new("assistant".into(), "answer".into())
+        },
+    ]
+}
+
+#[tokio::test]
+async fn x1d_history_applied_model_switch_sanitizes_history() {
+    let (_first, _second, app) = x1b_scope_fixture().await;
+    let id = Uuid::new_v4().to_string();
+    let opened = x1d_open_for_model_switch(&app, &id).await;
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    let mut expected = x1d_unsanitized_history();
+    session.lock().await.messages = expected.clone();
+    expected[1].reasoning_content = None;
+
+    let (status, body) = command(&app, &id, x1d_model_switch(&opened["settings_revision"], "test/second")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "applied");
+    let session = session.lock().await;
+    assert_eq!(session.thread.model, "test/second");
+    assert_eq!(json!(session.messages), json!(expected), "applied switch must install sanitized history");
+}
+
+#[tokio::test]
+async fn x1d_history_replayed_model_switch_preserves_history() {
+    let (_first, _second, app) = x1b_scope_fixture().await;
+    let id = Uuid::new_v4().to_string();
+    let opened = x1d_open_for_model_switch(&app, &id).await;
+    let switch = x1d_model_switch(&opened["settings_revision"], "test/second");
+    let (status, switched) = command(&app, &id, switch.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched["status"], "applied");
+    let (status, switched_back) = command(&app, &id, x1d_model_switch(
+        &switched["settings"]["current_revision"], "test/first",
+    )).await;
+    assert_eq!(status, StatusCode::OK, "{switched_back}");
+    assert_eq!(switched_back["status"], "applied");
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    let history = x1d_unsanitized_history();
+    // Replaying now stages a switch again; a no-op replay would not stage sanitized messages.
+    session.lock().await.messages = history.clone();
+
+    let (status, body) = command(&app, &id, switch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "replayed");
+    let session = session.lock().await;
+    assert_eq!(session.thread.model, "test/first");
+    assert_eq!(json!(session.messages), json!(history), "replayed switch must not install staged history");
+}
+
+#[tokio::test]
+async fn x1d_history_refused_model_switch_preserves_history() {
+    use crate::http::routers::v1::client_state::refresh::BEFORE_SCOPE_COMMIT;
+
+    let (_first, second, app) = x1b_scope_fixture().await;
+    let id = Uuid::new_v4().to_string();
+    let opened = x1d_open_for_model_switch(&app, &id).await;
+    let session = app.chat.sessions.committed_session(&id).unwrap();
+    let history = x1d_unsanitized_history();
+    session.lock().await.messages = history.clone();
+
+    let (status, body) = BEFORE_SCOPE_COMMIT.scope(
+        x1b_publish_replacement_root_hook(&app, second.path(), "set-params", false),
+        command(&app, &id, x1d_model_switch(&opened["settings_revision"], "test/second")),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["reason"], "model_configuration_changed");
+    let session = session.lock().await;
+    assert_eq!(session.thread.model, "test/first");
+    assert_eq!(json!(session.messages), json!(history), "refused switch must not install staged history");
+}
+
 #[tokio::test]
 async fn x1_r4_draft_session_binds_the_validated_root_after_aba() {
     use crate::chat::session_runtime::DRAFT_OPEN_SCOPE_HOOK;

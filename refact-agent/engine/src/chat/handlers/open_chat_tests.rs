@@ -325,6 +325,58 @@ async fn create_chat_reports_async_conflict_without_overwriting_destination() {
 }
 
 #[tokio::test]
+async fn x1b_create_does_not_report_replaced_roots_error() {
+    x1b_create_observes_recovery_publication(true, false).await;
+}
+
+#[tokio::test]
+async fn x1b_create_does_not_report_error_after_same_root_recovery() {
+    x1b_create_observes_recovery_publication(false, false).await;
+}
+
+#[tokio::test]
+async fn x1c_create_observes_caps_only_replacement() {
+    x1b_create_observes_recovery_publication(true, true).await;
+}
+
+async fn x1b_create_observes_recovery_publication(replace_root: bool, caps_only: bool) {
+    use crate::http::routers::v1::client_state::refresh::{
+        BEFORE_SCOPE_COMMIT, publish_current_modes_for_test,
+    };
+    let (first, app) = app_with_workspace().await;
+    let second = tempfile::tempdir().unwrap();
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+        vec![first.path().to_owned(), second.path().to_owned()];
+    let model = seed_model(&app).await;
+    overfill_modes_dir(&first.path().join(".refact/modes"));
+    publish_current_modes_for_test(&app.gcx).await;
+    let gcx = app.gcx.clone();
+    let repaired_path = if replace_root {
+        first.path().to_owned()
+    } else {
+        first.path().join(".refact/modes")
+    };
+    let (status, body) = BEFORE_SCOPE_COMMIT.scope(
+        Box::new(move |phase| {
+            let (gcx, repaired_path) = (gcx.clone(), repaired_path.clone());
+            Box::pin(async move {
+                if phase == "create-error" && repaired_path.exists() {
+                    std::fs::remove_dir_all(repaired_path).unwrap();
+                    if caps_only {
+                        let caps = gcx.published_chat_caps.load_full().unwrap().caps.clone();
+                        crate::global_context::tests::install_stamped_caps(&gcx, caps, 0).await;
+                    } else {
+                        publish_current_modes_for_test(&gcx).await;
+                    }
+                }
+            })
+        }),
+        create(&app, json!({"client_request_id":"replacement","seed":{"model":model}})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn x1_r4_repaired_cold_modes_are_not_poisoned_by_stale_error() {
     use crate::http::routers::v1::client_state::refresh::AFTER_COLD_MODE_LOAD;
 

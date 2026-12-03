@@ -10,6 +10,7 @@ use refact_core::claude_backend::{ClaudeBackend, ClaudeTransportConfig};
 use serde_json::{json, Value};
 
 use crate::app_state::AppState;
+use crate::call_validation::ChatMessage;
 use crate::chat::stream_core::LlmStreamError;
 use crate::chat::types::{ChatEvent, ChatSession, SessionState, ThreadParams};
 use crate::chat::versioned_settings::{
@@ -1010,7 +1011,7 @@ pub(crate) struct StagedSettings {
 pub(crate) struct StagedModel {
     id: String,
     capabilities: Value,
-    raw_project_root: Option<std::path::PathBuf>,
+    effective_project_root: Option<std::path::PathBuf>,
     baseline: Option<refact_chat_api::GenerationBaseline>,
 }
 
@@ -1030,10 +1031,13 @@ pub(crate) enum StageError {
 }
 
 impl StagedSettings {
-    pub(crate) fn caps_are_current(&self, gcx: &crate::global_context::GlobalContext) -> bool {
+    pub(crate) fn caps_are_current(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        effective_root: Option<&std::path::Path>,
+    ) -> bool {
         self.model.as_ref().is_none_or(|model| {
-            let roots = gcx.documents_state.workspace_folders.lock().unwrap();
-            roots.first() == model.raw_project_root.as_ref()
+            effective_root == model.effective_project_root.as_deref()
                 && gcx.published_chat_caps.load().as_ref().is_some_and(|published| {
                     crate::chat::draft_settings::resolve_model(&published.caps, &model.id)
                         .is_some_and(|record| {
@@ -1104,7 +1108,6 @@ pub(crate) async fn stage_settings(
             .ok_or(StageError::Conflict("model_unavailable"))?;
         let folders = app.gcx.documents_state.workspace_folders.lock().unwrap().clone();
         let cache_dir = app.gcx.cache_dir.clone();
-        let raw_project_root = folders.first().cloned();
         let project_root = tokio::task::spawn_blocking(move || {
             crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &folders)
                 .into_iter()
@@ -1137,7 +1140,7 @@ pub(crate) async fn stage_settings(
         Some(StagedModel {
             id: resolved.base.id.clone(),
             capabilities: crate::chat::draft_settings::capabilities(&resolved),
-            raw_project_root,
+            effective_project_root: project_root,
             baseline,
         })
     } else {
@@ -1264,9 +1267,6 @@ fn finish_effects(
     }
     let model_changed = session.thread.model != before.old_model;
     let mode_changed = session.thread.mode != before.old_mode;
-    if model_changed {
-        crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut session.messages);
-    }
     if model_changed || mode_changed {
         session.release_turn_only_state();
     }
@@ -1362,26 +1362,70 @@ fn settings_event(outcome: &MutationOutcome) -> SendEvent {
     }
 }
 
+pub(super) struct PreparedSettingsCommit {
+    before: AppliedEffects,
+    thread: ThreadParams,
+    changed: bool,
+    messages: Option<Vec<ChatMessage>>,
+}
+
+impl PreparedSettingsCommit {
+    pub(super) fn new(
+        session: &ChatSession,
+        mutation: &SettingsMutation,
+        staged: &StagedSettings,
+    ) -> Self {
+        let before = begin_effects(session);
+        let mut thread = session.thread.clone();
+        let changed = staged.apply_thread(&mut thread, mutation.patch());
+        let messages = (changed && thread.model != before.old_model).then(|| {
+            let mut messages = session.messages.clone();
+            crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut messages);
+            messages
+        });
+        Self { before, thread, changed, messages }
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        session: &mut ChatSession,
+        mutation: &SettingsMutation,
+    ) -> Result<MutationOutcome, SettingsConflict> {
+        let state = session.settings.get_mut().unwrap();
+        let outcome = state.cas.apply_standalone_with(&mut session.thread, mutation, |thread, _| {
+            std::mem::swap(thread, &mut self.thread);
+            self.changed
+        })?;
+        if matches!(outcome.status, MutationStatus::Applied { changed: true }) {
+            if let Some(messages) = &mut self.messages {
+                std::mem::swap(&mut session.messages, messages);
+            }
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn finish(
+        self,
+        session: &mut ChatSession,
+        mutation: &SettingsMutation,
+        staged: &StagedSettings,
+        outcome: &MutationOutcome,
+    ) {
+        session.settings.get_mut().unwrap().observe_cas_application(&session.thread);
+        finish_effects(session, self.before, mutation.patch(), staged, outcome);
+        session.publish_send_event(settings_event(outcome));
+    }
+}
+
 pub(super) fn apply_versioned_locked(
     session: &mut ChatSession,
     mutation: &SettingsMutation,
     staged: &StagedSettings,
 ) -> Result<MutationOutcome, SettingsConflict> {
     session.settings_revision();
-    let before = begin_effects(session);
-    let outcome = {
-        let state = session.settings.get_mut().unwrap();
-        let outcome =
-            state
-                .cas
-                .apply_standalone_with(&mut session.thread, mutation, |thread, patch| {
-                    staged.apply_thread(thread, patch)
-                })?;
-        state.observe_cas_application(&session.thread);
-        outcome
-    };
-    finish_effects(session, before, mutation.patch(), staged, &outcome);
-    session.publish_send_event(settings_event(&outcome));
+    let mut prepared = PreparedSettingsCommit::new(session, mutation, staged);
+    let outcome = prepared.commit(session, mutation)?;
+    prepared.finish(session, mutation, staged, &outcome);
     Ok(outcome)
 }
 
