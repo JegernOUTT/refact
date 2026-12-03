@@ -211,6 +211,9 @@ async fn projection(
                 let roots = clearance.clear_roots(catalog.roots.all())?;
                 catalog.roots.by_id = roots.into_iter().map(|r| (r.id.clone(), r)).collect();
                 catalog.degraded.clear();
+                if catalog.board_index_pending {
+                    catalog.degraded.push("inventory incomplete".into());
+                }
                 Ok(())
             })?;
             check_disclosure(&app_owned, &caller_owned, &expected_disclosure)?;

@@ -468,7 +468,20 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
     start_board_changes(gcx);
 }
 
-type BoardEvents = tokio::sync::broadcast::Sender<std::path::PathBuf>;
+#[derive(Clone, Debug)]
+pub(crate) struct BoardEvent {
+    path: PathBuf,
+    removed: bool,
+}
+
+#[cfg(test)]
+impl From<PathBuf> for BoardEvent {
+    fn from(path: PathBuf) -> Self {
+        Self { path, removed: false }
+    }
+}
+
+type BoardEvents = tokio::sync::broadcast::Sender<BoardEvent>;
 
 fn board_events() -> &'static BoardEvents {
     static EVENTS: std::sync::OnceLock<BoardEvents> = std::sync::OnceLock::new();
@@ -476,19 +489,32 @@ fn board_events() -> &'static BoardEvents {
 }
 
 pub(crate) fn paths_changed(event: &notify::Event) {
-    if !matches!(
+    use notify::event::{ModifyKind, RenameMode};
+    use notify::EventKind;
+
+    let change = matches!(
         event.kind,
-        notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Remove(_)
-    ) {
-        return;
-    }
-    for path in &event.paths {
-        if path.file_name().is_some_and(|file| file == "board.yaml") {
-            let _ = board_events().send(path.clone());
-        } else if path.ends_with(".refact/tasks")
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    );
+    let ambiguous = matches!(event.kind, EventKind::Any | EventKind::Other);
+    for (position, path) in event.paths.iter().enumerate() {
+        let tasks_root = path.ends_with(".refact/tasks");
+        if !(change || (tasks_root && ambiguous)) {
+            continue;
+        }
+        if path.file_name().is_some_and(|file| file == "board.yaml")
+            || tasks_root
             || path.parent().is_some_and(|parent| parent.ends_with(".refact/tasks"))
         {
-            let _ = board_events().send(path.clone());
+            let removed = match event.kind {
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => true,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => position == 0,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Other)) => {
+                    tasks_root
+                }
+                _ => false,
+            };
+            let _ = board_events().send(BoardEvent { path: path.clone(), removed });
         } else if path.ends_with(".refact/organization.sqlite") {
             ORGANIZATION_CHANGED.bump();
         }
@@ -508,14 +534,14 @@ tokio::task_local! {
 #[cfg(test)]
 pub(crate) fn listen_for_board_changes(
     gcx: &Arc<GlobalContext>,
-    events: tokio::sync::broadcast::Receiver<PathBuf>,
+    events: tokio::sync::broadcast::Receiver<BoardEvent>,
 ) {
     watch_board_changes(gcx, events, false, Duration::from_secs(30));
 }
 
 fn watch_board_changes(
     gcx: &Arc<GlobalContext>,
-    mut events: tokio::sync::broadcast::Receiver<PathBuf>,
+    mut events: tokio::sync::broadcast::Receiver<BoardEvent>,
     mut startup: bool,
     global_interval: Duration,
 ) {
@@ -584,7 +610,7 @@ fn watch_board_changes(
             }
             let now = tokio::time::Instant::now();
             match received {
-                Some(Ok(path)) => {
+                Some(Ok(BoardEvent { path, removed })) => {
                     for tasks in &allowed {
                         if path == *tasks || path == tasks.join("index.json") {
                             scan.insert(tasks.clone());
@@ -594,8 +620,10 @@ fn watch_board_changes(
                     }
                     for root in &roots {
                         let tasks = root.join(".refact/tasks");
-                        if scan.contains(&tasks) {
+                        if path == tasks && removed {
                             gcx.work_boards.mark_for_reload(root, None);
+                        } else if path == tasks || path == tasks.join("index.json") {
+                            gcx.work_boards.mark_membership_for_reload(root);
                         } else if let Some(task) = task_for_board_event(&path, &tasks) {
                             gcx.work_boards.mark_for_reload(root, Some(&tasks.join(task)));
                         }

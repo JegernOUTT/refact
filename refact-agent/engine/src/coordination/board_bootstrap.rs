@@ -183,28 +183,35 @@ async fn task_ids(
     Ok(ids)
 }
 
-pub(super) async fn load(
+#[derive(Default)]
+pub(super) struct Scan {
+    pub ids: std::collections::BTreeSet<String>,
+    pub rows: Vec<(PathBuf, Option<Vec<WorkRow>>)>,
+}
+
+pub(super) async fn scan(
     root: &Path,
-) -> (
-    Vec<(PathBuf, Option<Vec<WorkRow>>)>,
-    Option<BootstrapFailure>,
-) {
-    match load_inner(root).await {
-        Ok(rows) => (rows, None),
+    skip: Option<&std::collections::BTreeSet<String>>,
+) -> (Option<Scan>, Option<BootstrapFailure>) {
+    match load_inner(root, skip).await {
+        Ok(scan) => (Some(scan), None),
         Err(failure) => {
             #[cfg(test)]
             let _ = BEFORE_FAILURE_RETURN.try_with(|hook| hook(&failure));
-            (vec![], Some(failure))
+            (None, Some(failure))
         }
     }
 }
 
-async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>, BootstrapFailure> {
+async fn load_inner(
+    root: &Path,
+    skip: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Scan, BootstrapFailure> {
     let settings = crate::file_activity::settings();
     let tasks = root.join(".refact/tasks");
     let tasks_source = StampedSource::capture(&tasks).await;
     match tokio::fs::symlink_metadata(&tasks).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Scan::default()),
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
         Ok(_) => return Err(tasks_source.failure(BoardIndexFailure::UnsafePath)),
         Err(_) => return Err(tasks_source.failure(BoardIndexFailure::Read)),
@@ -221,7 +228,7 @@ async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>,
         &mut remaining_bytes,
     )
     .await?;
-    let mut loaded = vec![];
+    let mut scan = Scan::default();
     let mut row_count = 0usize;
     let mut projection_bytes = 0usize;
     for id in ids {
@@ -233,6 +240,9 @@ async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>,
             Ok(_) => return Err(task_source.failure(BoardIndexFailure::UnsafePath)),
             Err(_) => return Err(task_source.failure(BoardIndexFailure::Read)),
         }
+        let key = super::board_index::task_key(&task_dir)
+            .ok_or_else(|| task_source.failure(BoardIndexFailure::UnsafePath))?
+            .into_owned();
         let task_dir = match tokio::fs::canonicalize(&task_dir).await {
             Ok(path) if dunce::simplified(&path).starts_with(root) => {
                 dunce::simplified(&path).to_path_buf()
@@ -241,10 +251,15 @@ async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>,
         };
         let board_path = task_dir.join("board.yaml");
         let board_source = StampedSource::capture(&board_path).await;
-        match tokio::fs::symlink_metadata(&board_path).await {
+        let metadata = match tokio::fs::symlink_metadata(&board_path).await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(board_source.failure(BoardIndexFailure::Read)),
-            Ok(_) => {}
+            Ok(metadata) => metadata,
+        };
+        let skipped = skip.is_some_and(|ids| ids.contains(&key)) && metadata.is_file();
+        scan.ids.insert(key);
+        if skipped {
+            continue;
         }
         let body = read_bounded(&board_path, root, remaining_bytes)
             .await
@@ -275,9 +290,9 @@ async fn load_inner(root: &Path) -> Result<Vec<(PathBuf, Option<Vec<WorkRow>>)>,
         if row_count > settings.max_work_history_rows {
             return Err(board_source.failure(BoardIndexFailure::RowLimit));
         }
-        loaded.push((task_dir, Some(rows)));
+        scan.rows.push((task_dir, Some(rows)));
     }
-    Ok(loaded)
+    Ok(scan)
 }
 
 #[cfg(test)]
@@ -334,7 +349,7 @@ mod tests {
         let mut bytes = 1024;
         assert!(task_ids(&tasks, root.path(), 10, &mut bytes).await.is_err());
         assert_eq!(
-            load(root.path()).await.1.unwrap().reason,
+            scan(root.path(), None).await.1.unwrap().reason,
             BoardIndexFailure::UnsafePath
         );
         assert_eq!(

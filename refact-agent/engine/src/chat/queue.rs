@@ -3610,8 +3610,8 @@ mod tests {
             let (sender, events) = tokio::sync::broadcast::channel(1);
             if lagged {
                 let contended = Arc::new(tokio::sync::Notify::new());
-                sender.send(dir.join("board.yaml")).unwrap();
-                sender.send(dir.join("unrelated")).unwrap();
+                sender.send(dir.join("board.yaml").into()).unwrap();
+                sender.send(dir.join("unrelated").into()).unwrap();
                 board_lock::BOARD_LOCK_CONTENDED.scope(contended.clone(), async {
                     listen_for_board_changes(&app.gcx, events);
                 }).await;

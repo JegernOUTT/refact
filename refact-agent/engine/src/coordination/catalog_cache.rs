@@ -68,6 +68,10 @@ fn publications() -> &'static Mutex<Publications> {
 pub fn invalidate_sources() {
     let mut state = publications().lock().unwrap_or_else(|e| e.into_inner());
     state.epoch = state.epoch.wrapping_add(1);
+    notify_source_change();
+}
+
+pub(super) fn notify_source_change() {
     crate::event_bus::work_topics::WORK_CHANGED.bump();
     crate::event_bus::work_topics::ORGANIZATION_CHANGED.bump();
 }
@@ -89,6 +93,7 @@ struct Entry {
     global_seq: u64,
     seq: u64,
     sources: (u64, u64, u64, refact_worktrees::service::RegistryRevision),
+    board_revision: (u64, u64),
     catalog: Arc<WorkCatalog>,
     bytes: usize,
 }
@@ -134,10 +139,11 @@ pub(super) fn save_visible(
     privacy: crate::privacy::classification_cache::PrivacyKey,
     catalog: Arc<WorkCatalog>,
 ) {
-    if crate::privacy::classification_cache::privacy_key(&app.gcx)
-        .ok()
-        .as_ref()
-        == Some(&privacy)
+    if !base.board_index_degraded
+        && crate::privacy::classification_cache::privacy_key(&app.gcx)
+            .ok()
+            .as_ref()
+            == Some(&privacy)
         && size(&catalog) <= crate::file_activity::settings().max_work_history_bytes
     {
         *app.work_views
@@ -185,6 +191,7 @@ pub(super) async fn neutral(
         crate::file_activity::observations_revision(),
         refact_worktrees::service::registry_revision(&app.gcx.cache_dir),
     );
+    let board_revision = app.work_boards.revision(&caller.source_root);
     let (epoch, global_seq, seq, mut dirty) = {
         let state = publications().lock().unwrap_or_else(|e| e.into_inner());
         let local = app
@@ -199,6 +206,7 @@ pub(super) async fn neutral(
             entry.epoch == state.epoch
                 && entry.session_epoch == session_epoch
                 && entry.sources == sources
+                && entry.board_revision == board_revision
                 && state
                     .sessions
                     .front()
@@ -245,7 +253,7 @@ pub(super) async fn neutral(
             dirty = None;
         }
     }
-    let catalog = match dirty {
+    let mut catalog = match dirty {
         Some(ref dirty) => {
             let mut catalog = (*entries[&key].catalog).clone();
             let tickets = app.work_scheduler.snapshot().tickets;
@@ -271,6 +279,14 @@ pub(super) async fn neutral(
                 .map_err(|_| WorkError::unavailable())?
         }
     };
+    let board_changed = app.work_boards.revision(&caller.source_root) != board_revision;
+    if board_changed {
+        catalog.board_index_pending = true;
+        if !catalog.board_index_degraded {
+            catalog.board_index_degraded = true;
+            catalog.degraded.push("board index changed during catalog read".into());
+        }
+    }
     let bytes = size(&catalog);
     let state = publications().lock().unwrap_or_else(|e| e.into_inner());
     let local = app
@@ -322,12 +338,18 @@ pub(super) async fn neutral(
                 global_seq,
                 seq,
                 sources,
+                board_revision,
                 catalog: catalog.clone(),
                 bytes,
             },
         );
     }
     Ok(catalog)
+}
+
+#[cfg(test)]
+pub(super) async fn has_cached_catalog(app: &AppState, caller: &WorkCaller) -> bool {
+    app.work_views.2 .0.lock().await.contains_key(caller.source_root.to_string_lossy().as_ref())
 }
 
 #[cfg(test)]

@@ -604,6 +604,75 @@ async fn board_model_disclosure_preserves_tracked_writer_updates() {
 
 #[serial(coordination_work_overview)]
 #[tokio::test]
+async fn catalog_does_not_memoize_inventory_with_a_reload_pending() {
+    use super::board_index::AFTER_BOOTSTRAP_LOAD;
+    use super::catalog_cache::neutral;
+
+    let (app, dir, caller) = fixture().await;
+    let task = dir.path().join(".refact/tasks/task-reload");
+    let path = task.join("board.yaml");
+    std::fs::create_dir_all(&task).unwrap();
+    let mut board = super::board_rows::tests::board();
+    board.cards[0].title = "Committed board".into();
+    std::fs::write(&path, serde_yaml::to_string(&board).unwrap()).unwrap();
+    assert_eq!(app.work_boards.rows(dir.path()).await.0.len(), 1);
+    board.cards[0].title = "Reloaded board".into();
+    std::fs::write(path, serde_yaml::to_string(&board).unwrap()).unwrap();
+    app.work_boards.mark_for_reload(dir.path(), Some(&task));
+    let index = app.work_boards.clone();
+    let root = dir.path().to_path_buf();
+    let partial = AFTER_BOOTSTRAP_LOAD
+        .scope(
+            Box::new(move || index.mark_for_reload(&root, Some(&task))),
+            neutral(&app, &caller),
+        )
+        .await
+        .unwrap();
+    assert!(partial.board_index_degraded);
+    assert!(partial.all_rows().iter().any(|row| {
+        row.title.as_deref() == Some("Committed board")
+            && row.metadata.freshness == Freshness::Stale
+    }));
+
+    assert!(!super::catalog_cache::has_cached_catalog(&app, &caller).await);
+    // No intervening marks: a cached partial would suppress the next reload.
+    let fresh = neutral(&app, &caller).await.unwrap();
+    assert!(!fresh.board_index_degraded);
+    assert!(fresh
+        .all_rows()
+        .iter()
+        .any(|row| row.title.as_deref() == Some("Reloaded board")));
+}
+
+#[serial(coordination_work_overview)]
+#[tokio::test]
+async fn k9_model_inventory_reports_pending_without_details() {
+    use super::board_index::AFTER_BOOTSTRAP_LOAD;
+
+    let (app, dir, caller) = fixture().await;
+    let task = dir.path().join(".refact/tasks/private-task-name");
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(
+        task.join("board.yaml"),
+        serde_yaml::to_string(&super::board_rows::tests::board()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app.work_boards.rows(dir.path()).await.0.len(), 1);
+    app.work_boards.mark_for_reload(dir.path(), Some(&task));
+    let index = app.work_boards.clone();
+    let root = dir.path().to_path_buf();
+    let result = AFTER_BOOTSTRAP_LOAD
+        .scope(
+            Box::new(move || index.mark_for_reload(&root, Some(&task))),
+            overview(&app, &caller, WorkOverviewRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.degraded, ["inventory incomplete"]);
+}
+
+#[serial(coordination_work_overview)]
+#[tokio::test]
 async fn inspection_keeps_operator_degradation_but_models_cannot_probe_hidden_source_failures() {
     let (app, dir, mut caller) = fixture().await;
     let task_dir = dir.path().join(".refact/tasks/task-corrupt");

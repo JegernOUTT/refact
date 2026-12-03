@@ -29,6 +29,8 @@ pub struct WorkCatalog {
     rows: BTreeMap<String, WorkRow>,
     pub(super) child_agents: HashMap<String, String>,
     pub degraded: Vec<String>,
+    pub(super) board_index_degraded: bool,
+    pub(super) board_index_pending: bool,
 }
 
 fn now_ms() -> u64 {
@@ -305,11 +307,13 @@ pub(super) async fn build_catalog_for_destination(
     }
     history_span.finish(PerfOutcome::Success, None, None, None, None);
     let sources_span = perf_diagnostics::span(PerfComponent::WorkCatalogSources, None, None);
-    let (board_rows, boards_unavailable) = app.work_boards.rows(&roots.source_workspace_root).await;
-    if boards_unavailable {
+    let board = app.work_boards.snapshot(&roots.source_workspace_root).await;
+    if board.health.unavailable {
         degraded.push("board index unavailable".into());
+    } else if board.health.degraded() {
+        degraded.push("board index reload pending".into());
     }
-    for mut row in board_rows {
+    for mut row in board.rows {
         if let Some(location) = roots.get(&row.root.id) {
             row.root = location.clone();
         } else {
@@ -431,7 +435,13 @@ pub(super) async fn build_catalog_for_destination(
     // Both adapters use the same admission source. A parked runner can still
     // have ExecutingTools as its raw session state; never call that running.
     for row in rows.values_mut() {
+        let stale_board =
+            row.kind == WorkKindTag::BoardAgent && row.metadata.freshness == Freshness::Stale;
         apply_ticket(row, &tickets);
+        if stale_board {
+            row.metadata.freshness = Freshness::Stale;
+            row.stale = true;
+        }
     }
 
     // Work this engine does not own is only as live as the engine that could be
@@ -459,6 +469,8 @@ pub(super) async fn build_catalog_for_destination(
             })
             .collect(),
         degraded,
+        board_index_degraded: board.health.degraded(),
+        board_index_pending: board.health.reload_pending(),
     })
 }
 

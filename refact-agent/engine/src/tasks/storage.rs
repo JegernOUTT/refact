@@ -2115,6 +2115,7 @@ async fn write_board_locked(
             task_dir.display()
         ));
     }
+    let inventory_root = gcx.work_boards.inventory_root_for_write(task_dir).await;
     let board_path = task_dir.join("board.yaml");
     let mut value = serde_yaml::to_value(board).map_err(|e| e.to_string())?;
     value
@@ -2138,7 +2139,9 @@ async fn write_board_locked(
     }
     #[cfg(test)]
     board_test_gate(&BOARD_AFTER_WRITE).await;
-    let inventory_generation = gcx.work_boards.write_generation(task_dir);
+    let inventory_receipt = inventory_root
+        .as_deref()
+        .and_then(|root| gcx.work_boards.write_receipt(root, task_dir));
     let verified = async {
         let stamp = board_stamp(&board_path).await?;
         let stamp = stamp.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
@@ -2157,12 +2160,16 @@ async fn write_board_locked(
             if !publication.publish(board) {
                 publication.cache.request_reconcile(task_dir);
             }
-            gcx.work_boards.publish_verified_write(task_dir, board, provenance, inventory_generation);
+            if let Some(root) = &inventory_root {
+                gcx.work_boards.publish_verified_write_at(
+                    root, task_dir, board, provenance, inventory_receipt,
+                );
+            }
         }
         Err(error) => {
             cached.replace(None, board);
-            if let Some(root) = crate::coordination::board_index::project_root(task_dir) {
-                gcx.work_boards.mark_for_reload(root, Some(task_dir));
+            if let Some(root) = inventory_root {
+                gcx.work_boards.invalidate_task(&root, task_dir);
             }
             publication.verification_failed(gcx, error);
         }
@@ -3281,6 +3288,7 @@ pub struct DiscoveredCard {
     pub title: Option<String>,
     pub column: Option<String>,
     pub agent_chat_id: Option<String>,
+    pub freshness: crate::coordination::types::Freshness,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3302,7 +3310,7 @@ pub async fn discover_project_cards(
 ) -> Result<(Vec<DiscoveredCard>, bool), String> {
     let project_dirs = get_project_dirs(gcx.clone()).await;
     let root = project_dirs.first().ok_or("No workspace folder found")?;
-    let (rows, unavailable) = gcx.work_boards.rows(root).await;
+    let (rows, degraded) = gcx.work_boards.rows(root).await;
     let mut cards = rows
         .into_iter()
         .filter_map(|row| {
@@ -3312,6 +3320,7 @@ pub async fn discover_project_cards(
                 title: row.title,
                 column: row.metadata.runtime_status,
                 agent_chat_id: row.chat_id,
+                freshness: row.metadata.freshness,
             })
         })
         .collect::<Vec<_>>();
@@ -3321,7 +3330,7 @@ pub async fn discover_project_cards(
             .then_with(|| a.card_id.cmp(&b.card_id))
     });
     cards.dedup_by(|a, b| a.task_id == b.task_id && a.card_id == b.card_id);
-    Ok((cards, unavailable))
+    Ok((cards, degraded))
 }
 
 /// Claim and role state for a single board. Metadata only; it grants nothing.
@@ -3374,7 +3383,7 @@ pub(crate) async fn discover_model_cards(
         .as_ref()
         .ok_or_else(WorkError::policy_unavailable)?;
     let before = crate::coordination::privacy_guard::policy_key(gcx, model)?;
-    let (rows, unavailable) = gcx.work_boards.rows(&caller.source_root).await;
+    let (rows, degraded) = gcx.work_boards.rows(&caller.source_root).await;
     let destination = crate::privacy::records::provider_destination(&model.id);
     let mut cards = Vec::new();
     for row in rows {
@@ -3395,6 +3404,7 @@ pub(crate) async fn discover_model_cards(
                 title: row.title,
                 column: row.metadata.runtime_status,
                 agent_chat_id: row.chat_id,
+                freshness: row.metadata.freshness,
             });
         }
     }
@@ -3407,7 +3417,7 @@ pub(crate) async fn discover_model_cards(
     if crate::coordination::privacy_guard::policy_key(gcx, model)? != before {
         return Err(WorkError::policy_unavailable());
     }
-    Ok((cards, unavailable))
+    Ok((cards, degraded))
 }
 
 pub(crate) async fn discover_model_authority(
@@ -4986,6 +4996,50 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("without the board lock"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k9_verified_source_loss_marks_an_aliased_inventory_task() {
+        let temp =
+            tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root = temp.path();
+        let dir = root.join("settings/tasks/task-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(root.join("settings"), root.join(".refact")).unwrap();
+        let gcx = setup_workspace(root).await;
+        let path = dir.join("board.yaml");
+        let board: TaskBoard = serde_yaml::from_str(
+            concat!(
+                "rev: 1\ncards:\n- id: card-a\n  title: Committed\n  column: todo\n",
+                "  created_at: '2026-01-01T00:00:00Z'\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(&path, serde_yaml::to_string(&board).unwrap()).unwrap();
+        assert_eq!(gcx.work_boards.rows(root).await.0.len(), 1);
+        let before = gcx.work_boards.revision(root);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let guard = board_lock::acquire_board(&dir).await.unwrap();
+        let provenance = BoardProvenance::default();
+        let write = BOARD_AFTER_WRITE.scope(
+            (entered.clone(), resume.clone()),
+            write_board_locked(&gcx, &guard, &dir, &board, &provenance),
+        );
+        let remove = async {
+            entered.notified().await;
+            std::fs::remove_file(&path).unwrap();
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(write, remove)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_ne!(gcx.work_boards.revision(root), before);
+        assert!(gcx.work_boards.rows(root).await.0.is_empty());
     }
 
     #[cfg(unix)]
