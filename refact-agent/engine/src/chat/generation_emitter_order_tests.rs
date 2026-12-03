@@ -381,6 +381,7 @@ async fn saturated_session_collector_keeps_an_in_order_prefix_after_transport_fa
         reasoning_type: None,
         supports_temperature: false,
         recovery_budget: None,
+        goal_run: None,
     };
     let error = match tokio::time::timeout(TIMEOUT, run_llm_stream(app, params, &mut collector))
         .await
@@ -506,7 +507,10 @@ async fn visible_text_length_stop_appends_at_most_two_continuations() {
         if index != 0 {
             let last = messages.last().unwrap();
             assert_eq!(last["role"], "user");
-            assert!(last["content"].as_str().unwrap().contains("Continue exactly where it stopped"));
+            assert!(last["content"]
+                .as_str()
+                .unwrap()
+                .contains("Continue exactly where it stopped"));
             assert!(messages.starts_with(requests[index - 1]["messages"].as_array().unwrap()));
         }
     }

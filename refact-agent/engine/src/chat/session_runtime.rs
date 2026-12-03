@@ -133,10 +133,7 @@ async fn migrate_legacy_frozen_prefix_on_open(
         }
     };
     if installed {
-        super::trajectories::maybe_save_trajectory_background(
-            app,
-            session_arc,
-        );
+        super::trajectories::maybe_save_trajectory_background(app, session_arc);
     }
 }
 
@@ -204,9 +201,18 @@ pub(crate) async fn board_execution(
         if reason.persistent() {
             let (meta, source) = {
                 let session = session_arc.lock().await;
-                (session.thread.task_meta.clone(), crate::coordination::scope::session_source_root(&session))
+                (
+                    session.thread.task_meta.clone(),
+                    crate::coordination::scope::session_source_root(&session),
+                )
             };
-            let board = meta.as_ref().and_then(|meta| app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id));
+            let board = meta.as_ref().and_then(|meta| {
+                app.gcx.task_card_states.execution_board(
+                    &app.gcx.config_dir,
+                    source.as_deref(),
+                    &meta.task_id,
+                )
+            });
             let owner = board.as_ref().and_then(|board| board.owner_chat_id.clone());
             let (expected, actual) = match reason {
                 crate::tasks::admission::ExecutionUnavailable::StaleBinding(
@@ -610,6 +616,9 @@ pub enum SessionOpenError {
     Busy,
     DraftStale,
     DraftModesUnreadable(String),
+    GoalRetained,
+    GoalCustodyConflict,
+    GoalCustodyUnavailable,
     SeedConflict {
         reason: &'static str,
         revision: refact_chat_api::versioned_settings::SettingsRevision,
@@ -624,13 +633,17 @@ pub(crate) const SESSION_OPEN_DRAIN_TIMEOUT: std::time::Duration =
 impl SessionOpenError {
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
-            Self::Closed | Self::Busy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Self::DraftStale | Self::DraftModesUnreadable(_) | Self::SeedConflict {
+            Self::Closed | Self::Busy | Self::GoalCustodyUnavailable => {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::DraftStale
+            | Self::DraftModesUnreadable(_)
+            | Self::GoalRetained
+            | Self::GoalCustodyConflict
+            | Self::SeedConflict {
                 ..
             } => axum::http::StatusCode::CONFLICT,
-            Self::Failed(_) => {
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Failed(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -648,6 +661,9 @@ impl std::fmt::Display for SessionOpenError {
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
             Self::DraftStale => f.write_str("draft settings are no longer valid"),
             Self::DraftModesUnreadable(reason) => f.write_str(reason),
+            Self::GoalRetained => f.write_str("this trajectory's goal was retained as project work; finish removing this copy and recover the goal from the project"),
+            Self::GoalCustodyConflict => f.write_str("this chat has a trajectory goal and controls separate durable work; reconcile custody before opening it"),
+            Self::GoalCustodyUnavailable => f.write_str("the project goal store is unavailable; restore access before opening the chat"),
             Self::SeedConflict { reason, .. } => f.write_str(reason),
             Self::Failed(_) => f.write_str(SESSION_OPEN_FAILED_TEXT),
         }
@@ -762,7 +778,13 @@ pub(super) async fn open_draft_send_session(
     draft: super::draft_settings::DraftAdmission,
 ) -> Result<OpenedSession, SessionOpenError> {
     let sessions = app.chat.sessions.clone();
-    Box::pin(get_or_create_session(app, &sessions, chat_id, SessionOpen::Draft(draft))).await
+    Box::pin(get_or_create_session(
+        app,
+        &sessions,
+        chat_id,
+        SessionOpen::Draft(draft),
+    ))
+    .await
 }
 
 async fn get_or_create_session(
@@ -808,7 +830,13 @@ pub(super) async fn create_fresh_ordinary_chat(
     app: &AppState,
     seed: Option<&super::versioned_settings::OrdinaryPatch>,
     title: Option<String>,
-) -> Result<(String, refact_chat_api::versioned_settings::SettingsRevision), FreshChatError> {
+) -> Result<
+    (
+        String,
+        refact_chat_api::versioned_settings::SettingsRevision,
+    ),
+    FreshChatError,
+> {
     use crate::http::routers::v1::client_state::refresh::FreshChatModes;
     use std::collections::hash_map::Entry;
 
@@ -905,7 +933,9 @@ pub(super) async fn create_fresh_ordinary_chat(
     };
     candidate.chat_id.clone_from(&chat_id);
     candidate.thread.id.clone_from(&chat_id);
-    candidate.work_project_root = modes.has_workspace.then(|| dunce::simplified(&modes.storage_root).to_path_buf());
+    candidate.work_project_root = modes
+        .has_workspace
+        .then(|| dunce::simplified(&modes.storage_root).to_path_buf());
     candidate.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
     candidate.task_monitor_changed = Some(app.gcx.task_monitor_changed.clone());
     candidate.increment_version();
@@ -952,9 +982,14 @@ pub(super) async fn create_fresh_ordinary_chat(
     let setup_id = chat_id.clone();
     tokio::spawn(async move {
         session.lock().await.signal_task_monitor();
-        let _ = app.runtime.tool_jobs.delivery_destinations.send(setup_id.clone());
+        let _ = app
+            .runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(setup_id.clone());
         schedule_idle_session(&app, setup_id, &session).await;
-        let status = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
+        let status =
+            super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
         let mut owner = session.lock().await;
         if !owner.closed && owner.messages.is_empty() && owner.settings_revision() == revision {
             owner.set_code_mode_status(status);
@@ -1070,6 +1105,23 @@ impl Drop for FinishOnDrop {
         };
         self.1 .2.detach(init);
     }
+}
+
+pub(super) async fn finish_lifecycle_on_drop<T: Send + 'static>(
+    sessions: SessionsMap,
+    commit: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    FinishOnDrop(
+        Some(Box::pin(async move {
+            let _ = reply.send(commit.await);
+        })),
+        sessions,
+    )
+    .await;
+    result
+        .await
+        .map_err(|_| "The chat lifecycle operation could not finish".into())
 }
 
 pub(crate) const RESTORE_SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1237,6 +1289,9 @@ async fn get_or_create_session_under_transition(
     transition: crate::tool_jobs::ScopeChangeGuard,
     request: SessionOpen<'_>,
 ) -> Result<OpenedSession, SessionOpenError> {
+    if reserved_for_delete(sessions, chat_id) {
+        return Err(SessionOpenError::Busy);
+    }
     let gcx = app.gcx.clone();
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
     let (expected, fresh_params, seed, draft) = match request {
@@ -1286,7 +1341,11 @@ async fn get_or_create_session_under_transition(
             return Err(changed());
         }
     }
-    let loaded = Box::pin(super::trajectories::load_trajectory_for_chat(gcx.clone(), chat_id)).await;
+    let loaded = Box::pin(super::trajectories::load_trajectory_for_chat(
+        gcx.clone(),
+        chat_id,
+    ))
+    .await;
     if (fresh_params.is_some() || draft.is_some())
         && (loaded.is_some()
             || Box::pin(super::trajectories::find_trajectory_or_buddy_path(
@@ -1296,7 +1355,11 @@ async fn get_or_create_session_under_transition(
             .await
             .is_some())
     {
-        return Err(if draft.is_some() { SessionOpenError::DraftStale } else { fresh_session_id_taken(chat_id) });
+        return Err(if draft.is_some() {
+            SessionOpenError::DraftStale
+        } else {
+            fresh_session_id_taken(chat_id)
+        });
     }
     if let Some(pin) = expected {
         let from_pin = loaded
@@ -1308,7 +1371,10 @@ async fn get_or_create_session_under_transition(
     }
     let (mut session, is_new, transition_repair_patch) = if let Some(mut loaded) = loaded {
         if loaded.transition_inactive {
-            return Err(SessionOpenError::failed(chat_id, "Transition destination is inactive"));
+            return Err(SessionOpenError::failed(
+                chat_id,
+                "Transition destination is inactive",
+            ));
         }
         info!(
             "Loaded trajectory for chat {} with {} messages",
@@ -1326,9 +1392,47 @@ async fn get_or_create_session_under_transition(
         let transition_repair_patch = transition_identity_repaired.then(|| loaded.repair_patch());
         let work_project_root =
             crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
+        if let Some(root) = &work_project_root {
+            let custody = super::goal_retention::retained_legacy_custody(root, chat_id, &loaded)
+                .await
+                .map_err(|error| SessionOpenError::failed(chat_id, error))?;
+            if custody.is_some_and(|record| {
+                record.origin_chat_id == chat_id
+                    && record.controller_chat_id.as_deref() != Some(chat_id)
+            }) {
+                return Err(SessionOpenError::GoalRetained);
+            }
+        }
+        let project_goal_custody = if super::draft_settings::ordinary_thread(&loaded.thread) {
+            if let Some(root) = &work_project_root {
+                super::goal_retention::controller_custody(root, chat_id)
+                    .await
+                    .map_err(|error| {
+                        warn!(%chat_id, %error, "could not check project goal custody");
+                        SessionOpenError::GoalCustodyUnavailable
+                    })?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if project_goal_custody.as_ref().is_some_and(|custody| {
+            !super::goal_retention::local_goal_links_custody(
+                &custody.key,
+                &loaded.messages,
+                loaded.goal.as_ref(),
+            )
+        }) {
+            return Err(SessionOpenError::GoalCustodyConflict);
+        }
         let persistence_binding = (loaded.source_path.clone(), loaded.source_pin);
         let persistence = loaded.persistence.take();
-        if let Some(draft) = persistence.as_ref().and_then(|metadata| metadata.interrupted_draft.as_ref()).and_then(super::trajectories::interrupted_draft_view) {
+        if let Some(draft) = persistence
+            .as_ref()
+            .and_then(|metadata| metadata.interrupted_draft.as_ref())
+            .and_then(super::trajectories::interrupted_draft_view)
+        {
             loaded.messages.push(draft);
         }
         let restored_planner_path =
@@ -1349,16 +1453,53 @@ async fn get_or_create_session_under_transition(
             session.trajectory_committed_version = persistence.version;
         }
         session.work_project_root = work_project_root;
+        if project_goal_custody.is_some()
+            && session.goal.as_ref().is_some_and(|goal| {
+                matches!(
+                    goal.status,
+                    refact_chat_api::GoalStatus::Active | refact_chat_api::GoalStatus::Verifying
+                )
+            })
+        {
+            // A reopened working copy has no live attempt; resuming claims a new one.
+            session.goal_set_status_reason(
+                refact_chat_api::GoalStatus::Paused,
+                "adopted_goal_interrupted",
+            );
+        }
+        session.project_goal_custody = project_goal_custody;
         session.restored_planner_path = restored_planner_path;
         session.restore_pending_deliveries(Vec::new());
         session.merge_dropped_deliveries(loaded.dropped_deliveries);
         for delivery in loaded.pending_deliveries {
             if !session.knows_delivery_id(&delivery.id) {
-                session.record_dropped_delivery(delivery.id, refact_core::chat_types::DeliveryStatus::Unknown);
+                session.record_dropped_delivery(
+                    delivery.id,
+                    refact_core::chat_types::DeliveryStatus::Unknown,
+                );
             }
         }
         session.runtime.recovery = loaded.recovery;
         session.set_goal_ledger(loaded.goal_ledger);
+        if session.project_goal_custody.is_none() {
+            if let Some(root) = session.work_project_root.clone() {
+                match super::goal_retention::handed_off_working_copy(
+                    &root,
+                    chat_id,
+                    &session.messages,
+                    session.goal.as_ref(),
+                )
+                .await
+                {
+                    Ok(Some(controller)) => session.release_working_copy(controller.as_deref()),
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(%chat_id, %error, "could not check whether the goal was handed off");
+                        return Err(SessionOpenError::GoalCustodyUnavailable);
+                    }
+                }
+            }
+        }
         session.pending_questions = loaded.pending_questions;
         session.native_decision_receipts =
             crate::buddy::decision_receipts::restored(loaded.native_decision_receipts);
@@ -1476,7 +1617,9 @@ async fn get_or_create_session_under_transition(
         let _ = DRAFT_OPEN_SCOPE_HOOK.try_with(|hook| hook(true));
         if !gcx.draft_settings.is_live(chat_id, &draft.receipt)
             || !super::draft_settings::ordinary_thread(&session.thread)
-            || crate::agents::seal::seal_reason(&app, chat_id).await.is_some()
+            || crate::agents::seal::seal_reason(&app, chat_id)
+                .await
+                .is_some()
         {
             return Err(SessionOpenError::DraftStale);
         }
@@ -1497,8 +1640,14 @@ async fn get_or_create_session_under_transition(
         // come from trusted mode configuration, never from a client patch.
         session.work_project_root = modes.effective_project_root.clone();
         session.thread = draft.receipt.thread.clone();
-        session.thread.auto_approve_editing_tools = config.thread_defaults.auto_approve_editing_tools.unwrap_or(false);
-        session.thread.auto_approve_dangerous_commands = config.thread_defaults.auto_approve_dangerous_commands.unwrap_or(false);
+        session.thread.auto_approve_editing_tools = config
+            .thread_defaults
+            .auto_approve_editing_tools
+            .unwrap_or(false);
+        session.thread.auto_approve_dangerous_commands = config
+            .thread_defaults
+            .auto_approve_dangerous_commands
+            .unwrap_or(false);
         session.settings.get_mut().unwrap().draft_admission = Some(draft);
         session.settings_revision();
     }
@@ -1509,7 +1658,8 @@ async fn get_or_create_session_under_transition(
         Box::pin(super::handlers::apply_open_seed(&app, &candidate, seed)).await?;
     }
     let thread = candidate.lock().await.thread.clone();
-    let code_mode = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
+    let code_mode =
+        super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
     candidate.lock().await.runtime.code_mode = code_mode;
     let draft_settings = &gcx.draft_settings;
     let workspace_folders = &gcx.documents_state.workspace_folders;
@@ -1568,7 +1718,11 @@ async fn get_or_create_session_under_transition(
                 .await
                 .is_some()
             {
-                return Err(if draft_open { SessionOpenError::DraftStale } else { SessionOpenError::Busy });
+                return Err(if draft_open {
+                    SessionOpenError::DraftStale
+                } else {
+                    SessionOpenError::Busy
+                });
             }
             insert.await
         })
@@ -1608,7 +1762,11 @@ async fn get_or_create_session_under_transition(
             restoring,
         );
         FinishOnDrop(Some(init), sessions.clone()).await;
-        let _ = app.runtime.tool_jobs.delivery_destinations.send(chat_id.to_owned());
+        let _ = app
+            .runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(chat_id.to_owned());
         schedule_idle_session(&app, chat_id.to_owned(), &session_arc).await;
     }
 
@@ -1842,7 +2000,13 @@ pub async fn restore_session_if_trajectory_exists(
         }
     }
 
-    if Box::pin(super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)).await.is_none() {
+    if Box::pin(super::trajectories::load_trajectory_for_chat(
+        app.gcx.clone(),
+        chat_id,
+    ))
+    .await
+    .is_none()
+    {
         return SessionRestore::NoTrajectory;
     }
 
@@ -1938,9 +2102,6 @@ async fn cleanup_idle_session(
     .await
 }
 
-/// Closes an idle chat now, as a delete needs: the idle cleanup without its inactivity timeout and
-/// with the caller's idle predicate, checked before the chat is closed and again before it is
-/// removed.
 pub(crate) async fn close_idle_session_now(
     app: AppState,
     sessions: &SessionsMap,
@@ -1949,6 +2110,49 @@ pub(crate) async fn close_idle_session_now(
     idle: fn(&ChatSession) -> bool,
 ) -> bool {
     close_session_when(app, sessions, chat_id, session_arc, idle).await
+}
+
+pub(super) async fn prepare_keep_work_removal(
+    app: &AppState,
+    chat_id: &str,
+) -> Result<crate::tool_jobs::ScopeChangeGuard, String> {
+    const LIVE_BUSY: &str = "The chat is busy or has unsaved changes; stop the run and wait for its save before removing it";
+    let sessions = &app.chat.sessions;
+    let live = sessions.read().await.get(chat_id).cloned();
+    if let Some(live) = live {
+        if live.lock().await.trajectory_dirty {
+            return Err(LIVE_BUSY.into());
+        }
+    }
+    let key = app.runtime.tool_jobs.chat_scope_key(chat_id);
+    let transition = tokio::time::timeout(
+        SESSION_OPEN_DRAIN_TIMEOUT,
+        app.runtime.tool_jobs.scopes.begin_scope_change(&[key]),
+    )
+    .await
+    .map_err(|_| "A chat lifecycle change is in progress; retry removal")?
+    .map_err(|_| "Could not acquire the chat lifecycle guard; retry removal")?;
+    Ok(transition)
+}
+
+pub(super) async fn close_for_keep_work_removal(
+    app: &AppState,
+    chat_id: &str,
+) -> Result<(), String> {
+    let sessions = &app.chat.sessions;
+    let live = sessions.read().await.get(chat_id).cloned();
+    if let Some(live) = live {
+        if !remove_session_if_safe(sessions, chat_id, live, |session| {
+            session.project_goal_custody.is_none()
+                && session.is_idle_to_close()
+                && session.turn_depth == 0
+        })
+        .await
+        {
+            return Err("The chat is busy or has unsaved changes; stop the run and wait for its save before removing it".into());
+        }
+    }
+    Ok(())
 }
 
 async fn close_session_when(
@@ -2122,15 +2326,25 @@ fn close_session_if(session: &mut ChatSession, idle: fn(&ChatSession) -> bool) -
 pub fn start_session_cleanup_task(app: AppState) {
     super::tool_job_delivery::ensure_bridge(&app);
     tokio::spawn(async move {
-        let sessions: Vec<_> = app.chat.sessions.read().await.iter()
-            .map(|(id, session)| (id.clone(), session.clone())).collect();
+        let sessions: Vec<_> = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
         for (chat_id, session) in sessions {
             schedule_idle_session(&app, chat_id, &session).await;
         }
     });
 }
 
-async fn schedule_idle_session(app: &AppState, chat_id: String, session: &Arc<AMutex<ChatSession>>) {
+async fn schedule_idle_session(
+    app: &AppState,
+    chat_id: String,
+    session: &Arc<AMutex<ChatSession>>,
+) {
     let changes = {
         let mut session = session.lock().await;
         if session.idle_cleanup_scheduled {
@@ -2146,15 +2360,23 @@ async fn schedule_idle_session(app: &AppState, chat_id: String, session: &Arc<AM
             let changed = changes.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let Some(live) = session.upgrade() else { return; };
+            let Some(live) = session.upgrade() else {
+                return;
+            };
             let deadline = {
                 let live = live.lock().await;
-                if live.closed { return; }
+                if live.closed {
+                    return;
+                }
                 if live.is_pending_wake_up() {
-                    let until = live.wake_up_at.as_ref().and_then(|at| (*at - chrono::Utc::now()).to_std().ok());
+                    let until = live
+                        .wake_up_at
+                        .as_ref()
+                        .and_then(|at| (*at - chrono::Utc::now()).to_std().ok());
                     until.map(|duration| tokio::time::Instant::now() + duration)
                 } else {
-                    live.is_idle_to_close().then(|| (live.last_activity + session_idle_timeout()).into())
+                    live.is_idle_to_close()
+                        .then(|| (live.last_activity + session_idle_timeout()).into())
                 }
             };
             drop(live);
@@ -2169,7 +2391,9 @@ async fn schedule_idle_session(app: &AppState, chat_id: String, session: &Arc<AM
                 _ = &mut changed => continue,
                 _ = due => {},
             }
-            let Some(live) = session.upgrade() else { return; };
+            let Some(live) = session.upgrade() else {
+                return;
+            };
             if !live.lock().await.is_idle_for_cleanup() {
                 continue;
             }
@@ -2379,12 +2603,20 @@ mod tests {
     async fn test_app_with_workspace(
         workspace: &std::path::Path,
     ) -> (crate::app_state::AppState, tempfile::TempDir) {
+        test_app_with_workspace_auth(workspace, None).await
+    }
+
+    async fn test_app_with_workspace_auth(
+        workspace: &std::path::Path,
+        token: Option<&str>,
+    ) -> (crate::app_state::AppState, tempfile::TempDir) {
         let config_dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             workspace.join("cache"),
             config_dir.path().to_path_buf(),
         )
         .await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = token.map(str::to_owned);
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.to_path_buf()];
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         (app, config_dir)
@@ -2699,9 +2931,21 @@ mod tests {
             .await
             .insert(chat_id.to_string(), session_arc.clone());
 
-        let (writer, path) = super::super::trajectories::hold_live_writer_for_test(&app, chat_id).await;
-        assert!(!cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc.clone()).await);
-        let reattached = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id).await.unwrap();
+        let (writer, path) =
+            super::super::trajectories::hold_live_writer_for_test(&app, chat_id).await;
+        assert!(
+            !cleanup_idle_session(
+                app.clone(),
+                &app.chat.sessions,
+                chat_id,
+                session_arc.clone()
+            )
+            .await
+        );
+        let reattached =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
         assert!(Arc::ptr_eq(&session_arc, &reattached));
         assert!(!path.exists());
         drop(reattached);
@@ -2724,7 +2968,6 @@ mod tests {
                 .is_some()
         );
     }
-
 
     #[tokio::test]
     async fn cleanup_save_failure_keeps_session_mapped_and_open() {
@@ -2863,6 +3106,2498 @@ mod tests {
         session_arc.lock().await.increment_version();
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         assert!(app.chat.sessions.read().await.get(&chat_id).is_none());
+    }
+
+    async fn retain_predecessor_goal(
+        app: &AppState,
+    ) -> (std::path::PathBuf, refact_work_core::WorkKey) {
+        use super::super::goal_retention;
+
+        let mut origin = ChatSession::new("predecessor".into());
+        origin.add_message(ChatMessage::new(
+            "user".into(),
+            "private predecessor prompt".into(),
+        ));
+        origin.install_goal("agent", "Finish the migration", true, GoalBudget::default());
+        store_and_forget(app, origin).await;
+        let saved =
+            super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), "predecessor")
+                .await
+                .unwrap();
+        let (root, key, state) = goal_retention::prepare(app, saved).await.unwrap().unwrap();
+        goal_retention::retain(&root, &key, "predecessor", state, ())
+            .await
+            .unwrap();
+        (root, key)
+    }
+
+    async fn commit_receiver_custody(app: &AppState, receiver: &str) -> refact_work_core::WorkKey {
+        use super::super::goal_retention;
+
+        let (root, key) = retain_predecessor_goal(app).await;
+        let (store, access) = goal_retention::open_store(&root).await.unwrap();
+        let revision = store
+            .get_goal_work(&access, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        let destination = goal_retention::GoalDestination::test(&app.gcx, "trusted/model");
+        goal_retention::adopt(
+            &store,
+            &access,
+            &key,
+            revision,
+            receiver,
+            100,
+            &destination,
+            (),
+        )
+        .await
+        .unwrap();
+        store.close().await.unwrap();
+        key
+    }
+
+    #[tokio::test]
+    async fn transfer_moves_work_to_one_receiver_and_releases_the_former_controller() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
+        ).await;
+        let (store_root, key) = retain_predecessor_goal(&app).await;
+        let mut receivers = Vec::new();
+        for id in ["first-receiver", "second-receiver", "third-receiver"] {
+            let mut saved = ChatSession::new(id.into());
+            saved.thread.model = model.into();
+            saved.add_message(ChatMessage::new("user".into(), format!("{id} transcript")));
+            store_and_forget(&app, saved).await;
+            let receiver = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+                .await
+                .unwrap();
+            trajectories::wait_live_writer_for_test(&app, &receiver).await;
+            receivers.push(receiver);
+        }
+        let revision_of = || {
+            let (store_root, key) = (store_root.clone(), key.clone());
+            async move {
+                let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+                let work = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+                store.close().await.unwrap();
+                work
+            }
+        };
+        let original = revision_of().await.revision;
+        goal_retention::adopt_for_saved_receiver(&app, &receivers[0], &store_root, None, &key, original)
+            .await
+            .unwrap();
+        let adopted = revision_of().await.revision;
+        {
+            let mut former = receivers[0].lock().await;
+            assert!(former.goal.is_none(), "adoption alone installs no working copy");
+            former.install_goal("agent", "working copy of the adopted goal", true, GoalBudget::default());
+        }
+
+        let receipt = goal_retention::transfer_to_saved_receiver(
+            &app, &receivers[1], &store_root, None, &key, adopted, "first-receiver",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(receipt, goal_retention::AdoptionReceipt::Adopted { .. }));
+        let moved = revision_of().await;
+        assert_eq!(moved.controller_chat_id.as_deref(), Some("second-receiver"));
+        assert_eq!(moved.revision.custody, adopted.custody + 1);
+        {
+            let receiver = receivers[1].lock().await;
+            let custody = receiver.project_goal_custody.as_ref().expect("the receiver holds custody");
+            assert_eq!(custody.controller_chat_id.as_deref(), Some("second-receiver"));
+            assert_eq!(custody.revision, moved.revision);
+            assert!(receiver.project_goal_run.is_none(), "nothing runs until the receiver resumes it");
+        }
+        assert_eq!(
+            moved.state["goal"]["status"], "paused",
+            "the work waits paused for its new controller"
+        );
+
+        let late = goal_retention::transfer_to_saved_receiver(
+            &app, &receivers[2], &store_root, None, &key, adopted, "first-receiver",
+        )
+        .await;
+        assert!(late.is_err(), "a second transfer from the same revision loses");
+        assert_eq!(revision_of().await.controller_chat_id.as_deref(), Some("second-receiver"));
+
+        let mut former = receivers[0].lock().await;
+        assert!(former.project_goal_custody.is_none(), "the transfer released the former controller");
+        let goal = former.goal.as_ref().unwrap();
+        assert!(!goal.active);
+        assert_eq!(goal.status, refact_chat_api::GoalStatus::Transferred);
+        assert_eq!(goal.transferred_to.as_deref(), Some("second-receiver"));
+        assert!(!former.release_transferred_work(&key, "second-receiver"), "released once");
+    }
+
+    /// Retained work that "current-controller" adopted, in a project whose caps trust the model
+    /// the test chats use. The two folders must outlive the test.
+    async fn work_directed_by_current_controller(
+    ) -> (tempfile::TempDir, tempfile::TempDir, AppState, std::path::PathBuf, refact_work_core::WorkKey)
+    {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, config) = test_app_with_workspace(&root).await;
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
+        ).await;
+        let (store_root, key) = retain_predecessor_goal(&app).await;
+        let mut saved = ChatSession::new("current-controller".into());
+        saved.thread.model = model.into();
+        saved.add_message(ChatMessage::new("user".into(), "controller transcript".into()));
+        store_and_forget(&app, saved).await;
+        let controller =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "current-controller")
+                .await
+                .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &controller).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let revision = store.get_goal_work(&access, &key).await.unwrap().unwrap().revision;
+        store.close().await.unwrap();
+        goal_retention::adopt_for_saved_receiver(&app, &controller, &store_root, None, &key, revision)
+            .await
+            .unwrap();
+        (workspace, config, app, store_root, key)
+    }
+
+    /// A former controller holding the working copy of `key` that resuming it as attempt 1
+    /// installed.
+    async fn former_controller_with_working_copy(
+        store_root: &std::path::Path,
+        key: &refact_work_core::WorkKey,
+    ) -> ChatSession {
+        let mut former = ChatSession::new("former-controller".into());
+        former.thread.model = "trusted/model".into();
+        former.add_message(ChatMessage::new("user".into(), "former transcript".into()));
+        super::super::goal_retention::install_working_copy_for_test(&mut former, store_root, key, 1)
+            .await;
+        former
+    }
+
+    #[tokio::test]
+    async fn a_reopened_former_controller_does_not_pursue_work_handed_to_another_chat() {
+        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        // The former controller's last save still holds its active working copy: the transfer
+        // committed before its release was saved.
+        let former = former_controller_with_working_copy(&store_root, &key).await;
+        assert!(former.goal.as_ref().is_some_and(|goal| goal.active));
+        store_and_forget(&app, former).await;
+
+        let reopened =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
+                .await
+                .unwrap();
+        let reopened = reopened.lock().await;
+        assert!(reopened.project_goal_custody.is_none());
+        let goal = reopened.goal.as_ref().unwrap();
+        assert!(!goal.active, "the stale working copy is not pursued again");
+        assert_eq!(goal.status, refact_chat_api::GoalStatus::Transferred);
+        assert_eq!(goal.transferred_to.as_deref(), Some("current-controller"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_goal_set_after_handing_work_over_survives_reopen() {
+        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let mut former = former_controller_with_working_copy(&store_root, &key).await;
+        former.release_working_copy(Some("current-controller"));
+        former.install_goal("agent", "fresh work of this chat", true, GoalBudget::default());
+        store_and_forget(&app, former).await;
+
+        let reopened =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
+                .await
+                .unwrap();
+        let reopened = reopened.lock().await;
+        let goal = reopened.goal.as_ref().unwrap();
+        assert!(goal.active, "a goal set after the handover is this chat's own work");
+        assert_eq!(goal.status, refact_chat_api::GoalStatus::Active);
+        assert_eq!(goal.transferred_to, None);
+        assert!(
+            super::super::goal_retention::session_work_id(&reopened)
+                .is_some_and(|work| work.starts_with("goal:former-controller:")),
+            "the chat directs its fresh goal"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_former_controller_whose_copy_cannot_be_linked_is_not_left_active() {
+        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let mut former = former_controller_with_working_copy(&store_root, &key).await;
+        // The transcript keeps the resume but lost the goal's controls, so it cannot tell whether
+        // the saved goal is the copy of the handed-on work.
+        let first = former.messages.first().cloned().unwrap();
+        let resume = former.messages.last().cloned().unwrap();
+        former.messages = vec![first, resume];
+        assert!(former.goal.as_ref().is_some_and(|goal| goal.active));
+        store_and_forget(&app, former).await;
+
+        let reopened =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "former-controller")
+                .await
+                .unwrap();
+        let reopened = reopened.lock().await;
+        let goal = reopened.goal.as_ref().expect("the saved goal is restored");
+        assert!(!goal.active, "a copy that cannot be told apart from the work's is not pursued again");
+        assert_eq!(goal.transferred_to.as_deref(), Some("current-controller"));
+    }
+
+    #[tokio::test]
+    async fn a_transfer_racing_a_live_attempt_leaves_it_interrupted_for_the_receiver() {
+        use super::super::{goal_retention, trajectories};
+
+        let (_workspace, _config, app, store_root, key) = work_directed_by_current_controller().await;
+        let former = app.chat.sessions.read().await.get("current-controller").cloned().unwrap();
+        goal_retention::resume_saved_receiver_goal(&app, &former, &store_root, None)
+            .await
+            .unwrap();
+        assert!(former.lock().await.project_goal_run.is_some(), "attempt 1 is live");
+        // A turn of attempt 1 is in flight, holding its execution proof.
+        {
+            let mut session = former.lock().await;
+            let authority = session.project_goal_run.as_ref().unwrap().authority();
+            let proof =
+                crate::chat::goal_execution::GoalExecution::capture(authority, &former, &session)
+                    .unwrap();
+            assert!(proof.authority.validate().await.is_ok());
+            session.project_goal_execution = Some(Arc::new(proof));
+        }
+        let mut saved = ChatSession::new("next-controller".into());
+        saved.thread.model = "trusted/model".into();
+        saved.add_message(ChatMessage::new("user".into(), "next transcript".into()));
+        store_and_forget(&app, saved).await;
+        let next =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, "next-controller")
+                .await
+                .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &next).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let revision = store.get_goal_work(&access, &key).await.unwrap().unwrap().revision;
+        store.close().await.unwrap();
+
+        // chats.goal_control refuses a transfer while the attempt is live; a resume racing that
+        // check still reaches the store's transfer.
+        goal_retention::transfer_to_saved_receiver(
+            &app, &next, &store_root, None, &key, revision, "current-controller",
+        )
+        .await
+        .unwrap();
+        assert!(former.lock().await.project_goal_run.is_none(), "the former controller let the attempt go");
+        let proof = former.lock().await.project_goal_execution.clone();
+        let proof = proof.expect("the turn in flight keeps its proof, so nested turns stay fenced");
+        assert!(proof.authority.validate().await.is_err(), "the kept proof no longer validates");
+
+        let resumed = goal_retention::resume_saved_receiver_goal(&app, &next, &store_root, None)
+            .await
+            .unwrap();
+        assert_eq!(resumed["attempt"], 2, "{resumed}");
+        assert_eq!(
+            resumed["interrupted_attempt"], 1,
+            "the handed-over attempt is left for reconciliation, not counted as finished: {resumed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_adopted_run_has_one_owner_and_recovers_without_dispatch() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+        use refact_work_core::IntentState;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps.clone()), chrono::Utc::now().timestamp() as u64,
+        ).await;
+        let (store_root, key) = retain_predecessor_goal(&app).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let original = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        let mut saved = ChatSession::new("prepared-receiver".into());
+        saved.thread.model = model.into();
+        saved.add_message(ChatMessage::new("user".into(), "receiver transcript".into()));
+        store_and_forget(&app, saved).await;
+        let receiver = get_or_create_session_with_trajectory(
+            app.clone(), &app.chat.sessions, "prepared-receiver",
+        ).await.unwrap();
+        trajectories::wait_live_writer_for_test(&app, &receiver).await;
+        goal_retention::adopt_for_saved_receiver(
+            &app, &receiver, &store_root, None, &key, original.revision,
+        ).await.unwrap();
+
+        let reservation = reserve_for_delete(&app.chat.sessions, "prepared-receiver").unwrap();
+        let error = match goal_retention::prepare_saved_receiver_run(
+            &app, "prepared-receiver", &store_root,
+        ).await {
+            Err(error) => error,
+            Ok(_) => panic!("a deleting receiver claimed a durable attempt"),
+        };
+        assert!(error.contains("lifecycle"), "{error}");
+        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 0);
+        assert!(store.list_run_intents(&access).await.unwrap().is_empty());
+        drop(reservation);
+
+        let (left, right) = tokio::join!(
+            goal_retention::prepare_saved_receiver_run(&app, "prepared-receiver", &store_root),
+            goal_retention::prepare_saved_receiver_run(&app, "prepared-receiver", &store_root),
+        );
+        let (attempt, authority) = match (left, right) {
+            (Ok(winner), Err(_)) | (Err(_), Ok(winner)) => winner,
+            _ => panic!("expected exactly one prepared owner"),
+        };
+        assert_eq!(attempt, 1);
+        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 1);
+        assert!(store.get_run_intent(&access, &key.run(2)).await.unwrap().is_none());
+        assert!(matches!(authority.validate().await, Err(refact_work_core::store::goals::GoalWorkError::RunNotAcknowledged)));
+        let first = key.run(attempt);
+        assert_eq!(store.get_run_intent(&access, &first).await.unwrap().unwrap().state, IntentState::Persisted);
+        let origin_before_activation = receiver.lock().await.execution_abort.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let activation = tokio::spawn(
+            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                (IntentState::Dispatched, entered.clone(), release.clone()),
+                {
+                    let app = app.clone();
+                    let receiver = receiver.clone();
+                    async move {
+                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                    }
+                },
+            ),
+        );
+        entered.notified().await;
+        assert_eq!(
+            store.get_run_intent(&access, &first).await.unwrap().unwrap().state,
+            IntentState::Dispatched,
+        );
+        assert!(reserve_for_delete(&app.chat.sessions, "prepared-receiver").is_none());
+        activation.abort();
+        match activation.await {
+            Err(error) => assert!(error.is_cancelled()),
+            Ok(_) => panic!("cancelled activation returned to its caller"),
+        }
+        assert_eq!(app.chat.sessions.2.tracked(), 1);
+        release.notify_one();
+        while app.chat.sessions.2.tracked() != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            store.get_run_intent(&access, &first).await.unwrap().unwrap().state,
+            IntentState::Acknowledged,
+        );
+        {
+            let live = receiver.lock().await;
+            assert!(live.project_goal_run.is_some());
+            assert!(origin_before_activation.load(Ordering::Acquire));
+            assert!(!Arc::ptr_eq(&origin_before_activation, &live.execution_abort));
+        }
+        let execution = goal_retention::activate_prepared_receiver_run(&app, &receiver)
+            .await
+            .unwrap();
+        assert!(execution.with_live(&app, |_| ()).await.is_some());
+        {
+            let live = receiver.lock().await;
+            assert_eq!(live.messages.len(), 1);
+            assert_eq!(live.messages[0].content.content_text_only(), "receiver transcript");
+            assert!(live.goal.is_none());
+            assert!(live.turn_finished());
+            assert!(live.command_queue.is_empty());
+            assert_eq!(live.project_goal_run.as_ref().and_then(|owner| owner.run()), Some(&first));
+        }
+        let mut first_owner = receiver.lock().await.project_goal_run.take().unwrap();
+        first_owner.settle().await.unwrap();
+        assert_eq!(store.get_run_intent(&access, &first).await.unwrap().unwrap().state, IntentState::Terminal);
+        assert!(execution.with_live(&app, |_| ()).await.is_none());
+
+        let (second, _) = goal_retention::prepare_saved_receiver_run(
+            &app, "prepared-receiver", &store_root,
+        ).await.unwrap();
+        assert_eq!(second, 2);
+        let second_run = key.run(second);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let activation = tokio::spawn(
+            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                (IntentState::Dispatched, entered.clone(), release),
+                {
+                    let app = app.clone();
+                    let receiver = receiver.clone();
+                    async move {
+                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                    }
+                },
+            ),
+        );
+        entered.notified().await;
+        assert!(execution.origin.load(Ordering::Acquire));
+        activation.abort();
+        match activation.await {
+            Err(error) => assert!(error.is_cancelled()),
+            Ok(_) => panic!("cancelled activation returned to its caller"),
+        }
+        assert_eq!(app.chat.sessions.2.tracked(), 1);
+        app.chat.sessions.2.shutdown(std::time::Duration::ZERO).await;
+        assert_eq!(app.chat.sessions.2.tracked(), 0);
+        assert!(receiver.lock().await.project_goal_run.is_none());
+        assert!(reserve_for_delete(&app.chat.sessions, "prepared-receiver").is_some());
+        assert_eq!(
+            store.get_run_intent(&access, &second_run).await.unwrap().unwrap().state,
+            IntentState::Dispatched,
+            "forced continuation shutdown must leave uncertainty for reconciliation",
+        );
+        let record_before_stop = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        goal_retention::stop_saved_receiver_goal(
+            &app,
+            "prepared-receiver",
+            &store_root,
+            None,
+            key.clone(),
+            record_before_stop.revision,
+        ).await.unwrap();
+        assert!(receiver.lock().await.project_goal_run.is_none());
+        assert_eq!(
+            store.get_run_intent(&access, &second_run).await.unwrap().unwrap().state,
+            IntentState::Dispatched,
+            "Stop must not fabricate terminal settlement for an unknown attempt",
+        );
+        let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(record.last_attempt, 2);
+        assert_eq!(
+            receiver.lock().await.project_goal_custody.as_ref().map(|custody| custody.revision),
+            Some(record.revision),
+            "a durable stop refreshes the receiver's live custody copy",
+        );
+        let stale = goal_retention::resume_saved_receiver_goal(
+            &app, &receiver, &store_root, Some((key.clone(), record_before_stop.revision)),
+        ).await.unwrap_err();
+        assert!(stale.contains("durable goal changed"), "{stale}");
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap().unwrap(),
+            record,
+            "a refused resume changes nothing",
+        );
+        store.close().await.unwrap();
+
+        let (restarted, _config) = test_app_with_workspace(&root).await;
+        crate::global_context::tests::install_stamped_caps(
+            &restarted.gcx, Arc::new(caps.clone()), chrono::Utc::now().timestamp() as u64,
+        ).await;
+        let recovered = get_or_create_session_with_trajectory(
+            restarted.clone(), &restarted.chat.sessions, "prepared-receiver",
+        ).await.unwrap();
+        let recovered = recovered.lock().await;
+        assert!(recovered.project_goal_custody.is_some());
+        assert!(recovered.project_goal_run.is_none());
+        assert!(recovered.goal.is_none());
+        assert!(recovered.turn_finished());
+        assert_eq!(recovered.messages.len(), 1);
+        drop(recovered);
+        let (restarted_store, restarted_access) = goal_retention::open_store(&store_root).await.unwrap();
+        assert_eq!(
+            restarted_store.get_run_intent(&restarted_access, &second_run).await.unwrap().unwrap().state,
+            IntentState::Dispatched,
+        );
+        assert_eq!(
+            restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap().last_attempt,
+            2,
+        );
+        let error = match goal_retention::prepare_saved_receiver_run(
+            &restarted, "prepared-receiver", &store_root,
+        ).await {
+            Err(error) => error,
+            Ok(_) => panic!("stopped work prepared another attempt"),
+        };
+        assert!(error.contains("explicitly paused"), "{error}");
+        let reopened = restarted.chat.sessions.read().await.get("prepared-receiver").cloned().unwrap();
+        let current = restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap();
+        let resumed = goal_retention::resume_saved_receiver_goal(
+            &restarted, &reopened, &store_root, Some((key.clone(), current.revision)),
+        ).await.unwrap();
+        assert_eq!(resumed["attempt"], 3, "{resumed}");
+        assert_eq!(resumed["unreconciled_attempts"], serde_json::json!([2]), "{resumed}");
+        assert_eq!(
+            restarted_store.get_run_intent(&restarted_access, &second_run).await.unwrap().unwrap().state,
+            IntentState::Terminal,
+        );
+        let durable = restarted_store.get_goal_work(&restarted_access, &key).await.unwrap().unwrap();
+        let ledger: Vec<refact_chat_api::GoalLedgerEntry> =
+            serde_json::from_value(durable.state["ledger"].clone()).unwrap();
+        assert_eq!(
+            goal_retention::unreconciled_attempts(&ledger),
+            vec![2],
+            "the interrupted attempt is recorded in the durable goal, not only in this chat",
+        );
+
+        let shutdown_workspace = tempfile::tempdir().unwrap();
+        let shutdown_project = crate::files_correction::canonicalize_normalized_path(
+            shutdown_workspace.path().into(),
+        );
+        let (shutdown_app, _shutdown_config) = test_app_with_workspace(&shutdown_project).await;
+        crate::global_context::tests::install_stamped_caps(
+            &shutdown_app.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        let (shutdown_root, shutdown_key) = retain_predecessor_goal(&shutdown_app).await;
+        let (shutdown_store, shutdown_access) =
+            goal_retention::open_store(&shutdown_root).await.unwrap();
+        let shutdown_record = shutdown_store
+            .get_goal_work(&shutdown_access, &shutdown_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut shutdown_saved = ChatSession::new("activation-shutdown-receiver".into());
+        shutdown_saved.thread.model = model.into();
+        shutdown_saved.add_message(ChatMessage::new("user".into(), "shutdown receiver".into()));
+        store_and_forget(&shutdown_app, shutdown_saved).await;
+        let shutdown_receiver = get_or_create_session_with_trajectory(
+            shutdown_app.clone(),
+            &shutdown_app.chat.sessions,
+            "activation-shutdown-receiver",
+        )
+        .await
+        .unwrap();
+        trajectories::wait_live_writer_for_test(&shutdown_app, &shutdown_receiver).await;
+        goal_retention::adopt_for_saved_receiver(
+            &shutdown_app,
+            &shutdown_receiver,
+            &shutdown_root,
+            None,
+            &shutdown_key,
+            shutdown_record.revision,
+        )
+        .await
+        .unwrap();
+        let (shutdown_attempt, _) = goal_retention::prepare_saved_receiver_run(
+            &shutdown_app,
+            "activation-shutdown-receiver",
+            &shutdown_root,
+        )
+        .await
+        .unwrap();
+        let shutdown_run = shutdown_key.run(shutdown_attempt);
+        let shutdown_origin = shutdown_receiver.lock().await.execution_abort.clone();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let activation = tokio::spawn(
+            crate::coordination::launch_intents::AFTER_GOAL_INTENT_ADVANCE_COMMIT.scope(
+                (IntentState::Dispatched, entered.clone(), release.clone()),
+                {
+                    let app = shutdown_app.clone();
+                    let receiver = shutdown_receiver.clone();
+                    async move {
+                        goal_retention::activate_prepared_receiver_run(&app, &receiver).await
+                    }
+                },
+            ),
+        );
+        entered.notified().await;
+        shutdown_app.runtime.shutdown_flag.store(true, Ordering::Release);
+        release.notify_one();
+        let error = match activation.await.unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("activation accepted after shutdown"),
+        };
+        assert!(error.contains("shutdown"), "{error}");
+        {
+            let live = shutdown_receiver.lock().await;
+            assert!(live.project_goal_run.is_none());
+            assert!(shutdown_origin.load(Ordering::Acquire));
+            assert!(Arc::ptr_eq(&shutdown_origin, &live.execution_abort));
+        }
+        assert_eq!(
+            shutdown_store
+                .get_run_intent(&shutdown_access, &shutdown_run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IntentState::Acknowledged,
+        );
+        assert!(reserve_for_delete(&shutdown_app.chat.sessions, "activation-shutdown-receiver").is_some());
+        shutdown_store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_goal_resumes_records_progress_and_settles_each_attempt() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+        use refact_chat_api::GoalStatus;
+        use refact_work_core::IntentState;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+            base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
+        ).await;
+        let (store_root, key) = retain_predecessor_goal(&app).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let original = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        let mut saved = ChatSession::new("resumed-receiver".into());
+        saved.thread.model = model.into();
+        saved.add_message(ChatMessage::new("user".into(), "receiver transcript".into()));
+        store_and_forget(&app, saved).await;
+        let receiver = get_or_create_session_with_trajectory(
+            app.clone(), &app.chat.sessions, "resumed-receiver",
+        ).await.unwrap();
+        trajectories::wait_live_writer_for_test(&app, &receiver).await;
+        goal_retention::adopt_for_saved_receiver(
+            &app, &receiver, &store_root, None, &key, original.revision,
+        ).await.unwrap();
+        let status = |state: &serde_json::Value| {
+            serde_json::from_value::<GoalStatus>(state["goal"]["status"].clone()).unwrap()
+        };
+
+        let receipt = goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["attempt"], 1);
+        assert!(receipt["interrupted_attempt"].is_null());
+        let first = {
+            let session = receiver.lock().await;
+            let goal = session.goal.as_ref().unwrap();
+            assert!(goal.content.contains("Finish the migration"), "{}", goal.content);
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert!(!session.messages.iter().any(|message| {
+                message.content.content_text_only().contains("private predecessor prompt")
+            }));
+            session.project_goal_run.as_ref().unwrap().authority()
+        };
+        let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(record.last_attempt, 1);
+        assert_eq!(status(&record.state), GoalStatus::Active);
+        assert_eq!(
+            store.get_run_intent(&access, &key.run(1)).await.unwrap().unwrap().state,
+            IntentState::Acknowledged,
+        );
+        assert!(goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+            .await
+            .unwrap_err()
+            .contains("already running"));
+
+        receiver
+            .lock()
+            .await
+            .goal_set_status_reason(GoalStatus::Paused, "goal_control");
+        crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &receiver)
+            .await
+            .unwrap();
+        let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(status(&record.state), GoalStatus::Paused);
+        assert_eq!(
+            store.get_run_intent(&access, &key.run(1)).await.unwrap().unwrap().state,
+            IntentState::Terminal,
+        );
+        assert!(receiver.lock().await.project_goal_run.is_none());
+        assert_eq!(
+            crate::tasks::goal::hydrate_session_task_goal_for_mutation(app.gcx.clone(), &receiver)
+                .await
+                .unwrap_err(),
+            goal_retention::ADOPTED_GOAL_NOT_RUNNING,
+        );
+
+        let resume: refact_chat_api::CommandRequest = serde_json::from_value(serde_json::json!({
+            "client_request_id": "resume-adopted", "type": "goal_control", "action": "resume",
+        }))
+        .unwrap();
+        assert!(crate::chat::queue::run_command_for_test(app.clone(), receiver.clone(), resume).await);
+        assert_eq!(store.get_goal_work(&access, &key).await.unwrap().unwrap().last_attempt, 2);
+        assert!(receiver.lock().await.project_goal_run.is_some());
+        assert_eq!(
+            receiver.lock().await.messages.iter().filter(|message| message.role == "goal").count(),
+            1,
+        );
+        let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert!(first
+            .update_state(current.revision.state, current.state.clone())
+            .await
+            .is_err());
+
+        let abandoned = {
+            let mut session = receiver.lock().await;
+            session.project_goal_execution = None;
+            session.project_goal_run.take()
+        };
+        drop(abandoned);
+        let receipt = goal_retention::resume_saved_receiver_goal(&app, &receiver, &store_root, None)
+            .await
+            .unwrap();
+        assert_eq!(receipt["attempt"], 3);
+        assert_eq!(receipt["interrupted_attempt"], 2);
+        assert_eq!(
+            store.get_run_intent(&access, &key.run(2)).await.unwrap().unwrap().state,
+            IntentState::Terminal,
+        );
+        let resumed = receiver.lock().await.messages.iter().rev().find(|message| {
+            message.role == "event" && message.content.content_text_only().contains("interrupted")
+        }).is_some();
+        assert!(resumed);
+        store.close().await.unwrap();
+    }
+
+    /// Release gate 1, headless: the parent that owns a goal delegates work and is deleted through
+    /// the public route while the work keeps its records; a new controller adopts it through the
+    /// public command route; the engine restarts mid-work; the controller recovers the goal and the
+    /// outstanding request, a late write from the wrong attempt is rejected at the attempt
+    /// authority every goal write goes through, and the controller hands off through update_goal
+    /// with precisely what remains open.
+    #[tokio::test]
+    async fn release_gate_parent_loss_and_restart_recover_the_goal_and_fence_the_wrong_attempt() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+        use refact_chat_api::GoalStatus;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let model = "trusted/model";
+        let install_caps = |app: crate::app_state::AppState| async move {
+            let mut caps = CodeAssistantCaps::default();
+            caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+                base: BaseModelRecord { id: model.into(), enabled: true, ..Default::default() },
+                ..Default::default()
+            }));
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx, Arc::new(caps), chrono::Utc::now().timestamp() as u64,
+            ).await;
+        };
+
+        // The first engine: the parent owns the goal and has asked a worker for a review.
+        let (app, _config) = test_app_with_workspace(&root).await;
+        install_caps(app.clone()).await;
+        use tower::ServiceExt;
+        let route = |app: crate::app_state::AppState, request: axum::http::Request<hyper::Body>| async move {
+            let response = crate::http::routers::v1::make_v1_router(app.clone())
+                .with_state(app)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default())
+        };
+        let mut parent = ChatSession::new("predecessor".into());
+        parent.add_message(ChatMessage::new("user".into(), "private predecessor prompt".into()));
+        parent.install_goal("agent", "Finish the migration", true, GoalBudget::default());
+        store_and_forget(&app, parent).await;
+        // The parent is deleted through the public route; its work stays.
+        let (status, removed) = route(
+            app.clone(),
+            axum::http::Request::delete("/trajectories/predecessor?mode=keep_work")
+                .body(hyper::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{removed}");
+        let key: refact_work_core::WorkKey =
+            serde_json::from_value(removed["retained_goal"].clone()).unwrap();
+        assert!(
+            trajectories::find_trajectory_path(app.gcx.clone(), "predecessor").await.is_none(),
+            "the parent is gone"
+        );
+        let store_root = root.clone();
+        let work = format!("goal:{}", key.id);
+        let request = crate::chat::mail::create(
+            &store_root,
+            crate::chat::mail::MailKind::Request,
+            "predecessor",
+            "gate-worker",
+            "review the migration plan",
+            Some((work.as_str(), crate::chat::mail::WorkSide::Sender)),
+        )
+        .await
+        .unwrap();
+        let private = crate::chat::mail::create(
+            &store_root,
+            crate::chat::mail::MailKind::Request,
+            "gate-worker",
+            "predecessor",
+            "a private aside to the departed parent",
+            None,
+        )
+        .await
+        .unwrap();
+        let mut saved = ChatSession::new("gate-controller".into());
+        saved.thread.model = model.into();
+        saved.add_message(ChatMessage::new("user".into(), "take over the migration".into()));
+        store_and_forget(&app, saved).await;
+        let controller = get_or_create_session_with_trajectory(
+            app.clone(), &app.chat.sessions, "gate-controller",
+        ).await.unwrap();
+        trajectories::wait_live_writer_for_test(&app, &controller).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let retained = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        // A new controller adopts the work through the public command route.
+        let (status, adopted) = route(
+            app.clone(),
+            axum::http::Request::post("/chats/gate-controller/commands")
+                .header("content-type", "application/json")
+                .body(hyper::Body::from(
+                    serde_json::json!({
+                        "type": "adopt_goal_work", "client_request_id": "gate-adopt",
+                        "work_id": key.to_string(), "custody_revision": retained.revision.custody,
+                        "state_revision": retained.revision.state,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{adopted}");
+        let first = goal_retention::resume_saved_receiver_goal(&app, &controller, &store_root, None)
+            .await
+            .unwrap();
+        assert_eq!(first["attempt"], 1);
+        let stale = controller.lock().await.project_goal_run.as_ref().unwrap().authority();
+        trajectories::wait_live_writer_for_test(&app, &controller).await;
+
+        // The engine restarts mid-work: its live attempt dies with it, unsettled.
+        let crashed = {
+            let mut session = controller.lock().await;
+            session.project_goal_execution = None;
+            session.project_goal_run.take()
+        };
+        drop(crashed);
+        drop(controller);
+        drop(app);
+
+        let (restarted, _config2) = test_app_with_workspace(&root).await;
+        install_caps(restarted.clone()).await;
+        let controller = get_or_create_session_with_trajectory(
+            restarted.clone(), &restarted.chat.sessions, "gate-controller",
+        ).await.unwrap();
+        {
+            let session = controller.lock().await;
+            assert!(session.project_goal_run.is_none(), "a restart never resumes on its own");
+            assert_eq!(
+                session.goal.as_ref().map(|goal| goal.status),
+                Some(GoalStatus::Paused),
+                "the reopened working copy waits for an explicit resume"
+            );
+        }
+        // The new controller finds the outstanding request the way chats.requests does: by the
+        // work it directs now, re-checked against the store, never by the departed parent's ID.
+        assert_eq!(
+            goal_retention::directed_work(&restarted, &store_root, "gate-controller").await.unwrap(),
+            Some(work.clone()),
+        );
+        let outstanding = crate::chat::mail::for_work(&store_root, &work).await.unwrap();
+        assert!(
+            outstanding.iter().any(|record| record.id == request.id && record.status.is_open()),
+            "the outstanding request survives the parent and the restart"
+        );
+        assert!(
+            !outstanding.iter().any(|record| record.id == private.id),
+            "private mail to the departed parent is not forwarded"
+        );
+        assert_eq!(
+            goal_retention::work_controller(&store_root, &work).await.unwrap().as_deref(),
+            Some("gate-controller"),
+            "the worker's answer routes to the new controller"
+        );
+
+        let second = goal_retention::resume_saved_receiver_goal(&restarted, &controller, &store_root, None)
+            .await
+            .unwrap();
+        assert_eq!(second["attempt"], 2);
+        assert_eq!(second["interrupted_attempt"], 1, "the interrupted attempt is reported, not replayed");
+        let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert!(
+            stale.update_state(current.revision.state, current.state.clone()).await.is_err(),
+            "a late result from the wrong attempt cannot write the goal"
+        );
+
+        // The controller hands off through update_goal with what remains open; nothing pretends
+        // to be verified.
+        {
+            use crate::tools::tools_description::Tool;
+            let ccx = Arc::new(AMutex::new(
+                crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                    restarted.clone(),
+                    16384,
+                    20,
+                    false,
+                    vec![],
+                    "gate-controller".into(),
+                    None,
+                    model.into(),
+                    None,
+                    None,
+                )
+                .await,
+            ));
+            let args = std::collections::HashMap::from([(
+                "fact".to_string(),
+                serde_json::json!({"kind": "handed_off", "open_gaps": [format!("awaiting reply to {}", request.id)]}),
+            )]);
+            crate::tools::tool_update_goal::ToolUpdateGoal { config_path: String::new() }
+                .tool_execute(ccx, &"handoff-call".to_string(), &args)
+                .await
+                .unwrap();
+        }
+        let facts = super::super::goal_role::work_facts(controller.lock().await.goal.as_ref());
+        assert!(facts["handed_off"]["open_gaps"][0].as_str().unwrap().contains(&request.id));
+        assert!(facts.get("verified_on_target").is_none());
+        let finished = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(finished.state["goal"]["status"], "paused");
+        assert_eq!(finished.controller_chat_id.as_deref(), Some("gate-controller"));
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn public_adoption_competes_and_recovers_without_starting_a_turn() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        const TOKEN: &str = "fixture-worker-token";
+        let (app, _config) = test_app_with_workspace_auth(&root, Some(TOKEN)).await;
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        let (store_root, key) = retain_predecessor_goal(&app).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let original = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        let create = |id: &'static str| async {
+            let mut saved = ChatSession::new(id.into());
+            saved.thread.model = model.into();
+            saved.add_message(ChatMessage::new("user".into(), id.into()));
+            store_and_forget(&app, saved).await;
+            let receiver =
+                get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+                    .await
+                    .unwrap();
+            trajectories::wait_live_writer_for_test(&app, &receiver).await;
+            receiver
+        };
+        let left = create("receiver-left").await;
+        let right = create("receiver-right").await;
+        let foreign = tempfile::tempdir().unwrap();
+        let error = goal_retention::adopt_for_saved_receiver(
+            &app,
+            &left,
+            foreign.path(),
+            None,
+            &key,
+            original.revision,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("outside the authorized project"), "{error}");
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original.clone())
+        );
+
+        let body = serde_json::json!({
+            "type": "adopt_goal_work", "client_request_id": "adopt-once",
+            "work_id": key.to_string(), "custody_revision": original.revision.custody,
+            "state_revision": original.revision.state,
+        });
+        use tower::ServiceExt;
+        let request = |app: AppState,
+                       id: String,
+                       body: serde_json::Value,
+                       token: Option<&'static str>| async move {
+            let mut request = axum::http::Request::post(format!("/chats/{id}/commands"))
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let response = crate::http::routers::v1::make_v1_router(app.clone())
+                .with_state(app)
+                .oneshot(request.body(hyper::Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        };
+        let call = |app, id, body| request(app, id, body, Some(TOKEN));
+        use axum::http::StatusCode;
+        for token in [None, Some("incorrect-token")] {
+            let (status, result) =
+                request(app.clone(), "receiver-left".into(), body.clone(), token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{result}");
+            assert_eq!(result["code"], "unauthorized");
+            assert_eq!(
+                store.get_goal_work(&access, &key).await.unwrap(),
+                Some(original.clone())
+            );
+        }
+        assert_eq!(
+            call(app.clone(), "not-open".into(), body.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+        assert!(!app.chat.sessions.read().await.contains_key("not-open"));
+
+        let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
+        let mut disabled = (*caps).clone();
+        Arc::make_mut(disabled.chat_models.get_mut(model).unwrap())
+            .base
+            .enabled = false;
+        let install_caps = |caps| {
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                caps,
+                chrono::Utc::now().timestamp() as u64,
+            )
+        };
+        install_caps(Arc::new(disabled)).await;
+        let (status, refused) = call(app.clone(), "receiver-left".into(), body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("available model"));
+        assert!(left.lock().await.project_goal_custody.is_none());
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original.clone())
+        );
+        install_caps(caps.clone()).await;
+        app.gcx.client_state_refresh.caps_changed();
+        let (status, refused) = call(app.clone(), "receiver-left".into(), body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("model catalog"));
+        assert!(left.lock().await.project_goal_custody.is_none());
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original.clone())
+        );
+        install_caps(caps.clone()).await;
+
+        let generation = app.gcx.client_state_refresh.caps_generation();
+        app.gcx.providers.write().await.add(Box::new(
+            crate::providers::instance::ProviderInstance::from_inner(
+                "new-provider",
+                Box::new(crate::providers::custom::CustomProvider::default()),
+            ),
+        ));
+        assert_eq!(app.gcx.client_state_refresh.caps_generation(), generation);
+        let (status, refused) = call(app.clone(), "receiver-left".into(), body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("model catalog"));
+        assert!(left.lock().await.project_goal_custody.is_none());
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original.clone())
+        );
+        install_caps(caps).await;
+
+        let mut stale = body.clone();
+        stale["state_revision"] = serde_json::json!(original.revision.state + 1);
+        assert_eq!(
+            call(app.clone(), "receiver-left".into(), stale).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(original.clone())
+        );
+
+        let (a, b) = tokio::join!(
+            call(app.clone(), "receiver-left".into(), body.clone()),
+            call(app.clone(), "receiver-right".into(), body.clone()),
+        );
+        let (winner, loser, receipt) = match (a, b) {
+            ((StatusCode::OK, value), (StatusCode::CONFLICT, _)) => (left, right, value),
+            ((StatusCode::CONFLICT, _), (StatusCode::OK, value)) => (right, left, value),
+            other => panic!("expected one committed custody transfer, got {other:?}"),
+        };
+        assert_eq!(receipt["status"], "adopted");
+        let committed = serde_json::from_value(receipt["custody"].clone()).unwrap();
+        let id = {
+            let winner = winner.lock().await;
+            assert_eq!(winner.project_goal_custody.as_ref(), Some(&committed));
+            assert_eq!(winner.messages.len(), 1);
+            assert_eq!(
+                winner.messages[0].content.content_text_only(),
+                winner.chat_id
+            );
+            assert!(winner.goal.is_none());
+            assert!(winner.turn_finished());
+            assert!(!winner.queue_processor_running.load(Ordering::Acquire));
+            winner.chat_id.clone()
+        };
+        assert!(loser.lock().await.project_goal_custody.is_none());
+        assert_eq!(
+            call(app.clone(), id.clone(), body.clone()).await,
+            (StatusCode::OK, receipt)
+        );
+        let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(record.controller_chat_id.as_deref(), Some(id.as_str()));
+        assert_eq!(record.revision.custody, original.revision.custody + 1);
+        assert_eq!(record.state["goal"]["status"], "paused");
+        store.close().await.unwrap();
+
+        let (restarted, _config) = test_app_with_workspace_auth(&root, Some(TOKEN)).await;
+        let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
+        crate::global_context::tests::install_stamped_caps(
+            &restarted.gcx,
+            caps,
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        let recovered =
+            get_or_create_session_with_trajectory(restarted.clone(), &restarted.chat.sessions, &id)
+                .await
+                .unwrap();
+        let read = serde_json::json!({"type": "read_goal_work", "client_request_id": "read-back"});
+        for token in [None, Some("incorrect-token")] {
+            let (status, refused) =
+                request(restarted.clone(), id.clone(), read.clone(), token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+            assert_eq!(refused["code"], "unauthorized");
+            assert!(refused.get("goal").is_none());
+            assert!(refused.get("custody").is_none());
+        }
+        let (status, projection) = call(restarted.clone(), id.clone(), read.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{projection}");
+        assert_eq!(
+            projection,
+            serde_json::json!({
+                "status": "read_only", "client_request_id": "read-back", "custody": committed,
+                "goal": record.state["goal"],
+            })
+        );
+        assert!(!projection
+            .to_string()
+            .contains("private predecessor prompt"));
+
+        restarted.gcx.client_state_refresh.caps_changed();
+        let (status, refused) = call(restarted.clone(), id.clone(), read.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "goal_readback_refused");
+        assert!(refused["error"].as_str().unwrap().contains("model catalog"));
+        assert!(refused.get("goal").is_none());
+        assert!(refused.get("custody").is_none());
+        let caps = restarted.gcx.caps_state.read().await.caps.clone().unwrap();
+        crate::global_context::tests::install_stamped_caps(
+            &restarted.gcx,
+            caps,
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        assert_eq!(
+            call(restarted.clone(), id.clone(), read.clone()).await,
+            (StatusCode::OK, projection),
+        );
+        {
+            let recovered = recovered.lock().await;
+            assert_eq!(recovered.project_goal_custody.as_ref(), Some(&committed));
+            assert_eq!(recovered.messages.len(), 1);
+            assert_eq!(recovered.messages[0].content.content_text_only(), id);
+            assert!(recovered.goal.is_none());
+            assert!(recovered.goal_ledger.is_empty());
+            assert!(recovered.turn_finished());
+            assert!(recovered.command_queue.is_empty());
+        }
+        let stop = serde_json::json!({
+            "type": "goal_control", "action": "stop", "client_request_id": "stop-adopted",
+            "work": {"work_id": key.to_string(), "custody_revision": record.revision.custody,
+                "state_revision": record.revision.state},
+        });
+        let (status, payload) = request(restarted.clone(), id.clone(), stop.clone(), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{payload}");
+        let mut resume = stop.clone();
+        resume["action"] = serde_json::json!("resume");
+        resume["work"]["state_revision"] = serde_json::json!(record.revision.state + 1);
+        let (status, payload) = call(restarted.clone(), id.clone(), resume).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+        assert_eq!(payload["code"], "goal_resume_refused");
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap().unwrap(),
+            record
+        );
+
+        use refact_work_core::{IntentState, LeaseAcquisition};
+        let attempt = key.run(1);
+        let LeaseAcquisition::Acquired(lease) = store
+            .try_acquire_lease(
+                &access,
+                &attempt.lease_key(),
+                "fixture-engine",
+                "fixture-owner",
+                0,
+                i64::MAX,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the fixture must own its goal run lease")
+        };
+        let authority = lease.authority();
+        let intent = store
+            .insert_run_intent_fenced(&access, &authority, 0, &attempt, 0)
+            .await
+            .unwrap();
+        let permit = store
+            .claim_goal_run(&access, &attempt, record.revision, &id, &authority)
+            .await
+            .unwrap();
+        let dispatched = store
+            .compare_and_set_run_intent_fenced(
+                &access,
+                &authority,
+                0,
+                &attempt,
+                intent.generation,
+                IntentState::Dispatched,
+                0,
+            )
+            .await
+            .unwrap();
+        let acknowledged = store
+            .compare_and_set_run_intent_fenced(
+                &access,
+                &authority,
+                0,
+                &attempt,
+                dispatched.generation,
+                IntentState::Acknowledged,
+                0,
+            )
+            .await
+            .unwrap();
+
+        let (run_id, abort, execution, history) = {
+            let mut session = recovered.lock().await;
+            let (run_id, abort) = session.start_stream().unwrap();
+            (
+                run_id,
+                abort,
+                session.execution_cancellation.clone(),
+                serde_json::to_value(&session.messages).unwrap(),
+            )
+        };
+        let (status, payload) = call(restarted.clone(), id.clone(), stop.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["status"], "stopped");
+        {
+            let mut session = recovered.lock().await;
+            assert_eq!(session.runtime.state, SessionState::Generating);
+            assert_eq!(session.draft_message.as_ref().unwrap().message_id, run_id);
+            assert!(Arc::ptr_eq(&session.abort_flag, &abort));
+            assert!(!abort.load(Ordering::Acquire));
+            assert!(!session.user_interrupt_flag.load(Ordering::Acquire));
+            assert!(!execution.is_cancelled());
+            assert!(!session.execution_cancellation.is_cancelled());
+            assert!(session.command_queue.is_empty());
+            assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);
+            session.finish_stream(Some("stop".into()));
+        }
+        let stopped = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(stopped.revision.custody, record.revision.custody);
+        assert_eq!(stopped.revision.state, record.revision.state + 1);
+        let mut expected = record.state.clone();
+        expected["goal"]["status"] = serde_json::json!("stopped");
+        expected["goal"]["stop_reason"] = serde_json::json!("goal_control");
+        let saved_ledger = stopped.state["ledger"].as_array().unwrap();
+        let prior_ledger = expected["ledger"].as_array_mut().unwrap();
+        assert_eq!(saved_ledger.len(), prior_ledger.len() + 1);
+        let entry: refact_chat_api::GoalLedgerEntry =
+            serde_json::from_value(saved_ledger.last().unwrap().clone()).unwrap();
+        assert!(
+            matches!(entry.op, refact_chat_api::GoalLedgerOp::StatusChanged {
+            from: GoalStatus::Paused, to: GoalStatus::Stopped, ref reason,
+        } if reason == "goal_control")
+        );
+        prior_ledger.push(saved_ledger.last().unwrap().clone());
+        assert_eq!(stopped.state, expected);
+        assert_eq!(
+            store.get_run_intent(&access, &attempt).await.unwrap(),
+            Some(acknowledged.clone())
+        );
+        let late = store
+            .update_goal_work_for_run(
+                &access,
+                &permit,
+                stopped.revision.state,
+                record.state.clone(),
+                (),
+            )
+            .await;
+        assert!(
+            matches!(
+                late,
+                Err(refact_work_core::store::goals::GoalWorkError::RunRevoked)
+            ),
+            "Stop must revoke the old attempt even with the latest revision: {late:?}"
+        );
+        let settled = store
+            .compare_and_set_run_intent_fenced(
+                &access,
+                &authority,
+                0,
+                &attempt,
+                acknowledged.generation,
+                IntentState::Terminal,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.state, IntentState::Terminal);
+        let (status, payload) = call(app.clone(), id.clone(), stop).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+        assert!(payload.get("custody").is_none());
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap().unwrap(),
+            stopped
+        );
+        store.close().await.unwrap();
+        let (later, _config) = test_app_with_workspace_auth(&root, Some(TOKEN)).await;
+        let caps = restarted.gcx.caps_state.read().await.caps.clone().unwrap();
+        crate::global_context::tests::install_stamped_caps(
+            &later.gcx,
+            caps,
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        let later_receiver =
+            get_or_create_session_with_trajectory(later.clone(), &later.chat.sessions, &id)
+                .await
+                .unwrap();
+        let (status, payload) = call(later, id.clone(), read.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{payload}");
+        assert_eq!(payload["goal"], stopped.state["goal"]);
+        let later_receiver = later_receiver.lock().await;
+        assert!(later_receiver.goal.is_none());
+        assert!(later_receiver.command_queue.is_empty());
+        assert!(later_receiver.turn_finished());
+        drop(later_receiver);
+
+        restarted.gcx.privacy_policy_load.write().unwrap().policy =
+            Arc::new(refact_privacy::PrivacyPolicy {
+                zones: vec![refact_privacy::Zone {
+                    name: "restricted".into(),
+                    patterns: vec!["**/predecessor.json".into()],
+                    send_to: vec!["different-provider".into()],
+                }],
+                ..Default::default()
+            });
+        let (status, withheld) = call(restarted.clone(), id, read).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{withheld}");
+        assert!(withheld.get("goal").is_none());
+        assert!(withheld.get("custody").is_none());
+        assert!(!withheld.to_string().contains("Finish the migration"));
+    }
+
+    #[tokio::test]
+    async fn retained_predecessor_already_open_in_another_engine_cannot_nudge() {
+        use crate::chat::goal_monitor::{
+            dispatch_goal_nudge, handle_goal_turn_end, GoalNudgeOutcome, GoalNudgeSkip,
+            GoalNudgeTrigger,
+        };
+        use super::super::{goal_retention, trajectories};
+
+        for replace_goal in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let root =
+                crate::files_correction::canonicalize_normalized_path(workspace.path().to_owned());
+            let (first, _config) = test_app_with_workspace(&root).await;
+            let (second, _config) = test_app_with_workspace(&root).await;
+            let id = "live-retained-predecessor";
+            let mut saved = ChatSession::new(id.into());
+            saved.install_goal("agent", "Recover this work", true, GoalBudget::default());
+            store_and_forget(&first, saved).await;
+            let predecessor =
+                get_or_create_session_with_trajectory(first.clone(), &first.chat.sessions, id)
+                    .await
+                    .unwrap();
+            trajectories::wait_live_writer_for_test(&first, &predecessor).await;
+            let (before, path) = {
+                let session = predecessor.lock().await;
+                // Leave the selected nudge observable without launching a model in this fixture.
+                session
+                    .queue_processor_running
+                    .store(true, Ordering::Release);
+                (
+                    session.trajectory_version,
+                    session.persistence_binding.as_ref().unwrap().0.clone(),
+                )
+            };
+            {
+                let held = super::super::goal_retention::lock_custody_lifecycle(&path)
+                    .await
+                    .unwrap();
+                let busy = dispatch_goal_nudge(
+                    first.clone(),
+                    predecessor.clone(),
+                    GoalNudgeTrigger::InlineTurnEnd,
+                )
+                .await;
+                assert_eq!(busy, GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy));
+                assert!(
+                    !handle_goal_turn_end(first.clone(), predecessor.clone()).await,
+                    "temporary custody contention must not suppress ordinary completion"
+                );
+                drop(held);
+                let session = predecessor.lock().await;
+                assert_eq!(session.trajectory_version, before);
+                assert!(session.delivery_wake_sources.is_empty());
+            }
+            if replace_goal {
+                let (editor, _config) = test_app_with_workspace(&root).await;
+                let replacement = get_or_create_session_with_trajectory(
+                    editor.clone(),
+                    &editor.chat.sessions,
+                    id,
+                )
+                .await
+                .unwrap();
+                trajectories::wait_live_writer_for_test(&editor, &replacement).await;
+                replacement.lock().await.install_goal(
+                    "agent",
+                    "A different saved goal",
+                    true,
+                    GoalBudget::default(),
+                );
+                trajectories::wait_live_writer_for_test(&editor, &replacement).await;
+            }
+            let saved = trajectories::load_trajectory_for_chat(second.gcx.clone(), id)
+                .await
+                .unwrap();
+            let (root, key, state) = goal_retention::prepare(&second, saved)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                state.goal.content,
+                if replace_goal {
+                    "A different saved goal"
+                } else {
+                    "Recover this work"
+                }
+            );
+            let guard = Arc::new(goal_retention::lock_custody_lifecycle(&path).await.unwrap());
+            goal_retention::retain(&root, &key, id, state, guard)
+                .await
+                .unwrap();
+            assert!(
+                path.exists(),
+                "simulate a removal interrupted before unlink"
+            );
+            let retained = dispatch_goal_nudge(
+                first.clone(),
+                predecessor.clone(),
+                GoalNudgeTrigger::InlineTurnEnd,
+            )
+            .await;
+            assert_eq!(
+                retained,
+                GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory),
+                "replace_goal={replace_goal}"
+            );
+
+            let removal = serde_json::from_value::<trajectories::TrajectoryRemovalQuery>(
+                serde_json::json!({"mode": "keep_work"}),
+            )
+            .unwrap();
+            let removed = trajectories::handle_v1_trajectories_remove(
+                axum::extract::State(second),
+                axum::extract::Path(id.into()),
+                axum::extract::Query(removal),
+            )
+            .await
+            .unwrap();
+            assert_eq!(removed.status(), axum::http::StatusCode::OK);
+            assert!(!path.exists());
+
+            let outcome =
+                dispatch_goal_nudge(first, predecessor.clone(), GoalNudgeTrigger::InlineTurnEnd)
+                    .await;
+            assert_eq!(
+                outcome,
+                GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory),
+                "replace_goal={replace_goal}"
+            );
+            let session = predecessor.lock().await;
+            assert!(!session.closed);
+            assert_eq!(session.trajectory_version, before);
+            assert!(session.pending_deliveries.is_empty());
+            assert!(session.delivery_wake_sources.is_empty());
+            assert!(session.command_queue.is_empty());
+            assert_eq!(session.goal.as_ref().unwrap().status, GoalStatus::Active);
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_goal_wake_cannot_enter_a_turn_after_retention() {
+        use super::super::{goal_monitor as monitor, goal_retention, queue, trajectories};
+        use std::time::Duration;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root =
+            crate::files_correction::canonicalize_normalized_path(workspace.path().to_owned());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let (other, _other_config) = test_app_with_workspace(&root).await;
+        let id = "retained-selected-goal-wake";
+        let mut saved = ChatSession::new(id.into());
+        saved.install_goal(
+            "agent",
+            "Retain before dispatch",
+            true,
+            GoalBudget::default(),
+        );
+        store_and_forget(&app, saved).await;
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+            .await
+            .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &session).await;
+        let path = session
+            .lock()
+            .await
+            .persistence_binding
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let saved = trajectories::load_trajectory_for_chat(other.gcx.clone(), id)
+            .await
+            .unwrap();
+        let (root, key, state) = goal_retention::prepare(&other, saved)
+            .await
+            .unwrap()
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let running = session.lock().await.queue_processor_running.clone();
+        running.store(true, Ordering::Release);
+        assert_eq!(
+            monitor::dispatch_goal_nudge(
+                app.clone(),
+                session.clone(),
+                monitor::GoalNudgeTrigger::InlineTurnEnd
+            )
+            .await,
+            monitor::GoalNudgeOutcome::Nudged(monitor::GoalNudgeReason::TurnEnd)
+        );
+        let processor = tokio::spawn(queue::SCOPED_COMMAND_TAKEN_GATE.scope(
+            (entered.clone(), release.clone()),
+            queue::process_command_queue(app, session.clone(), running),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        let changed = {
+            let live = session.lock().await;
+            assert_eq!(live.commands_taken, 1);
+            assert!(live.turn_progress().is_none());
+            live.queue_notify.clone()
+        };
+        let custody = Arc::new(goal_retention::lock_custody_lifecycle(&path).await.unwrap());
+        goal_retention::retain(&root, &key, id, state, custody)
+            .await
+            .unwrap();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let live = session.lock().await;
+                assert!(
+                    live.turn_progress().is_none(),
+                    "a retained wake entered turn preparation"
+                );
+                if live.commands_taken == 0 {
+                    assert!(live.delivery_wake_sources.is_empty());
+                    break;
+                }
+                drop(live);
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+        session.lock().await.close_event_channel();
+        changed.notify_one();
+        processor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn selected_goal_wake_recovers_from_registry_contention() {
+        use super::super::queue::GoalWakeWait;
+
+        let (app, session, _workspace, _config) = selected_goal_wake_fixture().await;
+        let mut events = session.lock().await.subscribe();
+        let (_entered, release, mut waits, processor) =
+            start_selected_goal_wake(&app, &session).await;
+        let registry = app.chat.sessions.write().await;
+        release.notify_one();
+        assert_eq!(
+            next_goal_wake_wait(&mut waits).await,
+            GoalWakeWait::Registry
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.commands_taken, 1);
+            assert!(live.turn_progress().is_none());
+        }
+        drop(registry);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event: refact_chat_api::EventEnvelope =
+                    serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+                if matches!(event.event, ChatEvent::TurnProgressUpdated { turn_progress }
+                    if turn_progress.stage == refact_chat_api::TurnProgressStage::Preparing)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        finish_selected_goal_wake(&session, processor).await;
+    }
+
+    #[tokio::test]
+    async fn selected_goal_wake_yields_to_late_external_delivery_while_custody_is_busy() {
+        use super::super::{goal_retention, queue::GoalWakeWait};
+
+        let (app, session, _workspace, _config) = selected_goal_wake_fixture().await;
+        let path = session
+            .lock()
+            .await
+            .persistence_binding
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let (entered, release, mut waits, processor) =
+            start_selected_goal_wake(&app, &session).await;
+        let held = goal_retention::lock_custody_lifecycle(&path).await.unwrap();
+        release.notify_one();
+        assert_eq!(next_goal_wake_wait(&mut waits).await, GoalWakeWait::Custody);
+        {
+            let mut live = session.lock().await;
+            let result = live
+                .enqueue_delivery(PendingDelivery::new(
+                    vec![ChatMessage::new(
+                        "event".into(),
+                        "Independent delivery".into(),
+                    )],
+                    PushMode::Append,
+                    "independent-test",
+                    true,
+                ))
+                .unwrap();
+            assert_eq!(result, super::super::types::DeliveryOutcome::Delivered);
+            live.queue_notify.notify_one();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        {
+            let live = session.lock().await;
+            assert_eq!(live.commands_taken, 1);
+            assert!(live.delivery_wake_sources.is_empty());
+            assert!(
+                live.turn_progress().is_none(),
+                "the original goal wake must not prepare a turn"
+            );
+            assert!(live
+                .messages
+                .iter()
+                .any(|message| message.content.content_text_only() == "Independent delivery"));
+        }
+        assert!(goal_retention::lock_custody_lifecycle(&path).await.is_err());
+        session.lock().await.close_event_channel();
+        release.notify_one();
+        finish_selected_goal_wake(&session, processor).await;
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn selected_goal_wake_yields_to_guarded_retry_while_custody_is_busy() {
+        use super::super::{goal_retention, queue::GoalWakeWait};
+        use axum::{
+            extract::{Path, State},
+            http::StatusCode,
+        };
+        use std::time::Duration;
+
+        let (app, session, _workspace, _config) = selected_goal_wake_fixture().await;
+        let (id, path, retry) = {
+            let mut live = session.lock().await;
+            let index = live.messages.len();
+            live.add_message(ChatMessage::new("user".into(), "Original request".into()));
+            let revision = String::from(live.settings_revision());
+            (
+                live.chat_id.clone(),
+                live.persistence_binding.as_ref().unwrap().0.clone(),
+                serde_json::json!({
+                    "type": "retry_from_index", "client_request_id": "guarded-retry", "index": index,
+                    "content": "Edited request", "expected_message_id": live.messages[index].message_id,
+                    "expected_settings_revision": revision,
+                }),
+            )
+        };
+        super::super::trajectories::wait_live_writer_for_test(&app, &session).await;
+        let (entered, release, mut waits, processor) =
+            start_selected_goal_wake(&app, &session).await;
+        let held = goal_retention::lock_custody_lifecycle(&path).await.unwrap();
+        release.notify_one();
+        assert_eq!(next_goal_wake_wait(&mut waits).await, GoalWakeWait::Custody);
+        let send = |request: &serde_json::Value| {
+            super::super::handlers::handle_v1_chat_command(
+                State(app.clone()),
+                Path(id.clone()),
+                serde_json::to_vec(request).unwrap().into(),
+            )
+        };
+        let mut stale = retry.clone();
+        stale["expected_message_id"] = serde_json::json!("not-the-original");
+        let response = send(&stale).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "stale_retry"
+        );
+        assert_eq!(send(&retry).await.unwrap().status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        let mut later = retry;
+        later["client_request_id"] = serde_json::json!("second-guarded-retry");
+        let response = send(&later).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+            "busy"
+        );
+        {
+            let live = session.lock().await;
+            assert_eq!(live.commands_taken, 1);
+            assert!(
+                live.command_queue.is_empty(),
+                "the guarded retry was selected"
+            );
+            assert!(
+                live.turn_progress().is_none(),
+                "the old goal wake never prepared a turn"
+            );
+            assert_eq!(
+                live.messages
+                    .iter()
+                    .find(|m| m.role == "user")
+                    .unwrap()
+                    .content
+                    .content_text_only(),
+                "Original request"
+            );
+        }
+        assert!(goal_retention::lock_custody_lifecycle(&path).await.is_err());
+        session.lock().await.close_event_channel();
+        release.notify_one();
+        finish_selected_goal_wake(&session, processor).await;
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn selected_goal_wake_waits_for_a_reserved_http_transition() {
+        use super::super::queue::GoalWakeWait;
+        use refact_chat_api::TurnProgressStage;
+        use std::time::Duration;
+
+        async fn preparing(rx: &mut tokio::sync::broadcast::Receiver<Arc<String>>) {
+            loop {
+                let event: refact_chat_api::EventEnvelope =
+                    serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+                if matches!(event.event, ChatEvent::TurnProgressUpdated { turn_progress }
+                    if turn_progress.stage == TurnProgressStage::Preparing)
+                {
+                    return;
+                }
+            }
+        }
+
+        let (app, session, _workspace, _config) = selected_goal_wake_fixture().await;
+        let mut events = session.lock().await.subscribe();
+        let (_, release, mut waits, processor) = start_selected_goal_wake(&app, &session).await;
+        let reservation =
+            crate::http::routers::v1::trajectory_ops::reserve_transition_for_test(session.clone())
+                .await;
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = preparing(&mut events) => panic!("goal wake prepared during the HTTP transition"),
+                wait = waits.recv() => assert_eq!(wait, Some(GoalWakeWait::Transition)),
+            }
+        }).await.unwrap();
+        assert!(session.lock().await.turn_progress().is_none());
+        drop(reservation);
+        tokio::time::timeout(Duration::from_secs(10), preparing(&mut events))
+            .await
+            .unwrap();
+        finish_selected_goal_wake(&session, processor).await;
+    }
+
+    async fn selected_goal_wake_fixture() -> (
+        AppState,
+        Arc<AMutex<ChatSession>>,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let workspace = tempfile::tempdir().unwrap();
+        let root =
+            crate::files_correction::canonicalize_normalized_path(workspace.path().to_owned());
+        let (app, config) = test_app_with_workspace(&root).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut saved = ChatSession::new(id.clone());
+        saved.install_goal("agent", "Continue work", true, GoalBudget::default());
+        store_and_forget(&app, saved).await;
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, &id)
+            .await
+            .unwrap();
+        super::super::trajectories::wait_live_writer_for_test(&app, &session).await;
+        (app, session, workspace, config)
+    }
+
+    async fn start_selected_goal_wake(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+    ) -> (
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        tokio::sync::mpsc::UnboundedReceiver<super::super::queue::GoalWakeWait>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use super::super::{goal_monitor as monitor, queue};
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let running = session.lock().await.queue_processor_running.clone();
+        running.store(true, Ordering::Release);
+        assert_eq!(
+            monitor::dispatch_goal_nudge(
+                app.clone(),
+                session.clone(),
+                monitor::GoalNudgeTrigger::InlineTurnEnd
+            )
+            .await,
+            monitor::GoalNudgeOutcome::Nudged(monitor::GoalNudgeReason::TurnEnd)
+        );
+        let (tx, waits) = tokio::sync::mpsc::unbounded_channel();
+        let processor = tokio::spawn(queue::SELECTED_GOAL_WAKE_WAITS.scope(
+            tx,
+            queue::SCOPED_COMMAND_TAKEN_GATE.scope(
+                (entered.clone(), release.clone()),
+                queue::process_command_queue(app.clone(), session.clone(), running),
+            ),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        (entered, release, waits, processor)
+    }
+
+    async fn next_goal_wake_wait(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::super::queue::GoalWakeWait>,
+    ) -> super::super::queue::GoalWakeWait {
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn finish_selected_goal_wake(
+        session: &Arc<AMutex<ChatSession>>,
+        processor: tokio::task::JoinHandle<()>,
+    ) {
+        {
+            let mut live = session.lock().await;
+            if !live.closed {
+                live.close_event_channel();
+            }
+            live.queue_notify.notify_one();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), processor)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn goal_monitor_retries_only_saved_replacement_after_retention() {
+        use super::super::{goal_monitor as monitor, goal_retention, trajectories};
+        use monitor::{GoalNudgeOutcome, GoalNudgeReason, GoalNudgeSkip};
+        use std::time::Duration;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root =
+            crate::files_correction::canonicalize_normalized_path(workspace.path().to_owned());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let (other, _other_config) = test_app_with_workspace(&root).await;
+        let id = "goal-monitor-saved-replacement";
+        let mut saved = ChatSession::new(id.into());
+        saved.install_goal("agent", "Retained work", true, GoalBudget::default());
+        store_and_forget(&app, saved).await;
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+            .await
+            .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &session).await;
+        let path = session
+            .lock()
+            .await
+            .persistence_binding
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let saved = trajectories::load_trajectory_for_chat(other.gcx.clone(), id)
+            .await
+            .unwrap();
+        let (root, key, state) = goal_retention::prepare(&other, saved)
+            .await
+            .unwrap()
+            .unwrap();
+        let custody = Arc::new(goal_retention::lock_custody_lifecycle(&path).await.unwrap());
+        goal_retention::retain(&root, &key, id, state, custody.clone())
+            .await
+            .unwrap();
+        let writers = app.chat.sessions.3.block_writers().await;
+        let backing = trajectories::lock_trajectory_backing(&path).await.unwrap();
+        let activity = &app.chat.sessions.1.activity;
+        {
+            let mut live = session.lock().await;
+            live.queue_processor_running.store(true, Ordering::Release);
+            live.install_goal("agent", "New work", true, GoalBudget::default());
+            live.last_activity = Instant::now() - Duration::from_secs(120);
+            activity.publish(&live);
+        }
+        let before = activity.goal_deadlines()[id];
+        let (tx, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(
+            monitor::MONITOR_ATTEMPTS.scope(tx, monitor::start_goal_monitor(app.clone())),
+        );
+        async fn next(
+            observed: &mut tokio::sync::mpsc::UnboundedReceiver<GoalNudgeOutcome>,
+        ) -> GoalNudgeOutcome {
+            tokio::time::timeout(Duration::from_secs(10), observed.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        assert_eq!(
+            next(&mut observed).await,
+            GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy)
+        );
+        drop(custody);
+        assert_eq!(
+            next(&mut observed).await,
+            GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy)
+        );
+        drop(backing);
+        assert_eq!(
+            next(&mut observed).await,
+            GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory)
+        );
+        {
+            let live = session.lock().await;
+            assert!(live.trajectory_dirty);
+            assert!(live.delivery_wake_sources.is_empty());
+        }
+        // No chat activity or new goal deadline: only the writer can make the replacement eligible.
+        assert!(before == activity.goal_deadlines()[id]);
+        drop(writers);
+        assert_eq!(
+            next(&mut observed).await,
+            GoalNudgeOutcome::Nudged(GoalNudgeReason::Idle)
+        );
+        app.gcx.shutdown.cancel();
+        worker.await.unwrap();
+        let live = session.lock().await;
+        assert_eq!(live.goal.as_ref().unwrap().content, "New work");
+        assert_eq!(live.delivery_wake_sources.len(), 1);
+        assert!(live.messages.iter().any(|message| {
+            message
+                .extra
+                .get("event")
+                .and_then(|event| event["payload"]["kind"].as_str())
+                == Some("nudge")
+                && message.content.content_text_only().contains("New work")
+        }));
+    }
+
+    #[tokio::test]
+    async fn checked_removal_blocks_adoption_from_another_engine_until_unlink() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use super::super::{goal_retention, trajectories};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (adopter, _adopter_config) = test_app_with_workspace(&root).await;
+        let (remover, _remover_config) = test_app_with_workspace(&root).await;
+        let id = "adopt-during-checked-removal";
+        let model = "trusted/model";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        crate::global_context::tests::install_stamped_caps(
+            &adopter.gcx,
+            Arc::new(caps),
+            chrono::Utc::now().timestamp() as u64,
+        )
+        .await;
+        let (store_root, key) = retain_predecessor_goal(&adopter).await;
+        let (store, access) = goal_retention::open_store(&store_root).await.unwrap();
+        let before = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        let mut receiver = ChatSession::new(id.into());
+        receiver.thread.model = model.into();
+        receiver.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver transcript".into(),
+        ));
+        store_and_forget(&adopter, receiver).await;
+        let receiver =
+            get_or_create_session_with_trajectory(adopter.clone(), &adopter.chat.sessions, id)
+                .await
+                .unwrap();
+        trajectories::wait_live_writer_for_test(&adopter, &receiver).await;
+        let path = trajectories::find_trajectory_path(adopter.gcx.clone(), id)
+            .await
+            .unwrap();
+        let pin = trajectories::trajectory_disk_pin_at(Some(path.clone())).await;
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        trajectories::test_workspace_deleted_hooks()
+            .lock()
+            .unwrap()
+            .insert(id.into(), (entered.clone(), release.clone()));
+        let remove =
+            trajectories::delete_trajectory_at(&remover, id, &pin, ChatSession::is_idle_to_close);
+        tokio::pin!(remove);
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut remove => panic!("Removal finished before the unlink barrier: {result:?}"),
+        }
+        let attempt = goal_retention::adopt_for_saved_receiver(
+            &adopter,
+            &receiver,
+            &root,
+            None,
+            &key,
+            before.revision,
+        )
+        .await;
+        release.notify_one();
+        assert!(
+            !remove.await.unwrap(),
+            "there must be no replacement backing"
+        );
+        let error = attempt.unwrap_err();
+        assert!(error.contains("SourceBusy"), "{error}");
+        assert!(!path.exists());
+        assert_eq!(
+            store.get_goal_work(&access, &key).await.unwrap(),
+            Some(before)
+        );
+        assert!(receiver.lock().await.project_goal_custody.is_none());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_goal_receiver_preserves_its_backing_and_artifacts() {
+        use axum::{
+            extract::{Path, Query, State},
+            http::StatusCode,
+        };
+        use super::super::{goal_retention, trajectories};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "adopted-delete-receiver";
+        let mut receiver = ChatSession::new(id.into());
+        receiver.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver transcript".into(),
+        ));
+        store_and_forget(&app, receiver).await;
+        let path = trajectories::find_trajectory_path(app.gcx.clone(), id)
+            .await
+            .unwrap();
+        let original = tokio::fs::read(&path).await.unwrap();
+        let artifact = path
+            .parent()
+            .unwrap()
+            .join("python")
+            .join(id)
+            .join("artifacts/retained.txt");
+        tokio::fs::create_dir_all(artifact.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&artifact, "retained output")
+            .await
+            .unwrap();
+        let key = commit_receiver_custody(&app, id).await;
+        let before = goal_retention::controller_custody(&root, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.key, key);
+
+        let error =
+            trajectories::handle_v1_trajectories_delete(State(app.clone()), Path(id.into()))
+                .await
+                .unwrap_err();
+        assert_eq!(error.status_code, StatusCode::CONFLICT);
+        assert!(error.message.contains("controls durable goal work"));
+        assert!(!app.chat.sessions.read().await.contains_key(id));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
+        assert_eq!(
+            tokio::fs::read_to_string(&artifact).await.unwrap(),
+            "retained output"
+        );
+
+        let live = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+            .await
+            .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &live).await;
+        let original = tokio::fs::read(&path).await.unwrap();
+        let error = trajectories::handle_v1_trajectories_remove(
+            State(app.clone()),
+            Path(id.into()),
+            Query(serde_json::from_value(serde_json::json!({"mode": "keep_work"})).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code, StatusCode::CONFLICT);
+        assert!(error.message.contains("controls durable goal work"));
+        assert!(!live.lock().await.closed);
+        assert!(app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &live)));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
+        assert_eq!(
+            tokio::fs::read_to_string(&artifact).await.unwrap(),
+            "retained output"
+        );
+        assert_eq!(
+            goal_retention::controller_custody(&root, id).await.unwrap(),
+            Some(before)
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_open_recovers_receiver_custody_without_importing_history_or_starting() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "replacement";
+        let mut receiver = ChatSession::new(id.into());
+        receiver.thread.model = "trusted/model".into();
+        receiver.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver's conversation".into(),
+        ));
+        let messages = serde_json::to_value(&receiver.messages).unwrap();
+        store_and_forget(&app, receiver).await;
+        let key = commit_receiver_custody(&app, id).await;
+        assert!(app.chat.sessions.read().await.is_empty());
+
+        let (restored_app, _restored_config) = test_app_with_workspace(&root).await;
+        let session = get_or_create_session_with_trajectory(
+            restored_app.clone(),
+            &restored_app.chat.sessions,
+            id,
+        )
+        .await
+        .unwrap();
+        let session = session.lock().await;
+        let custody = session
+            .project_goal_custody
+            .as_ref()
+            .expect("committed receiver custody");
+        assert_eq!(custody.key, key);
+        assert_eq!(custody.origin_chat_id, "predecessor");
+        assert_eq!(custody.controller_chat_id.as_deref(), Some(id));
+        assert_eq!(serde_json::to_value(&session.messages).unwrap(), messages);
+        assert!(session.goal.is_none());
+        assert!(session.goal_ledger.is_empty());
+        assert!(session.turn_finished());
+        assert!(session.command_queue.is_empty());
+        assert!(session.delivery_wake_sources.is_empty());
+        assert!(!session.queue_processor_running.load(Ordering::SeqCst));
+        let error = super::super::queue::ensure_set_goal_allowed(&session).unwrap_err();
+        assert!(error.contains("already controls a durable goal"), "{error}");
+        assert!(!error.contains(&key.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cold_open_refuses_local_goal_conflict_but_does_not_reserve_unrelated_chat() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "conflicting-replacement";
+        let mut receiver = ChatSession::new(id.into());
+        receiver.install_goal("agent", "Existing goal", true, GoalBudget::default());
+        store_and_forget(&app, receiver).await;
+        let other = "unrelated-chat";
+        let mut unrelated = ChatSession::new(other.into());
+        unrelated.install_goal("agent", "Unrelated goal", true, GoalBudget::default());
+        store_and_forget(&app, unrelated).await;
+        let key = commit_receiver_custody(&app, id).await;
+        let path = super::super::trajectories::find_trajectory_path(app.gcx.clone(), id)
+            .await
+            .unwrap();
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        let before = super::super::goal_retention::controller_custody(&root, id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            restore_session_if_trajectory_exists(app.clone(), &app.chat.sessions, id).await,
+            SessionRestore::Refused(SessionOpenError::GoalCustodyConflict)
+        );
+        assert!(!app.chat.sessions.read().await.contains_key(id));
+        let saved = super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), id)
+            .await
+            .unwrap();
+        assert_eq!(saved.goal.unwrap().content, "Existing goal");
+        let custody = super::super::goal_retention::controller_custody(&root, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(custody.key, key);
+        assert_eq!(custody, before);
+        assert_eq!(tokio::fs::read(path).await.unwrap(), bytes);
+
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, other)
+            .await
+            .unwrap();
+        let session = session.lock().await;
+        assert!(session.project_goal_custody.is_none());
+        assert_eq!(session.goal.as_ref().unwrap().content, "Unrelated goal");
+    }
+
+    #[tokio::test]
+    async fn cold_open_detects_legacy_goal_without_a_snapshot() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "legacy-replacement";
+        let mut receiver = ChatSession::new(id.into());
+        receiver.add_message(ChatMessage::new(
+            "user".into(),
+            "receiver conversation".into(),
+        ));
+        store_and_forget(&app, receiver).await;
+        let path = super::super::trajectories::find_trajectory_path(app.gcx.clone(), id)
+            .await
+            .unwrap();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        let goal = super::super::internal_roles::goal(
+            "agent",
+            1,
+            "legacy local goal",
+            None,
+            true,
+            GoalBudget::default(),
+        );
+        let mut summary = ChatMessage::new("assistant".into(), "legacy summary".into());
+        summary.summarized_range = Some((0, 0));
+        saved["messages"].as_array_mut().unwrap().extend([
+            serde_json::to_value(summary).unwrap(),
+            serde_json::to_value(goal).unwrap(),
+        ]);
+        tokio::fs::write(path, serde_json::to_vec(&saved).unwrap())
+            .await
+            .unwrap();
+        let loaded = super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), id)
+            .await
+            .unwrap();
+        assert!(
+            loaded.goal.is_none(),
+            "fixture must hide the goal from the legacy projection"
+        );
+        assert!(loaded.messages.iter().any(|message| message.role == "goal"));
+        commit_receiver_custody(&app, id).await;
+
+        assert_eq!(
+            restore_session_if_trajectory_exists(app.clone(), &app.chat.sessions, id).await,
+            SessionRestore::Refused(SessionOpenError::GoalCustodyConflict)
+        );
+        assert!(!app.chat.sessions.read().await.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn cold_open_reports_unavailable_goal_store_without_opening_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "unavailable-store-receiver";
+        store_and_forget(&app, ChatSession::new(id.into())).await;
+        let path = super::super::goal_retention::store_path(&root).unwrap();
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, b"not a SQLite database")
+            .await
+            .unwrap();
+
+        let result =
+            restore_session_if_trajectory_exists(app.clone(), &app.chat.sessions, id).await;
+        assert_eq!(
+            result,
+            SessionRestore::Refused(SessionOpenError::GoalCustodyUnavailable)
+        );
+        assert_eq!(
+            tokio::fs::read(path).await.unwrap(),
+            b"not a SQLite database"
+        );
+        assert!(!app.chat.sessions.read().await.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn cold_open_receiver_refresh_refuses_goal_but_allows_transcript_edit() {
+        use super::super::trajectories;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = crate::files_correction::canonicalize_normalized_path(workspace.path().into());
+        let (app, _config) = test_app_with_workspace(&root).await;
+        let id = "refresh-replacement";
+        let mut receiver = ChatSession::new(id.into());
+        receiver.add_message(ChatMessage::new(
+            "user".into(),
+            "original conversation".into(),
+        ));
+        store_and_forget(&app, receiver).await;
+        let key = commit_receiver_custody(&app, id).await;
+        let session = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+            .await
+            .unwrap();
+        trajectories::wait_live_writer_for_test(&app, &session).await;
+        let path = session
+            .lock()
+            .await
+            .persistence_binding
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let mut edited: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        edited["messages"][0]["content"] = serde_json::json!("edited conversation");
+        let goal = super::super::internal_roles::goal(
+            "agent",
+            1,
+            "competing goal",
+            None,
+            true,
+            GoalBudget::default(),
+        );
+        edited["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(goal).unwrap());
+        tokio::fs::write(&path, serde_json::to_vec(&edited).unwrap())
+            .await
+            .unwrap();
+
+        assert!(
+            !trajectories::refresh_session_from_trajectory_if_stale(app.clone(), id, true).await
+        );
+        {
+            let session = session.lock().await;
+            assert!(session.goal.is_none());
+            assert_eq!(
+                session.messages[0].content.content_text_only(),
+                "original conversation"
+            );
+            assert_eq!(session.project_goal_custody.as_ref().unwrap().key, key);
+        }
+        edited["messages"].as_array_mut().unwrap().pop();
+        tokio::fs::write(&path, serde_json::to_vec(&edited).unwrap())
+            .await
+            .unwrap();
+
+        assert!(trajectories::refresh_session_from_trajectory_if_stale(app, id, true).await);
+        let session = session.lock().await;
+        assert_eq!(
+            session.messages[0].content.content_text_only(),
+            "edited conversation"
+        );
+        assert_eq!(session.project_goal_custody.as_ref().unwrap().key, key);
+        assert!(session.goal.is_none());
     }
 
     fn orphan_notices(session: &ChatSession) -> Vec<ChatMessage> {
@@ -3422,7 +6157,15 @@ mod tests {
             .write()
             .await
             .insert(chat_id.into(), session_arc.clone());
-        assert!(!cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc.clone()).await);
+        assert!(
+            !cleanup_idle_session(
+                app.clone(),
+                &app.chat.sessions,
+                chat_id,
+                session_arc.clone()
+            )
+            .await
+        );
         super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         assert!(cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc).await);
         let loaded = super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
@@ -3436,9 +6179,13 @@ mod tests {
         let restored = restored.lock().await;
         assert!(restored.pending_deliveries_for_snapshot().is_empty());
         assert!(restored.command_queue.is_empty());
-        assert!(restored.dropped_deliveries_for_snapshot().iter().any(|row| {
-            row.id == delivery.id && row.status == refact_core::chat_types::DeliveryStatus::Unknown
-        }));
+        assert!(restored
+            .dropped_deliveries_for_snapshot()
+            .iter()
+            .any(|row| {
+                row.id == delivery.id
+                    && row.status == refact_core::chat_types::DeliveryStatus::Unknown
+            }));
     }
 
     #[test]

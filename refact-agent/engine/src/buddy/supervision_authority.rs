@@ -1125,7 +1125,7 @@ pub fn validate_chat_command(
             ..
         } => {}
         refact_chat_api::ChatCommand::GoalControl {
-            action,
+            action, work: None,
         } if action == "pause" || action == "stop" => {}
         _ => return Err("command is not supported by supervision".into()),
     }
@@ -2201,6 +2201,7 @@ mod tests {
             priority: false,
             command: refact_chat_api::ChatCommand::GoalControl {
                 action: "stop".into(),
+                work: None,
             },
             native_approval_guard: None,
             supervision_guard: None,

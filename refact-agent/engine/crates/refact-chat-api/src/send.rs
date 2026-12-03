@@ -85,18 +85,35 @@ pub struct ResolveDraftSettingsRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptGoalWorkRequest {
+    pub client_request_id: String,
+    pub work_id: String,
+    pub custody_revision: i64,
+    pub state_revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadGoalWorkRequest {
+    pub client_request_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TypedCommand {
     UserMessage(SendRequest),
     SetParamsVersioned(SetParamsVersionedRequest),
     OpenChat(OpenChatRequest),
     ResolveDraftSettings(ResolveDraftSettingsRequest),
+    AdoptGoalWork(AdoptGoalWorkRequest),
+    ReadGoalWork(ReadGoalWorkRequest),
 }
 
 pub fn is_typed_command_type(kind: &str) -> bool {
     matches!(
         kind,
-        "user_message" | "set_params_versioned" | "open_chat" | "resolve_draft_settings"
+        "user_message" | "set_params_versioned" | "open_chat" | "resolve_draft_settings" | "adopt_goal_work" | "read_goal_work"
     )
 }
 

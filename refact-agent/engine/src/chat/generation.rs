@@ -36,15 +36,15 @@ use super::instant_enrichment::{self, AtBoundary, InstantEnrichmentResult, Insta
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 
 use super::goal_monitor::handle_goal_turn_end;
+use super::queue::GoalWakePin;
 use super::types::*;
 use super::trajectories::{
-    ensure_frozen_prefix_for_exposure, first_system_prompt,
-    maybe_save_trajectory_background,
+    ensure_frozen_prefix_for_exposure, first_system_prompt, maybe_save_trajectory_background,
 };
-use super::tools::{process_tool_calls_once, ToolStepOutcome};
+use super::tools::{process_tool_calls_once_with_goal_execution, ToolStepOutcome};
 use super::prepare::{
-    build_canonical_openai_tools_from_aliases, prepare_chat_passthrough_with_model, ChatPrepareOptions,
-    PrepareOutcome,
+    build_canonical_openai_tools_from_aliases, prepare_chat_passthrough_with_model,
+    ChatPrepareOptions, PrepareOutcome,
 };
 use super::stream_core::{
     StreamRunParams, StreamCollector, normalize_tool_call, ChoiceFinal, LlmStreamError,
@@ -676,6 +676,14 @@ pub(crate) fn prepare_session_preamble_and_knowledge(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> futures::future::BoxFuture<'static, Option<AutomaticEnrichment>> {
+    prepare_preamble_for_wake(app, session_arc, None)
+}
+
+pub(super) fn prepare_preamble_for_wake(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    goal_wake: Option<GoalWakePin>,
+) -> futures::future::BoxFuture<'static, Option<AutomaticEnrichment>> {
     Box::pin(async move {
         let (turn_id, suppressed) = {
             let mut session = session_arc.lock().await;
@@ -704,7 +712,14 @@ pub(crate) fn prepare_session_preamble_and_knowledge(
             preamble.await;
         }
         super::request_timing::mark(super::request_timing::Stage::EnrichmentStart);
-        let enrichment = prepare_automatic_enrichment(&app, &session_arc, turn_id, suppressed).await;
+        let enrichment = prepare_automatic_enrichment(
+            &app,
+            &session_arc,
+            turn_id,
+            suppressed,
+            goal_wake.as_ref(),
+        )
+        .await;
         super::request_timing::mark(super::request_timing::Stage::EnrichmentEnd);
         preamble_span.finish(PerfOutcome::Success, None, None, None, None);
         if enrichment.is_some() {
@@ -894,8 +909,10 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
 
         let (chat_id, active_skill) = {
             let mut session = session_arc.lock().await;
-            if session.closed || settings_revision != session.settings_revision()
-                || authority != session.work_project_root || thread.task_meta != session.thread.task_meta
+            if session.closed
+                || settings_revision != session.settings_revision()
+                || authority != session.work_project_root
+                || thread.task_meta != session.thread.task_meta
                 || thread.worktree != session.thread.worktree
             {
                 return;
@@ -904,7 +921,9 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
                 session.skills_available_count = skills_info.available_count;
                 session.skills_included = skills_info.included_names.clone();
                 persist_preamble_messages(&mut session, &messages_with_preamble)
-            }) else { return; };
+            }) else {
+                return;
+            };
             if inserted > 0 {
                 info!("Saved {} preamble messages to session", inserted);
             }
@@ -936,7 +955,8 @@ type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
 
 #[cfg(test)]
 tokio::task_local! {
-    static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(super) static STREAM_CLAIM_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(super) static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
     static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
 }
@@ -953,7 +973,8 @@ pub(crate) async fn refresh_code_mode_status(
             session.active_command.model_override.clone(),
         )
     };
-    let status = compute_code_mode_status(app, &thread, allowed.clone(), model_override.as_deref()).await;
+    let status =
+        compute_code_mode_status(app, &thread, allowed.clone(), model_override.as_deref()).await;
     let mut session = session_arc.lock().await;
     if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
         && session.active_command.model_override == model_override
@@ -1149,6 +1170,7 @@ async fn prepare_automatic_enrichment(
     session_arc: &Arc<AMutex<ChatSession>>,
     turn_id: Option<u32>,
     suppressed: bool,
+    goal_wake: Option<&GoalWakePin>,
 ) -> Option<AutomaticEnrichment> {
     #[cfg(test)]
     if let Ok((entered, release)) = KNOWLEDGE_PREPARATION_GATE.try_with(Clone::clone) {
@@ -1160,10 +1182,14 @@ async fn prepare_automatic_enrichment(
     let inputs = {
         let mut session = session_arc.lock().await;
         let inputs = (|| {
+            if goal_wake.is_some_and(|pin| !pin.can_prepare(&session)) {
+                return None;
+            }
             if !is_agentic_mode_id(&session.thread.mode) {
                 return None;
             }
-            let ticket = InstantEnrichmentTicket::capture(app, &session)?;
+            let ticket =
+                InstantEnrichmentTicket::capture(app, &session)?.with_goal_wake(goal_wake.cloned());
             let knowledge = (!suppressed).then(|| capture_knowledge_input(&session)).flatten();
             let work = (settings.enabled && settings.auto_inject_enabled)
                 .then(|| WorkContextInput::capture(&mut session)).flatten();
@@ -1315,9 +1341,18 @@ pub async fn prepare_project_work_context(app: &AppState, session_arc: &Arc<AMut
     }
 }
 
-fn queue_context_at_tail(session: &mut ChatSession, source: &str, message: ChatMessage) -> Result<(), String> {
+fn queue_context_at_tail(
+    session: &mut ChatSession,
+    source: &str,
+    message: ChatMessage,
+) -> Result<(), String> {
     use refact_core::chat_types::{PendingDelivery, PushMode};
-    session.enqueue_delivery(PendingDelivery::new(vec![message], PushMode::Append, source, false))?;
+    session.enqueue_delivery(PendingDelivery::new(
+        vec![message],
+        PushMode::Append,
+        source,
+        false,
+    ))?;
     Ok(())
 }
 
@@ -1693,10 +1728,7 @@ pub(crate) async fn maybe_recover_after_length_stop(
         let Some(kind) = length_stop_kind(last) else {
             return false;
         };
-        (
-            kind,
-            length_stop_recovery_attempts(&session.messages),
-        )
+        (kind, length_stop_recovery_attempts(&session.messages))
     };
 
     if attempts >= MAX_LENGTH_STOP_RECOVERY_ATTEMPTS {
@@ -1815,10 +1847,7 @@ async fn handle_task_agent_reasoning_token_stop(
         (meta, finish_reason, usage, message_id, agent_chat_id)
     };
 
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
     if let Err(error) = crate::chat::task_agent_monitor::handle_agent_reasoning_token_limit_stop(
         app,
@@ -1885,6 +1914,7 @@ struct GenerationAttemptContext {
     chat_id: String,
     chat_label: String,
     abort_flag: Arc<AtomicBool>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     message_id: Option<String>,
 }
 
@@ -1928,6 +1958,19 @@ pub(crate) fn effective_generation_model<'a>(
         .unwrap_or(stored)
 }
 
+fn cancel_goal_wake_progress(session: &mut ChatSession) {
+    session.review_readiness_resume_nonce = None;
+    session.advance_current_turn_progress(TurnProgressStage::Cancelled);
+}
+
+fn goal_wake_superseded(session: &mut ChatSession, wake: Option<&GoalWakePin>) -> bool {
+    if wake.is_some_and(|pin| !pin.can_prepare(session)) {
+        cancel_goal_wake_progress(session);
+        return true;
+    }
+    false
+}
+
 async fn start_generation_iteration(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
@@ -1935,9 +1978,14 @@ async fn start_generation_iteration(
     turn_id: Option<u32>,
     admitted_send: bool,
     enrichment: Option<AutomaticEnrichment>,
+    goal_wake: Option<&GoalWakePin>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
 ) -> GenerationAttemptStart {
     {
         let mut session = session_arc.lock().await;
+        if goal_wake_superseded(&mut session, goal_wake) {
+            return GenerationAttemptStart::Stop;
+        }
         if park_pending_verifier_at_generation_boundary(&mut session) {
             return GenerationAttemptStart::Stop;
         }
@@ -2009,7 +2057,7 @@ async fn start_generation_iteration(
     };
 
     if let Some(agent_name) = fork_agent_name {
-        if instant_settings::capture_provider_scope().is_some() {
+        if instant_settings::capture_provider_scope().is_some() || goal_execution.is_some() {
             let error = "This reply cannot start with a context fork".to_owned();
             let mut session = session_arc.lock().await;
             session.append_error_message_deduped(&error);
@@ -2057,10 +2105,7 @@ async fn start_generation_iteration(
                 session.set_runtime_state(SessionState::Idle, None);
                 drop(session);
                 spawn_completion_activity_reaction(app.clone(), session_arc.clone()).await;
-                maybe_save_trajectory_background(
-                    app.clone(),
-                    session_arc.clone(),
-                );
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 return GenerationAttemptStart::Stop;
             }
             Err(e) => {
@@ -2094,7 +2139,14 @@ async fn start_generation_iteration(
                     CompressionCapOwner::Legacy
                 };
                 if let Err(error) =
-                    resolve_session_compression_cap(app, session_arc, &mut thread, window, owner)
+                    resolve_session_compression_cap(
+                        app,
+                        session_arc,
+                        &mut thread,
+                        window,
+                        owner,
+                        goal_execution.as_ref(),
+                    )
                         .await
                 {
                     if scope.is_some() && error.message == SETTINGS_DISPATCH_REFUSED {
@@ -2117,6 +2169,7 @@ async fn start_generation_iteration(
                 chat_id,
                 chat_label,
                 abort_flag,
+                goal_execution,
                 message_id: None,
             },
             result: Err(error.into()),
@@ -2124,7 +2177,11 @@ async fn start_generation_iteration(
     }
 
     let compaction = super::context_rebuild::apply_context_rebuild_with_reason(
-        gcx.clone(), session_arc, &thread, false, None,
+        gcx.clone(),
+        session_arc,
+        &thread,
+        false,
+        None,
     )
     .await;
     match compaction {
@@ -2153,13 +2210,62 @@ async fn start_generation_iteration(
         return GenerationAttemptStart::Stop;
     }
 
-    let (message_id, abort_flag, abort_token) = {
+    let (message_id, abort_flag, abort_token) = loop {
+        let custody = match goal_wake {
+            Some(pin) => pin.check_custody(app, session_arc).await.ok(),
+            None => None,
+        };
+        #[cfg(test)]
+        if let Ok((entered, release)) = STREAM_CLAIM_GATE.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
         let mut session = session_arc.lock().await;
+        let _registry = if let Some(pin) = goal_wake {
+            let Some(observed) = custody
+                .as_ref()
+                .filter(|_| pin.can_prepare(&session) && !app.gcx.shutdown.is_cancelled())
+            else {
+                cancel_goal_wake_progress(&mut session);
+                return GenerationAttemptStart::Stop;
+            };
+            if pin.source_changed(&session, observed) {
+                continue;
+            }
+            if !pin.can_claim(&session, observed) {
+                cancel_goal_wake_progress(&mut session);
+                return GenerationAttemptStart::Stop;
+            }
+            match app.chat.sessions.try_read() {
+                Ok(registry)
+                    if registry
+                        .get(&session.chat_id)
+                        .is_some_and(|owner| Arc::ptr_eq(owner, session_arc)) =>
+                {
+                    Some(registry)
+                }
+                Ok(_) => {
+                    cancel_goal_wake_progress(&mut session);
+                    return GenerationAttemptStart::Stop;
+                }
+                Err(_) => {
+                    drop(session);
+                    drop(custody);
+                    tokio::select! {
+                        _ = app.gcx.shutdown.cancelled() => {},
+                        _ = app.chat.sessions.read() => {},
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         match session.start_stream() {
             Some((message_id, abort_flag)) => {
-                session.delivery_wake_sources.clear();
+                session.clear_delivery_wake_sources();
                 let notify = session.execution_cancellation.clone();
-                (message_id, abort_flag, notify)
+                break (message_id, abort_flag, notify);
             }
             None => {
                 warn!(
@@ -2186,7 +2292,15 @@ async fn start_generation_iteration(
         );
         ev.chat_id = Some(chat_id.to_string());
         let sink = app.buddy_event_sink.clone();
-        super::observations::publish(&app, &session_arc, &mut live, super::observations::Kind::ChatStarted, async move { sink.enqueue_event(ev).await; });
+        super::observations::publish(
+            &app,
+            &session_arc,
+            &mut live,
+            super::observations::Kind::ChatStarted,
+            async move {
+                sink.enqueue_event(ev).await;
+            },
+        );
         let mut ev = make_runtime_event(
             "streaming",
             &format!("Generating reply in '{}'", chat_label),
@@ -2200,7 +2314,15 @@ async fn start_generation_iteration(
         ev.persistent = true;
         ev.chat_id = Some(chat_id.to_string());
         let sink = app.buddy_event_sink.clone();
-        super::observations::publish(&app, &session_arc, &mut live, super::observations::Kind::Streaming, async move { sink.enqueue_event(ev).await; });
+        super::observations::publish(
+            &app,
+            &session_arc,
+            &mut live,
+            super::observations::Kind::Streaming,
+            async move {
+                sink.enqueue_event(ev).await;
+            },
+        );
     }
 
     drop(_operation);
@@ -2215,6 +2337,8 @@ async fn start_generation_iteration(
         stream_prepare_started_at,
         progress,
         admitted_send,
+        goal_wake,
+        goal_execution.clone(),
     )
     .await;
     return GenerationAttemptStart::Generated {
@@ -2223,6 +2347,7 @@ async fn start_generation_iteration(
             chat_id,
             chat_label,
             abort_flag,
+            goal_execution,
             message_id: Some(message_id),
         },
         result: generation_result,
@@ -2366,14 +2491,17 @@ async fn process_successful_generation(
     let (effective_n_ctx, image_token_mode) =
         generation_context_budget(gcx, &model_id, context_tokens_cap).await;
 
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
     drop(operation);
-    let outcome =
-        process_tool_calls_once(app.clone(), session_arc.clone(), &mode_id, model_id_opt).await;
+    let outcome = process_tool_calls_once_with_goal_execution(
+        app.clone(),
+        session_arc.clone(),
+        &mode_id,
+        model_id_opt,
+        context.goal_execution.clone(),
+    )
+    .await;
     handle_tool_step_outcome(
         app,
         session_arc,
@@ -2435,10 +2563,7 @@ async fn handle_tool_step_outcome(
             )
             .await
             {
-                maybe_save_trajectory_background(
-                    app.clone(),
-                    session_arc.clone(),
-                );
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 return GenerationLoopControl::Continue;
             }
             let should_continue = {
@@ -2573,14 +2698,31 @@ fn review_continuation_is_current(
         && serde_json::to_value(&session.thread).ok().as_ref() == Some(&pending.thread_fingerprint)
 }
 
-pub(crate) async fn take_ready_review_continuation(session_arc: &Arc<AMutex<ChatSession>>) -> bool {
+pub(super) struct ReadyReviewResume {
+    nonce: String,
+    goal_wake: Option<GoalWakePin>,
+}
+
+impl ReadyReviewResume {
+    pub(super) async fn run(self, app: AppState, session: Arc<AMutex<ChatSession>>) {
+        start_generation_for_wake(app, session.clone(), None, self.goal_wake).await;
+        let mut live = session.lock().await;
+        if live.review_readiness_resume_nonce.as_deref() == Some(self.nonce.as_str()) {
+            live.review_readiness_resume_nonce = None;
+        }
+    }
+}
+
+pub(super) async fn take_ready_review_continuation(
+    session_arc: &Arc<AMutex<ChatSession>>,
+) -> Option<ReadyReviewResume> {
     let mut session = session_arc.lock().await;
     let Some(pending) = session.review_readiness_pending.as_ref() else {
-        return false;
+        return None;
     };
     if !review_continuation_is_current(&session, pending) {
         session.invalidate_review_readiness();
-        return false;
+        return None;
     }
     if !pending.ready
         || !session.command_queue.is_empty()
@@ -2591,15 +2733,18 @@ pub(crate) async fn take_ready_review_continuation(session_arc: &Arc<AMutex<Chat
         || !session.runtime.pause_reasons.is_empty()
         || session.runner_lease.is_some()
     {
-        return false;
+        return None;
     }
     let pending = session
         .review_readiness_pending
         .take()
         .expect("checked pending");
     session.active_command = pending.command;
-    session.review_readiness_resume_nonce = Some(pending.turn_nonce);
-    true
+    session.review_readiness_resume_nonce = Some(pending.turn_nonce.clone());
+    Some(ReadyReviewResume {
+        nonce: pending.turn_nonce,
+        goal_wake: pending.goal_wake,
+    })
 }
 
 async fn park_review_readiness(
@@ -2607,6 +2752,7 @@ async fn park_review_readiness(
     session_arc: Arc<AMutex<ChatSession>>,
     receipt: crate::tool_jobs::JobReceipt,
     turn_nonce: String,
+    goal_wake: Option<GoalWakePin>,
 ) {
     let (chat_id, cancelled) = {
         let mut session = session_arc.lock().await;
@@ -2627,6 +2773,7 @@ async fn park_review_readiness(
             turn_nonce: turn_nonce.clone(),
             receipt: receipt.clone(),
             command,
+            goal_wake,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap_or_default(),
             cancelled: cancelled.clone(),
@@ -2706,10 +2853,19 @@ pub(crate) fn start_generation_with_enrichment(
     session_arc: Arc<AMutex<ChatSession>>,
     enrichment: Option<AutomaticEnrichment>,
 ) -> futures::future::BoxFuture<'static, ()> {
+    start_generation_for_wake(app, session_arc, enrichment, None)
+}
+
+pub(super) fn start_generation_for_wake(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    enrichment: Option<AutomaticEnrichment>,
+    goal_wake: Option<GoalWakePin>,
+) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         let admitted_send = session_arc.lock().await.has_pending_settings_dispatch();
         let use_committed_caps = admitted_send || app.gcx.published_chat_caps.load().is_some();
-        let run = start_generation_inner(app, session_arc, admitted_send, enrichment);
+        let run = start_generation_inner(app, session_arc, admitted_send, enrichment, goal_wake);
         if use_committed_caps {
             instant_settings::with_cache_only_caps(run).await;
         } else {
@@ -2723,6 +2879,7 @@ fn start_generation_inner(
     session_arc: Arc<AMutex<ChatSession>>,
     admitted_send: bool,
     mut enrichment: Option<AutomaticEnrichment>,
+    goal_wake: Option<GoalWakePin>,
 ) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
         let gcx = app.gcx.clone();
@@ -2731,8 +2888,9 @@ fn start_generation_inner(
             return;
         }
         let turn_id = {
-            let session = session_arc.lock().await;
-            if session.runner_lease.is_some()
+            let mut session = session_arc.lock().await;
+            if goal_wake_superseded(&mut session, goal_wake.as_ref())
+                || session.runner_lease.is_some()
                 || session.review_readiness_pending.is_some()
                 || session.verifier_readiness_pending.is_some()
             {
@@ -2797,10 +2955,7 @@ fn start_generation_inner(
         let Some(Some(mut turn_guard)) =
             super::recovery::within_budget(&session_arc, preparation).await
         else {
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
             return;
         };
         loop {
@@ -2814,6 +2969,9 @@ fn start_generation_inner(
             };
             let resume_tools = {
                 let mut session = session_arc.lock().await;
+                if goal_wake_superseded(&mut session, goal_wake.as_ref()) {
+                    break;
+                }
                 if session.planner_paused() {
                     false
                 } else {
@@ -2833,6 +2991,7 @@ fn start_generation_inner(
                         thread,
                         chat_id,
                         abort_flag: session.abort_flag.clone(),
+                        goal_execution: turn_guard.goal_execution(),
                         message_id: None,
                     }
                 };
@@ -2843,11 +3002,12 @@ fn start_generation_inner(
                 )
                 .await;
                 drop(operation);
-                let outcome = process_tool_calls_once(
+                let outcome = process_tool_calls_once_with_goal_execution(
                     app.clone(),
                     session_arc.clone(),
                     &context.thread.mode,
                     Some(&context.thread.model),
+                    turn_guard.goal_execution(),
                 )
                 .await;
                 match handle_tool_step_outcome(
@@ -2896,7 +3056,14 @@ fn start_generation_inner(
                 instant_settings::with_provider_scope(
                     scope,
                     start_generation_iteration(
-                        &app, &session_arc, &gcx, turn_id, admitted_send, enrichment.take(),
+                        &app,
+                        &session_arc,
+                        &gcx,
+                        turn_id,
+                        admitted_send,
+                        enrichment.take(),
+                        goal_wake.as_ref(),
+                        turn_guard.goal_execution(),
                     ),
                 ),
             )
@@ -2917,10 +3084,7 @@ fn start_generation_inner(
                 &generation_result,
                 Ok(GenerationResult::PausedForUserDecision | GenerationResult::PendingReadiness)
             ) {
-                maybe_save_trajectory_background(
-                    app.clone(),
-                    session_arc.clone(),
-                );
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 break;
             }
 
@@ -2952,10 +3116,7 @@ fn start_generation_inner(
             let mut session = session_arc.lock().await;
             session.recovery_budget = None;
         }
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
 
         {
             let session = session_arc.lock().await;
@@ -2969,35 +3130,124 @@ fn start_generation_inner(
     })
 }
 
+/// A run token that differs from the previous run's and, being random rather than derived from a
+/// clock, from any token issued before the chat was reopened. It stays within 53 bits so JSON
+/// consumers read it exactly.
+pub(crate) fn next_run_serial(previous: u64) -> u64 {
+    run_serial_from(uuid::Uuid::new_v4().as_u128() as u64, previous)
+}
+
+pub(crate) fn run_serial_from(random: u64, previous: u64) -> u64 {
+    const MASK: u64 = (1 << 53) - 1;
+    let token = (random & MASK).max(1);
+    if token == previous {
+        token % MASK + 1
+    } else {
+        token
+    }
+}
+
 /// Tracks how many generation turns are in flight for a session, so
 /// `when_idle` deliveries wait for the real end of the turn instead of an
 /// intermediate `Idle` between tool steps.
 struct TurnDepthGuard {
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     released: bool,
 }
 
 impl TurnDepthGuard {
-    async fn enter(
-        app: AppState,
-        session_arc: Arc<AMutex<ChatSession>>,
-    ) -> Option<Self> {
-        {
+    async fn enter(app: AppState, session_arc: Arc<AMutex<ChatSession>>) -> Option<Self> {
+        let mut revoked = None;
+        let goal_execution = 'admit: {
             let mut session = session_arc.lock().await;
             if session.runner_lease.is_some() {
                 return None;
             }
+            let goal_execution = if session.turn_depth == 0 {
+                if let Some(authority) = session
+                    .project_goal_run
+                    .as_ref()
+                    .filter(|_| session.project_goal_custody.is_some())
+                    .map(|owner| owner.authority())
+                {
+                    session.cancel_execution();
+                    if authority.validate().await.is_err() {
+                        revoked = session.project_goal_run.take();
+                        session.project_goal_execution = None;
+                        if session.goal.as_ref().is_some_and(|goal| {
+                            matches!(goal.status, GoalStatus::Active | GoalStatus::Verifying)
+                        }) {
+                            session.goal_set_status_reason(GoalStatus::Stopped, "adopted_goal_revoked");
+                        }
+                        break 'admit None;
+                    }
+                    if app.gcx.shutdown.is_cancelled()
+                        || app.runtime.shutdown_flag.load(Ordering::Acquire)
+                        || !app.chat.sessions.try_read().is_ok_and(|sessions| {
+                            sessions
+                                .get(&session.chat_id)
+                                .is_some_and(|current| Arc::ptr_eq(current, &session_arc))
+                        })
+                    {
+                        return None;
+                    }
+                    session.begin_execution_origin();
+                    let proof = Arc::new(crate::chat::goal_execution::GoalExecution::capture(
+                        authority,
+                        &session_arc,
+                        &session,
+                    )?);
+                    session.project_goal_execution = Some(proof.clone());
+                    Some(proof)
+                } else {
+                    session.begin_execution_origin();
+                    session.project_goal_execution = None;
+                    None
+                }
+            } else if let Some(proof) = session.project_goal_execution.clone() {
+                if proof.owner.as_ptr() != Arc::as_ptr(&session_arc)
+                    || !proof.matches(&session)
+                    || proof.authority.validate().await.is_err()
+                    || app.gcx.shutdown.is_cancelled()
+                    || app.runtime.shutdown_flag.load(Ordering::Acquire)
+                    || !app.chat.sessions.try_read().is_ok_and(|sessions| {
+                        sessions
+                            .get(&session.chat_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &session_arc))
+                    })
+                {
+                    return None;
+                }
+                Some(proof)
+            } else {
+                None
+            };
             if session.turn_depth == 0 {
-                session.begin_execution_origin();
+                session.run_serial = next_run_serial(session.run_serial);
             }
             session.turn_depth = session.turn_depth.saturating_add(1);
-        }
+            Some(goal_execution)
+        };
+        let Some(goal_execution) = goal_execution else {
+            if let Some(mut owner) = revoked {
+                if let Err(error) = owner.settle().await {
+                    tracing::warn!(%error, "could not settle a revoked adopted goal attempt");
+                }
+            }
+            return None;
+        };
         Some(Self {
             app,
             session_arc,
+            goal_execution,
             released: false,
         })
+    }
+
+    fn goal_execution(&self) -> Option<Arc<super::goal_execution::GoalExecution>> {
+        self.goal_execution.clone()
     }
 
     /// Release synchronously so a following drain observes the finished turn.
@@ -3009,6 +3259,7 @@ impl TurnDepthGuard {
         session.turn_depth = session.turn_depth.saturating_sub(1);
         session.state_changed.notify_waiters();
         if session.turn_depth == 0 {
+            session.project_goal_execution = None;
             session.live_diagnostics.clear_accepted();
             session.end_turn_settings();
         }
@@ -3016,12 +3267,13 @@ impl TurnDepthGuard {
         session.queue_notify.notify_one();
         self.released = true;
         let chat_id = session.chat_id.clone();
+        let outermost = session.turn_depth == 0;
         drop(session);
         if enrichment_appended {
-            maybe_save_trajectory_background(
-                self.app.clone(),
-                self.session_arc.clone(),
-            );
+            maybe_save_trajectory_background(self.app.clone(), self.session_arc.clone());
+        }
+        if outermost {
+            super::goal_retention::finish_adopted_turn(&self.session_arc).await;
         }
         crate::tasks::admission::synchronize(&self.app, &chat_id).await;
     }
@@ -3040,6 +3292,7 @@ impl Drop for TurnDepthGuard {
             session.turn_depth = session.turn_depth.saturating_sub(1);
             session.state_changed.notify_waiters();
             if session.turn_depth == 0 {
+                session.project_goal_execution = None;
                 session.live_diagnostics.clear_accepted();
                 session.end_turn_settings();
             }
@@ -3052,7 +3305,11 @@ impl Drop for TurnDepthGuard {
             }
             session.drain_post_tool_side_effects();
             session.queue_notify.notify_one();
+            let outermost = session.turn_depth == 0;
             drop(session);
+            if outermost {
+                crate::chat::goal_retention::finish_adopted_turn(&session_arc).await;
+            }
             crate::chat::delivery::drain_deliveries_at_boundary(app, session_arc).await;
         });
     }
@@ -3071,12 +3328,18 @@ async fn resolve_session_compression_cap(
     thread: &mut ThreadParams,
     model_window: usize,
     owner: CompressionCapOwner<'_>,
+    goal_execution: Option<&Arc<super::goal_execution::GoalExecution>>,
 ) -> Result<(), LlmStreamError> {
     let changed = {
         let mut session = match &owner {
-            CompressionCapOwner::Versioned(scope, _) => scope.lock_for_boundary(false, false).await?,
+            CompressionCapOwner::Versioned(scope, _) => {
+                scope.lock_for_boundary(false, false).await?
+            }
             _ => session_arc.lock().await,
         };
+        if goal_execution.is_some_and(|pin| !pin.matches(&session)) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
         let changed = match owner {
             CompressionCapOwner::Versioned(scope, model_id) => scope
                 .resolve_compression_cap_locked(
@@ -3117,10 +3380,7 @@ async fn resolve_session_compression_cap(
         changed
     };
     if changed {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     Ok(())
 }
@@ -3184,10 +3444,7 @@ async fn prepare_review_context_at_boundary(
         deliver_review_context_at_boundary(&mut session, context)?
     };
     if appended {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     Ok(())
 }
@@ -3231,6 +3488,8 @@ pub async fn run_llm_generation(
         stream_prepare_started_at,
         None,
         false,
+        None,
+        None,
     )
     .await
 }
@@ -3246,6 +3505,8 @@ async fn run_llm_generation_with_progress(
     stream_prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
     admitted_send: bool,
+    goal_wake: Option<&GoalWakePin>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
 ) -> Result<GenerationResult, LlmStreamError> {
     use crate::tools::tools_list::{
         project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
@@ -3271,7 +3532,9 @@ async fn run_llm_generation_with_progress(
         let shutdown = gcx.shutdown.clone();
         if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
             execution.cancel();
-            return Err("Aborted while waiting for execution capacity".to_owned().into());
+            return Err("Aborted while waiting for execution capacity"
+                .to_owned()
+                .into());
         }
         let operation = tokio::select! {
             result = execution.begin_operation() => result.map_err(|e| e.to_string())?,
@@ -3287,12 +3550,14 @@ async fn run_llm_generation_with_progress(
         .await
         .map_err(|e| e.message)?;
     let model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
-    let published_provider = (admitted_send || scope.is_some()).then(|| {
-        super::stream_core::PublishedProvider::new(&model_rec.base.id, &authorities)
-    });
+    let published_provider = (admitted_send || scope.is_some())
+        .then(|| super::stream_core::PublishedProvider::new(&model_rec.base.id, &authorities));
     if let Some(provider) = &published_provider {
         provider.verify_published(&gcx.provider_dispatch_authority)?;
     }
+    let execution_current = |session: &ChatSession| {
+        goal_execution.as_ref().map_or(true, |pin| pin.matches(session))
+    };
     let settings_current = |session: &ChatSession| {
         if scope.is_some() {
             let mut effective = session.effective_thread();
@@ -3321,7 +3586,15 @@ async fn run_llm_generation_with_progress(
         Some(scope) => CompressionCapOwner::Versioned(scope, &model_rec.base.id),
         None => CompressionCapOwner::Legacy,
     };
-    resolve_session_compression_cap(&app, &session_arc, &mut thread, model_n_ctx, owner).await?;
+    resolve_session_compression_cap(
+        &app,
+        &session_arc,
+        &mut thread,
+        model_n_ctx,
+        owner,
+        goal_execution.as_ref(),
+    )
+    .await?;
     check_aborted_before_stream(&abort_flag)?;
 
     let execution_scope = thread
@@ -3388,6 +3661,9 @@ async fn run_llm_generation_with_progress(
 
     let (mut messages, existing_frozen_prefix) = {
         let mut session = session_arc.lock().await;
+        if !execution_current(&session) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
         if crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
             session.set_code_mode_status(code_mode);
         }
@@ -3434,6 +3710,9 @@ async fn run_llm_generation_with_progress(
     });
     let (frozen_request_prefix, installed_frozen_prefix) = {
         let mut session = session_arc.lock().await;
+        if !execution_current(&session) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
         if !settings_current(&session) {
             return Err(
                 "Chat parameters changed while preparing the request. Please retry."
@@ -3455,10 +3734,7 @@ async fn run_llm_generation_with_progress(
         (session.thread.frozen_request_prefix.clone(), installed)
     };
     if installed_frozen_prefix {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
 
     let effective_n_ctx = match thread.context_tokens_cap {
@@ -3514,13 +3790,15 @@ async fn run_llm_generation_with_progress(
         thread.worktree.clone(),
     )
     .await;
+    let mut ccx = ccx;
+    ccx.goal_execution = goal_execution.clone();
     let ccx_arc = Arc::new(AMutex::new(ccx));
 
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
         append_only_history: true,
         allow_at_commands: true,
-        allow_tool_prerun: true,
+        allow_tool_prerun: goal_execution.is_none(),
         supports_tools: model_rec.supports_tools,
         parallel_tool_calls: thread.parallel_tool_calls,
         cache_control: CacheControl::Ephemeral,
@@ -3556,7 +3834,7 @@ async fn run_llm_generation_with_progress(
             // Release all admission/transition guards before starting the observer.
             drop(_operation);
             drop(_board_operation);
-            park_review_readiness(app, session_arc, receipt, turn_nonce).await;
+            park_review_readiness(app, session_arc, receipt, turn_nonce, goal_wake.cloned()).await;
             return Ok(GenerationResult::PendingReadiness);
         }
     };
@@ -3568,6 +3846,9 @@ async fn run_llm_generation_with_progress(
 
     {
         let mut session = session_arc.lock().await;
+        if !execution_current(&session) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
+        }
         if !settings_current(&session) {
             return Err(
                 "Chat parameters changed while preparing the request. Please retry."
@@ -3593,6 +3874,7 @@ async fn run_llm_generation_with_progress(
             stream_prepare_started_at,
             expected_board_execution,
             progress,
+            goal_execution,
         ),
     )
     .await
@@ -3866,9 +4148,11 @@ enum StreamAttemptOutcome {
     Completed(StreamAttemptResult),
 }
 
-
 #[cfg(test)]
-tokio::task_local! { static FORCE_FENCE_HELD: bool; }
+tokio::task_local! {
+    static FORCE_FENCE_HELD: bool;
+    static GOAL_REPLY_COMMIT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
 
 async fn run_stream_attempt(
     app: &AppState,
@@ -3881,6 +4165,7 @@ async fn run_stream_attempt(
     chat_id: &str,
     expected_board_execution: Option<&Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
+    goal_run: Option<Arc<GoalStreamExecution>>,
 ) -> StreamAttemptOutcome {
     #[cfg(test)]
     let forced = FORCE_FENCE_HELD.try_with(|_| ()).is_ok();
@@ -3894,7 +4179,9 @@ async fn run_stream_attempt(
     let current = match result {
         Ok(current) => current,
         Err(crate::tasks::admission::ExecutionUnavailable::Held) => {
-            let reason = if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            let reason = if abort_flag.load(Ordering::Acquire)
+                || app.runtime.shutdown_flag.load(Ordering::Acquire)
+            {
                 "Execution paused by abort or shutdown; resume generation when ready."
             } else {
                 "Session busy at the execution fence; retry generation when other session work finishes."
@@ -3902,13 +4189,21 @@ async fn run_stream_attempt(
             let mut session = session_arc.lock().await;
             session.add_message(make_ui_only_error_message(reason));
             session.set_runtime_state(SessionState::Paused, Some(reason.to_string()));
-            let meta = session.thread.task_meta.clone().filter(|meta| meta.role == "agents");
+            let meta = session
+                .thread
+                .task_meta
+                .clone()
+                .filter(|meta| meta.role == "agents");
             drop(session);
             if let Some(meta) = meta.filter(|_| !abort_flag.load(Ordering::Acquire)) {
                 let app = app.clone();
                 let chat_id = chat_id.to_owned();
                 tokio::spawn(async move {
-                    if let Err(error) = super::task_agent_monitor::record_paused_agent_attention(app, &meta, &chat_id).await {
+                    if let Err(error) = super::task_agent_monitor::record_paused_agent_attention(
+                        app, &meta, &chat_id,
+                    )
+                    .await
+                    {
                         warn!(%error, "Could not record paused agent attention");
                     }
                 });
@@ -3916,7 +4211,10 @@ async fn run_stream_attempt(
             return StreamAttemptOutcome::Paused;
         }
         Err(reason) => {
-            super::session_runtime::interrupt_board_execution(&mut *session_arc.lock().await, reason);
+            super::session_runtime::interrupt_board_execution(
+                &mut *session_arc.lock().await,
+                reason,
+            );
             return StreamAttemptOutcome::Paused;
         }
     };
@@ -3942,7 +4240,9 @@ async fn run_stream_attempt(
         }
         super::request_timing::mark(super::request_timing::Stage::PrivacyStart);
         let clearance = crate::privacy::filename_filter::check_messages(
-            &app.gcx, &llm_request.messages, &model_rec.base.id,
+            &app.gcx,
+            &llm_request.messages,
+            &model_rec.base.id,
         );
         super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
         if let Err(message) = clearance {
@@ -3957,6 +4257,7 @@ async fn run_stream_attempt(
         )
     };
     let params = StreamRunParams {
+        goal_run: goal_run.clone(),
         recovery_budget,
         llm_request: llm_request.clone(),
         model_rec: model_rec.base.clone(),
@@ -3973,10 +4274,13 @@ async fn run_stream_attempt(
     let mut provider_scope = instant_settings::capture_provider_scope();
     let count_handoff = super::stream_core::CountHandoff::default();
     let scoped_count = provider_scope.is_some();
+    let count_allowed = params.goal_run.is_none();
     let (count_permission, count_signal) = if let Some(scope) = provider_scope.as_mut() {
+        scope.main_request = true;
+        scope.count_start = None;
+        if count_allowed {
         let (send, wake) = tokio::sync::oneshot::channel();
         let signal = Arc::new(std::sync::Mutex::new(Some(send)));
-        scope.main_request = true;
         scope.count_start = Some(signal.clone());
         (
             Some(crate::chat::cloud_token_count::ScopedCount {
@@ -3988,8 +4292,13 @@ async fn run_stream_attempt(
         )
     } else {
         (None, None)
+        }
+    } else {
+        (None, None)
     };
-    let cloud_input_usage_task = if scoped_count || !llm_request.append_only_history || !has_sent_history {
+    let cloud_input_usage_task = if count_allowed
+        && (scoped_count || !llm_request.append_only_history || !has_sent_history)
+    {
         crate::chat::cloud_token_count::spawn_input_token_count_task(
             app.gcx.clone(),
             app.runtime.http_client.clone(),
@@ -4009,7 +4318,9 @@ async fn run_stream_attempt(
     let session_arc_emitter = session_arc.clone();
     let first_content_started_at = stream_prepare_started_at;
     let emitter_chat_id = chat_id.to_string();
-    let expected_message_id = if let Some(progress) = &progress {
+    let expected_message_id = if let Some(pin) = &goal_run {
+        Some(pin.draft_id.clone())
+    } else if let Some(progress) = &progress {
         Some(progress.message_id().to_owned())
     } else {
         session_arc
@@ -4208,7 +4519,94 @@ fn recover_stream_tool_calls(
 
 enum AttemptResult {
     Retry,
+    Superseded,
     Success(ChoiceFinal, LlmCallEvent),
+}
+
+pub(crate) struct GoalStreamExecution {
+    pub(super) execution: Arc<super::goal_execution::GoalExecution>,
+    draft_id: String,
+}
+
+impl GoalStreamExecution {
+    pub(super) fn capture(
+        execution: Arc<super::goal_execution::GoalExecution>,
+        live: &ChatSession,
+    ) -> Option<Arc<Self>> {
+        let pin = Arc::new(Self {
+            execution,
+            draft_id: live.draft_message.as_ref()?.message_id.clone(),
+        });
+        pin.matches(live).then_some(pin)
+    }
+
+    pub(super) fn matches(&self, live: &ChatSession) -> bool {
+        self.execution.matches(live)
+            && !live.abort_flag.load(Ordering::Acquire)
+            && live.runtime.state == SessionState::Generating
+            && live
+                .draft_message
+                .as_ref()
+                .is_some_and(|draft| draft.message_id == self.draft_id)
+    }
+}
+
+async fn with_stream_result_session<T>(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    goal_stream: Option<&GoalStreamExecution>,
+    apply: impl FnOnce(&mut ChatSession) -> T,
+) -> Option<T> {
+    let Some(goal_stream) = goal_stream else {
+        return Some(apply(&mut *session_arc.lock().await));
+    };
+    if goal_stream.execution.owner.as_ptr() != Arc::as_ptr(session_arc) {
+        return None;
+    }
+    let sessions = &app.chat.sessions;
+    loop {
+        let mut live = session_arc.lock().await;
+        if app.gcx.shutdown.is_cancelled() || !goal_stream.matches(&live) {
+            return None;
+        }
+        let authority = goal_stream.execution.authority.validate().await;
+        let registered = match sessions.try_read() {
+            Ok(registered) => registered,
+            Err(_) => {
+                drop(live);
+                tokio::select! {
+                    _ = app.gcx.shutdown.cancelled() => return None,
+                    _ = sessions.read() => {},
+                }
+                continue;
+            }
+        };
+        if app.gcx.shutdown.is_cancelled()
+            || !goal_stream.matches(&live)
+            || !registered
+                .get(&live.chat_id)
+                .is_some_and(|current| Arc::ptr_eq(current, session_arc))
+        {
+            return None;
+        }
+        if let Err(error) = authority {
+            tracing::debug!(%error, "durable goal provider result refused");
+            let evidence = live
+                .draft_message
+                .as_ref()
+                .and_then(super::trajectories::interrupted_draft_view);
+            live.discard_draft_for_pause();
+            if let Some(evidence) = evidence {
+                live.add_message(evidence);
+            }
+            live.set_runtime_state(
+                SessionState::Paused,
+                Some("Goal attempt no longer has authority to use the provider result".into()),
+            );
+            return None;
+        }
+        return Some(apply(&mut live));
+    }
 }
 
 async fn complete_stream_generation(
@@ -4219,13 +4617,19 @@ async fn complete_stream_generation(
     pending_success_event: LlmCallEvent,
     needs_manual_length_stop: bool,
     draft_id: Option<&str>,
+    goal_stream: Option<&GoalStreamExecution>,
 ) -> bool {
     let usage_for_pricing = session_arc.lock().await.draft_usage.clone();
     let metering_usd = usage_for_pricing
         .as_ref()
         .and_then(|usage| generation_metering_usd(app, model_rec, usage));
 
-    {
+    #[cfg(test)]
+    if let Ok((entered, release)) = GOAL_REPLY_COMMIT_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    with_stream_result_session(app, session_arc, goal_stream, |session| {
         let mut success_event = pending_success_event;
         success_event.cost_usd = metering_usd.as_ref().map(|m| m.total_usd);
         if let Some(sender) = &app.model.llm_stats_sender {
@@ -4233,17 +4637,17 @@ async fn complete_stream_generation(
                 tracing::warn!("stats: channel full, dropping LLM call event");
             }
         }
-    }
-
-    let mut session = session_arc.lock().await;
     reconcile_stream_draft(
-        &mut session,
+            session,
         model_rec,
         result,
         metering_usd,
         needs_manual_length_stop,
         draft_id,
     )
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn reconcile_stream_draft(
@@ -4259,9 +4663,10 @@ fn reconcile_stream_draft(
             .recovery_budget
             .as_ref()
             .is_some_and(|budget| budget.check().is_err())
-        || session.draft_message.as_ref().is_none_or(|draft| {
-            draft_id.is_some_and(|id| draft.message_id != id)
-        })
+        || session
+            .draft_message
+            .as_ref()
+            .is_none_or(|draft| draft_id.is_some_and(|id| draft.message_id != id))
     {
         return false;
     }
@@ -4362,6 +4767,7 @@ async fn finish_stream_attempt(
     call_ts_end: String,
     results: Result<Vec<ChoiceFinal>, LlmStreamError>,
     partial_output_emitted: bool,
+    goal_stream: Option<&GoalStreamExecution>,
 ) -> Result<AttemptResult, LlmStreamError> {
     const TEMPERATURE_BUMP: f32 = 0.1;
     const MAX_RETRY_TEMPERATURE: f32 = 0.5;
@@ -4439,8 +4845,14 @@ async fn finish_stream_attempt(
         }
     }
     if let Some(usage) = result.usage.clone() {
-        let mut session = session_arc.lock().await;
+        if with_stream_result_session(app, session_arc, goal_stream, |session| {
         session.draft_usage = Some(usage);
+        })
+        .await
+        .is_none()
+        {
+            return Ok(AttemptResult::Superseded);
+        }
     }
 
     recover_stream_tool_calls(&mut result, &llm_request.tools).map_err(|mut error| {
@@ -4515,8 +4927,7 @@ async fn finish_stream_attempt(
                 "Empty assistant response at T={}, retrying with T={:.1} (attempt {}/{})",
                 current_temp_display, next_temp, attempt, max_attempts
             );
-            {
-                let mut session = session_arc.lock().await;
+            if with_stream_result_session(app, session_arc, goal_stream, |session| {
                 if let Some(ref mut draft) = session.draft_message {
                     draft.content = ChatContent::SimpleText(String::new());
                     draft.tool_calls = None;
@@ -4527,6 +4938,11 @@ async fn finish_stream_attempt(
                     draft.extra = serde_json::Map::new();
                 }
                 session.draft_usage = None;
+            })
+            .await
+            .is_none()
+            {
+                return Ok(AttemptResult::Superseded);
             }
             return Ok(AttemptResult::Retry);
         } else {
@@ -4600,6 +5016,7 @@ async fn run_streaming_generation(
     stream_prepare_started_at: Option<Instant>,
     expected_board_execution: Option<Arc<crate::agents::execution::RunExecution>>,
     progress: Option<StreamProgress>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -4620,6 +5037,22 @@ async fn run_streaming_generation(
         )
     };
     let mode_for_stats = canonicalize_mode_for_stats(&mode);
+    let goal_stream = if let Some(execution) = &goal_execution {
+        let live = session_arc.lock().await;
+        let Some(pin) = GoalStreamExecution::capture(execution.clone(), &live) else {
+            return Ok(GenerationResult::PausedForUserDecision);
+        };
+        if !Arc::ptr_eq(&live.abort_flag, &abort_flag)
+            || progress
+                .as_ref()
+                .is_some_and(|progress| progress.message_id() != pin.draft_id)
+        {
+            return Ok(GenerationResult::PausedForUserDecision);
+        }
+        Some(pin)
+    } else {
+        None
+    };
 
     const TEMPERATURE_BUMP: f32 = 0.1;
     const MAX_RETRY_TEMPERATURE: f32 = 0.5;
@@ -4653,6 +5086,7 @@ async fn run_streaming_generation(
             &chat_id,
             expected_board_execution.as_ref(),
             progress.clone(),
+            goal_stream.clone(),
         )
         .await;
         let StreamAttemptOutcome::Completed(attempt_result) = attempt_result else {
@@ -4668,7 +5102,16 @@ async fn run_streaming_generation(
             call_ts_end,
         } = attempt_result;
 
-        match finish_stream_attempt(
+        if let Some(pin) = &goal_stream {
+            if draft_id.as_deref() != Some(pin.draft_id.as_str())
+                || with_stream_result_session(&app, &session_arc, Some(pin), |_| ())
+                    .await
+                    .is_none()
+            {
+                return Ok(GenerationResult::PausedForUserDecision);
+            }
+        }
+        let finished = finish_stream_attempt(
             &app,
             &session_arc,
             &llm_request,
@@ -4688,9 +5131,11 @@ async fn run_streaming_generation(
             call_ts_end,
             results,
             partial_output_emitted,
+            goal_stream.as_deref(),
         )
-        .await
-        {
+        .await;
+        match finished {
+            Ok(AttemptResult::Superseded) => return Ok(GenerationResult::PausedForUserDecision),
             Ok(AttemptResult::Success(result, event)) => {
                 break (result, event, partial_output_emitted, draft_id)
             }
@@ -4724,6 +5169,7 @@ async fn run_streaming_generation(
         pending_success_event,
         needs_manual_length_stop,
         draft_id.as_deref(),
+        goal_stream.as_deref(),
     )
     .await
     {
@@ -5285,23 +5731,35 @@ mod tests {
                 assert_eq!(response.status(), axum::http::StatusCode::OK);
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
-                        if session.lock().await.runtime.code_mode.as_ref().is_some_and(|status| status.active) {
+                        if session
+                            .lock()
+                            .await
+                            .runtime
+                            .code_mode
+                            .as_ref()
+                            .is_some_and(|status| status.active)
+                        {
                             break;
                         }
                         events.recv().await.unwrap();
                     }
-                }).await.expect("versioned settings must publish active Code mode");
+                })
+                .await
+                .expect("versioned settings must publish active Code mode");
             }
             if turn > 0 {
                 let mut session = session.lock().await;
                 session.add_message(ChatMessage::new("user".into(), "hello again".into()));
                 session.thread.previous_response_id = Some("kept-provider-response".into());
             }
-            match start_generation_iteration(app, &session, &gcx, None, false, None).await {
+            match start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
-                } => assert!(!restricted, "unannounced exposure change reached the provider"),
+                } => assert!(
+                    !restricted,
+                    "unannounced exposure change reached the provider"
+                ),
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::PausedForUserDecision),
                     ..
@@ -5311,23 +5769,33 @@ mod tests {
                     let [reason] = live.runtime.pause_reasons.as_slice() else {
                         panic!("expected a single provider history confirmation");
                     };
-                    assert!(super::super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id));
+                    assert!(super::super::cache_guard::is_sent_history_pause_id(
+                        &reason.tool_call_id
+                    ));
                     let decision = refact_chat_api::ToolDecisionItem {
                         tool_call_id: reason.tool_call_id.clone(),
                         accepted: false,
                     };
                     let checkpoint = live.thread.sent_provider_history.clone();
-                    assert_eq!(super::super::queue::apply_sent_history_decision(
-                        &mut live, &[decision], None, "stop-unannounced-exposure-change", None,
-                    ), Some(false));
+                    assert_eq!(
+                        super::super::queue::apply_sent_history_decision(
+                            &mut live,
+                            &[decision],
+                            None,
+                            "stop-unannounced-exposure-change",
+                            None,
+                        ),
+                        Some(false)
+                    );
                     assert_eq!(live.thread.sent_provider_history, checkpoint);
                     assert!(rx.try_recv().is_err());
                     drop(live);
 
                     assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false, None).await,
+                        start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await,
                         GenerationAttemptStart::Generated {
-                            result: Ok(GenerationResult::PausedForUserDecision), ..
+                            result: Ok(GenerationResult::PausedForUserDecision),
+                            ..
                         }
                     ));
                     let suffix = "queued suffix after Force";
@@ -5342,20 +5810,29 @@ mod tests {
                         let mut live = session.lock().await;
                         let id = live.runtime.pause_reasons[0].tool_call_id.clone();
                         live.restore_pending_deliveries(vec![delivery]);
-                        assert_eq!(super::super::queue::apply_sent_history_decision(
+                        assert_eq!(
+                            super::super::queue::apply_sent_history_decision(
                             &mut live,
-                            &[refact_chat_api::ToolDecisionItem { tool_call_id: id, accepted: true }],
+                                &[refact_chat_api::ToolDecisionItem {
+                                    tool_call_id: id,
+                                    accepted: true
+                                }],
                             None,
                             "force-unannounced-exposure-change",
                             None,
-                        ), Some(true));
+                            ),
+                            Some(true)
+                        );
                     }
-                    match start_generation_iteration(app, &session, &gcx, None, false, None).await {
+                    match start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await {
                         GenerationAttemptStart::Generated {
-                            result: Ok(GenerationResult::Completed), ..
+                            result: Ok(GenerationResult::Completed),
+                            ..
                         } => {}
-                        GenerationAttemptStart::Generated { result: Err(error), .. } =>
-                            panic!("approved retry failed: {}", error.message),
+                        GenerationAttemptStart::Generated {
+                            result: Err(error),
+                            ..
+                        } => panic!("approved retry failed: {}", error.message),
                         _ => panic!("queued append prevented exact approved dispatch"),
                     }
                     let forced = rx.try_recv().expect("Force must reach the provider once");
@@ -5368,16 +5845,22 @@ mod tests {
                         assert_ne!(live.thread.sent_provider_history, checkpoint);
                     }
                     assert!(matches!(
-                        start_generation_iteration(app, &session, &gcx, None, false, None).await,
+                        start_generation_iteration(app, &session, &gcx, None, false, None, None, None).await,
                         GenerationAttemptStart::Generated {
-                            result: Ok(GenerationResult::Completed), ..
+                                result: Ok(GenerationResult::Completed),
+                                ..
                         }
-                    ), "retained delivery must be an append-only continuation");
+                        ),
+                        "retained delivery must be an append-only continuation"
+                    );
                     let continued = rx.try_recv().expect("continuation must reach the provider");
                     let continued_messages = continued["messages"].as_array().unwrap();
                     assert!(continued_messages.starts_with(forced_messages));
                     assert_eq!(continued_messages.last().unwrap()["content"], suffix);
-                    assert_eq!(session.lock().await.delivery_status(&delivery_id), DeliveryStatus::Delivered);
+                    assert_eq!(
+                        session.lock().await.delivery_status(&delivery_id),
+                        DeliveryStatus::Delivered
+                    );
                     assert!(rx.try_recv().is_err());
                     break;
                 }
@@ -5539,7 +6022,8 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
-        ).await;
+        )
+        .await;
 
         let chat_id = "code-mode-approval-continuation";
         let session = crate::chat::get_or_create_session_with_trajectory(
@@ -5587,7 +6071,7 @@ mod tests {
                 live.add_message(ChatMessage::new("user".into(), "second user input".into()));
             }
 
-            match start_generation_iteration(&app, &session, &gcx, None, false, None).await {
+            match start_generation_iteration(&app, &session, &gcx, None, false, None, None, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5604,7 +6088,10 @@ mod tests {
             assert!(prefix.code_mode);
             if let Some((first, first_prefix)) = initial.as_ref() {
                 assert!(body.get("previous_response_id").is_none());
-                assert!(body["input"].as_array().unwrap().starts_with(first["input"].as_array().unwrap()));
+                assert!(body["input"]
+                    .as_array()
+                    .unwrap()
+                    .starts_with(first["input"].as_array().unwrap()));
                 assert_eq!(body["instructions"], first["instructions"]);
                 assert_eq!(body["tools"], first["tools"]);
                 assert_eq!(prefix, first_prefix);
@@ -5755,13 +6242,18 @@ mod tests {
         let mut late = ChatSession::new("review-too-late".into());
         assert!(late.start_stream().is_some());
         let before = serde_json::to_value(&late.messages).expect("frontier");
-        assert!(deliver_review_context_at_boundary(&mut late, context.clone()).expect("late boundary"));
+        assert!(
+            deliver_review_context_at_boundary(&mut late, context.clone()).expect("late boundary")
+        );
         assert_eq!(
             serde_json::to_value(&late.messages).expect("frontier"),
             before
         );
         assert_eq!(late.pending_deliveries.len(), 1);
-        assert_eq!(late.pending_deliveries[0].messages[0].message_id, context.message_id);
+        assert_eq!(
+            late.pending_deliveries[0].messages[0].message_id,
+            context.message_id
+        );
         late.discard_draft_for_pause();
         assert_eq!(late.drain_pending_deliveries().0.len(), 1);
         assert_eq!(late.messages.last().unwrap().message_id, context.message_id);
@@ -5887,12 +6379,12 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx, None, false, None).await {
+                match start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None).await {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
                     } => loop {
-                        if take_ready_review_continuation(&session).await {
+                        if take_ready_review_continuation(&session).await.is_some() {
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -6186,15 +6678,24 @@ mod tests {
             .iter()
             .find(|message| message.role == "user")
             .expect("user");
-        assert_eq!(user.content.content_text_only(), "Review the change @file tracked");
+        assert_eq!(
+            user.content.content_text_only(),
+            "Review the change @file tracked"
+        );
         let last = sent.last().unwrap();
         assert_eq!(last.role, "context_file");
-        assert_eq!(serde_json::to_value(&sent[initial_len..sent.len() - 1]).unwrap(), expected_events);
+        assert_eq!(
+            serde_json::to_value(&sent[initial_len..sent.len() - 1]).unwrap(),
+            expected_events
+        );
         let mut saved = session.lock().await;
         assert_eq!(serde_json::to_value(&saved.messages).unwrap(), persisted);
         let prior = saved.messages.len();
         append_prepared_context(&mut saved, &prepared.rag_results);
-        assert_eq!(serde_json::to_value(&saved.messages[..prior]).unwrap(), persisted);
+        assert_eq!(
+            serde_json::to_value(&saved.messages[..prior]).unwrap(),
+            persisted
+        );
         assert_eq!(saved.messages.len(), prior + 1);
         assert_eq!(saved.messages[prior].content, last.content);
     }
@@ -6207,7 +6708,10 @@ mod tests {
         let before = serde_json::to_value(&session.messages).unwrap();
         let context = ChatMessage::new("plain_text".into(), "Expanded context".into());
         append_prepared_context(&mut session, &[serde_json::to_value(&context).unwrap()]);
-        assert_eq!(serde_json::to_value(&session.messages[..2]).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(&session.messages[..2]).unwrap(),
+            before
+        );
         assert_eq!(session.messages[2].content, context.content);
     }
 
@@ -6229,6 +6733,7 @@ mod tests {
                 cancel_url: String::new(),
             },
             command: session.active_command.clone(),
+            goal_wake: None,
             trajectory_version: session.trajectory_version,
             thread_fingerprint: serde_json::to_value(&session.thread).unwrap(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -6243,8 +6748,8 @@ mod tests {
         session.review_readiness_pending = Some(ready_continuation(&session, "original-attempt"));
         session.active_command = ActiveCommandContext::default();
         let session = Arc::new(AMutex::new(session));
-        assert!(take_ready_review_continuation(&session).await);
-        assert!(!take_ready_review_continuation(&session).await);
+        assert!(take_ready_review_continuation(&session).await.is_some());
+        assert!(take_ready_review_continuation(&session).await.is_none());
         let locked = session.lock().await;
         assert_eq!(
             locked.active_command.model_override.as_deref(),
@@ -6255,6 +6760,79 @@ mod tests {
             Some("original-attempt")
         );
         assert!(locked.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn readiness_resume_refuses_an_edited_goal_and_retires_its_nonce() {
+        for goal_wake in [true, false] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (app, session) = super::super::generation_retry_tests::generation_fixture(
+                socket.local_addr().unwrap(),
+            )
+            .await;
+            let mut events = {
+                let mut live = session.lock().await;
+                live.install_goal("ask", "Original objective", true, GoalBudget::default());
+                let mut pending = ready_continuation(&live, "parked-attempt");
+                if goal_wake {
+                    pending.goal_wake = Some(GoalWakePin::capture(
+                        &live,
+                        live.goal_wake_origin().unwrap(),
+                    ));
+                }
+                live.review_readiness_pending = Some(pending);
+                live.subscribe()
+            };
+            let resume = take_ready_review_continuation(&session).await.unwrap();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let run = STREAM_CLAIM_GATE.scope(
+                (entered.clone(), release.clone()),
+                resume.run(app, session.clone()),
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                _ = entered.notified() => {},
+                _ = &mut run => panic!("Review resume did not reach stream admission"),
+            }
+            let transition = if goal_wake {
+                let mut live = session.lock().await;
+                let mut base = live
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "goal")
+                    .unwrap()
+                    .clone();
+                let id = base.message_id.clone();
+                base.content = ChatContent::SimpleText("Edited objective".into());
+                assert!(live.update_message(&id, base).is_some());
+                assert_eq!(live.goal.as_ref().unwrap().content, "Edited objective");
+                None
+            } else {
+                Some(
+                    crate::http::routers::v1::trajectory_ops::reserve_transition_for_test(
+                        session.clone(),
+                    )
+                    .await,
+                )
+            };
+            release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(10), &mut run)
+                .await
+                .unwrap();
+            let live = session.lock().await;
+            assert!(live.review_readiness_resume_nonce.is_none());
+            assert!(live.review_readiness_pending.is_none());
+            assert!(live.draft_message.is_none());
+            assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|raw| {
+                matches!(
+                    serde_json::from_str::<EventEnvelope>(&raw).unwrap().event,
+                    ChatEvent::StreamStarted { .. }
+                )
+            }));
+            drop(live);
+            drop(transition);
+        }
     }
 
     #[test]
@@ -6303,7 +6881,10 @@ mod tests {
                 _ => unreachable!(),
             }
             let session = Arc::new(AMutex::new(session));
-            assert!(!take_ready_review_continuation(&session).await, "{case}");
+            assert!(
+                take_ready_review_continuation(&session).await.is_none(),
+                "{case}"
+            );
             assert!(
                 session.lock().await.review_readiness_resume_nonce.is_none(),
                 "{case}"
@@ -6361,6 +6942,433 @@ mod tests {
         assert!(session.draft_message.is_none());
         assert!(session.messages.is_empty());
         assert_eq!(session.turn_depth, 0);
+    }
+
+    #[tokio::test]
+    async fn durable_turn_entry_binds_a_proof_only_with_a_live_attempt() {
+        use crate::coordination::{launch_intents::GoalRunOwner, leases::LeaseManager};
+        use refact_work_core::store::goals::GoalWorkCustody;
+        use refact_work_core::{CoordinationSettings, CoordinationStore, ProjectKey, WorkKey};
+
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let settings = CoordinationSettings::default();
+        let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+        let access = store.authorize(ProjectKey::new("turn-proof"));
+        let key = WorkKey::goal("turn-proof");
+        let goal = store
+            .import_goal_work(&access, &key, "turn-proof-chat", json!({"status":"paused"}))
+            .await
+            .unwrap();
+        let leases = Arc::new(
+            LeaseManager::new(store, access, "turn-proof-engine", &settings).unwrap(),
+        );
+        let mut owner = GoalRunOwner::claim(
+            leases,
+            key.run(1),
+            goal.revision,
+            "turn-proof-chat",
+        )
+        .await
+        .unwrap();
+        owner.acknowledge_for_execution().await.unwrap();
+
+        let session = Arc::new(AMutex::new(ChatSession::new("turn-proof-chat".into())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("turn-proof-chat".into(), session.clone());
+        {
+            let mut live = session.lock().await;
+            live.project_goal_custody = Some(GoalWorkCustody {
+                key: goal.key,
+                origin_chat_id: goal.origin_chat_id,
+                controller_chat_id: goal.controller_chat_id,
+                revision: goal.revision,
+            });
+        }
+        let mut idle = TurnDepthGuard::enter(app.clone(), session.clone()).await.unwrap();
+        assert!(idle.goal_execution().is_none());
+        idle.release().await;
+        assert_eq!(session.lock().await.turn_depth, 0);
+
+        session.lock().await.project_goal_run = Some(owner);
+        let old_origin = session.lock().await.execution_abort.clone();
+        let mut guard = TurnDepthGuard::enter(app.clone(), session.clone()).await.unwrap();
+        let proof = guard.goal_execution().unwrap();
+        let stream = {
+            let live = session.lock().await;
+            assert_eq!(live.turn_depth, 1);
+            assert!(old_origin.load(Ordering::Acquire));
+            assert!(proof.matches(&live));
+            live.execution_abort.clone()
+        };
+        let mut nested = TurnDepthGuard::enter(app.clone(), session.clone()).await.unwrap();
+        let nested_proof = nested.goal_execution().unwrap();
+        assert!(Arc::ptr_eq(&proof, &nested_proof));
+        assert!(Arc::ptr_eq(&stream, &nested_proof.origin));
+        nested.release().await;
+        guard.release().await;
+        assert!(session.lock().await.project_goal_execution.is_none());
+
+        let ordinary = Arc::new(AMutex::new(ChatSession::new("ordinary-turn-proof".into())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("ordinary-turn-proof".into(), ordinary.clone());
+        let mut ordinary_guard = TurnDepthGuard::enter(app, ordinary).await.unwrap();
+        assert!(ordinary_guard.goal_execution().is_none());
+        ordinary_guard.release().await;
+    }
+
+    #[tokio::test]
+    async fn durable_generation_cannot_commit_a_reply_after_stop() {
+        assert_durable_generation_rejects_stopped_reply(false).await;
+    }
+
+    #[tokio::test]
+    async fn durable_generation_rechecks_stop_at_reply_commit() {
+        assert_durable_generation_rejects_stopped_reply(true).await;
+    }
+
+    async fn assert_durable_generation_rejects_stopped_reply(stop_at_commit: bool) {
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::{CoordinationSettings, CoordinationStore, ProjectKey, WorkKey};
+        use refact_work_core::store::records::{IntentState, now_ms};
+        use tokio::io::AsyncWriteExt;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("work.sqlite");
+        let settings = CoordinationSettings::default();
+        let store = Arc::new(CoordinationStore::open(&path, &settings).await.unwrap());
+        let peer = CoordinationStore::open(&path, &settings).await.unwrap();
+        let project = ProjectKey::new("late-provider-reply");
+        let peer_access = peer.authorize(project.clone());
+        let access = store.authorize(project);
+        let controller = "late-provider-controller";
+        let key = WorkKey::goal("late-provider-reply");
+        let goal = store
+            .import_goal_work(
+                &access,
+                &key,
+                controller,
+                json!({
+                    "status": "active", "source_paths": [workspace.path().join("goal.json")],
+                }),
+            )
+            .await
+            .unwrap();
+        let leases = Arc::new(LeaseManager::new(store, access, "test-engine", &settings).unwrap());
+        let run = key.run(1);
+        let (mut intent, authority) =
+            LaunchIntent::claim_for_goal(leases, run.clone(), goal.revision, controller)
+                .await
+                .unwrap();
+        intent.dispatched(now_ms()).await.unwrap();
+        intent.acknowledged(now_ms()).await.unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let app = AppState::from_gcx(gcx).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = crate::caps::ChatModelRecord {
+            base: BaseModelRecord {
+                id: "test/late-reply".into(),
+                name: "late-reply".into(),
+                endpoint: format!(
+                    "http://{}/v1/chat/completions",
+                    listener.local_addr().unwrap()
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut live = ChatSession::new(controller.into());
+        live.begin_execution_origin();
+        let (draft_id, abort) = live.start_stream().unwrap();
+        let cancellation = live.execution_cancellation.clone();
+        let session = Arc::new(AMutex::new(live));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(controller.into(), session.clone());
+        let goal_execution = {
+            let live = session.lock().await;
+            Arc::new(crate::chat::goal_execution::GoalExecution::capture(
+                authority,
+                &session,
+                &live,
+            ).unwrap())
+        };
+        let commit_stop = || async {
+            let mut stopped = goal.state.clone();
+            stopped["status"] = json!("stopped");
+            peer.stop_goal_work_guarded(&peer_access, &key, goal.revision, controller, stopped, ())
+                .await
+                .unwrap();
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reply = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            if !stop_at_commit {
+                commit_stop().await;
+            }
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late text\",\"tool_calls\":[",
+                "{\"index\":0,\"id\":\"late-call\",\"type\":\"function\",\"function\":{\"name\":\"cat\",\"arguments\":\"{}\"}}]},",
+                "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            );
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).as_bytes()).await.unwrap();
+            drop(socket);
+            if stop_at_commit {
+                entered.notified().await;
+                commit_stop().await;
+                release.notify_one();
+            }
+        };
+        let request = run_streaming_generation(
+            app.clone(),
+            session.clone(),
+            LlmRequest::new(model.base.id.clone(), vec![make_user_msg("work")]),
+            &model,
+            abort,
+            cancellation,
+            None,
+            None,
+            None,
+            Some(goal_execution),
+        );
+        let request = async {
+            if stop_at_commit {
+                GOAL_REPLY_COMMIT_GATE
+                    .scope((entered.clone(), release.clone()), request)
+                    .await
+            } else {
+                request.await
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(request, reply)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Ok(GenerationResult::PausedForUserDecision)),
+            "{:?}",
+            result.err()
+        );
+        let live = session.lock().await;
+        assert_eq!(live.runtime.state, SessionState::Paused);
+        assert!(live.draft_message.is_none());
+        assert!(!live.has_pending_tool_result_window());
+        let evidence = live
+            .messages
+            .iter()
+            .find(|message| message.message_id == draft_id)
+            .unwrap();
+        assert_eq!(evidence.content.content_text_only(), "late text");
+        assert!(refact_core::chat_types::is_never_model_visible(evidence));
+        assert!(evidence.tool_calls.is_none());
+        drop(live);
+        assert_eq!(
+            peer.get_run_intent(&peer_access, &run)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            IntentState::Acknowledged
+        );
+        assert_eq!(
+            peer.get_goal_work(&peer_access, &key)
+                .await
+                .unwrap()
+                .unwrap()
+                .state["status"],
+            "stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_generation_sends_only_the_fenced_prompt() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::{CoordinationSettings, CoordinationStore, ProjectKey, WorkKey};
+        use refact_work_core::store::records::now_ms;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let settings = CoordinationSettings::default();
+        let store = Arc::new(
+            CoordinationStore::open(&workspace.path().join("work.sqlite"), &settings)
+                .await
+                .unwrap(),
+        );
+        let access = store.authorize(ProjectKey::new("generation-count"));
+        let key = WorkKey::goal("generation-count");
+        let controller = "durable-count-test";
+        let goal = store
+            .import_goal_work(
+                &access,
+                &key,
+                controller,
+                json!({
+                    "source_paths": [workspace.path().join("goal.json")],
+                }),
+            )
+            .await
+            .unwrap();
+        let leases = Arc::new(LeaseManager::new(store, access, "test-engine", &settings).unwrap());
+        let (mut intent, authority) =
+            LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, controller)
+                .await
+                .unwrap();
+        intent.dispatched(now_ms()).await.unwrap();
+        intent.acknowledged(now_ms()).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let app = AppState::from_gcx(gcx).await;
+        let model = crate::caps::ChatModelRecord {
+            base: BaseModelRecord {
+                id: "test/claude".into(),
+                name: "claude".into(),
+                endpoint: format!("http://{address}/v1/messages"),
+                wire_format: crate::llm::WireFormat::AnthropicMessages,
+                tokenizer: refact_core::model_caps::ANTHROPIC_CLOUD_TOKENIZER.into(),
+                api_key: "loopback-key".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let counted = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new()
+            .route("/v1/messages", post(
+                |State((seen, counted)): State<(tokio::sync::mpsc::UnboundedSender<(&'static str, String)>, Arc<tokio::sync::Notify>)>, Json(body): Json<serde_json::Value>| async move {
+                    let body = body.to_string();
+                    if body.contains("ordinary prompt") {
+                        counted.notified().await;
+                    }
+                    seen.send(("prompt", body)).unwrap();
+                    ([("content-type", "text/event-stream")], concat!(
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ))
+                },
+            ))
+            .route("/v1/messages/count_tokens", post(
+                |State((seen, counted)): State<(tokio::sync::mpsc::UnboundedSender<(&'static str, String)>, Arc<tokio::sync::Notify>)>, Json(body): Json<serde_json::Value>| async move {
+                    let body = body.to_string();
+                    if body.contains("ordinary prompt") {
+                        counted.notify_one();
+                    }
+                    seen.send(("count", body)).unwrap();
+                    Json(json!({"input_tokens":42}))
+                },
+            ))
+            .with_state((seen, counted));
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        ));
+        for (chat, prompt, authority) in [
+            (controller, "durable prompt", Some(authority)),
+            ("ordinary-count-test", "ordinary prompt", None),
+        ] {
+            let mut live = ChatSession::new(chat.into());
+            let (_, abort) = live.start_stream().unwrap();
+            let cancellation = live.execution_cancellation.clone();
+            let session = Arc::new(AMutex::new(live));
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat.into(), session.clone());
+            let expected_launches = usize::from(authority.is_none());
+            let proof = authority.map(|authority| {
+                let live = session.try_lock().unwrap();
+                Arc::new(crate::chat::goal_execution::GoalExecution::capture(
+                    authority,
+                    &session,
+                    &live,
+                ).unwrap())
+            });
+            let (result, launches) = super::super::cloud_token_count::INPUT_COUNT_LAUNCHES
+                .scope(std::cell::Cell::new(0), async {
+                    let result = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        run_streaming_generation(
+                            app.clone(),
+                            session.clone(),
+                            LlmRequest::new(model.base.id.clone(), vec![make_user_msg(prompt)]),
+                            &model,
+                            abort,
+                            cancellation,
+                            None,
+                            None,
+                            None,
+                            proof,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                    let launches = super::super::cloud_token_count::INPUT_COUNT_LAUNCHES
+                        .with(std::cell::Cell::get);
+                    (result, launches)
+                })
+                .await;
+            assert_eq!(
+                launches, expected_launches,
+                "token-count launches for {chat}"
+            );
+            assert!(
+                matches!(result, Ok(GenerationResult::Completed)),
+                "{:?}",
+                result.err()
+            );
+            assert_eq!(
+                session
+                    .lock()
+                    .await
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .content_text_only(),
+                "done"
+            );
+        }
+        let requests: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(requests.len(), 3);
+        assert!(!requests
+            .iter()
+            .any(|(kind, body)| *kind == "count" && body.contains("durable prompt")));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(kind, body)| *kind == "count" && body.contains("ordinary prompt"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(kind, body)| *kind == "prompt" && body.contains("durable prompt"))
+                .count(),
+            1
+        );
+        server.abort();
+        let _ = server.await;
+        intent.terminal(now_ms()).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -6428,6 +7436,7 @@ mod tests {
                         &chat_id,
                         None,
                         None,
+                        None,
                     ),
                 )
                 .await;
@@ -6446,7 +7455,9 @@ mod tests {
                     "Session busy"
                 })));
             drop(live);
-            let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+            let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id)
+                .await
+                .unwrap();
             assert_eq!(board.get_card("T-1").unwrap().column, "doing");
             let live = session.lock().await;
             if !cancelled {
@@ -6495,6 +7506,7 @@ mod tests {
                     String::new(),
                     Ok(vec![fixture.clone()]),
                     false,
+                    None,
                 )
                 .await;
                 if attempt == 1 {
@@ -6573,6 +7585,7 @@ mod tests {
             String::new(),
             Ok(vec![fixture]),
             true,
+            None,
         )
         .await;
         let error = result.err().expect("partial output must not be retried");
@@ -6628,6 +7641,7 @@ mod tests {
                 String::new(),
                 Ok(vec![fixture]),
                 false,
+                None,
             )
             .await;
             assert!(matches!(result, Ok(AttemptResult::Success(_, _))));
@@ -6650,6 +7664,7 @@ mod tests {
             chat_id: session.chat_id.clone(),
             chat_label: "accounting".into(),
             abort_flag: session.abort_flag.clone(),
+            goal_execution: None,
             message_id: None,
         };
         let session = Arc::new(AMutex::new(session));
@@ -7268,7 +8283,8 @@ mod tests {
             &session,
             &mut thread,
             128_000,
-            CompressionCapOwner::Legacy
+            CompressionCapOwner::Legacy,
+            None,
         )
         .await
         .is_ok());
@@ -7539,7 +8555,10 @@ mod tests {
     #[tokio::test]
     async fn first_send_auto_enrichment_survives_versioned_disable_before_preparation() {
         use crate::chat::handlers::{handle_v1_chat_command, instant_settings};
-        use axum::{extract::{Path, State}, http::StatusCode};
+        use axum::{
+            extract::{Path, State},
+            http::StatusCode,
+        };
 
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let model = instant_settings::install_test_send_caps(&app).await;
@@ -7549,25 +8568,45 @@ mod tests {
         session.thread.mode = "agent".into();
         assert!(is_agentic_mode_id(&session.thread.mode));
         session.thread.auto_enrichment_enabled = Some(true);
-        session.queue_processor_running.store(true, Ordering::SeqCst);
+        session
+            .queue_processor_running
+            .store(true, Ordering::SeqCst);
         let session = Arc::new(AMutex::new(session));
-        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
-        let command = |body| handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()),
-            serde_json::to_vec(&body).unwrap().into());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        let command = |body| {
+            handle_v1_chat_command(
+                State(app.clone()),
+                Path(chat_id.clone()),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+        };
         let prepare_send = |request_id: &'static str| {
             let (session, command) = (&session, &command);
             async move {
-            assert_eq!(command(serde_json::json!({
+                assert_eq!(
+                    command(serde_json::json!({
                 "type":"user_message", "client_request_id":request_id,
                 "content":"Implement the workspace enrichment regression"
-            })).await.unwrap().status(), StatusCode::ACCEPTED);
+                    }))
+                    .await
+                    .unwrap()
+                    .status(),
+                    StatusCode::ACCEPTED
+                );
             let mut live = session.lock().await;
             let request = live.command_queue.pop_front().unwrap();
             assert_eq!(request.client_request_id, request_id);
             let settings = live.settings.get_mut().unwrap();
             settings.claim_queued(&request_id);
             let pin = settings.take_preparing(&request_id).unwrap();
-            live.add_message(ChatMessage::new("user".into(), format!("Prepare enrichment for {request_id}")));
+                live.add_message(ChatMessage::new(
+                    "user".into(),
+                    format!("Prepare enrichment for {request_id}"),
+                ));
             live.attach_send_dispatch(pin);
             }
         };
@@ -7575,9 +8614,10 @@ mod tests {
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        KNOWLEDGE_LOOKUP_STARTED.scope(started.clone(), async {
+        KNOWLEDGE_LOOKUP_STARTED
+            .scope(started.clone(), async {
             let mut prepare = Box::pin(KNOWLEDGE_PREPARATION_GATE.scope(
-                (entered.clone(), release.clone()), prepare_automatic_enrichment(&app, &session, None, false),
+                (entered.clone(), release.clone()), prepare_automatic_enrichment(&app, &session, None, false, None),
             ));
             assert!(futures::poll!(prepare.as_mut()).is_pending());
             entered.notified().await;
@@ -7598,21 +8638,24 @@ mod tests {
                 let live = session.lock().await;
                 assert_eq!(live.thread.auto_enrichment_enabled, Some(false));
                 assert!(ticket.is_current(&app, &live));
-                assert!(enrichment_insertion_index(&live, &captured_turn, Some("fixture")).is_some());
+                    assert!(
+                        enrichment_insertion_index(&live, &captured_turn, Some("fixture"))
+                            .is_some()
+                    );
             }
             release.notify_one();
             prepare.await;
-            assert_eq!(started.load(Ordering::Relaxed), 1, "the first Send's lookup was suppressed");
+                assert_eq!(
+                    started.load(Ordering::Relaxed),
+                    1,
+                    "the first Send's lookup was suppressed"
+                );
 
             prepare_send("next-send").await;
-            prepare_automatic_enrichment(&app, &session, None, false).await;
+            prepare_automatic_enrichment(&app, &session, None, false, None).await;
             assert_eq!(started.load(Ordering::Relaxed), 1, "the later Send must not start another lookup");
         }).await;
     }
-
-
-
-
 
     #[tokio::test]
     async fn priority_question_response_yields_before_next_generation() {
@@ -7641,7 +8684,7 @@ mod tests {
             locked.messages.push(make_tool_msg("work", "finished"));
         }
         assert!(matches!(
-            start_generation_iteration(&app, &session, &app.gcx, None, false, None).await,
+            start_generation_iteration(&app, &session, &app.gcx, None, false, None, None, None).await,
             GenerationAttemptStart::Stop
         ));
         let mut locked = session.lock().await;
@@ -7844,8 +8887,14 @@ mod tests {
             session.pending_max_new_tokens_boost,
             Some(LENGTH_STOP_BOOSTED_MAX_NEW_TOKENS)
         );
-        assert_eq!(serde_json::to_value(&session.messages[..2]).unwrap(), before);
-        assert_eq!(session.thread.sent_provider_history, thread.sent_provider_history);
+        assert_eq!(
+            serde_json::to_value(&session.messages[..2]).unwrap(),
+            before
+        );
+        assert_eq!(
+            session.thread.sent_provider_history,
+            thread.sent_provider_history
+        );
         let markers = session
             .messages
             .iter()

@@ -36,9 +36,13 @@ pub(crate) async fn execute_duration_wait(
     args: &HashMap<String, Value>,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
     let request = parse_sleep_request(args)?;
-    let (app, chat_id) = {
+    let (app, chat_id, goal_execution) = {
         let ccx = ccx.lock().await;
-        (ccx.app.clone(), ccx.chat_id.clone())
+        (
+            ccx.app.clone(),
+            ccx.chat_id.clone(),
+            ccx.goal_execution.clone(),
+        )
     };
     let interrupt = WaitInterrupt::from_context(&ccx).await;
     let outcome = sleep_with_ticks_interruptible(
@@ -58,6 +62,7 @@ pub(crate) async fn execute_duration_wait(
         ticks,
         request.push,
         tool_call_id,
+        goal_execution,
     )
     .await?;
 
@@ -262,8 +267,27 @@ async fn queue_ticks(
     ticks: Vec<ChatMessage>,
     push: PushMode,
     tool_call_id: &str,
+    goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
 ) -> Result<(), String> {
     if ticks.is_empty() {
+        return Ok(());
+    }
+    let delivery = PendingDelivery::with_id(
+        format!("wait-ticks-{tool_call_id}"),
+        ticks,
+        push,
+        "tool.wait",
+        false,
+    );
+    if let Some(pin) = goal_execution {
+        pin.with_live(&app, |session| {
+            if session.chat_id != chat_id {
+                return Err("sleep tick target changed".into());
+            }
+            session.queue_post_tool_delivery(delivery).map(|_| ())
+        })
+        .await
+        .ok_or_else(|| "durable sleep tick authority is no longer current".to_string())??;
         return Ok(());
     }
     let session = {
@@ -271,15 +295,7 @@ async fn queue_ticks(
         sessions.get(&chat_id).cloned()
     };
     if let Some(session) = session {
-        let mut session = session.lock().await;
-        session.queue_post_tool_delivery(PendingDelivery::with_id(
-            format!("wait-ticks-{tool_call_id}"),
-            ticks,
-            push,
-            "tool.wait",
-            false,
-        ))?;
-        Ok(())
+        session.lock().await.queue_post_tool_delivery(delivery).map(|_| ())
     } else {
         Err(format!("sleep tick target chat '{chat_id}' is unavailable"))
     }
@@ -364,6 +380,7 @@ mod tests {
                 vec![tick_event(5000, 100)],
                 push,
                 "own-sleep",
+                None,
             )
             .await
             .unwrap();

@@ -1209,6 +1209,7 @@ fn goal_snapshot_for_transfer(
         status,
         budget,
         progress,
+        work_progress: existing.and_then(|goal| goal.work_progress.clone()),
         attempts,
         events,
         criteria: existing

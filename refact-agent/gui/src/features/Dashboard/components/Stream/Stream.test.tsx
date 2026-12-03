@@ -324,6 +324,41 @@ describe("StreamSection", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows a chat's alias beside its title and not a task's", () => {
+    const chat = { ...makeStreamItem("chat"), alias: "fern-27" };
+    const { unmount } = render(
+      <StreamRow
+        item={chat}
+        index={0}
+        isPeekOpen={false}
+        isFamilyOpen={false}
+        onOpen={vi.fn()}
+        onTogglePeek={vi.fn()}
+        onToggleFamily={vi.fn()}
+      />,
+    );
+    const alias = within(screen.getByTestId("stream-row-content-id")).getByText(
+      "fern-27",
+    );
+    expect(alias).toHaveAttribute(
+      "title",
+      expect.stringContaining("alias") as string,
+    );
+    unmount();
+    render(
+      <StreamRow
+        item={{ ...makeStreamItem("task"), alias: "fern-27" }}
+        index={0}
+        isPeekOpen={false}
+        isFamilyOpen={false}
+        onOpen={vi.fn()}
+        onTogglePeek={vi.fn()}
+        onToggleFamily={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("fern-27")).not.toBeInTheDocument();
+  });
+
   it("preserves collapsed task progress and detailed agents and branch", () => {
     const item = {
       ...makeStreamItem("task"),

@@ -1,5 +1,8 @@
+pub(crate) mod alias;
 pub mod app_context;
 pub mod app_workspace;
+pub(crate) mod history_revisions;
+pub(crate) mod mail;
 pub mod browser_context;
 pub(crate) mod browser_decisions;
 pub mod cache_diagnostics;
@@ -21,8 +24,6 @@ pub mod diagnostics;
 mod generation;
 mod instant_enrichment;
 mod instant_progress;
-#[cfg(test)]
-pub(crate) use generation::take_ready_review_continuation;
 pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread};
 pub mod live_diagnostics;
 pub(crate) use generation::{
@@ -47,24 +48,25 @@ mod planner_pause_load_race_tests;
 pub(crate) use generation::prepare_project_work_context;
 #[cfg(test)]
 pub(crate) use generation::{maybe_recover_after_length_stop, start_generation};
+pub(crate) mod draft_settings;
 pub(crate) mod evidence;
 pub(crate) mod evidence_cache;
 pub(crate) mod evidence_revision;
 #[cfg(test)]
 mod goal_checkpoint_snapshot_tests;
 pub(crate) mod goal_completion;
+pub(crate) mod goal_execution;
 pub mod goal_monitor;
+pub(crate) mod goal_retention;
 pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
-pub(crate) mod draft_settings;
 mod handlers;
 pub(crate) use handlers::instant_settings::{scoped_cached_caps, verify_provider_request};
 #[cfg(test)]
 pub(crate) use handlers::instant_settings::{
-    published_caps as test_published_caps,
-    enqueue_live_test_send, enqueue_test_send, install_test_send_caps, queued_user_message,
-    test_command_request,
+    published_caps as test_published_caps, enqueue_live_test_send, enqueue_test_send,
+    install_test_send_caps, queued_user_message, test_command_request,
 };
 pub mod history_limit;
 mod image_artifacts;
@@ -76,8 +78,6 @@ pub mod notifications;
 pub(crate) mod openai_codex_ws;
 mod openai_merge;
 pub mod perf_diagnostics;
-pub(crate) mod preamble_cache;
-mod request_timing;
 #[cfg(any(test, feature = "bench"))]
 pub mod perf_harness;
 pub mod perf_telemetry;
@@ -87,6 +87,7 @@ mod permission_decision_hooks_tests;
 pub(crate) mod persistence;
 pub mod plan_role;
 pub mod post_merge_check;
+pub(crate) mod preamble_cache;
 pub mod prepare;
 pub mod prompt_snippets;
 pub mod prompts;
@@ -94,13 +95,15 @@ pub mod prompts;
 pub(crate) mod questions_closure_tests;
 pub(crate) mod queue;
 pub(crate) mod refusal_followup;
+mod request_timing;
 pub(crate) mod retry_policy;
 pub(crate) mod send_events;
 mod session;
 pub(crate) mod worktree_lifecycle;
 pub(crate) use session::goal_snapshot_from_messages;
 pub(crate) use session::NativeMutationGuard;
-pub(crate) use handlers::{abort_chat_locked, cancel_queued_locked, cancel_recovery_for_goal_stop};
+pub(crate) use session::{keyed_start_marker, keyed_start_of};
+pub(crate) use handlers::{abort_run_locked, cancel_queued_locked, cancel_recovery_for_goal_stop};
 pub mod session_runtime;
 pub mod stream_core;
 pub mod summarization;
@@ -153,10 +156,11 @@ pub use trajectories::{
     find_trajectory_path_for_active_chat, list_all_trajectories_meta, list_trajectories_page,
     list_trajectories_page_for,
 };
+pub(crate) use handlers::handle_v1_chat_command_http;
 pub use handlers::{
     handle_v1_chats_subscribe_many, handle_v1_chat_subscribe, handle_v1_chat_command,
-    handle_v1_create_chat,
-    handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued, handle_v1_chat_app_workspace,
+    handle_v1_create_chat, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
+    handle_v1_chat_app_workspace,
 };
 pub use app_workspace::{get_app_workspace, set_app_workspace};
 pub use goal_monitor::start_goal_monitor;

@@ -73,9 +73,9 @@ use crate::http::routers::v1::files::{
 use crate::http::routers::v1::code_edit::handle_v1_code_edit;
 use crate::http::routers::v1::workspace::handle_v1_get_app_searchable_id;
 use crate::chat::{
-    handle_v1_chat_command, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
+    handle_v1_chat_command_http, handle_v1_chat_cancel_queued, handle_v1_chat_reprioritize_queued,
     handle_v1_trajectories_all, handle_v1_trajectories_get, handle_v1_trajectory_path,
-    handle_v1_trajectories_save, handle_v1_trajectories_delete,
+    handle_v1_trajectories_save,
 };
 use crate::http::routers::v1::voice::{
     handle_v1_voice_transcribe, handle_v1_voice_download, handle_v1_voice_stream_start,
@@ -740,7 +740,7 @@ fn trajectories_routes() -> Router<AppState> {
             "/trajectories/:id",
             get(handle_v1_trajectories_get)
                 .put(handle_v1_trajectories_save)
-                .delete(handle_v1_trajectories_delete),
+                .delete(crate::chat::trajectories::handle_v1_trajectories_remove),
         )
         .route("/trajectories/:id/path", get(handle_v1_trajectory_path))
 }
@@ -748,7 +748,7 @@ fn trajectories_routes() -> Router<AppState> {
 fn chats_routes() -> Router<AppState> {
     Router::new()
         .route("/chats", post(crate::chat::handle_v1_create_chat))
-        .route("/chats/:chat_id/commands", post(handle_v1_chat_command))
+        .route("/chats/:chat_id/commands", post(handle_v1_chat_command_http))
         .route("/chats/:chat_id/history", get(crate::chat::ui_history::get_history))
         .route("/chats/:chat_id/history/message", get(crate::chat::ui_history::get_history_message))
         .route("/chats/:chat_id/messages/:message_id", get(crate::chat::ui_history::get_message))

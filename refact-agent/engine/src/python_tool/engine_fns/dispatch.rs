@@ -684,6 +684,9 @@ impl NestedDispatcher {
             return Err(("RuntimeError", "nested call budget exhausted".into(), false));
         }
         let mut ctx = self.engine_ctx().await?;
+        if name.starts_with("chats.") {
+            super::chats::resolve_chat_alias(&ctx, &mut args).await;
+        }
         if let Some(refusal) = switch_refusal(&ctx.settings, name, function.class) {
             return refused(refusal, record);
         }
@@ -754,8 +757,13 @@ impl NestedDispatcher {
         };
         if preview.plan.is_nothing() {
             record.summary = "nothing to change".into();
+            let (data, text) = preview
+                .plan
+                .answer()
+                .cloned()
+                .unwrap_or_else(|| (Value::Null, "nothing to change".to_string()));
             return Ok(
-                json!({"ok":true,"data":null,"text":"nothing to change","files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":false}),
+                json!({"ok":true,"data":data,"text":text,"files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":false}),
             );
         }
         if let Some(refusal) = switch_refusal(&ctx.settings, name, preview.class) {

@@ -95,7 +95,9 @@ pub(super) async fn park_test_browser_pin(context: &QueueCommandContext, pending
     )
     .await;
     let mut session = context.session_arc.lock().await;
-    session.command_queue.retain(|request| request.client_request_id != original);
+    session
+        .command_queue
+        .retain(|request| request.client_request_id != original);
     session.command_enqueued_at.remove(&original);
     let pending = session.pending_browser_message.as_ref().unwrap();
     assert_eq!(pending.pending_message_id, pending_message_id);
@@ -238,10 +240,20 @@ mod companion_command_gate_tests {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn handle_queue_command(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     request: CommandRequest,
+) -> QueueCommandOutcome {
+    handle_selected_command(app, session_arc, request, None).await
+}
+
+pub(super) async fn handle_selected_command(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    request: CommandRequest,
+    goal_wake: Option<GoalWakePin>,
 ) -> QueueCommandOutcome {
     let _native_mutation = {
         let mut session = session_arc.lock().await;
@@ -289,7 +301,11 @@ pub(super) async fn handle_queue_command(
             Err(reason) => {
                 let mut session = session_arc.lock().await;
                 if matches!(request.command, ChatCommand::UserMessage { .. }) {
-                    reject_unappended_send(&mut session, &request.client_request_id, reason.recovery_message());
+                    reject_unappended_send(
+                        &mut session,
+                        &request.client_request_id,
+                        reason.recovery_message(),
+                    );
                 } else {
                     session.emit(ChatEvent::Ack {
                         client_request_id: request.client_request_id,
@@ -312,6 +328,11 @@ pub(super) async fn handle_queue_command(
         supervision_guard: request.supervision_guard,
         board_operation: AMutex::new(board_operation),
     };
+    if let ChatCommand::GoalControl { action, work: None } = &request.command {
+        if let Some(outcome) = handle_adopted_goal_control(&context, action).await {
+            return outcome;
+        }
+    }
     if matches!(
         &request.command,
         ChatCommand::SetGoal { .. }
@@ -433,10 +454,7 @@ pub(super) async fn handle_queue_command(
             session.update_recovery(Some(record));
             session.set_runtime_state(SessionState::Idle, None);
             drop(session);
-            maybe_save_trajectory_background(
-                context.app.clone(),
-                context.session_arc.clone(),
-            );
+            maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
             let stopped_before_wait = {
                 let session = context.session_arc.lock().await;
                 session.abort_flag.load(Ordering::SeqCst)
@@ -469,10 +487,7 @@ pub(super) async fn handle_queue_command(
                         session.queue_notify.notify_one();
                     }
                 }
-                maybe_save_trajectory_background(
-                    context.app.clone(),
-                    context.session_arc.clone(),
-                );
+                maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
                 return QueueCommandOutcome::Finished;
             }
             start_generation(context.app.clone(), context.session_arc.clone()).await;
@@ -499,10 +514,22 @@ pub(super) async fn handle_queue_command(
         ChatCommand::UpdateGoal {
             note,
             plan,
-        } => Box::pin(handle_update_goal(&context, note, plan)).await,
+            progress,
+        } => Box::pin(handle_update_goal(&context, note, plan, progress)).await,
         ChatCommand::GoalControl {
             action,
+            work: None,
         } => Box::pin(handle_goal_control(&context, action)).await,
+        ChatCommand::GoalControl {
+            work: Some(_), ..
+        } => {
+            reject_guard(
+                &mut *context.session_arc.lock().await,
+                &context.request_id,
+                "Revision-checked goal control must use the durable store".into(),
+            );
+            QueueCommandOutcome::Continue
+        }
         ChatCommand::UserMessage {
             content,
             attachments,
@@ -522,9 +549,9 @@ pub(super) async fn handle_queue_command(
             ))
             .await
         }
-        retry @ ChatCommand::RetryFromIndex { .. } => {
-            Box::pin(handle_retry_from_index(&context, retry)).await
-        }
+        retry @ ChatCommand::RetryFromIndex {
+            ..
+        } => Box::pin(handle_retry_from_index(&context, retry)).await,
         ChatCommand::SetParams {
             patch,
         } => Box::pin(handle_set_params(&context, patch)).await,
@@ -642,7 +669,7 @@ pub(super) async fn handle_queue_command(
         ChatCommand::PatchMessages {
             patch,
         } => Box::pin(handle_patch_messages(&context, patch)).await,
-        ChatCommand::Regenerate {} => Box::pin(handle_regenerate(&context)).await,
+        ChatCommand::Regenerate {} => Box::pin(handle_regenerate(&context, goal_wake)).await,
         ChatCommand::RestoreMessages {
             messages,
         } => Box::pin(handle_restore_messages(&context, messages)).await,
@@ -761,10 +788,7 @@ async fn handle_set_goal(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            )
+            maybe_save_trajectory_background(app.clone(), session_arc.clone())
         }
         Err(error) => {
             warn!("SetGoal command rejected: {}", error);
@@ -793,10 +817,7 @@ async fn handle_set_goal_budget(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            )
+            maybe_save_trajectory_background(app.clone(), session_arc.clone())
         }
         Err(error) => {
             warn!("SetGoalBudget command rejected: {}", error);
@@ -811,13 +832,14 @@ async fn handle_update_goal(
     context: &QueueCommandContext,
     note: Option<String>,
     plan: Option<refact_chat_api::GoalPlanMutation>,
+    progress: Option<refact_chat_api::goal_progress::WorkProgressUpdate>,
 ) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let policy = crate::chat::verify_cmd::VerifyCommandPolicy::load(app.gcx.clone()).await;
     let result = {
         let mut session = session_arc.lock().await;
-        handle_update_goal_command(&mut session, note, plan).map(|result| {
+        handle_update_goal_command(&mut session, note, plan, progress).map(|result| {
             for advisory in crate::chat::evidence::unverifiable_goal_criteria(&session, &policy) {
                 tracing::info!(chat_id = %session.chat_id, %advisory, "UpdateGoal appended with advisory");
             }
@@ -832,10 +854,7 @@ async fn handle_update_goal(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            )
+            maybe_save_trajectory_background(app.clone(), session_arc.clone())
         }
         Err(error) => {
             warn!("UpdateGoal command rejected: {}", error);
@@ -844,6 +863,45 @@ async fn handle_update_goal(
         }
     }
     QueueCommandOutcome::Finished
+}
+
+/// Goal controls in a receiver of adopted work: resume claims a new durable attempt;
+/// pause and stop of a live attempt use the ordinary path, which writes through.
+async fn handle_adopted_goal_control(
+    context: &QueueCommandContext,
+    action: &str,
+) -> Option<QueueCommandOutcome> {
+    let session_arc = &context.session_arc;
+    let running = {
+        let session = session_arc.lock().await;
+        session.project_goal_custody.as_ref()?;
+        session.project_goal_run.is_some()
+    };
+    let result = match (action.trim().to_ascii_lowercase().as_str(), running) {
+        ("resume", false) => match crate::coordination::scope::operator_caller(&context.app).await {
+            Ok(caller) => {
+                Box::pin(crate::chat::goal_retention::resume_saved_receiver_goal(
+                    &context.app,
+                    session_arc,
+                    &caller.source_root,
+                    None,
+                ))
+                .await
+            }
+            Err(_) => Err("No authorized project is available".to_string()),
+        },
+        ("resume", true) => Err("The adopted goal is already running in this chat".to_string()),
+        (_, false) => Err(crate::chat::goal_retention::ADOPTED_GOAL_NOT_RUNNING.to_string()),
+        (_, true) => return None,
+    };
+    match result {
+        Ok(_) => maybe_save_trajectory_background(context.app.clone(), session_arc.clone()),
+        Err(error) => {
+            warn!("Adopted goal control rejected: {}", error);
+            emit_goal_command_error(&mut *session_arc.lock().await, error);
+        }
+    }
+    Some(QueueCommandOutcome::Finished)
 }
 
 async fn handle_goal_control(context: &QueueCommandContext, action: String) -> QueueCommandOutcome {
@@ -874,10 +932,7 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            )
+            maybe_save_trajectory_background(app.clone(), session_arc.clone())
         }
         Err(error) => {
             warn!("GoalControl command rejected: {}", error);
@@ -912,7 +967,13 @@ async fn handle_retry_from_index(
     } else {
         None
     };
-    let ChatCommand::RetryFromIndex { index, content, attachments, .. } = retry else {
+    let ChatCommand::RetryFromIndex {
+        index,
+        content,
+        attachments,
+        ..
+    } = retry
+    else {
         unreachable!("handle_retry_from_index only accepts RetryFromIndex")
     };
     if session.runtime.recovery.is_some() {
@@ -958,10 +1019,7 @@ async fn handle_retry_from_index(
     }
     drop(session);
 
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
     context.release_board_operation().await;
     let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
     let aborted = aborted_before_start_generation(&session_arc).await;
@@ -971,7 +1029,11 @@ async fn handle_retry_from_index(
     if let Some(pin) = pin {
         let mut session = session_arc.lock().await;
         let settings = session.settings.get_mut().unwrap();
-        if settings.turn_settings.as_ref().is_some_and(|current| Arc::ptr_eq(current, &pin)) {
+        if settings
+            .turn_settings
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &pin))
+        {
             settings.turn_settings = None;
         }
     }
@@ -1195,10 +1257,7 @@ async fn handle_set_params(
         crate::chat::generation::refresh_code_mode_status(&app, &session_arc).await;
     }
     if changed {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     QueueCommandOutcome::Finished
 }
@@ -1268,10 +1327,7 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
         || cancelled_browser.is_some()
         || session_arc.lock().await.trajectory_dirty
     {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     QueueCommandOutcome::Finished
 }
@@ -1439,10 +1495,7 @@ async fn handle_clean_background_processes(
             let mut session = session_arc.lock().await;
             session.add_background_process_cleanup_notice(killed.len());
             drop(session);
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         Err(error) => {
             warn!("CleanBackgroundProcesses failed: {}", error);
@@ -1575,10 +1628,7 @@ async fn handle_update_message(
             session.set_runtime_state(SessionState::Idle, None);
             session.reactivate_goal_stopped_by_manual_abort();
             drop(session);
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
             context.release_board_operation().await;
             let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
             if aborted_before_start_generation(&session_arc).await {
@@ -1607,10 +1657,7 @@ async fn handle_remove_message(
             session.set_runtime_state(SessionState::Idle, None);
             session.reactivate_goal_stopped_by_manual_abort();
             drop(session);
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
             context.release_board_operation().await;
             let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
             if aborted_before_start_generation(&session_arc).await {
@@ -1639,18 +1686,24 @@ async fn handle_patch_messages(
             return QueueCommandOutcome::Continue;
         }
     }
-    maybe_save_trajectory_background(
-        context.app.clone(),
-        context.session_arc.clone(),
-    );
+    maybe_save_trajectory_background(context.app.clone(), context.session_arc.clone());
     QueueCommandOutcome::Finished
 }
 
-async fn handle_regenerate(context: &QueueCommandContext) -> QueueCommandOutcome {
+async fn handle_regenerate(
+    context: &QueueCommandContext,
+    goal_wake: Option<GoalWakePin>,
+) -> QueueCommandOutcome {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     {
         let mut session = session_arc.lock().await;
+        if goal_wake
+            .as_ref()
+            .is_some_and(|pin| !pin.can_prepare(&session))
+        {
+            return QueueCommandOutcome::Continue;
+        }
         if context.request_id.starts_with("delivery-wake-")
             && session
                 .runtime
@@ -1663,10 +1716,7 @@ async fn handle_regenerate(context: &QueueCommandContext) -> QueueCommandOutcome
         }
         session.reactivate_goal_stopped_by_manual_abort();
     }
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
     {
         let mut session = session_arc.lock().await;
         if session.runtime.recovery.is_some() {
@@ -1676,11 +1726,17 @@ async fn handle_regenerate(context: &QueueCommandContext) -> QueueCommandOutcome
         session.recovery_budget = None;
     }
     context.release_board_operation().await;
-    let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+    let enrichment = super::super::generation::prepare_preamble_for_wake(
+        app.clone(),
+        session_arc.clone(),
+        goal_wake.clone(),
+    )
+    .await;
     if aborted_before_start_generation(&session_arc).await {
         return QueueCommandOutcome::Continue;
     }
-    start_generation_with_enrichment(app.clone(), session_arc.clone(), enrichment).await;
+    super::super::generation::start_generation_for_wake(app, session_arc, enrichment, goal_wake)
+        .await;
     QueueCommandOutcome::Finished
 }
 
@@ -1691,21 +1747,22 @@ async fn handle_restore_messages(
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
     let mut session = session_arc.lock().await;
+    let messages: Vec<_> = messages
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<ChatMessage>(value).ok())
+        .filter(is_allowed_for_restore)
+        .map(|message| sanitize_message_for_restore(&message))
+        .collect();
+    if let Err(error) = session.check_local_goal_import(&messages) {
+        reject_guard(&mut session, &context.request_id, error);
+        return QueueCommandOutcome::Continue;
+    }
     session.release_turn_only_state();
-    for msg_value in messages {
-        if let Ok(msg) = serde_json::from_value::<ChatMessage>(msg_value) {
-            if !is_allowed_for_restore(&msg) {
-                continue;
-            }
-            let sanitized = sanitize_message_for_restore(&msg);
-            session.add_message(sanitized);
-        }
+    for message in messages {
+        session.add_message(message);
     }
     drop(session);
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
     QueueCommandOutcome::Finished
 }
 
@@ -1728,7 +1785,15 @@ async fn handle_branch_from_chat(
         }
     };
     let (before, version, requests, aborted, interrupted) = {
-        let session = session_arc.lock().await;
+        let mut session = session_arc.lock().await;
+        if session.project_goal_custody.is_some() {
+            reject_guard(
+                &mut session,
+                &context.request_id,
+                "This chat controls durable work; choose a different chat as the branch destination".into(),
+            );
+            return QueueCommandOutcome::Continue;
+        }
         if let Err(error) = crate::chat::worktree_lifecycle::check_idle_attachment(&session) {
             drop(session);
             reject_guard(&mut *session_arc.lock().await, &context.request_id, error);
@@ -2010,10 +2075,7 @@ async fn handle_branch_from_chat(
             session.add_message(msg);
         }
     }
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
     match crate::python_tool::workspace::PythonWorkspace::fork(&app, &source_chat_id, &before.id)
         .await
     {
@@ -2195,7 +2257,12 @@ async fn handle_browser_context_decision(
     let caps = published_caps(&app.gcx).await;
     let timing = {
         let mut session = session_arc.lock().await;
-        let pin = session.settings.get_mut().unwrap().preparing_pin(request_id).cloned();
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(request_id)
+            .cloned();
         let Some(pin) = pin else {
             reject_guard(
                 &mut session,
@@ -2205,10 +2272,7 @@ async fn handle_browser_context_decision(
             session.mark_persisted_runtime_changed();
             session.set_runtime_state(SessionState::Idle, None);
             drop(session);
-            maybe_save_trajectory_background(
-                app,
-                session_arc,
-            );
+            maybe_save_trajectory_background(app, session_arc);
             return QueueCommandOutcome::Continue;
         };
         let _owner = match verify_preparing_send(context, &session, &scope, &pin) {
@@ -2276,7 +2340,9 @@ async fn handle_browser_context_decision(
             session.suppress_auto_enrichment_for_next_turn = true;
         }
         let timing = pin.timing.clone();
-        if let Some(timing) = &timing { timing.mark(crate::chat::request_timing::Stage::UserAppend); }
+        if let Some(timing) = &timing {
+            timing.mark(crate::chat::request_timing::Stage::UserAppend);
+        }
         session.attach_send_dispatch(pin);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
@@ -2290,10 +2356,7 @@ async fn handle_browser_context_decision(
         timing
     };
     browser_context::commit_browser_cursors(app.gcx.clone(), &browser_chat_id).await;
-    maybe_save_trajectory_background(
-        app.clone(),
-        session_arc.clone(),
-    );
+    maybe_save_trajectory_background(app.clone(), session_arc.clone());
     context.release_board_operation().await;
     let outcome = crate::chat::request_timing::ACTIVE.scope(timing.clone(), async {
         let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
@@ -2324,10 +2387,7 @@ async fn handle_deliver_messages(
     match outcome {
         Ok(DeliveryOutcome::Delivered) => {
             note_delivered_messages_reset_goal_pursuit(&session_arc).await;
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
             if wake && !aborted_before_start_generation(&session_arc).await {
                 start_generation(app.clone(), session_arc.clone()).await;
             }
@@ -2339,10 +2399,7 @@ async fn handle_deliver_messages(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         Err(error) => {
             warn!("DeliverMessages rejected: {}", error);
@@ -2404,9 +2461,18 @@ async fn handle_user_message(
 ) -> QueueCommandOutcome {
     let (pin, scope, is_companion, chat_id) = {
         let mut session = context.session_arc.lock().await;
-        let pin = session.settings.get_mut().unwrap().preparing_pin(&context.request_id).cloned();
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(&context.request_id)
+            .cloned();
         let Some(pin) = pin else {
-            reject_unappended_send(&mut session, &context.request_id, "Send is no longer active; retry".into());
+            reject_unappended_send(
+                &mut session,
+                &context.request_id,
+                "Send is no longer active; retry".into(),
+            );
             return QueueCommandOutcome::Continue;
         };
         let scope = SendScope::capture(&session);
@@ -2495,7 +2561,11 @@ async fn handle_user_message(
             }
         };
         if session.thread.browser_meta.is_none() && !needs_explicit_prompt_expansion(&content) {
-            let app_messages = match crate::chat::app_context::messages_for(&chat_id, &context.request_id, &app_context_ids) {
+            let app_messages = match crate::chat::app_context::messages_for(
+                &chat_id,
+                &context.request_id,
+                &app_context_ids,
+            ) {
                 Ok(messages) => messages,
                 Err(reason) => {
                     reject_unappended_send(&mut session, &context.request_id, reason);
@@ -2537,7 +2607,8 @@ async fn handle_user_message(
         if appended.is_none() {
             if cancelled {
                 session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
-                    request_id: context.request_id.clone(), reason: "send_interrupted".into(),
+                    request_id: context.request_id.clone(),
+                    reason: "send_interrupted".into(),
                 });
             } else {
                 reject_unappended_send(&mut session, &context.request_id, reason.clone());
@@ -2546,7 +2617,11 @@ async fn handle_user_message(
         if !cancelled && !session.closed {
             report_appended_send_failure(&mut session, &reason);
         }
-        return if appended.is_some() { QueueCommandOutcome::AppendedWithoutDispatch } else { QueueCommandOutcome::Continue };
+        return if appended.is_some() {
+            QueueCommandOutcome::AppendedWithoutDispatch
+        } else {
+            QueueCommandOutcome::Continue
+        };
     }
     let (prepared, browser_preparation) = if appended.is_some() {
         (
@@ -2583,9 +2658,11 @@ async fn handle_user_message(
             suppress_auto_enrichment,
             client_message_id,
             app_context_ids,
-        )).await
+        ))
+        .await
     };
-    if appended.is_none() && !prepared.app_context_ids.is_empty()
+    if appended.is_none()
+        && !prepared.app_context_ids.is_empty()
         && prepared
             .browser_ctx_result
             .as_ref()
@@ -2609,8 +2686,19 @@ async fn handle_user_message(
     }
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
-    if !Box::pin(finish_user_message(context, prepared, &scope, appended.as_ref())).await {
-        return if appended.is_some() { QueueCommandOutcome::AppendedWithoutDispatch } else { QueueCommandOutcome::Continue };
+    if !Box::pin(finish_user_message(
+        context,
+        prepared,
+        &scope,
+        appended.as_ref(),
+    ))
+    .await
+    {
+        return if appended.is_some() {
+            QueueCommandOutcome::AppendedWithoutDispatch
+        } else {
+            QueueCommandOutcome::Continue
+        };
     }
     context.release_board_operation().await;
     let enrichment = prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
@@ -2661,7 +2749,12 @@ impl SendScope {
         }
     }
 
-    fn check(&self, app: &AppState, session: &ChatSession, pin: &SendPin) -> Result<(), &'static str> {
+    fn check(
+        &self,
+        app: &AppState,
+        session: &ChatSession,
+        pin: &SendPin,
+    ) -> Result<(), &'static str> {
         if pin.hook_cancellation.is_cancelled()
             || !Arc::ptr_eq(&session.execution_abort, &self.execution)
             || session.abort_flag.load(Ordering::Acquire)
@@ -2679,8 +2772,12 @@ impl SendScope {
             || pin.revision.incarnation() != self.incarnation
             || self.owner != crate::chat::handlers::send_owner_scope(session)
             || self.project != session.work_project_root
-            || self.worktree.as_ref().map(worktree_key) != session.thread.worktree.as_ref().map(worktree_key)
-            || super::super::session_runtime::reserved_for_delete(&app.chat.sessions, &session.chat_id)
+            || self.worktree.as_ref().map(worktree_key)
+                != session.thread.worktree.as_ref().map(worktree_key)
+            || super::super::session_runtime::reserved_for_delete(
+                &app.chat.sessions,
+                &session.chat_id,
+            )
         {
             return Err("Conversation ownership or workspace changed while preparing Send; retry");
         }
@@ -2730,9 +2827,8 @@ fn report_appended_send_failure(session: &mut ChatSession, reason: &str) {
 
 fn needs_explicit_prompt_expansion(content: &serde_json::Value) -> bool {
     content.as_str().is_some_and(|text| {
-        text.split_whitespace().any(|word| {
-            word.len() > 1 && (word.starts_with('/') || word.starts_with('@'))
-        })
+        text.split_whitespace()
+            .any(|word| word.len() > 1 && (word.starts_with('/') || word.starts_with('@')))
     })
 }
 
@@ -2774,7 +2870,10 @@ async fn run_send_prompt_hooks(
     let view = PromptHookView::capture(
         app,
         scope.project.clone(),
-        scope.worktree.as_ref().map(|w| (w.root.clone(), w.source_workspace_root.clone())),
+        scope
+            .worktree
+            .as_ref()
+            .map(|w| (w.root.clone(), w.source_workspace_root.clone())),
         pin.hook_cancellation.clone(),
     ).await.map_err(|error| match error {
         PromptHookCaptureError::MissingCheckout | PromptHookCaptureError::UnresolvedRegistration => {
@@ -2908,12 +3007,19 @@ async fn prepare_user_message(
         if let Some(id) = turn_id.filter(|_| has_browser_meta) {
             session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::ExplicitContext);
         }
-        let pin = session.settings.get_mut().unwrap().preparing_pin(&context.request_id).cloned();
-        let browser_preparation = pin.filter(|_| has_browser_meta).map(|pin| BrowserPreparation {
-            pin,
-            scope: SendScope::capture(&session),
-            turn_id,
-        });
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(&context.request_id)
+            .cloned();
+        let browser_preparation = pin
+            .filter(|_| has_browser_meta)
+            .map(|pin| BrowserPreparation {
+                pin,
+                scope: SendScope::capture(&session),
+                turn_id,
+            });
         (has_browser_meta, attach, browser_preparation)
     };
     let browser_chat_id = session_arc.lock().await.chat_id.clone();
@@ -3082,12 +3188,26 @@ async fn park_browser_decision(
     if progress.map(|progress| progress.turn_id.get()) != preparation.turn_id
         || progress.is_some_and(|progress| progress.stage.is_terminal())
     {
-        reject_unappended_send(&mut session, request_id, "Browser context no longer belongs to this Send; retry".into());
+        reject_unappended_send(
+            &mut session,
+            request_id,
+            "Browser context no longer belongs to this Send; retry".into(),
+        );
         return;
     }
-    let pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
+    let pin = session
+        .settings
+        .get_mut()
+        .unwrap()
+        .take_preparing(request_id)
+        .unwrap();
     if let Some(old) = session.pending_browser_message.take() {
-        if let Some(old_pin) = session.settings.get_mut().unwrap().take_browser(&old.pending_message_id) {
+        if let Some(old_pin) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_browser(&old.pending_message_id)
+        {
             session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
                 request_id: old_pin.request_id.clone(),
                 reason: "browser_decision_replaced".into(),
@@ -3105,8 +3225,17 @@ async fn park_browser_decision(
             });
         }
     }
-    session.settings.get_mut().unwrap().sends.park(&pin.request_id);
-    session.settings.get_mut().unwrap().park_browser(pending.pending_message_id.clone(), pin);
+    session
+        .settings
+        .get_mut()
+        .unwrap()
+        .sends
+        .park(&pin.request_id);
+    session
+        .settings
+        .get_mut()
+        .unwrap()
+        .park_browser(pending.pending_message_id.clone(), pin);
     session.pending_browser_message = Some(pending);
     session.mark_persisted_runtime_changed();
     session.emit(event);
@@ -3134,7 +3263,10 @@ fn user_context_batch(
         input.push(files);
     }
     input.extend(app_context);
-    input.push(user_message_with_client_message_id(content, client_message_id));
+    input.push(user_message_with_client_message_id(
+        content,
+        client_message_id,
+    ));
     input
 }
 
@@ -3190,7 +3322,10 @@ fn append_user_context_batch(
         session.append_admitted_input(message);
     }
     crate::chat::request_timing::mark(crate::chat::request_timing::Stage::UserAppend);
-    AppendedUserContext { ids, quarantined }
+    AppendedUserContext {
+        ids,
+        quarantined,
+    }
 }
 
 fn release_appended_user_context(
@@ -3211,7 +3346,10 @@ fn release_appended_user_context(
         session.messages[index].extra.remove("_ui_only");
         session.refresh_persistence_message(index);
         let message = session.messages[index].clone();
-        session.emit(ChatEvent::MessageUpdated { message_id: message.message_id.clone(), message });
+        session.emit(ChatEvent::MessageUpdated {
+            message_id: message.message_id.clone(),
+            message,
+        });
     }
     session.invalidate_instant_enrichment();
     session.increment_version();
@@ -3258,7 +3396,10 @@ async fn finish_user_message(
             }
         }
     };
-    let parsed_content = appended.map_or_else(|| parse_content_with_attachments(&content, &attachments), |(_, content)| content.clone());
+    let parsed_content = appended.map_or_else(
+        || parse_content_with_attachments(&content, &attachments),
+        |(_, content)| content.clone(),
+    );
     let caps = published_caps(&app.gcx).await;
     {
         let mut session = session_arc.lock().await;
@@ -3271,7 +3412,12 @@ async fn finish_user_message(
                 reject_unappended_send(session, request_id, reason);
             }
         };
-        let pin = session.settings.get_mut().unwrap().preparing_pin(request_id).cloned();
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(request_id)
+            .cloned();
         let Some(pin) = pin else {
             fail_send(&mut session, "Send is no longer active; retry".into());
             return false;
@@ -3285,14 +3431,22 @@ async fn finish_user_message(
         };
         if let Some((batch, _)) = appended {
             if !release_appended_user_context(&mut session, batch, &parsed_content) {
-                fail_send(&mut session, "Message changed while preparing its reply; resend to retry".into());
+                fail_send(
+                    &mut session,
+                    "Message changed while preparing its reply; resend to retry".into(),
+                );
                 return false;
             }
             if session.thread.active_skill.is_none() {
                 session.active_command = ActiveCommandContext::default();
             }
         }
-        let mut pin = session.settings.get_mut().unwrap().take_preparing(request_id).unwrap();
+        let mut pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_preparing(request_id)
+            .unwrap();
         pin.refresh_before_preparation(&session, caps);
         let defers_events = session.draft_message.is_some()
             || session.has_pending_tool_result_window()
@@ -3313,7 +3467,12 @@ async fn finish_user_message(
             input.push(skill_msg);
         }
         if appended.is_none() {
-            input.extend(user_context_batch(parsed_content.clone(), client_message_id, &context_files, app_context_msgs));
+            input.extend(user_context_batch(
+                parsed_content.clone(),
+                client_message_id,
+                &context_files,
+                app_context_msgs,
+            ));
         }
         if session.runtime.recovery.is_some() {
             session.archive_recovery();
@@ -3334,14 +3493,26 @@ async fn finish_user_message(
             content: parsed_content.clone(),
         };
         let observation_app = app.clone();
-        crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Reaction, async move {
-            maybe_enqueue_chat_reaction(observation_app, accepted_user_message).await;
-        });
+        crate::chat::observations::publish(
+            &app,
+            &session_arc,
+            &mut session,
+            crate::chat::observations::Kind::Reaction,
+            async move {
+                maybe_enqueue_chat_reaction(observation_app, accepted_user_message).await;
+            },
+        );
         let model_available = pin.caps_error.is_none();
         session.attach_send_dispatch(pin);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
-        if session.messages.iter().filter(|m| m.role == "user" && !refact_core::chat_types::is_never_model_visible(m)).count() == 1 {
+        if session
+            .messages
+            .iter()
+            .filter(|m| m.role == "user" && !refact_core::chat_types::is_never_model_visible(m))
+            .count()
+            == 1
+        {
             if model_available {
                 trajectories::start_live_title(&app, &session_arc, &session);
             }
@@ -3352,9 +3523,20 @@ async fn finish_user_message(
                 .take(80)
                 .collect();
             let sink = app.activity_sink.clone();
-            crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Activity, async move {
-                sink.record_user_action(UserAction::ChatStarted { chat_id, first_user_text_preview, ts: Utc::now() }).await;
-            });
+            crate::chat::observations::publish(
+                &app,
+                &session_arc,
+                &mut session,
+                crate::chat::observations::Kind::Activity,
+                async move {
+                    sink.record_user_action(UserAction::ChatStarted {
+                        chat_id,
+                        first_user_text_preview,
+                        ts: Utc::now(),
+                    })
+                    .await;
+                },
+            );
         }
 
         if suppress_auto_enrichment && context_files.is_empty() {
@@ -4221,7 +4403,12 @@ mod recovery_acceptance_regressions {
             .unwrap() = vec![workspace.path().to_path_buf()];
         let question_id = pending_question_with_waiter(&context).await;
         crate::chat::install_test_send_caps(&context.app).await;
-        context.session_arc.lock().await.user_interrupt_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        context
+            .session_arc
+            .lock()
+            .await
+            .user_interrupt_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         admit_test_pin(&context).await;
         assert!(add_user_messages(&context, prepared()).await);
         assert_eq!(context.app.attention().blocked_runs(&question_id), 1);
@@ -4232,19 +4419,37 @@ mod recovery_acceptance_regressions {
         let before = {
             let mut session = context.session_arc.lock().await;
             session.add_message(ChatMessage::new("event".into(), "intervening event".into()));
-            session.user_interrupt_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            session
+                .user_interrupt_flag
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             serde_json::to_value(&session.messages).unwrap()
         };
         let response = refact_chat_api::QuestionResponse::default();
-        Box::pin(handle_answer_questions(&context, "ask".into(), vec![], Some(1), Some(response.clone()))).await;
-        Box::pin(handle_answer_questions(&context, "ask".into(), vec![], Some(1), Some(response))).await;
+        Box::pin(handle_answer_questions(
+            &context,
+            "ask".into(),
+            vec![],
+            Some(1),
+            Some(response.clone()),
+        ))
+        .await;
+        Box::pin(handle_answer_questions(
+            &context,
+            "ask".into(),
+            vec![],
+            Some(1),
+            Some(response),
+        ))
+        .await;
         let session = context.session_arc.lock().await;
         let previous = before.as_array().unwrap();
         let after = serde_json::to_value(&session.messages).unwrap();
         let after = after.as_array().unwrap();
         assert_eq!(&after[..previous.len()], previous.as_slice());
         assert_eq!(after.len(), previous.len() + 1);
-        let answer: serde_json::Value = serde_json::from_str(&session.messages.last().unwrap().content.content_text_only()).unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&session.messages.last().unwrap().content.content_text_only())
+                .unwrap();
         assert_eq!(answer["type"], "ask_questions_answer");
         assert_eq!(answer["tool_call_id"], "ask");
         assert_eq!(context.app.attention().blocked_runs(&question_id), 0);
@@ -4270,24 +4475,34 @@ mod recovery_acceptance_regressions {
         let context = context("guarded-retry-stale").await;
         let (message_id, revision) = {
             let session = context.session_arc.lock().await;
-            (session.messages[1].message_id.clone(), String::from(session.settings_revision()))
+            (
+                session.messages[1].message_id.clone(),
+                String::from(session.settings_revision()),
+            )
         };
         let (mut events, before) = {
             let mut session = context.session_arc.lock().await;
             session.add_message(ChatMessage::new("assistant".into(), "keep this".into()));
-            (session.subscribe(), serde_json::to_value(&session.messages).unwrap())
+            (
+                session.subscribe(),
+                serde_json::to_value(&session.messages).unwrap(),
+            )
         };
         for (expected_message_id, expected_settings_revision) in [
             ("wrong-id".into(), revision),
             (message_id, "stale-revision".into()),
         ] {
-            let outcome = handle_retry_from_index(&context, ChatCommand::RetryFromIndex {
-                index: 1,
-                content: serde_json::json!("must not replace"),
-                attachments: vec![],
-                expected_message_id: Some(expected_message_id),
-                expected_settings_revision: Some(expected_settings_revision),
-            }).await;
+            let outcome = handle_retry_from_index(
+                &context,
+                ChatCommand::RetryFromIndex {
+                    index: 1,
+                    content: serde_json::json!("must not replace"),
+                    attachments: vec![],
+                    expected_message_id: Some(expected_message_id),
+                    expected_settings_revision: Some(expected_settings_revision),
+                },
+            )
+            .await;
             assert!(matches!(outcome, QueueCommandOutcome::Continue));
         }
 
@@ -4298,12 +4513,18 @@ mod recovery_acceptance_regressions {
         let mut acknowledgements = 0;
         while let Ok(raw) = events.try_recv() {
             match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
-                ChatEvent::Ack { client_request_id, accepted, .. } => {
+                ChatEvent::Ack {
+                    client_request_id,
+                    accepted,
+                    ..
+                } => {
                     assert_eq!(client_request_id, context.request_id);
                     assert!(!accepted);
                     acknowledgements += 1;
                 }
-                ChatEvent::MessagesTruncated { .. } => panic!("rejected retry truncated history"),
+                ChatEvent::MessagesTruncated {
+                    ..
+                } => panic!("rejected retry truncated history"),
                 _ => {}
             }
         }
@@ -4330,14 +4551,23 @@ mod recovery_acceptance_regressions {
         let (mut truncated, mut appended, mut applied) = (false, false, false);
         while let Ok(raw) = events.try_recv() {
             match serde_json::from_str::<EventEnvelope>(&raw).unwrap().event {
-                ChatEvent::MessagesTruncated { from_index: 1 } => truncated = true,
-                ChatEvent::MessageAdded { message, index: 1 } if message.role == "user" => {
+                ChatEvent::MessagesTruncated {
+                    from_index: 1,
+                } => truncated = true,
+                ChatEvent::MessageAdded {
+                    message,
+                    index: 1,
+                } if message.role == "user" => {
                     assert!(truncated);
                     assert_eq!(message.content.content_text_only(), "updated user message");
                     assert_eq!(message.extra["history_edit_request_id"], context.request_id);
                     appended = true;
                 }
-                ChatEvent::Ack { client_request_id, accepted, result } => {
+                ChatEvent::Ack {
+                    client_request_id,
+                    accepted,
+                    result,
+                } => {
                     assert_eq!(client_request_id, context.request_id);
                     assert!(accepted && appended && !applied);
                     assert_eq!(result, Some(serde_json::json!({"applied": true})));
@@ -4350,20 +4580,27 @@ mod recovery_acceptance_regressions {
         let session = context.session_arc.lock().await;
         assert!(session.settings.lock().unwrap().turn_settings.is_none());
         let snapshot = serde_json::to_value(session.snapshot()).unwrap();
-        assert_eq!(snapshot["messages"][1]["history_edit_request_id"], context.request_id);
+        assert_eq!(
+            snapshot["messages"][1]["history_edit_request_id"],
+            context.request_id
+        );
     }
 
     #[tokio::test]
     async fn retry_archives_before_truncation_without_trailing_fallback() {
         for index in [2, 3] {
             let context = context(&format!("retry-recovery-{index}")).await;
-            handle_retry_from_index(&context, ChatCommand::RetryFromIndex {
-                index,
-                content: serde_json::json!("new user"),
-                attachments: vec![],
-                expected_message_id: None,
-                expected_settings_revision: None,
-            }).await;
+            handle_retry_from_index(
+                &context,
+                ChatCommand::RetryFromIndex {
+                    index,
+                    content: serde_json::json!("new user"),
+                    attachments: vec![],
+                    expected_message_id: None,
+                    expected_settings_revision: None,
+                },
+            )
+            .await;
             let session = context.session_arc.lock().await;
             let user_index = session
                 .messages
@@ -4537,13 +4774,23 @@ mod recovery_acceptance_regressions {
         let context = context("reject-cancel-save-recovery").await;
         let question_id = pending_question_with_waiter(&context).await;
         crate::chat::install_test_send_caps(&context.app).await;
-        context.session_arc.lock().await.user_interrupt_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        context
+            .session_arc
+            .lock()
+            .await
+            .user_interrupt_flag
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         admit_test_pin(&context).await;
         let (prepared, _) = prepare_user_message(
             &context,
             serde_json::json!("new user"),
-            vec![], vec![], true, None, vec![],
-        ).await;
+            vec![],
+            vec![],
+            true,
+            None,
+            vec![],
+        )
+        .await;
         assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());

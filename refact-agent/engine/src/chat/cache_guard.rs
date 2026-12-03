@@ -91,34 +91,73 @@ struct PrefixEstimate {
     provider_revision: u64,
     cost: f64,
 }
-static PREFIX_ESTIMATES: LazyLock<std::sync::Mutex<std::collections::VecDeque<(EstimateKey, PrefixEstimate)>>> =
-    LazyLock::new(Default::default);
+static PREFIX_ESTIMATES: LazyLock<
+    std::sync::Mutex<std::collections::VecDeque<(EstimateKey, PrefixEstimate)>>,
+> = LazyLock::new(Default::default);
 static PREFIX_ESTIMATE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-fn cached_prefix_estimate(app: &AppState, session: &GuardSession, generation: u64, reset: u64, model_id: &str) -> Option<f64> {
+fn cached_prefix_estimate(
+    app: &AppState,
+    session: &GuardSession,
+    generation: u64,
+    reset: u64,
+    model_id: &str,
+) -> Option<f64> {
     let key = (Arc::as_ptr(session) as usize, generation, reset);
     let caps = app.gcx.client_state_refresh.caps_generation();
     let providers = app.model.providers.try_read().ok()?;
     let cache = PREFIX_ESTIMATES.lock().ok()?;
-    cache.iter().rev().find(|(k, estimate)| {
-        *k == key && estimate.owner.ptr_eq(&Arc::downgrade(session)) && estimate.model_id == model_id
-            && estimate.caps == caps && estimate.provider_revision == providers.revision()
-    }).map(|(_, estimate)| estimate.cost)
+    cache
+        .iter()
+        .rev()
+        .find(|(k, estimate)| {
+            *k == key
+                && estimate.owner.ptr_eq(&Arc::downgrade(session))
+                && estimate.model_id == model_id
+                && estimate.caps == caps
+                && estimate.provider_revision == providers.revision()
+        })
+        .map(|(_, estimate)| estimate.cost)
 }
 
-fn schedule_prefix_estimate(app: AppState, session: &GuardSession, generation: u64, reset: u64, model_id: String, body: Arc<Value>, permit: tokio::sync::SemaphorePermit<'static>) -> tokio::task::JoinHandle<()> {
+fn schedule_prefix_estimate(
+    app: AppState,
+    session: &GuardSession,
+    generation: u64,
+    reset: u64,
+    model_id: String,
+    body: Arc<Value>,
+    permit: tokio::sync::SemaphorePermit<'static>,
+) -> tokio::task::JoinHandle<()> {
     let key = (Arc::as_ptr(session) as usize, generation, reset);
     let owner = Arc::downgrade(session);
     tokio::spawn(async move {
         let _permit = permit;
         let caps = app.gcx.client_state_refresh.caps_generation();
         let revision = app.model.providers.read().await.revision();
-        let Some(cost) = estimate_extra_cache_miss_usd(app.clone(), &model_id, body).await else { return; };
-        if app.gcx.client_state_refresh.caps_generation() != caps || app.model.providers.read().await.revision() != revision { return; }
+        let Some(cost) = estimate_extra_cache_miss_usd(app.clone(), &model_id, body).await else {
+            return;
+        };
+        if app.gcx.client_state_refresh.caps_generation() != caps
+            || app.model.providers.read().await.revision() != revision
+        {
+            return;
+        }
         let mut cache = PREFIX_ESTIMATES.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|(k, estimate)| estimate.owner.strong_count() != 0 && *k != key);
-        if cache.len() >= 256 { cache.pop_front(); }
-        cache.push_back((key, PrefixEstimate { owner, model_id, caps, provider_revision: revision, cost }));
+        if cache.len() >= 256 {
+            cache.pop_front();
+        }
+        cache.push_back((
+            key,
+            PrefixEstimate {
+                owner,
+                model_id,
+                caps,
+                provider_revision: revision,
+                cost,
+            },
+        ));
     })
 }
 
@@ -161,19 +200,31 @@ pub(super) fn pause_for_sent_history(
         previous.len, candidate.len,
     );
     session.sent_history_confirmation = Some(SentHistoryConfirmation {
-        id: id.clone(), previous, candidate, request_digest, provider_revision, oauth_epoch, approved: false,
+        id: id.clone(),
+        previous,
+        candidate,
+        request_digest,
+        provider_revision,
+        oauth_epoch,
+        approved: false,
         draft_id: None,
     });
     session.discard_draft_for_pause();
-    session.abort_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-    session.set_paused_with_reasons_and_auto_approved(vec![crate::chat::types::PauseReason {
-        reason_type: "confirmation".into(),
-        tool_name: CACHE_GUARD_TOOL_NAME.into(),
-        command,
-        rule: "Previously sent provider history changed".into(),
-        tool_call_id: id,
-        integr_config_path: None,
-    }], Vec::new(), None);
+    session
+        .abort_flag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    session.set_paused_with_reasons_and_auto_approved(
+        vec![crate::chat::types::PauseReason {
+            reason_type: "confirmation".into(),
+            tool_name: CACHE_GUARD_TOOL_NAME.into(),
+            command,
+            rule: "Previously sent provider history changed".into(),
+            tool_call_id: id,
+            integr_config_path: None,
+        }],
+        Vec::new(),
+        None,
+    );
 }
 
 pub fn is_cache_guard_pause_id(tool_call_id: &str) -> bool {
@@ -774,7 +825,10 @@ pub async fn estimate_extra_cache_miss_usd(
     let cached_tokens = tokio::task::spawn_blocking(move || {
         let previous_pretty = serde_json::to_string_pretty(previous_sanitized.as_ref()).ok()?;
         Some(count_text_tokens_with_fallback(tokenizer, &previous_pretty))
-    }).await.ok().flatten()?;
+    })
+    .await
+    .ok()
+    .flatten()?;
     let delta_rate = pricing.prompt - cache_read_rate;
     Some((cached_tokens as f64) * delta_rate / 1_000_000.0)
 }
@@ -786,7 +840,8 @@ pub async fn check_or_pause_cache_guard(
     model_id: &str,
     request_body: &Value,
 ) -> Result<CacheGuardOutcome, String> {
-    check_or_pause_cache_guard_with_history(app, session_arc, model_id, request_body, false).await
+    check_or_pause_cache_guard_with_history(app, session_arc, model_id, request_body, false, None)
+        .await
 }
 
 pub(super) async fn check_or_pause_cache_guard_with_history(
@@ -795,6 +850,7 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
     model_id: &str,
     request_body: &Value,
     confirmed_history_change: bool,
+    goal_run: Option<&super::generation::GoalStreamExecution>,
 ) -> Result<CacheGuardOutcome, String> {
     let (task_meta, non_interactive) = {
         let session = session_arc.lock().await;
@@ -834,6 +890,9 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
 
     let (request_generation, reset_generation, maybe_violation_prev) = {
         let mut session = session_arc.lock().await;
+        if goal_run.is_some_and(|pin| !pin.matches(&session)) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.into());
+        }
         session.cache_guard_request_generation = session
             .cache_guard_request_generation
             .checked_add(1)
@@ -846,7 +905,11 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
             if cache_prefix_compatible(prev, &sanitized, has_explicit_markers) {
                 (request_generation, reset_generation, None)
             } else {
-                (request_generation, reset_generation, Some((prev.clone(), session.cache_guard_snapshot_generation)))
+                (
+                    request_generation,
+                    reset_generation,
+                    Some((prev.clone(), session.cache_guard_snapshot_generation)),
+                )
             }
         } else {
             (request_generation, reset_generation, None)
@@ -867,10 +930,19 @@ pub(super) async fn check_or_pause_cache_guard_with_history(
     );
     diff.push_str(CACHE_GUARD_DIFF_PREVIEW_NOTICE);
     let diff = cap_cache_guard_diff(&diff);
-    let estimated_extra_usd = cached_prefix_estimate(&app, &session_arc, previous_generation, reset_generation, model_id);
+    let estimated_extra_usd = cached_prefix_estimate(
+        &app,
+        &session_arc,
+        previous_generation,
+        reset_generation,
+        model_id,
+    );
 
     let reason = {
         let mut session = session_arc.lock().await;
+        if goal_run.is_some_and(|pin| !pin.matches(&session)) {
+            return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.into());
+        }
         if session.cache_guard_force_next {
             return Ok(CacheGuardOutcome::Pass(Some(CacheGuardSnapshot {
                 body: sanitized,
@@ -963,7 +1035,11 @@ pub async fn commit_cache_guard_snapshot(
     snapshot: CacheGuardSnapshot,
     estimate: Option<(AppState, String)>,
 ) {
-    let CacheGuardSnapshot { body, request_generation, reset_generation } = snapshot;
+    let CacheGuardSnapshot {
+        body,
+        request_generation,
+        reset_generation,
+    } = snapshot;
     let forecast_body = estimate.and_then(|(app, model)| {
         let permit = PREFIX_ESTIMATE_SLOTS.try_acquire().ok()?;
         Some((app, model, body.clone(), permit))
@@ -971,12 +1047,17 @@ pub async fn commit_cache_guard_snapshot(
     let body = match Arc::try_unwrap(body) {
         Ok(unique) => unique,
         Err(shared) => {
-            let Ok(body) = tokio::task::spawn_blocking(move || Arc::unwrap_or_clone(shared)).await else { return; };
+            let Ok(body) = tokio::task::spawn_blocking(move || Arc::unwrap_or_clone(shared)).await
+            else {
+                return;
+            };
             body
         }
     };
     let mut session = session_arc.lock().await;
-    if request_generation <= session.cache_guard_snapshot_generation || reset_generation != session.cache_guard_reset_generation {
+    if request_generation <= session.cache_guard_snapshot_generation
+        || reset_generation != session.cache_guard_reset_generation
+    {
         return;
     }
     session.cache_guard_snapshot = Some(body);
@@ -984,7 +1065,15 @@ pub async fn commit_cache_guard_snapshot(
     session.cache_guard_force_next = false;
     drop(session);
     if let Some((app, model_id, body, permit)) = forecast_body {
-        schedule_prefix_estimate(app, &session_arc, request_generation, reset_generation, model_id, body, permit);
+        schedule_prefix_estimate(
+            app,
+            &session_arc,
+            request_generation,
+            reset_generation,
+            model_id,
+            body,
+            permit,
+        );
     }
 }
 
@@ -1821,7 +1910,10 @@ mod tests {
         commit_cache_guard_snapshot(session_arc.clone(), snapshot, None).await;
         let session = session_arc.lock().await;
         assert!(!session.cache_guard_force_next);
-        assert_eq!(session.cache_guard_snapshot.as_ref(), Some(expected.as_ref()));
+        assert_eq!(
+            session.cache_guard_snapshot.as_ref(),
+            Some(expected.as_ref())
+        );
     }
 
     #[tokio::test]
@@ -1830,7 +1922,17 @@ mod tests {
         let app = app_with_cache_priced_model(model).await;
         let session = Arc::new(AMutex::new(session_with_task_role(None)));
         let permit = PREFIX_ESTIMATE_SLOTS.acquire().await.unwrap();
-        schedule_prefix_estimate(app.clone(), &session, 1, 0, model.to_owned(), Arc::new(json!({"messages": ["test"]})), permit).await.unwrap();
+        schedule_prefix_estimate(
+            app.clone(),
+            &session,
+            1,
+            0,
+            model.to_owned(),
+            Arc::new(json!({"messages": ["test"]})),
+            permit,
+        )
+        .await
+        .unwrap();
         assert!(cached_prefix_estimate(&app, &session, 1, 0, model).is_some());
         assert!(cached_prefix_estimate(&app, &session, 2, 0, model).is_none());
         let other = Arc::new(AMutex::new(session_with_task_role(None)));
@@ -1857,7 +1959,10 @@ mod tests {
         commit_cache_guard_snapshot(session_arc.clone(), older, None).await;
 
         let session = session_arc.lock().await;
-        assert_eq!(session.cache_guard_snapshot.as_ref(), Some(newer.body.as_ref()));
+        assert_eq!(
+            session.cache_guard_snapshot.as_ref(),
+            Some(newer.body.as_ref())
+        );
         assert_eq!(
             session.cache_guard_snapshot_generation,
             newer.request_generation

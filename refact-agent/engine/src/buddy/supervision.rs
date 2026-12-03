@@ -477,6 +477,7 @@ pub(crate) async fn intake(
             &chat_id,
             ChatCommand::GoalControl {
                 action: "pause".into(),
+                work: None,
             },
             authority::guard(&record),
         )
@@ -797,6 +798,7 @@ async fn stop_with_control(
             &saved.value.chat_id,
             ChatCommand::GoalControl {
                 action: "stop".into(),
+                work: None,
             },
         )
         .await

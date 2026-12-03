@@ -5227,6 +5227,7 @@ async fn subchat_stream_for_thread(
             reasoning_type: model_rec.reasoning_type_string(),
             supports_temperature: model_rec.supports_temperature,
             recovery_budget: Some(recovery_budget.clone()),
+            goal_run: None,
         };
 
         let mut collector = SubchatProgressCollector::new(

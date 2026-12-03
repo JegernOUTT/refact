@@ -44,6 +44,7 @@ pub struct AtCommandsContext {
     native_edit_scope: Option<crate::buddy::supervision_authority::NativeEditScope>,
     native_edit_required: bool,
     pub(crate) native_job_fence: Option<crate::buddy::supervision_authority::NativeJobFence>,
+    pub(crate) goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
     pub subchat_depth: usize,
     pub tool_access_bypass: bool,
     pub background_agent_id: Option<String>,
@@ -177,7 +178,10 @@ impl AtCommandsContext {
             Some(session) => {
                 let session = session.lock().await;
                 if Arc::ptr_eq(&abort_flag, &session.abort_flag) {
-                    (session.execution_abort.clone(), Some(session.execution_cancellation.clone()))
+                    (
+                        session.execution_abort.clone(),
+                        Some(session.execution_cancellation.clone()),
+                    )
                 } else {
                     (abort_flag.clone(), None)
                 }
@@ -191,7 +195,11 @@ impl AtCommandsContext {
         };
         let execution_cancellation = match (session_cancellation, background_agent_id.as_ref()) {
             (Some(token), _) => token,
-            (None, Some(agent_id)) => app.agents.abort_token_for(agent_id, &abort_flag).await.unwrap_or_default(),
+            (None, Some(agent_id)) => app
+                .agents
+                .abort_token_for(agent_id, &abort_flag)
+                .await
+                .unwrap_or_default(),
             (None, None) => tokio_util::sync::CancellationToken::new(),
         };
         if execution_abort.load(Ordering::Acquire) {
@@ -215,6 +223,7 @@ impl AtCommandsContext {
             native_edit_scope,
             native_edit_required,
             local_subchat_history: None,
+            goal_execution: None,
             runner_delivery_lease: None,
             native_job_fence: background_agent_id.as_ref().and_then(|id| {
                 app.agent_executions
@@ -287,6 +296,7 @@ impl AtCommandsContext {
             native_edit_scope: self.native_edit_scope.clone(),
             native_edit_required: self.native_edit_required,
             native_job_fence: self.native_job_fence.clone(),
+            goal_execution: self.goal_execution.clone(),
             local_subchat_history: None,
             runner_delivery_lease: None,
             subchat_depth: self.subchat_depth,

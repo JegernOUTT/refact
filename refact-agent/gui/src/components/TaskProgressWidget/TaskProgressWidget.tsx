@@ -261,6 +261,52 @@ const GoalUsage: React.FC<{ goal: GoalSnapshot }> = ({ goal }) => {
   );
 };
 
+const GoalPosition: React.FC<{ goal: GoalSnapshot; details?: boolean }> = ({
+  goal,
+  details,
+}) => {
+  const position = goal.work_progress?.position;
+  const next = position?.next_decision;
+  const blocker = position?.blocker;
+  const last = goal.work_progress?.last_meaningful_progress;
+
+  return (
+    <>
+      <KitStaticRow
+        label="Stage"
+        meta={position?.stage?.label ?? "Stage not reported"}
+      />
+      {position?.activity ? (
+        <KitStaticRow label="Current activity" meta={position.activity} />
+      ) : null}
+      {details && next ? (
+        <KitStaticRow
+          label="Next decision"
+          meta={`${next.description} · ${
+            next.owner.kind === "user"
+              ? "User"
+              : `${next.owner.kind}: ${next.owner.id}`
+          }`}
+        />
+      ) : null}
+      {blocker ? (
+        <KitStaticRow
+          label={humanizeIdentifier(blocker.state)}
+          meta={blocker.description}
+        />
+      ) : null}
+      {details && last ? (
+        <KitStaticRow
+          label="Last meaningful progress"
+          meta={`${last.result} · ${new Date(last.at_ms).toLocaleString()} · ${
+            last.chat_id
+          } · goal content revision ${last.goal_content_revision}`}
+        />
+      ) : null}
+    </>
+  );
+};
+
 export function GoalPlanSection({ plan }: { plan: GoalPlanSnapshot }) {
   return (
     <section aria-label="Goal plan" className={styles.planSection}>
@@ -459,6 +505,9 @@ const GoalDetailsDialog: React.FC<GoalDetailsDialogProps> = ({
         <KitNote>Transferred to {goal.transferred_to}</KitNote>
       ) : null}
       {goal.plan ? <GoalPlanSection plan={goal.plan} /> : null}
+      <KitDivider />
+      <KitSection>Progress</KitSection>
+      <GoalPosition goal={goal} details />
       <KitDivider />
       <KitSection>Usage</KitSection>
       <KitStaticRow
@@ -687,6 +736,7 @@ const TaskProgressWidgetInstance: React.FC = () => {
             : "No goal set."}
         </KitNote>
       )}
+      {activeGoal ? <GoalPosition goal={activeGoal} /> : null}
       {hasTasks ? (
         <div className={styles.taskList}>
           {tasks.map((task) => (

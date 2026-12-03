@@ -73,6 +73,7 @@ pub struct ExecuteToolsOptions {
     pub catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
     pub(crate) execution_context: Option<Arc<AMutex<AtCommandsContext>>>,
+    pub(crate) goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     /// Present only for authority-supervised native subchats. The gate is
     /// checked immediately before every native tool invocation, rather than
     /// only before the enclosing tool turn.
@@ -203,9 +204,7 @@ pub enum ToolStepOutcome {
 }
 
 use super::types::*;
-use super::trajectories::{
-    maybe_save_trajectory_background,
-};
+use super::trajectories::{maybe_save_trajectory_background};
 use super::goal_verifier::{
     should_verify_goal_on_done, verify_goal_before_completion, GoalCompletionGateOutcome,
 };
@@ -287,6 +286,7 @@ pub(crate) async fn acquire_session_turn_tool_pool(
     mode_id: &str,
     model_id: Option<&str>,
     catalog: &ToolCatalogSnapshot,
+    goal_execution: Option<&Arc<super::goal_execution::GoalExecution>>,
 ) -> Option<TurnToolPool> {
     let existing = { session_arc.lock().await.turn_tool_pool.clone() };
     if existing.is_some() {
@@ -302,7 +302,18 @@ pub(crate) async fn acquire_session_turn_tool_pool(
         )
         .await;
     if let Some(pool) = &pool {
-        session_arc.lock().await.turn_tool_pool = Some(pool.clone());
+        let install = |session: &mut ChatSession| {
+            session.turn_tool_pool = Some(pool.clone());
+        };
+        if let Some(pin) = goal_execution {
+            if pin.owner.as_ptr() != Arc::as_ptr(session_arc)
+                || pin.with_live(app, install).await.is_none()
+            {
+                return None;
+            }
+        } else {
+            install(&mut *session_arc.lock().await);
+        }
     }
     pool
 }
@@ -682,9 +693,14 @@ fn spawn_subchat_bridge(
     let cancel_notify_clone = cancel_notify.clone();
 
     let task = tokio::spawn(async move {
-        let (subchat_rx, abort_flag) = {
+        let (subchat_rx, abort_flag, app, goal_execution) = {
             let cgcx = ccx.lock().await;
-            (cgcx.subchat_rx.clone(), cgcx.abort_flag.clone())
+            (
+                cgcx.subchat_rx.clone(),
+                cgcx.abort_flag.clone(),
+                cgcx.app.clone(),
+                cgcx.goal_execution.clone(),
+            )
         };
         info!("spawn_subchat_bridge: started listening for subchat messages");
 
@@ -699,13 +715,19 @@ fn spawn_subchat_bridge(
                     "spawn_subchat_bridge: cancelled, sending cleanup events for {} active tools",
                     active_tool_call_ids.len()
                 );
-                let mut session = session_arc.lock().await;
-                for tool_call_id in active_tool_call_ids.drain(..) {
-                    session.emit(ChatEvent::SubchatUpdate {
-                        tool_call_id,
-                        subchat_id: String::new(),
-                        attached_files: vec![],
-                    });
+                let mut cleanup = |session: &mut ChatSession| {
+                    for tool_call_id in active_tool_call_ids.drain(..) {
+                        session.emit(ChatEvent::SubchatUpdate {
+                            tool_call_id,
+                            subchat_id: String::new(),
+                            attached_files: vec![],
+                        });
+                    }
+                };
+                if let Some(pin) = goal_execution.as_ref() {
+                    let _ = pin.with_live(&app, cleanup).await;
+                } else {
+                    cleanup(&mut *session_arc.lock().await);
                 }
                 break;
             }
@@ -751,22 +773,26 @@ fn spawn_subchat_bridge(
                             })
                             .unwrap_or_default();
 
-                        {
-                            let session = session_arc.lock().await;
+                        let publish = |session: &mut ChatSession| {
                             for f in get_context_files_from_messages(&session.messages) {
                                 if !attached_files.contains(&f) {
                                     attached_files.push(f);
                                 }
                             }
+                            session.mark_tool_progress();
+                            session.emit(ChatEvent::SubchatUpdate {
+                                tool_call_id: tool_call_id.to_string(),
+                                subchat_id: subchat_id.to_string(),
+                                attached_files,
+                            });
+                        };
+                        if let Some(pin) = goal_execution.as_ref() {
+                            if pin.with_live(&app, publish).await.is_none() {
+                                break;
+                            }
+                        } else {
+                            publish(&mut *session_arc.lock().await);
                         }
-
-                        let mut session = session_arc.lock().await;
-                        session.mark_tool_progress();
-                        session.emit(ChatEvent::SubchatUpdate {
-                            tool_call_id: tool_call_id.to_string(),
-                            subchat_id: subchat_id.to_string(),
-                            attached_files,
-                        });
                     }
                 }
                 Ok(None) => break,
@@ -1078,6 +1104,245 @@ mod tests {
         (app, thread, control, first_started_rx, release_first)
     }
 
+    #[tokio::test]
+    async fn durable_goal_stop_refuses_late_native_tool_results() {
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+        use refact_work_core::store::{CoordinationStore, records::now_ms};
+        use serde_json::json;
+
+        for (tagged, stopped) in [(true, false), (true, true), (false, true)] {
+            let (app, thread, control, started, release_tool) =
+                serial_pause_execute_fixture().await;
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("work.sqlite");
+            let settings = CoordinationSettings::default();
+            let store = Arc::new(CoordinationStore::open(&path, &settings).await.unwrap());
+            let peer = CoordinationStore::open(&path, &settings).await.unwrap();
+            let project = ProjectKey::new("native-result-fixture");
+            let access = store.authorize(project.clone());
+            let peer_access = peer.authorize(project);
+            let chat_id = thread.id.clone();
+            let key = WorkKey::goal("native-result-goal");
+            let goal = store
+                .import_goal_work(&access, &key, &chat_id, json!({"status":"active"}))
+                .await
+                .unwrap();
+            let leases =
+                Arc::new(LeaseManager::new(store, access, "fixture-engine", &settings).unwrap());
+            let (mut intent, authority) =
+                LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, &chat_id)
+                    .await
+                    .unwrap();
+            intent.dispatched(now_ms()).await.unwrap();
+            intent.acknowledged(now_ms()).await.unwrap();
+
+            let mut live = ChatSession::new(chat_id.clone());
+            live.thread.model = thread.model;
+            let mut call = ChatMessage::new("assistant".into(), String::new());
+            call.tool_calls = Some(vec![deterministic_tool_call("probe", "serial_pause")]);
+            live.add_message(call);
+            let session = Arc::new(AMutex::new(live));
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat_id.clone(), session.clone());
+            let pin = {
+                let live = session.lock().await;
+                tagged.then(|| {
+                    Arc::new(
+                        super::super::goal_execution::GoalExecution::capture(
+                            authority.clone(),
+                            &session,
+                            &live,
+                        )
+                        .unwrap(),
+                    )
+                })
+            };
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let batch = BEFORE_TOOL_RESULTS_MERGE.scope(
+                (entered.clone(), release.clone()),
+                process_tool_calls_once_with_goal_execution(
+                    app.clone(),
+                    session.clone(),
+                    "agent",
+                    None,
+                    pin,
+                ),
+            );
+            tokio::pin!(batch);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = &mut batch => panic!("tool never started"),
+                    _ = started => {}
+                }
+                assert_eq!(control.invocations.load(AtomicOrdering::SeqCst), 1);
+                release_tool.send(()).unwrap();
+                tokio::select! {
+                    _ = &mut batch => panic!("batch did not reach result merge"),
+                    _ = entered.notified() => {}
+                }
+                if stopped {
+                    peer.stop_goal_work_guarded(
+                        &peer_access,
+                        &key,
+                        goal.revision,
+                        &chat_id,
+                        json!({"status":"stopped"}),
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                }
+                release.notify_one();
+                let outcome = batch.await;
+                let live = session.lock().await;
+                let results: Vec<_> = live
+                    .messages
+                    .iter()
+                    .filter(|msg| msg.role == "tool")
+                    .collect();
+                if tagged && stopped {
+                    assert!(
+                        results.is_empty(),
+                        "a revoked tool result entered model history"
+                    );
+                    assert!(matches!(outcome, ToolStepOutcome::Stop));
+                } else {
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].tool_call_id, "probe");
+                    assert_eq!(results[0].content.content_text_only(), "serial result");
+                }
+            })
+            .await
+            .unwrap();
+            intent.terminal(now_ms()).await.unwrap();
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_goal_stop_fences_native_policy_and_hook_publication() {
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::store::{CoordinationStore, records::now_ms};
+        use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+        use serde_json::json;
+
+        for (boundary, confirmation, pre_hook) in [
+            (DurableToolBoundary::PolicyMutation, MatchConfirmDenyResult::DENY, None),
+            (DurableToolBoundary::AllDeniedTransition, MatchConfirmDenyResult::DENY, None),
+            (
+                DurableToolBoundary::AllDeniedTransition,
+                MatchConfirmDenyResult::CONFIRMATION,
+                None,
+            ),
+            (DurableToolBoundary::PreHookResult, MatchConfirmDenyResult::PASS,
+                Some(ControlVerdict::Deny("fixture hook denial".into()))),
+            (DurableToolBoundary::PostHook, MatchConfirmDenyResult::PASS, None),
+        ] {
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            let base_app = AppState::from_gcx(gcx).await;
+            let registry = DeterministicToolRegistry {
+                confirmation_result: confirmation,
+                runtime_failure: false,
+            };
+            let app = AppState {
+                tool_registry: Arc::new(
+                    crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                        base_app.gcx.clone(), Arc::new(move || registry.tools()),
+                    ),
+                ),
+                ..base_app
+            };
+            let chat_id = format!("native-boundary-{boundary:?}");
+            let mut live = ChatSession::new(chat_id.clone());
+            live.thread.model = "model".into();
+            live.set_runtime_state(SessionState::Generating, None);
+            let mut call = ChatMessage::new("assistant".into(), String::new());
+            call.tool_calls = Some(vec![deterministic_tool_call("probe", "alpha")]);
+            live.add_message(call);
+            let session = Arc::new(AMutex::new(live));
+            app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("work.sqlite");
+            let settings = CoordinationSettings::default();
+            let store = Arc::new(CoordinationStore::open(&path, &settings).await.unwrap());
+            let peer = CoordinationStore::open(&path, &settings).await.unwrap();
+            let project = ProjectKey::new(format!("native-boundary-{boundary:?}"));
+            let access = store.authorize(project.clone());
+            let peer_access = peer.authorize(project);
+            let key = WorkKey::goal(format!("native-boundary-{boundary:?}"));
+            let goal = store.import_goal_work(
+                &access, &key, &chat_id, json!({"status":"active"}),
+            ).await.unwrap();
+            let leases = Arc::new(
+                LeaseManager::new(store, access, "fixture-engine", &settings).unwrap(),
+            );
+            let (mut intent, authority) = LaunchIntent::claim_for_goal(
+                leases, key.run(1), goal.revision, &chat_id,
+            ).await.unwrap();
+            intent.dispatched(now_ms()).await.unwrap();
+            intent.acknowledged(now_ms()).await.unwrap();
+            let pin = {
+                let live = session.lock().await;
+                Arc::new(super::super::goal_execution::GoalExecution::capture(
+                    authority, &session, &live,
+                ).unwrap())
+            };
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let post_hook_runs = Arc::new(AtomicUsize::new(0));
+            let turn = DURABLE_TOOL_BOUNDARY.scope(
+                (boundary, entered.clone(), release.clone()),
+                TEST_PRE_TOOL_VERDICT.scope(
+                    pre_hook,
+                    TEST_POST_TOOL_HOOK_RUNS.scope(
+                        post_hook_runs.clone(),
+                        process_tool_calls_once_with_goal_execution(
+                            app.clone(), session.clone(), "agent", None, Some(pin),
+                        ),
+                    ),
+                ),
+            );
+            tokio::pin!(turn);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = &mut turn => panic!("turn completed before {boundary:?}"),
+                    _ = entered.notified() => {}
+                }
+                peer.stop_goal_work_guarded(
+                    &peer_access, &key, goal.revision, &chat_id,
+                    json!({"status":"stopped"}), (),
+                ).await.unwrap();
+                release.notify_one();
+                assert!(matches!(turn.await, ToolStepOutcome::Stop));
+            }).await.unwrap();
+
+            let live = session.lock().await;
+            let expected_state = if boundary == DurableToolBoundary::PostHook {
+                SessionState::ExecutingTools
+            } else {
+                SessionState::Generating
+            };
+            assert_eq!(live.runtime.state, expected_state, "{boundary:?}");
+            let results: Vec<_> = live.messages.iter()
+                .filter(|msg| msg.role == "tool").collect();
+            if boundary == DurableToolBoundary::AllDeniedTransition {
+                assert_eq!(results.len(), 1, "denial was valid before Stop");
+            } else {
+                assert!(results.is_empty(), "{boundary:?} published a stale result");
+            }
+            assert_eq!(post_hook_runs.load(AtomicOrdering::SeqCst), 0, "{boundary:?}");
+            drop(live);
+            intent.terminal(now_ms()).await.unwrap();
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
     fn deterministic_tool_call(id: &str, name: &str) -> ChatToolCall {
         ChatToolCall {
             id: id.to_string(),
@@ -1357,8 +1622,15 @@ mod tests {
             let mut locked = session.lock().await;
             let prefix_len = locked.messages.len();
             let original_messages = serde_json::to_value(&locked.messages).unwrap();
-            assert!(locked.messages.iter().any(|message| message.role == "assistant"
-                && message.tool_calls.iter().flatten().any(|call| call.id == OLD)));
+            assert!(locked
+                .messages
+                .iter()
+                .any(|message| message.role == "assistant"
+                    && message
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .any(|call| call.id == OLD)));
             assert_eq!(
                 locked
                     .enqueue_delivery(PendingDelivery::new(
@@ -1420,6 +1692,7 @@ mod tests {
             "ask_questions",
             "tool_job",
             "wait",
+            "t_update_goal",
             "worktree_merge",
             "review_open",
             "subagent",
@@ -1431,6 +1704,7 @@ mod tests {
         }
         for name in [
             "cat",
+            "t_cat",
             "code_health",
             "web",
             "apply_patch",
@@ -2472,7 +2746,14 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let app = output_fixture_app().await;
             let state = PythonJobCompletion::new(app.clone(), "detach-race".into(), "call".into());
-            publish_python_detach(&app, "detach-race", "call", "job", &state.completed, &state.detach);
+            publish_python_detach(
+                &app,
+                "detach-race",
+                "call",
+                "job",
+                &state.completed,
+                &state.detach,
+            );
             assert!(state.detach.is_cancelled());
             assert_eq!(app.python_tool.detached.lock().unwrap().len(), 1);
             drop(state);
@@ -3484,6 +3765,21 @@ pub async fn process_tool_calls_once(
     mode_id: &str,
     model_id: Option<&str>,
 ) -> ToolStepOutcome {
+    process_tool_calls_once_with_goal_execution(app, session_arc, mode_id, model_id, None).await
+}
+
+pub(super) async fn process_tool_calls_once_with_goal_execution(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    mode_id: &str,
+    model_id: Option<&str>,
+    goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
+) -> ToolStepOutcome {
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.owner.as_ptr() != Arc::as_ptr(&session_arc) || pin.with_live(&app, |_| ()).await.is_none() {
+            return ToolStepOutcome::Stop;
+        }
+    }
     if crate::buddy::companion::is_companion(&session_arc.lock().await.thread) {
         return ToolStepOutcome::Stop;
     }
@@ -3533,6 +3829,12 @@ pub async fn process_tool_calls_once(
         None,
     );
 
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.with_live(&app, |_| ()).await.is_none() {
+            return ToolStepOutcome::Stop;
+        }
+    }
+
     // Add synthetic tool results for server-executed tools (e.g., Anthropic's web_search).
     // These tools are executed by the LLM provider and their results are embedded in the
     // assistant's response as citations. However, the Anthropic API requires exactly one
@@ -3540,40 +3842,54 @@ pub async fn process_tool_calls_once(
     // Without these, the LLM may regenerate similar responses because it sees tool_calls
     // without corresponding results.
     if !server_tool_calls.is_empty() {
-        let mut session = session_arc.lock().await;
-        for tc in &server_tool_calls {
-            // Check if a tool result already exists for this tool call
-            let result_exists = session
-                .messages
-                .iter()
-                .any(|m| m.role == "tool" && m.tool_call_id == tc.id);
-            if !result_exists {
-                let content = if tc.function.name.starts_with("openai_") {
-                    format_openai_server_tool_result(tc)
-                } else {
-                    format!(
-                        "[Results from '{}' are included in the assistant's response above]",
-                        tc.function.name
-                    )
-                };
-                let tool_message = ChatMessage {
-                    message_id: Uuid::new_v4().to_string(),
-                    role: "tool".to_string(),
-                    content: ChatContent::SimpleText(content),
-                    tool_call_id: tc.id.clone(),
-                    tool_failed: Some(false),
-                    ..Default::default()
-                };
-                session.add_message(tool_message);
+        let add_results = |session: &mut ChatSession| {
+            for tc in &server_tool_calls {
+                let result_exists = session
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "tool" && m.tool_call_id == tc.id);
+                if !result_exists {
+                    let content = if tc.function.name.starts_with("openai_") {
+                        format_openai_server_tool_result(tc)
+                    } else {
+                        format!(
+                            "[Results from '{}' are included in the assistant's response above]",
+                            tc.function.name
+                        )
+                    };
+                    session.add_message(ChatMessage {
+                        message_id: Uuid::new_v4().to_string(),
+                        role: "tool".to_string(),
+                        content: ChatContent::SimpleText(content),
+                        tool_call_id: tc.id.clone(),
+                        tool_failed: Some(false),
+                        ..Default::default()
+                    });
+                }
             }
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, add_results).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            add_results(&mut *session_arc.lock().await);
         }
     }
 
     if tool_calls.is_empty() {
         if !server_tool_calls.is_empty() {
-            let mut session = session_arc.lock().await;
-            session.set_runtime_state(SessionState::Idle, None);
-            session.release_turn_only_state();
+            let finish = |session: &mut ChatSession| {
+                session.set_runtime_state(SessionState::Idle, None);
+                session.release_turn_only_state();
+            };
+            if let Some(pin) = goal_execution.as_ref() {
+                if pin.with_live(&app, finish).await.is_none() {
+                    return ToolStepOutcome::Stop;
+                }
+            } else {
+                finish(&mut *session_arc.lock().await);
+            }
         }
         return ToolStepOutcome::NoToolCalls;
     }
@@ -3603,8 +3919,16 @@ pub async fn process_tool_calls_once(
         }
     };
     let turn_tool_pool =
-        acquire_session_turn_tool_pool(&app, &session_arc, &thread, mode_id, model_id, &catalog)
-            .await;
+        acquire_session_turn_tool_pool(
+            &app,
+            &session_arc,
+            &thread,
+            mode_id,
+            model_id,
+            &catalog,
+            goal_execution.as_ref(),
+        )
+        .await;
     catalog_pool_span.finish_tool(PerfOutcome::Success, 1, tool_calls.len() as u64, None);
     let tool_calls = resolve_tool_call_aliases_with_catalog(tool_calls, &catalog);
 
@@ -3627,6 +3951,17 @@ pub async fn process_tool_calls_once(
     )
     .await;
 
+    #[cfg(test)]
+    wait_durable_tool_boundary(DurableToolBoundary::PolicyMutation).await;
+    if goal_execution.is_some() && !confirmations.is_empty() {
+        for confirmation in confirmations.drain(..) {
+            denials.push(PauseReason {
+                rule: "Durable goal attempts cannot pause for tool confirmation yet".into(),
+                reason_type: "preflight_unavailable".into(),
+                ..confirmation
+            });
+        }
+    }
     let mut approval_context = None;
     if !confirmations.is_empty()
         && thread
@@ -3691,12 +4026,17 @@ pub async fn process_tool_calls_once(
         }
     }
 
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.with_live(&app, |_| ()).await.is_none() {
+            return ToolStepOutcome::Stop;
+        }
+    }
     let denied_ids: std::collections::HashSet<String> =
         denials.iter().map(|d| d.tool_call_id.clone()).collect();
     if !denials.is_empty() {
-        let mut session = session_arc.lock().await;
-        for denial in &denials {
-            let tool_message = ChatMessage {
+        let add_denials = |session: &mut ChatSession| {
+            for denial in &denials {
+                let tool_message = ChatMessage {
                 message_id: Uuid::new_v4().to_string(),
                 role: "tool".to_string(),
                 content: ChatContent::SimpleText(match denial.reason_type.as_str() {
@@ -3720,8 +4060,16 @@ pub async fn process_tool_calls_once(
                 tool_call_id: denial.tool_call_id.clone(),
                 tool_failed: Some(true),
                 ..Default::default()
-            };
-            session.add_message(tool_message);
+                };
+                session.add_message(tool_message);
+            }
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, add_denials).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            add_denials(&mut *session_arc.lock().await);
         }
     }
 
@@ -3769,19 +4117,22 @@ pub async fn process_tool_calls_once(
             )
             .await;
 
-            let mut session = session_arc.lock().await;
-            let Some(tool_message_index) = session
-                .messages
-                .iter()
-                .position(|message| message.message_id == tool_message_id)
-            else {
-                return ToolStepOutcome::Stop;
+            let pause = |session: &mut ChatSession| {
+                let tool_message_index = session.messages.iter()
+                    .position(|message| message.message_id == tool_message_id)?;
+                session.set_paused_with_reasons_and_auto_approved(
+                    remaining, auto_approved_ids, Some(tool_message_index),
+                );
+                Some(())
             };
-            session.set_paused_with_reasons_and_auto_approved(
-                remaining,
-                auto_approved_ids,
-                Some(tool_message_index),
-            );
+            let paused = if let Some(pin) = goal_execution.as_ref() {
+                pin.with_live(&app, pause).await.flatten()
+            } else {
+                pause(&mut *session_arc.lock().await)
+            };
+            if paused.is_none() {
+                return ToolStepOutcome::Stop;
+            }
             return ToolStepOutcome::Paused;
         }
     }
@@ -3806,18 +4157,29 @@ pub async fn process_tool_calls_once(
         .cloned()
         .collect();
 
+    #[cfg(test)]
+    wait_durable_tool_boundary(DurableToolBoundary::AllDeniedTransition).await;
     if tools_to_execute.is_empty() {
-        let mut session = session_arc.lock().await;
-        session.release_turn_only_state();
-        session.set_runtime_state(SessionState::Idle, None);
-        drop(session);
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        let release = |session: &mut ChatSession| {
+            session.release_turn_only_state();
+            session.set_runtime_state(SessionState::Idle, None);
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, release).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            release(&mut *session_arc.lock().await);
+        }
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
         return ToolStepOutcome::Continue;
     }
 
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.with_live(&app, |_| ()).await.is_none() {
+            return ToolStepOutcome::Stop;
+        }
+    }
     let (session_id, project_dir) = {
         let session = session_arc.lock().await;
         let session_id = session.chat_id.clone();
@@ -3839,6 +4201,11 @@ pub async fn process_tool_calls_once(
     let pre_hook_item_count = tools_to_execute.len() as u64;
     let pre_hook_span = perf_diagnostics::span(PerfComponent::ToolPreHook, None, None);
     for tc in &tools_to_execute {
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, |_| ()).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        }
         let args_value: Option<serde_json::Value> = tc
             .function
             .parse_args()
@@ -3850,7 +4217,15 @@ pub async fn process_tool_calls_once(
             project_dir.clone(),
         )
         .with_tool(&tc.function.name, args_value);
+        #[cfg(test)]
+        let verdict = match TEST_PRE_TOOL_VERDICT.try_with(Clone::clone) {
+            Ok(Some(verdict)) => verdict,
+            _ => run_control_hooks(app.clone(), HookEvent::PreToolUse, payload).await,
+        };
+        #[cfg(not(test))]
         let verdict = run_control_hooks(app.clone(), HookEvent::PreToolUse, payload).await;
+        #[cfg(test)]
+        wait_durable_tool_boundary(DurableToolBoundary::PreHookResult).await;
         let denial = match verdict {
             ControlVerdict::Allow => None,
             ControlVerdict::Deny(reason) => Some(reason),
@@ -3881,8 +4256,14 @@ pub async fn process_tool_calls_once(
                 tool_failed: Some(true),
                 ..Default::default()
             };
-            let mut session = session_arc.lock().await;
-            session.add_message(block_message);
+            let add_block = |session: &mut ChatSession| session.add_message(block_message);
+            if let Some(pin) = goal_execution.as_ref() {
+                if pin.with_live(&app, add_block).await.is_none() {
+                    return ToolStepOutcome::Stop;
+                }
+            } else {
+                add_block(&mut *session_arc.lock().await);
+            }
         }
     }
     pre_hook_span.finish_tool(
@@ -3908,14 +4289,18 @@ pub async fn process_tool_calls_once(
     }
 
     if tools_to_execute.is_empty() {
-        let mut session = session_arc.lock().await;
-        session.release_turn_only_state();
-        session.set_runtime_state(SessionState::Idle, None);
-        drop(session);
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        let release = |session: &mut ChatSession| {
+            session.release_turn_only_state();
+            session.set_runtime_state(SessionState::Idle, None);
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, release).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            release(&mut *session_arc.lock().await);
+        }
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
         return ToolStepOutcome::Continue;
     }
 
@@ -3933,8 +4318,7 @@ pub async fn process_tool_calls_once(
                 context.approved_executions.remove(id);
             }
         }
-        {
-            let mut session = session_arc.lock().await;
+        let install_rewrites = |session: &mut ChatSession| {
             if let Some(message) = session
                 .messages
                 .iter_mut()
@@ -3950,8 +4334,15 @@ pub async fn process_tool_calls_once(
                     }
                 }
             }
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, install_rewrites).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            install_rewrites(&mut *session_arc.lock().await);
         }
-        let (confirmations, denials) = check_tools_confirmation_with_pool(
+        let (mut confirmations, mut denials) = check_tools_confirmation_with_pool(
             app.clone(),
             &rewritten,
             &messages,
@@ -3964,39 +4355,77 @@ pub async fn process_tool_calls_once(
             turn_tool_pool.as_ref(),
         )
         .await;
+        if goal_execution.is_some() && !confirmations.is_empty() {
+            for confirmation in confirmations.drain(..) {
+                denials.push(PauseReason {
+                    rule: "Durable goal attempts cannot pause for rewritten tool confirmation yet"
+                        .into(),
+                    reason_type: "preflight_unavailable".into(),
+                    ..confirmation
+                });
+            }
+        }
         if !confirmations.is_empty() {
-            let mut session = session_arc.lock().await;
-            let index = session
-                .messages
-                .iter()
-                .position(|message| message.message_id == tool_message_id);
-            session.set_paused_with_reasons_and_auto_approved(confirmations, Vec::new(), index);
+            let pause = |session: &mut ChatSession| {
+                let index = session
+                    .messages
+                    .iter()
+                    .position(|message| message.message_id == tool_message_id);
+                session.set_paused_with_reasons_and_auto_approved(
+                    confirmations,
+                    Vec::new(),
+                    index,
+                );
+            };
+            if let Some(pin) = goal_execution.as_ref() {
+                if pin.with_live(&app, pause).await.is_none() {
+                    return ToolStepOutcome::Stop;
+                }
+            } else {
+                pause(&mut *session_arc.lock().await);
+            }
             return ToolStepOutcome::Paused;
         }
         let denied: std::collections::HashSet<_> = denials
             .iter()
             .map(|reason| reason.tool_call_id.clone())
             .collect();
-        for denial in denials {
-            let mut message = ChatMessage::new(
-                "tool".into(),
-                format!("Rewritten invocation denied: {}", denial.rule),
-            );
-            message.tool_call_id = denial.tool_call_id;
-            message.tool_failed = Some(true);
-            session_arc.lock().await.add_message(message);
+        let add_denials = |session: &mut ChatSession| {
+            for denial in denials {
+                let mut message = ChatMessage::new(
+                    "tool".into(),
+                    format!("Rewritten invocation denied: {}", denial.rule),
+                );
+                message.tool_call_id = denial.tool_call_id;
+                message.tool_failed = Some(true);
+                session.add_message(message);
+            }
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin.with_live(&app, add_denials).await.is_none() {
+                return ToolStepOutcome::Stop;
+            }
+        } else {
+            add_denials(&mut *session_arc.lock().await);
         }
         tools_to_execute.retain(|call| !denied.contains(&call.id));
     }
 
-    let (tool_interrupt_flag, execution_abort, goal_pause_receipt) = {
-        let mut session = session_arc.lock().await;
+    let begin_execution = |session: &mut ChatSession| {
         session.set_runtime_state(SessionState::ExecutingTools, None);
-        (
+        Some((
             session.user_interrupt_flag.clone(),
             session.execution_abort.clone(),
             session.goal_wake_turn.then(Default::default),
-        )
+        ))
+    };
+    let started = if let Some(pin) = goal_execution.as_ref() {
+        pin.with_live(&app, begin_execution).await.flatten()
+    } else {
+        begin_execution(&mut *session_arc.lock().await)
+    };
+    let Some((tool_interrupt_flag, execution_abort, goal_pause_receipt)) = started else {
+        return ToolStepOutcome::Stop;
     };
     let execution_wait_span = perf_diagnostics::span(PerfComponent::ToolExecutionWait, None, None);
     drop(operation);
@@ -4013,6 +4442,7 @@ pub async fn process_tool_calls_once(
             catalog: Some(catalog),
             turn_tool_pool,
             execution_context: approval_context,
+            goal_execution: goal_execution.clone(),
             goal_pause_receipt: goal_pause_receipt.clone(),
             ..Default::default()
         },
@@ -4021,7 +4451,9 @@ pub async fn process_tool_calls_once(
         result = tool_execution => result,
         _ = wait_for_tool_abort(session_arc.clone(), tool_interrupt_flag) => (Vec::new(), false),
     };
-    if super::session_runtime::board_execution_interrupted(&*session_arc.lock().await) {
+    if goal_execution.is_none()
+        && super::session_runtime::board_execution_interrupted(&*session_arc.lock().await)
+    {
         let mut session = session_arc.lock().await;
         if execution_abort.load(Ordering::Acquire) {
             return ToolStepOutcome::Stop;
@@ -4099,18 +4531,17 @@ pub async fn process_tool_calls_once(
     }
     let request_id = super::goal_completion::request_id(&tools_to_execute, &tool_results);
     let mut verify_completion = false;
-    let goal_pause_stops_turn;
-    {
-        let mut session = session_arc.lock().await;
+    let merge = |session: &mut ChatSession| {
         if execution_abort.load(Ordering::Acquire)
             && session.user_interrupt_flag.load(Ordering::Acquire)
         {
-            return ToolStepOutcome::Stop;
+            return None;
         }
         if thread.task_meta.is_none() && execution_abort.load(Ordering::SeqCst) {
             was_aborted |= remove_interrupted_inline_python(&mut tool_results, &tools_to_execute);
         }
-        goal_pause_stops_turn = goal_pause_receipt.is_some_and(|receipt| receipt.matches(&session))
+        let goal_pause_stops_turn = goal_pause_receipt
+            .is_some_and(|receipt| receipt.matches(session))
             && tools_to_execute.len() == tool_calls.len()
             && tool_results.iter().all(tool_result_allows_goal_pause_stop)
             && tools_to_execute.iter().all(|call| {
@@ -4145,15 +4576,32 @@ pub async fn process_tool_calls_once(
             session.release_turn_only_state();
             session.set_runtime_state(SessionState::Idle, None);
         }
-    }
+        Some(goal_pause_stops_turn)
+    };
+    let merged = if let Some(pin) = goal_execution.as_ref() {
+        pin.with_live(&app, merge).await.flatten()
+    } else {
+        merge(&mut *session_arc.lock().await)
+    };
+    let Some(goal_pause_stops_turn) = merged else {
+        return ToolStepOutcome::Stop;
+    };
     session_merge_span.finish_tool(PerfOutcome::Success, 1, tools_to_execute.len() as u64, None);
 
     if let Some(id) = request_id.as_deref() {
         session_arc.lock().await.drain_pending_deliveries();
         let outcome = super::goal_verifier::verify_goal_before_completion_with_request(
-            app.clone(), session_arc.clone(), super::goal_completion::TRIGGER, Some(id),
-        ).await;
-        if !matches!(outcome, GoalCompletionGateOutcome::Passthrough | GoalCompletionGateOutcome::VerificationUnavailable) {
+            app.clone(),
+            session_arc.clone(),
+            super::goal_completion::TRIGGER,
+            Some(id),
+        )
+        .await;
+        if !matches!(
+            outcome,
+            GoalCompletionGateOutcome::Passthrough
+                | GoalCompletionGateOutcome::VerificationUnavailable
+        ) {
             maybe_save_trajectory_background(app.clone(), session_arc.clone());
             return ToolStepOutcome::Stop;
         }
@@ -4163,22 +4611,35 @@ pub async fn process_tool_calls_once(
         let trigger = completion_trigger.as_deref().unwrap_or("agent_finish");
         match verify_goal_before_completion(app.clone(), session_arc.clone(), trigger).await {
             GoalCompletionGateOutcome::Passthrough => {
-                let mut session = session_arc.lock().await;
-                session.set_runtime_state(SessionState::Completed, None);
+                let complete = |session: &mut ChatSession| {
+                    session.set_runtime_state(SessionState::Completed, None);
+                };
+                if let Some(pin) = goal_execution.as_ref() {
+                    if pin.with_live(&app, complete).await.is_none() {
+                        return ToolStepOutcome::Stop;
+                    }
+                } else {
+                    complete(&mut *session_arc.lock().await);
+                }
             }
             GoalCompletionGateOutcome::Finalized => {}
             GoalCompletionGateOutcome::Rearmed | GoalCompletionGateOutcome::Waiting => {
-                maybe_save_trajectory_background(
-                    app.clone(),
-                    session_arc.clone(),
-                );
+                maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 return ToolStepOutcome::Stop;
             }
             GoalCompletionGateOutcome::BudgetExhausted(_) => {}
             GoalCompletionGateOutcome::VerificationUnavailable
             | GoalCompletionGateOutcome::VerificationStalled => {
-                let mut session = session_arc.lock().await;
-                session.set_runtime_state(SessionState::Completed, None);
+                let complete = |session: &mut ChatSession| {
+                    session.set_runtime_state(SessionState::Completed, None);
+                };
+                if let Some(pin) = goal_execution.as_ref() {
+                    if pin.with_live(&app, complete).await.is_none() {
+                        return ToolStepOutcome::Stop;
+                    }
+                } else {
+                    complete(&mut *session_arc.lock().await);
+                }
             }
             GoalCompletionGateOutcome::Aborted => return ToolStepOutcome::Stop,
         }
@@ -4187,15 +4648,9 @@ pub async fn process_tool_calls_once(
     let checkpoint_span =
         perf_diagnostics::span(PerfComponent::ToolCheckpointScheduling, None, None);
     if was_aborted || tool_initiated_stop {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     } else {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     checkpoint_span.finish_tool(PerfOutcome::Success, 1, 1, None);
 
@@ -4209,6 +4664,30 @@ pub async fn process_tool_calls_once(
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static BEFORE_TOOL_RESULTS_MERGE: (Arc<Notify>, Arc<Notify>);
+    static DURABLE_TOOL_BOUNDARY: (DurableToolBoundary, Arc<Notify>, Arc<Notify>);
+    static TEST_PRE_TOOL_VERDICT: Option<ControlVerdict>;
+    static TEST_POST_TOOL_HOOK_RUNS: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DurableToolBoundary {
+    PolicyMutation,
+    AllDeniedTransition,
+    PreHookResult,
+    PostHook,
+}
+
+#[cfg(test)]
+async fn wait_durable_tool_boundary(boundary: DurableToolBoundary) {
+    if let Ok((expected, entered, release)) =
+        DURABLE_TOOL_BOUNDARY.try_with(|value| value.clone())
+    {
+        if expected == boundary {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
 }
 
 fn python_requests_background(call: &ChatToolCall) -> bool {
@@ -4488,7 +4967,6 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 });
                 continue;
             }
-
         }
 
         let Some(tool_result) = (match catalog {
@@ -4622,7 +5100,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     .or_else(|| {
                         (resolved_tool_name == "python"
                             && crate::tools::tool_python::has_recovery_action(tool_call))
-                            .then_some(ForcedAsk::PythonRecovery)
+                        .then_some(ForcedAsk::PythonRecovery)
                     });
                 let adjust = |mut action: &'static str, auto: bool| {
                     if protected_edit && action != "deny" {
@@ -4783,8 +5261,16 @@ pub async fn execute_tools_with_session(
     }
     if options.turn_tool_pool.is_none() {
         options.turn_tool_pool =
-            acquire_session_turn_tool_pool(&app, &session_arc, thread, mode_id, model_id, &catalog)
-                .await;
+            acquire_session_turn_tool_pool(
+                &app,
+                &session_arc,
+                thread,
+                mode_id,
+                model_id,
+                &catalog,
+                options.goal_execution.as_ref(),
+            )
+            .await;
     }
 
     let n_ctx = get_effective_n_ctx(app.clone(), thread).await;
@@ -4824,6 +5310,9 @@ pub async fn execute_tools_with_session(
 
     {
         let mut cgcx = ccx.lock().await;
+        if let Some(pin) = options.goal_execution.as_ref() {
+            cgcx.goal_execution = Some(pin.clone());
+        }
         cgcx.tokens_for_rag = (n_ctx / 2).max(4096);
         cgcx.goal_pause_receipt = options.goal_pause_receipt.take();
         if let Some(ref params) = options.subchat_tool_parameters {
@@ -4834,6 +5323,7 @@ pub async fn execute_tools_with_session(
     let subchat_bridge = spawn_subchat_bridge(ccx.clone(), session_arc.clone());
 
     let turn_tool_pool = options.turn_tool_pool.clone();
+    let goal_execution = options.goal_execution.clone();
     drop(operation);
     let result = execute_tools_inner(
         app.clone(),
@@ -4853,14 +5343,20 @@ pub async fn execute_tools_with_session(
 
     let context_files = get_context_files_from_messages(&result.0);
     if !context_files.is_empty() {
-        let mut session = session_arc.lock().await;
-        session.mark_tool_progress();
-        for tc in tool_calls {
-            session.emit(ChatEvent::SubchatUpdate {
-                tool_call_id: tc.id.clone(),
-                subchat_id: "/tool:files".to_string(),
-                attached_files: context_files.clone(),
-            });
+        let publish = |session: &mut ChatSession| {
+            session.mark_tool_progress();
+            for tc in tool_calls {
+                session.emit(ChatEvent::SubchatUpdate {
+                    tool_call_id: tc.id.clone(),
+                    subchat_id: "/tool:files".to_string(),
+                    attached_files: context_files.clone(),
+                });
+            }
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            let _ = pin.with_live(&app, publish).await;
+        } else {
+            publish(&mut *session_arc.lock().await);
         }
     }
 
@@ -5003,7 +5499,9 @@ fn tool_url_scrubbing_preserves_json_keys_and_metadata() {
 /// turn or change the very authority domain a job would hold. Everything else
 /// goes through owned admission; an unknown authority scope is an explicit error.
 fn tool_job_foreground_reason(name: &str) -> Option<&'static str> {
-    match name {
+    let normalized =
+        crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(name);
+    match normalized.as_str() {
         "ask_questions" => Some("interactive_turn_control"),
         "wait" | "tool_job" => Some("interruptible_job_control"),
         "set_goal" | "update_goal" | "get_goal" | "validate_goal" => Some("goal_control"),
@@ -5291,7 +5789,9 @@ async fn execute_admitted_tool(
                     || context.chat_id.starts_with("subchat-supervised-")
                     || native_pause.is_some()))
     };
+    let goal_execution = ccx.lock().await.goal_execution.is_some();
     let foreground_reason = tool_job_foreground_reason(&tool_call.function.name)
+        .or(goal_execution.then_some("durable_goal_result_requires_foreground"))
         .or(unsupported_scope.then_some("authority_scope_not_async_fenced"));
     if let Some(reason) = foreground_reason {
         let guards = operation_guards;
@@ -5537,7 +6037,11 @@ async fn execute_admitted_tool(
         );
         let invocation = async {
             match python_detach {
-                Some(detach) => crate::tools::tool_python::DETACH.scope(detach, invocation).await,
+                Some(detach) => {
+                    crate::tools::tool_python::DETACH
+                        .scope(detach, invocation)
+                        .await
+                }
                 None => invocation.await,
             }
         };
@@ -5827,22 +6331,54 @@ async fn execute_single_tool_owned(
         }
     }
 
-    if let Some(session_arc) = {
-        let sessions_read = app.chat.sessions.read().await;
-        sessions_read.get(&session_id).cloned()
+    let goal_execution = ccx.lock().await.goal_execution.clone();
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.with_live(&app, |session| {
+            session.mark_tool_started();
+            session.stamp_tool_call_timing(&tool_call.id, tool_timestamp_ms(), None);
+        }).await.is_none() {
+            return (idx, false, Vec::new(), Vec::new());
+        }
+    } else if let Some(session_arc) = {
+        let sessions = app.chat.sessions.read().await;
+        sessions.get(&session_id).cloned()
     } {
         let mut session = session_arc.lock().await;
         session.mark_tool_started();
         session.stamp_tool_call_timing(&tool_call.id, tool_timestamp_ms(), None);
     }
 
+    if goal_execution.is_some()
+        && matches!(tool_call.function.name.as_str(), "wait" | "ask_questions")
+    {
+        return (
+            idx,
+            true,
+            vec![ChatMessage {
+                message_id: Uuid::new_v4().to_string(),
+                role: "tool".to_string(),
+                content: ChatContent::SimpleText(format!(
+                    "Durable goal attempts cannot use `{}` yet",
+                    tool_call.function.name
+                )),
+                tool_call_id: tool_call.id.clone(),
+                tool_failed: Some(true),
+                ..Default::default()
+            }],
+            vec![],
+        );
+    }
     let interruptible = catalog
         .index
         .tools
         .iter()
         .any(|desc| desc.name == tool_call.function.name && desc.is_interruptible_wait());
     let mut wait_guard = if interruptible {
-        let session = app.chat.sessions.read().await.get(&session_id).cloned();
+        let session = if let Some(pin) = goal_execution.as_ref() {
+            pin.owner.upgrade()
+        } else {
+            app.chat.sessions.read().await.get(&session_id).cloned()
+        };
         match session {
             Some(session) => Some(InterruptibleWaitGuard::begin(session).await),
             None => None,
@@ -5880,12 +6416,14 @@ async fn execute_single_tool_owned(
         catalog: catalog.clone(),
         pool: turn_tool_pool.clone(),
         mode: mode_id.to_owned(),
+        goal_execution: goal_execution.clone(),
         foreground: {
             let context = ccx.lock().await;
-            context.native_job_fence.is_none()
-                && (context.task_meta.is_some()
-                    || context.chat_id.starts_with("subchat-supervised-")
-                    || native_pause.is_some())
+            context.goal_execution.is_some()
+                || (context.native_job_fence.is_none()
+                    && (context.task_meta.is_some()
+                        || context.chat_id.starts_with("subchat-supervised-")
+                        || native_pause.is_some()))
         },
     };
     let execution_future =
@@ -5916,9 +6454,15 @@ async fn execute_single_tool_owned(
         guard.finish().await;
     }
 
-    if let Some(session_arc) = {
-        let sessions_read = app.chat.sessions.read().await;
-        sessions_read.get(&session_id).cloned()
+    if let Some(pin) = goal_execution.as_ref() {
+        if pin.with_live(&app, |session| {
+            session.stamp_tool_call_timing(&tool_call.id, None, tool_timestamp_ms());
+        }).await.is_none() {
+            return (idx, false, Vec::new(), Vec::new());
+        }
+    } else if let Some(session_arc) = {
+        let sessions = app.chat.sessions.read().await;
+        sessions.get(&session_id).cloned()
     } {
         let mut session = session_arc.lock().await;
         session.stamp_tool_call_timing(&tool_call.id, None, tool_timestamp_ms());
@@ -5968,6 +6512,11 @@ async fn execute_single_tool_owned(
         }
     };
 
+    if goal_execution.is_some()
+        && crate::app_state::with_goal_tool_session(&ccx, |_| ()).await.is_err()
+    {
+        return (idx, false, Vec::new(), Vec::new());
+    }
     let post_hook_runner = recognized_runner_wait(&catalog, &tool_call)
         .then(|| app.agent_executions.get(&session_id))
         .flatten();
@@ -6028,6 +6577,17 @@ async fn execute_single_tool_owned(
     let post_payload = HookPayload::new(&HookEvent::PostToolUse, session_id, project_dir)
         .with_tool(&tool_call.function.name, args_value)
         .with_tool_output(tool_output_text);
+    #[cfg(test)]
+    wait_durable_tool_boundary(DurableToolBoundary::PostHook).await;
+    if goal_execution.is_some()
+        && crate::app_state::with_goal_tool_session(&ccx, |_| ()).await.is_err()
+    {
+        return (idx, false, Vec::new(), Vec::new());
+    }
+    #[cfg(test)]
+    let _ = TEST_POST_TOOL_HOOK_RUNS.try_with(|runs| {
+        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
     let post_hook_span = perf_diagnostics::span(PerfComponent::ToolPostHook, None, None);
     let post_verdict = run_control_hooks(app.clone(), HookEvent::PostToolUse, post_payload).await;
     post_hook_span.finish_tool(
@@ -6079,7 +6639,9 @@ async fn runner_capacity_wait<T>(
 ) -> Result<T, String> {
     let span = perf_diagnostics::span(PerfComponent::ToolRunnerCapacityWait, None, None);
     let abort = ccx.lock().await.execution_cancellation.clone();
-    let stopped = async { tokio::select! { _ = abort.cancelled() => {}, _ = app.gcx.shutdown.cancelled() => {} } };
+    let stopped = async {
+        tokio::select! { _ = abort.cancelled() => {}, _ = app.gcx.shutdown.cancelled() => {} }
+    };
     tokio::select! {
         biased;
         _ = stopped => {
@@ -6232,9 +6794,10 @@ async fn execute_tools_inner(
     let python_chat = ccx.lock().await.chat_id.clone();
     let mut python_reservations =
         PythonTicketCleanup::new(app.clone(), python_chat.clone(), Vec::new());
-    for call in tool_calls.iter().filter(|c| {
-        c.function.name == "python" && !crate::tools::tool_python::is_recovery_call(c)
-    }) {
+    for call in tool_calls
+        .iter()
+        .filter(|c| c.function.name == "python" && !crate::tools::tool_python::is_recovery_call(c))
+    {
         let ticket = app
             .python_tool
             .registry

@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use refact_work_core::identity::RunKey;
 use refact_work_core::settings::CoordinationSettings;
+use refact_work_core::store::goals::{GoalRunPermit, GoalWorkError, GoalWorkRevision};
 use refact_work_core::store::records::{now_ms, IntentState, RunIntentRecord};
 use refact_work_core::store::{CoordinationStore, ProjectAccess, StoreError};
 use refact_work_core::ProjectKey;
@@ -235,6 +236,42 @@ pub struct LaunchProtocol {
     access: ProjectAccess,
 }
 
+pub(crate) struct GoalRunAuthority {
+    store: Arc<CoordinationStore>,
+    access: ProjectAccess,
+    permit: GoalRunPermit,
+    source_paths: Vec<std::path::PathBuf>,
+}
+
+impl GoalRunAuthority {
+    pub(crate) fn controls_chat(&self, chat_id: &str) -> bool {
+        self.permit.controller() == chat_id
+    }
+
+    pub(crate) fn source_paths(&self) -> &[std::path::PathBuf] {
+        &self.source_paths
+    }
+
+    pub(crate) fn store_path(&self) -> &Path {
+        self.store.path()
+    }
+
+    pub(crate) async fn validate(&self) -> Result<(), GoalWorkError> {
+        self.store.validate_goal_run(&self.access, &self.permit).await
+    }
+
+    /// Write the controller's goal projection under this attempt's fence.
+    pub(crate) async fn update_state(
+        &self,
+        state_revision: i64,
+        state: serde_json::Value,
+    ) -> Result<refact_work_core::store::goals::GoalWork, GoalWorkError> {
+        self.store
+            .update_goal_work_for_run(&self.access, &self.permit, state_revision, state, ())
+            .await
+    }
+}
+
 impl LaunchProtocol {
     pub fn new(store: Arc<CoordinationStore>, project: ProjectKey) -> LaunchProtocol {
         let access = store.authorize(project);
@@ -287,6 +324,32 @@ impl LaunchProtocol {
                 at_ms,
             )
             .await?)
+    }
+
+    pub(super) async fn persist_and_claim_goal_run(
+        &self,
+        holder: &LeaseHolder,
+        run: &RunKey,
+        revision: GoalWorkRevision,
+        controller: &str,
+    ) -> Result<(Arc<GoalRunAuthority>, RunIntentRecord), GoalWorkError> {
+        let (permit, record, goal) = self.store
+            .persist_and_claim_goal_run(
+                &self.access,
+                run,
+                revision,
+                controller,
+                &holder.authority(),
+                now_ms(),
+            )
+            .await?;
+        let source_paths = crate::chat::goal_retention::recorded_source_paths(goal.state);
+        Ok((Arc::new(GoalRunAuthority {
+            store: self.store.clone(),
+            access: self.access.clone(),
+            permit,
+            source_paths,
+        }), record))
     }
 
     pub async fn state_of(&self, run: &RunKey) -> Result<Option<RunIntentRecord>, StoreError> {
@@ -442,7 +505,7 @@ enum Ownership {
 
 /// The lease one run's reconciliation is serialized on.
 pub fn run_lease_key(run: &RunKey) -> String {
-    format!("run:{run}")
+    run.lease_key()
 }
 
 /// Everything a reconciler needs that is not the store itself.
@@ -577,7 +640,9 @@ impl Reconciler {
         };
         let evidence = (self.evidence)(&run);
         match classify(record.state, evidence) {
-            Resolution::StartFresh if self.allow_start_fresh => {
+            Resolution::StartFresh
+                if self.allow_start_fresh && run.runtime() != refact_work_core::RuntimeKind::Goal =>
+            {
                 self.start_fresh(&holder, &record, at_ms, report).await
             }
             Resolution::StartFresh => report.needs_inspection.push(InspectionItem {

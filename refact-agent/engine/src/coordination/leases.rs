@@ -441,6 +441,38 @@ impl LeaseManager {
             .map(|record| self.diagnose(&record, at_ms)))
     }
 
+    /// Take back a lease this engine instance still holds after its in-process owner
+    /// was dropped. The caller proves that no live owner remains in this process.
+    pub async fn reclaim_abandoned(
+        &self,
+        lease_key: &str,
+        at_ms: i64,
+    ) -> Result<LeaseHolder, LeaseError> {
+        let held = self
+            .store
+            .get_lease(&self.access, lease_key)
+            .await?
+            .ok_or_else(|| LeaseError::NotHeld {
+                lease_key: lease_key.to_string(),
+            })?;
+        if held.holder_instance != self.instance_id {
+            return Err(LeaseError::Held(Box::new(self.diagnose(&held, at_ms))));
+        }
+        let taken = self
+            .store
+            .take_over_lease(
+                &self.access,
+                lease_key,
+                held.fencing_generation,
+                &self.instance_id,
+                &Uuid::new_v4().to_string(),
+                at_ms,
+                self.term_ends(at_ms),
+            )
+            .await?;
+        Ok(LeaseHolder::from_record(taken))
+    }
+
     /// Take a lease from a holder presence says is gone. Refused while the
     /// holder is alive or unclassifiable, and always recorded when it happens.
     pub async fn take_over(

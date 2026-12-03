@@ -62,6 +62,7 @@ import {
   tryIncrementalDisplayItemsUpdate,
 } from "./ChatContentDisplayItems";
 import { EventRow } from "./EventRow";
+import { PeerMailBubble, peerMailOf } from "./PeerMailBubble";
 import {
   groupToolRuns,
   isInterruptedAssistant,
@@ -877,7 +878,13 @@ export const ChatContent: React.FC<ChatContentProps> = ({
         case "tool_job_result":
           return <ToolJobResult key={item.key} result={item.result} />;
 
-        case "event":
+        case "event": {
+          const mail = peerMailOf(item.event);
+          if (mail !== null) {
+            return (
+              <PeerMailBubble key={item.key} event={item.event} mail={mail} />
+            );
+          }
           return (
             <EventRow
               key={item.key}
@@ -886,6 +893,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               onOpenProcessOutput={handleProcessCompletedClick}
             />
           );
+        }
 
         default:
           return null;

@@ -69,6 +69,13 @@ impl TransitionReservation {
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn reserve_transition_for_test(
+    session: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+) -> impl Drop {
+    TransitionReservation::acquire(session).await.unwrap()
+}
+
 impl Drop for TransitionReservation {
     fn drop(&mut self) {
         self.abort.store(true, std::sync::atomic::Ordering::SeqCst);

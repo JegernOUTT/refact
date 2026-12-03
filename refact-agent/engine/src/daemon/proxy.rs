@@ -534,6 +534,9 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
                     | "/v1/mcp/oauth/logout"
                     | "/v1/mcp/oauth/cancel"
             ) || voice_stream_command(path)
+                || path.strip_prefix("/v1/chats/")
+                    .and_then(|tail| tail.split_once('/'))
+                    .is_some_and(|(id, action)| !id.is_empty() && action == "commands")
         }
         _ => false,
     }
@@ -1179,6 +1182,9 @@ mod tests {
                 (Method::GET, "/v1/chats/chat/tool-jobs/job/result", true),
                 (Method::POST, "/v1/chats/chat/tool-jobs/job/cancel", true),
                 (Method::GET, "/v1/chats/chat/tool-jobs/job", false),
+                (Method::POST, "/v1/chats/chat/commands", true),
+                (Method::GET, "/v1/chats/chat/commands", false),
+                (Method::POST, "/v1/chats/chat/commands/extra", false),
                 (Method::GET, INDEXING_REFRESH_PATH, false),
                 (
                     Method::POST,

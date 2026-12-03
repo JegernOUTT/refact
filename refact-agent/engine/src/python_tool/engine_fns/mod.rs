@@ -158,6 +158,7 @@ pub struct Plan {
     state: Option<Value>,
     payload: Option<Arc<dyn std::any::Any + Send + Sync>>,
     nothing: bool,
+    answer: Option<(Value, String)>,
 }
 
 impl std::fmt::Debug for Plan {
@@ -176,6 +177,7 @@ impl Plan {
             state: Some(state),
             payload: Some(Arc::new(payload)),
             nothing: false,
+            answer: None,
         }
     }
     /// The call would change nothing: no card, ok true with "nothing to change".
@@ -185,8 +187,19 @@ impl Plan {
             ..Default::default()
         }
     }
+    /// The call already happened: no card, and the earlier receipt is returned again.
+    pub fn already_done(data: Value, text: impl Into<String>) -> Self {
+        Self {
+            nothing: true,
+            answer: Some((data, text.into())),
+            ..Default::default()
+        }
+    }
     pub fn is_nothing(&self) -> bool {
         self.nothing
+    }
+    pub fn answer(&self) -> Option<&(Value, String)> {
+        self.answer.as_ref()
     }
 }
 

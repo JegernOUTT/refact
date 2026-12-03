@@ -318,6 +318,10 @@ impl Tool for ToolShell {
             }
         };
         let timeout = parsed.timeout;
+        let durable_goal = ccx.lock().await.goal_execution.is_some();
+        if durable_goal && parsed.run_in_background {
+            return Err("Durable goal attempts cannot detach shell execution".into());
+        }
 
         let mut error_log = Vec::new();
         let env_variables =
@@ -534,7 +538,7 @@ impl Tool for ToolShell {
                 nested
             };
             let wait = exec_registry.wait(process_id);
-            let completed = if nested_python {
+            let completed = if nested_python || durable_goal {
                 Ok(wait.await)
             } else {
                 tokio::time::timeout(foreground_window(), wait).await
@@ -1354,6 +1358,58 @@ mod tests {
         TEST_FOREGROUND_WINDOW
             .scope(Duration::from_millis(100), future)
             .await
+    }
+
+    #[tokio::test]
+    async fn durable_goal_shell_never_detaches() {
+        use crate::chat::goal_execution::GoalExecution;
+        use crate::chat::types::ChatSession;
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+        use refact_work_core::store::{CoordinationStore, records::now_ms};
+
+        let (gcx, ccx) = ccx_with_gcx_and_abort(None).await;
+        let app = ccx.lock().await.app.clone();
+        let session = Arc::new(AMutex::new(ChatSession::new("chat".into())));
+        app.chat.sessions.write().await.insert("chat".into(), session.clone());
+        let settings = CoordinationSettings::default();
+        let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+        let project = ProjectKey::new("shell-goal");
+        let access = store.authorize(project);
+        let key = WorkKey::goal("shell-goal");
+        let goal = store.import_goal_work(&access, &key, "chat", json!({"status":"active"}))
+            .await.unwrap();
+        let leases = Arc::new(LeaseManager::new(store, access, "shell-engine", &settings).unwrap());
+        let (mut intent, authority) = LaunchIntent::claim_for_goal(
+            leases, key.run(1), goal.revision, "chat",
+        ).await.unwrap();
+        intent.dispatched(now_ms()).await.unwrap();
+        intent.acknowledged(now_ms()).await.unwrap();
+        ccx.lock().await.goal_execution = Some(Arc::new(
+            GoalExecution::capture(authority, &session, &*session.lock().await).unwrap(),
+        ));
+
+        let background = ToolShell::default().tool_execute(
+            ccx.clone(), &"background".into(),
+            &args(vec![("command", json!(success_command())),
+                ("description", json!("Do not detach")), ("run_in_background", json!(true))]),
+        ).await.unwrap_err();
+        assert_eq!(background, "Durable goal attempts cannot detach shell execution");
+
+        let (_, messages) = TEST_FOREGROUND_WINDOW.scope(Duration::from_millis(1),
+            ToolShell::default().tool_execute(
+                ccx, &"foreground".into(),
+                &args(vec![("command", json!(success_command())),
+                    ("description", json!("Wait to completion")), ("timeout", json!(10))]),
+            )).await.unwrap();
+        let message = only_chat_message(messages);
+        assert_eq!(exec(&message)["status"], "exited");
+        assert_ne!(exec(&message)["detached"], true);
+        assert!(gcx.exec_registry.list(crate::exec::ExecProcessFilter {
+            chat_id: Some("chat".into()), status: Some(crate::exec::ExecStatusKind::Running),
+            ..Default::default()
+        }).await.is_empty());
+        intent.terminal(now_ms()).await.unwrap();
     }
 
     #[tokio::test]

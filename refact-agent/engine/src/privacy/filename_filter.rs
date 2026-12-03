@@ -102,8 +102,17 @@ pub(crate) fn check_paths<'a>(
     destination: &Destination,
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> Result<(), PathCheckError> {
+    check_paths_with_provenance(gcx, destination, paths, true)
+}
+
+pub(crate) fn check_paths_with_provenance<'a>(
+    gcx: &SharedGlobalContext,
+    destination: &Destination,
+    paths: impl IntoIterator<Item = &'a Path>,
+    known_provenance: bool,
+) -> Result<(), PathCheckError> {
     let mut paths = paths.into_iter().peekable();
-    if paths.peek().is_none() {
+    if known_provenance && paths.peek().is_none() {
         return Ok(());
     }
     {
@@ -115,6 +124,9 @@ pub(crate) fn check_paths<'a>(
     let stamp = super::classification_cache::ClearanceStamp::capture_filename(gcx)
         .map_err(PathCheckError::Unavailable)?;
     let policy = stamp.policy();
+    if !known_provenance && policy.filename_filter_enabled() {
+        return Err(PathCheckError::Denied("Source-path provenance is unavailable".into()));
+    }
     let inputs = policy
         .filename_filter_enabled()
         .then(|| MatchingInputs::new(stamp.mappings().clone(), stamp.workspaces()));

@@ -13,6 +13,7 @@ use crate::chat::internal_roles::{event, EventSubkind, GOAL_ROLE};
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use refact_chat_api::role_projection::{checkpoint_provenance, CHECKPOINT_SOURCE};
 use refact_chat_history::history_patch;
+use refact_core::chat_types::GoalWakeOrigin;
 
 use super::types::*;
 
@@ -133,10 +134,7 @@ fn event_subkind(message: &ChatMessage) -> Option<&str> {
 }
 
 fn is_goal_projection_event(message: &ChatMessage) -> bool {
-    matches!(
-        event_subkind(message),
-        Some("goal_delta" | "goal_pursuit")
-    )
+    matches!(event_subkind(message), Some("goal_delta" | "goal_pursuit"))
 }
 
 fn message_affects_goal_projection(message: &ChatMessage) -> bool {
@@ -185,7 +183,13 @@ pub(crate) const TOOL_CALL_CUT_OFF_BY_RESTART: &str =
 const GOAL_EVIDENCE_EXEMPT_TOOLS: &[&str] = &["wait", "get_goal", "pause", "resume"];
 
 fn tool_result_counts_as_goal_evidence(message: &ChatMessage, history: &[ChatMessage]) -> bool {
-    if message.tool_failed == Some(true) {
+    if message.tool_failed == Some(true)
+        || message
+            .extra
+            .get("goal_progress_only")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
         return false;
     }
     if message.tool_call_id.is_empty() {
@@ -443,6 +447,7 @@ pub(crate) fn goal_snapshot_from_messages(
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
             }),
+        work_progress: prior.and_then(|goal| goal.work_progress.clone()),
         sub_goals: prior.map(|goal| goal.sub_goals.clone()).unwrap_or_default(),
     };
     if (!has_prior || !snapshot.budget.supervised)
@@ -497,7 +502,10 @@ impl SessionStore {
     pub(super) fn publish_fresh_entry(&self, session: &mut ChatSession) {
         session.work_catalog_publisher = Arc::downgrade(&self.1);
         self.1.activity.publish(session);
-        self.1.record_source_root(&session.chat_id, crate::coordination::scope::session_source_root(session));
+        self.1.record_source_root(
+            &session.chat_id,
+            crate::coordination::scope::session_source_root(session),
+        );
         self.1.publish(&session.chat_id);
     }
 
@@ -746,7 +754,10 @@ impl NativeMutationGuard {
         session
             .native_commands_in_flight
             .fetch_add(1, Ordering::SeqCst);
-        Ok(Self(session.native_commands_in_flight.clone(), session.state_changed.clone()))
+        Ok(Self(
+            session.native_commands_in_flight.clone(),
+            session.state_changed.clone(),
+        ))
     }
 }
 
@@ -823,6 +834,28 @@ fn typed_question_answer_valid(
         }),
         _ => false,
     }
+}
+
+/// Source of the transcript marker an accepted keyed start leaves behind.
+pub(crate) const KEYED_START_SOURCE: &str = refact_core::chat_types::KEYED_START_EVENT_SOURCE;
+
+/// The never-model-visible marker that makes an accepted keyed start durable.
+pub(crate) fn keyed_start_marker(request_id: &str, command: &str, caller: &str) -> ChatMessage {
+    event(
+        EventSubkind::SystemNotice,
+        KEYED_START_SOURCE,
+        json!({"kind": "keyed_start", "request_id": request_id, "command": command, "caller": caller}),
+        format!("Chat {caller} started this {command} (keyed request {request_id})."),
+    )
+}
+
+/// The request ID of a keyed-start marker, if `message` is one.
+pub(crate) fn keyed_start_of(message: &ChatMessage) -> Option<&str> {
+    let event = message.extra.get("event")?;
+    if event.get("source")?.as_str()? != KEYED_START_SOURCE {
+        return None;
+    }
+    event.get("payload")?.get("request_id")?.as_str()
 }
 
 impl ChatSession {
@@ -1138,6 +1171,7 @@ impl ChatSession {
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
+            goal_wake_awaiting_preparation: false,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
@@ -1157,6 +1191,9 @@ impl ChatSession {
             planner_pause_pending_tools: false,
             board_restored_pending_tools: false,
             task_goal_messages: None,
+            project_goal_custody: None,
+            project_goal_run: None,
+            project_goal_execution: None,
             task_goal_partial_write: None,
             goal: None,
             goal_active: false,
@@ -1221,6 +1258,8 @@ impl ChatSession {
             last_tool_progress_at: None,
             trajectory_dirty: false,
             trajectory_version: 0,
+            verifier_trajectory_revision: 0,
+            task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
             trajectory_save_task: None,
@@ -1255,6 +1294,7 @@ impl ChatSession {
             dropped_deliveries: VecDeque::new(),
             turn_depth: 0,
             delivery_wake_sources: Default::default(),
+            landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
@@ -1270,6 +1310,7 @@ impl ChatSession {
             waiting_for_card_ids: Vec::new(),
             background_agents: HashMap::new(),
             goal_stopped_by_abort: false,
+            run_serial: 0,
             goal_ledger: Vec::new(),
             sub_goal_graph_cache: Default::default(),
             goal_turn_evidence: false,
@@ -1326,6 +1367,7 @@ impl ChatSession {
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
+            goal_wake_awaiting_preparation: false,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
@@ -1342,6 +1384,9 @@ impl ChatSession {
             planner_pause_pending_tools: false,
             board_restored_pending_tools: false,
             task_goal_messages: None,
+            project_goal_custody: None,
+            project_goal_run: None,
+            project_goal_execution: None,
             task_goal_partial_write: None,
             goal,
             goal_active,
@@ -1407,6 +1452,8 @@ impl ChatSession {
             external_reload_pending: None,
             trajectory_dirty: false,
             trajectory_version: 0,
+            verifier_trajectory_revision: 0,
+            task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
             trajectory_save_task: None,
@@ -1440,6 +1487,7 @@ impl ChatSession {
             dropped_deliveries: VecDeque::new(),
             turn_depth: 0,
             delivery_wake_sources: Default::default(),
+            landed_goal_wake: None,
             active_command: ActiveCommandContext::default(),
             review_readiness_pending: None,
             review_readiness_resume_nonce: None,
@@ -1455,6 +1503,7 @@ impl ChatSession {
             waiting_for_card_ids,
             background_agents: HashMap::new(),
             goal_stopped_by_abort: false,
+            run_serial: 0,
             goal_ledger: Vec::new(),
             sub_goal_graph_cache: Default::default(),
             goal_turn_evidence: false,
@@ -1502,7 +1551,8 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_persistence_message(&mut self, index: usize) {
-        self.persistence_history.replace(index, &self.messages[index]);
+        self.persistence_history
+            .replace(index, &self.messages[index]);
     }
 
     pub(crate) fn refresh_persistence_history(&mut self) {
@@ -1523,6 +1573,11 @@ impl ChatSession {
     }
 
     pub fn increment_version(&mut self) {
+        self.verifier_trajectory_revision += 1;
+        self.mark_trajectory_dirty();
+    }
+
+    fn mark_trajectory_dirty(&mut self) {
         self.trajectory_version += 1;
         self.state_changed.notify_waiters();
         let was_dirty = self.trajectory_dirty;
@@ -1578,6 +1633,52 @@ impl ChatSession {
     pub(crate) fn set_goal_projection(&mut self, goal: Option<GoalSnapshot>) {
         self.goal = goal;
         self.refresh_goal_runtime_mirror();
+    }
+
+    pub(crate) fn publish_work_progress(
+        &mut self,
+        update: refact_chat_api::goal_progress::WorkProgressUpdate,
+        tool_call_id: Option<String>,
+        goal_revision: u64,
+    ) -> bool {
+        use refact_chat_api::goal_progress::{WorkProgress, WorkProgressResult};
+
+        self.ensure_goal_ledger_installed();
+        let Some(goal) = self.goal.as_mut() else {
+            return false;
+        };
+        let now = epoch_ms_now();
+        let last_meaningful_progress = if let Some(result) = update.result {
+            Some(WorkProgressResult {
+                at_ms: now,
+                chat_id: self.chat_id.clone(),
+                tool_call_id,
+                goal_content_revision: goal_revision,
+                result,
+            })
+        } else {
+            goal.work_progress
+                .as_ref()
+                .and_then(|p| p.last_meaningful_progress.clone())
+        };
+        let progress = WorkProgress {
+            position: update.position,
+            last_meaningful_progress,
+        };
+        if goal.work_progress.as_ref() == Some(&progress) {
+            return false;
+        }
+        goal.work_progress = Some(progress.clone());
+        self.goal_ledger_append_at(
+            GoalLedgerOp::WorkProgressPublished {
+                progress,
+            },
+            now,
+        );
+        if self.task_goal_messages.is_none() {
+            self.mark_trajectory_dirty();
+        }
+        true
     }
 
     pub fn goal_budget_exhausted(&self) -> bool {
@@ -2022,12 +2123,47 @@ impl ChatSession {
         self.goal_ledger.last().map(|entry| entry.seq).unwrap_or(0)
     }
 
+    pub(crate) fn goal_verifier_ledger_seq(&self) -> u64 {
+        self.goal_ledger
+            .iter()
+            .rev()
+            .find(|entry| !matches!(entry.op, GoalLedgerOp::WorkProgressPublished { .. }))
+            .map_or(0, |entry| entry.seq)
+    }
+
+    pub(crate) fn goal_verifier_owner_revision(&self) -> u64 {
+        self.goal.as_ref().map_or(0, |goal| match &goal.owner {
+            Some(refact_chat_api::GoalOwner::Task {
+                ..
+            }) => self.task_goal_verifier_revision.unwrap_or(goal.revision),
+            _ => goal.revision,
+        })
+    }
+
     pub(crate) fn goal_status_changed_since(&self, seq: u64) -> bool {
         refact_chat_api::status_changed_since(&self.goal_ledger, seq)
     }
 
-    pub fn suppress_delivery_wakes(&mut self) {
+    pub(super) fn clear_delivery_wake_sources(&mut self) {
         self.delivery_wake_sources.clear();
+        self.landed_goal_wake = None;
+    }
+
+    pub(super) fn discard_superseded_goal_wake(&mut self) {
+        if self.delivery_wake_sources.contains("goal")
+            && !self
+                .landed_goal_wake
+                .as_ref()
+                .is_some_and(|origin| self.goal_wake_origin().as_ref() == Some(origin))
+        {
+            self.delivery_wake_sources.remove("goal");
+            self.landed_goal_wake = None;
+            self.publish_work_metadata();
+        }
+    }
+
+    pub fn suppress_delivery_wakes(&mut self) {
+        self.clear_delivery_wake_sources();
         for delivery in self
             .pending_deliveries
             .iter_mut()
@@ -2041,18 +2177,14 @@ impl ChatSession {
     pub fn purge_goal_generated_wakes(&mut self) -> usize {
         self.supersede_goal_verification();
         self.delivery_wake_sources.remove("goal");
+        self.landed_goal_wake = None;
         let mut suppressed = 0;
         for delivery in self
             .pending_deliveries
             .iter_mut()
             .chain(self.runner_pending_deliveries.iter_mut())
         {
-            if delivery.wake
-                && matches!(
-                    delivery.source.as_str(),
-                    "chat.goal_monitor" | "chat.goal_verifier"
-                )
-            {
+            if delivery.wake && Self::is_goal_delivery(delivery) {
                 delivery.wake = false;
                 suppressed += 1;
             }
@@ -2111,10 +2243,11 @@ impl ChatSession {
             return false;
         }
         self.goal_stopped_by_abort = false;
-        let can_reactivate = self
-            .goal
-            .as_ref()
-            .is_some_and(|goal| goal.active && goal.status == GoalStatus::Stopped);
+        let can_reactivate = (self.project_goal_custody.is_none() || self.project_goal_run.is_some())
+            && self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.active && goal.status == GoalStatus::Stopped);
         if !can_reactivate {
             return false;
         }
@@ -2241,6 +2374,7 @@ impl ChatSession {
             goal_turns_used: self.goal_turns_used,
             goal_tokens_used: self.goal_tokens_used,
             goal_no_progress_turns: self.goal_no_progress_turns,
+            goal_projection: None,
             state,
             error,
             is_compressing,
@@ -2251,13 +2385,21 @@ impl ChatSession {
 
     pub(crate) fn emit_goal_status(&mut self) {
         self.refresh_goal_runtime_mirror();
-        let event = self.runtime_update_event(
+        let mut event = self.runtime_update_event(
             self.runtime.state,
             self.runtime.error.clone(),
             self.is_compressing,
             self.compression_phase,
             self.compression_reason,
         );
+        if let ChatEvent::RuntimeUpdated {
+            goal_projection, ..
+        } = &mut event
+        {
+            *goal_projection = Some(Box::new(refact_chat_api::GoalProjectionUpdate {
+                goal: self.goal.clone(),
+            }));
+        }
         self.emit(event);
     }
 
@@ -2464,7 +2606,9 @@ impl ChatSession {
     }
 
     pub fn is_idle_for_cleanup(&self) -> bool {
-        self.is_idle_to_close() && tokio::time::Instant::now().saturating_duration_since(self.last_activity.into()) >= session_idle_timeout()
+        self.is_idle_to_close()
+            && tokio::time::Instant::now().saturating_duration_since(self.last_activity.into())
+                >= session_idle_timeout()
     }
 
     /// What the idle cleanup requires of a chat besides its inactivity timeout.
@@ -2603,7 +2747,11 @@ impl ChatSession {
             }
         }
         let append_only = messages.len() >= self.messages.len()
-            && self.messages.iter().zip(&messages).all(|(old, new)| super::ui_history::same_row(old, new));
+            && self
+                .messages
+                .iter()
+                .zip(&messages)
+                .all(|(old, new)| super::ui_history::same_row(old, new));
         if !append_only {
             self.invalidate_ui_history();
         }
@@ -2666,8 +2814,9 @@ impl ChatSession {
     }
 
     pub(crate) fn refresh_work_provenance(&mut self) {
-        self.work_provenance =
-            crate::coordination::provenance::WorkProvenance::from_message_count(self.messages.len());
+        self.work_provenance = crate::coordination::provenance::WorkProvenance::from_message_count(
+            self.messages.len(),
+        );
     }
 
     pub fn emit(&mut self, event: ChatEvent) {
@@ -2680,10 +2829,20 @@ impl ChatSession {
 
     fn emit_history_change(&mut self, event: ChatEvent, index: Option<usize>) {
         self.invalidate_ui_history();
-        self.emit_with_history_change(event, super::ui_history::Change { index, structural: true });
+        self.emit_with_history_change(
+            event,
+            super::ui_history::Change {
+                index,
+                structural: true,
+            },
+        );
     }
 
-    fn emit_with_history_change(&mut self, mut event: ChatEvent, change: super::ui_history::Change) {
+    fn emit_with_history_change(
+        &mut self,
+        mut event: ChatEvent,
+        change: super::ui_history::Change,
+    ) {
         if let ChatEvent::ThreadUpdated {
             params,
         } = &mut event
@@ -2691,7 +2850,12 @@ impl ChatSession {
             super::handlers::instant_settings::project_thread_event(self, params);
         }
         match &event {
-            ChatEvent::MessageAdded { .. } | ChatEvent::MessageUpdated { .. } => {
+            ChatEvent::MessageAdded {
+                ..
+            }
+            | ChatEvent::MessageUpdated {
+                ..
+            } => {
                 self.work_provenance.observe(self.messages.len());
             }
             ChatEvent::Snapshot {
@@ -2735,8 +2899,12 @@ impl ChatSession {
         self.event_seq += 1;
         if thread {
             match super::ui_history::event_payload(self, self.event_seq, &mut event, change) {
-                Ok(payload) => { let _ = self.ui_event_tx.send(Arc::new(payload)); }
-                Err(e) => tracing::error!(chat_id = %self.chat_id, error = %e, "Failed to serialize chat thread event"),
+                Ok(payload) => {
+                    let _ = self.ui_event_tx.send(Arc::new(payload));
+                }
+                Err(e) => {
+                    tracing::error!(chat_id = %self.chat_id, error = %e, "Failed to serialize chat thread event")
+                }
             }
         }
         if !legacy {
@@ -2897,7 +3065,9 @@ impl ChatSession {
         if self.runtime.state != SessionState::Generating {
             return None;
         }
-        self.draft_message.as_ref().filter(|draft| has_displayable_assistant_content(draft))
+        self.draft_message
+            .as_ref()
+            .filter(|draft| has_displayable_assistant_content(draft))
     }
 
     pub(crate) fn snapshot_messages(&self) -> Vec<ChatMessage> {
@@ -2947,6 +3117,17 @@ impl ChatSession {
 
     pub fn has_seen_request(&self, request_id: &str) -> bool {
         self.recent_request_ids_set.contains(request_id)
+    }
+
+    /// Whether this chat accepted the keyed start `request_id`, in this run of the engine or
+    /// before it was saved: an accepted keyed start leaves a transcript marker that outlives
+    /// the bounded in-memory set.
+    pub fn has_accepted_key(&self, request_id: &str) -> bool {
+        self.has_seen_request(request_id)
+            || self
+                .messages
+                .iter()
+                .any(|message| keyed_start_of(message) == Some(request_id))
     }
 
     pub fn remember_accepted_request(&mut self, request_id: &str) {
@@ -3036,7 +3217,9 @@ impl ChatSession {
     ) {
         let (request, pin, digest) = admitted.into_parts();
         let client_message_id = match &request.command {
-            ChatCommand::UserMessage { client_message_id, .. } => client_message_id.clone(),
+            ChatCommand::UserMessage {
+                client_message_id, ..
+            } => client_message_id.clone(),
             _ => None,
         };
         {
@@ -3074,15 +3257,27 @@ impl ChatSession {
     fn commit_enqueue(&mut self, request: CommandRequest) {
         // Human/control work supersedes a parked pre-model attempt, even before
         // its queued message changes the trajectory frontier.
-        self.invalidate_review_readiness();
-        if request.priority {
+        let progress_only = matches!(
+            &request.command,
+            ChatCommand::UpdateGoal {
+                note: None,
+                plan: None,
+                progress: Some(_)
+            }
+        );
+        if !progress_only {
+            self.invalidate_review_readiness();
+        }
+        if request.priority && !progress_only {
             self.commit_priority_command(request);
         } else {
             self.begin_queue_diagnostics_episode();
             self.command_enqueued_at
                 .insert(request.client_request_id.clone(), Instant::now());
             self.command_queue.push_back(request);
-            self.interrupt_wait_for_delivery();
+            if !progress_only {
+                self.interrupt_wait_for_delivery();
+            }
             self.touch();
             self.emit_queue_update();
             self.queue_notify.notify_one();
@@ -3202,7 +3397,11 @@ impl ChatSession {
         }
         let affects_goal_tasks = crate::chat::goal_role::is_task_delta(&message)
             || (message.role == GOAL_ROLE
-                && message.extra.get("goal").and_then(|goal| goal.get("tasks")).is_some());
+                && message
+                    .extra
+                    .get("goal")
+                    .and_then(|goal| goal.get("tasks"))
+                    .is_some());
         let affects_goal = message_affects_goal_projection(&message);
         if affects_goal {
             if let Some(controls) = &mut self.task_goal_messages {
@@ -3259,7 +3458,9 @@ impl ChatSession {
         tool_call_ids: &[String],
     ) -> bool {
         let (result_ids, _) = super::delivery::tool_window_tail(&self.messages, assistant_index);
-        tool_call_ids.iter().all(|id| result_ids.contains(id.as_str()))
+        tool_call_ids
+            .iter()
+            .all(|id| result_ids.contains(id.as_str()))
     }
 
     pub(super) fn has_pending_tool_result_window(&self) -> bool {
@@ -3353,9 +3554,10 @@ impl ChatSession {
             let settings = self.settings.lock().unwrap();
             settings.awaiting_dispatch.is_some() && !settings.dispatched
         };
-        let approved_history_retry = self.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
-            confirmation.approved && confirmation.draft_id.is_none()
-        });
+        let approved_history_retry = self
+            .sent_history_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.approved && confirmation.draft_id.is_none());
         if self.command_queue.is_empty()
             || !(self.wait_delivery_boundary
                 || (!current_send_unsent
@@ -3497,10 +3699,17 @@ impl ChatSession {
             || self.planner_paused()
             || self.planner_pause_pending_tools
             || (delivery.push != PushMode::Preempt
-                && self.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
-                    confirmation.approved
-                        || self.runtime.pause_reasons.iter().any(|reason| reason.tool_call_id == confirmation.id)
-                }))
+                && self
+                    .sent_history_confirmation
+                    .as_ref()
+                    .is_some_and(|confirmation| {
+                        confirmation.approved
+                            || self
+                                .runtime
+                                .pause_reasons
+                                .iter()
+                                .any(|reason| reason.tool_call_id == confirmation.id)
+                    }))
         {
             return false;
         }
@@ -3549,9 +3758,30 @@ impl ChatSession {
                 .any(|pending| pending.id == id)
     }
 
+    fn is_goal_delivery(delivery: &PendingDelivery) -> bool {
+        matches!(
+            delivery.source.as_str(),
+            "chat.goal_monitor" | "chat.goal_verifier"
+        )
+    }
+
+    pub(super) fn goal_wake_origin(&self) -> Option<GoalWakeOrigin> {
+        let goal = self.goal.as_ref()?;
+        let controls = self.task_goal_messages.as_deref().unwrap_or(&self.messages);
+        use sha2::Digest;
+
+        super::goal_retention::landed_goal_base(controls, goal, |base| GoalWakeOrigin {
+            incarnation: self.settings_revision().incarnation().to_string(),
+            goal_message_id: base.message_id.clone(),
+            goal_version: goal.version,
+            goal_body_digest: sha2::Sha256::digest(base.content.content_text_only().as_bytes())
+                .into(),
+        })
+    }
+
     /// Append one delivery's messages, stamping delivery provenance so dedupe
     /// and the UI survive a restart without the pending queue.
-    pub(crate) fn append_delivery(&mut self, delivery: &PendingDelivery) {
+    pub(crate) fn append_delivery(&mut self, delivery: &PendingDelivery) -> bool {
         self.live_diagnostics.queue_progress = Some(Instant::now());
         if let Some(patch) = &delivery.thread_patch {
             let old_mode = self.thread.mode.clone();
@@ -3577,19 +3807,23 @@ impl ChatSession {
         for message in super::delivery::delivery_tail(delivery) {
             self.add_message_at_boundary(message);
         }
-        if delivery.wake {
-            self.delivery_wake_sources.insert(
-                if matches!(
-                    delivery.source.as_str(),
-                    "chat.goal_monitor" | "chat.goal_verifier"
-                ) {
-                    "goal"
-                } else {
-                    "external"
-                },
-            );
-        }
         self.delivered_delivery_ids.insert(delivery.id.clone());
+        if !delivery.wake {
+            return false;
+        }
+        if Self::is_goal_delivery(delivery) {
+            let Some(origin) = &delivery.goal_wake_origin else {
+                return false;
+            };
+            if self.goal_wake_origin().as_ref() != Some(origin) {
+                return false;
+            }
+            self.landed_goal_wake = Some(origin.clone());
+            self.delivery_wake_sources.insert("goal");
+        } else {
+            self.delivery_wake_sources.insert("external");
+        }
+        true
     }
 
     /// Discard the in-flight draft and close interrupted tool calls for an
@@ -3654,6 +3888,7 @@ impl ChatSession {
         if delivery.messages.is_empty() && delivery.deferred_job.is_none() {
             return Err("delivery must contain at least one message".to_string());
         }
+        self.check_local_goal_import(&delivery.messages)?;
         if delivery
             .messages
             .iter()
@@ -3696,6 +3931,9 @@ impl ChatSession {
             return Err("chat delivery queue is full".to_string());
         }
         self.supersede_pending(&delivery);
+        if delivery.wake && Self::is_goal_delivery(&delivery) {
+            delivery.goal_wake_origin = self.goal_wake_origin();
+        }
 
         if preempt_now {
             if !self.wait_tool_window_active {
@@ -3764,9 +4002,8 @@ impl ChatSession {
             if delivery.push == PushMode::Preempt && !self.wait_tool_window_active {
                 self.preempt_for_delivery(&delivery.source);
             }
-            self.append_delivery(&delivery);
+            wake |= self.append_delivery(&delivery);
             delivered_ids.push(delivery.id);
-            wake |= delivery.wake;
         }
         if !delivered_ids.is_empty() || expired {
             self.live_diagnostics.queue_progress = Some(Instant::now());
@@ -3966,6 +4203,15 @@ impl ChatSession {
     /// Restore pending deliveries from a trajectory, skipping any whose
     /// messages are already in history, preserving enqueue timestamps.
     pub fn restore_pending_deliveries(&mut self, deliveries: Vec<PendingDelivery>) {
+        let keyed: Vec<String> = self
+            .messages
+            .iter()
+            .filter_map(keyed_start_of)
+            .map(str::to_string)
+            .collect();
+        for request_id in keyed {
+            self.remember_accepted_request(&request_id);
+        }
         self.delivered_delivery_ids.extend(
             self.messages
                 .iter()
@@ -4129,6 +4375,35 @@ impl ChatSession {
             _ => None,
         }
     }
+
+    pub(super) fn has_local_goal_controls(messages: &[ChatMessage]) -> bool {
+        let has_control =
+            |messages: &[ChatMessage]| messages.iter().any(|msg| Self::control_kind(msg).is_some());
+        has_control(messages)
+            || messages
+                .iter()
+                .filter(|message| refact_core::active_context::is_boundary_candidate(message))
+                .any(|message| {
+                    refact_core::active_context::parse_reconstruction_report(message)
+                        .map_or(true, |report| has_control(&report.payload.messages))
+                })
+    }
+
+    /// Whether this chat controls adopted durable goal work.
+    pub(crate) fn controls_adopted_work(&self) -> bool {
+        self.project_goal_custody.is_some()
+    }
+
+    pub(super) fn check_local_goal_import(&self, messages: &[ChatMessage]) -> Result<(), String> {
+        if self.project_goal_custody.is_some() && Self::has_local_goal_controls(messages) {
+            return Err(
+                "this chat already controls a durable goal; cannot import competing goal controls"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn install_plan(
         &mut self,
         mode: &str,
@@ -4233,7 +4508,10 @@ impl ChatSession {
             MessageOrigin::Stored {
                 message_index,
             } => {
-                let event = ChatEvent::MessageAdded { message, index: message_index };
+                let event = ChatEvent::MessageAdded {
+                    message,
+                    index: message_index,
+                };
                 if message_index + 1 < self.messages.len() {
                     self.emit_history_change(event, None);
                 } else {
@@ -4244,10 +4522,13 @@ impl ChatSession {
                 report_index, ..
             } => {
                 let report = self.messages[report_index].clone();
-                self.emit_history_change(ChatEvent::MessageUpdated {
-                    message_id: report.message_id.clone(),
-                    message: report,
-                }, Some(report_index));
+                self.emit_history_change(
+                    ChatEvent::MessageUpdated {
+                        message_id: report.message_id.clone(),
+                        message: report,
+                    },
+                    Some(report_index),
+                );
             }
         }
         self.increment_version();
@@ -4292,10 +4573,13 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit_history_change(ChatEvent::MessageUpdated {
-                message_id: message_id.to_string(),
-                message,
-            }, Some(idx));
+            self.emit_history_change(
+                ChatEvent::MessageUpdated {
+                    message_id: message_id.to_string(),
+                    message,
+                },
+                Some(idx),
+            );
             self.goal_reset_no_progress();
             self.increment_version();
             self.touch();
@@ -4336,9 +4620,12 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit_history_change(ChatEvent::MessageRemoved {
-                message_id: message_id.to_string(),
-            }, Some(idx));
+            self.emit_history_change(
+                ChatEvent::MessageRemoved {
+                    message_id: message_id.to_string(),
+                },
+                Some(idx),
+            );
 
             if role == "assistant" && !tool_call_ids.is_empty() {
                 let tool_indices: Vec<usize> = self
@@ -4353,9 +4640,12 @@ impl ChatSession {
                 for tool_idx in tool_indices.into_iter().rev() {
                     self.persistence_history.remove(tool_idx);
                     let message = self.messages.remove(tool_idx);
-                    self.emit_history_change(ChatEvent::MessageRemoved {
-                        message_id: message.message_id,
-                    }, Some(tool_idx));
+                    self.emit_history_change(
+                        ChatEvent::MessageRemoved {
+                            message_id: message.message_id,
+                        },
+                        Some(tool_idx),
+                    );
                 }
             }
 
@@ -4377,7 +4667,12 @@ impl ChatSession {
             self.thread.codex_developer_instructions = true;
             self.reset_cache_guard_snapshot();
             self.provider_usage_stale = true;
-            self.emit_history_change(ChatEvent::MessagesTruncated { from_index }, None);
+            self.emit_history_change(
+                ChatEvent::MessagesTruncated {
+                    from_index,
+                },
+                None,
+            );
             self.increment_version();
             self.touch();
         }
@@ -4626,7 +4921,11 @@ impl ChatSession {
                     .iter()
                     .map(QueuedItem::from_pending_delivery),
             )
-            .chain(self.runner_pending_deliveries.iter().map(QueuedItem::from_pending_delivery))
+            .chain(
+                self.runner_pending_deliveries
+                    .iter()
+                    .map(QueuedItem::from_pending_delivery),
+            )
             .collect()
     }
 
@@ -5256,10 +5555,13 @@ impl ChatSession {
             self.refresh_persistence_message(index);
             let message = self.messages[index].clone();
             self.increment_version();
-            self.emit_history_change(ChatEvent::MessageUpdated {
-                message_id: message.message_id.clone(),
-                message,
-            }, Some(index));
+            self.emit_history_change(
+                ChatEvent::MessageUpdated {
+                    message_id: message.message_id.clone(),
+                    message,
+                },
+                Some(index),
+            );
             self.touch();
         } else if let Some(message) = self.messages.pop() {
             self.add_message(message);
@@ -5294,6 +5596,32 @@ impl ChatSession {
     }
 
     pub(crate) fn apply_priority_abort(&mut self) {
+        self.interrupt_run(true);
+        self.stop_goal_on_manual_abort();
+    }
+
+    /// The run is the current turn alone: it stops generation, hooks, recovery and pending
+    /// tool calls but leaves goal pursuit, assignments and other deliveries' wakes as they are.
+    pub(crate) fn apply_run_abort(&mut self) {
+        let between_runs = self.current_run().is_none()
+            && !matches!(
+                self.runtime.state,
+                refact_chat_api::SessionState::Generating
+                    | refact_chat_api::SessionState::ExecutingTools
+            );
+        let latched = (
+            self.abort_flag.load(Ordering::SeqCst),
+            self.user_interrupt_flag.load(Ordering::SeqCst),
+        );
+        self.interrupt_run(false);
+        if between_runs {
+            // No turn ends to clear these again, and stopping a run never holds goal pursuit.
+            self.abort_flag.store(latched.0, Ordering::SeqCst);
+            self.user_interrupt_flag.store(latched.1, Ordering::SeqCst);
+        }
+    }
+
+    fn interrupt_run(&mut self, suppress_wakes: bool) {
         self.settings.get_mut().unwrap().cancel_prompt_hooks();
         if let Some(budget) = &self.recovery_budget {
             budget.cancel();
@@ -5313,10 +5641,79 @@ impl ChatSession {
             self.update_recovery(Some(record));
         }
         self.planner_pause_pending_tools = false;
-        self.suppress_delivery_wakes();
+        if suppress_wakes {
+            self.suppress_delivery_wakes();
+        }
         self.abort_stream();
         self.clear_pending_tool_calls_for_interruption();
-        self.stop_goal_on_manual_abort();
+    }
+
+    /// After its work was handed to `to`, this chat keeps its transcript but no longer directs the
+    /// work: the working copy is released and the goal reads as transferred.
+    pub(crate) fn release_transferred_work(
+        &mut self,
+        key: &refact_work_core::WorkKey,
+        to: &str,
+    ) -> bool {
+        if !self
+            .project_goal_custody
+            .as_ref()
+            .is_some_and(|custody| custody.key == *key)
+        {
+            return false;
+        }
+        self.project_goal_custody = None;
+        // An attempt still live here is dropped unsettled, so the next controller records it as
+        // interrupted with uncertain effects instead of waiting on an owner that lost the work. A
+        // turn still in flight keeps its execution proof, which no longer validates.
+        self.project_goal_run = None;
+        self.release_working_copy(Some(to));
+        true
+    }
+
+    /// The working copy stops directing work the store has handed to `to`, or left without a
+    /// controller when `to` is `None`; the transcript stays.
+    pub(crate) fn release_working_copy(&mut self, to: Option<&str>) {
+        if let Some(goal) = self.goal.as_mut() {
+            goal.active = false;
+            goal.transferred_to = to.map(str::to_owned);
+        }
+        match to {
+            Some(to) => {
+                self.goal_ledger_append(GoalLedgerOp::TransferredOut {
+                    target_chat_id: to.to_owned(),
+                });
+                self.goal_set_status_reason(GoalStatus::Transferred, "transfer");
+            }
+            None => {
+                self.goal_set_status_reason(GoalStatus::Paused, "work_unassigned");
+            }
+        }
+    }
+
+    /// The run currently in progress, if any.
+    pub(crate) fn current_run(&self) -> Option<u64> {
+        (self.turn_depth > 0).then_some(self.run_serial)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_path_for_test(&self) -> Option<std::path::PathBuf> {
+        self.persistence_binding.as_ref().map(|binding| binding.0.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn project_goal_custody_for_test(
+        &self,
+    ) -> Option<&refact_work_core::store::goals::GoalWorkCustody> {
+        self.project_goal_custody.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_project_goal_custody_for_test(
+        &mut self,
+        custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
+    ) {
+        self.project_goal_custody = custody;
     }
 
     pub(super) fn signal_priority_abort(&mut self) {
@@ -6887,6 +7284,41 @@ mod tests {
     }
 
     #[test]
+    fn a_run_stop_keeps_other_deliveries_wakes_and_a_chat_stop_clears_them() {
+        let mut session = make_session();
+        let mut landed = delivery_fixture("landed", PushMode::Append);
+        landed.wake = true;
+        session.enqueue_delivery(landed).unwrap();
+        session.turn_depth = 1;
+        let mut queued = delivery_fixture("queued", PushMode::WhenIdle);
+        queued.wake = true;
+        session.enqueue_delivery(queued).unwrap();
+        let sources = session.delivery_wake_sources.clone();
+        assert!(!sources.is_empty());
+
+        session.apply_run_abort();
+        assert_eq!(session.delivery_wake_sources, sources);
+        assert_eq!(session.pending_deliveries.len(), 1);
+        assert!(session.pending_deliveries[0].wake);
+
+        session.apply_priority_abort();
+        assert!(session.delivery_wake_sources.is_empty());
+        assert!(!session.pending_deliveries[0].wake);
+    }
+
+    #[test]
+    fn a_run_stop_between_runs_does_not_hold_goal_pursuit() {
+        let mut session = make_session();
+        session.install_goal("agent", "keep going", true, GoalBudget::default());
+        session.apply_run_abort();
+        assert!(!session.abort_flag.load(Ordering::SeqCst));
+        assert!(!session.user_interrupt_flag.load(Ordering::SeqCst), "nothing latches a later nudge");
+        session.turn_depth = 1;
+        session.apply_run_abort();
+        assert!(session.abort_flag.load(Ordering::SeqCst), "a run in flight is told to stop");
+    }
+
+    #[test]
     fn delivery_manual_abort_suppresses_existing_wakes_but_accepts_future_wake() {
         let mut session = make_session();
         let mut landed = delivery_fixture("landed", PushMode::Append);
@@ -8017,6 +8449,7 @@ mod tests {
                 stop_reason: None,
                 transferred_from: None,
                 transferred_to: None,
+                work_progress: None,
                 sub_goals: Default::default(),
             }
         }
@@ -8211,6 +8644,78 @@ mod tests {
                 assert!(!session.stop_goal_on_manual_abort(), "{status:?}");
                 assert_eq!(session.goal_status, Some(status));
             }
+        }
+
+        #[test]
+        fn a_run_stop_leaves_goal_pursuit_while_a_chat_stop_ends_it() {
+            let mut session = make_session();
+            session.install_goal("agent", "ship it", true, budget());
+            session.goal_set_status(GoalStatus::Active);
+
+            session.apply_run_abort();
+            assert_eq!(session.goal_status, Some(GoalStatus::Active));
+            assert!(!session.goal_stopped_by_abort);
+
+            session.apply_priority_abort();
+            assert_eq!(session.goal_status, Some(GoalStatus::Stopped));
+            assert!(session.goal_stopped_by_abort);
+        }
+
+        #[test]
+        fn a_run_identity_is_not_inherited_by_the_next_run() {
+            let mut session = make_session();
+            assert_eq!(session.current_run(), None, "no run before a turn starts");
+            session.turn_depth = 1;
+            session.run_serial = 41;
+            assert_eq!(session.current_run(), Some(41));
+            session.turn_depth = 0;
+            assert_eq!(session.current_run(), None, "an ended run is not current");
+        }
+
+        #[test]
+        fn run_tokens_never_repeat_the_previous_run_and_stay_json_exact() {
+            use crate::chat::generation::{next_run_serial, run_serial_from};
+            let max = (1u64 << 53) - 1;
+            assert_eq!(run_serial_from(0, 0), 1, "zero is never a token");
+            assert_eq!(run_serial_from(0, 1), 2, "a collision with the previous run moves on");
+            assert_eq!(run_serial_from(u64::MAX, max), 1, "the largest token wraps to a non-zero one");
+            assert_eq!(run_serial_from(u64::MAX, 7), max, "tokens are cut to 53 bits");
+            let mut previous = 0;
+            for _ in 0..1000 {
+                let token = next_run_serial(previous);
+                assert!(token != 0 && token != previous && token <= max);
+                previous = token;
+            }
+        }
+
+        #[test]
+        fn keyed_starts_stay_recognised_after_the_chat_is_reopened() {
+            let mut session = make_session();
+            session.add_message(crate::chat::keyed_start_marker("engine-key-abc", "turn", "caller"));
+            let mut reopened = make_session();
+            reopened.messages = session.messages.clone();
+            assert!(!reopened.has_seen_request("engine-key-abc"));
+            assert!(reopened.has_accepted_key("engine-key-abc"), "the transcript marker decides");
+            reopened.restore_pending_deliveries(Vec::new());
+            assert!(reopened.has_seen_request("engine-key-abc"));
+            assert!(!reopened.has_accepted_key("engine-key-other"));
+        }
+
+        #[test]
+        fn a_keyed_start_marker_is_never_shown_to_a_model_and_survives_a_model_switch() {
+            let marker = crate::chat::keyed_start_marker("engine-key-abc", "turn", "caller");
+            assert!(refact_core::chat_types::is_never_model_visible(&marker));
+            let mut messages = vec![
+                ChatMessage::new("user".to_string(), "hello".to_string()),
+                marker,
+            ];
+            crate::chat::trajectory_ops::sanitize_messages_for_model_switch(&mut messages);
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| crate::chat::session::keyed_start_of(message) == Some("engine-key-abc")),
+                "the key stays durable across a model switch"
+            );
         }
 
         #[test]
@@ -9041,6 +9546,7 @@ mod tests {
             plan: None,
             tasks: None,
             content: "persisted content".to_string(),
+            work_progress: None,
             version: 1,
             active: true,
             status: GoalStatus::Active,
@@ -9509,7 +10015,9 @@ mod tests {
         for role in ["user", "assistant", "system", "event", "plan", "goal"] {
             let mut session = make_session();
             session.add_message(make_assistant_with_tool_calls(&["historical"]));
-            session.messages.push(ChatMessage::new(role.into(), "next".into()));
+            session
+                .messages
+                .push(ChatMessage::new(role.into(), "next".into()));
             let prefix = serde_json::to_vec(&session.messages).unwrap();
 
             session.clear_pending_tool_calls_for_interruption();
@@ -9585,13 +10093,21 @@ mod tests {
         while let Ok(json) = events.try_recv() {
             let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
             match envelope.event {
-                ChatEvent::MessageAdded { message, index } => {
+                ChatEvent::MessageAdded {
+                    message,
+                    index,
+                } => {
                     assert_eq!(index, 1);
                     assert_eq!(message.tool_call_id, "sleep-call");
                     assert_eq!(message.tool_failed, Some(true));
                     saw_sleep_cancelled = true;
                 }
-                ChatEvent::MessageUpdated { .. } | ChatEvent::MessageRemoved { .. } => {
+                ChatEvent::MessageUpdated {
+                    ..
+                }
+                | ChatEvent::MessageRemoved {
+                    ..
+                } => {
                     panic!("interruption changed a committed message");
                 }
                 _ => {}
@@ -10983,7 +11499,12 @@ mod tests {
             .collect()
     }
 
-    fn assert_cancelled_suffix(session: &ChatSession, prefix_len: usize, prefix: &[u8], ids: &[&str]) {
+    fn assert_cancelled_suffix(
+        session: &ChatSession,
+        prefix_len: usize,
+        prefix: &[u8],
+        ids: &[&str],
+    ) {
         assert_eq!(session.messages.len(), prefix_len + ids.len());
         let actual = serde_json::to_vec(&session.messages[..prefix_len]).unwrap();
         assert_eq!(actual.as_slice(), prefix);

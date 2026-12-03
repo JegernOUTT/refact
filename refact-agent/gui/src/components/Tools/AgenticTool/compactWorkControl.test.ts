@@ -108,6 +108,39 @@ function known(name: string): unknown {
 }
 
 describe("compact work/control name coverage", () => {
+  it("renders a retained goal inspection without inventing paginated rows", () => {
+    const view = build({
+      toolName: "work_inspect",
+      transportState: "succeeded",
+      result: {
+        snapshot_id: "inspection-1",
+        seq: 0,
+        project: "project-1",
+        coverage: "exact_key",
+        page_unit: "work",
+        generated_at_ms: 1,
+        rows: [],
+        roots: [],
+        total: 0,
+        returned: 0,
+        truncated: false,
+        row: null,
+        goal_work: {
+          key: { runtime: "goal", id: "retained-1" },
+          origin_chat_id: "deleted-parent",
+          controller_chat_id: null,
+          revision: { custody: 2, state: 4 },
+        },
+      },
+    });
+    expect(view?.stateLabel).toBe("Unassigned goal");
+    expect(view?.headline).toContain("retained-1");
+    expect(view?.facts).toContainEqual({
+      label: "Revisions",
+      value: "Custody 2 · state 4",
+    });
+  });
+
   it.each(names)(
     "keeps %s content-first with recognized reports and args",
     (name) => {

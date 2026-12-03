@@ -272,6 +272,7 @@ pub(super) fn root_for_address(
         refact_work_core::RuntimeKind::Trajectory => {
             row.root_chat_id.as_deref().or(row.chat_id.as_deref())
         }
+        refact_work_core::RuntimeKind::Goal => None,
     }
     .ok_or_else(|| format!("{label} is not visible in this project"))?
     .to_string();

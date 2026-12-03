@@ -33,6 +33,17 @@ mod command_handlers;
 #[cfg(test)]
 pub(crate) use command_handlers::{latch_turn_origin, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
 
+/// Runs one command through the queue dispatcher; `true` when it finished.
+#[cfg(test)]
+pub(crate) async fn run_command_for_test(
+    app: AppState,
+    session: Arc<AMutex<ChatSession>>,
+    request: CommandRequest,
+) -> bool {
+    command_handlers::handle_queue_command(app, session, request).await
+        == command_handlers::QueueCommandOutcome::Finished
+}
+
 pub fn worktree_activation_message(worktree: &WorktreeMeta) -> ChatMessage {
     let branch = worktree.branch.as_deref().unwrap_or("unknown");
     let base = worktree.base_branch.as_deref().unwrap_or("unknown");
@@ -153,9 +164,11 @@ pub(super) fn is_guarded_retry(command: &ChatCommand) -> bool {
     matches!(
         command,
         ChatCommand::RetryFromIndex {
-            expected_message_id: Some(_), ..
+            expected_message_id: Some(_),
+            ..
         } | ChatCommand::RetryFromIndex {
-            expected_settings_revision: Some(_), ..
+            expected_settings_revision: Some(_),
+            ..
         }
     )
 }
@@ -196,31 +209,46 @@ pub(super) fn validate_retry_guard(
         expected_message_id,
         expected_settings_revision,
         ..
-    } = command else {
+    } = command
+    else {
         return Ok(());
     };
     let (message_id, settings_revision) = match (expected_message_id, expected_settings_revision) {
         (None, None) => return Ok(()),
         (Some(message_id), Some(settings_revision)) => (message_id, settings_revision),
-        _ => return Err("Retry requires both expected_message_id and expected_settings_revision".into()),
+        _ => {
+            return Err(
+                "Retry requires both expected_message_id and expected_settings_revision".into(),
+            )
+        }
     };
     if session.closed
         || message_id.is_empty()
-        || !session.messages.get(*index).is_some_and(|message| {
-            message.role == "user" && &message.message_id == message_id
-        })
+        || !session
+            .messages
+            .get(*index)
+            .is_some_and(|message| message.role == "user" && &message.message_id == message_id)
     {
         return Err("The user message at the retry index has changed; reopen the edit.".into());
     }
     if settings_revision != &String::from(session.settings_revision()) {
-        return Err("Chat settings changed before retry; review the current settings and try again.".into());
+        return Err(
+            "Chat settings changed before retry; review the current settings and try again.".into(),
+        );
     }
     Ok(())
 }
 
 fn reject_unappended_send(session: &mut ChatSession, request_id: &str, error: String) {
     crate::chat::app_context::release(&session.chat_id, request_id);
-    if session.settings.get_mut().unwrap().sends.receipt(request_id).is_some() {
+    if session
+        .settings
+        .get_mut()
+        .unwrap()
+        .sends
+        .receipt(request_id)
+        .is_some()
+    {
         session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
             request_id: request_id.to_owned(),
             reason: error.clone(),
@@ -1106,6 +1134,9 @@ fn goal_queued_for_install(session: &ChatSession) -> bool {
 }
 
 pub(crate) fn ensure_set_goal_allowed(session: &ChatSession) -> Result<(), String> {
+    if session.project_goal_custody.is_some() {
+        return Err("this chat already controls a durable goal; recover that work instead of installing another goal".into());
+    }
     if !goal_exists_including_pending(session) {
         return Ok(());
     }
@@ -1333,16 +1364,24 @@ fn handle_update_goal_command(
     session: &mut ChatSession,
     note: Option<String>,
     plan: Option<refact_chat_api::GoalPlanMutation>,
+    progress: Option<refact_chat_api::goal_progress::WorkProgressUpdate>,
 ) -> Result<serde_json::Value, String> {
-    if note.is_none() && plan.is_none() {
-        return Err("provide at least one of note or plan".into());
+    if note.is_none() && plan.is_none() && progress.is_none() {
+        return Err("provide at least one of note, plan, or progress".into());
     }
-    let messages = crate::chat::goal_role::prepare_goal_update(
-        session,
-        note.as_deref(),
-        plan.as_ref(),
-        "chat.command.update_goal",
-    )?;
+    if let Some(update) = &progress {
+        crate::chat::goal_role::validate_work_progress(session, update)?;
+    }
+    let messages = if note.is_some() || plan.is_some() {
+        crate::chat::goal_role::prepare_goal_update(
+            session,
+            note.as_deref(),
+            plan.as_ref(),
+            "chat.command.update_goal",
+        )?
+    } else {
+        Vec::new()
+    };
     let seq = goal_delta_count_including_pending(session) + usize::from(note.is_some());
     let truncation = messages.iter().find_map(|m| {
         let p = m.extra.get("event")?.get("payload")?;
@@ -1357,11 +1396,31 @@ fn handle_update_goal_command(
     for message in messages {
         session.add_message(message);
     }
-    session.emit_goal_status();
-    Ok(update_goal_result(seq, truncation))
+    let published = progress.is_some();
+    if let Some(progress) = progress {
+        let revision = crate::chat::goal_role::goal_revision(session);
+        session.publish_work_progress(progress, None, revision);
+    }
+    if session.task_goal_messages.is_none() {
+        session.emit_goal_status();
+    }
+    let mut result = update_goal_result(seq, truncation);
+    if published {
+        result["work_progress"] = serde_json::json!(session
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.work_progress.as_ref()));
+    }
+    Ok(result)
 }
 
 pub(crate) fn validate_goal_control(session: &ChatSession, action: &str) -> Result<(), String> {
+    if session.project_goal_custody.is_some()
+        && session.project_goal_run.is_none()
+        && action.trim().eq_ignore_ascii_case("resume")
+    {
+        return Ok(());
+    }
     let Some(goal) = session.goal.as_ref() else {
         return Err("no goal to control; call set_goal first".into());
     };
@@ -1709,8 +1768,157 @@ pub fn process_command_queue(
     ))
 }
 
+fn http_transition_reserved(session: &ChatSession) -> bool {
+    session
+        .pending_mode_handoff
+        .as_ref()
+        .is_some_and(|marker| marker.get("http_transition").is_some())
+}
+
+pub(super) struct GoalWakeCustody {
+    source: Option<super::goal_retention::LegacyGoalSource>,
+    _guard: Option<(std::fs::File, Option<std::fs::File>)>,
+    missing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct GoalWakePin {
+    source: Option<super::goal_retention::LegacyGoalSource>,
+    origin: refact_core::chat_types::GoalWakeOrigin,
+    objective_digest: Option<[u8; 32]>,
+    verification_generation: u64,
+    status_seq: u64,
+}
+
+impl GoalWakePin {
+    fn objective_digest(goal: &GoalSnapshot) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        Sha256::digest(goal.content.as_bytes()).into()
+    }
+
+    pub(super) fn capture(
+        session: &ChatSession,
+        origin: refact_core::chat_types::GoalWakeOrigin,
+    ) -> Self {
+        Self {
+            source: super::goal_retention::LegacyGoalSource::capture(session),
+            origin,
+            objective_digest: session.goal.as_ref().map(Self::objective_digest),
+            verification_generation: session.goal_verification_generation(),
+            status_seq: session.goal_ledger_last_seq(),
+        }
+    }
+
+    pub(super) fn is_current(&self, session: &ChatSession) -> bool {
+        !session.closed
+            && (session.project_goal_custody.is_none() || session.project_goal_run.is_some())
+            && !session.runtime.paused
+            && session.runtime.pause_reasons.is_empty()
+            && !session.planner_paused()
+            && !session.abort_flag.load(Ordering::Acquire)
+            && !session.user_interrupt_flag.load(Ordering::Acquire)
+            && session.goal.as_ref().is_some_and(|goal| {
+                goal.active
+                    && goal.status == GoalStatus::Active
+                    && goal.wait.is_none()
+                    && goal
+                        .snoozed_until_ms
+                        .is_none_or(|until| until <= epoch_ms_now())
+                    && self.objective_digest == Some(Self::objective_digest(goal))
+            })
+            && session.goal_wake_origin().as_ref() == Some(&self.origin)
+            && session.goal_verification_generation() == self.verification_generation
+            && !session.goal_status_changed_since(self.status_seq)
+            && self.source.as_ref().is_none_or(|source| {
+                super::goal_retention::LegacyGoalSource::capture(session).as_ref() == Some(source)
+            })
+    }
+
+    pub(super) fn can_prepare(&self, session: &ChatSession) -> bool {
+        self.is_current(session)
+            && session.command_queue.is_empty()
+            && !session
+                .delivery_wake_sources
+                .iter()
+                .any(|source| *source != "goal")
+    }
+
+    pub(super) fn can_claim(&self, session: &ChatSession, custody: &GoalWakeCustody) -> bool {
+        self.can_prepare(session)
+            && !self.source_changed(session, custody)
+            && !(custody.missing
+                && (session
+                    .persistence_binding
+                    .as_ref()
+                    .is_some_and(|(_, pin)| pin.is_some())
+                    || session
+                        .persistence_source
+                        .as_ref()
+                        .is_some_and(|source| source.has_saved_backing())))
+    }
+
+    pub(super) fn source_changed(&self, session: &ChatSession, custody: &GoalWakeCustody) -> bool {
+        super::goal_retention::LegacyGoalSource::capture(session) != custody.source
+    }
+
+    pub(super) async fn check_custody(
+        &self,
+        app: &AppState,
+        owner: &Arc<AMutex<ChatSession>>,
+    ) -> Result<GoalWakeCustody, ()> {
+        use super::goal_retention::LegacyGoalAdmission;
+        loop {
+            let (id, changed, source) = {
+                let session = owner.lock().await;
+                if !self.can_prepare(&session) || app.gcx.shutdown.is_cancelled() {
+                    return Err(());
+                }
+                let mut changed = Box::pin(session.queue_notify.clone().notified_owned());
+                changed.as_mut().enable();
+                let source = super::goal_retention::LegacyGoalSource::capture(&session);
+                (session.chat_id.clone(), changed, source)
+            };
+            let Some(source) = source else {
+                return Ok(GoalWakeCustody {
+                    source: None,
+                    _guard: None,
+                    missing: false,
+                });
+            };
+            match source.lock(app, &id).await {
+                Ok(LegacyGoalAdmission::Current {
+                    guard,
+                    missing,
+                }) => {
+                    return Ok(GoalWakeCustody {
+                        source: Some(source),
+                        _guard: Some(guard),
+                        missing,
+                    });
+                }
+                Ok(LegacyGoalAdmission::Retained) => return Err(()),
+                Ok(LegacyGoalAdmission::Busy) => {
+                    #[cfg(test)]
+                    let _ = SELECTED_GOAL_WAKE_WAITS.try_with(|tx| tx.send(GoalWakeWait::Custody));
+                    tokio::select! {
+                        _ = app.gcx.shutdown.cancelled() => return Err(()),
+                        _ = changed => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                    }
+                }
+                Err(error) => {
+                    warn!(chat_id = %id, %error, "Selected goal wake custody unavailable");
+                    return Err(());
+                }
+            }
+        }
+    }
+}
+
 struct SelectedCommand {
     command: Option<CommandRequest>,
+    goal_wake: Option<GoalWakePin>,
     waiter: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
 }
 
@@ -1741,7 +1949,12 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
                 session.command_queue.remove(index);
                 session.clear_queue_timestamp(&request.client_request_id);
-                session.settings.get_mut().unwrap().queued.remove(&request.client_request_id);
+                session
+                    .settings
+                    .get_mut()
+                    .unwrap()
+                    .queued
+                    .remove(&request.client_request_id);
                 reject_queued_command(&mut session, &request, error);
                 session.emit_queue_update();
                 continue;
@@ -1770,6 +1983,7 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
         session.queue_notify.notify_one();
         return Some(SelectedCommand {
             command: None,
+            goal_wake: None,
             waiter: Some(waiter),
         });
     }
@@ -1778,12 +1992,13 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
         || state == SessionState::Generating
         || state == SessionState::ExecutingTools
         || session.turn_depth > 0
-        || session
-            .pending_mode_handoff
-            .as_ref()
-            .is_some_and(|marker| marker.get("http_transition").is_some())
+        || http_transition_reserved(&session)
         || crate::chat::context_rebuild::compression_attempt_active(&session);
 
+    if !is_busy && session.command_queue.is_empty() {
+        session.discard_superseded_goal_wake();
+    }
+    let mut goal_wake = None;
     let mut goal_wake_turn = false;
     let (command, waiter) = if is_busy {
         session
@@ -1861,10 +2076,16 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
     {
         goal_wake_turn = session.delivery_wake_sources.len() == 1
             && session.delivery_wake_sources.contains("goal");
-        session.delivery_wake_sources.clear();
-        session.abort_flag.store(false, Ordering::SeqCst);
-        session.user_interrupt_flag.store(false, Ordering::SeqCst);
-        session.set_runtime_state(SessionState::Idle, None);
+        if goal_wake_turn {
+            if let Some(origin) = session.landed_goal_wake.take() {
+                goal_wake = Some(GoalWakePin::capture(&session, origin));
+            }
+        } else {
+            session.abort_flag.store(false, Ordering::SeqCst);
+            session.user_interrupt_flag.store(false, Ordering::SeqCst);
+            session.set_runtime_state(SessionState::Idle, None);
+        }
+        session.clear_delivery_wake_sources();
         (
             Some(CommandRequest {
                 native_approval_guard: None,
@@ -1922,9 +2143,11 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
             .unwrap()
             .claim_queued(&request.client_request_id);
         session.commands_taken += 1;
+        session.goal_wake_awaiting_preparation = goal_wake.is_some();
     }
     Some(SelectedCommand {
         command,
+        goal_wake,
         waiter,
     })
 }
@@ -1936,7 +2159,26 @@ pub(crate) static COMMAND_TAKEN_GATE: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 #[cfg(test)]
+tokio::task_local! {
+    pub(crate) static SCOPED_COMMAND_TAKEN_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static SELECTED_GOAL_WAKE_WAITS: tokio::sync::mpsc::UnboundedSender<GoalWakeWait>;
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GoalWakeWait {
+    Custody,
+    Registry,
+    Transition,
+}
+
+#[cfg(test)]
 async fn command_taken_gate(session_arc: &Arc<AMutex<ChatSession>>) {
+    if let Ok((entered, resume)) = SCOPED_COMMAND_TAKEN_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+        return;
+    }
     let chat_id = session_arc.lock().await.chat_id.clone();
     let gate = COMMAND_TAKEN_GATE
         .lock()
@@ -1974,6 +2216,7 @@ async fn process_command_queue_inner(
                         release_settings_preparation(&mut session, &request_id);
                     }
                     session.commands_taken = 0;
+                    session.goal_wake_awaiting_preparation = false;
                     session.queue_notify.notify_waiters();
                     session
                         .queue_processor_counters
@@ -2006,19 +2249,21 @@ async fn process_command_queue_inner(
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    loop {
+    'commands: loop {
         super::refusal_followup::schedule(app.clone(), session_arc.clone());
         // Internal readiness resumes are not Regenerate commands: retain the
         // original command restrictions and consume the parked nonce exactly once.
         if super::goal_verifier::resume_ready_verifier(&app, &session_arc).await {
             continue;
         }
-        if super::generation::take_ready_review_continuation(&session_arc).await {
-            start_generation(app.clone(), session_arc.clone()).await;
+        if let Some(resume) = super::generation::take_ready_review_continuation(&session_arc).await
+        {
+            resume.run(app.clone(), session_arc.clone()).await;
             continue;
         }
         let Some(SelectedCommand {
             command,
+            goal_wake,
             waiter,
         }) = select_next_command(&session_arc).await
         else {
@@ -2042,9 +2287,83 @@ async fn process_command_queue_inner(
         #[cfg(test)]
         command_taken_gate(&session_arc).await;
 
-        let (turn_id, timing) = {
+        let (turn_id, timing) = loop {
+            let wake_custody = match goal_wake.as_ref() {
+                Some(pin) => pin.check_custody(&app, &session_arc).await.ok(),
+                None => None,
+            };
             let mut session = session_arc.lock().await;
-            let timing = session.settings.get_mut().unwrap().preparing_pin(&request.client_request_id)
+            let _registry = if let Some(pin) = &goal_wake {
+                if wake_custody
+                    .as_ref()
+                    .is_some_and(|custody| pin.source_changed(&session, custody))
+                    && pin.can_prepare(&session)
+                    && !app.gcx.shutdown.is_cancelled()
+                {
+                    continue;
+                }
+                let mut registry = None;
+                if wake_custody
+                    .as_ref()
+                    .is_some_and(|custody| pin.can_claim(&session, custody))
+                    && !app.gcx.shutdown.is_cancelled()
+                {
+                    if http_transition_reserved(&session) {
+                        let mut changed = Box::pin(session.queue_notify.clone().notified_owned());
+                        changed.as_mut().enable();
+                        drop(session);
+                        drop(wake_custody);
+                        #[cfg(test)]
+                        let _ = SELECTED_GOAL_WAKE_WAITS
+                            .try_with(|tx| tx.send(GoalWakeWait::Transition));
+                        tokio::select! {
+                            _ = app.gcx.shutdown.cancelled() => {},
+                            _ = changed => {},
+                        }
+                        continue;
+                    }
+                    match app.chat.sessions.try_read() {
+                        Ok(sessions) => registry = Some(sessions),
+                        Err(_) => {
+                            let mut changed =
+                                Box::pin(session.queue_notify.clone().notified_owned());
+                            changed.as_mut().enable();
+                            drop(session);
+                            drop(wake_custody);
+                            #[cfg(test)]
+                            let _ = SELECTED_GOAL_WAKE_WAITS
+                                .try_with(|tx| tx.send(GoalWakeWait::Registry));
+                            tokio::select! {
+                                _ = app.gcx.shutdown.cancelled() => {},
+                                _ = changed => {},
+                                _ = app.chat.sessions.read() => {},
+                            }
+                            continue;
+                        }
+                    }
+                }
+                session.goal_wake_awaiting_preparation = false;
+                if !registry.as_ref().is_some_and(|sessions| {
+                    sessions
+                        .get(&session.chat_id)
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
+                }) {
+                    session.commands_taken = session.commands_taken.saturating_sub(1);
+                    release_settings_preparation(&mut session, &request.client_request_id);
+                    guard.active_request_id = None;
+                    session.queue_notify.notify_waiters();
+                    continue 'commands;
+                }
+                session.set_runtime_state(SessionState::Idle, None);
+                registry
+            } else {
+                None
+            };
+            let timing = session
+                .settings
+                .get_mut()
+                .unwrap()
+                .preparing_pin(&request.client_request_id)
                 .and_then(|pin| pin.timing.clone());
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
                 session.commands_taken = session.commands_taken.saturating_sub(1);
@@ -2053,8 +2372,10 @@ async fn process_command_queue_inner(
                 guard.active_request_id = None;
                 reject_queued_command(&mut session, &request, error);
                 drop(session);
-                if let Some(timing) = timing { timing.finish(); }
-                continue;
+                if let Some(timing) = timing {
+                    timing.finish();
+                }
+                continue 'commands;
             }
             let turn_id = if command_triggers_generation(&request.command) {
                 session.begin_turn_progress().inspect(|id| {
@@ -2064,19 +2385,30 @@ async fn process_command_queue_inner(
             } else {
                 None
             };
-            (turn_id, timing)
+            break (turn_id, timing);
         };
         if turn_id.is_some() {
             let mut session = session_arc.lock().await;
-            session.settings.get_mut().unwrap().sends.note_turn(&request.client_request_id, turn_id);
+            session
+                .settings
+                .get_mut()
+                .unwrap()
+                .sends
+                .note_turn(&request.client_request_id, turn_id);
         }
         let request_id = request.client_request_id.clone();
         let error_artifacts = session_arc.lock().await.error_artifact_fingerprint();
-        let outcome = super::request_timing::ACTIVE.scope(timing.clone(), Box::pin(command_handlers::handle_queue_command(
-            app.clone(),
-            session_arc.clone(),
-            request,
-        ))).await;
+        let outcome = super::request_timing::ACTIVE
+            .scope(
+                timing.clone(),
+                Box::pin(command_handlers::handle_selected_command(
+                    app.clone(),
+                    session_arc.clone(),
+                    request,
+                    goal_wake,
+                )),
+            )
+            .await;
         checkpoint_changed_error_artifacts(&app, &session_arc, error_artifacts).await;
         let parked = {
             let mut session = session_arc.lock().await;
@@ -2085,8 +2417,15 @@ async fn process_command_queue_inner(
             release_settings_preparation(&mut session, &request_id);
             guard.active_request_id = None;
             let settings = session.settings.get_mut().unwrap();
-            let parked = settings.browser.as_ref().is_some_and(|(_, pin)| pin.request_id == request_id);
-            let pinned = parked || settings.awaiting_dispatch.as_ref().is_some_and(|pin| pin.request_id == request_id);
+            let parked = settings
+                .browser
+                .as_ref()
+                .is_some_and(|(_, pin)| pin.request_id == request_id);
+            let pinned = parked
+                || settings
+                    .awaiting_dispatch
+                    .as_ref()
+                    .is_some_and(|pin| pin.request_id == request_id);
             let disposition = if outcome == command_handlers::QueueCommandOutcome::Continue {
                 refact_chat_history::trajectory_snapshot::SendReceiptDisposition::Rejected
             } else {
@@ -2118,7 +2457,9 @@ async fn process_command_queue_inner(
             parked
         };
         if !parked {
-            if let Some(timing) = timing { timing.finish(); }
+            if let Some(timing) = timing {
+                timing.finish();
+            }
         }
         if outcome != command_handlers::QueueCommandOutcome::Finished {
             continue;
@@ -2150,10 +2491,7 @@ async fn checkpoint_changed_error_artifacts(
         session.trajectory_dirty && session.error_artifact_fingerprint() != before
     };
     if changed {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
     changed
 }
@@ -2309,23 +2647,39 @@ pub(crate) async fn handle_tool_decisions_guarded(
     let history_decision = {
         use super::cache_guard::is_sent_history_pause_id;
         let session = session_arc.lock().await;
-        decisions.iter().any(|decision| is_sent_history_pause_id(&decision.tool_call_id))
-            || session.runtime.pause_reasons.iter().any(|reason| is_sent_history_pause_id(&reason.tool_call_id))
+        decisions
+            .iter()
+            .any(|decision| is_sent_history_pause_id(&decision.tool_call_id))
+            || session
+                .runtime
+                .pause_reasons
+                .iter()
+                .any(|reason| is_sent_history_pause_id(&reason.tool_call_id))
     };
     if history_decision {
         let root = native_guard_root(&app, native_guard).await;
         let accepted = {
             let mut session = session_arc.lock().await;
-            apply_sent_history_decision(&mut session, decisions, native_guard, request_id, root.as_deref())
+            apply_sent_history_decision(
+                &mut session,
+                decisions,
+                native_guard,
+                request_id,
+                root.as_deref(),
+            )
         };
         if accepted == Some(true) {
             if !aborted_before_start_generation(&session_arc).await {
                 start_generation(app, session_arc.clone()).await;
             }
             let mut session = session_arc.lock().await;
-            if session.sent_history_confirmation.as_ref().is_some_and(|confirmation| {
-                confirmation.approved && confirmation.id == decisions[0].tool_call_id
-            }) {
+            if session
+                .sent_history_confirmation
+                .as_ref()
+                .is_some_and(|confirmation| {
+                    confirmation.approved && confirmation.id == decisions[0].tool_call_id
+                })
+            {
                 session.sent_history_confirmation = None;
             }
         } else if accepted == Some(false) {
@@ -2410,7 +2764,11 @@ pub(super) fn apply_sent_history_decision(
             && !session.user_interrupt_flag.load(Ordering::Acquire)
     }));
     if !valid {
-        reject_guard(session, request_id, "Provider history confirmation is no longer current.".into());
+        reject_guard(
+            session,
+            request_id,
+            "Provider history confirmation is no longer current.".into(),
+        );
         return None;
     }
     if !consume_tool_guard(session, native_guard, root, request_id, decisions) {
@@ -2443,10 +2801,17 @@ async fn handle_cache_guard_tool_decisions(
 
     {
         let mut session = session_arc.lock().await;
-        if session.runtime.pause_reasons.iter().any(|reason| {
-            super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id)
-        }) {
-            reject_guard(&mut session, request_id, "Provider history confirmation is no longer current.".into());
+        if session
+            .runtime
+            .pause_reasons
+            .iter()
+            .any(|reason| super::cache_guard::is_sent_history_pause_id(&reason.tool_call_id))
+        {
+            reject_guard(
+                &mut session,
+                request_id,
+                "Provider history confirmation is no longer current.".into(),
+            );
             return;
         }
         if !consume_tool_guard(&mut session, native_guard, root, request_id, decisions) {
@@ -2492,10 +2857,7 @@ async fn handle_cache_guard_tool_decisions(
             start_generation(app.clone(), session_arc.clone()).await;
         }
     } else {
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
 }
 
@@ -2827,6 +3189,7 @@ async fn execute_regular_tool_calls(
             &thread.mode,
             Some(&thread.model),
             &catalog,
+            None,
         )
         .await;
 
@@ -2934,9 +3297,17 @@ async fn execute_regular_tool_calls(
         if let Some(id) = request_id.as_deref() {
             session_arc.lock().await.drain_pending_deliveries();
             let outcome = super::goal_verifier::verify_goal_before_completion_with_request(
-                app.clone(), session_arc.clone(), super::goal_completion::TRIGGER, Some(id),
-            ).await;
-            if !matches!(outcome, GoalCompletionGateOutcome::Passthrough | GoalCompletionGateOutcome::VerificationUnavailable) {
+                app.clone(),
+                session_arc.clone(),
+                super::goal_completion::TRIGGER,
+                Some(id),
+            )
+            .await;
+            if !matches!(
+                outcome,
+                GoalCompletionGateOutcome::Passthrough
+                    | GoalCompletionGateOutcome::VerificationUnavailable
+            ) {
                 maybe_save_trajectory_background(app.clone(), session_arc.clone());
                 return;
             }
@@ -2951,10 +3322,7 @@ async fn execute_regular_tool_calls(
                 }
                 GoalCompletionGateOutcome::Finalized => {}
                 GoalCompletionGateOutcome::Rearmed | GoalCompletionGateOutcome::Waiting => {
-                    maybe_save_trajectory_background(
-                        app.clone(),
-                        session_arc.clone(),
-                    );
+                    maybe_save_trajectory_background(app.clone(), session_arc.clone());
                     return;
                 }
                 GoalCompletionGateOutcome::BudgetExhausted(_) => {}
@@ -2964,25 +3332,16 @@ async fn execute_regular_tool_calls(
                     session.set_runtime_state(SessionState::Completed, None);
                 }
                 GoalCompletionGateOutcome::Aborted => {
-                    maybe_save_trajectory_background(
-                        app.clone(),
-                        session_arc.clone(),
-                    );
+                    maybe_save_trajectory_background(app.clone(), session_arc.clone());
                     return;
                 }
             }
         }
 
         if was_aborted || tool_initiated_stop {
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
         } else {
-            maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
 
         if was_aborted || tool_initiated_stop {
@@ -2998,10 +3357,7 @@ async fn execute_regular_tool_calls(
             session.set_runtime_state(SessionState::Idle, None);
             session.release_turn_only_state();
         }
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
         super::refusal_followup::schedule(app, session_arc);
     } else if had_tool_calls {
         if !aborted_before_start_generation(&session_arc).await {
@@ -3019,6 +3375,83 @@ async fn execute_regular_tool_calls(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn reserved_receiver_refuses_imported_goal_controls_without_changing_history() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let mut target = ChatSession::new("reserved-receiver".into());
+        target.project_goal_custody = Some(refact_work_core::store::goals::GoalWorkCustody {
+            key: refact_work_core::WorkKey::goal("origin:goal"),
+            origin_chat_id: "origin".into(),
+            controller_chat_id: Some(target.chat_id.clone()),
+            revision: refact_work_core::store::goals::GoalWorkRevision {
+                custody: 2,
+                state: 2,
+            },
+        });
+        let target = Arc::new(AMutex::new(target));
+        let mut events = target.lock().await.subscribe();
+        let mut goal = internal_roles::goal(
+            "agent",
+            1,
+            "competing goal",
+            None,
+            true,
+            GoalBudget::default(),
+        );
+        goal.message_id = "competing-goal".into();
+        let report = refact_core::active_context::make_reconstruction_report(
+            vec![goal.clone()],
+            Default::default(),
+        )
+        .unwrap();
+        for control in [
+            goal,
+            report,
+            internal_roles::plan("agent", 1, "legacy plan", None),
+        ] {
+            let request: CommandRequest = serde_json::from_value(json!({
+                "client_request_id": "restore", "type": "restore_messages", "messages": [
+                    {"role": "user", "content": "not partially restored"}, control.clone()
+                ]
+            }))
+            .unwrap();
+            let outcome =
+                command_handlers::handle_queue_command(app.clone(), target.clone(), request).await;
+            assert!(outcome == command_handlers::QueueCommandOutcome::Continue);
+            let ack: EventEnvelope =
+                serde_json::from_str(events.try_recv().unwrap().as_str()).unwrap();
+            assert!(
+                matches!(ack.event, ChatEvent::Ack { accepted: false, result: Some(result), .. }
+                if result["error"].as_str().is_some_and(|error| error.contains("durable goal")))
+            );
+            while events.try_recv().is_ok() {}
+            let mut target = target.lock().await;
+            let delivery = PendingDelivery::new(vec![control], PushMode::Append, "test", false);
+            assert!(target
+                .enqueue_delivery(delivery)
+                .unwrap_err()
+                .contains("durable goal"));
+            assert!(target.messages.is_empty());
+            assert!(target.goal.is_none());
+            assert!(target.pending_deliveries.is_empty());
+        }
+        let request: CommandRequest = serde_json::from_value(json!({
+            "client_request_id": "ordinary", "type": "restore_messages", "messages": [
+                {"role": "user", "content": "ordinary restored message"}
+            ]
+        }))
+        .unwrap();
+        let outcome = command_handlers::handle_queue_command(app, target.clone(), request).await;
+        assert!(outcome == command_handlers::QueueCommandOutcome::Finished);
+        let target = target.lock().await;
+        assert_eq!(
+            target.messages[0].content.content_text_only(),
+            "ordinary restored message"
+        );
+        assert!(target.project_goal_custody.is_some());
+    }
+
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn python_goal_snooze_ends_only_successful_goal_wake_turns() {
@@ -3810,7 +4243,11 @@ mod tests {
         let source = session.lock().await.work_project_root.clone().unwrap();
         let task_dir = source.join(".refact/tasks").join(&task_id);
         app.gcx.task_card_states.invalidate_execution(&task_dir);
-        assert!(app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&source), &task_id).is_none());
+        assert!(app
+            .gcx
+            .task_card_states
+            .execution_board(&app.gcx.config_dir, Some(&source), &task_id)
+            .is_none());
         let policy = RecoveryPolicy {
             total_timeout_ms: 60_000,
             ..Default::default()
@@ -3843,8 +4280,12 @@ mod tests {
             });
         }
         tokio::time::advance(Duration::from_millis(60_001)).await;
-        tokio::time::timeout(Duration::from_secs(10), start_generation(app.clone(), session.clone()))
-            .await.expect("expired recovery must settle without board I/O");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            start_generation(app.clone(), session.clone()),
+        )
+        .await
+        .expect("expired recovery must settle without board I/O");
         let session = session.lock().await;
         let record = session.runtime.recovery.as_ref().unwrap();
         assert_eq!(record.state, RecoveryState::Exhausted);
@@ -4627,6 +5068,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_goal_wake_cannot_start_a_replacement_goal() {
+        use super::super::goal_monitor::{
+            try_apply_goal_nudge, GoalNudgeConfig, GoalNudgeOutcome, GoalNudgeReason,
+            GoalNudgeTrigger,
+        };
+
+        for independent_wake in [false, true] {
+            let mut live = ChatSession::new("superseded-goal-wake".into());
+            live.install_goal("agent", "Original goal", true, GoalBudget::default());
+            assert_eq!(
+                try_apply_goal_nudge(
+                    &mut live,
+                    GoalNudgeTrigger::InlineTurnEnd,
+                    epoch_ms_now(),
+                    std::time::Instant::now(),
+                    GoalNudgeConfig::default(),
+                    None,
+                ),
+                GoalNudgeOutcome::Nudged(GoalNudgeReason::TurnEnd)
+            );
+            assert!(live.delivery_wake_sources.contains("goal"));
+            let replacement = internal_roles::goal(
+                "agent",
+                2,
+                "Replacement goal",
+                None,
+                true,
+                GoalBudget::default(),
+            );
+            let replacement_id = replacement.message_id.clone();
+            assert!(matches!(
+                live.enqueue_delivery(PendingDelivery::new(
+                    vec![replacement],
+                    PushMode::Append,
+                    "test.goal-replacement",
+                    false,
+                )),
+                Ok(DeliveryOutcome::Delivered)
+            ));
+            assert_eq!(live.goal.as_ref().unwrap().version, 2);
+            if independent_wake {
+                assert!(matches!(
+                    live.enqueue_delivery(PendingDelivery::new(
+                        vec![ChatMessage::new("user".into(), "Independent input".into())],
+                        PushMode::Append,
+                        "process.subscribe",
+                        true,
+                    )),
+                    Ok(DeliveryOutcome::Delivered)
+                ));
+            }
+
+            let live = Arc::new(AMutex::new(live));
+            let selected = select_next_command(&live).await.unwrap();
+            assert_eq!(selected.command.is_some(), independent_wake);
+            assert!(selected.goal_wake.is_none());
+            if let Some(command) = selected.command {
+                assert!(matches!(command.command, ChatCommand::Regenerate {}));
+            }
+            let live = live.lock().await;
+            assert!(live
+                .messages
+                .iter()
+                .any(|message| message.message_id == replacement_id));
+            assert_eq!(live.commands_taken, usize::from(independent_wake));
+            assert!(live.delivery_wake_sources.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_goal_wake_rejects_an_edited_base_with_the_same_id() {
+        use super::super::goal_monitor::{
+            try_apply_goal_nudge, GoalNudgeConfig, GoalNudgeOutcome, GoalNudgeReason,
+            GoalNudgeTrigger,
+        };
+
+        let mut live = ChatSession::new("edited-goal-wake".into());
+        live.install_goal("agent", "Original goal", true, GoalBudget::default());
+        assert_eq!(
+            try_apply_goal_nudge(
+                &mut live,
+                GoalNudgeTrigger::InlineTurnEnd,
+                epoch_ms_now(),
+                std::time::Instant::now(),
+                GoalNudgeConfig::default(),
+                None,
+            ),
+            GoalNudgeOutcome::Nudged(GoalNudgeReason::TurnEnd)
+        );
+        assert!(live.delivery_wake_sources.contains("goal"));
+        let mut edited = live.messages[0].clone();
+        let id = edited.message_id.clone();
+        edited.content = ChatContent::SimpleText("Replacement objective".into());
+        assert_eq!(live.update_message(&id, edited), Some(0));
+        let goal = live.goal.as_ref().unwrap();
+        assert_eq!(goal.version, 1);
+        assert!(goal.active);
+        assert_eq!(goal.content, "Replacement objective");
+
+        let live = Arc::new(AMutex::new(live));
+        let selected = select_next_command(&live).await.unwrap();
+        assert!(selected.command.is_none());
+        assert!(live.lock().await.delivery_wake_sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_goal_wake_keeps_its_origin_across_a_delivery_boundary() {
+        use super::super::goal_wait::settle_goal_wait_in_session;
+
+        for replace_goal in [false, true] {
+            let mut live = ChatSession::new("deferred-goal-wake".into());
+            live.install_goal("agent", "Original goal", true, GoalBudget::default());
+            let now = epoch_ms_now();
+            assert!(live.goal_begin_wait(
+                GoalWait::new(
+                    GoalWaitSubject::Deadline {
+                        until_ms: now
+                    },
+                    None
+                ),
+                now,
+            ));
+            live.start_stream().unwrap();
+            if replace_goal {
+                // Even the same goal version can appear in a replacement history.
+                let replacement = internal_roles::goal(
+                    "agent",
+                    1,
+                    "Replacement goal",
+                    None,
+                    true,
+                    GoalBudget::default(),
+                );
+                assert_eq!(
+                    live.enqueue_delivery(PendingDelivery::new(
+                        vec![replacement],
+                        PushMode::Append,
+                        "test.goal-replacement",
+                        false,
+                    ))
+                    .unwrap(),
+                    DeliveryOutcome::Queued
+                );
+            }
+            assert!(
+                settle_goal_wait_in_session(&mut live, None, GoalWaitResume::Expired, now)
+                    .is_some()
+            );
+            assert_eq!(live.pending_deliveries.len(), 1 + usize::from(replace_goal));
+            assert!(live.delivery_wake_sources.is_empty());
+            live.finish_stream(Some("stop".into()));
+            let (delivered, wake) = live.drain_pending_deliveries();
+            assert_eq!(delivered.len(), 1 + usize::from(replace_goal));
+            assert_eq!(wake, !replace_goal);
+            if replace_goal {
+                assert_eq!(live.goal.as_ref().unwrap().content, "Replacement goal");
+            }
+            let live = Arc::new(AMutex::new(live));
+            let selected = select_next_command(&live).await.unwrap();
+            assert_eq!(selected.command.is_some(), !replace_goal);
+            assert_eq!(selected.goal_wake.is_some(), !replace_goal);
+        }
+    }
+
+    #[tokio::test]
     async fn guarded_retry_rejects_if_priority_command_overtakes_it() {
         let mut live = ChatSession::new("retry-overtaken".into());
         live.add_message(ChatMessage::new("user".into(), "original".into()));
@@ -4642,10 +5248,17 @@ mod tests {
         urgent.priority = true;
         let mut events = live.subscribe();
         assert_eq!(live.enqueue_command(retry), EnqueueCommandOutcome::Accepted);
-        assert_eq!(live.enqueue_command(urgent), EnqueueCommandOutcome::Accepted);
+        assert_eq!(
+            live.enqueue_command(urgent),
+            EnqueueCommandOutcome::Accepted
+        );
 
         let session = Arc::new(AMutex::new(live));
-        let selected = select_next_command(&session).await.unwrap().command.unwrap();
+        let selected = select_next_command(&session)
+            .await
+            .unwrap()
+            .command
+            .unwrap();
         assert_eq!(selected.client_request_id, "urgent");
         let live = session.lock().await;
         assert!(live.command_queue.is_empty());
@@ -4989,6 +5602,7 @@ mod tests {
             priority: false,
             command: ChatCommand::GoalControl {
                 action: "resume".into(),
+                work: None,
             },
         });
         let session_arc = Arc::new(AMutex::new(session));
@@ -6169,7 +6783,10 @@ mod tests {
             3,
             "queued Send did not reach the provider: {second}; Send acknowledgements: {send_acks:?}"
         );
-        assert!(second["messages"].as_array().unwrap().starts_with(initial["messages"].as_array().unwrap()));
+        assert!(second["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(initial["messages"].as_array().unwrap()));
         assert!(users[0]["content"].to_string().contains("first"));
         assert!(users[1]["content"].to_string().contains("retained context"));
         assert!(users[2]["content"].to_string().contains("second"));
@@ -6766,7 +7383,12 @@ mod tests {
                 .iter()
                 .filter(|message| message.role == "user")
                 .collect::<Vec<_>>();
-            assert_eq!(messages.len(), 2, "Send events: {:?}", drain_events(&mut events));
+            assert_eq!(
+                messages.len(),
+                2,
+                "Send events: {:?}",
+                drain_events(&mut events)
+            );
             assert_eq!(
                 messages[0].extra.get(CLIENT_MESSAGE_ID_EXTRA_KEY),
                 Some(&json!("optimistic-1"))
@@ -7604,7 +8226,8 @@ mod tests {
         let mut rx = session.subscribe();
 
         let result =
-            handle_update_goal_command(&mut session, Some("Add tests".to_string()), None).unwrap();
+            handle_update_goal_command(&mut session, Some("Add tests".to_string()), None, None)
+                .unwrap();
 
         assert_eq!(result, json!({"seq": 1, "truncated": false}));
         assert_eq!(crate::chat::goal_role::goal_delta_events(&session).len(), 1);
@@ -7619,6 +8242,51 @@ mod tests {
                 goal_status: Some(GoalStatus::Active),
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn progress_updates_keep_the_last_result_and_do_not_resume_a_stopped_goal() {
+        let mut session = ChatSession::new("progress-chat".into());
+        handle_set_goal_command(&mut session, "Base".into(), None, None, None).unwrap();
+        handle_goal_control_command(&mut session, "stop".into()).unwrap();
+        let revision = session.goal.as_ref().unwrap().revision;
+        let mut events = session.subscribe();
+
+        let update = serde_json::from_value(json!({
+            "position": {"stage": {"label": "Migrating callers"}}, "result": "Updated API"
+        }))
+        .unwrap();
+        handle_update_goal_command(&mut session, None, None, Some(update)).unwrap();
+        let last = session
+            .goal
+            .as_ref()
+            .unwrap()
+            .work_progress
+            .as_ref()
+            .unwrap()
+            .last_meaningful_progress
+            .clone()
+            .unwrap();
+        let update = serde_json::from_value(json!({
+            "position": {"activity": "Checking integrated behavior"}
+        }))
+        .unwrap();
+        handle_update_goal_command(&mut session, None, None, Some(update)).unwrap();
+
+        let goal = session.goal.as_ref().unwrap();
+        assert_eq!(goal.status, GoalStatus::Stopped);
+        assert_eq!(goal.revision, revision);
+        assert_eq!(goal.content, "Base");
+        let progress = goal.work_progress.clone().unwrap();
+        assert!(progress.position.stage.is_none());
+        assert_eq!(progress.last_meaningful_progress.as_ref(), Some(&last));
+        assert_eq!(last.chat_id, "progress-chat");
+        assert!(session.delivery_wake_sources.is_empty());
+        assert!(drain_events(&mut events).into_iter().any(|event| matches!(
+            event,
+            ChatEvent::RuntimeUpdated { goal_projection: Some(observed), .. }
+                if observed.goal.as_ref().and_then(|goal| goal.work_progress.as_ref()) == Some(&progress)
         )));
     }
 

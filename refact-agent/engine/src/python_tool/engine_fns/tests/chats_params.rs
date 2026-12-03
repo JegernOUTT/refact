@@ -276,12 +276,13 @@ async fn structural_and_internal_settings_are_type_errors() {
 }
 
 #[tokio::test]
-async fn set_params_refuses_busy_targets_and_targets_it_does_not_own() {
+async fn set_params_applies_to_busy_targets_after_their_current_turn() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
     type Setup = fn(&mut ChatSession);
     let cases: Vec<(&str, Setup)> = vec![
         ("zone-pp-gen", |s| {
+            super::chats_risky::hold_queue(s);
             s.runtime.state = refact_chat_api::SessionState::Generating
         }),
         ("zone-pp-queue", |s| {
@@ -291,7 +292,56 @@ async fn set_params_refuses_busy_targets_and_targets_it_does_not_own() {
                     .unwrap(),
             );
         }),
-        ("zone-pp-taken", |s| s.commands_taken = 1),
+        ("zone-pp-taken", |s| {
+            super::chats_risky::hold_queue(s);
+            s.commands_taken = 1
+        }),
+    ];
+    for (id, setup) in cases {
+        let target = other(&app, id, setup).await;
+        let queued_before = target.lock().await.command_queue.len();
+        let (_, out) = super::chats_risky::approve(
+            &app,
+            &format!("await engine('chats.set_params', chat_id='{id}', temperature=0.4)"),
+        )
+        .await;
+        assert_eq!(out["ok"], true, "{id}: {out}");
+        assert_eq!(out["data"]["takes_effect"], "after_current_turn", "{id}: {out}");
+        let s = target.lock().await;
+        assert_eq!(s.command_queue.len(), queued_before + 1, "{id}");
+        assert_eq!(
+            serde_json::to_value(&s.command_queue.back().unwrap().command).unwrap()["type"],
+            "set_params",
+            "{id}"
+        );
+        assert!(
+            !s.thread
+                .temperature
+                .is_some_and(|value| (f64::from(value) - 0.4).abs() < 1e-6),
+            "{id}: a busy chat changes only after its turn"
+        );
+    }
+    let idle = other(&app, "zone-pp-idle", |_| {}).await;
+    let (_, out) = super::chats_risky::approve(
+        &app,
+        "await engine('chats.set_params', chat_id='zone-pp-idle', temperature=0.4)",
+    )
+    .await;
+    assert_eq!(out["data"]["takes_effect"], "now", "{out}");
+    super::chats_risky::until(&idle, |s| {
+        s.thread
+            .temperature
+            .is_some_and(|value| (f64::from(value) - 0.4).abs() < 1e-6)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn set_params_refuses_targets_it_does_not_own() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    type Setup = fn(&mut ChatSession);
+    let cases: Vec<(&str, Setup)> = vec![
         ("zone-pp-runner", |s| {
             s.runner_lease = Some((
                 "lease".into(),

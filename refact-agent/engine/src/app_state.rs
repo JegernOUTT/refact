@@ -197,10 +197,7 @@ impl EngineChatSessionFacade {
             let should_save = session.trajectory_dirty;
             drop(session);
             if should_save {
-                chat::trajectories::maybe_save_trajectory_background(
-                    app,
-                    session_arc,
-                );
+                chat::trajectories::maybe_save_trajectory_background(app, session_arc);
             }
             return Ok(());
         }
@@ -488,7 +485,9 @@ impl ChatSessionFacade for EngineChatSessionFacade {
 
     async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
         let session = self.gcx.chat_sessions.read().await.get(chat_id).cloned();
-        let Some(session) = session else { return Ok(()); };
+        let Some(session) = session else {
+            return Ok(());
+        };
         let state_changed = session.lock().await.state_changed.clone();
         loop {
             let changed = state_changed.notified();
@@ -496,8 +495,13 @@ impl ChatSessionFacade for EngineChatSessionFacade {
             changed.as_mut().enable();
             {
                 let state = session.lock().await;
-                if state.closed || !matches!(state.runtime.state,
-                    refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools) {
+                if state.closed
+                    || !matches!(
+                        state.runtime.state,
+                        refact_runtime_api::SessionState::Generating
+                            | refact_runtime_api::SessionState::ExecutingTools
+                    )
+                {
                     return Ok(());
                 }
             }
@@ -525,7 +529,10 @@ impl ChatSessionFacade for EngineChatSessionFacade {
             if !crate::tasks::storage::bound_task_matches(task_id.as_deref())? {
                 return Err("Accepted task session lost its task binding".into());
             }
-            trajectories::maybe_save_trajectory_background(AppState::from_gcx(self.gcx.clone()).await, session_arc);
+            trajectories::maybe_save_trajectory_background(
+                AppState::from_gcx(self.gcx.clone()).await,
+                session_arc,
+            );
             return Ok(());
         }
         if let Some(session_arc) = session_arc {
@@ -602,6 +609,37 @@ pub struct AppToolRegistry {
 }
 
 type MutableTool = Box<dyn crate::tools::tools_description::Tool + Send>;
+
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_NATIVE_TOOL: (Arc<Notify>, Arc<Notify>);
+}
+
+const GOAL_TOOL_DISPATCH_REFUSED: &str = "Goal attempt no longer has authority to execute tools";
+
+pub(crate) async fn with_goal_tool_session<T>(
+    context: &Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+    apply: impl FnOnce(&mut crate::chat::types::ChatSession) -> T,
+) -> Result<Option<T>, String> {
+    let (pin, app, chat_id) = {
+        let context = context.lock().await;
+        let Some(pin) = context.goal_execution.clone() else {
+            return Ok(None);
+        };
+        (pin, context.app.clone(), context.chat_id.clone())
+    };
+    pin.with_live(&app, |live| (live.chat_id == chat_id).then(|| apply(live)))
+        .await
+        .flatten()
+        .map(Some)
+        .ok_or_else(|| GOAL_TOOL_DISPATCH_REFUSED.into())
+}
+
+async fn check_goal_tool_admission(
+    context: &Arc<AMutex<crate::at_commands::at_commands::AtCommandsContext>>,
+) -> Result<(), String> {
+    with_goal_tool_session(context, |_| ()).await.map(|_| ())
+}
 
 struct AppTurnToolPool {
     tools: AMutex<HashMap<String, VecDeque<MutableTool>>>,
@@ -1569,6 +1607,18 @@ impl ToolRegistry for AppToolRegistry {
         let tool_call_id = tool_call_id.to_string();
         lookup_span.finish_tool(PerfOutcome::Success, 1, 1, None);
         let runtime_span = perf_diagnostics::span(PerfComponent::ToolRuntime, None, None);
+        #[cfg(test)]
+        if let Ok((entered, release)) = BEFORE_NATIVE_TOOL.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if let Err(error) = check_goal_tool_admission(&ccx).await {
+            runtime_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
+            if let Some(pool) = pool.as_ref() {
+                Self::app_turn_tool_pool(pool)?.return_tool(tool).await;
+            }
+            return Err(error);
+        }
         let result = tool.tool_execute(ccx, &tool_call_id, &coerced_args).await;
         let result = match result {
             Ok(result) => {
@@ -1675,6 +1725,16 @@ impl ToolRegistry for AppToolRegistry {
         }
         lookup_span.finish_tool(PerfOutcome::Success, 1, 1, None);
         let runtime_span = perf_diagnostics::span(PerfComponent::ToolRuntime, None, None);
+        #[cfg(test)]
+        if let Ok((entered, release)) = BEFORE_NATIVE_TOOL.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if let Err(error) = check_goal_tool_admission(&ccx).await {
+            runtime_span.finish_tool(PerfOutcome::Failure, 1, 1, None);
+            Self::app_turn_tool_pool(pool)?.return_tool(tool).await;
+            return Err(error);
+        }
         let result = tool
             .tool_execute(ccx, &tool_call_id.to_string(), &coerced_args)
             .await;
@@ -2104,6 +2164,7 @@ mod tests {
     struct FixtureTool {
         _build_number: usize,
         name: String,
+        invocations: Option<Arc<AtomicUsize>>,
     }
 
     #[async_trait]
@@ -2114,6 +2175,9 @@ mod tests {
             _tool_call_id: &String,
             _args: &HashMap<String, serde_json::Value>,
         ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            if let Some(invocations) = &self.invocations {
+                invocations.fetch_add(1, Ordering::Relaxed);
+            }
             Ok((false, Vec::new()))
         }
 
@@ -2135,6 +2199,137 @@ mod tests {
         }
     }
 
+    #[serial(runtime_settings)]
+    #[tokio::test]
+    async fn durable_goal_stop_refuses_native_dispatch_after_lookup() {
+        use crate::at_commands::at_commands::AtCommandsContext;
+        use crate::chat::goal_execution::GoalExecution;
+        use crate::chat::types::ChatSession;
+        use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+        use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+        use refact_work_core::store::{CoordinationStore, records::now_ms};
+        use serde_json::json;
+
+        for explicit_pool in [false, true] {
+            let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("work.sqlite");
+            let settings = CoordinationSettings::default();
+            let store = Arc::new(CoordinationStore::open(&path, &settings).await.unwrap());
+            let peer = CoordinationStore::open(&path, &settings).await.unwrap();
+            let project = ProjectKey::new("native-tool-fixture");
+            let access = store.authorize(project.clone());
+            let peer_access = peer.authorize(project);
+            let chat_id = "native-tool-controller";
+            let key = WorkKey::goal("native-tool-goal");
+            let goal = store
+                .import_goal_work(&access, &key, chat_id, json!({"status":"active"}))
+                .await
+                .unwrap();
+            let leases =
+                Arc::new(LeaseManager::new(store, access, "fixture-engine", &settings).unwrap());
+            let (mut intent, authority) =
+                LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, chat_id)
+                    .await
+                    .unwrap();
+            intent.dispatched(now_ms()).await.unwrap();
+            intent.acknowledged(now_ms()).await.unwrap();
+
+            let owner = Arc::new(AMutex::new(ChatSession::new(chat_id.into())));
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat_id.into(), owner.clone());
+            let pin = {
+                let live = owner.lock().await;
+                Arc::new(GoalExecution::capture(authority, &owner, &live).unwrap())
+            };
+            let invocations = Arc::new(AtomicUsize::new(0));
+            let counter = invocations.clone();
+            let registry = AppToolRegistry::with_fixture_tool_factory(
+                app.gcx.clone(),
+                Arc::new(move || {
+                    vec![Box::new(FixtureTool {
+                        _build_number: 0,
+                        name: "fixture".into(),
+                        invocations: Some(counter.clone()),
+                    })]
+                }),
+            );
+            let model = "provider/model";
+            let catalog = registry
+                .snapshot_for_mode_for_test("agent", Some(model))
+                .await;
+            let pool = if explicit_pool {
+                Some(
+                    registry
+                        .build_turn_tool_pool(app.gcx.clone(), "agent", Some(model), &catalog)
+                        .await,
+                )
+            } else {
+                None
+            };
+
+            for (tagged, stop, expected_calls) in
+                [(true, false, 1), (true, true, 1), (false, false, 2)]
+            {
+                let mut context = AtCommandsContext::new_from_app(
+                    app.clone(),
+                    8192,
+                    1,
+                    false,
+                    vec![],
+                    chat_id.into(),
+                    None,
+                    model.into(),
+                    None,
+                    None,
+                )
+                .await;
+                context.goal_execution = tagged.then(|| pin.clone());
+                let context = Arc::new(AMutex::new(context));
+                let entered = Arc::new(Notify::new());
+                let release = Arc::new(Notify::new());
+                let invoke = BEFORE_NATIVE_TOOL.scope((entered.clone(), release.clone()), async {
+                    registry
+                        .execute_tool_with_catalog_and_pool(
+                            &context,
+                            &catalog,
+                            pool.as_ref(),
+                            "agent",
+                            Some(model),
+                            "call",
+                            "fixture",
+                            Default::default(),
+                        )
+                        .await
+                });
+                tokio::pin!(invoke);
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::select! {
+                        result = &mut invoke => panic!("tool finished before admission gate: {:?}", result.err()),
+                        _ = entered.notified() => {}
+                    }
+                    if stop {
+                        peer.stop_goal_work_guarded(
+                            &peer_access, &key, goal.revision, chat_id, json!({"status":"stopped"}), (),
+                        ).await.unwrap();
+                    }
+                    release.notify_one();
+                    let result = invoke.await;
+                    if stop {
+                        assert_eq!(result.err().as_deref(), Some("Goal attempt no longer has authority to execute tools"));
+                    } else {
+                        assert!(result.unwrap().is_some());
+                    }
+                    assert_eq!(invocations.load(Ordering::Relaxed), expected_calls);
+                }).await.unwrap();
+            }
+            intent.terminal(now_ms()).await.unwrap();
+        }
+    }
+
     fn fixture_registry(gcx: SharedGlobalContext, builds: Arc<AtomicUsize>) -> AppToolRegistry {
         fixture_registry_with_names(gcx, builds, vec!["fixture".to_string()])
     }
@@ -2153,6 +2348,7 @@ mod tests {
                     .map(|name| {
                         Box::new(FixtureTool {
                             _build_number: build_number,
+                            invocations: None,
                             name: name.clone(),
                         })
                             as Box<dyn crate::tools::tools_description::Tool + Send>

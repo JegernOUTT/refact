@@ -433,9 +433,11 @@ mod tests {
             Some("original-root")
         );
         std::fs::write(worktree.root.join("landed"), "continuation change\n").unwrap();
-        execute(&context, "worktree_merge", merge_args())
+        let landed = execute(&context, "worktree_merge", merge_args())
             .await
             .expect("ordinary continuation must not need the original owner's registry reference");
+        let landed = landed.messages[0].content.content_text_only();
+        assert!(landed.contains("Landed, not verified"), "an advisory landing says so: {landed}");
         assert!(!worktree.root.exists());
         assert_eq!(
             std::fs::read_to_string(service.source_workspace_root().join("landed")).unwrap(),
@@ -512,6 +514,117 @@ mod tests {
         assert_eq!(
             context.lock().await.execution_scope_worktree().as_ref(),
             Some(&before)
+        );
+    }
+
+    #[test]
+    fn required_checks_accept_one_command_or_a_list() {
+        let parse = |value: Value| {
+            required_checks_arg(&HashMap::from([("required_checks".to_string(), value)]))
+        };
+        assert_eq!(parse(Value::Null).unwrap(), Vec::<String>::new());
+        assert_eq!(parse(serde_json::json!("cargo check")).unwrap(), vec!["cargo check"]);
+        assert_eq!(
+            parse(serde_json::json!([" cargo test ", ""])).unwrap(),
+            vec!["cargo test"],
+            "blank entries are dropped and commands trimmed"
+        );
+        assert!(parse(serde_json::json!([1])).is_err());
+        assert!(parse(serde_json::json!({"cmd": "x"})).is_err());
+        assert!(parse(serde_json::json!(vec!["ls"; MAX_REQUIRED_CHECKS + 1])).is_err());
+    }
+
+    /// Release gate 2 through the merge tool itself: a later candidate is checked against the
+    /// target the first one moved, refused with the failing check, and the target keeps only
+    /// the first landing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn merge_tool_lands_a_protected_candidate_only_when_the_integrated_tree_passes() {
+        let (_temp, context, _session, service) = fixture().await;
+        let source = service.source_workspace_root().to_path_buf();
+        let mut candidates = Vec::new();
+        for (owner, file) in [("race-a", "001_a.sql"), ("race-b", "001_b.sql")] {
+            let meta = service.create_chat_worktree(owner).await.unwrap().worktree.meta;
+            std::fs::create_dir_all(meta.root.join("migrations")).unwrap();
+            std::fs::write(meta.root.join("migrations").join(file), "migration\n").unwrap();
+            candidates.push(meta);
+        }
+        let args = |id: &str| {
+            let mut args = merge_args();
+            args["worktree_id"] = Value::String(id.to_string());
+            args["delete_after_merge"] = Value::Bool(false);
+            args["required_checks"] =
+                serde_json::json!(["test ! -e migrations/001_a.sql -o ! -e migrations/001_b.sql"]);
+            args
+        };
+        let first = execute(&context, "worktree_merge", args(&candidates[0].id))
+            .await
+            .expect("the first candidate passes on the integrated tree");
+        let landed = first.messages[0].content.content_text_only();
+        assert!(landed.contains("Required checks passed on the integrated tree"), "{landed}");
+        assert!(source.join("migrations/001_a.sql").exists());
+        let target_head = crate::worktrees::git::run_git(&source, &["rev-parse", "main"]).unwrap();
+        let refusal = execute(&context, "worktree_merge", args(&candidates[1].id))
+            .await
+            .err()
+            .expect("the second candidate fails on the moved target");
+        assert!(refusal.contains("nothing was merged"), "{refusal}");
+        assert!(refusal.contains("test ! -e migrations/001_a.sql"), "{refusal}");
+        assert!(!source.join("migrations/001_b.sql").exists(), "the refused candidate did not land");
+        assert_eq!(
+            crate::worktrees::git::run_git(&source, &["rev-parse", "main"]).unwrap(),
+            target_head,
+            "the refusal left the target untouched"
+        );
+    }
+
+    /// Release gate 2 without the callers' help: the target's own policy decides which racing
+    /// candidate lands, and a candidate cannot weaken the policy it is checked against.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_protected_target_checks_candidates_that_name_no_checks() {
+        use crate::coordination::merge_gate::LANDING_POLICY_PATH;
+        let (_temp, context, _session, service) = fixture().await;
+        let source = service.source_workspace_root().to_path_buf();
+        let git = |args: &[&str]| crate::worktrees::git::run_git(&source, args).unwrap();
+        let rule = "test ! -e migrations/001_a.sql -o ! -e migrations/001_b.sql";
+        std::fs::create_dir_all(source.join(".refact")).unwrap();
+        std::fs::write(
+            source.join(LANDING_POLICY_PATH),
+            format!("protected_targets:\n  main:\n    required_checks:\n      - {rule}\n"),
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "protect main"]);
+        let mut candidates = Vec::new();
+        for (owner, file) in [("policy-a", "001_a.sql"), ("policy-b", "001_b.sql")] {
+            let meta = service.create_chat_worktree(owner).await.unwrap().worktree.meta;
+            std::fs::create_dir_all(meta.root.join("migrations")).unwrap();
+            std::fs::write(meta.root.join("migrations").join(file), "migration\n").unwrap();
+            candidates.push(meta);
+        }
+        std::fs::write(candidates[1].root.join(LANDING_POLICY_PATH), "protected_targets: {}\n").unwrap();
+        let args = |id: &str| {
+            let mut args = merge_args();
+            args["worktree_id"] = Value::String(id.to_string());
+            args["delete_after_merge"] = Value::Bool(false);
+            args
+        };
+        let first = execute(&context, "worktree_merge", args(&candidates[0].id))
+            .await
+            .expect("the first candidate passes the target's own check");
+        let landed = first.messages[0].content.content_text_only();
+        assert!(landed.contains("Required checks passed on the integrated tree"), "{landed}");
+        assert!(landed.contains(rule), "{landed}");
+        let target_head = git(&["rev-parse", "main"]);
+        let refusal = execute(&context, "worktree_merge", args(&candidates[1].id))
+            .await
+            .err()
+            .expect("the second candidate fails the target's check on the moved target");
+        assert!(refusal.contains(rule), "{refusal}");
+        assert!(!source.join("migrations/001_b.sql").exists(), "the refused candidate did not land");
+        assert_eq!(git(&["rev-parse", "main"]), target_head, "the refusal left the target untouched");
+        assert!(
+            std::fs::read_to_string(source.join(LANDING_POLICY_PATH)).unwrap().contains(rule),
+            "the candidate could not drop the protection it was checked against"
         );
     }
 
@@ -597,6 +710,7 @@ mod tests {
                 commit_message: Some("fixture cleanup".into()),
                 ..Default::default()
             },
+            None,
             transition,
             app.clone(),
         )
@@ -657,6 +771,114 @@ fn bool_arg(args: &HashMap<String, Value>, name: &str, default: bool) -> Result<
         Some(value) => refact_tool_api::coerce_bool(value)
             .ok_or_else(|| format!("'{}' must be a boolean", name)),
     }
+}
+
+const MAX_REQUIRED_CHECKS: usize = 10;
+
+/// A landing and the integrated check that passed before it, if one ran.
+type Landing = (
+    MergeWorktreeResponse,
+    Option<crate::coordination::merge_gate::MergeVerification>,
+);
+
+/// Records a landing the engine itself performed on the merging chat's goal, as an observed fact
+/// unlike one an agent reports. Required checks ran on exactly the tree that landed, so they are
+/// recorded as verification on the target at that commit. Returns a warning when the goal could
+/// not keep the facts.
+async fn record_observed_landing(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    response: &MergeWorktreeResponse,
+    required_checks: &[String],
+) -> Option<String> {
+    if !response.merged {
+        return None;
+    }
+    let session = app.chat.sessions.read().await.get(chat_id).cloned()?;
+    {
+        let mut session = session.lock().await;
+        session.goal.as_ref()?;
+        let at_ms = crate::agents::approval::now_ms();
+        session.goal_push_event(refact_chat_api::GoalEvent {
+            at_ms,
+            kind: "work_landed".into(),
+            text: serde_json::json!({
+                "kind": "landed",
+                "candidate": response.source_branch,
+                "target": response.target_branch,
+                "merge_commit": response.merge_commit,
+                "provenance": "observed",
+            })
+            .to_string(),
+        });
+        if !required_checks.is_empty() {
+            session.goal_push_event(refact_chat_api::GoalEvent {
+                at_ms,
+                kind: "work_verified_on_target".into(),
+                text: serde_json::json!({
+                    "kind": "verified_on_target",
+                    "target": response.target_branch,
+                    "result": "passed",
+                    "checks": required_checks,
+                    "merge_commit": response.merge_commit,
+                    "provenance": "observed",
+                })
+                .to_string(),
+            });
+        }
+    }
+    crate::tasks::goal::commit_session_task_goal(app.gcx.clone(), &session)
+        .await
+        .err()
+        .map(|error| format!("The landing was not recorded on the goal: {error}"))
+}
+
+/// `required_checks` accepts one command or a list of commands. An empty list means none.
+fn required_checks_arg(args: &HashMap<String, Value>) -> Result<Vec<String>, String> {
+    let commands = match args.get("required_checks") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(command)) => vec![command.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or("'required_checks' must contain command strings")
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("'required_checks' must be a command or a list of commands".into()),
+    };
+    let commands: Vec<String> = commands
+        .into_iter()
+        .map(|command| command.trim().to_string())
+        .filter(|command| !command.is_empty())
+        .collect();
+    if commands.len() > MAX_REQUIRED_CHECKS {
+        return Err(format!(
+            "'required_checks' accepts at most {MAX_REQUIRED_CHECKS} commands"
+        ));
+    }
+    Ok(commands)
+}
+
+/// What a landing proved about the integrated tree: the checks that passed on it, or that it
+/// landed, not verified, when nothing checked it.
+fn landing_note(commands: &[String]) -> String {
+    if commands.is_empty() {
+        return "\n\nLanded, not verified: no check ran on the integrated tree (the target names no required checks and none were given).".into();
+    }
+    required_checks_summary(commands)
+}
+
+fn required_checks_summary(commands: &[String]) -> String {
+    let listed = commands
+        .iter()
+        .map(|command| format!("`{command}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "\n\nRequired checks passed on the integrated tree (current target plus this candidate) before anything was applied: {listed}."
+    )
 }
 
 fn string_arg(args: &HashMap<String, Value>, name: &str) -> Result<Option<String>, String> {
@@ -828,6 +1050,23 @@ async fn service_from_gcx(
 
 pub struct ToolWorktreeMerge;
 
+fn merge_input_schema(mut schema: Value) -> Value {
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "required_checks".to_string(),
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Commands that must pass on the integrated tree (the current target plus this candidate, including auto-committed changes) before anything is applied. Checked under the target's merge lease, so a candidate racing an earlier landing is checked against the moved target; a failure refuses the merge and leaves the target untouched. Each command follows the verify_command rules. A target protected by `.refact/landing.yaml` (protected_targets.<branch>.required_checks, read from the target's own commit) always runs its own checks first, whatever is passed here.",
+            }),
+        );
+    }
+    schema
+}
+
 fn check_self_merge_caller(
     context: &AtCommandsContext,
     session: &ChatSession,
@@ -937,9 +1176,10 @@ fn start_self_merge(
     service: WorktreeService,
     worktree_id: String,
     request: MergeWorktreeRequest,
+    required: Option<crate::coordination::merge_gate::IntegratedCheck>,
     transition: crate::chat::worktree_lifecycle::AttachmentTransitionGuard,
     app: crate::app_state::AppState,
-) -> Result<tokio::sync::oneshot::Receiver<Result<MergeWorktreeResponse, String>>, String> {
+) -> Result<tokio::sync::oneshot::Receiver<Result<Landing, String>>, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.agent_executions.clone().spawn_owned(
         format!("self-merge:{}", uuid::Uuid::new_v4()),
@@ -959,18 +1199,16 @@ fn start_self_merge(
                             .ok_or("Merge target branch is required")?,
                     );
                 }
-                let (response, _, _) =
-                    crate::tools::tool_task_merge_agent::merge_under_available_lease(
-                        &app,
-                        &service,
-                        &worktree_id,
-                        request,
-                        None,
-                        |_, _| async { Err("No post-merge check requested".into()) },
-                    )
-                    .await?;
-                finish_self_merge(&ccx, &session, &before, &response).await?;
-                Ok(response)
+                let landing = crate::tools::tool_task_merge_agent::land_under_available_lease(
+                    &app,
+                    &service,
+                    &worktree_id,
+                    request,
+                    required,
+                )
+                .await?;
+                finish_self_merge(&ccx, &session, &before, &landing.0).await?;
+                Ok(landing)
             }
             .await;
             if let Err(error) = &result {
@@ -1001,7 +1239,7 @@ impl Tool for ToolWorktreeMerge {
             experimental: false,
             allow_parallel: false,
             description: "Merge any registered worktree in the current project back into its target branch. Use shell Git in the source worktree to merge target changes and resolve conflicts when needed, then reverify before retrying. Generates a commit message unless supplied. By default uses squash and deletes the worktree/branch after successful merge or no-op cleanup.".to_string(),
-            input_schema: json_schema_from_params(
+            input_schema: merge_input_schema(json_schema_from_params(
                 &[
                     ("worktree_id", "string", "Registered worktree id to merge. Defaults to the active chat worktree when omitted."),
                     ("source_workspace_root", "string", "Source workspace root for repositories with multiple workspace folders."),
@@ -1013,7 +1251,7 @@ impl Tool for ToolWorktreeMerge {
                     ("acknowledge_dirty_baseline", "boolean", "Merge even though the target checkout has uncommitted changes; they are stashed and restored around the merge. Defaults to false, which refuses the merge and reports the dirty files."),
                 ],
                 &[],
-            ),
+            )),
             output_schema: None,
             annotations: Some(serde_json::json!({
                 "destructiveHint": true,
@@ -1049,10 +1287,18 @@ impl Tool for ToolWorktreeMerge {
         let include_uncommitted = bool_arg(args, "include_uncommitted", true)?;
         let acknowledge_dirty_baseline = bool_arg(args, "acknowledge_dirty_baseline", false)?;
         let target_branch = string_arg(args, "target_branch")?;
+        let required_checks = required_checks_arg(args)?;
 
         let parent_chat_id = ccx.lock().await.chat_id.clone();
         let app = ccx.lock().await.app.clone();
         let service = service_from_gcx(&app, source_workspace_root).await?;
+        let required = (!required_checks.is_empty()).then(|| {
+            crate::coordination::merge_gate::required_commands_check(
+                gcx.clone(),
+                parent_chat_id.clone(),
+                required_checks.clone(),
+            )
+        });
         let self_session = if delete_after_merge
             && active_worktree
                 .as_ref()
@@ -1151,23 +1397,34 @@ impl Tool for ToolWorktreeMerge {
                 generate_commit_message: false,
                 acknowledge_dirty_baseline,
             };
-            let response = start_self_merge(
+            let (response, integrated) = start_self_merge(
                 ccx.clone(),
                 session,
                 before,
                 service,
                 worktree_id,
                 request,
+                required,
                 transition,
                 app.clone(),
             )?
             .await
             .map_err(|error| format!("Self merge completion task failed: {error}"))??;
+            let checks = integrated.map(|check| check.checks).unwrap_or_default();
+            let mut message = merge_response_message(&response);
+            if response.merged {
+                message.push_str(&landing_note(&checks));
+            }
+            if let Some(warning) =
+                record_observed_landing(&app, &parent_chat_id, &response, &checks).await
+            {
+                message.push_str(&format!("\n\n{warning}"));
+            }
             return Ok((
                 false,
                 vec![ContextEnum::ChatMessage(ChatMessage {
                     role: "tool".to_string(),
-                    content: ChatContent::SimpleText(merge_response_message(&response)),
+                    content: ChatContent::SimpleText(message),
                     tool_calls: None,
                     tool_call_id: tool_call_id.clone(),
                     ..Default::default()
@@ -1176,29 +1433,39 @@ impl Tool for ToolWorktreeMerge {
         }
 
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let (response, _, _) = crate::tools::tool_task_merge_agent::merge_under_available_lease(
+        let request = MergeWorktreeRequest {
+            strategy,
+            delete_after_merge,
+            include_uncommitted,
+            target_branch,
+            commit_message,
+            generate_commit_message: false,
+            acknowledge_dirty_baseline,
+        };
+        let (response, integrated) = crate::tools::tool_task_merge_agent::land_under_available_lease(
             &app,
             &service,
             &worktree_id,
-            MergeWorktreeRequest {
-                strategy,
-                delete_after_merge,
-                include_uncommitted,
-                target_branch,
-                commit_message,
-                generate_commit_message: false,
-                acknowledge_dirty_baseline,
-            },
-            None,
-            |_, _| async { Err("No post-merge check requested".into()) },
+            request,
+            required,
         )
         .await?;
+        let checks = integrated.map(|check| check.checks).unwrap_or_default();
+        let mut message = merge_response_message(&response);
+        if response.merged {
+            message.push_str(&landing_note(&checks));
+        }
+        if let Some(warning) =
+            record_observed_landing(&app, &parent_chat_id, &response, &checks).await
+        {
+            message.push_str(&format!("\n\n{warning}"));
+        }
 
         Ok((
             false,
             vec![ContextEnum::ChatMessage(ChatMessage {
                 role: "tool".to_string(),
-                content: ChatContent::SimpleText(merge_response_message(&response)),
+                content: ChatContent::SimpleText(message),
                 tool_calls: None,
                 tool_call_id: tool_call_id.clone(),
                 ..Default::default()

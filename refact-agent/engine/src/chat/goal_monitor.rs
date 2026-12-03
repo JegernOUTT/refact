@@ -74,6 +74,7 @@ pub enum GoalNudgeSkip {
     Quiescent,
     Sealed,
     OwnerUnavailable,
+    CustodyBusy,
     ReadOnlyHistory,
     InvalidContext,
 }
@@ -133,43 +134,94 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn goal_monitor_deadline(session: &ChatSession, wall_ms: u64, now: Instant) -> Option<Instant> {
+pub(crate) fn goal_monitor_deadline(
+    session: &ChatSession,
+    wall_ms: u64,
+    now: Instant,
+) -> Option<Instant> {
     let goal = session.goal.as_ref()?;
-    if session.closed || !goal.active || goal.status != GoalStatus::Active
-        || session.has_runner_lease() || session.review_readiness_pending.is_some()
+    if session.closed
+        || !goal.active
+        || goal.status != GoalStatus::Active
+        || session.has_runner_lease()
+        || session.review_readiness_pending.is_some()
         || session.verifier_readiness_pending.is_some()
     {
         return None;
     }
     let wall_deadline = |ms: u64| {
-        if ms == 0 { return Some(session.last_activity); }
-        if ms >= wall_ms { now.checked_add(Duration::from_millis(ms - wall_ms)) }
-        else { now.checked_sub(Duration::from_millis(wall_ms - ms)) }
+        if ms == 0 {
+            return Some(session.last_activity);
+        }
+        if ms >= wall_ms {
+            now.checked_add(Duration::from_millis(ms - wall_ms))
+        } else {
+            now.checked_sub(Duration::from_millis(wall_ms - ms))
+        }
     };
     let snooze = goal.snoozed_until_ms.filter(|until| *until > wall_ms);
     if let Some(wait) = &goal.wait {
         return wall_deadline(wait.deadline_ms?.max(snooze.unwrap_or(0)));
     }
-    if session.abort_flag.load(Ordering::Acquire) || session.user_interrupt_flag.load(Ordering::Acquire) {
+    if session.abort_flag.load(Ordering::Acquire)
+        || session.user_interrupt_flag.load(Ordering::Acquire)
+    {
         return snooze.and_then(wall_deadline);
     }
     if goal.goal_budget_exhausted_at(wall_ms) {
         return wall_deadline(snooze.unwrap_or(0));
     }
-    let budget_deadline = goal.budget.max_minutes.filter(|minutes| goal.budget.supervised && *minutes > 0 && goal.progress.started_at_ms > 0)
-        .and_then(|minutes| wall_deadline(goal.progress.started_at_ms.saturating_add(u64::from(minutes) * 60_000).max(snooze.unwrap_or(0))));
-    if waiting_for_user_or_ide(session) || !session.command_queue.is_empty()
-        || !session.delivery_wake_sources.is_empty() || session.pending_deliveries.iter().any(|delivery| delivery.wake)
-        || !matches!(session.runtime.state, SessionState::Idle | SessionState::Error | SessionState::Completed)
+    let budget_deadline = goal
+        .budget
+        .max_minutes
+        .filter(|minutes| goal.budget.supervised && *minutes > 0 && goal.progress.started_at_ms > 0)
+        .and_then(|minutes| {
+            wall_deadline(
+                goal.progress
+                    .started_at_ms
+                    .saturating_add(u64::from(minutes) * 60_000)
+                    .max(snooze.unwrap_or(0)),
+            )
+        });
+    if waiting_for_user_or_ide(session)
+        || !session.command_queue.is_empty()
+        || !session.delivery_wake_sources.is_empty()
+        || session
+            .pending_deliveries
+            .iter()
+            .any(|delivery| delivery.wake)
+        || !matches!(
+            session.runtime.state,
+            SessionState::Idle | SessionState::Error | SessionState::Completed
+        )
         || (goal_is_quiescent(session) && quiescent_event_already_recorded(session))
     {
         return budget_deadline;
     }
-    let shift = goal.progress.no_progress_turns.min(GOAL_NUDGE_BACKOFF_SHIFT_CAP);
-    let cooldown = goal.budget.cooldown_ms.saturating_mul(1u64 << shift).min(GOAL_NUDGE_MAX_BACKOFF_MS);
-    let not_before = snooze.unwrap_or(0).max(if goal.progress.last_nudge_at_ms == 0 { 0 } else { goal.progress.last_nudge_at_ms.saturating_add(cooldown) });
-    let nudge_deadline = (session.last_activity + GOAL_MONITOR_STALL_GRACE).max(wall_deadline(not_before)?);
+    let shift = goal
+        .progress
+        .no_progress_turns
+        .min(GOAL_NUDGE_BACKOFF_SHIFT_CAP);
+    let cooldown = goal
+        .budget
+        .cooldown_ms
+        .saturating_mul(1u64 << shift)
+        .min(GOAL_NUDGE_MAX_BACKOFF_MS);
+    let not_before = snooze
+        .unwrap_or(0)
+        .max(if goal.progress.last_nudge_at_ms == 0 {
+            0
+        } else {
+            goal.progress.last_nudge_at_ms.saturating_add(cooldown)
+        });
+    let nudge_deadline =
+        (session.last_activity + GOAL_MONITOR_STALL_GRACE).max(wall_deadline(not_before)?);
     Some(budget_deadline.map_or(nudge_deadline, |budget| budget.min(nudge_deadline)))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static MONITOR_ATTEMPTS: tokio::sync::mpsc::UnboundedSender<GoalNudgeOutcome>;
 }
 
 pub async fn start_goal_monitor(app: AppState) {
@@ -183,7 +235,16 @@ pub async fn start_goal_monitor(app: AppState) {
         revisions.borrow_and_update();
         let goals = activity.goal_deadlines();
         attempted.retain(|id, _| goals.contains_key(id));
-        let next = goals.iter().filter(|(id, deadline)| attempted.get(*id) != Some(*deadline)).min_by_key(|(_, (_, deadline))| *deadline);
+        let next = goals
+            .iter()
+            .filter_map(|(id, deadline)| {
+                let due = match attempted.get(id) {
+                    Some((previous, retry)) if previous == deadline => (*retry)?,
+                    _ => tokio::time::Instant::from_std(deadline.at),
+                };
+                Some((id, deadline, due))
+            })
+            .min_by_key(|(_, _, due)| *due);
         tokio::select! {
             biased;
             _ = app.gcx.shutdown.cancelled() => return,
@@ -203,12 +264,12 @@ pub async fn start_goal_monitor(app: AppState) {
             },
             _ = async {
                 match next {
-                    Some((_, (_, deadline))) => tokio::time::sleep_until(tokio::time::Instant::from_std(*deadline)).await,
+                    Some((_, _, due)) => tokio::time::sleep_until(due).await,
                     None => std::future::pending().await,
                 }
             } => {
-                let (id, (incarnation, deadline)) = next.expect("deadline future requires a goal");
-                attempted.insert(id.clone(), (*incarnation, *deadline));
+                let (id, deadline, _) = next.expect("deadline future requires a goal");
+                attempted.insert(id.clone(), (*deadline, None));
                 let session = app.chat.sessions.read().await.get(id).cloned();
                 if let Some(session) = session {
                     let current = {
@@ -216,7 +277,7 @@ pub async fn start_goal_monitor(app: AppState) {
                         let now = Instant::now();
                         let wall = epoch_ms_now();
                         let current = goal_monitor_deadline(&session, wall, now);
-                        if session.delivery_save_id == *incarnation {
+                        if session.delivery_save_id == deadline.incarnation {
                             activity.publish_goal_deadline_at(&session, wall, now);
                             current.is_some_and(|d| d <= now)
                         } else {
@@ -224,7 +285,13 @@ pub async fn start_goal_monitor(app: AppState) {
                         }
                     };
                     if current {
-                        dispatch_goal_nudge(app.clone(), session, GoalNudgeTrigger::Monitor).await;
+                        let outcome = dispatch_goal_nudge(app.clone(), session, GoalNudgeTrigger::Monitor).await;
+                        if outcome == GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy) {
+                            let retry = tokio::time::Instant::now() + Duration::from_secs(1);
+                            attempted.insert(id.clone(), (*deadline, Some(retry)));
+                        }
+                        #[cfg(test)]
+                        let _ = MONITOR_ATTEMPTS.try_with(|observed| observed.send(outcome));
                     }
                 }
             }
@@ -239,7 +306,10 @@ pub async fn handle_goal_turn_end(app: AppState, session_arc: Arc<AMutex<ChatSes
         GoalNudgeTrigger::InlineTurnEnd,
     )
     .await;
-    if outcome == GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory) {
+    if matches!(
+        outcome,
+        GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory | GoalNudgeSkip::CustodyBusy)
+    ) {
         return false;
     }
     if matches!(
@@ -278,10 +348,7 @@ pub async fn handle_goal_turn_end(app: AppState, session_arc: Arc<AMutex<ChatSes
             tracing::warn!(%error, "goal turn end commit rejected");
             return true;
         }
-        maybe_save_trajectory_background(
-            app,
-            session_arc,
-        );
+        maybe_save_trajectory_background(app, session_arc);
     }
     terminal
 }
@@ -318,9 +385,61 @@ pub async fn dispatch_goal_nudge(
             return GoalNudgeOutcome::Skipped(GoalNudgeSkip::OwnerUnavailable);
         }
     }
+    use super::goal_retention::{LegacyGoalAdmission, LegacyGoalSource};
+
+    let source = LegacyGoalSource::capture(&*session_arc.lock().await);
+    let custody_guard = if let Some(source) = &source {
+        match source.lock(&app, &chat_id).await {
+            Ok(LegacyGoalAdmission::Current {
+                guard,
+                missing,
+            }) => Some((guard, missing)),
+            Ok(LegacyGoalAdmission::Retained) => {
+                return GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory)
+            }
+            Ok(LegacyGoalAdmission::Busy) => {
+                return GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy)
+            }
+            Err(error) => {
+                tracing::warn!(%chat_id, %error, "goal nudge custody unavailable");
+                return GoalNudgeOutcome::Skipped(GoalNudgeSkip::OwnerUnavailable);
+            }
+        }
+    } else {
+        None
+    };
     let now_ms = epoch_ms_now();
     let (outcome, processor_flag) = {
         let mut session = session_arc.lock().await;
+        if LegacyGoalSource::capture(&session) != source {
+            return GoalNudgeOutcome::Skipped(GoalNudgeSkip::OwnerUnavailable);
+        }
+        if custody_guard.as_ref().is_some_and(|(_, missing)| *missing)
+            && (session
+                .persistence_binding
+                .as_ref()
+                .is_some_and(|(_, pin)| pin.is_some())
+                || session
+                    .persistence_source
+                    .as_ref()
+                    .is_some_and(|source| source.has_saved_backing()))
+        {
+            return GoalNudgeOutcome::Skipped(GoalNudgeSkip::ReadOnlyHistory);
+        }
+        let _owner = if source.is_some() {
+            let Ok(owner) = app.chat.sessions.try_read() else {
+                return GoalNudgeOutcome::Skipped(GoalNudgeSkip::CustodyBusy);
+            };
+            if !owner
+                .get(&chat_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &session_arc))
+            {
+                return GoalNudgeOutcome::Skipped(GoalNudgeSkip::OwnerUnavailable);
+            };
+            Some(owner)
+        } else {
+            None
+        };
         let execution = run_execution_state(&app, &session.chat_id);
         let outcome = try_apply_goal_nudge(
             &mut session,
@@ -338,6 +457,7 @@ pub async fn dispatch_goal_nudge(
         };
         (outcome, processor_flag)
     };
+    drop(custody_guard);
 
     if outcome.should_persist() {
         if let Err(error) =
@@ -346,10 +466,7 @@ pub async fn dispatch_goal_nudge(
             tracing::warn!(%chat_id, %error, "goal nudge commit rejected");
             return GoalNudgeOutcome::Skipped(GoalNudgeSkip::OwnerUnavailable);
         }
-        maybe_save_trajectory_background(
-            app.clone(),
-            session_arc.clone(),
-        );
+        maybe_save_trajectory_background(app.clone(), session_arc.clone());
     }
 
     if let Some(processor_flag) = processor_flag {
@@ -933,13 +1050,27 @@ mod tests {
         let now = Instant::now();
         session.last_activity = now;
         let wall = 100_000;
-        assert_eq!(goal_monitor_deadline(&session, wall, now), Some(now + GOAL_MONITOR_STALL_GRACE));
+        assert_eq!(
+            goal_monitor_deadline(&session, wall, now),
+            Some(now + GOAL_MONITOR_STALL_GRACE)
+        );
         let goal = session.goal.as_mut().unwrap();
         goal.snoozed_until_ms = Some(wall + 45_000);
-        assert_eq!(goal_monitor_deadline(&session, wall, now), Some(now + Duration::from_secs(45)));
+        assert_eq!(
+            goal_monitor_deadline(&session, wall, now),
+            Some(now + Duration::from_secs(45))
+        );
         let goal = session.goal.as_mut().unwrap();
-        goal.wait = Some(GoalWait::new(GoalWaitSubject::Deadline { until_ms: wall + 50_000 }, None));
-        assert_eq!(goal_monitor_deadline(&session, wall, now), Some(now + Duration::from_secs(50)));
+        goal.wait = Some(GoalWait::new(
+            GoalWaitSubject::Deadline {
+                until_ms: wall + 50_000,
+            },
+            None,
+        ));
+        assert_eq!(
+            goal_monitor_deadline(&session, wall, now),
+            Some(now + Duration::from_secs(50))
+        );
     }
 
     fn old_idle_session() -> (ChatSession, Instant) {

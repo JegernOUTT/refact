@@ -6,12 +6,18 @@ use refact_chat_api::{GoalLedgerEntry, GoalOwner, GoalSnapshot};
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskGoalRecord {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_revision: Option<u64>,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub ledger: Vec<GoalLedgerEntry>,
 }
 
 impl TaskGoalRecord {
+    fn verification_revision(&self) -> u64 {
+        self.verification_revision.unwrap_or(self.revision)
+    }
+
     pub fn snapshot(&self, task_id: &str) -> Option<GoalSnapshot> {
         let mut goal = crate::chat::goal_snapshot_from_messages(&self.messages, None)?;
         if let Some(state) = refact_chat_api::reduce_goal_ledger(&self.ledger) {
@@ -169,6 +175,7 @@ async fn resolve_task_goal_locked(
     };
     let mut record = TaskGoalRecord {
         revision: 1,
+        verification_revision: None,
         messages: messages.into_iter().filter(control_message).collect(),
         ledger: serde_json::from_value(
             value
@@ -402,11 +409,24 @@ async fn commit_task_goal_locked(
         resolve_task_goal_locked(gcx.clone(), task_id, guard).await?
     };
     let actual = existing.as_ref().map(|record| record.revision).unwrap_or(0);
-    let record = TaskGoalRecord {
-        revision: actual.checked_add(1).ok_or("task goal revision overflow")?,
-        messages: messages.into_iter().filter(control_message).collect(),
-        ledger,
+    let revision = actual.checked_add(1).ok_or("task goal revision overflow")?;
+    let messages: Vec<_> = messages.into_iter().filter(control_message).collect();
+    let verification_revision = if let Some(existing) = &existing {
+        if ledger.starts_with(&existing.ledger)
+            && ledger[existing.ledger.len()..].iter().all(|entry| {
+                matches!(entry.op, refact_chat_api::GoalLedgerOp::WorkProgressPublished { .. })
+            })
+            && serde_json::to_value(&existing.messages).map_err(|error| error.to_string())?
+                == serde_json::to_value(&messages).map_err(|error| error.to_string())?
+        {
+            Some(existing.verification_revision())
+        } else {
+            None
+        }
+    } else {
+        None
     };
+    let record = TaskGoalRecord { revision, verification_revision, messages, ledger };
     if record.snapshot(task_id).is_none() {
         return Err("Task goal requires an installed goal".into());
     }
@@ -509,6 +529,9 @@ async fn hydrate_session_task_goal_authorized(
     session_arc: &Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     strict: bool,
 ) -> Result<bool, String> {
+    if let Some(gate) = crate::chat::goal_retention::adopted_goal_gate(session_arc, strict).await {
+        return gate;
+    }
     let mut repairs = 0;
     let mut retries = 0u32;
     'capture: loop {
@@ -601,6 +624,7 @@ async fn hydrate_session_task_goal_once(
                 .snapshot(task_id)
                 .ok_or("Task goal recovery lost its goal")?;
             held.status = refact_chat_api::GoalStatus::Paused;
+            session.task_goal_verifier_revision = Some(canonical.verification_revision());
             session.set_goal_projection(Some(held));
             session.set_goal_ledger(ledger);
             session.mark_persisted_runtime_changed();
@@ -729,6 +753,7 @@ async fn hydrate_session_task_goal_once(
             projected = snapshot
                 .clone()
                 .ok_or("Task goal hold lost canonical goal")?;
+            session.task_goal_verifier_revision = Some(record.verification_revision());
             session.set_goal_projection(Some(projected.clone()));
             session.set_goal_ledger(record.ledger);
             session.task_goal_messages = Some(record.messages);
@@ -755,16 +780,20 @@ async fn hydrate_session_task_goal_once(
         {
             return Ok(Hydration::Ready);
         }
+        session.task_goal_verifier_revision = Some(record.verification_revision());
         session.set_goal_projection(snapshot);
         session.set_goal_ledger(record.ledger);
         session.task_goal_messages = Some(record.messages);
         session.task_goal_partial_write = None;
         session.emit_goal_status();
-    } else if let Some(goal) = session.goal.as_mut() {
-        goal.owner = Some(GoalOwner::Task {
-            id: task_id.clone(),
-        });
-        goal.revision = 0;
+    } else {
+        session.task_goal_verifier_revision = None;
+        if let Some(goal) = session.goal.as_mut() {
+            goal.owner = Some(GoalOwner::Task {
+                id: task_id.clone(),
+            });
+            goal.revision = 0;
+        }
     }
     Ok(Hydration::Ready)
 }
@@ -1401,6 +1430,12 @@ pub async fn commit_session_task_goal(
     gcx: Arc<GlobalContext>,
     session_arc: &Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
 ) -> Result<(), String> {
+    if let Some(result) = crate::chat::goal_retention::commit_adopted_goal(session_arc).await {
+        if result.is_ok() {
+            crate::chat::goal_retention::settle_finished_adopted_run(session_arc).await;
+        }
+        return result;
+    }
     let Some(epoch) = TaskGoalSessionEpoch::capture(&gcx, session_arc).await? else {
         return Ok(());
     };
@@ -1520,6 +1555,7 @@ async fn commit_session_task_goal_once(
     };
     match result {
         Ok(record) => {
+            session.task_goal_verifier_revision = Some(record.verification_revision());
             session.set_goal_projection(record.snapshot(task_id));
             session.set_goal_ledger(record.ledger);
             session.task_goal_messages = Some(record.messages);
@@ -1556,12 +1592,14 @@ async fn commit_session_task_goal_once(
             }
             let error = match authoritative {
                 Ok(Some(record)) => {
+                    session.task_goal_verifier_revision = Some(record.verification_revision());
                     session.set_goal_projection(record.snapshot(task_id));
                     session.set_goal_ledger(record.ledger);
                     session.task_goal_messages = Some(record.messages);
                     error
                 }
                 Ok(None) => {
+                    session.task_goal_verifier_revision = None;
                     session.task_goal_messages = Some(Vec::new());
                     session.set_goal_ledger(Vec::new());
                     session.set_goal_projection(None);
@@ -1569,6 +1607,7 @@ async fn commit_session_task_goal_once(
                 }
                 Err(reload_error) => {
                     tracing::warn!(%task_id, %reload_error, "Task goal rollback reload failed");
+                    session.task_goal_verifier_revision = None;
                     session.task_goal_messages = Some(Vec::new());
                     session.set_goal_ledger(Vec::new());
                     session.set_goal_projection(None);
@@ -1577,7 +1616,7 @@ async fn commit_session_task_goal_once(
             };
             session.command_queue.retain(|request| {
                 !matches!(&request.command, refact_chat_api::ChatCommand::Regenerate {})
-                    && !matches!(&request.command, refact_chat_api::ChatCommand::GoalControl { action }
+                    && !matches!(&request.command, refact_chat_api::ChatCommand::GoalControl { action, .. }
                         if action.trim().eq_ignore_ascii_case("resume"))
             });
             session.refresh_goal_runtime_mirror();
@@ -1692,6 +1731,7 @@ pub async fn initialize_transition_goal(
     }
     let record = TaskGoalRecord {
         revision: 1,
+        verification_revision: None,
         messages: messages.into_iter().filter(control_message).collect(),
         ledger,
     };
@@ -1832,6 +1872,31 @@ mod tests {
         .await
         .unwrap();
         (temp, AppState::from_gcx(gcx).await, task.id, chat_id)
+    }
+
+    #[tokio::test]
+    async fn progress_persists_on_the_board_without_changing_the_verification_revision() {
+        let (_temp, app, task_id, chat_id) = task_fixture().await;
+        let mut session = ChatSession::new(chat_id.clone());
+        session.install_goal("task_planner", "Retain progress", true, Default::default());
+        let before = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, 0,
+            session.accepted_control_messages().collect(), session.goal_ledger.clone()).await.unwrap();
+        let progress = serde_json::from_value(serde_json::json!({
+            "position":{"stage":{"label":"Waiting for CI"}}
+        })).unwrap();
+        assert!(session.publish_work_progress(progress, None, 1));
+        let after = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, before.revision,
+            session.accepted_control_messages().collect(), session.goal_ledger.clone()).await.unwrap();
+        let reloaded = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap().unwrap();
+        assert_eq!(reloaded.revision, before.revision + 1);
+        assert_eq!(reloaded.verification_revision(), before.verification_revision());
+        assert_eq!(reloaded.snapshot(&task_id).unwrap().work_progress.unwrap().position.stage.unwrap().label, "Waiting for CI");
+
+        session.goal_set_status(GoalStatus::Stopped);
+        let stopped = commit_task_goal(app.gcx.clone(), &task_id, &chat_id, after.revision,
+            session.accepted_control_messages().collect(), session.goal_ledger).await.unwrap();
+        assert_ne!(stopped.verification_revision(), reloaded.verification_revision());
+        assert_eq!(stopped.snapshot(&task_id).unwrap().status, GoalStatus::Stopped);
     }
 
     #[tokio::test]

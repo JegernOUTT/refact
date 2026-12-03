@@ -199,6 +199,214 @@ pub(super) async fn generation_fixture_with_tools(
 }
 
 #[tokio::test]
+async fn prepared_goal_wake_cannot_start_an_edited_goal() {
+    use super::goal_monitor::{
+        dispatch_goal_nudge, GoalNudgeOutcome, GoalNudgeReason, GoalNudgeTrigger,
+    };
+    use super::types::*;
+    use refact_chat_api::TurnProgressStage;
+
+    for (source, change, at_claim, should_start) in [
+        ("goal", "none", false, true),
+        ("mixed", "edit", false, true),
+        ("explicit", "edit", false, true),
+        ("goal", "edit", false, false),
+        ("goal", "edit", true, false),
+        ("goal", "delta", true, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, session) = generation_fixture(listener.local_addr().unwrap()).await;
+        let (hits, server) = serve_statuses(
+            listener,
+            vec![(
+                200,
+                None,
+                concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"goal wake answer\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ),
+            )],
+        )
+        .await;
+        let _server = tokio_util::task::AbortOnDropHandle::new(server);
+        let (running, mut events) = {
+            let mut live = session.lock().await;
+            live.install_goal(
+                "ask",
+                "Original objective",
+                true,
+                GoalBudget {
+                    cooldown_ms: 600_000,
+                    ..Default::default()
+                },
+            );
+            let running = live.queue_processor_running.clone();
+            running.store(true, Ordering::Release);
+            (running, live.subscribe())
+        };
+        if source == "explicit" {
+            let mut live = session.lock().await;
+            live.goal_record_nudge(crate::agents::approval::now_ms());
+            assert_eq!(
+                live.enqueue_command(
+                    serde_json::from_value(serde_json::json!({
+                        "type": "regenerate", "client_request_id": "explicit-regen"
+                    }))
+                    .unwrap()
+                ),
+                EnqueueCommandOutcome::Accepted
+            );
+        } else {
+            assert_eq!(
+                dispatch_goal_nudge(
+                    app.clone(),
+                    session.clone(),
+                    GoalNudgeTrigger::InlineTurnEnd
+                )
+                .await,
+                GoalNudgeOutcome::Nudged(GoalNudgeReason::TurnEnd)
+            );
+            if source == "mixed" {
+                let delivery = PendingDelivery::new(
+                    vec![ChatMessage::new("event".into(), "Independent wake".into())],
+                    PushMode::Append,
+                    "test.independent",
+                    true,
+                );
+                assert_eq!(
+                    session.lock().await.enqueue_delivery(delivery).unwrap(),
+                    DeliveryOutcome::Delivered
+                );
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let process = super::queue::process_command_queue(app, session.clone(), running);
+        let gate = if at_claim {
+            &super::generation::STREAM_CLAIM_GATE
+        } else {
+            &super::generation::KNOWLEDGE_PREPARATION_GATE
+        };
+        let processor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            gate.scope((entered.clone(), release.clone()), process),
+        ));
+        tokio::time::timeout(SAFETY_TIMEOUT, entered.notified())
+            .await
+            .unwrap();
+        let turn_id = {
+            let mut live = session.lock().await;
+            let progress = live.turn_progress().expect("queue admitted a turn");
+            assert_eq!(progress.stage, TurnProgressStage::Preparing);
+            assert!(live.draft_message.is_none());
+            if change == "edit" {
+                if !at_claim && source == "goal" {
+                    live.suppress_auto_enrichment_for_next_turn = true;
+                }
+                let mut base = live
+                    .messages
+                    .iter()
+                    .find(|m| m.role == "goal")
+                    .unwrap()
+                    .clone();
+                let id = base.message_id.clone();
+                base.content = ChatContent::SimpleText("Edited objective".into());
+                assert!(live.update_message(&id, base).is_some());
+                assert_eq!(live.goal.as_ref().unwrap().content, "Edited objective");
+            } else if change == "delta" {
+                let base = live.goal_wake_origin().unwrap();
+                let delta = super::internal_roles::goal_delta(
+                    "test.objective",
+                    serde_json::json!({"goal_id": base.goal_message_id, "seq": 1}),
+                    "New constraint",
+                );
+                assert_eq!(
+                    live.enqueue_delivery(PendingDelivery::new(
+                        vec![delta],
+                        PushMode::Append,
+                        "test.objective",
+                        false,
+                    ))
+                    .unwrap(),
+                    DeliveryOutcome::Delivered
+                );
+                assert_eq!(
+                    live.goal.as_ref().unwrap().content,
+                    "Original objective\n\n---\n\n## Goal updates\n\nNew constraint"
+                );
+                assert_eq!(live.goal_wake_origin(), Some(base));
+            }
+            progress.turn_id
+        };
+        release.notify_one();
+        let streams = tokio::time::timeout(SAFETY_TIMEOUT, async {
+            let mut streams = 0;
+            loop {
+                let event: EventEnvelope =
+                    serde_json::from_str(&events.recv().await.unwrap()).unwrap();
+                match event.event {
+                    ChatEvent::StreamStarted {
+                        ..
+                    } => streams += 1,
+                    ChatEvent::TurnProgressUpdated {
+                        turn_progress,
+                    } if turn_progress.turn_id == turn_id && turn_progress.stage.is_terminal() => {
+                        return streams
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            streams,
+            usize::from(should_start),
+            "{source}, change={change}, at_claim={at_claim}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            usize::from(should_start),
+            "{source}, change={change}, at_claim={at_claim}"
+        );
+        let mut live = tokio::time::timeout(SAFETY_TIMEOUT, async {
+            loop {
+                let live = session.lock().await;
+                if live.commands_taken == 0 {
+                    break live;
+                }
+                let mut changed = Box::pin(live.queue_notify.clone().notified_owned());
+                changed.as_mut().enable();
+                drop(live);
+                changed.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{source}, change={change}, at_claim={at_claim}: command did not settle")
+        });
+        assert!(live.turn_finished());
+        assert!(live.draft_message.is_none());
+        if !should_start && !at_claim {
+            assert!(live.suppress_auto_enrichment_for_next_turn);
+        }
+        assert_eq!(
+            live.messages
+                .iter()
+                .any(|m| m.role == "assistant"
+                    && m.content.content_text_only() == "goal wake answer"),
+            should_start
+        );
+        live.close_event_channel();
+        drop(live);
+        tokio::time::timeout(SAFETY_TIMEOUT, processor)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 #[serial(coordination_metrics, runtime_settings)]
 async fn generation_401_is_sent_once() {
     let (count, _, _, recovery) = run_generation(vec![(

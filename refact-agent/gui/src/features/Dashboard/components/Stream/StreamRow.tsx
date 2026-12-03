@@ -149,6 +149,14 @@ export const StreamRow: React.FC<StreamRowProps> = ({
         ) : (
           <span className={styles.title}>{item.title}</span>
         )}
+        {isChat && item.alias && (
+          <span
+            className={classNames(styles.chip, styles.chipMono)}
+            title="Chat alias: tools and other chats can address this chat by it"
+          >
+            {item.alias}
+          </span>
+        )}
         {isChat && item.persistencePending && (
           <span className={styles.chip} title="Chat changes are not saved yet">
             Unsaved

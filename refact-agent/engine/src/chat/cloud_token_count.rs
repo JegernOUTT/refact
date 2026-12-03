@@ -1,6 +1,8 @@
 use super::handlers::instant_settings::{ProviderScope, SETTINGS_DISPATCH_REFUSED};
 use super::perf_diagnostics;
-use super::stream_core::{published_provider, CountHandoff, LlmStreamError, PublishedProvider, ABORT_ERROR_MESSAGE};
+use super::stream_core::{
+    published_provider, CountHandoff, LlmStreamError, PublishedProvider, ABORT_ERROR_MESSAGE,
+};
 use super::types::ChatSession;
 use std::sync::{
     Arc,
@@ -59,6 +61,11 @@ pub(super) struct ScopedCount {
     pub(super) handoff: CountHandoff,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static INPUT_COUNT_LAUNCHES: std::cell::Cell<usize>;
+}
+
 pub(super) fn spawn_input_token_count_task(
     gcx: SharedGlobalContext,
     client: reqwest::Client,
@@ -79,8 +86,15 @@ pub(super) fn spawn_input_token_count_task(
     let req = req.clone();
     let model_rec = model_rec.clone();
     let published = published_provider()
-        .filter(|provider| model_rec.id.split_once('/').is_some_and(|(id, _)| provider.is_instance(id)))
+        .filter(|provider| {
+            model_rec
+                .id
+                .split_once('/')
+                .is_some_and(|(id, _)| provider.is_instance(id))
+        })
         .or_else(|| PublishedProvider::from_model(&model_rec));
+    #[cfg(test)]
+    let _ = INPUT_COUNT_LAUNCHES.try_with(|launches| launches.set(launches.get() + 1));
     Some(tokio::spawn(async move {
         let scoped = if let Some(admission) = admission {
             admission.wake.await.ok()?;
@@ -93,7 +107,8 @@ pub(super) fn spawn_input_token_count_task(
         }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, published).await
+                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort, published)
+                    .await
             }
         };
         if let Some(started_at) = started_at {
@@ -195,8 +210,7 @@ fn anthropic_count_http_parts(
     let count_url = anthropic_count_url(&settings.endpoint)
         .ok_or_else(|| "Anthropic cloud token count requires a /messages endpoint".to_string())?;
 
-    let mut http =
-        crate::llm::adapters::anthropic::AnthropicAdapter.build_http(req, settings)?;
+    let mut http = crate::llm::adapters::anthropic::AnthropicAdapter.build_http(req, settings)?;
     let output_token_reserve =
         body_usize(&http.body, "max_tokens").unwrap_or(req.params.max_tokens);
     http.url = count_url;
@@ -241,9 +255,7 @@ fn cloud_count_http_parts(
     };
 
     let parts = match kind {
-        CloudTokenizerKind::Anthropic => {
-            anthropic_count_http_parts(req, &settings)?
-        }
+        CloudTokenizerKind::Anthropic => anthropic_count_http_parts(req, &settings)?,
     };
     Ok(Some(parts))
 }
@@ -607,9 +619,7 @@ mod tests {
         for enabled in [false, true] {
             let mut request = req();
             request.native_web_search_enabled = enabled;
-            let (count, _) = cloud_count_http_parts(&request, &model)
-                .unwrap()
-                .unwrap();
+            let (count, _) = cloud_count_http_parts(&request, &model).unwrap().unwrap();
             let mut settings = test_settings(&model);
             settings.native_web_search_enabled = request.native_web_search_enabled;
             let stream = crate::llm::adapters::anthropic::AnthropicAdapter

@@ -494,6 +494,10 @@ pub(crate) mod commit_window_fault {
     }
 }
 
+/// Git configuration under which no hook runs: hooks are looked up in a directory that cannot
+/// hold any.
+pub const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+
 pub const MERGE_COMMITTER_NAME: &str = "Refact Agent";
 pub const MERGE_COMMITTER_EMAIL: &str = "agent@refact.ai";
 

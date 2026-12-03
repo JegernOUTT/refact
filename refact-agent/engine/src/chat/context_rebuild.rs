@@ -10,10 +10,7 @@ use crate::call_validation::ChatMessage;
 use crate::global_context::GlobalContext;
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{ControlVerdict, HookPayload, get_project_dir_string};
-use crate::chat::types::{
-    ChatSession, ThreadParams, SessionState, CompressionPhase, CompressionReason,
-
-};
+use crate::chat::types::{ChatSession, ThreadParams, SessionState, CompressionPhase, CompressionReason};
 use refact_core::active_context::{
     active_context, active_context_mutable_start, legacy_rebuild_input, make_reconstruction_report,
     requires_explicit_rebuild, ReconstructionMetadata, COMPRESSION_REPORT_KEY,
@@ -812,7 +809,10 @@ impl HistoryTokenCounts {
         } else {
             0
         };
-        messages.total().saturating_add(tools).saturating_add(output)
+        messages
+            .total()
+            .saturating_add(tools)
+            .saturating_add(output)
     }
 
     /// Fresh provider usage covers input the local estimate cannot see, such as preserved
@@ -922,12 +922,17 @@ struct IncrementalHistory {
 }
 
 impl IncrementalHistory {
-    fn matches_budget(&self, tokenizer: &Option<Arc<tokenizers::Tokenizer>>, image_mode: ImageTokenMode) -> bool {
-        self.image_mode == image_mode && match (&self.tokenizer, tokenizer) {
-            (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
-            (None, None) => true,
-            _ => false,
-        }
+    fn matches_budget(
+        &self,
+        tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
+        image_mode: ImageTokenMode,
+    ) -> bool {
+        self.image_mode == image_mode
+            && match (&self.tokenizer, tokenizer) {
+                (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -1073,7 +1078,11 @@ impl HistoryCountInput {
                             .filter(|(old, _)| Some(*old) == key)
                             .map(|(_, cost)| cost)
                             .unwrap_or_else(|| encode(message, &tokenizer));
-                        counts.push(cost, message.role == "system", reported_prompt_tokens(message));
+                        counts.push(
+                            cost,
+                            message.role == "system",
+                            reported_prompt_tokens(message),
+                        );
                         key.map(|key| (key, cost))
                     })
                     .collect();
@@ -1294,7 +1303,10 @@ fn frozen_request_cost(
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
 ) -> Result<(MessageTokenCost, usize), String> {
     let (system, tools) = frozen_request_parts(thread)?;
-    let system = message_token_cost(&ChatMessage::new("system".into(), system.into()), &tokenizer);
+    let system = message_token_cost(
+        &ChatMessage::new("system".into(), system.into()),
+        &tokenizer,
+    );
     let tools = if tools.is_empty() {
         0
     } else {
@@ -1319,7 +1331,11 @@ pub(super) fn estimate_request_input_tokens(
 ) -> Result<usize, String> {
     let mut counts = MessageTokenCost::default();
     for message in messages {
-        counts.add(request_message_token_cost(message, &tokenizer, image_token_mode));
+        counts.add(request_message_token_cost(
+            message,
+            &tokenizer,
+            image_token_mode,
+        ));
     }
     let tool_tokens = if tools.is_empty() {
         0
@@ -1727,7 +1743,10 @@ fn drop_largest_rebuild_artifact(messages: &mut Vec<ChatMessage>) -> bool {
     for (index, message) in messages.iter().enumerate() {
         if !matches!(message.role.as_str(), "tool" | "diff" | "context_file")
             || message.preserve == Some(true)
-            || message.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            || message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
             || message.extra.contains_key(ABANDONED_RESULT_EXTRA)
             || refact_chat_api::diagnostics::is_never_model_visible(message)
         {
@@ -1768,7 +1787,8 @@ fn drop_largest_rebuild_artifact(messages: &mut Vec<ChatMessage>) -> bool {
         return false;
     };
     let message = &mut messages[index];
-    if let (Some(file_index), ChatContent::ContextFiles(files)) = (file_index, &mut message.content) {
+    if let (Some(file_index), ChatContent::ContextFiles(files)) = (file_index, &mut message.content)
+    {
         if files.len() > 1 {
             files.remove(file_index);
             return true;
@@ -1888,7 +1908,14 @@ async fn rebuild_session_reserved(
         session.compression_attempt_started_at_ms =
             Some(chrono::Utc::now().timestamp_millis() as u64);
         status(&mut session, CompressionPhase::Checking, None);
-        (messages, session.thread.clone(), source, attempt, abort, abort_token)
+        (
+            messages,
+            session.thread.clone(),
+            source,
+            attempt,
+            abort,
+            abort_token,
+        )
     };
     *guard = Some(AttemptGuard {
         session: session_arc.clone(),
@@ -1967,6 +1994,7 @@ async fn rebuild_session_reserved(
             normalized,
             crate::runtime_settings::plan_projection_limits(),
         );
+        session.check_local_goal_import(&rebuild_input)?;
         let messages_before = raw.len();
         session.last_rebuild_attempt_version = Some(session.trajectory_version);
         status(&mut session, CompressionPhase::Running, None);
@@ -2104,11 +2132,8 @@ async fn rebuild_session_reserved(
         .checked_sub(notes_tokens(&notes, tokenizer.clone()))
         .filter(|cap| *cap > 0)
         .ok_or("Abandoned-call notice exceeds the request cap")?;
-    let outcome = retry_reconstruction_input(
-        rebuild_input,
-        &abort,
-        &abort_token,
-        |rebuild_input| {
+    let outcome =
+        retry_reconstruction_input(rebuild_input, &abort, &abort_token, |rebuild_input| {
             let target_budget_symbols =
                 token_cap_to_symbol_budget(&rebuild_input, builder_cap, tokenizer.clone());
             let gcx = gcx.clone();
@@ -2122,7 +2147,8 @@ async fn rebuild_session_reserved(
                     crate::agentic::mode_transition::ReconstructionRequest {
                         messages: &rebuild_input,
                         target_mode: &thread.mode,
-                        target_mode_description: "Continue the current conversation in the same mode",
+                        target_mode_description:
+                            "Continue the current conversation in the same mode",
                         parent_chat_id: Some(&thread.id),
                         model_override,
                         chat_model: Some(thread.model.clone()),
@@ -2136,9 +2162,8 @@ async fn rebuild_session_reserved(
                 )
                 .await
             }
-        },
-    )
-    .await?;
+        })
+        .await?;
     let output = with_abandoned_notes(outcome.messages, notes);
     let metrics = validate_output(&messages, &output, request_cap, tokenizer)?;
     let report = make_reconstruction_report(
@@ -2163,8 +2188,18 @@ async fn rebuild_session_reserved(
     })
     .map_err(|e| e.to_string());
     let report = report?;
-    commit_report_then_observe(gcx, session_arc, report, &source, attempt, &thread, &abort, &request.trigger, messages_before).await
-
+    commit_report_then_observe(
+        gcx,
+        session_arc,
+        report,
+        &source,
+        attempt,
+        &thread,
+        &abort,
+        &request.trigger,
+        messages_before,
+    )
+    .await
 }
 
 pub async fn apply_manual_context_rebuild(
@@ -2296,12 +2331,20 @@ pub async fn apply_context_rebuild_with_reason(
                 return CompactionOutcome::NothingToCompact;
             }
             let requested = super::prepare::sampling_parameters_for_thread(
-                &caps.user_defaults, &caps.defaults, thread, &record.base.id,
-            ).max_new_tokens;
-            let request_window = super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
-            let output = super::prepare::requested_output_tokens(requested, &record, request_window);
+                &caps.user_defaults,
+                &caps.defaults,
+                thread,
+                &record.base.id,
+            )
+            .max_new_tokens;
+            let request_window =
+                super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
+            let output =
+                super::prepare::requested_output_tokens(requested, &record, request_window);
             let boosted_output = super::prepare::requested_output_tokens(
-                requested.max(s.pending_max_new_tokens_boost.unwrap_or(0)), &record, request_window,
+                requested.max(s.pending_max_new_tokens_boost.unwrap_or(0)),
+                &record,
+                request_window,
             );
             if let Some((system, tools)) = fallback_mandatory {
                 let mandatory = system.total().saturating_add(tools);
@@ -2311,9 +2354,13 @@ pub async fn apply_context_rebuild_with_reason(
                     return CompactionOutcome::NothingToCompact;
                 }
             }
-            let Some(input) =
-                HistoryCountInput::prepare(&s.messages, s.trajectory_version, previous, &tokenizer, image_mode)
-            else {
+            let Some(input) = HistoryCountInput::prepare(
+                &s.messages,
+                s.trajectory_version,
+                previous,
+                &tokenizer,
+                image_mode,
+            ) else {
                 return CompactionOutcome::NothingToCompact;
             };
             (input, fence, output, boosted_output, s.trajectory_version)
@@ -2325,9 +2372,12 @@ pub async fn apply_context_rebuild_with_reason(
                 ..Default::default()
             };
             let Ok(result) = tokio::task::spawn_blocking(move || {
-                let history = input.count(version, tokenizer.clone(), image_mode, |message, tokenizer| {
-                    request_message_token_cost(message, tokenizer, image_mode)
-                });
+                let history = input.count(
+                    version,
+                    tokenizer.clone(),
+                    image_mode,
+                    |message, tokenizer| request_message_token_cost(message, tokenizer, image_mode),
+                );
                 let prefix = frozen_request_cost(&budget_thread, tokenizer).ok();
                 (history, prefix)
             })
@@ -2350,7 +2400,8 @@ pub async fn apply_context_rebuild_with_reason(
                 return CompactionOutcome::NothingToCompact;
             }
             cache_history_counts(session, history.clone());
-            let mandatory = prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
+            let mandatory =
+                prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
             let fresh_usage = fence.provider_usage_fresh;
             let used = |desired: usize| {
                 let reserve = compression_output_reserve(desired, cap, mandatory);
@@ -2485,13 +2536,19 @@ mod tests {
         let mut live_result = ChatMessage::new("tool".into(), "current data".repeat(4096));
         live_result.tool_call_id = "live-call".into();
         let archive = vec![
-            user.clone(), assistant("old-call"), linked, file, protected.clone(),
-            assistant("live-call"), live_result,
+            user.clone(),
+            assistant("old-call"),
+            linked,
+            file,
+            protected.clone(),
+            assistant("live-call"),
+            live_result,
         ];
         let archive_before = serde_json::to_value(&archive).unwrap();
-        let (input, live_tail) = split_live_suffix(&archive, &std::collections::HashSet::from([
-            "live-call".to_owned(),
-        ]));
+        let (input, live_tail) = split_live_suffix(
+            &archive,
+            &std::collections::HashSet::from(["live-call".to_owned()]),
+        );
         let mut attempts = 0;
         retry_reconstruction_input(
             input,
@@ -2559,14 +2616,20 @@ mod tests {
 
         assert!(drop_largest_rebuild_artifact(&mut messages));
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].content, ChatContent::ContextFiles(vec![file("small", 512)]));
+        assert_eq!(
+            messages[0].content,
+            ChatContent::ContextFiles(vec![file("small", 512)])
+        );
         assert_eq!(messages[0].tool_call_id, "read-files");
         assert!(drop_largest_rebuild_artifact(&mut messages));
         assert_eq!(messages.len(), 1);
         assert!(drop_largest_rebuild_artifact(&mut messages));
         assert_eq!(messages[0].role, "tool");
         assert_eq!(messages[0].tool_call_id, "read-files");
-        assert_eq!(messages[0].content.content_text_only(), REBUILD_OMITTED_OUTPUT);
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            REBUILD_OMITTED_OUTPUT
+        );
         assert!(!drop_largest_rebuild_artifact(&mut messages));
     }
 
@@ -2675,14 +2738,9 @@ mod tests {
         assert!(live_tool_call_ids(&session).contains("pending"));
         let source = RebuildSource::capture(&session).unwrap();
         let report_value = serde_json::to_value(&report).unwrap();
-        commit_report(
-            &mut session,
-            report,
-            &source,
-            1,
-            &AtomicBool::new(false),
-        ).unwrap();
-        let persisted = crate::chat::trajectories::trajectory_snapshot_from_session(&session).messages;
+        commit_report(&mut session, report, &source, 1, &AtomicBool::new(false)).unwrap();
+        let persisted =
+            crate::chat::trajectories::trajectory_snapshot_from_session(&session).messages;
         assert_eq!(persisted.len(), 3);
         assert_eq!(serde_json::to_value(&persisted[0]).unwrap(), archive[0]);
         assert_eq!(serde_json::to_value(&persisted[1]).unwrap(), report_value);
@@ -2749,14 +2807,7 @@ mod tests {
             let suffix = serde_json::to_value(&session.messages[1..]).unwrap();
             let source = RebuildSource::capture(&session).unwrap();
             assert!(live_tool_call_ids(&session).contains("pending"));
-            commit_report(
-                &mut session,
-                report,
-                &source,
-                1,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
+            commit_report(&mut session, report, &source, 1, &AtomicBool::new(false)).unwrap();
             if !embedded {
                 assert_eq!(
                     serde_json::to_value(&session.messages[2..]).unwrap(),
@@ -2798,15 +2849,9 @@ mod tests {
                 _ => session.runtime.paused_message_index = Some(0),
             }
             let before = serde_json::to_value(&session.messages).unwrap();
-            assert!(commit_report(
-                &mut session,
-                report,
-                &source,
-                1,
-                &AtomicBool::new(false),
-
-            )
-            .is_err());
+            assert!(
+                commit_report(&mut session, report, &source, 1, &AtomicBool::new(false),).is_err()
+            );
             assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
         }
     }
@@ -2952,10 +2997,11 @@ mod tests {
         let follow_up = ChatMessage::new("user".into(), "continue".into());
         let messages = vec![system, user, answer, follow_up];
         let fresh = estimated_tokens(&messages, None, true);
-        let counted = HistoryCountInput::prepare(&messages, 1, None, &None, ImageTokenMode::default())
-            .unwrap()
-            .count(1, None, ImageTokenMode::default(), message_token_cost)
-            .unwrap();
+        let counted =
+            HistoryCountInput::prepare(&messages, 1, None, &None, ImageTokenMode::default())
+                .unwrap()
+                .count(1, None, ImageTokenMode::default(), message_token_cost)
+                .unwrap();
         let cap = 160_000;
         assert!(!at_auto_cap(fresh, cap), "{fresh}");
         assert!(at_auto_cap(counted.counts.current_request(None, 0), cap));
@@ -3034,7 +3080,10 @@ mod tests {
         let prefix = frozen_request_cost(&thread, None).unwrap();
         messages[0].content = crate::call_validation::ChatContent::SimpleText(system.into());
         let prepared = estimate_request_input_tokens(&messages, &tools, None, image_mode).unwrap();
-        assert_eq!(history.counts.current_request(Some(prefix), 256), prepared + 256);
+        assert_eq!(
+            history.counts.current_request(Some(prefix), 256),
+            prepared + 256
+        );
     }
 
     #[test]
@@ -3068,28 +3117,48 @@ mod tests {
             let start = std::time::Instant::now();
             let mut called = 0;
             let counted = input
-                .count(revision, tokenizer.clone(), ImageTokenMode::default(), |message, tokenizer| {
-                    called += 1;
-                    message_token_cost(message, tokenizer)
-                })
+                .count(
+                    revision,
+                    tokenizer.clone(),
+                    ImageTokenMode::default(),
+                    |message, tokenizer| {
+                        called += 1;
+                        message_token_cost(message, tokenizer)
+                    },
+                )
                 .unwrap();
             (counted, called, start.elapsed())
         };
         let (first, cold, cold_elapsed) = count(
-            HistoryCountInput::prepare(&messages, 1, None, &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(&messages, 1, None, &tokenizer, ImageTokenMode::default())
+                .unwrap(),
             1,
         );
         let previous = first.counts.history(false);
         assert_eq!(cold, 512);
         let (_, same_revision, _) = count(
-            HistoryCountInput::prepare(&messages, 1, Some(first.clone()), &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(
+                &messages,
+                1,
+                Some(first.clone()),
+                &tokenizer,
+                ImageTokenMode::default(),
+            )
+            .unwrap(),
             1,
         );
         assert_eq!(same_revision, 0);
         messages.push(ChatMessage::new("user".into(), "word".into()));
         let append_start = std::time::Instant::now();
         let (appended, append, _) = count(
-            HistoryCountInput::prepare(&messages, 2, Some(first), &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(
+                &messages,
+                2,
+                Some(first),
+                &tokenizer,
+                ImageTokenMode::default(),
+            )
+            .unwrap(),
             2,
         );
         let append_elapsed = append_start.elapsed();
@@ -3101,7 +3170,14 @@ mod tests {
             ..Default::default()
         });
         let (edited, edit, _) = count(
-            HistoryCountInput::prepare(&messages, 3, Some(appended), &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(
+                &messages,
+                3,
+                Some(appended),
+                &tokenizer,
+                ImageTokenMode::default(),
+            )
+            .unwrap(),
             3,
         );
         assert_eq!(
@@ -3154,13 +3230,27 @@ mod tests {
         .unwrap();
         messages.push(report);
         let (projected, initial_projection, _) = count(
-            HistoryCountInput::prepare(&messages, 4, Some(edited), &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(
+                &messages,
+                4,
+                Some(edited),
+                &tokenizer,
+                ImageTokenMode::default(),
+            )
+            .unwrap(),
             4,
         );
         assert!(initial_projection <= 3);
         messages.push(ChatMessage::new("user".into(), "new tool turn".into()));
         let (_, projected_append, _) = count(
-            HistoryCountInput::prepare(&messages, 5, Some(projected), &tokenizer, ImageTokenMode::default()).unwrap(),
+            HistoryCountInput::prepare(
+                &messages,
+                5,
+                Some(projected),
+                &tokenizer,
+                ImageTokenMode::default(),
+            )
+            .unwrap(),
             5,
         );
         assert_eq!(projected_append, 1);
@@ -3366,8 +3456,14 @@ mod tests {
         let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&s);
         assert_eq!(snapshot.version, version + 1);
         assert_eq!(snapshot.messages.len(), 2);
-        assert_eq!(serde_json::to_value(&snapshot.messages[..1]).unwrap(), serde_json::to_value(&retained).unwrap());
-        assert_eq!(serde_json::to_value(&snapshot.messages[1]).unwrap(), report_value);
+        assert_eq!(
+            serde_json::to_value(&snapshot.messages[..1]).unwrap(),
+            serde_json::to_value(&retained).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&snapshot.messages[1]).unwrap(),
+            report_value
+        );
         assert!(snapshot.previous_response_id.is_none());
         assert!(snapshot.frozen_request_prefix.is_none());
         let persisted = snapshot.messages;
@@ -3398,18 +3494,10 @@ mod tests {
         let report =
             make_reconstruction_report(second_input, ReconstructionMetadata::default()).unwrap();
         let source = RebuildSource::capture(&s).unwrap();
-        commit_report(
-            &mut s,
-            report,
-            &source,
-            1,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        commit_report(&mut s, report, &source, 1, &AtomicBool::new(false)).unwrap();
         assert_eq!(s.messages.len(), raw_at + 3);
         assert_eq!(active_context(&s.messages).unwrap().messages.len(), 2);
     }
-
 
     fn delivery(id: &str, push: PushMode) -> PendingDelivery {
         PendingDelivery::with_id(
@@ -3433,10 +3521,7 @@ mod tests {
                 _ => s.active_compression_attempt = Some(2),
             }
             let before = serde_json::to_value(&s.messages).unwrap();
-            assert!(
-                commit_report(&mut s, report, &source, 1, &abort)
-                .is_err()
-            );
+            assert!(commit_report(&mut s, report, &source, 1, &abort).is_err());
             assert_eq!(serde_json::to_value(&s.messages).unwrap(), before);
         }
     }
@@ -3484,13 +3569,7 @@ mod tests {
         assert!(compression_attempt_active(&s));
         let current = s.trajectory_version;
         let ledger = s.goal_ledger.len();
-        commit_report(
-            &mut s,
-            report,
-            &source,
-            1,
-            &AtomicBool::new(false),
-        ).unwrap();
+        commit_report(&mut s, report, &source, 1, &AtomicBool::new(false)).unwrap();
         let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&s);
         assert_eq!(snapshot.version, current + 1);
         assert_eq!(snapshot.pending_deliveries.len(), 4);

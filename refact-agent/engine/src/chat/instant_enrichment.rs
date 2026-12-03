@@ -43,6 +43,7 @@ impl InstantEnrichmentResult {
 #[derive(Clone, Debug)]
 pub(crate) struct InstantEnrichmentTicket {
     epoch: u64,
+    goal_wake: Option<super::queue::GoalWakePin>,
     operation_id: uuid::Uuid,
     session_id: uuid::Uuid,
     expires: Instant,
@@ -69,6 +70,7 @@ impl InstantEnrichmentTicket {
         }
         Some(Self {
             epoch: session.instant_enrichment_epoch(),
+            goal_wake: None,
             operation_id: uuid::Uuid::new_v4(),
             session_id: session.delivery_save_id,
             expires: Instant::now() + RESULT_LIFETIME,
@@ -77,15 +79,38 @@ impl InstantEnrichmentTicket {
             mode: session.thread.mode.clone(),
             worktree: session.thread.worktree.clone(),
             task: session.thread.task_meta.clone(),
-            lineage: [session.thread.parent_id.clone(), session.thread.root_chat_id.clone(), session.thread.link_type.clone()],
+            lineage: [
+                session.thread.parent_id.clone(),
+                session.thread.root_chat_id.clone(),
+                session.thread.link_type.clone(),
+            ],
             auto_knowledge: session.turn_auto_enrichment_enabled(),
             source_root: crate::coordination::scope::session_source_root(session),
             policy: policy.policy.clone(),
-            policy_generation: app.gcx.tool_catalog_generations.privacy.load(Ordering::Acquire),
-            capabilities_generation: app.gcx.tool_catalog_generations.capabilities.load(Ordering::Acquire),
+            policy_generation: app
+                .gcx
+                .tool_catalog_generations
+                .privacy
+                .load(Ordering::Acquire),
+            capabilities_generation: app
+                .gcx
+                .tool_catalog_generations
+                .capabilities
+                .load(Ordering::Acquire),
             enrichment_generation: app.gcx.enrichment_generation.load(Ordering::Acquire),
-            workspace_roots: app.gcx.documents_state.workspace_folders.try_lock().ok()?.clone(),
+            workspace_roots: app
+                .gcx
+                .documents_state
+                .workspace_folders
+                .try_lock()
+                .ok()?
+                .clone(),
         })
+    }
+
+    pub(super) fn with_goal_wake(mut self, goal_wake: Option<super::queue::GoalWakePin>) -> Self {
+        self.goal_wake = goal_wake;
+        self
     }
 
     pub(crate) fn operation_id(&self) -> uuid::Uuid {
@@ -97,30 +122,49 @@ impl InstantEnrichmentTicket {
     }
 
     pub(crate) fn is_current(&self, app: &AppState, session: &ChatSession) -> bool {
-        let Ok(policy) = app.gcx.privacy_policy_load.try_read() else { return false };
-        let Ok(workspaces) = app.gcx.documents_state.workspace_folders.try_lock() else { return false };
+        let Ok(policy) = app.gcx.privacy_policy_load.try_read() else {
+            return false;
+        };
+        let Ok(workspaces) = app.gcx.documents_state.workspace_folders.try_lock() else {
+            return false;
+        };
         Instant::now() < self.expires
             && !app.runtime.shutdown_flag.load(Ordering::Relaxed)
             && !session.closed
             && !session.abort_flag.load(Ordering::SeqCst)
             && self.session_id == session.delivery_save_id
             && self.epoch == session.instant_enrichment_epoch()
+            && self
+                .goal_wake
+                .as_ref()
+                .is_none_or(|pin| pin.is_current(session))
             && self.prompt_id.as_deref() == current_prompt_id(session)
             && self.model == session.thread.model
             && self.mode == session.thread.mode
             && self.worktree == session.thread.worktree
             && self.task == session.thread.task_meta
-            && self.lineage.each_ref().map(Option::as_deref) == [
-                session.thread.parent_id.as_deref(),
-                session.thread.root_chat_id.as_deref(),
-                session.thread.link_type.as_deref(),
-            ]
+            && self.lineage.each_ref().map(Option::as_deref)
+                == [
+                    session.thread.parent_id.as_deref(),
+                    session.thread.root_chat_id.as_deref(),
+                    session.thread.link_type.as_deref(),
+                ]
             && self.auto_knowledge == session.turn_auto_enrichment_enabled()
             && self.source_root == crate::coordination::scope::session_source_root(session)
             && policy.error.is_none()
             && Arc::ptr_eq(&self.policy, &policy.policy)
-            && self.policy_generation == app.gcx.tool_catalog_generations.privacy.load(Ordering::Acquire)
-            && self.capabilities_generation == app.gcx.tool_catalog_generations.capabilities.load(Ordering::Acquire)
+            && self.policy_generation
+                == app
+                    .gcx
+                    .tool_catalog_generations
+                    .privacy
+                    .load(Ordering::Acquire)
+            && self.capabilities_generation
+                == app
+                    .gcx
+                    .tool_catalog_generations
+                    .capabilities
+                    .load(Ordering::Acquire)
             && self.enrichment_generation == app.gcx.enrichment_generation.load(Ordering::Acquire)
             && self.workspace_roots == *workspaces
     }
@@ -133,7 +177,9 @@ fn current_prompt_id(session: &ChatSession) -> Option<&str> {
         .rev()
         .find(|message| {
             super::generation::is_prompt_turn_message(message)
-                && !message.extra.contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
+                && !message
+                    .extra
+                    .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
         })
         .map(|message| message.message_id.as_str())
 }
@@ -201,18 +247,20 @@ pub(super) fn deliver_late<T: Send + 'static>(
             let mut lookup = lookup;
             let output = lookup.task.as_mut().expect("lookup owns its task").await.ok().flatten();
             if let Some(result) = output.and_then(summarize) {
-                let Some(session) = session.upgrade() else { return };
+                let Some(session) = session.upgrade() else {
+                    return;
+                };
                 let appended = {
                     let mut session = session.lock().await;
-                    Instant::now() < expires && session.accept_instant_enrichment(&app, &ticket, result)
+                    Instant::now() < expires
+                        && session.accept_instant_enrichment(&app, &ticket, result)
                 };
                 if appended {
-                    super::trajectories::maybe_save_trajectory_background(
-                        app, session,
-                    );
+                    super::trajectories::maybe_save_trajectory_background(app, session);
                 }
             }
-        }).await;
+        })
+        .await;
     })
 }
 
@@ -281,21 +329,43 @@ mod tests {
             serde_json::json!({}),
         );
         live.add_message(early_work);
-        live.add_message(ChatMessage::new("assistant".into(), "already answered".into()));
+        live.add_message(ChatMessage::new(
+            "assistant".into(),
+            "already answered".into(),
+        ));
         let state = live.runtime.state.clone();
         let session = Arc::new(Mutex::new(live));
         let expires = Instant::now() + LOOKUP_LIFETIME;
-        let lookup = spawn_lookup(expires, async { Some("private text never reaches the session") }).unwrap();
-        let delivered = deliver_late(app.clone(), &session, ticket.clone(), lookup, expires,
-            |_| Some(InstantEnrichmentResult::Knowledge));
+        let lookup = spawn_lookup(expires, async {
+            Some("private text never reaches the session")
+        })
+        .unwrap();
+        let delivered = deliver_late(
+            app.clone(),
+            &session,
+            ticket.clone(),
+            lookup,
+            expires,
+            |_| Some(InstantEnrichmentResult::Knowledge),
+        );
         delivered.await.unwrap();
         let mut live = session.lock().await;
         assert_eq!(live.messages.len(), 4);
-        assert_eq!(live.messages[2].content.content_text_only(), "already answered");
+        assert_eq!(
+            live.messages[2].content.content_text_only(),
+            "already answered"
+        );
         let summary = &live.messages[3];
-        assert!(refact_chat_api::diagnostics::is_never_model_visible(summary));
-        assert!(!serde_json::to_string(summary).unwrap().contains("private text"));
-        assert_eq!(summary.content.content_text_only(), InstantEnrichmentResult::Knowledge.ui_summary());
+        assert!(refact_chat_api::diagnostics::is_never_model_visible(
+            summary
+        ));
+        assert!(!serde_json::to_string(summary)
+            .unwrap()
+            .contains("private text"));
+        assert_eq!(
+            summary.content.content_text_only(),
+            InstantEnrichmentResult::Knowledge.ui_summary()
+        );
         assert!(live.command_queue.is_empty());
         assert!(live.delivery_wake_sources.is_empty());
         assert_eq!(live.turn_depth, 0);
@@ -305,7 +375,11 @@ mod tests {
         assert!(!live.accept_instant_enrichment(&app, &ticket, InstantEnrichmentResult::Knowledge));
         let open_window = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         live.draft_message = Some(ChatMessage::new("assistant".into(), "streaming".into()));
-        assert!(!live.accept_instant_enrichment(&app, &open_window, InstantEnrichmentResult::ProjectWork));
+        assert!(!live.accept_instant_enrichment(
+            &app,
+            &open_window,
+            InstantEnrichmentResult::ProjectWork
+        ));
         assert_eq!(live.messages.len(), count);
         live.draft_message = None;
         assert!(live.drain_instant_enrichment(&app));
@@ -314,18 +388,34 @@ mod tests {
         let count = live.messages.len();
         let stale_by_model = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         live.thread.model.push_str("/other");
-        assert!(!live.accept_instant_enrichment(&app, &stale_by_model, InstantEnrichmentResult::ProjectWork));
+        assert!(!live.accept_instant_enrichment(
+            &app,
+            &stale_by_model,
+            InstantEnrichmentResult::ProjectWork
+        ));
         let stale_by_privacy = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         app.gcx.tool_catalog_generations.advance_privacy();
-        assert!(!live.accept_instant_enrichment(&app, &stale_by_privacy, InstantEnrichmentResult::ProjectWork));
+        assert!(!live.accept_instant_enrichment(
+            &app,
+            &stale_by_privacy,
+            InstantEnrichmentResult::ProjectWork
+        ));
         let stale_by_stop = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         live.abort_stream();
         live.abort_flag.store(false, Ordering::SeqCst);
-        assert!(!live.accept_instant_enrichment(&app, &stale_by_stop, InstantEnrichmentResult::ProjectWork));
+        assert!(!live.accept_instant_enrichment(
+            &app,
+            &stale_by_stop,
+            InstantEnrichmentResult::ProjectWork
+        ));
         let stale_by_restore = InstantEnrichmentTicket::capture(&app, &live).unwrap();
         let replacement = live.messages.clone();
         live.replace_messages(replacement);
-        assert!(!live.accept_instant_enrichment(&app, &stale_by_restore, InstantEnrichmentResult::ProjectWork));
+        assert!(!live.accept_instant_enrichment(
+            &app,
+            &stale_by_restore,
+            InstantEnrichmentResult::ProjectWork
+        ));
         assert_eq!(live.messages.len(), count);
         assert!(live.command_queue.is_empty());
         assert!(live.delivery_wake_sources.is_empty());

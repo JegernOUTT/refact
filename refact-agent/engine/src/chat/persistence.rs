@@ -128,6 +128,10 @@ impl Source {
         status
     }
 
+    pub(super) fn has_saved_backing(&self) -> bool {
+        self.0.backing.lock().unwrap().pin.is_some()
+    }
+
     pub(super) fn matches_backing(&self, pin: FilePin) -> bool {
         let backing = self.0.backing.lock().unwrap();
         pin.is_some() && (backing.publishing == pin || backing.pin == pin)
@@ -159,7 +163,9 @@ struct RegistryInner {
 }
 
 impl Default for Registry {
-    fn default() -> Self { Self::new(4) }
+    fn default() -> Self {
+        Self::new(4)
+    }
 }
 
 impl Registry {
@@ -177,7 +183,12 @@ impl Registry {
     pub(super) async fn block_writers(&self) -> tokio::sync::OwnedSemaphorePermit {
         let capacity = self.0.capacity.available_permits();
         assert!(capacity > 0);
-        self.0.capacity.clone().acquire_many_owned(capacity as u32).await.unwrap()
+        self.0
+            .capacity
+            .clone()
+            .acquire_many_owned(capacity as u32)
+            .await
+            .unwrap()
     }
 
     pub(super) fn bind(
@@ -201,7 +212,11 @@ impl Registry {
                     current: Mutex::new(None),
                     ready: Arc::new(Notify::new()),
                 });
-                tokio::spawn(run_source(Arc::downgrade(&self.0), key.clone(), slot.clone()));
+                tokio::spawn(run_source(
+                    Arc::downgrade(&self.0),
+                    key.clone(),
+                    slot.clone(),
+                ));
                 slot
             })
             .clone();
@@ -218,7 +233,10 @@ impl Registry {
             key: key.clone(),
             relative_path,
             capture: Box::new(capture),
-            backing: Mutex::new(Backing { pin, publishing: None }),
+            backing: Mutex::new(Backing {
+                pin,
+                publishing: None,
+            }),
             state: Mutex::new(state),
             revoked: AtomicBool::new(false),
             ready: slot.ready.clone(),
@@ -381,7 +399,10 @@ async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, sl
                             },
                             sync_directory,
                         );
-                        *source.0.backing.lock().unwrap() = Backing { pin, publishing: None };
+                        *source.0.backing.lock().unwrap() = Backing {
+                            pin,
+                            publishing: None,
+                        };
                         let _ = tx.send(result);
                     });
                 let result = if started.is_ok() {

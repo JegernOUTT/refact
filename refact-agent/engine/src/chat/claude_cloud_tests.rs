@@ -49,6 +49,7 @@ async fn custom_bearer_full_request_omits_internal_config_and_subscription_mutat
     model.extra_headers = runtime.extra_headers;
     let params = StreamRunParams {
         recovery_budget: None,
+        goal_run: None,
         llm_request: LlmRequest::new(
             model.id.clone(),
             vec![crate::call_validation::ChatMessage::new(
@@ -84,6 +85,7 @@ async fn secondary_claude_stream_refuses_restricted_filenames_before_dispatch() 
     model.endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     let params = StreamRunParams {
         recovery_budget: None,
+        goal_run: None,
         llm_request: LlmRequest::new(
             model.id.clone(),
             vec![
@@ -113,7 +115,12 @@ async fn secondary_claude_stream_refuses_restricted_filenames_before_dispatch() 
     })
     .await
     .unwrap();
-    assert!(error.message.starts_with("Filename privacy rules do not allow"), "{error}");
+    assert!(
+        error
+            .message
+            .starts_with("Filename privacy rules do not allow"),
+        "{error}"
+    );
 }
 
 fn crc(bytes: &[u8]) -> u32 {
@@ -133,8 +140,15 @@ fn frame(event: &str) -> Vec<u8> {
         &json!({"bytes": base64::engine::general_purpose::STANDARD.encode(event)}),
     )
     .unwrap();
+    frame_with_headers(
+        [(":message-type", "event"), (":event-type", "chunk")],
+        &payload,
+    )
+}
+
+fn frame_with_headers(fields: [(&str, &str); 2], payload: &[u8]) -> Vec<u8> {
     let mut headers = Vec::new();
-    for (key, value) in [(":message-type", "event"), (":event-type", "chunk")] {
+    for (key, value) in fields {
         headers.push(key.len() as u8);
         headers.extend(key.as_bytes());
         headers.push(7);
@@ -146,7 +160,7 @@ fn frame(event: &str) -> Vec<u8> {
     bytes.extend((headers.len() as u32).to_be_bytes());
     bytes.extend(crc(&bytes).to_be_bytes());
     bytes.extend(headers);
-    bytes.extend(payload);
+    bytes.extend_from_slice(payload);
     bytes.extend(crc(&bytes).to_be_bytes());
     bytes
 }
@@ -154,16 +168,39 @@ fn frame(event: &str) -> Vec<u8> {
 #[tokio::test(start_paused = true)]
 async fn ndjson_stream_keeps_original_idle_origin_after_noop_records_and_live_update() {
     for (bedrock, frame, format) in [
-        (true, frame(r#"{"type":"ping"}"#), WireFormat::AnthropicMessages),
-        (false, b"{\"done\":false}\n".to_vec(), WireFormat::OllamaNative),
+        (
+            true,
+            frame(r#"{"type":"ping"}"#),
+            WireFormat::AnthropicMessages,
+        ),
+        (
+            false,
+            b"{\"done\":false}\n".to_vec(),
+            WireFormat::OllamaNative,
+        ),
     ] {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (settings, deadlines) = tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(8)));
+        let (settings, deadlines) =
+            tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(8)));
         let stream = futures::stream::unfold(rx, |mut rx| async {
-            rx.recv().await.map(|bytes| (Ok(hyper::body::Bytes::from(bytes)), rx))
+            rx.recv()
+                .await
+                .map(|bytes| (Ok(hyper::body::Bytes::from(bytes)), rx))
         });
         let mut collector = ReplayCollector::default();
-        let consume = consume_llm_ndjson_frames(stream, get_adapter(format), "", None, None, &mut collector, None, None, bedrock, deadlines);
+        let consume = consume_llm_ndjson_frames(
+            stream,
+            get_adapter(format),
+            "",
+            None,
+            None,
+            &mut collector,
+            None,
+            None,
+            bedrock,
+            false,
+            deadlines,
+        );
         tokio::pin!(consume);
         let start = tokio::time::Instant::now();
         assert!(futures::poll!(&mut consume).is_pending());
@@ -214,6 +251,135 @@ async fn response_with_status(bytes: Vec<u8>, status: reqwest::StatusCode) -> re
 }
 
 #[tokio::test]
+async fn durable_bedrock_reports_coalesced_refusal_without_waiting_for_eof() {
+    let event = frame(r#"{"type":"ping"}"#);
+    let refusal = frame_with_headers(
+        [
+            (":message-type", "exception"),
+            (":exception-type", "accessDeniedException"),
+        ],
+        b"{}",
+    );
+    let stream = futures::stream::iter([Ok(hyper::body::Bytes::from([event, refusal].concat()))])
+        .chain(futures::stream::pending());
+    let (_settings, deadlines) =
+        tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(10)));
+    let mut collector = ReplayCollector::default();
+    let consume = consume_llm_ndjson_frames(
+        stream,
+        get_adapter(WireFormat::AnthropicMessages),
+        "",
+        None,
+        None,
+        &mut collector,
+        None,
+        None,
+        true,
+        true,
+        deadlines,
+    );
+    tokio::pin!(consume);
+    let std::task::Poll::Ready(result) = futures::poll!(&mut consume) else {
+        panic!("complete provider refusal must not wait for EOF");
+    };
+    assert_eq!(
+        result.err().as_deref(),
+        Some("Bedrock stream exception: accessDeniedException: access denied"),
+    );
+}
+
+#[tokio::test]
+async fn durable_stream_eof_distinguishes_truncation_from_provider_refusal() {
+    let event = frame(r#"{"type":"ping"}"#);
+    let refusal = frame_with_headers(
+        [
+            (":message-type", "exception"),
+            (":exception-type", "accessDeniedException"),
+        ],
+        b"{}",
+    );
+    let (_, deadlines) =
+        tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(10)));
+    for (bedrock, chunks, expected) in [
+        (
+            true,
+            vec![[event.clone(), refusal.clone()].concat()],
+            Some("Bedrock stream exception: accessDeniedException: access denied"),
+        ),
+        (
+            true,
+            vec![event.clone(), refusal],
+            Some("Bedrock stream exception: accessDeniedException: access denied"),
+        ),
+        (
+            true,
+            vec![event[..event.len() - 1].to_vec()],
+            Some(DELIVERY_UNKNOWN),
+        ),
+        (
+            false,
+            vec![br#"{"message":"#.to_vec()],
+            Some(DELIVERY_UNKNOWN),
+        ),
+        (
+            false,
+            vec![b"{\"message\":\"\xe2\x82".to_vec()],
+            Some(DELIVERY_UNKNOWN),
+        ),
+        (
+            false,
+            vec![br#"{"done":tru "#.to_vec()],
+            Some(DELIVERY_UNKNOWN),
+        ),
+        (
+            false,
+            vec!["{\"done\":tru\u{2003}".as_bytes().to_vec()],
+            Some(DELIVERY_UNKNOWN),
+        ),
+        (
+            false,
+            vec![br#"{"error":"fixture refusal"}"#.to_vec()],
+            Some("LLM error: fixture refusal"),
+        ),
+        (
+            false,
+            vec![br#"{"message":{"content":"done"},"done":true}"#.to_vec()],
+            None,
+        ),
+    ] {
+        let format = if bedrock {
+            WireFormat::AnthropicMessages
+        } else {
+            WireFormat::OllamaNative
+        };
+        let stream = futures::stream::iter(
+            chunks
+                .into_iter()
+                .map(|bytes| Ok(hyper::body::Bytes::from(bytes))),
+        );
+        let mut collector = ReplayCollector::default();
+        let result = consume_llm_ndjson_frames(
+            stream,
+            get_adapter(format),
+            "",
+            None,
+            None,
+            &mut collector,
+            None,
+            None,
+            bedrock,
+            true,
+            deadlines.clone(),
+        )
+        .await;
+        match expected {
+            Some(expected) => assert_eq!(result.err().as_deref(), Some(expected)),
+            None => assert_eq!(result.unwrap()[0].content, "done"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn bedrock_binary_collector_text_and_truncation() {
     let text = frame(
         r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
@@ -230,6 +396,7 @@ async fn bedrock_binary_collector_text_and_truncation() {
         None,
         None,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -246,6 +413,7 @@ async fn bedrock_binary_collector_text_and_truncation() {
         None,
         None,
         true,
+        false,
     )
     .await
     .err()
@@ -277,6 +445,7 @@ async fn bedrock_errors_retain_partial_output_and_cancel_is_terminal() {
         None,
         None,
         true,
+        false,
     )
     .await;
     assert!(result.err().unwrap().contains("overloaded"));
@@ -291,6 +460,7 @@ async fn bedrock_errors_retain_partial_output_and_cancel_is_terminal() {
         None,
         None,
         true,
+        false,
     )
     .await;
     assert_eq!(result.err().unwrap(), ABORT_ERROR_MESSAGE);
@@ -320,6 +490,7 @@ async fn bedrock_binary_collector_preserves_tools_and_usage() {
         None,
         None,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -389,6 +560,7 @@ fn retry_params(config: Option<ClaudeTransportConfig>) -> StreamRunParams {
     }
     StreamRunParams {
         recovery_budget: None,
+        goal_run: None,
         llm_request: LlmRequest::new(
             model.id.clone(),
             vec![crate::call_validation::ChatMessage::new(
@@ -632,8 +804,11 @@ async fn subscription_oauth_rejection_still_retries_bearer_without_cloud_transpo
     params.recovery_budget = Some(budget.clone());
     params.model_rec.endpoint = format!("http://{address}");
     let mut prepared = retry_prepared(&params);
-    set_bearer_authorization_header(&mut Arc::get_mut(&mut prepared.http_parts).unwrap().headers, "subscription-rejected")
-        .unwrap();
+    set_bearer_authorization_header(
+        &mut Arc::get_mut(&mut prepared.http_parts).unwrap().headers,
+        "subscription-rejected",
+    )
+    .unwrap();
     let mut provider = crate::providers::claude_code::ClaudeCodeProvider::default();
     provider.oauth_tokens.access_token = "subscription-fresh".into();
     provider.oauth_tokens.expires_at = i64::MAX;

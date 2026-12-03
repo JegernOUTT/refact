@@ -393,6 +393,7 @@ pub struct GlobalContext {
     pub card_verifier_requests: StdMutex<HashMap<u64, crate::chat::verifier::VerifyCardRequest>>,
     pub cmdline: CommandLine,
     pub http_client: reqwest::Client,
+    goal_http_client: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>>,
     pub(crate) event_bus: Arc<crate::event_bus::hub::Hub>,
     pub(crate) mcp_events: crate::integrations::mcp::event_state::McpEventState,
     pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
@@ -492,6 +493,14 @@ pub struct GlobalContext {
 pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type alias, confusing
 
 impl GlobalContext {
+    pub(crate) fn goal_http_client(&self) -> Result<reqwest::Client, &reqwest::Error> {
+        self.goal_http_client.get_or_init(|| {
+            build_shared_http_client_builder(self.cmdline.insecure)
+                .retry(reqwest::retry::never())
+                .build()
+        }).as_ref().cloned()
+    }
+
     pub(crate) fn request_shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
@@ -1100,6 +1109,31 @@ fn stable_cached_caps(
     state.caps.clone()
 }
 
+pub(crate) fn caps_snapshot_is_current(
+    gcx: &GlobalContext,
+    generation: u64,
+    expected: &Arc<CodeAssistantCaps>,
+) -> bool {
+    let Ok(workspace) = gcx.documents_state.workspace_folders.try_lock() else {
+        return false;
+    };
+    let Ok(providers) = gcx.providers.try_read() else {
+        return false;
+    };
+    let Ok(state) = gcx.caps_state.try_read() else {
+        return false;
+    };
+    let probe = CapsConfigProbe {
+        generation,
+        provider_revision: providers.caps_revision(),
+        project_root: workspace.first().cloned(),
+    };
+    state.last_error.is_empty()
+        && state.caps.as_ref().is_some_and(|caps| Arc::ptr_eq(caps, expected))
+        && gcx.caps_config_probe.try_lock().is_ok_and(|current| current.as_ref() == Some(&probe))
+        && gcx.client_state_refresh.caps_generation() == generation
+}
+
 pub(crate) fn refresh_restored_oauth_caps(gcx: Arc<GlobalContext>, provider_id: String) {
     tokio::spawn(async move {
         let generation = gcx.client_state_refresh.caps_generation();
@@ -1387,6 +1421,7 @@ pub async fn create_global_context(
         card_verifier_requests: StdMutex::new(HashMap::new()),
         cmdline: cmdline.clone(),
         http_client: http_client.clone(),
+        goal_http_client: Default::default(),
         event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
         mcp_events: Default::default(),
         hook_catalog: Default::default(),
@@ -2086,6 +2121,7 @@ pub mod tests {
             draft_settings: Default::default(),
             cmdline,
             http_client,
+            goal_http_client: Default::default(),
             event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
             mcp_events: Default::default(),
             hook_catalog: Default::default(),

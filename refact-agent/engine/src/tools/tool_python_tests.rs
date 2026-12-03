@@ -1,4 +1,82 @@
 use super::*;
+#[tokio::test]
+async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session() {
+    use crate::chat::goal_execution::GoalExecution;
+    use crate::chat::types::ChatSession;
+    use refact_chat_api::{PythonRunLiveStatus, PythonRunSnapshot};
+    use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+    use refact_chat_api::PythonRunUpdate;
+    use refact_work_core::store::{CoordinationStore, records::now_ms};
+    use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+
+    let (_dir, app, _ccx) = fixture().await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.runtime.python_runs.push(PythonRunSnapshot {
+        tool_call_id: "call".into(), run_id: "run".into(),
+        status: PythonRunLiveStatus::Running, started_at_ms: 1,
+        calls: vec![], stdout_tail: String::new(), displays: vec![],
+    });
+    let settings = CoordinationSettings::default();
+    let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+    let access = store.authorize(ProjectKey::new("python-progress"));
+    let key = WorkKey::goal("python-progress");
+    let goal = store.import_goal_work(
+        &access, &key, "python-test", json!({"status":"active"}),
+    ).await.unwrap();
+    let leases = Arc::new(
+        LeaseManager::new(store.clone(), access.clone(), "python-engine", &settings).unwrap(),
+    );
+    let (mut intent, authority) = LaunchIntent::claim_for_goal(
+        leases, key.run(1), goal.revision, "python-test",
+    ).await.unwrap();
+    intent.dispatched(now_ms()).await.unwrap();
+    intent.acknowledged(now_ms()).await.unwrap();
+    let pin = {
+        let live = session.lock().await;
+        Arc::new(GoalExecution::capture(authority, &session, &live).unwrap())
+    };
+    let (updates, _) = tokio::sync::mpsc::unbounded_channel();
+    let progress = Progress {
+        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
+        goal_execution: Some(pin.clone()), calls: Mutex::new(vec![]),
+        changed_files: Mutex::new(indexmap::IndexSet::new()), updates,
+    };
+    progress.update(PythonRunUpdate::Stdout { text: "before".into() }).await;
+    assert_eq!(session.lock().await.runtime.python_runs[0].stdout_tail, "before");
+
+    let replacement = Arc::new(AMutex::new(ChatSession::new("python-test".into())));
+    replacement.lock().await.runtime.python_runs.push(PythonRunSnapshot {
+        tool_call_id: "call".into(), run_id: "run".into(),
+        status: PythonRunLiveStatus::Running, started_at_ms: 2,
+        calls: vec![], stdout_tail: String::new(), displays: vec![],
+    });
+    app.chat.sessions.write().await.insert("python-test".into(), replacement.clone());
+    progress.update(PythonRunUpdate::Stdout { text: "replacement".into() }).await;
+    assert!(replacement.lock().await.runtime.python_runs[0].stdout_tail.is_empty());
+
+    let mut cleanup = RunCleanup {
+        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
+        goal_execution: Some(pin.clone()), armed: true,
+    };
+    cleanup.finish().await;
+    assert_eq!(replacement.lock().await.runtime.python_runs.len(), 1);
+    assert_eq!(session.lock().await.runtime.python_runs.len(), 1);
+
+    app.chat.sessions.write().await.insert("python-test".into(), session.clone());
+    session.lock().await.begin_execution_origin();
+    let mut rotated_cleanup = RunCleanup {
+        app: app.clone(), chat: "python-test".into(), call: "call".into(), run: "run".into(),
+        goal_execution: Some(pin), armed: true,
+    };
+    rotated_cleanup.finish().await;
+    assert_eq!(session.lock().await.runtime.python_runs.len(), 1);
+
+    store.stop_goal_work_guarded(
+        &access, &key, goal.revision, "python-test", json!({"status":"stopped"}), (),
+    ).await.unwrap();
+    intent.terminal(now_ms()).await.unwrap();
+}
+
 #[test]
 fn render_respects_result_char_budget() {
     let extra = json!({"error":{"type":"Error","message":"x".repeat(5000),"traceback":"trace"},"state":{"persisted":true}});

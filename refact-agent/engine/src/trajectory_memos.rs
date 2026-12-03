@@ -1522,7 +1522,7 @@ fn dedupe_memo_candidates(
         .collect()
 }
 
-fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn trajectory_project_root(path: &Path) -> Option<PathBuf> {
     let mut parent = path.parent();
     while let Some(dir) = parent {
         if dir.file_name().and_then(|name| name.to_str()) == Some("trajectories") {

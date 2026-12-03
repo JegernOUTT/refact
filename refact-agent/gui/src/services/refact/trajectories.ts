@@ -43,6 +43,7 @@ export type TrajectoryMeta = {
   tasks_total: number;
   tasks_done: number;
   tasks_failed: number;
+  alias?: string;
 };
 
 export type TrajectoryData = {

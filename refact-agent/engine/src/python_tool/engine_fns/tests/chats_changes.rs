@@ -96,7 +96,7 @@ fn error_type(m: &ChatMessage) -> Value {
 }
 
 #[tokio::test]
-async fn set_params_applies_to_an_idle_chat_and_refuses_busy_unknown_and_this_chat() {
+async fn set_params_applies_to_an_idle_chat_and_refuses_unknown_and_this_chat() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-idle", |s| {
@@ -114,14 +114,8 @@ async fn set_params_applies_to_an_idle_chat_and_refuses_busy_unknown_and_this_ch
         s.thread.model == "zone/model-b" && s.thread.mode == "agent"
     })
     .await;
-    let busy = other(&app, "zone-busy", |s| {
-        s.runtime.state = refact_chat_api::SessionState::Generating
-    })
-    .await;
-    let _ = busy;
     let before: Vec<String> = app.chat.sessions.read().await.keys().cloned().collect();
     for (id, kind) in [
-        ("zone-busy", "PermissionError"),
         ("zone-unknown-chat", "TypeError"),
         ("python-test", "TypeError"),
     ] {

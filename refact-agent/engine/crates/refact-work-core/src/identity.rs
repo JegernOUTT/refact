@@ -6,15 +6,21 @@ use std::fmt;
 pub enum RuntimeKind {
     Trajectory,
     BackgroundAgent,
+    Goal,
 }
 
 impl RuntimeKind {
-    pub const ALL: [RuntimeKind; 2] = [RuntimeKind::Trajectory, RuntimeKind::BackgroundAgent];
+    pub const ALL: [RuntimeKind; 3] = [
+        RuntimeKind::Trajectory,
+        RuntimeKind::BackgroundAgent,
+        RuntimeKind::Goal,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             RuntimeKind::Trajectory => "trajectory",
             RuntimeKind::BackgroundAgent => "background_agent",
+            RuntimeKind::Goal => "goal",
         }
     }
 
@@ -51,6 +57,10 @@ impl WorkKey {
         WorkKey::new(RuntimeKind::BackgroundAgent, id)
     }
 
+    pub fn goal(id: impl Into<String>) -> Self {
+        WorkKey::new(RuntimeKind::Goal, id)
+    }
+
     pub fn run(&self, attempt: u64) -> RunKey {
         RunKey {
             work: self.clone(),
@@ -81,6 +91,10 @@ impl RunKey {
 
     pub fn runtime(&self) -> RuntimeKind {
         self.work.runtime
+    }
+
+    pub fn lease_key(&self) -> String {
+        format!("run:{self}")
     }
 }
 

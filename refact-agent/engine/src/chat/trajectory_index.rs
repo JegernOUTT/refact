@@ -5003,6 +5003,7 @@ pub fn meta_from_entry(_dir: &Path, entry: &TrajectoryIndexEntry) -> TrajectoryM
         total_cache_read_tokens: entry.total_cache_read_tokens,
         total_cache_creation_tokens: entry.total_cache_creation_tokens,
         total_cost_usd: entry.total_cost_usd,
+        alias: None,
         source,
     }
 }

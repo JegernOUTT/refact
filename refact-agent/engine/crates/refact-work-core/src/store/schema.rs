@@ -8,9 +8,12 @@ pub const MIGRATIONS: &[&str] = &[
     V7_DISAGREEMENTS,
     V8_CAUSAL_EVENTS,
     V9_CLAIMS,
+    V10_GOAL_WORK,
+    V11_GOAL_ATTEMPT_WATERMARK,
 ];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+pub(super) const GOAL_WORK_SCHEMA_VERSION: i64 = 10;
 
 const V1_COORDINATION_CORE: &str = "
 CREATE TABLE engine_instances (
@@ -204,4 +207,24 @@ CREATE INDEX idx_claims_subject
     ON claims (project, subject_kind, subject_ref, updated_at_ms);
 CREATE INDEX idx_claims_status
     ON claims (project, status, updated_at_ms);
+";
+
+const V10_GOAL_WORK: &str = "
+CREATE TABLE goal_work (
+    project TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    origin_chat_id TEXT NOT NULL,
+    controller_chat_id TEXT,
+    custody_revision INTEGER NOT NULL CHECK (custody_revision > 0),
+    state_revision INTEGER NOT NULL CHECK (state_revision > 0),
+    state_json TEXT NOT NULL,
+    PRIMARY KEY (project, goal_id)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX idx_goal_work_controller
+    ON goal_work (project, controller_chat_id) WHERE controller_chat_id IS NOT NULL;
+";
+
+const V11_GOAL_ATTEMPT_WATERMARK: &str = "
+ALTER TABLE goal_work ADD COLUMN last_attempt INTEGER NOT NULL DEFAULT 0 CHECK (last_attempt >= 0);
+ALTER TABLE goal_work ADD COLUMN attempt_custody_revision INTEGER;
 ";

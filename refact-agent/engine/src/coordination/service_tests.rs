@@ -1,3 +1,4 @@
+use super::error::WorkError;
 use super::service::*;
 use super::types::*;
 use super::scope::WorkCaller;
@@ -37,6 +38,57 @@ async fn fixture() -> (AppState, tempfile::TempDir, WorkCaller) {
             .insert(id.into(), Arc::new(Mutex::new(session)));
     }
     (app, dir, caller)
+}
+
+#[serial(runtime_settings)]
+#[tokio::test]
+async fn retained_goal_inspection_is_scoped_and_omits_state() {
+    use refact_privacy::{PrivacyPolicy, Zone};
+    use refact_work_core::WorkKey;
+    let (app, dir, mut caller) = fixture().await;
+    let key = WorkKey::goal("deleted-parent:goal-id");
+    let path = crate::chat::goal_retention::store_path(dir.path()).unwrap();
+    let request = InspectRequest {
+        selector: InspectSelector::Work { work_id: key.to_string() },
+        cursor: None,
+        limit: None,
+    };
+    caller.model = None;
+    assert_eq!(inspect(&app, &caller, request.clone()).await.unwrap_err().code, WorkError::not_visible().code);
+    assert!(!path.exists(), "inspection must not create the project database");
+
+    let (store, access) = crate::chat::goal_retention::open_store(dir.path()).await.unwrap();
+    let retained = store.retain_unassigned_goal_work(&access, &key, "deleted-parent",
+        serde_json::json!({"private_payload":"must-not-leave-store"})).await.unwrap();
+    let visible = inspect(&app, &caller, request.clone()).await.unwrap();
+    let result = serde_json::to_value(visible).unwrap();
+    assert_eq!(result["page_unit"], "work");
+    assert_eq!(result["returned"], 0);
+    assert_eq!(result["rows"], serde_json::json!([]));
+    assert_eq!(result["goal_work"]["key"], serde_json::json!(key));
+    assert_eq!(result["goal_work"]["revision"], serde_json::json!(retained.revision));
+    assert!(result["goal_work"]["controller_chat_id"].is_null());
+    assert!(!result.to_string().contains("must-not-leave-store"));
+
+    caller.model = Some(crate::caps::BaseModelRecord { id: "trusted/model".into(), ..Default::default() });
+    assert!(inspect(&app, &caller, request.clone()).await.is_ok());
+    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+        zones: vec![Zone { name: "retained goals".into(), patterns: vec![path.to_string_lossy().into()], send_to: vec!["other".into()] }],
+        ..Default::default()
+    });
+    assert_eq!(inspect(&app, &caller, request.clone()).await.unwrap_err().code, WorkError::not_visible().code);
+
+    let (foreign_app, foreign, mut foreign_caller) = fixture().await;
+    foreign_caller.model = None;
+    let (foreign_store, foreign_access) = crate::chat::goal_retention::open_store(foreign.path()).await.unwrap();
+    let same_db_foreign_access = foreign_store.authorize(access.project().clone());
+    foreign_store.retain_unassigned_goal_work(&same_db_foreign_access, &key,
+        "foreign-backing-record", serde_json::json!(null)).await.unwrap();
+    assert_eq!(inspect(&foreign_app, &foreign_caller, request.clone()).await.unwrap_err().code, WorkError::not_visible().code);
+    foreign_store.retain_unassigned_goal_work(&foreign_access, &key,
+        "foreign-project-record", serde_json::json!(null)).await.unwrap();
+    assert_eq!(inspect(&foreign_app, &foreign_caller, request).await.unwrap().goal_work.unwrap().origin_chat_id,
+        "foreign-project-record");
 }
 
 /// Register one worktree against the fixture project exactly as the worktree
@@ -796,4 +848,106 @@ async fn direct_inventory_cursor_refuses_changed_projection_privacy_receipt() {
         .unwrap_err();
     assert_eq!(error.code, "policy_unavailable");
     assert_eq!(app.work_views.page_selections(), 0);
+}
+
+
+#[serial(runtime_settings)]
+#[tokio::test]
+async fn collisions_explain_matches_across_live_goal_and_mail_work() {
+    use refact_work_core::WorkKey;
+    let (app, dir, caller) = fixture().await;
+    let (store, access) = crate::chat::goal_retention::open_store(dir.path()).await.unwrap();
+    let source = dir.path().join("src/billing.rs");
+    store
+        .retain_unassigned_goal_work(
+            &access,
+            &WorkKey::goal("finished:goal-1"),
+            "finished",
+            serde_json::json!({
+                "goal": {"content": "Keep the invoice rounding contract stable", "status": "completed", "criteria": []},
+                "source_paths": [source],
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .retain_unassigned_goal_work(
+            &access,
+            &WorkKey::goal("other:goal-2"),
+            "other",
+            serde_json::json!({"goal": {"content": "Unrelated docs cleanup", "status": "paused", "criteria": []}}),
+        )
+        .await
+        .unwrap();
+    crate::chat::mail::create(
+        &dunce::canonicalize(dir.path()).unwrap(),
+        crate::chat::mail::MailKind::Request,
+        "a",
+        "b",
+        "please double-check invoice rounding",
+        None,
+    )
+    .await
+    .unwrap();
+    let request = InspectRequest {
+        selector: InspectSelector::Collisions {
+            paths: vec![source.to_string_lossy().into_owned()],
+            symbols: Vec::new(),
+            terms: vec!["invoice rounding".into()],
+        },
+        cursor: None,
+        limit: None,
+    };
+    let result = serde_json::to_value(inspect(&app, &caller, request).await.unwrap()).unwrap();
+    let matches = result["collisions"].as_array().unwrap();
+    let goal_term = matches
+        .iter()
+        .find(|row| row["work"] == "goal:finished:goal-1" && row["kind"] == "term")
+        .unwrap();
+    assert_eq!(goal_term["source"], "goal_work");
+    assert_eq!(goal_term["status"], "completed");
+    assert!(goal_term["revision"].as_str().unwrap().starts_with("custody "));
+    assert!(matches.iter().any(|row| row["work"] == "goal:finished:goal-1" && row["kind"] == "path"));
+    assert!(
+        !matches.iter().any(|row| row["source"] == "mail"),
+        "mail between other chats is not visible to an unrelated caller"
+    );
+    assert!(!matches.iter().any(|row| row["work"] == "goal:other:goal-2"));
+    assert_eq!(result["collision_coverage"]["goal_work"], "complete");
+    assert_eq!(result["collision_coverage"]["mail"], "complete");
+    assert_eq!(result["collision_coverage"]["symbols"], "not_requested");
+    assert!(!result.to_string().contains("Keep the invoice rounding contract stable"), "goal text is not disclosed");
+    let participant = WorkCaller {
+        principal: "chat:a".into(),
+        ..caller.clone()
+    };
+    let mail_request = InspectRequest {
+        selector: InspectSelector::Collisions {
+            paths: Vec::new(),
+            symbols: Vec::new(),
+            terms: vec!["invoice rounding".into()],
+        },
+        cursor: None,
+        limit: None,
+    };
+    let seen = serde_json::to_value(inspect(&app, &participant, mail_request).await.unwrap()).unwrap();
+    assert!(
+        seen["collisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["source"] == "mail" && row["kind"] == "term"),
+        "the sender sees its own request"
+    );
+    assert_eq!(
+        result["collision_coverage"]["withheld"].as_u64().unwrap(),
+        seen["collision_coverage"]["withheld"].as_u64().unwrap() + 1,
+        "mail hidden from a caller is counted as withheld, so no match is not mistaken for no mail"
+    );
+    let empty = InspectRequest {
+        selector: InspectSelector::Collisions { paths: Vec::new(), symbols: Vec::new(), terms: Vec::new() },
+        cursor: None,
+        limit: None,
+    };
+    assert!(inspect(&app, &caller, empty).await.is_err());
 }

@@ -15,6 +15,9 @@ import {
   sendUserMessage,
   updateChatParams,
   abortGeneration,
+  adoptGoalWork,
+  goalControl,
+  resumeGoalWork,
   respondToToolConfirmation,
   respondToToolConfirmations,
   answerQuestions,
@@ -62,6 +65,108 @@ describe("chatCommands", () => {
     it("maps numeric legacy input to local IDE mode", () => {
       expect(normalizeConnection(8123)).toEqual({ host: "ide", lspPort: 8123 });
     });
+  });
+
+  describe("adoptGoalWork", () => {
+    const input = {
+      work_id: "goal:original:goal-message",
+      custody_revision: 1,
+      state_revision: 2,
+    };
+
+    it("sends the exact work reference and returns the receiver's receipt", async () => {
+      const receipt = {
+        status: "adopted",
+        custody: { controller_chat_id: "receiver" },
+      };
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(receipt)));
+
+      await expect(adoptGoalWork("receiver", input, 8123)).resolves.toEqual(
+        receipt,
+      );
+      expect(getRequestUrl()).toContain("/v1/chats/receiver/commands");
+      expect(getRequestBody(mockFetch.mock.calls[0])).toMatchObject({
+        type: "adopt_goal_work",
+        ...input,
+      });
+    });
+
+    it("distinguishes a saved adoption with withheld readback from a wrong receiver", async () => {
+      const blocked = {
+        status: "committed_readback_blocked",
+        detail: "Recheck privacy",
+      };
+      mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(blocked)));
+      mockFetch.mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "adopted",
+            custody: { controller_chat_id: "another-chat" },
+          }),
+        ),
+      );
+
+      await expect(adoptGoalWork("receiver", input, 8123)).resolves.toEqual(
+        blocked,
+      );
+      await expect(adoptGoalWork("receiver", input, 8123)).rejects.toThrow(
+        "did not confirm the goal adoption outcome",
+      );
+    });
+  });
+
+  it("uses goal_control for revision-checked stops and requires a receipt", async () => {
+    const work = {
+      work_id: "goal:original:goal-message",
+      custody_revision: 2,
+      state_revision: 3,
+    };
+    const stopped = {
+      status: "stopped",
+      custody: { controller_chat_id: "receiver" },
+    };
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(stopped)));
+    mockFetch.mockResolvedValueOnce(new Response('{"status":"accepted"}'));
+
+    await expect(
+      goalControl("receiver", "stop", 8123, undefined, work),
+    ).resolves.toEqual(stopped);
+    expect(getRequestBody(mockFetch.mock.calls[0])).toMatchObject({
+      type: "goal_control",
+      action: "stop",
+      work,
+    });
+    await expect(
+      goalControl("receiver", "stop", 8123, undefined, work),
+    ).rejects.toThrow("did not confirm the goal stop outcome");
+  });
+
+  it("resumes adopted work at pinned revisions and requires the attempt receipt", async () => {
+    const work = {
+      work_id: "goal:original:goal-message",
+      custody_revision: 2,
+      state_revision: 3,
+    };
+    const resumed = {
+      status: "resumed",
+      attempt: 2,
+      interrupted_attempt: 1,
+      work_key: "original:goal-message",
+    };
+    mockFetch.mockResolvedValueOnce(new Response(JSON.stringify(resumed)));
+    mockFetch.mockResolvedValueOnce(new Response('{"status":"accepted"}'));
+
+    await expect(resumeGoalWork("receiver", work, 8123)).resolves.toEqual(
+      resumed,
+    );
+    expect(getRequestBody(mockFetch.mock.calls[0])).toMatchObject({
+      type: "goal_control",
+      action: "resume",
+      work,
+    });
+    await expect(resumeGoalWork("receiver", work, 8123)).rejects.toThrow(
+      "did not confirm the goal resume outcome",
+    );
   });
 
   describe("sendChatCommand", () => {

@@ -45,6 +45,93 @@ where
         Output = Result<crate::chat::post_merge_check::PostMergeCheckResult, String>,
     >,
 {
+    // Boxed so the callers' futures, some of which run inline in a turn, do not grow.
+    let (response, post_merge, lease_used, _) = Box::pin(merge_with_optional_integrated_check(
+        app,
+        service,
+        worktree_id,
+        request,
+        post_merge_check,
+        check,
+        None,
+    ))
+    .await?;
+    Ok((response, post_merge, lease_used))
+}
+
+/// Lands a candidate. With `required`, or when the target's landing policy requires checks, the
+/// checks must pass on the exact tree the merge would produce, checked under the target's merge
+/// lease when one is available, and the merge then applies exactly the commits that were checked.
+/// Returns the landing and the passing integrated check, if one ran.
+pub(crate) async fn land_under_available_lease(
+    app: &crate::app_state::AppState,
+    service: &WorktreeService,
+    worktree_id: &str,
+    request: MergeWorktreeRequest,
+    required: Option<crate::coordination::merge_gate::IntegratedCheck>,
+) -> Result<
+    (
+        MergeWorktreeResponse,
+        Option<crate::coordination::merge_gate::MergeVerification>,
+    ),
+    String,
+> {
+    let (response, _, _, integrated) = Box::pin(merge_with_optional_integrated_check(
+        app,
+        service,
+        worktree_id,
+        request,
+        None,
+        |_, _| async { Err("No post-merge check requested".into()) },
+        required,
+    ))
+    .await?;
+    Ok((response, integrated))
+}
+
+/// A target whose committed landing policy requires checks never takes an unchecked merge: every
+/// landing on it runs the target's checks on the integrated tree, whoever asked for it.
+async fn protected_target_check(
+    app: &crate::app_state::AppState,
+    service: &WorktreeService,
+    worktree_id: &str,
+    target: &str,
+) -> Result<Option<crate::coordination::merge_gate::IntegratedCheck>, String> {
+    let required = crate::coordination::merge_gate::current_target_requirements(service, target)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((!required.commands.is_empty()).then(|| {
+        crate::coordination::merge_gate::required_commands_check(
+            app.gcx.clone(),
+            format!("worktree:{worktree_id}"),
+            Vec::new(),
+        )
+    }))
+}
+
+async fn merge_with_optional_integrated_check<F, Fut>(
+    app: &crate::app_state::AppState,
+    service: &WorktreeService,
+    worktree_id: &str,
+    request: MergeWorktreeRequest,
+    post_merge_check: Option<crate::chat::post_merge_check::PostMergeCheckRequest>,
+    check: F,
+    required: Option<crate::coordination::merge_gate::IntegratedCheck>,
+) -> Result<
+    (
+        MergeWorktreeResponse,
+        Option<crate::coordination::merge_gate::MergeVerification>,
+        bool,
+        Option<crate::coordination::merge_gate::MergeVerification>,
+    ),
+    String,
+>
+where
+    F: FnOnce(Arc<GlobalContext>, crate::chat::post_merge_check::PostMergeCheckRequest) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<crate::chat::post_merge_check::PostMergeCheckResult, String>,
+    >,
+{
     let target = match request.target_branch.clone() {
         Some(target) => target,
         None => service
@@ -67,20 +154,34 @@ where
     .acquire_merge_permit()
     .await?;
     let service = service.for_merge_target(&target).await?;
+    let required = match required {
+        Some(required) => Some(required),
+        None => protected_target_check(app, &service, worktree_id, &target).await?,
+    };
     let Some(leases) =
         crate::coordination::leases::merge_leases_for(app, service.source_workspace_root()).await?
     else {
         service.checkpoint_merge_phase().await?;
         let delete_requested = request.delete_after_merge;
-        let mut response = service
-            .merge_worktree(
-                worktree_id,
-                MergeWorktreeRequest {
-                    delete_after_merge: false,
-                    ..request
-                },
-            )
-            .await?;
+        let request = MergeWorktreeRequest {
+            delete_after_merge: false,
+            ..request
+        };
+        let (mut response, integrated) = match required {
+            Some(required) => {
+                let (response, integrated) = Box::pin(crate::coordination::merge_gate::land_checked_tree(
+                    &service,
+                    worktree_id,
+                    &target,
+                    request,
+                    required,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+                (response, Some(integrated))
+            }
+            None => (service.merge_worktree(worktree_id, request).await?, None),
+        };
         let verification = if response.merged && !response.source_kept {
             crate::coordination::merge_gate::MERGE_PHASE_SCOPE
                 .scope(
@@ -151,22 +252,38 @@ where
             target_cleanup,
             "cleaning up the merge target failed",
         )?;
-        return Ok((response, verification, false));
+        return Ok((response, verification, false, integrated));
     };
     let settings = crate::file_activity::settings();
     let gate = crate::coordination::merge_gate::MergeGate::new(leases, &settings);
     let gcx = app.gcx.clone();
-    let outcome = crate::coordination::merge_gate::merge_under_lease(
-        &gate,
-        &service,
-        worktree_id,
-        request,
-        None,
-        move |checkout, merge_commit| {
-            verify_merged_checkout(gcx, check, post_merge_check, checkout, merge_commit)
-        },
-    )
-    .await
+    let verify = move |checkout, merge_commit| {
+        verify_merged_checkout(gcx, check, post_merge_check, checkout, merge_commit)
+    };
+    let outcome = match required {
+        Some(required) => {
+            crate::coordination::merge_gate::land_protected(
+                &gate,
+                &service,
+                worktree_id,
+                request,
+                required,
+                verify,
+            )
+            .await
+        }
+        None => {
+            crate::coordination::merge_gate::merge_under_lease(
+                &gate,
+                &service,
+                worktree_id,
+                request,
+                None,
+                verify,
+            )
+            .await
+        }
+    }
     .map_err(|error| match error {
         crate::coordination::merge_gate::MergeGateError::Busy(_) => {
             crate::coordination::error::WorkError::new("merge_busy", error.to_string(), true)
@@ -175,6 +292,7 @@ where
         other => other.to_string(),
     })?;
     let post_merge = outcome.post_merge.clone();
+    let integrated = outcome.pre_merge.clone();
     let mut response = outcome.response;
     if let Some(cleanup) = outcome.cleanup {
         response.cleanup = Some(crate::worktrees::types::WorktreeRemovalResult {
@@ -185,7 +303,7 @@ where
             warnings: cleanup.warnings,
         });
     }
-    Ok((response, post_merge, true))
+    Ok((response, post_merge, true, integrated))
 }
 
 async fn verify_merged_checkout<F, Fut>(
@@ -233,6 +351,7 @@ fn post_merge_infrastructure_failure(
         skipped_reason: None,
         revert_skipped_reason: Some("post-merge verification could not run".to_string()),
         outcome: VerificationOutcome::InfrastructureFailed,
+        checks: Vec::new(),
     }
 }
 
@@ -256,6 +375,7 @@ fn post_merge_verification(
             skipped_reason: result.skipped_reason,
             revert_skipped_reason: result.revert_skipped_reason,
             outcome: result.outcome,
+            checks: Vec::new(),
         },
         Err(error) => {
             let mut verification = post_merge_infrastructure_failure(error);
@@ -1813,10 +1933,15 @@ async fn merge_legacy_task_worktree(
     let landed = std::sync::atomic::AtomicBool::new(false);
     #[cfg(test)]
     let target_root = state.workspace_root.clone();
+    let target = state.base_branch.clone();
     let result = crate::coordination::merge_gate::MERGE_PHASE_SCOPE
         .scope(
             service.clone(),
             Box::pin(async {
+                crate::coordination::merge_gate::refuse_legacy_landing_on_protected(
+                    &service, &target,
+                )
+                .await?;
                 service.materialize_merge_target().await?;
                 let preparation = match Box::pin(prepare_legacy_merge(state)).await? {
                     LegacyPreparationOutcome::Complete(result) => return Ok(result),
@@ -4111,6 +4236,50 @@ mod worktree_merge_tool_tests {
             "main dirty\n"
         );
         assert!(run_git(&source, &["stash", "list"]).trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn merge_agent_legacy_worktree_never_lands_on_a_protected_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        std::fs::create_dir_all(source.join(".refact")).unwrap();
+        std::fs::write(
+            source.join(crate::coordination::merge_gate::LANDING_POLICY_PATH),
+            "protected_targets:\n  main:\n    required_checks:\n      - test -f file.txt\n",
+        )
+        .unwrap();
+        run_git(&source, &["add", "-f", crate::coordination::merge_gate::LANDING_POLICY_PATH]);
+        run_git(&source, &["commit", "-m", "protect main"]);
+        let agent_worktree = temp.path().join("agent-worktree-protected");
+        let branch = "refact/task/task-1/card/T-1/agent-protected";
+        create_legacy_agent_worktree(&source, &agent_worktree, branch);
+        commit_file(&agent_worktree, "file.txt", "agent change\n", "agent change");
+        let target_head = run_git(&source, &["rev-parse", "refs/heads/main"]);
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        set_workspace(gcx.clone(), &source).await;
+        write_task(
+            gcx.clone(),
+            &source,
+            test_card_with_branch(None, branch, &agent_worktree),
+        )
+        .await;
+        let ccx = planner_ccx(gcx.clone()).await;
+        let args = HashMap::from([("card_id".to_string(), json!("T-1"))]);
+
+        let refused = ToolTaskMergeAgent::new()
+            .tool_execute(ccx, &"call".to_string(), &args)
+            .await
+            .unwrap_err();
+
+        assert!(
+            refused.contains("protected target") && refused.contains("`test -f file.txt`"),
+            "{refused}"
+        );
+        assert_eq!(run_git(&source, &["rev-parse", "refs/heads/main"]), target_head);
+        assert_eq!(std::fs::read_to_string(source.join("file.txt")).unwrap(), "hello\n");
     }
 
     #[tokio::test]

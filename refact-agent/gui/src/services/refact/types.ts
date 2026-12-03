@@ -1250,6 +1250,38 @@ export type GoalPlanSnapshot = {
   history?: { seq: number; content: string }[];
 };
 
+export type WorkProgress = {
+  position: {
+    stage?: {
+      label: string;
+      link?: { kind: "plan_task" | "criterion"; id: string };
+    };
+    activity?: string;
+    next_decision?: {
+      description: string;
+      owner:
+        | { kind: "user" }
+        | { kind: "chat" | "check" | "external"; id: string };
+    };
+    blocker?: {
+      description: string;
+      state: "blocked" | "waiting" | "paused" | "abandoned" | "unknown";
+      subject?:
+        | { kind: "process"; process_id: string }
+        | { kind: "child"; agent_id: string }
+        | { kind: "event"; name: string }
+        | { kind: "deadline"; until_ms: number };
+    };
+  };
+  last_meaningful_progress?: {
+    at_ms: number;
+    chat_id: string;
+    tool_call_id?: string;
+    goal_content_revision: number;
+    result: string;
+  };
+};
+
 export type GoalSnapshot = {
   owner?: { kind: "chat" | "task"; id: string };
   revision?: number;
@@ -1262,6 +1294,7 @@ export type GoalSnapshot = {
   stop_reason?: string | null;
   budget: GoalBudget;
   progress: GoalProgress;
+  work_progress?: WorkProgress;
   attempts: GoalAttempt[];
   events: GoalEvent[];
   transferred_from?: string | null;

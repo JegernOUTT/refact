@@ -312,6 +312,7 @@ describe("TaskProgressWidget", () => {
 
     await user.click(screen.getByRole("button", { name: "Goal details" }));
     const dialog = screen.getByRole("dialog", { name: "Goal details" });
+    expect(within(dialog).getByText("Stage not reported")).toBeVisible();
     expect(
       within(dialog).getByText("Implement the approved plan"),
     ).toBeVisible();
@@ -327,6 +328,40 @@ describe("TaskProgressWidget", () => {
       within(dialog).queryByRole("button", { name: "Apply limits" }),
     ).not.toBeInTheDocument();
     expect(commands).toHaveLength(0);
+  });
+
+  test("shows a reported stage and decision separately from runtime status", async () => {
+    const { user } = renderWidget(
+      makeRuntime({
+        goal: makeGoal({
+          work_progress: {
+            position: {
+              stage: { label: "Migrating callers" },
+              activity: "Updating the last caller",
+              blocker: {
+                description: "Compatibility check has not finished",
+                state: "waiting",
+              },
+              next_decision: {
+                description: "Review candidate",
+                owner: { kind: "chat", id: "fern-27" },
+              },
+            },
+          },
+        }),
+        expanded: true,
+      }),
+    );
+    expect(screen.getByText("Migrating callers")).toBeVisible();
+    expect(screen.getByText("Updating the last caller")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Goal details" }));
+    const dialog = screen.getByRole("dialog", { name: "Goal details" });
+    expect(
+      within(dialog).getByText("Review candidate · chat: fern-27"),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByText("Compatibility check has not finished"),
+    ).toBeVisible();
   });
 
   test("editor sets a fresh goal and appends updates to an existing one", async () => {
@@ -428,6 +463,32 @@ describe("TaskProgressWidget", () => {
       fetchMock.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  test("live goal projection initializes and clears the stage without reconnecting", () => {
+    const { store } = renderWidget(makeRuntime({ expanded: true }));
+    const publish = (goal: GoalSnapshot) => {
+      act(() => {
+        store.dispatch(
+          applyChatEvent({
+            chat_id: threadId,
+            seq: nextSeq(store),
+            type: "runtime_updated",
+            state: "idle",
+            goal_projection: { goal },
+          }),
+        );
+      });
+    };
+    publish(
+      makeGoal({
+        work_progress: { position: { stage: { label: "Migrating callers" } } },
+      }),
+    );
+    expect(screen.getByText("Migrating callers")).toBeVisible();
+    publish(makeGoal({ version: 2 }));
+    expect(screen.queryByText("Migrating callers")).not.toBeInTheDocument();
+    expect(screen.getByText("Stage not reported")).toBeVisible();
   });
 
   test("details usage updates without exposing retired limit editors", async () => {

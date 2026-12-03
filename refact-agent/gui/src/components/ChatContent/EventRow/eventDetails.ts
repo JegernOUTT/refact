@@ -273,8 +273,31 @@ function tickFields(payload: Payload): EventDetailField[] {
   return fields;
 }
 
-function systemNoticeFields(payload: Payload): EventDetailField[] {
+function mailFields(payload: Payload): EventDetailField[] {
+  const mail = payload?.mail;
+  if (!mail || typeof mail !== "object" || Array.isArray(mail)) return [];
+  const record = mail as Record<string, unknown>;
+  const text = (key: string) => {
+    const value = record[key];
+    return typeof value === "string" ? value : null;
+  };
   const fields: EventDetailField[] = [];
+  pushString(fields, "Mail from", text("from_alias") ?? text("from_chat"));
+  pushString(fields, "Sender chat", text("from_chat"), true);
+  pushString(fields, "Mail kind", text("kind"));
+  pushString(fields, "Request", text("request_id"), true);
+  pushString(fields, "Status", text("status"));
+  return fields;
+}
+
+const MAIL_SOURCE = "chat.mail";
+
+function systemNoticeFields(
+  event: EventMessage,
+  payload: Payload,
+): EventDetailField[] {
+  const fields: EventDetailField[] =
+    event.source === MAIL_SOURCE ? mailFields(payload) : [];
   pushString(fields, "Message", payloadString(payload, "message"));
   pushString(fields, "Error", payloadString(payload, "error"));
   pushString(fields, "From", payloadString(payload, "from"));
@@ -317,7 +340,7 @@ function typedFields(
     case "tick":
       return tickFields(payload);
     case "system_notice":
-      return systemNoticeFields(payload);
+      return systemNoticeFields(event, payload);
     default:
       return [];
   }

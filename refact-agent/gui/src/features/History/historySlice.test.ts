@@ -270,6 +270,55 @@ describe("getHistoryTree", () => {
   });
 });
 
+describe("chat aliases", () => {
+  it("keeps a listed alias when the chat is saved or listed again without one", () => {
+    const meta = {
+      id: "chat1",
+      title: "Test Chat",
+      created_at: "2024-01-01T00:00:00Z",
+      updated_at: "2024-01-01T00:00:00Z",
+      model: "gpt-4",
+      mode: "AGENT",
+      message_count: 1,
+      total_lines_added: 0,
+      total_lines_removed: 0,
+      tasks_total: 0,
+      tasks_done: 0,
+      tasks_failed: 0,
+    };
+    const empty: HistoryState = {
+      chats: {},
+      isLoading: false,
+      loadError: null,
+      pagination: defaultPagination,
+    };
+    const listed = historySlice.reducer(
+      empty,
+      historySlice.actions.replaceSnapshotHistory({
+        items: [{ ...meta, alias: "fern-27" }],
+      }),
+    );
+    expect(listed.chats.chat1.alias).toBe("fern-27");
+    const relisted = historySlice.reducer(
+      listed,
+      historySlice.actions.replaceSnapshotHistory({
+        items: [meta],
+        append: true,
+      }),
+    );
+    expect(relisted.chats.chat1.alias).toBe("fern-27");
+    const saved = historySlice.reducer(
+      relisted,
+      historySlice.actions.saveChat({
+        ...createHistoryItem("chat1", "Renamed"),
+        messages: [{ role: "user", content: "hello" }],
+      } as unknown as Parameters<typeof historySlice.actions.saveChat>[0]),
+    );
+    expect(saved.chats.chat1.title).toBe("Renamed");
+    expect(saved.chats.chat1.alias).toBe("fern-27");
+  });
+});
+
 describe("pagination reducers", () => {
   it("replaceSnapshotHistory stores pagination metadata with first page", () => {
     const state: HistoryState = {

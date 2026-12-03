@@ -697,13 +697,20 @@ pub(crate) mod tests {
             let locked = session.lock().await;
             assert!(locked.messages.is_empty());
         }
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         assert!(!session.lock().await.trajectory_dirty);
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
-        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
+        app.runtime
+            .tool_jobs
+            .delivery_destinations
+            .send(chat.into())
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), done.notified())
             .await
             .unwrap();
@@ -796,7 +803,10 @@ pub(crate) mod tests {
             assert!(locked.delivery_wake_sources.is_empty());
             assert!(locked.pending_deliveries.is_empty());
         }
-        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
         assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
         let _reset = HookReset;
         bridge_scan(&app).await;
@@ -1319,6 +1329,7 @@ pub(crate) mod tests {
                     turn_nonce: "original-nonce".into(),
                     receipt: receipt.clone(),
                     command: locked.active_command.clone(),
+                    goal_wake: None,
                     trajectory_version: locked.trajectory_version,
                     thread_fingerprint: serde_json::to_value(&locked.thread).unwrap(),
                     cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1339,7 +1350,11 @@ pub(crate) mod tests {
             assert!(locked.pending_deliveries.is_empty());
             assert!(locked.messages.is_empty());
         }
-        assert!(super::super::generation::take_ready_review_continuation(&session).await);
+        assert!(
+            super::super::generation::take_ready_review_continuation(&session)
+                .await
+                .is_some()
+        );
         assert_eq!(
             session
                 .lock()
@@ -1348,7 +1363,11 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("original-nonce")
         );
-        assert!(!super::super::generation::take_ready_review_continuation(&session).await);
+        assert!(
+            super::super::generation::take_ready_review_continuation(&session)
+                .await
+                .is_none()
+        );
         app.runtime
             .tool_jobs
             .ack_readiness(chat, &receipt.job_id, terminal.revision)
@@ -1541,9 +1560,10 @@ pub(crate) mod tests {
                     locked.messages[2].content.content_text_only(),
                     "native race result"
                 );
-                assert!(matches!(&locked.messages[3].content, ChatContent::ContextFiles(files) if files.len() == 1));
+                assert!(
+                    matches!(&locked.messages[3].content, ChatContent::ContextFiles(files) if files.len() == 1)
+                );
                 assert!(locked.pending_deliveries.is_empty());
-
             } else {
                 assert_eq!(
                     locked.messages.len(),
@@ -1564,13 +1584,15 @@ pub(crate) mod tests {
             }
             drop(locked);
             if change == "unrelated" {
-                app.runtime.tool_jobs.wait_background_ack_for_test(&chat, &receipt.job_id).await;
+                app.runtime
+                    .tool_jobs
+                    .wait_background_ack_for_test(&chat, &receipt.job_id)
+                    .await;
                 assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
             }
             app.runtime.tool_jobs.shutdown().await;
         }
     }
-
 
     #[tokio::test(flavor = "current_thread")]
     async fn final_policy_guard_blocks_reload_through_real_append() {
@@ -2309,20 +2331,35 @@ fn audit_native_result(
 ) -> Result<(), PathCheckError> {
     use std::path::{Path, PathBuf};
 
-    let diff_paths: Vec<_> = result.messages.iter().filter(|message| message.role == "diff")
+    let diff_paths: Vec<_> = result
+        .messages
+        .iter()
+        .filter(|message| message.role == "diff")
         .filter_map(|message| match &message.content {
-            ChatContent::SimpleText(text) => serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text).ok(),
+            ChatContent::SimpleText(text) => {
+                serde_json::from_str::<Vec<crate::call_validation::DiffChunk>>(text).ok()
+            }
             _ => None,
         })
         .flatten()
-        .flat_map(|diff| std::iter::once(PathBuf::from(diff.file_name))
-            .chain(diff.file_name_rename.filter(|path| !path.is_empty()).map(PathBuf::from)))
+        .flat_map(|diff| {
+            std::iter::once(PathBuf::from(diff.file_name)).chain(
+                diff.file_name_rename
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            )
+        })
         .collect();
     check_paths(
         gcx,
         &crate::privacy::records::provider_destination(&model.id),
         context_file_paths(&result.messages)
-            .chain(result.context_files.iter().map(|file| Path::new(&file.file_name)))
+            .chain(
+                result
+                    .context_files
+                    .iter()
+                    .map(|file| Path::new(&file.file_name)),
+            )
             .chain(diff_paths.iter().map(PathBuf::as_path)),
     )
 }
@@ -3048,7 +3085,9 @@ async fn land_deferred_jobs_matching(
         let runtime = app.runtime.tool_jobs.clone();
         let reference = reference.clone();
         tokio::spawn(async move {
-            let _ = runtime.ack_delivered(&reference.chat_id, &reference.job_id, reference.revision).await;
+            let _ = runtime
+                .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
+                .await;
         });
     }
 }
@@ -3290,7 +3329,13 @@ async fn retire_reported_envelopes(
     if retired.is_empty() {
         return;
     }
-    super::delivery::persist_delivery_observation(app.clone(), session_arc.clone(), source_root, retired, vec![]);
+    super::delivery::persist_delivery_observation(
+        app.clone(),
+        session_arc.clone(),
+        source_root,
+        retired,
+        vec![],
+    );
 }
 
 async fn deliver_orphan_notice(app: &AppState, chat_id: &str, orphans: &[OrphanReceipt]) {

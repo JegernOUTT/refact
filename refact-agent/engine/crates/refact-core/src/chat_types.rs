@@ -11,12 +11,22 @@ use tokenizers::Tokenizer;
 
 pub const ERROR_ROLE: &str = "error";
 
+/// Source of the transcript event an accepted keyed start leaves behind. It keeps the key
+/// durable in the history and is bookkeeping only, never shown to a model.
+pub const KEYED_START_EVENT_SOURCE: &str = "engine.chats.keyed_start";
+
 pub fn is_never_model_visible(message: &ChatMessage) -> bool {
     is_never_model_visible_parts(&message.role, &message.extra)
 }
 
 pub fn is_never_model_visible_parts(role: &str, extra: &serde_json::Map<String, Value>) -> bool {
-    role == ERROR_ROLE || extra.get("_ui_only").and_then(Value::as_bool) == Some(true)
+    role == ERROR_ROLE
+        || extra.get("_ui_only").and_then(Value::as_bool) == Some(true)
+        || extra
+            .get("event")
+            .and_then(|event| event.get("source"))
+            .and_then(Value::as_str)
+            == Some(KEYED_START_EVENT_SOURCE)
 }
 
 pub fn serialize_path<S: serde::Serializer>(
@@ -1349,8 +1359,19 @@ pub struct DeferredJobRef {
     pub turn_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalWakeOrigin {
+    pub incarnation: String,
+    pub goal_message_id: String,
+    pub goal_version: u32,
+    pub goal_body_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingDelivery {
+    // Restored or client-supplied delivery JSON does not confer wake authority.
+    #[serde(skip)]
+    pub goal_wake_origin: Option<GoalWakeOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_recipient: Option<RunnerDeliveryRecipient>,
     /// Source-free identity only. Native payload must never enter a pending queue.
@@ -1473,6 +1494,7 @@ impl PendingDelivery {
             thread_patch: None,
             after_tool_call_id: None,
             deferred_job: None,
+            goal_wake_origin: None,
             runner_recipient: None,
         }
     }

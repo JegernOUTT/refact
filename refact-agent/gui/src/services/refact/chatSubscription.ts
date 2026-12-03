@@ -652,6 +652,7 @@ export type EventEnvelope =
       goal_turns_used?: number;
       goal_tokens_used?: number;
       goal_no_progress_turns?: number;
+      goal_projection?: { goal: GoalSnapshot | null };
       is_compressing?: boolean;
       compression_phase?: CompressionPhase | null;
       compression_reason?: CompressionReason | null;

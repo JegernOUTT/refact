@@ -99,6 +99,7 @@ pub(crate) struct Invocation {
     pub pool: Option<refact_runtime_api::TurnToolPool>,
     pub mode: String,
     pub foreground: bool,
+    pub(crate) goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
 }
 tokio::task_local! {
     pub(crate) static INVOCATION: Invocation;
@@ -110,14 +111,14 @@ struct Progress {
     chat: String,
     call: String,
     run: String,
+    goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
     calls: Mutex<Vec<PythonCallRecord>>,
     changed_files: Mutex<indexmap::IndexSet<refact_chat_api::PythonChangedFile>>,
     updates: tokio::sync::mpsc::UnboundedSender<PythonRunUpdate>,
 }
 impl Progress {
     async fn update(&self, update: PythonRunUpdate) {
-        if let Some(session) = self.app.chat.sessions.read().await.get(&self.chat).cloned() {
-            let mut session = session.lock().await;
+        let apply = |session: &mut crate::chat::types::ChatSession| {
             if let Some(snapshot) = session
                 .runtime
                 .python_runs
@@ -125,12 +126,8 @@ impl Progress {
                 .find(|r| r.run_id == self.run)
             {
                 match &update {
-                    PythonRunUpdate::CallStarted {
-                        record,
-                    }
-                    | PythonRunUpdate::CallFinished {
-                        record,
-                    } => {
+                    PythonRunUpdate::CallStarted { record }
+                    | PythonRunUpdate::CallFinished { record } => {
                         if let Some(old) = snapshot.calls.iter_mut().find(|c| c.seq == record.seq) {
                             *old = record.clone();
                         } else {
@@ -140,9 +137,7 @@ impl Progress {
                             }
                         }
                     }
-                    PythonRunUpdate::Stdout {
-                        text,
-                    } => {
+                    PythonRunUpdate::Stdout { text } => {
                         snapshot.stdout_tail.push_str(text);
                         let offset = snapshot
                             .stdout_tail
@@ -155,9 +150,7 @@ impl Progress {
                     PythonRunUpdate::Detached {} => {
                         snapshot.status = PythonRunLiveStatus::Background
                     }
-                    PythonRunUpdate::Display {
-                        display,
-                    } => snapshot.displays.push(display.clone()),
+                    PythonRunUpdate::Display { display } => snapshot.displays.push(display.clone()),
                     _ => {}
                 }
             }
@@ -166,6 +159,11 @@ impl Progress {
                 run_id: self.run.clone(),
                 update,
             });
+        };
+        if let Some(pin) = self.goal_execution.as_ref() {
+            let _ = pin.with_live(&self.app, apply).await;
+        } else if let Some(session) = self.app.chat.sessions.read().await.get(&self.chat).cloned() {
+            apply(&mut *session.lock().await);
         }
     }
 }
@@ -214,35 +212,61 @@ struct RunCleanup {
     chat: String,
     call: String,
     run: String,
+    goal_execution: Option<Arc<crate::chat::goal_execution::GoalExecution>>,
+    armed: bool,
+}
+impl RunCleanup {
+    async fn finish(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.goal_execution.is_none() {
+            self.app
+                .python_tool
+                .detached
+                .lock()
+                .unwrap()
+                .remove(&(self.chat.clone(), self.call.clone()));
+        }
+        let run = self.run.clone();
+        let cleanup = |session: &mut crate::chat::types::ChatSession| {
+            session.runtime.python_runs.retain(|item| item.run_id != run);
+        };
+        if let Some(pin) = self.goal_execution.as_ref() {
+            let _ = pin.with_owner_cleanup(&self.app, cleanup).await;
+        } else if let Some(session) = self.app.chat.sessions.read().await.get(&self.chat).cloned() {
+            cleanup(&mut *session.lock().await);
+        }
+    }
 }
 impl Drop for RunCleanup {
     fn drop(&mut self) {
-        self.app
-            .python_tool
-            .detached
-            .lock()
-            .unwrap()
-            .remove(&(self.chat.clone(), self.call.clone()));
-        if let Ok(sessions) = self.app.chat.sessions.try_read() {
-            if let Some(session) = sessions.get(&self.chat) {
-                if let Ok(mut session) = session.try_lock() {
-                    session.runtime.python_runs.retain(|r| r.run_id != self.run);
-                    return;
-                }
-            }
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if self.goal_execution.is_none() {
+            self.app
+                .python_tool
+                .detached
+                .lock()
+                .unwrap()
+                .remove(&(self.chat.clone(), self.call.clone()));
         }
         let app = self.app.clone();
         let chat = self.chat.clone();
         let run = self.run.clone();
+        let goal_execution = self.goal_execution.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-                    session
-                        .lock()
-                        .await
-                        .runtime
-                        .python_runs
-                        .retain(|r| r.run_id != run);
+                let cleanup = |session: &mut crate::chat::types::ChatSession| {
+                    session.runtime.python_runs.retain(|item| item.run_id != run);
+                };
+                if let Some(pin) = goal_execution {
+                    let _ = pin.with_owner_cleanup(&app, cleanup).await;
+                } else if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
+                    cleanup(&mut *session.lock().await);
                 }
             });
         }
@@ -399,6 +423,7 @@ impl Tool for ToolPython {
             .await
             .map_err(|e| e.to_string())?;
         let invocation = INVOCATION.try_with(Clone::clone).ok();
+        let goal_execution = invocation.as_ref().and_then(|value| value.goal_execution.clone());
         let session = app.chat.sessions.read().await.get(&chat).cloned();
         let (mut thread, allowed_tools) = if let Some(session) = session {
             let session = session.lock().await;
@@ -476,27 +501,33 @@ impl Tool for ToolPython {
             .allow_prefixes
             .extend(parent_artifacts.iter().cloned());
 
-        if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-            session
-                .lock()
+        let snapshot = PythonRunSnapshot {
+            tool_call_id: id.clone(),
+            run_id: run.clone(),
+            status: PythonRunLiveStatus::Running,
+            started_at_ms: started,
+            calls: vec![],
+            stdout_tail: String::new(),
+            displays: vec![],
+        };
+        if let Some(pin) = goal_execution.as_ref() {
+            if pin
+                .with_live(&app, |session| session.runtime.python_runs.push(snapshot))
                 .await
-                .runtime
-                .python_runs
-                .push(PythonRunSnapshot {
-                    tool_call_id: id.clone(),
-                    run_id: run.clone(),
-                    status: PythonRunLiveStatus::Running,
-                    started_at_ms: started,
-                    calls: vec![],
-                    stdout_tail: String::new(),
-                    displays: vec![],
-                });
+                .is_none()
+            {
+                return Err("Durable goal attempt lost authority before Python start".into());
+            }
+        } else if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
+            session.lock().await.runtime.python_runs.push(snapshot);
         }
-        let _cleanup = RunCleanup {
+        let mut cleanup = RunCleanup {
             app: app.clone(),
             chat: chat.clone(),
             call: id.clone(),
             run: run.clone(),
+            goal_execution: goal_execution.clone(),
+            armed: true,
         };
         let (updates, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = Arc::new(Progress {
@@ -504,6 +535,7 @@ impl Tool for ToolPython {
             chat: chat.clone(),
             call: id.clone(),
             run: run.clone(),
+            goal_execution: goal_execution.clone(),
             calls: Mutex::new(vec![]),
             changed_files: Mutex::new(indexmap::IndexSet::new()),
             updates,
@@ -1381,19 +1413,7 @@ impl Tool for ToolPython {
                 status: status.into(),
             })
             .await;
-        if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-            session
-                .lock()
-                .await
-                .runtime
-                .python_runs
-                .retain(|r| r.run_id != run);
-        }
-        app.python_tool
-            .detached
-            .lock()
-            .unwrap()
-            .remove(&(chat.clone(), id.clone()));
+        cleanup.finish().await;
         let mut notices = String::new();
         if shutdown_dropped {
             notices.push_str(&format!(

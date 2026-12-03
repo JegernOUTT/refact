@@ -379,6 +379,55 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
 }
 
 #[tokio::test]
+async fn goal_control_adopts_retained_work_without_dispatching() {
+    use crate::chat::{goal_retention, trajectories};
+
+    let (dir, app, _) = fixture().await;
+    install(&app).await;
+    let root = dir.path().join("project");
+    session(&app).await.lock().await.work_project_root = Some(root.clone());
+    let mut origin = ChatSession::new("adopt-origin".into());
+    origin.thread.title = "Predecessor".into();
+    origin.install_goal("agent", "Preserve original goal", true, Default::default());
+    super::chats_risky::save(&app, &origin).await;
+    let response = trajectories::handle_v1_trajectories_remove(
+        axum::extract::State(app.clone()), axum::extract::Path(origin.chat_id.clone()),
+        axum::extract::Query(serde_json::from_value(json!({"mode": "keep_work"})).unwrap()),
+    ).await.unwrap();
+    let bytes = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    let payload: Value = serde_json::from_slice(&bytes).unwrap();
+    let key: refact_work_core::WorkKey = serde_json::from_value(payload["retained_goal"].clone()).unwrap();
+    let (store, access) = goal_retention::open_store(&std::fs::canonicalize(&root).unwrap()).await.unwrap();
+    let prior = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+    let target = other(&app, "adopt-receiver", |s| s.thread.root_chat_id = None).await;
+    let code = format!(
+        "(await engine('chats.goal_control', chat_id='adopt-receiver', action='adopt', work_id={:?}, custody_revision={}, state_revision={}))['data']",
+        key.to_string(), prior.revision.custody, prior.revision.state,
+    );
+    let (_, receipt) = approve(&app, &code).await;
+    assert_eq!(receipt["adoption"]["status"], "adopted", "{receipt}");
+    assert_eq!(receipt["adoption"]["custody"]["controller_chat_id"], "adopt-receiver");
+    let current = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+    assert_eq!(current.controller_chat_id.as_deref(), Some("adopt-receiver"));
+    assert_eq!(current.state["goal"]["status"], "paused");
+    let code = format!(
+        "(await engine('chats.goal_control', chat_id='adopt-receiver', action='stop', work_id={:?}, custody_revision={}, state_revision={}))['data']",
+        key.to_string(), current.revision.custody, current.revision.state,
+    );
+    let (_, receipt) = approve(&app, &code).await;
+    assert_eq!(receipt["stop"]["status"], "stopped", "{receipt}");
+    let stopped = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+    assert_eq!(stopped.revision.custody, current.revision.custody);
+    assert_eq!(stopped.revision.state, current.revision.state + 1);
+    assert_eq!(stopped.state["goal"]["status"], "stopped");
+    let live = target.lock().await;
+    assert!(live.command_queue.is_empty());
+    assert!(live.goal.is_none());
+    assert_eq!(live.messages.len(), 5);
+    assert!(!live.queue_processor_running.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
 async fn goal_control_and_budget_of_another_chat_are_checked_and_queued() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
@@ -828,22 +877,18 @@ async fn a_secret_looking_title_is_masked_on_the_card() {
 async fn a_preempt_pins_the_turn_it_interrupts() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
-    let started = |at_ms| refact_chat_history::history_gates::TurnOrigin {
-        automation: None,
-        at_ms,
-    };
     let target = other(&app, "zone-pre", |s| {
         s.thread.mode = "ask".into();
         s.runtime.state = refact_chat_api::SessionState::Generating;
         s.turn_depth = 1;
+        s.run_serial = 1;
     })
     .await;
-    target.lock().await.turn_origin = Some(started(1));
     let t = target.clone();
     let out = moved_then_allowed(
         &app,
         "await engine('chats.send', chat_id='zone-pre', text='zone stop', push='preempt')",
-        async move { t.lock().await.turn_origin = Some(started(2)) },
+        async move { t.lock().await.run_serial = 2 },
     )
     .await;
     assert_eq!(out[0], false, "{out}");

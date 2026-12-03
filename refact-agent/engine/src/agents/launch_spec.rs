@@ -21,8 +21,12 @@ pub(crate) fn clear_current_context(
     messages: &[ChatMessage],
     model: &crate::caps::BaseModelRecord,
 ) -> Result<(), String> {
-    clear_model_paths(gcx, model, context_file_paths(messages).chain(messages.iter().flat_map(launch_source_paths)))
+    clear_model_paths(gcx, model, context_source_paths(messages))
         .map_err(|error| error.to_string())
+}
+
+pub(crate) fn context_source_paths(messages: &[ChatMessage]) -> impl Iterator<Item = &Path> {
+    context_file_paths(messages).chain(messages.iter().flat_map(launch_source_paths))
 }
 
 pub(crate) fn launch_source_paths(message: &ChatMessage) -> Vec<&Path> {

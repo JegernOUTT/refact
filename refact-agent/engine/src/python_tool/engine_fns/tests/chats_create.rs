@@ -104,6 +104,52 @@ async fn create_makes_a_saved_root_chat_with_its_settings_and_messages() {
 }
 
 #[tokio::test]
+async fn a_repeated_keyed_create_reports_the_turn_the_first_one_started() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    let hooks = &crate::python_tool::engine_fns::chats::TEST_HOOKS;
+    let hook_key = "create:zone keyed start";
+    hooks.lock().unwrap().push((hook_key.into(), hold_queue));
+    let code = "await engine('chats.create', title='zone keyed start', request_id='keyed-start-1', start=True, messages=[{'role':'user','text':'zone hello'}])";
+    let (_, first) = approve(&app, code).await;
+    hooks.lock().unwrap().retain(|(key, _)| key != hook_key);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["data"]["started"], true, "{first}");
+    let again = result(&run(&app, code).await);
+    assert_eq!(again["data"]["duplicate"], true, "{again}");
+    assert_eq!(again["data"]["chat_id"], first["data"]["chat_id"], "{again}");
+    assert_eq!(again["data"]["started"], true, "a retry learns the first create already started it: {again}");
+    assert_eq!(again["data"]["request_id"], first["data"]["request_id"], "{again}");
+}
+
+#[tokio::test]
+async fn a_repeated_keyed_create_reports_only_its_own_start() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    let hooks = &crate::python_tool::engine_fns::chats::TEST_HOOKS;
+    let hook_key = "create:zone keyed quiet";
+    hooks.lock().unwrap().push((hook_key.into(), hold_queue));
+    let code = "await engine('chats.create', title='zone keyed quiet', request_id='keyed-quiet-1', messages=[{'role':'user','text':'zone hello'}])";
+    let (_, first) = approve(&app, code).await;
+    hooks.lock().unwrap().retain(|(key, _)| key != hook_key);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["data"]["started"], false, "{first}");
+    let chat = first["data"]["chat_id"].as_str().unwrap().to_string();
+    let regenerate = format!(
+        "await engine('chats.regenerate', chat_id='{chat}', request_id='keyed-quiet-turn')"
+    );
+    let (_, started) = approve(&app, &regenerate).await;
+    assert_eq!(started["ok"], true, "{started}");
+    let again = result(&run(&app, code).await);
+    assert_eq!(again["data"]["duplicate"], true, "{again}");
+    assert_eq!(
+        again["data"]["started"], false,
+        "a later keyed turn is not the create's own start: {again}"
+    );
+    assert_eq!(again["data"]["request_id"], Value::Null, "{again}");
+}
+
+#[tokio::test]
 async fn create_preserves_reviewed_approval_flags_with_auto_edit_mode_defaults() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;

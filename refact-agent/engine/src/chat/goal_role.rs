@@ -202,6 +202,30 @@ pub fn goal_revision(session: &crate::chat::types::ChatSession) -> u64 {
         .unwrap_or_default()
 }
 
+pub(crate) fn validate_work_progress(
+    session: &crate::chat::types::ChatSession,
+    update: &refact_chat_api::goal_progress::WorkProgressUpdate,
+) -> Result<(), String> {
+    update.validate()?;
+    if session.closed {
+        return Err("the chat is closed; reopen it before publishing progress".into());
+    }
+    let goal = session
+        .goal
+        .as_ref()
+        .ok_or("no goal to update; call set_goal first")?;
+    if goal.transferred_to.is_some()
+        || matches!(&goal.owner, Some(refact_chat_api::GoalOwner::Chat { id }) if id != &session.chat_id)
+    {
+        return Err("this chat does not own the goal; publish progress from its controller".into());
+    }
+    let base = try_current_base_goal(session)?.ok_or("no goal to update; call set_goal first")?;
+    if goal_version(&base) != Some(goal.version) {
+        return Err("goal revision is pending; publish progress after it takes effect".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,5 +278,64 @@ mod tests {
         );
         assert_eq!(updates[0].content.content_text_only(), "new outcome");
         assert_eq!(updates[0].extra["event"]["subkind"], "goal_delta");
+    }
+}
+
+/// The latest of each separate outcome fact recorded for a goal: handed off, accepted, landed
+/// and verified on target. Each stands alone; none implies another. What the engine observed is
+/// never replaced by a later statement of an agent, which is kept beside it instead.
+pub(crate) fn work_facts(goal: Option<&refact_chat_api::GoalSnapshot>) -> serde_json::Value {
+    let mut facts = serde_json::Map::new();
+    if let Some(goal) = goal {
+        for event in &goal.events {
+            let Some(kind) = event.kind.strip_prefix("work_") else {
+                continue;
+            };
+            let mut detail = serde_json::from_str::<serde_json::Value>(&event.text)
+                .unwrap_or_else(|_| serde_json::json!({"summary": event.text}));
+            detail["at_ms"] = serde_json::json!(event.at_ms);
+            let observed = detail["provenance"] == "observed";
+            match facts.get_mut(kind) {
+                Some(current) if !observed && current["provenance"] == "observed" => {
+                    current["later_self_report"] = detail;
+                }
+                _ => {
+                    facts.insert(kind.to_owned(), detail);
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(facts)
+}
+
+#[cfg(test)]
+mod work_facts_tests {
+    use refact_chat_api::{GoalEvent, GoalSnapshot};
+    use serde_json::json;
+
+    fn event(at_ms: u64, kind: &str, text: serde_json::Value) -> GoalEvent {
+        GoalEvent {
+            at_ms,
+            kind: kind.into(),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_observed_fact_is_not_shadowed_by_a_later_self_report() {
+        let goal = GoalSnapshot {
+            events: vec![
+                event(1, "work_landed", json!({"candidate": "early", "provenance": "self_reported"})),
+                event(2, "work_landed", json!({"candidate": "a18c", "provenance": "observed"})),
+                event(3, "work_landed", json!({"candidate": "b22d", "provenance": "self_reported"})),
+                event(4, "work_handed_off", json!({"summary": "done", "provenance": "self_reported"})),
+            ],
+            ..Default::default()
+        };
+        let facts = super::work_facts(Some(&goal));
+        assert_eq!(facts["landed"]["candidate"], "a18c");
+        assert_eq!(facts["landed"]["provenance"], "observed");
+        assert_eq!(facts["landed"]["later_self_report"]["candidate"], "b22d");
+        assert_eq!(facts["handed_off"]["summary"], "done");
     }
 }

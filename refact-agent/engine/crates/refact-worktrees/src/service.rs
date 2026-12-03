@@ -1824,7 +1824,7 @@ impl WorktreeService {
         id: &str,
         request: MergeWorktreeRequest,
     ) -> Result<MergeWorktreeResponse, String> {
-        self.merge_worktree_checked_inner(id, request, None, None)
+        self.merge_worktree_checked_inner(id, request, None, None, None)
             .await
     }
 
@@ -1851,6 +1851,99 @@ impl WorktreeService {
             .await
     }
 
+    /// Lands exactly the commits a protected landing checked. The source must already be
+    /// committed: uncommitted changes, a moved source branch or a moved target refuse the merge
+    /// before anything is applied, so the landed tree is the checked tree.
+    pub async fn merge_worktree_pinned(
+        &self,
+        id: &str,
+        request: MergeWorktreeRequest,
+        pin: crate::types::MergePin,
+    ) -> Result<MergeWorktreeResponse, String> {
+        if request.include_uncommitted {
+            return Err("Pinned landing requires a committed source; nothing was landed".into());
+        }
+        if request.strategy != crate::types::WorktreeMergeStrategy::Squash {
+            return Err("Protected landing uses the squash strategy so the landed tree is the checked tree; nothing was landed".into());
+        }
+        self.merge_worktree_checked_inner(id, request, None, None, Some(pin))
+            .await
+    }
+
+    /// The refusal a merge returns when the target checkout has uncommitted changes the request
+    /// did not acknowledge, computed before anything changes so a protected landing can refuse
+    /// before it commits the source.
+    pub async fn dirty_target_refusal(
+        &self,
+        id: &str,
+        request: &MergeWorktreeRequest,
+    ) -> Result<Option<MergeWorktreeResponse>, String> {
+        if request.acknowledge_dirty_baseline {
+            return Ok(None);
+        }
+        let view = self.get_worktree(id).await?;
+        let root = self.merge_checkout_root().to_path_buf();
+        let Some(baseline) = tokio::task::spawn_blocking(move || git::dirty_baseline(&root))
+            .await
+            .map_err(|e| e.to_string())??
+        else {
+            return Ok(None);
+        };
+        Ok(Some(MergeWorktreeResponse {
+            id: id.to_string(),
+            status: "dirty_baseline".to_string(),
+            merged: false,
+            strategy: request.strategy.as_str().to_string(),
+            source_branch: view.meta.branch.clone().unwrap_or_default(),
+            target_branch: request
+                .target_branch
+                .clone()
+                .or_else(|| view.meta.base_branch.clone())
+                .unwrap_or_default(),
+            committed_uncommitted: None,
+            merge_commit: None,
+            cleanup: None,
+            conflict: None,
+            warnings: vec![format!(
+                "Target workspace has {} uncommitted file(s) that were not merged; \
+                 commit or stash them, or retry with acknowledge_dirty_baseline=true \
+                 to stash and restore them around the merge",
+                baseline.files.len()
+            )],
+            dirty_baseline: Some(baseline),
+            affected_references: view.references,
+            affected_reference_count: view.reference_count,
+            source_kept: false,
+        }))
+    }
+
+    /// Commits a registered source's uncommitted changes the way a merge would, under the
+    /// current merge phase, so the tree a protected landing checks includes them.
+    pub async fn commit_source_for_landing(
+        &self,
+        id: &str,
+        message: &str,
+    ) -> Result<Option<String>, String> {
+        self.checkpoint_merge_phase().await?;
+        let view = self.get_worktree(id).await?;
+        let root = view.meta.root.clone();
+        let message = message.to_string();
+        let authority = self.merge_authority.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::locking::with_git_phase(authority, || {
+                crate::locking::checkpoint_git_phase()?;
+                git::ensure_no_merge_in_progress(&root, "Source worktree")?;
+                if git::has_porcelain_changes(&root)? {
+                    git::commit_all(&root, &message)
+                } else {
+                    Ok(None)
+                }
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     async fn checked_landing(
         &self,
         id: &str,
@@ -1869,7 +1962,7 @@ impl WorktreeService {
                 "Checked landing requires explicit target and retained clean source".into(),
             );
         }
-        self.merge_worktree_checked_inner(id, request, Some(expected), observer)
+        self.merge_worktree_checked_inner(id, request, Some(expected), observer, None)
             .await
     }
 
@@ -1879,6 +1972,7 @@ impl WorktreeService {
         request: MergeWorktreeRequest,
         expected: Option<crate::types::CheckedMergeIdentity>,
         observer: Option<LandingCommitObserver>,
+        pin: Option<crate::types::MergePin>,
     ) -> Result<MergeWorktreeResponse, String> {
         let cleanup_target = self.merge_permit.is_none();
         let service = self
@@ -1934,6 +2028,7 @@ impl WorktreeService {
                     &mut registry,
                     &mut registry_changed,
                     expected.zip(observer),
+                    pin,
                 )?;
                 Ok::<_, String>((response, registry_changed.then_some(registry)))
             })
@@ -2077,9 +2172,17 @@ impl WorktreeService {
         registry: &mut WorktreeRegistry,
         registry_changed: &mut bool,
         observer: Option<(crate::types::CheckedMergeIdentity, LandingCommitObserver)>,
+        pin: Option<crate::types::MergePin>,
     ) -> Result<MergeWorktreeResponse, String> {
         crate::locking::with_git_phase(self.merge_authority.clone(), || {
-            self.merge_worktree_guarded_inner(id, request, registry, registry_changed, observer)
+            self.merge_worktree_guarded_inner(
+                id,
+                request,
+                registry,
+                registry_changed,
+                observer,
+                pin,
+            )
         })
     }
 
@@ -2090,6 +2193,7 @@ impl WorktreeService {
         registry: &mut WorktreeRegistry,
         registry_changed: &mut bool,
         observer: Option<(crate::types::CheckedMergeIdentity, LandingCommitObserver)>,
+        pin: Option<crate::types::MergePin>,
     ) -> Result<MergeWorktreeResponse, String> {
         self.validate_merge_phase()?;
         let index = registry
@@ -2177,6 +2281,12 @@ impl WorktreeService {
             .unwrap_or_else(|| fallback_merge_message(&record, &source_branch));
         let mut committed_uncommitted = None;
         if git::has_porcelain_changes(&record.meta.root)? {
+            if pin.is_some() {
+                return Err(format!(
+                    "Worktree '{}' gained uncommitted changes after its integrated check; nothing was landed",
+                    id
+                ));
+            }
             if !request.include_uncommitted {
                 return Err(format!(
                 "Worktree '{}' has uncommitted changes; set include_uncommitted=true to auto-commit them first",
@@ -2188,11 +2298,30 @@ impl WorktreeService {
         }
         self.validate_merge_phase()?;
         git::ensure_clean_worktree(&record.meta.root, "Source worktree")?;
-        let ahead = git::commits_ahead(
-            &record.meta.source_workspace_root,
-            &target_branch,
-            &source_branch,
-        )?;
+        if let Some(pin) = &pin {
+            let head_of = |branch: &str| {
+                git::run_git(
+                    &record.meta.source_workspace_root,
+                    &["rev-parse", "--verify", &format!("refs/heads/{branch}^{{commit}}")],
+                )
+                .map(|head| head.trim().to_string())
+            };
+            if head_of(&source_branch)? != pin.source_head {
+                return Err(format!(
+                    "Source branch '{source_branch}' moved after its integrated check; nothing was landed"
+                ));
+            }
+            if head_of(&target_branch)? != pin.target_head {
+                return Err(format!(
+                    "Target branch '{target_branch}' moved after the integrated check; nothing was landed"
+                ));
+            }
+        }
+        let (base, tip) = match &pin {
+            Some(pin) => (pin.target_head.as_str(), pin.source_head.as_str()),
+            None => (target_branch.as_str(), source_branch.as_str()),
+        };
+        let ahead = git::commits_ahead(&record.meta.source_workspace_root, base, tip)?;
         self.validate_merge_phase()?;
         if ahead == 0 {
             self.validate_merge_phase()?;
@@ -2303,6 +2432,14 @@ impl WorktreeService {
                 )));
             }
         };
+        if pin
+            .as_ref()
+            .is_some_and(|pin| pin.target_head != pre_merge_head.trim())
+        {
+            return Err(guard.fail(format!(
+                "Target branch '{target_branch}' moved after the integrated check; nothing was landed"
+            )));
+        }
         let ignored_collisions = try_restoring!(git::ignored_paths_colliding_with_incoming(
             target_root,
             &source_branch
@@ -2345,15 +2482,24 @@ impl WorktreeService {
             &[
                 "rev-parse",
                 "--verify",
-                &format!("{source_branch}^{{commit}}")
+                &format!("refs/heads/{source_branch}^{{commit}}")
             ]
         ))
         .trim()
         .to_string();
+        if pin.as_ref().is_some_and(|pin| pin.source_head != source_oid) {
+            return Err(guard.fail(format!(
+                "Source branch '{source_branch}' moved after its integrated check; nothing was landed"
+            )));
+        }
+        let merge_source = match &pin {
+            Some(pin) => pin.source_head.clone(),
+            None => source_branch.clone(),
+        };
         let merge_result = if squash {
             git::run_git(
                 target_root,
-                &["merge", "--squash", "--no-overwrite-ignore", &source_branch],
+                &["merge", "--squash", "--no-overwrite-ignore", &merge_source],
             )
         } else {
             let merged = crate::locking::with_git_phase(None, || {
@@ -2364,7 +2510,7 @@ impl WorktreeService {
                         "--no-ff",
                         "--no-overwrite-ignore",
                         "--no-gpg-sign",
-                        &source_branch,
+                        &merge_source,
                         "-m",
                         &commit_message,
                     ],
@@ -2472,7 +2618,29 @@ impl WorktreeService {
             } else {
                 None
             };
-            let commit_args = ["commit", "-m", &squash_message, "--no-gpg-sign"];
+            if let Some(expected) = pin.as_ref().and_then(|pin| pin.tree.as_deref()) {
+                if squash_tree != expected {
+                    let reason = format!(
+                        "the target would receive tree {squash_tree}, not the checked tree {expected}; nothing was landed"
+                    );
+                    if guard.holds_stash() {
+                        return Err(guard.fail(format!("Protected landing refused: {reason}")));
+                    }
+                    let cleanup_warnings = git::cleanup_failed_merge(target_root);
+                    return Err(format_merge_failure(
+                        "Protected landing refused",
+                        &reason,
+                        cleanup_warnings,
+                    ));
+                }
+            }
+            // A protected landing commits exactly the checked tree: no hook runs for it, since a
+            // hook could stage or amend content after the check.
+            let mut commit_args: Vec<&str> = Vec::new();
+            if pin.is_some() {
+                commit_args.extend(["-c", git::NO_HOOKS]);
+            }
+            commit_args.extend(["commit", "-m", &squash_message, "--no-gpg-sign"]);
             let committed = if let Some((exact, observer)) = observer {
                 git::run_git_with_refact_author_observed(target_root, &commit_args, || {
                     let repo = git2::Repository::open(target_root).map_err(|e| e.to_string())?;
@@ -2550,6 +2718,29 @@ impl WorktreeService {
                     &e,
                     cleanup_warnings,
                 ));
+            }
+            if let Some(expected) = pin.as_ref().and_then(|pin| pin.tree.as_deref()) {
+                let landed = crate::locking::with_git_phase(None, || {
+                    git::run_git(target_root, &["rev-parse", "HEAD^{tree}"])
+                })
+                .map(|tree| tree.trim().to_string());
+                if landed.as_deref() != Ok(expected) {
+                    guard.set_own_commit(git::landed_commit(
+                        target_root,
+                        &pre_merge_head,
+                        git::Landing::SquashOperation {
+                            tree: &squash_tree,
+                            marker: &squash_marker,
+                        },
+                    ));
+                    let found = match &landed {
+                        Ok(tree) => format!("tree {tree}"),
+                        Err(error) => format!("a tree that could not be read ({error})"),
+                    };
+                    return Err(guard.fail(format!(
+                        "Protected landing integrity failure: the target now holds {found}, not the checked tree {expected}; source was kept; inspect the target history without replay"
+                    )));
+                }
             }
         }
         #[cfg(test)]

@@ -79,10 +79,17 @@ impl LiveChat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GoalDeadline {
+    pub(crate) incarnation: uuid::Uuid,
+    pub(crate) at: Instant,
+    pub(crate) saved_version: u64,
+}
+
 pub(crate) struct ActivitySessions {
     live: Mutex<BTreeMap<String, LiveChat>>,
     revisions: watch::Sender<()>,
-    goals: Mutex<BTreeMap<String, (uuid::Uuid, Instant)>>,
+    goals: Mutex<BTreeMap<String, GoalDeadline>>,
     goal_revisions: watch::Sender<()>,
     model_selections: Mutex<Vec<String>>,
     pub(crate) model_selected: Notify,
@@ -180,8 +187,17 @@ impl ActivitySessions {
         let mut goals = self.goals.lock().unwrap_or_else(|err| err.into_inner());
         let previous = goals.get(&session.chat_id).copied();
         let next = crate::chat::goal_monitor::goal_monitor_deadline(session, wall, now)
-            .map(|deadline| (session.delivery_save_id, deadline));
-        let equivalent = matches!((previous, next), (Some((a, x)), Some((b, y))) if a == b && x.max(y).duration_since(x.min(y)) < Duration::from_millis(2));
+            .map(|at| GoalDeadline {
+                incarnation: session.delivery_save_id,
+                at,
+                saved_version: session.trajectory_committed_version,
+            });
+        let equivalent = previous.zip(next).is_some_and(|(previous, next)| {
+            previous.incarnation == next.incarnation
+                && previous.saved_version == next.saved_version
+                && previous.at.max(next.at).duration_since(previous.at.min(next.at))
+                    < Duration::from_millis(2)
+        });
         if previous != next && !equivalent {
             if let Some(next) = next { goals.insert(session.chat_id.clone(), next); }
             else { goals.remove(&session.chat_id); }
@@ -189,7 +205,7 @@ impl ActivitySessions {
         }
     }
 
-    pub(crate) fn goal_deadlines(&self) -> BTreeMap<String, (uuid::Uuid, Instant)> {
+    pub(crate) fn goal_deadlines(&self) -> BTreeMap<String, GoalDeadline> {
         self.goals.lock().unwrap_or_else(|err| err.into_inner()).clone()
     }
 

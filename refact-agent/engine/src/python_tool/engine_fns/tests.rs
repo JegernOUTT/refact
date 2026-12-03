@@ -159,6 +159,7 @@ mod chats;
 mod chats_changes;
 mod chats_create;
 mod chats_delete;
+mod chats_lifecycle;
 mod chats_params;
 mod chats_patch;
 mod chats_risky;

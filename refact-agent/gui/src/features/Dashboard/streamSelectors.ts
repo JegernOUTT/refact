@@ -34,6 +34,7 @@ export type StreamItem = {
   model: string | null;
   messageCount: number | null;
   persistencePending?: boolean;
+  alias?: string;
   diff: { adds: number; dels: number } | null;
   branch: string | null;
   costUsd: number | null;
@@ -229,6 +230,7 @@ function familyToStream(
     model: root.model.length > 0 ? root.model : null,
     messageCount: sumOrNull(family.map((node) => node.message_count)),
     persistencePending: family.some((node) => node.persistence_pending),
+    alias: root.alias,
     diff: adds > 0 || dels > 0 ? { adds, dels } : null,
     branch,
     costUsd: sumOrNull(family.map((node) => node.total_cost_usd)),
@@ -244,6 +246,7 @@ function familyToStream(
     linkedChats: null,
   };
 
+  if (root.alias) titles.push(root.alias);
   return { item, searchText: titles.join("\n").toLowerCase() };
 }
 

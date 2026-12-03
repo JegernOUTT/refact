@@ -5,7 +5,11 @@ import {
   getEngineEndpointIdentity,
   type EngineApiConfig,
 } from "./apiUrl";
-import type { PendingQuestionAnswer, QuestionResponse } from "./types";
+import type {
+  PendingQuestionAnswer,
+  QuestionResponse,
+  WorkProgress,
+} from "./types";
 import type { PushMode } from "./chatSubscription";
 
 export type EngineApiConnection = EngineApiConfig;
@@ -174,11 +178,14 @@ export type ChatCommandBase =
       type: "update_goal";
       note?: string;
       plan?: { content: string } | { note: string };
+      progress?: { position: WorkProgress["position"]; result?: string };
     }
   | {
       type: "goal_control";
       action: GoalControlAction;
+      work?: AdoptGoalWorkInput;
     }
+  | ({ type: "adopt_goal_work" } & AdoptGoalWorkInput)
   | {
       type: "abort";
     }
@@ -254,6 +261,25 @@ export type ChatCommand = ChatCommandBase & {
 };
 
 export type GoalControlAction = "pause" | "resume" | "stop";
+
+export type AdoptGoalWorkInput = {
+  work_id: string;
+  custody_revision: number;
+  state_revision: number;
+};
+
+type GoalWorkReceipt<T extends "adopted" | "stopped"> =
+  | { status: T; custody: Record<string, unknown> }
+  | { status: "committed_readback_blocked"; detail: string };
+
+export type AdoptGoalWorkResult = GoalWorkReceipt<"adopted">;
+export type StopGoalWorkResult = GoalWorkReceipt<"stopped">;
+export type ResumeGoalWorkResult = {
+  status: "resumed";
+  attempt: number;
+  interrupted_attempt: number | null;
+  work_key: string;
+};
 
 const appliedChatParams = new Map<string, Record<string, unknown>>();
 const chatParamsSyncTails = new Map<string, Promise<void>>();
@@ -937,16 +963,113 @@ export async function updateGoal(
   });
 }
 
+export function goalControl(
+  chatId: string,
+  action: GoalControlAction,
+  connection: PortOrConnection,
+  apiKey?: string,
+): Promise<undefined>;
+export function goalControl(
+  chatId: string,
+  action: "stop",
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  work: AdoptGoalWorkInput,
+): Promise<StopGoalWorkResult>;
 export async function goalControl(
   chatId: string,
   action: GoalControlAction,
   connection: PortOrConnection,
   apiKey?: string,
-): Promise<void> {
+  work?: AdoptGoalWorkInput,
+): Promise<StopGoalWorkResult | undefined> {
+  if (work) {
+    const response = await postChatCommand(chatId, connection, apiKey, {
+      type: "goal_control",
+      action,
+      work,
+    });
+    return readGoalWorkReceipt(response, chatId, "stopped", "goal stop");
+  }
   await sendChatCommand(chatId, connection, apiKey, {
     type: "goal_control",
     action,
   });
+  return undefined;
+}
+
+/** Resumes adopted work in its receiver at the pinned custody and state revisions. */
+export async function resumeGoalWork(
+  chatId: string,
+  work: AdoptGoalWorkInput,
+  connection: PortOrConnection,
+  apiKey?: string,
+): Promise<ResumeGoalWorkResult> {
+  const response = await postChatCommand(chatId, connection, apiKey, {
+    type: "goal_control",
+    action: "resume",
+    work,
+  });
+  const receipt = await readCommandReceipt(response);
+  if (
+    receipt.status === "resumed" &&
+    typeof receipt.attempt === "number" &&
+    typeof receipt.work_key === "string"
+  ) {
+    return {
+      status: "resumed",
+      attempt: receipt.attempt,
+      interrupted_attempt:
+        typeof receipt.interrupted_attempt === "number"
+          ? receipt.interrupted_attempt
+          : null,
+      work_key: receipt.work_key,
+    };
+  }
+  throw new Error("The engine did not confirm the goal resume outcome.");
+}
+
+export async function adoptGoalWork(
+  chatId: string,
+  input: AdoptGoalWorkInput,
+  connection: PortOrConnection,
+  apiKey?: string,
+): Promise<AdoptGoalWorkResult> {
+  const response = await postChatCommand(chatId, connection, apiKey, {
+    type: "adopt_goal_work",
+    ...input,
+  });
+  return readGoalWorkReceipt(response, chatId, "adopted", "goal adoption");
+}
+
+async function readGoalWorkReceipt<T extends "adopted" | "stopped">(
+  response: Response,
+  chatId: string,
+  status: T,
+  operation: string,
+): Promise<GoalWorkReceipt<T>> {
+  const receipt = await readCommandReceipt(response);
+  if (
+    receipt.status === "committed_readback_blocked" &&
+    typeof receipt.detail === "string"
+  ) {
+    return { status: receipt.status, detail: receipt.detail };
+  }
+  const custody = receipt.custody;
+  if (
+    receipt.status === status &&
+    custody &&
+    typeof custody === "object" &&
+    !Array.isArray(custody) &&
+    "controller_chat_id" in custody &&
+    custody.controller_chat_id === chatId
+  ) {
+    return {
+      status,
+      custody: custody as Record<string, unknown>,
+    };
+  }
+  throw new Error(`The engine did not confirm the ${operation} outcome.`);
 }
 
 export async function abortGeneration(

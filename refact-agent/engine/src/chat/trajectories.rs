@@ -78,15 +78,37 @@ async fn replace_canonical_trajectory(
 pub(crate) async fn lock_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
     let path = path.with_extension("trajectory.lock");
     tokio::task::spawn_blocking(move || super::persistence::source_lock(&path))
-        .await.map_err(|error| error.to_string())?
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|reason| format!("Trajectory backing is unavailable: {reason:?}"))
+}
+
+/// Like `lock_trajectory_backing`, but rides out a save that briefly holds the backing.
+pub(crate) async fn wait_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
+    use refact_runtime_api::event_bus::payload::ChatPersistenceFailure;
+    let lock = path.with_extension("trajectory.lock");
+    for delay_ms in [10, 20, 40, 80, 160, 320, 640] {
+        let attempt = lock.clone();
+        match tokio::task::spawn_blocking(move || super::persistence::source_lock(&attempt))
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Ok(guard) => return Ok(guard),
+            Err(ChatPersistenceFailure::SourceBusy) => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await
+            }
+            Err(reason) => return Err(format!("Trajectory backing is unavailable: {reason:?}")),
+        }
+    }
+    lock_trajectory_backing(path).await
 }
 
 async fn atomic_write_file_coordinated(tmp_path: &Path, dest_path: &Path) -> Result<(), String> {
     let tmp_path = tmp_path.to_owned();
     let dest_path = dest_path.to_owned();
     tokio::task::spawn_blocking(move || super::persistence::replace_file(&tmp_path, &dest_path))
-        .await.map_err(|error| error.to_string())?
+        .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
 }
 
@@ -241,8 +263,7 @@ use super::session::has_displayable_assistant_content;
 use super::trajectory_index;
 use super::types::{
     ChatSession, ExternalReloadPending, GoalSnapshotBudgetExt, SessionState, TaskMeta,
-    ThreadParams, TrajectorySourceIdentity,
-    TrajectorySourceIdentitySessionExt,
+    ThreadParams, TrajectorySourceIdentity, TrajectorySourceIdentitySessionExt,
 };
 use super::SessionsMap;
 
@@ -258,7 +279,6 @@ const TRAJECTORY_META_TITLE_MAX_CHARS: usize = 120;
 pub const TRAJECTORY_LABEL_MAX_CHARS: usize = TRAJECTORY_META_TITLE_MAX_CHARS;
 
 pub use refact_chat_history::trajectory_event::TrajectoryEvent;
-
 
 fn rollout_switch_enabled<F>(cache: &OnceLock<bool>, read: F) -> bool
 where
@@ -715,6 +735,9 @@ pub struct TrajectoryMeta {
     pub total_cache_creation_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
+    /// The chat's project-unique alias, such as `fern-27`; it never changes once assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     #[serde(skip)]
     pub(crate) source: TrajectorySourceIdentity,
 }
@@ -850,7 +873,10 @@ impl LoadedTrajectory {
         session.merge_dropped_deliveries(self.dropped_deliveries.clone());
         for delivery in &self.pending_deliveries {
             if !session.knows_delivery_id(&delivery.id) {
-                session.record_dropped_delivery(delivery.id.clone(), refact_core::chat_types::DeliveryStatus::Unknown);
+                session.record_dropped_delivery(
+                    delivery.id.clone(),
+                    refact_core::chat_types::DeliveryStatus::Unknown,
+                );
             }
         }
     }
@@ -860,7 +886,11 @@ impl LoadedTrajectory {
             persistence: None,
             source_pin: None,
             recovery: session.runtime.recovery.clone(),
-            source_path: session.persistence_binding.as_ref().map(|binding| binding.0.clone()).unwrap_or_default(),
+            source_path: session
+                .persistence_binding
+                .as_ref()
+                .map(|binding| binding.0.clone())
+                .unwrap_or_default(),
             initial_planner_creation: false,
             transition_inactive: false,
             messages: session.messages.clone(),
@@ -898,16 +928,22 @@ impl LoadedTrajectory {
 pub use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
 
 pub(super) fn interrupted_draft_view(draft: &ChatMessage) -> Option<ChatMessage> {
-    let refact_core::chat_types::ChatContent::SimpleText(text) = &draft.content else { return None };
+    let refact_core::chat_types::ChatContent::SimpleText(text) = &draft.content else {
+        return None;
+    };
     if text.is_empty() {
         return None;
     }
     let mut end = text.len().min(64 * 1024);
-    while !text.is_char_boundary(end) { end -= 1; }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
     let mut interrupted = ChatMessage::new("assistant".into(), text[..end].to_owned());
     interrupted.message_id = draft.message_id.clone();
     interrupted.finish_reason = Some("interrupted".into());
-    interrupted.extra.insert("_ui_only".into(), serde_json::Value::Bool(true));
+    interrupted
+        .extra
+        .insert("_ui_only".into(), serde_json::Value::Bool(true));
     Some(interrupted)
 }
 
@@ -951,19 +987,16 @@ pub(crate) fn trajectory_snapshot_with(
     snapshot.goal_verification_blocked_until_ms = session.goal_verification_blocked_until_ms;
     snapshot.pending_questions = session.pending_questions.clone();
     snapshot.native_decision_receipts = session.native_decision_receipts.clone();
-    snapshot.pending_browser_decision = session
-        .pending_browser_message
-        .as_ref()
-        .map(|pending| {
-            super::browser_decisions::snapshot_pending_browser_decision(
-                pending,
-                session
-                    .thread
-                    .browser_meta
-                    .as_ref()
-                    .and_then(|meta| meta.browser_runtime_id.clone()),
-            )
-        });
+    snapshot.pending_browser_decision = session.pending_browser_message.as_ref().map(|pending| {
+        super::browser_decisions::snapshot_pending_browser_decision(
+            pending,
+            session
+                .thread
+                .browser_meta
+                .as_ref()
+                .and_then(|meta| meta.browser_runtime_id.clone()),
+        )
+    });
     snapshot.pending_deliveries = session.pending_deliveries_for_snapshot();
     snapshot.dropped_deliveries = session.dropped_deliveries_for_snapshot();
     span.finish(
@@ -2509,6 +2542,11 @@ async fn first_normal_trajectory_candidate(
     .await
 }
 
+/// Whether a saved chat with exactly this ID exists.
+pub(crate) async fn trajectory_file_exists(gcx: Arc<GlobalContext>, chat_id: &str) -> bool {
+    find_trajectory_file(gcx, chat_id).await.is_some()
+}
+
 async fn find_trajectory_file(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
@@ -2660,12 +2698,25 @@ pub(crate) async fn python_workspace_trajectory_path(
     chat_id: &str,
 ) -> Result<PathBuf, String> {
     validate_trajectory_id(chat_id).map_err(|e| e.message)?;
-    let trace = SUBCHAT_TRACE_THREAD.try_with(|thread| {
-        thread.as_ref().filter(|thread| thread.id == chat_id).cloned()
-    }).ok().flatten();
+    let trace = SUBCHAT_TRACE_THREAD
+        .try_with(|thread| {
+            thread
+                .as_ref()
+                .filter(|thread| thread.id == chat_id)
+                .cloned()
+        })
+        .ok()
+        .flatten();
     if let Some(thread) = trace {
-        return snapshot_target_path(app.gcx.clone(), chat_id, thread.task_meta.as_ref(),
-            thread.buddy_meta.is_some(), thread.root_chat_id.as_deref(), thread.link_type.as_deref()).await;
+        return snapshot_target_path(
+            app.gcx.clone(),
+            chat_id,
+            thread.task_meta.as_ref(),
+            thread.buddy_meta.is_some(),
+            thread.root_chat_id.as_deref(),
+            thread.link_type.as_deref(),
+        )
+        .await;
     }
     if let Some(path) =
         find_trajectory_path_for_active_chat(app.gcx.clone(), &app.chat.sessions, chat_id).await
@@ -2751,7 +2802,9 @@ async fn new_python_workspace_trajectory_path(
     let root = thread
         .as_ref()
         .and_then(|thread| thread.root_chat_id.as_deref());
-    let link_type = thread.as_ref().and_then(|thread| thread.link_type.as_deref());
+    let link_type = thread
+        .as_ref()
+        .and_then(|thread| thread.link_type.as_deref());
     if create {
         return safe_new_nested_trajectory_file(app.gcx.clone(), chat_id, root, link_type).await;
     }
@@ -3613,9 +3666,15 @@ async fn load_trajectory_candidate_with_delivery_view(
     let app = AppState::from_gcx(gcx.clone()).await;
     let traj_path = candidate.path;
     let content = candidate.content;
-    let source_pin = tokio::task::spawn_blocking(move || super::persistence::pin_for_bytes(content.as_bytes())).await.ok()?;
+    let source_pin =
+        tokio::task::spawn_blocking(move || super::persistence::pin_for_bytes(content.as_bytes()))
+            .await
+            .ok()?;
     let mut t = candidate.json;
-    let persistence = t.as_object_mut().and_then(|t| t.remove("persistence")).and_then(|value| serde_json::from_value(value).ok());
+    let persistence = t
+        .as_object_mut()
+        .and_then(|t| t.remove("persistence"))
+        .and_then(|value| serde_json::from_value(value).ok());
 
     let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
     let restore_chat_id = chat_id.to_string();
@@ -3757,7 +3816,13 @@ async fn load_trajectory_candidate_with_delivery_view(
             state.apply_to_snapshot(&mut seed);
             seed
         });
-        let goal_prior = persisted_goal.or(ledger_prior);
+        let goal_prior = match (persisted_goal, ledger_prior) {
+            (Some(mut snapshot), Some(ledger)) if snapshot.version == ledger.version => {
+                snapshot.work_progress = ledger.work_progress;
+                Some(snapshot)
+            }
+            (snapshot, ledger) => snapshot.or(ledger),
+        };
         let goal = super::session::goal_snapshot_from_messages(&messages, goal_prior.as_ref())
             .or(goal_prior)
             .map(clamp_goal_snapshot_for_load);
@@ -3873,7 +3938,8 @@ async fn load_trajectory_candidate_with_delivery_view(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        generation_baseline: t.get("generation_baseline")
+        generation_baseline: t
+            .get("generation_baseline")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         mode: crate::yaml_configs::customization_registry::map_legacy_mode_to_id(
             t.get("mode").and_then(|v| v.as_str()).unwrap_or("agent"),
@@ -3956,7 +4022,9 @@ async fn load_trajectory_candidate_with_delivery_view(
         },
 
         codex_developer_instructions: transition_prefix_repaired
-            || t.get("codex_developer_instructions").and_then(|v| v.as_bool()) == Some(true),
+            || t.get("codex_developer_instructions")
+                .and_then(|v| v.as_bool())
+                == Some(true),
         browser_meta: t
             .get("browser_meta")
             .and_then(|v| serde_json::from_value(v.clone()).ok()),
@@ -4099,6 +4167,99 @@ pub async fn load_trajectory_for_chat(
 ) -> Option<LoadedTrajectory> {
     let candidate = find_trajectory_or_buddy_file(gcx.clone(), chat_id).await?;
     load_trajectory_candidate(gcx, chat_id, candidate).await
+}
+
+const MAX_SAVED_GOAL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_saved_goal_source(root: &Path, relative: &Path) -> std::io::Result<String> {
+    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+    use std::io::{self, Read};
+
+    let invalid = || io::Error::other("Invalid saved goal source");
+    if !root.is_absolute() || !relative.starts_with(".refact/trajectories") {
+        return Err(invalid());
+    }
+    let volume = root.ancestors().last().ok_or_else(invalid)?;
+    let mut dir = cap_std::fs::Dir::open_ambient_dir(volume, cap_std::ambient_authority())?;
+    let name = relative.file_name().ok_or_else(invalid)?;
+    for part in root
+        .strip_prefix(volume)
+        .map_err(io::Error::other)?
+        .components()
+        .chain(relative.parent().ok_or_else(invalid)?.components())
+    {
+        let Component::Normal(name) = part else {
+            return Err(invalid());
+        };
+        dir = dir.open_dir_nofollow(name)?;
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    let too_large = || io::Error::other("Saved goal source exceeds the read limit");
+    if metadata.len() > MAX_SAVED_GOAL_SOURCE_BYTES {
+        return Err(too_large());
+    }
+    let mut content = String::new();
+    file.take(MAX_SAVED_GOAL_SOURCE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_SAVED_GOAL_SOURCE_BYTES {
+        return Err(too_large());
+    }
+    Ok(content)
+}
+
+pub(super) async fn load_goal_source_at(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+    root: PathBuf,
+    relative: PathBuf,
+) -> Result<LoadedTrajectory, String> {
+    validate_trajectory_id(chat_id).map_err(|error| error.message)?;
+    if relative.file_name() != Some(std::ffi::OsStr::new(&format!("{chat_id}.json"))) {
+        return Err("Saved goal source filename does not match the chat".into());
+    }
+    let id = chat_id.to_owned();
+    let candidate = tokio::task::spawn_blocking(move || {
+        let path = root.join(&relative);
+        let content =
+            read_saved_goal_source(&root, &relative).map_err(|error| error.to_string())?;
+        let json: Value =
+            serde_json::from_str(&content).map_err(|_| "Saved goal source is not valid JSON")?;
+        if json["id"].as_str() != Some(id.as_str())
+            || !json["messages"].is_array()
+            || TrajectorySourceIdentity::from_json(&json) != Ok(TrajectorySourceIdentity::Normal)
+            || json[INITIAL_PLANNER_CREATION_KEY].as_str() == Some(INACTIVE_TRANSITION)
+        {
+            return Err("Saved goal source does not match the ordinary chat".into());
+        }
+        Ok::<_, String>(ValidTrajectoryCandidate {
+            path,
+            content,
+            json,
+        })
+    })
+    .await
+    .map_err(|_| "Saved goal source read did not finish")??;
+    load_trajectory_candidate(gcx, chat_id, candidate)
+        .await
+        .ok_or_else(|| "The saved goal source is unavailable".into())
 }
 
 pub(crate) async fn load_trajectory_for_recovery(
@@ -4536,14 +4697,20 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
     }
 }
 
-pub async fn save_trajectory_as(gcx: Arc<GlobalContext>, thread: &ThreadParams, messages: &[ChatMessage]) {
+pub async fn save_trajectory_as(
+    gcx: Arc<GlobalContext>,
+    thread: &ThreadParams,
+    messages: &[ChatMessage],
+) {
     if let Err(error) = save_trajectory_as_checked(gcx, thread, messages).await {
         warn!(%error, "Trajectory export failed");
     }
 }
 
 pub async fn save_trajectory_as_checked(
-    gcx: Arc<GlobalContext>, thread: &ThreadParams, messages: &[ChatMessage],
+    gcx: Arc<GlobalContext>,
+    thread: &ThreadParams,
+    messages: &[ChatMessage],
 ) -> Result<(), String> {
     let existing_session = gcx.chat_sessions.read().await.get(&thread.id).cloned();
     let (pending_questions, pending_browser_decision, native_decision_receipts) =
@@ -4633,13 +4800,25 @@ pub(crate) async fn stage_transition(
     gcx: Arc<GlobalContext>,
     snapshot: TrajectorySnapshot,
 ) -> Result<TrajectoryDiskPin, String> {
-    let empty_pin = TrajectoryDiskPin { path: None, stamp: None };
-    let publication = persist_trajectory_snapshot(gcx, snapshot, None, false, Some(&empty_pin), Some(INACTIVE_TRANSITION))
-        .await?.ok_or("Transition destination has no snapshot")?;
+    let empty_pin = TrajectoryDiskPin {
+        path: None,
+        stamp: None,
+    };
+    let publication = persist_trajectory_snapshot(
+        gcx,
+        snapshot,
+        None,
+        false,
+        Some(&empty_pin),
+        Some(INACTIVE_TRANSITION),
+    )
+    .await?
+    .ok_or("Transition destination has no snapshot")?;
     let path = publication.file_path.clone();
     let pin = trajectory_disk_pin_at(Some(path.clone())).await;
     let bytes = fs::read(&path).await.map_err(|error| error.to_string())?;
-    if pin.stamp.is_none() || super::persistence::pin_for_bytes(&bytes) != Some(publication.source_sha256)
+    if pin.stamp.is_none()
+        || super::persistence::pin_for_bytes(&bytes) != Some(publication.source_sha256)
         || pin.refreshed().await != pin
     {
         return Err("Staged transition backing changed".into());
@@ -4654,7 +4833,10 @@ pub(crate) async fn activate_transition(
     pin: &TrajectoryDiskPin,
 ) -> Result<(), String> {
     persist_trajectory_snapshot(gcx, snapshot, None, false, Some(pin), None)
-        .await?.ok_or("Transition destination has no snapshot")?.publish().await
+        .await?
+        .ok_or("Transition destination has no snapshot")?
+        .publish()
+        .await
 }
 
 pub(crate) async fn publish_transition_source(
@@ -4663,13 +4845,34 @@ pub(crate) async fn publish_transition_source(
     version: u64,
 ) -> Result<(), String> {
     bind_live_writer(app, owner).await?;
-    let mut status = owner.lock().await.persistence_source.as_ref().ok_or("Transition source writer unavailable")?.subscribe();
+    let mut status = owner
+        .lock()
+        .await
+        .persistence_source
+        .as_ref()
+        .ok_or("Transition source writer unavailable")?
+        .subscribe();
     use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
-    let outcome = tokio::time::timeout(TRAJECTORY_FLUSH_TIMEOUT, status.wait_for(|status| {
-        status.saved_version.is_some_and(|saved| saved >= version)
-            || matches!(status.state, ChatPersistenceState::Failed { reason: ChatPersistenceFailure::SourceConflict })
-    })).await.map_err(|_| "Transition source publication timed out")?.map_err(|_| "Transition source writer closed")?;
-    if outcome.saved_version.is_some_and(|saved| saved >= version) { Ok(()) } else { Err("Transition source backing changed".into()) }
+    let outcome = tokio::time::timeout(
+        TRAJECTORY_FLUSH_TIMEOUT,
+        status.wait_for(|status| {
+            status.saved_version.is_some_and(|saved| saved >= version)
+                || matches!(
+                    status.state,
+                    ChatPersistenceState::Failed {
+                        reason: ChatPersistenceFailure::SourceConflict
+                    }
+                )
+        }),
+    )
+    .await
+    .map_err(|_| "Transition source publication timed out")?
+    .map_err(|_| "Transition source writer closed")?;
+    if outcome.saved_version.is_some_and(|saved| saved >= version) {
+        Ok(())
+    } else {
+        Err("Transition source backing changed".into())
+    }
 }
 
 pub async fn save_trajectory_snapshot(
@@ -4683,8 +4886,7 @@ pub async fn save_trajectory_snapshot(
         Some(&snapshot.chat_id),
         None,
     );
-    let result =
-        save_trajectory_snapshot_inner(gcx, snapshot, None).await;
+    let result = save_trajectory_snapshot_inner(gcx, snapshot, None).await;
     span.finish(
         if result.is_ok() {
             PerfOutcome::Success
@@ -4955,7 +5157,9 @@ fn test_message_serialization_should_fail(message: &ChatMessage) -> bool {
 fn encode_live_snapshot_message(message: &ChatMessage) -> serde_json::Result<serde_json::Value> {
     #[cfg(test)]
     if test_message_serialization_should_fail(message) {
-        return Err(serde::ser::Error::custom("test trajectory serialization failure"));
+        return Err(serde::ser::Error::custom(
+            "test trajectory serialization failure",
+        ));
     }
     serde_json::to_value(message)
 }
@@ -5325,13 +5529,7 @@ async fn persist_trajectory_snapshot_file(
     Err("Trajectory changed during all four snapshot commit attempts".into())
 }
 
-type SavedSnapshotFile = (
-    PathBuf,
-    String,
-    Value,
-    [u8; 32],
-    Option<[u8; 32]>,
-);
+type SavedSnapshotFile = (PathBuf, String, Value, [u8; 32], Option<[u8; 32]>);
 
 enum SnapshotPersistAttempt {
     Saved(SavedSnapshotFile),
@@ -5568,10 +5766,14 @@ async fn persist_trajectory_snapshot_file_coordinated(
                 }
                 atomic_write_file_coordinated(&tmp_path, &file_path).await?;
                 if expected.is_some() {
-                    crate::file_activity::sync_dir(file_path.parent().ok_or("Missing trajectory parent")?).await?;
+                    crate::file_activity::sync_dir(
+                        file_path.parent().ok_or("Missing trajectory parent")?,
+                    )
+                    .await?;
                 }
                 Ok::<(), String>(())
-            }.await;
+            }
+            .await;
             if let Err(error) = installed {
                 discard_trajectory_self_write(self_write);
                 return Err(error);
@@ -5714,7 +5916,8 @@ async fn prepare_normal_snapshot_event(
     };
     let metrics = metrics.unwrap_or_default();
     let (total_lines_added, total_lines_removed) = metrics.line_changes;
-    let (tasks_total, tasks_done, tasks_failed) = goal_task_progress(snapshot.goal.as_ref()).unwrap_or(metrics.task_progress);
+    let (tasks_total, tasks_done, tasks_failed) =
+        goal_task_progress(snapshot.goal.as_ref()).unwrap_or(metrics.task_progress);
     let token_totals = metrics.token_totals;
     TrajectoryEvent {
         event_type: "updated".to_string(),
@@ -6061,7 +6264,10 @@ async fn persist_trajectory_snapshot(
     }))
 }
 
-pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) -> Result<(), String> {
+pub(super) async fn bind_live_writer(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+) -> Result<(), String> {
     use super::persistence::{SourceKey, SourceKind};
     if session_arc.lock().await.persistence_source.is_some() {
         return Ok(());
@@ -6075,7 +6281,18 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
     }
     let (path, pin) = match open_binding.clone() {
         Some(open) => open,
-        None => (snapshot_target_path(app.gcx.clone(), &thread.id, thread.task_meta.as_ref(), thread.buddy_meta.is_some(), thread.root_chat_id.as_deref(), thread.link_type.as_deref()).await?, None),
+        None => (
+            snapshot_target_path(
+                app.gcx.clone(),
+                &thread.id,
+                thread.task_meta.as_ref(),
+                thread.buddy_meta.is_some(),
+                thread.root_chat_id.as_deref(),
+                thread.link_type.as_deref(),
+            )
+            .await?,
+            None,
+        ),
     };
     let existing_metadata = if pin.is_some() {
         cached_existing_trajectory_object(&path, &thread.id).await?
@@ -6083,7 +6300,9 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
         None
     };
     let parent = path.parent().ok_or("Missing trajectory parent")?;
-    let root = fs::canonicalize(parent).await.map_err(|err| err.to_string())?;
+    let root = fs::canonicalize(parent)
+        .await
+        .map_err(|err| err.to_string())?;
     let relative = PathBuf::from(path.file_name().ok_or("Missing trajectory filename")?);
     let kind = if let Some(meta) = &thread.task_meta {
         SourceKind::Task(meta.task_id.clone())
@@ -6092,13 +6311,29 @@ pub(super) async fn bind_live_writer(app: &AppState, session_arc: &Arc<AMutex<Ch
     } else {
         SourceKind::Normal
     };
-    let key = SourceKey { root, kind, chat_id: thread.id.clone() };
+    let key = SourceKey {
+        root,
+        kind,
+        chat_id: thread.id.clone(),
+    };
     let weak = Arc::downgrade(session_arc);
     let mut session = session_arc.lock().await;
-    if session.closed || session.persistence_binding != open_binding || session.persistence_source.is_some() {
+    if session.closed
+        || session.persistence_binding != open_binding
+        || session.persistence_source.is_some()
+    {
         return Ok(());
     }
-    register_live_writer(app, &mut session, weak, key, relative, path, pin, existing_metadata)
+    register_live_writer(
+        app,
+        &mut session,
+        weak,
+        key,
+        relative,
+        path,
+        pin,
+        existing_metadata,
+    )
 }
 
 pub(super) fn bind_fresh_writer(
@@ -6110,10 +6345,18 @@ pub(super) fn bind_fresh_writer(
 ) -> Result<(), String> {
     use super::persistence::{SourceKey, SourceKind};
     let chat_id = session.chat_id.clone();
-    let mut relative = if has_workspace { PathBuf::from(".refact") } else { PathBuf::new() };
+    let mut relative = if has_workspace {
+        PathBuf::from(".refact")
+    } else {
+        PathBuf::new()
+    };
     relative.extend(["trajectories", &chat_id, &format!("{chat_id}.json")]);
     let path = storage_root.join(&relative);
-    let key = SourceKey { root: storage_root.to_path_buf(), kind: SourceKind::Normal, chat_id };
+    let key = SourceKey {
+        root: storage_root.to_path_buf(),
+        kind: SourceKind::Normal,
+        chat_id,
+    };
     register_live_writer(app, session, owner, key, relative, path, None, None)
 }
 
@@ -6134,32 +6377,62 @@ fn register_live_writer(
     let incarnation = uuid::Uuid::new_v4();
     let generation = incarnation.simple().to_string();
     let capture_owner = weak.clone();
-    let source = app.chat.sessions.3.bind(key, incarnation, relative, pin, session.trajectory_version, !session.trajectory_dirty, move || {
-        let weak = capture_owner.clone();
-        let generation = generation.clone();
-        let existing_metadata = existing_metadata.clone();
-        Box::pin(async move {
-            let owner = weak.upgrade()?;
-            let (snapshot, history) = {
-                let session = owner.lock().await;
-                let mut snapshot = trajectory_snapshot_with(&session, &session.thread, &[]);
-                snapshot.persistence = Some(refact_chat_history::trajectory_snapshot::SnapshotPersistence {
-                    generation,
-                    version: session.trajectory_version,
-                    interrupted_draft: session.draft_message.as_ref().and_then(interrupted_draft_view),
-                });
-                (snapshot, session.persistence_history.clone())
-            };
-            let version = snapshot.version;
-            Some(SnapshotView { version, encode: Box::new(move |out| {
-                let messages = history.iter().filter(|message| retain_in_snapshot(message)).map(|message| encode_live_snapshot_message(&message)).collect::<Result<Vec<_>, _>>()?;
-                let mut value = trajectory_value_from_snapshot(&snapshot, messages).map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
-                preserve_existing_trajectory_metadata(&mut value, existing_metadata.as_deref());
-                value["updated_at"] = serde_json::Value::String(chrono::Utc::now().to_rfc3339());
-                serde_json::to_writer_pretty(out, &value)
-            }) })
-        })
-    }).ok_or("Trajectory writer is closing")?;
+    let source = app
+        .chat
+        .sessions
+        .3
+        .bind(
+            key,
+            incarnation,
+            relative,
+            pin,
+            session.trajectory_version,
+            !session.trajectory_dirty,
+            move || {
+                let weak = capture_owner.clone();
+                let generation = generation.clone();
+                let existing_metadata = existing_metadata.clone();
+                Box::pin(async move {
+                    let owner = weak.upgrade()?;
+                    let (snapshot, history) = {
+                        let session = owner.lock().await;
+                        let mut snapshot = trajectory_snapshot_with(&session, &session.thread, &[]);
+                        snapshot.persistence = Some(
+                            refact_chat_history::trajectory_snapshot::SnapshotPersistence {
+                                generation,
+                                version: session.trajectory_version,
+                                interrupted_draft: session
+                                    .draft_message
+                                    .as_ref()
+                                    .and_then(interrupted_draft_view),
+                            },
+                        );
+                        (snapshot, session.persistence_history.clone())
+                    };
+                    let version = snapshot.version;
+                    Some(SnapshotView {
+                        version,
+                        encode: Box::new(move |out| {
+                            let messages = history
+                                .iter()
+                                .filter(|message| retain_in_snapshot(message))
+                                .map(|message| encode_live_snapshot_message(&message))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let mut value = trajectory_value_from_snapshot(&snapshot, messages)
+                                .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?;
+                            preserve_existing_trajectory_metadata(
+                                &mut value,
+                                existing_metadata.as_deref(),
+                            );
+                            value["updated_at"] =
+                                serde_json::Value::String(chrono::Utc::now().to_rfc3339());
+                            serde_json::to_writer_pretty(out, &value)
+                        }),
+                    })
+                })
+            },
+        )
+        .ok_or("Trajectory writer is closing")?;
     let mut status = source.subscribe();
     let initial_status = source.status();
     let gcx = Arc::downgrade(&app.gcx);
@@ -6171,13 +6444,19 @@ fn register_live_writer(
         use refact_runtime_api::event_bus::Topic;
         let Some(context) = gcx.upgrade() else { return };
         let key = chat_key(&context, Topic::ChatPersistence, &chat_id);
-        let _ = context.event_bus.reset(Partition::Project, key.clone(), &initial_status);
+        let _ = context
+            .event_bus
+            .reset(Partition::Project, key.clone(), &initial_status);
         drop(context);
         while status.changed().await.is_ok() {
             let state = status.borrow_and_update().clone();
             let Some(owner) = weak.upgrade() else { return };
             let mut live = owner.lock().await;
-            if !live.persistence_source.as_ref().is_some_and(|source| source.id() == state.incarnation) {
+            if !live
+                .persistence_source
+                .as_ref()
+                .is_some_and(|source| source.id() == state.incarnation)
+            {
                 return;
             }
             let was_dirty = live.trajectory_dirty;
@@ -6185,18 +6464,31 @@ fn register_live_writer(
                 live.complete_trajectory_commit(saved);
                 live.trajectory_commit_notify.notify_waiters();
             }
-            let became_clean = was_dirty && !live.trajectory_dirty && !live.closed && live.thread.buddy_meta.is_none();
+            let became_clean = was_dirty
+                && !live.trajectory_dirty
+                && !live.closed
+                && live.thread.buddy_meta.is_none();
             drop(live);
             drop(owner);
             let Some(context) = gcx.upgrade() else { return };
-            let _ = context.event_bus.publish(Partition::Project, key.clone(), &state, Some(&state));
+            let _ =
+                context
+                    .event_bus
+                    .publish(Partition::Project, key.clone(), &state, Some(&state));
             if became_clean {
-                if let Err(error) = refresh_trajectory_index_entry_for_path(context.clone(), &path, None).await {
+                if let Err(error) =
+                    refresh_trajectory_index_entry_for_path(context.clone(), &path, None).await
+                {
                     warn!(%error, "Saved trajectory index can be rebuilt from the snapshot");
                 }
                 let Some(owner) = weak.upgrade() else { return };
                 let live = owner.lock().await;
-                if live.persistence_source.as_ref().is_some_and(|source| source.id() == state.incarnation) && !live.closed {
+                if live
+                    .persistence_source
+                    .as_ref()
+                    .is_some_and(|source| source.id() == state.incarnation)
+                    && !live.closed
+                {
                     live.emit_trajectory_title_change(live.thread.title.clone());
                 }
             }
@@ -6206,19 +6498,29 @@ fn register_live_writer(
 }
 
 #[cfg(test)]
-pub(crate) async fn hold_live_writer_for_test(app: &AppState, chat_id: &str) -> (std::fs::File, PathBuf) {
-    let path = snapshot_target_path(app.gcx.clone(), chat_id, None, false, None, None).await.unwrap();
+pub(crate) async fn hold_live_writer_for_test(
+    app: &AppState,
+    chat_id: &str,
+) -> (std::fs::File, PathBuf) {
+    let path = snapshot_target_path(app.gcx.clone(), chat_id, None, false, None, None)
+        .await
+        .unwrap();
     let lock = super::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
     (lock, path)
 }
 
 #[cfg(test)]
-pub(crate) async fn bind_saved_live_writer_for_test(app: &AppState, session: &Arc<AMutex<ChatSession>>) {
+pub(crate) async fn bind_saved_live_writer_for_test(
+    app: &AppState,
+    session: &Arc<AMutex<ChatSession>>,
+) {
     if session.lock().await.persistence_source.is_some() {
         return;
     }
     let chat_id = session.lock().await.chat_id.clone();
-    let path = find_trajectory_path(app.gcx.clone(), &chat_id).await.unwrap();
+    let path = find_trajectory_path(app.gcx.clone(), &chat_id)
+        .await
+        .unwrap();
     let pin = super::persistence::pin_for_bytes(&fs::read(&path).await.unwrap());
     session.lock().await.persistence_binding = Some((path, pin));
     bind_live_writer(app, session).await.unwrap();
@@ -6227,10 +6529,25 @@ pub(crate) async fn bind_saved_live_writer_for_test(app: &AppState, session: &Ar
 #[cfg(test)]
 pub(crate) async fn wait_live_writer_conflict_for_test(session: &Arc<AMutex<ChatSession>>) {
     use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
-    let mut status = session.lock().await.persistence_source.as_ref().unwrap().subscribe();
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|state| {
-        state.state == ChatPersistenceState::Failed { reason: ChatPersistenceFailure::SourceConflict }
-    })).await.unwrap().unwrap();
+    let mut status = session
+        .lock()
+        .await
+        .persistence_source
+        .as_ref()
+        .unwrap()
+        .subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|state| {
+            state.state
+                == ChatPersistenceState::Failed {
+                    reason: ChatPersistenceFailure::SourceConflict,
+                }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -6238,16 +6555,30 @@ pub(crate) async fn wait_live_writer_for_test(app: &AppState, session: &Arc<AMut
     bind_live_writer(app, session).await.unwrap();
     let (mut status, target) = {
         let session = session.lock().await;
-        (session.persistence_source.as_ref().unwrap().subscribe(), session.trajectory_version)
+        (
+            session.persistence_source.as_ref().unwrap().subscribe(),
+            session.trajectory_version,
+        )
     };
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|status| {
-        status.saved_version.is_some_and(|version| version >= target)
-    })).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|status| {
+            status
+                .saved_version
+                .is_some_and(|version| version >= target)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let (saved, notify) = {
                 let live = session.lock().await;
-                (live.trajectory_committed_version, live.trajectory_commit_notify.clone())
+                (
+                    live.trajectory_committed_version,
+                    live.trajectory_commit_notify.clone(),
+                )
             };
             let ready = notify.notified();
             tokio::pin!(ready);
@@ -6257,7 +6588,9 @@ pub(crate) async fn wait_live_writer_for_test(app: &AppState, session: &Arc<AMut
             }
             ready.await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 pub async fn flush_all_trajectories(app: AppState) -> Result<(), Vec<String>> {
@@ -6313,20 +6646,32 @@ pub(super) async fn observe_landed_reply_snapshot(
         }) {
             return false;
         }
-        let Some(source) = live.persistence_source.as_ref() else { return false };
+        let Some(source) = live.persistence_source.as_ref() else {
+            return false;
+        };
         (live.trajectory_version, source.subscribe())
     };
     use refact_runtime_api::event_bus::payload::{ChatPersistenceFailure, ChatPersistenceState};
-    let result = tokio::time::timeout(TRAJECTORY_FLUSH_TIMEOUT, status.wait_for(|state| {
-        state.saved_version.is_some_and(|saved| saved >= target)
-            || state.state == ChatPersistenceState::Failed { reason: ChatPersistenceFailure::SourceConflict }
-    })).await;
+    let result = tokio::time::timeout(
+        TRAJECTORY_FLUSH_TIMEOUT,
+        status.wait_for(|state| {
+            state.saved_version.is_some_and(|saved| saved >= target)
+                || state.state
+                    == ChatPersistenceState::Failed {
+                        reason: ChatPersistenceFailure::SourceConflict,
+                    }
+        }),
+    )
+    .await;
     matches!(result, Ok(Ok(state)) if state.saved_version.is_some_and(|saved| saved >= target))
 }
 
 pub(crate) fn live_trajectory_is_saved(session: &ChatSession) -> bool {
     session.persistence_source.as_ref().is_some_and(|source| {
-        source.status().saved_version.is_some_and(|version| version >= session.trajectory_version)
+        source
+            .status()
+            .saved_version
+            .is_some_and(|version| version >= session.trajectory_version)
     })
 }
 
@@ -6339,12 +6684,28 @@ pub(crate) async fn wait_live_writer_failure_for_test(
     bind_live_writer(app, session).await.unwrap();
     let (mut status, target) = {
         let session = session.lock().await;
-        (session.persistence_source.as_ref().unwrap().subscribe(), session.trajectory_version)
+        (
+            session.persistence_source.as_ref().unwrap().subscribe(),
+            session.trajectory_version,
+        )
     };
-    let state = tokio::time::timeout(Duration::from_secs(10), status.wait_for(|status| {
-        status.live_version >= target && matches!(status.state, ChatPersistenceState::Failed { .. })
-    })).await.unwrap().unwrap().state;
-    let ChatPersistenceState::Failed { reason } = state else { unreachable!() };
+    let state = tokio::time::timeout(
+        Duration::from_secs(10),
+        status.wait_for(|status| {
+            status.live_version >= target
+                && matches!(status.state, ChatPersistenceState::Failed { .. })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .state;
+    let ChatPersistenceState::Failed {
+        reason,
+    } = state
+    else {
+        unreachable!()
+    };
     reason
 }
 
@@ -6520,6 +6881,27 @@ fn can_apply_external_reload(session: &ChatSession) -> bool {
         })
 }
 
+fn external_reload_preserves_goal_custody(
+    session: &ChatSession,
+    replacement: Option<&LoadedTrajectory>,
+) -> bool {
+    let Some(custody) = session.project_goal_custody.as_ref() else {
+        return true;
+    };
+    replacement.is_some_and(|loaded| {
+        super::draft_settings::ordinary_thread(&loaded.thread)
+            && session
+                .persistence_binding
+                .as_ref()
+                .is_some_and(|(path, _)| *path == loaded.source_path)
+            && super::goal_retention::local_goal_links_custody(
+                &custody.key,
+                &loaded.messages,
+                loaded.goal.as_ref(),
+            )
+    })
+}
+
 async fn external_reload_transition(
     session_arc: &Arc<AMutex<ChatSession>>,
     expected_pending: Option<&ExternalReloadPending>,
@@ -6538,7 +6920,11 @@ async fn external_reload_transition(
         return None;
     }
     if loaded_backing.is_some_and(|(source, pin)| {
-        let clear_pending = if transition.is_ok() { expected_pending } else { None };
+        let clear_pending = if transition.is_ok() {
+            expected_pending
+        } else {
+            None
+        };
         ignore_own_trajectory_update(&mut session, source, pin, clear_pending)
     }) {
         return None;
@@ -6680,7 +7066,11 @@ fn apply_loaded_external_update_to_session(
     session.persistence_binding = Some((loaded.source_path.clone(), loaded.source_pin));
     session.messages = loaded.messages;
     if let Some(metadata) = loaded.persistence {
-        if let Some(draft) = metadata.interrupted_draft.as_ref().and_then(interrupted_draft_view) {
+        if let Some(draft) = metadata
+            .interrupted_draft
+            .as_ref()
+            .and_then(interrupted_draft_view)
+        {
             session.messages.push(draft);
         }
     }
@@ -6688,7 +7078,10 @@ fn apply_loaded_external_update_to_session(
     session.restore_pending_deliveries(Vec::new());
     for delivery in loaded.pending_deliveries {
         if !session.knows_delivery_id(&delivery.id) {
-            session.record_dropped_delivery(delivery.id, refact_core::chat_types::DeliveryStatus::Unknown);
+            session.record_dropped_delivery(
+                delivery.id,
+                refact_core::chat_types::DeliveryStatus::Unknown,
+            );
         }
     }
     session.merge_dropped_deliveries(loaded.dropped_deliveries);
@@ -6806,6 +7199,7 @@ pub async fn refresh_session_from_trajectory_if_stale(
     if super::worktree_lifecycle::check_unchanged_attachment(&session, &before).is_err()
         || session.trajectory_version != version
         || !external_reload_preserves_attachment(&app.gcx, &session_arc, &session, &loaded.thread)
+        || !external_reload_preserves_goal_custody(&session, Some(&loaded))
     {
         session.external_reload_pending = Some(ExternalReloadPending::update(
             TrajectorySourceIdentity::from_session(&session),
@@ -6864,7 +7258,8 @@ async fn apply_loaded_external_update_with_repair(
     // The index refresh can outlive several own publishes. A hash that is no longer
     // owned is not an external edit unless that same image is still on disk.
     let path = loaded.source_path.clone();
-    let current_pin = tokio::task::spawn_blocking(move || super::persistence::file_pin(&path)).await;
+    let current_pin =
+        tokio::task::spawn_blocking(move || super::persistence::file_pin(&path)).await;
     if !matches!(current_pin, Ok(Ok(pin)) if pin == loaded.source_pin) {
         return false;
     }
@@ -6915,6 +7310,7 @@ async fn apply_loaded_external_update_with_repair(
             || super::worktree_lifecycle::check_unchanged_attachment(&session, &before).is_err()
             || session.trajectory_version != version
             || !external_reload_preserves_attachment(&gcx, &session_arc, &session, &loaded.thread)
+            || !external_reload_preserves_goal_custody(&session, Some(&loaded))
         {
             if let Some(pending) =
                 pending_if_not_reloadable.or_else(|| session.external_reload_pending.clone())
@@ -7041,19 +7437,25 @@ async fn apply_loaded_external_delete_with_revalidation(
             };
         }
         let replacement = if deleted_matches_session && !fallback_matches_session {
-            same_source_loaded
-                .as_ref()
-                .map(|loaded| loaded.thread.clone())
+            same_source_loaded.as_ref()
         } else {
-            Some(loaded.thread.clone())
-        }
-        .unwrap_or_else(|| ThreadParams {
-            id: chat_id.into(),
-            ..Default::default()
-        });
+            Some(&loaded)
+        };
+        let replacement_thread = replacement
+            .map(|loaded| loaded.thread.clone())
+            .unwrap_or_else(|| ThreadParams {
+                id: chat_id.into(),
+                ..Default::default()
+            });
         if super::worktree_lifecycle::check_unchanged_attachment(&session, before).is_err()
             || session.trajectory_version != version
-            || !external_reload_preserves_attachment(&gcx, &session_arc, &session, &replacement)
+            || !external_reload_preserves_attachment(
+                &gcx,
+                &session_arc,
+                &session,
+                &replacement_thread,
+            )
+            || !external_reload_preserves_goal_custody(&session, replacement)
         {
             session.external_reload_pending = Some(ExternalReloadPending::delete(
                 TrajectorySourceIdentity::from_session(&session),
@@ -7220,6 +7622,7 @@ async fn apply_external_delete_with_revalidation(
     if !can_apply_external_reload(&session)
         || super::worktree_lifecycle::check_unchanged_attachment(&session, &before).is_err()
         || session.trajectory_version != version
+        || !external_reload_preserves_goal_custody(&session, None)
         || !external_reload_preserves_attachment(
             &gcx,
             &session_arc,
@@ -7314,7 +7717,8 @@ async fn drain_external_reload_pending(
                     .await
             {
                 if own_update_only {
-                    let Ok(_transition) = super::worktree_lifecycle::try_transition_lock(&session_arc)
+                    let Ok(_transition) =
+                        super::worktree_lifecycle::try_transition_lock(&session_arc)
                     else {
                         return;
                     };
@@ -7563,9 +7967,11 @@ async fn process_trajectory_change_for_source(
         let use_live_metadata = {
             let session = session_arc.lock().await;
             loaded.as_ref().is_some_and(|trajectory| {
-                TrajectorySourceIdentity::from_session_parts(&trajectory.thread).matches_session(&session)
+                TrajectorySourceIdentity::from_session_parts(&trajectory.thread)
+                    .matches_session(&session)
                     && session.persistence_source.as_ref().is_some_and(|writer| {
-                        writer.matches_backing(trajectory.source_pin) || !can_apply_external_reload(&session)
+                        writer.matches_backing(trajectory.source_pin)
+                            || !can_apply_external_reload(&session)
                     })
             })
         };
@@ -8168,8 +8574,14 @@ fn spawn_trajectory_watcher(
                 debounce,
             ) {
                 if let Some(gcx) = gcx_weak.upgrade() {
-                    process_trajectory_watcher_change(gcx, chat_id, change.is_remove, source, change.path)
-                        .await;
+                    process_trajectory_watcher_change(
+                        gcx,
+                        chat_id,
+                        change.is_remove,
+                        source,
+                        change.path,
+                    )
+                    .await;
                 } else {
                     return;
                 }
@@ -8497,7 +8909,9 @@ async fn apply_live_generated_title(
         };
         if app.gcx.shutdown.is_cancelled()
             || live.closed
-            || !sessions.get(id).is_some_and(|current| Arc::ptr_eq(current, &owner))
+            || !sessions
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &owner))
             || !source.matches_session(&live)
             || live.settings_revision().incarnation() != incarnation
             || live.thread.is_title_generated
@@ -8533,7 +8947,10 @@ pub(super) fn start_live_title(
     {
         return;
     }
-    let mut users = live.messages.iter().filter(|message| message.role == "user");
+    let mut users = live
+        .messages
+        .iter()
+        .filter(|message| message.role == "user");
     let Some(first) = users.next() else {
         return;
     };
@@ -8602,7 +9019,11 @@ async fn choose_generated_title(
     }
 }
 
-async fn has_open_title_source(app: &AppState, id: &str, source: &TrajectorySourceIdentity) -> bool {
+async fn has_open_title_source(
+    app: &AppState,
+    id: &str,
+    source: &TrajectorySourceIdentity,
+) -> bool {
     let owner = app.chat.sessions.read().await.get(id).cloned();
     let Some(owner) = owner else {
         return false;
@@ -9061,9 +9482,16 @@ fn scan_saved_trajectory_metrics(messages: &[serde_json::Value]) -> TrajectoryMe
 
 fn goal_task_progress(goal: Option<&GoalSnapshot>) -> Option<(i32, i32, i32)> {
     let tasks = goal?.tasks.as_ref()?;
-    Some((tasks.len() as i32,
-        tasks.iter().filter(|task| task.status == refact_chat_api::GoalTaskStatus::Completed).count() as i32,
-        tasks.iter().filter(|task| task.status == refact_chat_api::GoalTaskStatus::Failed).count() as i32,
+    Some((
+        tasks.len() as i32,
+        tasks
+            .iter()
+            .filter(|task| task.status == refact_chat_api::GoalTaskStatus::Completed)
+            .count() as i32,
+        tasks
+            .iter()
+            .filter(|task| task.status == refact_chat_api::GoalTaskStatus::Failed)
+            .count() as i32,
     ))
 }
 
@@ -9226,7 +9654,8 @@ fn trajectory_data_to_meta(data: &TrajectoryData) -> TrajectoryMeta {
     let (total_lines_added, total_lines_removed) =
         calculate_line_changes_from_messages(&data.messages);
     let (tasks_total, tasks_done, tasks_failed) =
-        goal_task_progress_from_data(data.extra.get("goal")).unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
+        goal_task_progress_from_data(data.extra.get("goal"))
+            .unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
     let token_totals = calculate_token_totals_from_messages(&data.messages);
 
     TrajectoryMeta {
@@ -9258,6 +9687,7 @@ fn trajectory_data_to_meta(data: &TrajectoryData) -> TrajectoryMeta {
         total_cache_read_tokens: token_totals.cache_read_tokens,
         total_cache_creation_tokens: token_totals.cache_creation_tokens,
         total_cost_usd: token_totals.cost_usd,
+        alias: None,
         source: TrajectorySourceIdentity::from_extra(&data.extra).unwrap_or_default(),
     }
 }
@@ -9322,7 +9752,8 @@ fn loaded_trajectory_to_meta(loaded: &LoadedTrajectory, task_roots: &[PathBuf]) 
         task_context_from_task_meta(loaded.thread.task_meta.as_ref());
     let metrics = scan_trajectory_metrics(&loaded.messages);
     let (total_lines_added, total_lines_removed) = metrics.line_changes;
-    let (tasks_total, tasks_done, tasks_failed) = goal_task_progress(loaded.goal.as_ref()).unwrap_or(metrics.task_progress);
+    let (tasks_total, tasks_done, tasks_failed) =
+        goal_task_progress(loaded.goal.as_ref()).unwrap_or(metrics.task_progress);
     let token_totals = metrics.token_totals;
 
     let mut meta = TrajectoryMeta {
@@ -9354,6 +9785,7 @@ fn loaded_trajectory_to_meta(loaded: &LoadedTrajectory, task_roots: &[PathBuf]) 
         total_cache_read_tokens: token_totals.cache_read_tokens,
         total_cache_creation_tokens: token_totals.cache_creation_tokens,
         total_cost_usd: token_totals.cost_usd,
+        alias: None,
         source,
     };
     apply_task_trajectory_context(&loaded.source_path, task_roots, &mut meta);
@@ -9885,19 +10317,39 @@ async fn overlay_live_trajectories(
     include_new: bool,
     displayable_only: bool,
 ) -> usize {
-    let sessions = app.chat.sessions.read().await.values().cloned().collect::<Vec<_>>();
+    let sessions = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
     let mut added = 0;
     for session in sessions {
         let session = session.lock().await;
-        if session.closed || session.thread.buddy_meta.is_some() || is_internal_trace_link_type(session.thread.link_type.as_deref()) {
+        if session.closed
+            || session.thread.buddy_meta.is_some()
+            || is_internal_trace_link_type(session.thread.link_type.as_deref())
+        {
             continue;
         }
-        if displayable_only && (session.thread.task_meta.is_some() || matches!(session.thread.mode.as_str(), "task_agent" | "task_planner" | "buddy")
-            || ((session.thread.parent_id.is_some() || session.thread.link_type.is_some()) && !trajectory_list_main_link_type(session.thread.link_type.as_deref()))) {
+        if displayable_only
+            && (session.thread.task_meta.is_some()
+                || matches!(
+                    session.thread.mode.as_str(),
+                    "task_agent" | "task_planner" | "buddy"
+                )
+                || ((session.thread.parent_id.is_some() || session.thread.link_type.is_some())
+                    && !trajectory_list_main_link_type(session.thread.link_type.as_deref())))
+        {
             continue;
         }
         let source = TrajectorySourceIdentity::from_session(&session);
-        if let Some(row) = rows.iter_mut().find(|row| row.id == session.chat_id && row.source == source) {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|row| row.id == session.chat_id && row.source == source)
+        {
             row.title = trajectory_meta_title(&session.thread.title);
             row.message_count = session.messages.len();
             row.model.clone_from(&session.thread.model);
@@ -9905,10 +10357,14 @@ async fn overlay_live_trajectories(
             row.persistence_pending = Some(session.trajectory_dirty);
             continue;
         }
-        if !include_new || session.messages.is_empty() || rows.iter().any(|row| row.id == session.chat_id) {
+        if !include_new
+            || session.messages.is_empty()
+            || rows.iter().any(|row| row.id == session.chat_id)
+        {
             continue;
         }
-        let (task_id, task_role, agent_id, card_id) = task_context_from_task_meta(session.thread.task_meta.as_ref());
+        let (task_id, task_role, agent_id, card_id) =
+            task_context_from_task_meta(session.thread.task_meta.as_ref());
         rows.push(TrajectoryMeta {
             persistence_pending: Some(session.trajectory_dirty),
             id: session.chat_id.clone(),
@@ -9920,19 +10376,35 @@ async fn overlay_live_trajectories(
             message_count: session.messages.len(),
             parent_id: session.thread.parent_id.clone(),
             link_type: session.thread.link_type.clone(),
-            task_id, task_role, agent_id, card_id,
+            task_id,
+            task_role,
+            agent_id,
+            card_id,
             session_state: Some(session.runtime.state.to_string()),
             root_chat_id: session.thread.root_chat_id.clone(),
             worktree: session.thread.worktree.clone(),
-            total_lines_added: 0, total_lines_removed: 0,
-            tasks_total: 0, tasks_done: 0, tasks_failed: 0,
-            total_prompt_tokens: 0, total_completion_tokens: 0, total_tokens: 0,
-            total_cache_read_tokens: 0, total_cache_creation_tokens: 0, total_cost_usd: None,
+            total_lines_added: 0,
+            total_lines_removed: 0,
+            tasks_total: 0,
+            tasks_done: 0,
+            tasks_failed: 0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_tokens: 0,
+            total_cache_read_tokens: 0,
+            total_cache_creation_tokens: 0,
+            total_cost_usd: None,
+            alias: None,
             source,
         });
         added += 1;
     }
-    rows.sort_by(|left, right| right.updated_at.cmp(&left.updated_at).then_with(|| right.id.cmp(&left.id)));
+    rows.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
     added
 }
 
@@ -9967,6 +10439,13 @@ pub async fn list_trajectories_page_for(
         std::cmp::Ordering::Equal => b.id.cmp(&a.id),
         other => other,
     });
+    let roots: std::collections::HashMap<String, PathBuf> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            crate::trajectory_memos::trajectory_project_root(&candidate.path)
+                .map(|root| (candidate.id.clone(), root))
+        })
+        .collect();
 
     let (mut items, has_more) =
         hydrate_trajectory_list_page(app.clone(), candidates, limit, &task_roots).await;
@@ -9980,8 +10459,11 @@ pub async fn list_trajectories_page_for(
         None
     };
 
-    let live_added = overlay_live_trajectories(&app, &mut items, cursor_filter.is_none(), displayable_only).await;
+    let live_added =
+        overlay_live_trajectories(&app, &mut items, cursor_filter.is_none(), displayable_only)
+            .await;
     let total_count = total_count.saturating_add(live_added);
+    attach_aliases(&app, &mut items, &roots).await;
 
     Ok(PaginatedTrajectories {
         items,
@@ -9989,6 +10471,43 @@ pub async fn list_trajectories_page_for(
         has_more,
         total_count,
     })
+}
+
+/// Each listed chat's alias from the registry of the project it belongs to, assigned once on
+/// first listing. A registry that cannot be read leaves the aliases out; the list stays whole.
+async fn attach_aliases(
+    app: &AppState,
+    items: &mut [TrajectoryMeta],
+    roots: &std::collections::HashMap<String, PathBuf>,
+) {
+    let mut by_root: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+    for item in items.iter() {
+        let root = match roots.get(&item.id) {
+            Some(root) => Some(root.clone()),
+            None => {
+                let live = app.chat.sessions.read().await.get(&item.id).cloned();
+                match live {
+                    Some(live) => crate::coordination::scope::session_source_root(&*live.lock().await),
+                    None => None,
+                }
+            }
+        };
+        if let Some(root) = root {
+            by_root.entry(root).or_default().push(item.id.clone());
+        }
+    }
+    for (root, ids) in by_root {
+        match crate::chat::alias::aliases_for(&root, &ids).await {
+            Ok(aliases) => {
+                for item in items.iter_mut() {
+                    if let Some(alias) = aliases.get(&item.id) {
+                        item.alias = Some(alias.clone());
+                    }
+                }
+            }
+            Err(error) => warn!(%error, root = %root.display(), "chat aliases are unavailable for this list"),
+        }
+    }
 }
 
 pub async fn handle_v1_trajectories_list(
@@ -10348,7 +10867,8 @@ pub async fn handle_v1_trajectories_save(
     let (total_lines_added, total_lines_removed) =
         calculate_line_changes_from_messages(&data.messages);
     let (tasks_total, tasks_done, tasks_failed) =
-        goal_task_progress_from_data(data.extra.get("goal")).unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
+        goal_task_progress_from_data(data.extra.get("goal"))
+            .unwrap_or_else(|| calculate_task_progress_from_messages(&data.messages));
     let token_totals = calculate_token_totals_from_messages(&data.messages);
     let (task_id, task_role, agent_id, card_id) = data
         .extra
@@ -10417,6 +10937,55 @@ pub async fn handle_v1_trajectories_save(
         .unwrap())
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryRemovalMode {
+    #[default]
+    Legacy,
+    KeepWork,
+}
+
+#[derive(Deserialize)]
+pub struct TrajectoryRemovalQuery {
+    #[serde(default)]
+    mode: TrajectoryRemovalMode,
+}
+
+pub async fn handle_v1_trajectories_remove(
+    State(app): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<TrajectoryRemovalQuery>,
+) -> Result<Response<Body>, ScratchError> {
+    match query.mode {
+        TrajectoryRemovalMode::Legacy => {
+            handle_v1_trajectories_delete(State(app), AxumPath(id)).await
+        }
+        TrajectoryRemovalMode::KeepWork => {
+            validate_trajectory_id(&id)?;
+            let sessions = &app.chat.sessions;
+            let reservation = super::session_runtime::reserve_for_delete(sessions, &id)
+                .ok_or_else(|| {
+                    ScratchError::new(
+                        StatusCode::CONFLICT,
+                        "Trajectory deletion is in progress".into(),
+                    )
+                })?;
+            let transition = super::session_runtime::prepare_keep_work_removal(&app, &id)
+                .await
+                .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+            let guard = Arc::new((reservation, transition));
+            let result = delete_trajectory_checked(&app, &id, None, Some(guard), None)
+                .await
+                .map_err(|(error, _)| error)?;
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/json")
+                .body(Body::from(json!({"status":"ok", "retained_work_id":result.retained_goal.as_ref().map(ToString::to_string), "retained_goal":result.retained_goal, "remaining_copy":result.remaining_copy}).to_string()))
+                .unwrap())
+        }
+    }
+}
+
 pub async fn handle_v1_trajectories_delete(
     State(app): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -10433,9 +11002,15 @@ pub async fn handle_v1_trajectories_delete(
 /// copy of the trajectory (for example in a task directory) remains and was announced instead.
 pub(crate) async fn delete_trajectory(app: &AppState, id: &str) -> Result<bool, ScratchError> {
     let _reservation = super::session_runtime::reserve_for_delete(&app.chat.sessions, id)
-        .ok_or_else(|| ScratchError::new(StatusCode::CONFLICT, "Trajectory deletion is in progress".into()))?;
-    delete_trajectory_checked(app, id, None)
+        .ok_or_else(|| {
+            ScratchError::new(
+                StatusCode::CONFLICT,
+                "Trajectory deletion is in progress".into(),
+            )
+        })?;
+    delete_trajectory_checked(app, id, None, None, None)
         .await
+        .map(|result| result.remaining_copy)
         .map_err(|(error, _)| error)
 }
 
@@ -10446,45 +11021,107 @@ pub(crate) async fn delete_trajectory_at(
     app: &AppState,
     id: &str,
     pin: &TrajectoryDiskPin,
+    idle: fn(&ChatSession) -> bool,
 ) -> Result<bool, (ScratchError, bool)> {
-    delete_trajectory_checked(app, id, Some(pin)).await
+    delete_trajectory_checked(app, id, Some(pin), None, Some(idle))
+        .await
+        .map(|result| result.remaining_copy)
 }
+
+struct TrajectoryRemoval {
+    remaining_copy: bool,
+    retained_goal: Option<refact_work_core::WorkKey>,
+}
+
+type KeepWorkGuard = Arc<(
+    super::session_runtime::DeleteReservation,
+    crate::tool_jobs::ScopeChangeGuard,
+)>;
 
 async fn delete_trajectory_checked(
     app: &AppState,
     id: &str,
     pin: Option<&TrajectoryDiskPin>,
-) -> Result<bool, (ScratchError, bool)> {
+    keep_work_guard: Option<KeepWorkGuard>,
+    checked_idle: Option<fn(&ChatSession) -> bool>,
+) -> Result<TrajectoryRemoval, (ScratchError, bool)> {
+    let keep_work = keep_work_guard.is_some();
     let id = id.to_string();
     let gcx = app.gcx.clone();
     validate_trajectory_id(&id).map_err(|e| (e, false))?;
     let live = app.chat.sessions.read().await.get(&id).cloned();
     let bound_path = if let Some(live) = &live {
-        live.lock().await.persistence_binding.as_ref().map(|binding| binding.0.clone())
+        live.lock()
+            .await
+            .persistence_binding
+            .as_ref()
+            .map(|binding| binding.0.clone())
     } else {
         None
     };
-    let candidate = if let Some(path) = pin.and_then(TrajectoryDiskPin::path).map(Path::to_path_buf).or_else(|| bound_path.clone()) {
+    let candidate = if let Some(path) = pin
+        .and_then(TrajectoryDiskPin::path)
+        .map(Path::to_path_buf)
+        .or_else(|| bound_path.clone())
+    {
         if !trajectory_source_path_is_allowed(gcx.clone(), &path).await {
-            return Err((ScratchError::new(StatusCode::CONFLICT, "Trajectory backing is unavailable".into()), false));
+            return Err((
+                ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "Trajectory backing is unavailable".into(),
+                ),
+                false,
+            ));
         }
         read_valid_trajectory_candidate(path, &id).await
     } else {
         find_trajectory_file(gcx.clone(), &id).await
     }
-        .ok_or_else(|| {
-            (
-                ScratchError::new(StatusCode::NOT_FOUND, "Trajectory not found".to_string()),
-                false,
-            )
-        })?;
-    let file_path = candidate.path;
+    .ok_or_else(|| {
+        (
+            ScratchError::new(StatusCode::NOT_FOUND, "Trajectory not found".to_string()),
+            false,
+        )
+    })?;
+    let file_path = candidate.path.clone();
+    let custody_conflict = || {
+        (ScratchError::new(StatusCode::CONFLICT,
+        "This chat controls durable goal work. Keep the chat until custody can be released or transferred.".into()), false)
+    };
+    let custody_guard = if let Some(root) =
+        crate::coordination::scope::restored_source_root(app, &file_path).await
+    {
+        let guard = super::goal_retention::wait_custody_lifecycle(&file_path)
+            .await
+            .map_err(|error| (ScratchError::new(StatusCode::CONFLICT, error), false))?;
+        let custody = super::goal_retention::controller_custody(&root, &id)
+            .await
+            .map_err(|error| {
+                warn!(chat_id = %id, %error, "Could not check goal custody before removal");
+                (
+                    ScratchError::new(
+                        StatusCode::CONFLICT,
+                        "Goal custody is unavailable; the chat was not removed".into(),
+                    ),
+                    false,
+                )
+            })?;
+        if custody.is_some() {
+            return Err(custody_conflict());
+        }
+        Some(Arc::new(guard))
+    } else {
+        None
+    };
     let observed = trajectory_disk_pin_at(Some(file_path.clone())).await;
     let expected = pin.unwrap_or(&observed);
     let live_matches = if let Some(live) = &live {
         let session = live.lock().await;
         bound_path.as_ref().map_or_else(
-            || TrajectorySourceIdentity::from_json(&candidate.json).is_ok_and(|source| source.matches_session_for_delete(&session)),
+            || {
+                TrajectorySourceIdentity::from_json(&candidate.json)
+                    .is_ok_and(|source| source.matches_session_for_delete(&session))
+            },
             |path| path == &file_path,
         )
     } else {
@@ -10492,8 +11129,19 @@ async fn delete_trajectory_checked(
     };
     if let Some(live) = live.as_ref().filter(|_| live_matches) {
         let session = live.lock().await;
-        if session.has_runner_lease() || session.native_commands_in_flight.load(Ordering::Acquire) != 0 {
-            return Err((ScratchError::new(StatusCode::CONFLICT, "Trajectory has an active owner operation".into()), false));
+        if session.project_goal_custody.is_some() {
+            return Err(custody_conflict());
+        }
+        if session.has_runner_lease()
+            || session.native_commands_in_flight.load(Ordering::Acquire) != 0
+        {
+            return Err((
+                ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "Trajectory has an active owner operation".into(),
+                ),
+                false,
+            ));
         }
     }
     let unchanged = |path: &Path, pin: &TrajectoryDiskPin| {
@@ -10503,6 +11151,70 @@ async fn delete_trajectory_checked(
             pin.path.as_deref() == Some(path.as_path())
                 && trajectory_file_stamp(&path).await == pin.stamp
         }
+    };
+    let retention = if keep_work {
+        let has_pending_work = [
+            "pending_questions",
+            "pending_browser_decision",
+            "pending_deliveries",
+            "wake_up_at",
+            "waiting_for_card_ids",
+        ]
+        .iter()
+        .any(|key| {
+            candidate.json.get(key).is_some_and(|value| {
+                !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
+            })
+        });
+        if has_pending_work {
+            return Err((
+                ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "Resolve pending chat questions, deliveries, or waits before removing the chat"
+                        .into(),
+                ),
+                false,
+            ));
+        }
+        let malformed_goal = candidate
+            .json
+            .get("goal")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| serde_json::from_value::<GoalSnapshot>(value.clone()).is_err());
+        let malformed_ledger = candidate
+            .json
+            .get("goal_ledger")
+            .filter(|value| !value.is_null())
+            .is_some_and(|value| {
+                serde_json::from_value::<Vec<GoalLedgerEntry>>(value.clone()).is_err()
+            });
+        if malformed_goal || malformed_ledger {
+            return Err((
+                ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "The saved goal or ledger is unreadable; nothing was removed".into(),
+                ),
+                false,
+            ));
+        }
+        let saved = load_trajectory_candidate_with_delivery_view(gcx.clone(), &id, candidate, true)
+            .await
+            .ok_or_else(|| {
+                (
+                    ScratchError::new(
+                        StatusCode::CONFLICT,
+                        "The saved chat is not readable; nothing was removed".into(),
+                    ),
+                    false,
+                )
+            })?;
+        let source_pin = saved.source_pin;
+        let checkpoint = super::goal_retention::prepare(app, saved)
+            .await
+            .map_err(|reason| (ScratchError::new(StatusCode::CONFLICT, reason), false))?;
+        Some((source_pin, checkpoint))
+    } else {
+        None
     };
     let board_guard =
         crate::tasks::custody::lock_planner_trajectory_deletion(gcx.clone(), &file_path, &id)
@@ -10519,10 +11231,44 @@ async fn delete_trajectory_checked(
     })
     .await
     .map_err(|error| (error, false))?;
+    let live = if keep_work {
+        drop(live);
+        super::session_runtime::close_for_keep_work_removal(app, &id)
+            .await
+            .map_err(|error| (ScratchError::new(StatusCode::CONFLICT, error), false))?;
+        None
+    } else if let Some(idle) = checked_idle {
+        let sessions = &app.chat.sessions;
+        if let Some(live) = live {
+            if !live_matches
+                || !super::session_runtime::close_idle_session_now(
+                    app.clone(),
+                    sessions,
+                    &id,
+                    live,
+                    idle,
+                )
+                .await
+            {
+                return Err((ScratchError::new(StatusCode::CONFLICT,
+                    "it could not be closed in the engine (busy, or open in a viewer or a task); close it first".into()), false));
+            }
+        }
+        if sessions.read().await.contains_key(&id) {
+            return Err((
+                ScratchError::new(StatusCode::CONFLICT, "it was opened again".into()),
+                false,
+            ));
+        }
+        None
+    } else {
+        live
+    };
     if live.is_none() || live_matches {
         app.python_tool.registry.drop_chat(&id).await;
     }
-    crate::python_tool::workspace::delete_for_trajectory(&file_path)
+    if !keep_work {
+        crate::python_tool::workspace::delete_for_trajectory_guarded(&file_path, custody_guard.clone())
         .await
         .map_err(|e| {
             let message = match pin {
@@ -10531,6 +11277,7 @@ async fn delete_trajectory_checked(
             };
             (ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, message), pin.is_some())
         })?;
+    }
     if let Some(pin) = pin {
         #[cfg(test)]
         {
@@ -10550,31 +11297,55 @@ async fn delete_trajectory_checked(
             ));
         }
     }
-    let backing = super::trajectory_archive::with_trajectory_mutation_lock(async {
-        let backing = lock_trajectory_backing(&file_path).await.map_err(|error| (
-            ScratchError::new(StatusCode::CONFLICT, error), true
-        ))?;
+    let (backing, retained_goal) = super::trajectory_archive::with_trajectory_mutation_lock(async {
+        let backing = Arc::new(lock_trajectory_backing(&file_path).await.map_err(|error| (
+            ScratchError::new(StatusCode::CONFLICT, error), !keep_work
+        ))?);
         if !unchanged(&file_path, expected).await {
             return Err((ScratchError::new(StatusCode::CONFLICT,
-                "Its file changed before deletion; the trajectory was kept".into()), true));
+                "Its file changed before deletion; the trajectory was kept".into()), !keep_work));
+        }
+        let mut retained_goal = None;
+        if let Some((source_pin, checkpoint)) = retention {
+            let path = file_path.clone();
+            let current = tokio::task::spawn_blocking(move || super::persistence::file_pin(&path))
+                .await.ok().and_then(Result::ok);
+            if current != Some(source_pin) {
+                return Err((ScratchError::new(StatusCode::CONFLICT, "The saved chat changed before retention; nothing was removed".into()), false));
+            }
+            if let Some((root, key, goal)) = checkpoint {
+                super::goal_retention::retain(&root, &key, &id, goal, keep_work_guard.clone())
+                    .await
+                    .map_err(|reason| (ScratchError::new(StatusCode::CONFLICT, reason), false))?;
+                retained_goal = Some(key);
+            }
         }
         if let Some(guard) = &board_guard {
             crate::tasks::custody::revoke_recovery_target(guard.dir(), &id)
                 .await
                 .map_err(|e| (ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e), true))?;
         }
-        fs::remove_file(&file_path).await.map_err(|e| {
+        let unlink_path = file_path.clone();
+        let unlink_guards = (custody_guard.clone(), backing.clone());
+        tokio::task::spawn_blocking(move || {
+            let _guards = unlink_guards;
+            std::fs::remove_file(unlink_path)
+        }).await.map_err(std::io::Error::other).and_then(|result| result).map_err(|e| {
             (
                 ScratchError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("its Python workspace was deleted, but the trajectory file was not: {e}"),
+                    if keep_work { format!("The trajectory file was kept: {e}") }
+                    else { format!("its Python workspace was deleted, but the trajectory file was not: {e}") },
                 ),
-                true,
+                !keep_work,
             )
         })?;
-        Ok(backing)
+        Ok((backing, retained_goal))
     }).await?;
     drop(board_guard);
+    if let Err(error) = super::history_revisions::delete_all(&file_path).await {
+        warn!(chat_id = %id, %error, "deleted chat left history revisions behind");
+    }
     if let Some(live) = live.as_ref().filter(|_| live_matches) {
         {
             let mut session = live.lock().await;
@@ -10585,7 +11356,10 @@ async fn delete_trajectory_checked(
             session.close_event_channel();
         }
         let mut sessions = app.chat.sessions.write().await;
-        if sessions.get(&id).is_some_and(|current| Arc::ptr_eq(current, live)) {
+        if sessions
+            .get(&id)
+            .is_some_and(|current| Arc::ptr_eq(current, live))
+        {
             sessions.remove(&id);
         }
     }
@@ -10644,7 +11418,10 @@ async fn delete_trajectory_checked(
         deleted_trajectory_event(id.clone())
     };
     let _ = app.chat.trajectory_events_tx.send(event);
-    Ok(remaining_copy)
+    Ok(TrajectoryRemoval {
+        remaining_copy,
+        retained_goal,
+    })
 }
 
 pub async fn handle_v1_trajectories_subscribe(
@@ -10778,11 +11555,6 @@ mod tests {
         assert!(session.trajectory_dirty);
     }
 
-
-
-
-
-
     #[serial(trajectory_perf)]
     #[tokio::test]
     async fn different_session_writers_commit_independently() {
@@ -10798,7 +11570,10 @@ mod tests {
             .await
             .add_message(ChatMessage::new("user".to_string(), "right".to_string()));
 
-        tokio::join!(wait_live_writer_for_test(&app, &left), wait_live_writer_for_test(&app, &right));
+        tokio::join!(
+            wait_live_writer_for_test(&app, &left),
+            wait_live_writer_for_test(&app, &right)
+        );
         assert_eq!(
             load_trajectory_for_chat(gcx.clone(), "writer-left")
                 .await
@@ -11090,8 +11865,6 @@ mod tests {
         assert_eq!(saved["title"], "Updated conversation title");
         assert_eq!(saved["messages"][0]["content"], "original input");
     }
-
-
 
     #[tokio::test]
     async fn trajectory_writer_cache_preserves_external_metadata() {
@@ -11526,13 +12299,6 @@ mod tests {
         assert_eq!(write.content_hash, md5::compute(expected.as_bytes()).0);
     }
 
-
-
-
-
-
-
-
     #[serial(trajectory_perf)]
     #[tokio::test]
     async fn existing_snapshot_persists_without_waiting_for_the_shared_index() {
@@ -11637,10 +12403,6 @@ mod tests {
         );
         drop(held);
     }
-
-
-
-
 
     fn assert_same_path(left: &Path, right: &Path) {
         assert_eq!(normalized_test_path(left), normalized_test_path(right));
@@ -11831,6 +12593,273 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_keep_work_retains_the_goal_and_leaves_child_and_workspace_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (gcx, app) = make_app_with_workspace(&root).await;
+        let id = "keep-work-parent";
+        let path = root
+            .join(".refact/trajectories")
+            .join(id)
+            .join(format!("{id}.json"));
+        let child_id = "keep-work-child";
+        let child = path.parent().unwrap().join(format!("{child_id}.json"));
+        let mut child_value = sample_trajectory(child_id, "Child", "2024-01-01T00:00:01Z");
+        child_value["parent_id"] = json!(id);
+        child_value["root_chat_id"] = json!(id);
+        child_value["link_type"] = json!("subagent");
+        let artifact_dir = path
+            .parent()
+            .unwrap()
+            .join("python")
+            .join(id)
+            .join("artifacts");
+        fs::create_dir_all(&artifact_dir).await.unwrap();
+        fs::write(&child, serde_json::to_vec(&child_value).unwrap())
+            .await
+            .unwrap();
+        fs::write(artifact_dir.join("deliverable.txt"), "retained")
+            .await
+            .unwrap();
+
+        let mut session = ChatSession::new(id.into());
+        session.install_goal("agent", "Keep this goal", true, Default::default());
+        let progress = serde_json::from_value(json!({
+            "position": { "stage": { "label": "Waiting for a review" } }
+        }))
+        .unwrap();
+        assert!(session.publish_work_progress(progress, None, 1));
+        session.add_message(ChatMessage::new(
+            "user".into(),
+            "private transcript marker".into(),
+        ));
+        let source_doc = root.join("incoming-task.md");
+        let mut launch_context =
+            ChatMessage::new("user".into(), "private task document text".into());
+        launch_context.extra.insert(
+            "launch_context_source".into(),
+            json!({"type":"task_doc", "path":source_doc}),
+        );
+        session.add_message(launch_context);
+        let mut value = sample_trajectory(id, "Parent", "2024-01-01T00:00:02Z");
+        value["messages"] = json!(session.messages);
+        value["goal"] = json!(session.goal);
+        value["goal_ledger"] = json!(session.goal_ledger);
+        fs::write(&path, serde_json::to_vec(&value).unwrap())
+            .await
+            .unwrap();
+
+        let response = handle_v1_trajectories_remove(
+            State(app),
+            AxumPath(id.into()),
+            axum::extract::Query(TrajectoryRemovalQuery {
+                mode: TrajectoryRemovalMode::KeepWork,
+            }),
+        )
+        .await
+        .unwrap();
+        let result: Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        let key: refact_work_core::WorkKey =
+            serde_json::from_value(result["retained_goal"].clone()).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(&child).await.unwrap(),
+            serde_json::to_vec(&child_value).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(artifact_dir.join("deliverable.txt"))
+                .await
+                .unwrap(),
+            "retained"
+        );
+        assert!(load_trajectory_for_chat(gcx, id).await.is_none());
+        let (store, access) = super::super::goal_retention::open_store(&root)
+            .await
+            .unwrap();
+        let record = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert!(record.controller_chat_id.is_none());
+        let state: super::super::goal_retention::RetainedGoal =
+            serde_json::from_value(record.state.clone()).unwrap();
+        assert_eq!(state.goal.content, "Keep this goal");
+        assert_eq!(
+            state
+                .goal
+                .work_progress
+                .unwrap()
+                .position
+                .stage
+                .unwrap()
+                .label,
+            "Waiting for a review"
+        );
+        assert!(!state.ledger.is_empty());
+        assert!(!record
+            .state
+            .to_string()
+            .contains("private transcript marker"));
+        assert!(!record
+            .state
+            .to_string()
+            .contains("private task document text"));
+        let paths: Vec<PathBuf> =
+            serde_json::from_value(record.state["source_paths"].clone()).unwrap();
+        assert!(paths.contains(&path));
+        assert!(paths.contains(&source_doc));
+    }
+
+    #[tokio::test]
+    async fn disk_only_keep_work_waits_for_an_in_flight_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (_, app) = make_app_with_workspace(&root).await;
+        let id = "disk-only-removal";
+        let path = root
+            .join(".refact/trajectories")
+            .join(id)
+            .join(format!("{id}.json"));
+        write_trajectory_file(&path, id, "Saved", "2024-01-01T00:00:02Z").await;
+        let key = app.runtime.tool_jobs.chat_scope_key(id);
+        let opening = app
+            .runtime
+            .tool_jobs
+            .scopes
+            .begin_scope_change(&[key])
+            .await
+            .unwrap();
+        let removal = handle_v1_trajectories_remove(
+            State(app.clone()),
+            AxumPath(id.into()),
+            axum::extract::Query(TrajectoryRemovalQuery {
+                mode: TrajectoryRemovalMode::KeepWork,
+            }),
+        );
+        tokio::pin!(removal);
+        assert!(futures::poll!(removal.as_mut()).is_pending());
+        assert!(super::super::session_runtime::reserved_for_delete(
+            &app.chat.sessions,
+            id
+        ));
+        assert!(path.exists());
+        drop(opening);
+        assert!(removal.await.is_ok());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn reopen_refuses_a_retained_goal_left_in_its_predecessor_trajectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (gcx, app) = make_app_with_workspace(&root).await;
+        let id = "interrupted-retention";
+        let path = root
+            .join(".refact/trajectories")
+            .join(id)
+            .join(format!("{id}.json"));
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        let mut predecessor = ChatSession::new(id.into());
+        predecessor.install_goal(
+            "agent",
+            "Do not restart this goal from old history",
+            true,
+            Default::default(),
+        );
+        let mut value = sample_trajectory(id, "Predecessor", "2024-01-01T00:00:02Z");
+        value["messages"] = json!(predecessor.messages);
+        value["goal"] = json!(predecessor.goal);
+        value["goal_ledger"] = json!(predecessor.goal_ledger);
+        let original = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &original).await.unwrap();
+        let sessions = app.chat.sessions.clone();
+        let saved = load_trajectory_for_chat(gcx, id).await.unwrap();
+        let (root, key, state) = super::super::goal_retention::prepare(&app, saved)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_state = serde_json::to_value(state).unwrap();
+        let mut legacy_state = expected_state.clone();
+        assert!(legacy_state
+            .as_object_mut()
+            .unwrap()
+            .remove("source_paths")
+            .is_some());
+        let (store, access) = super::super::goal_retention::open_store(&root)
+            .await
+            .unwrap();
+        let retained = store
+            .retain_unassigned_goal_work(&access, &key, id, legacy_state)
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+
+        let overrides = crate::runtime_settings::project_coordination_path(&root);
+        fs::write(&overrides, "invalid: [").await.unwrap();
+        assert!(crate::runtime_settings::coordination_for_project(&root)
+            .await
+            .is_err());
+        let result = super::super::session::get_or_create_session_with_trajectory(
+            app.clone(),
+            &sessions,
+            id,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(super::super::session_runtime::SessionOpenError::GoalRetained)
+        ));
+        assert!(!sessions.read().await.contains_key(id));
+        assert_eq!(fs::read(&path).await.unwrap(), original);
+
+        fs::remove_file(&overrides).await.unwrap();
+        handle_v1_trajectories_remove(
+            State(app),
+            AxumPath(id.into()),
+            axum::extract::Query(TrajectoryRemovalQuery {
+                mode: TrajectoryRemovalMode::KeepWork,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!path.exists());
+        let (store, access) = super::super::goal_retention::open_store(&root)
+            .await
+            .unwrap();
+        let upgraded = store.get_goal_work(&access, &key).await.unwrap().unwrap();
+        assert_eq!(upgraded.state, expected_state);
+        assert_eq!(upgraded.controller_chat_id, None);
+        assert_eq!(upgraded.revision.custody, retained.revision.custody);
+        assert_eq!(upgraded.revision.state, retained.revision.state + 1);
+    }
+
+    #[tokio::test]
+    async fn remove_keep_work_keeps_the_chat_when_its_goal_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (_, app) = make_app_with_workspace(&root).await;
+        let id = "unreadable-goal";
+        let path = root
+            .join(".refact/trajectories")
+            .join(id)
+            .join(format!("{id}.json"));
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        let mut value = sample_trajectory(id, "Unreadable", "2024-01-01T00:00:01Z");
+        value["goal_ledger"] = json!([{ "seq": 1, "at_ms": 0, "op": "unknown_goal_operation" }]);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&path, &bytes).await.unwrap();
+        let response = handle_v1_trajectories_remove(
+            State(app),
+            AxumPath(id.into()),
+            axum::extract::Query(TrajectoryRemovalQuery {
+                mode: TrajectoryRemovalMode::KeepWork,
+            }),
+        )
+        .await;
+        assert_eq!(response.unwrap_err().status_code, StatusCode::CONFLICT);
+        assert_eq!(fs::read(&path).await.unwrap(), bytes);
     }
 
     async fn write_trajectory_file_with_user_message(
@@ -12271,13 +13300,9 @@ mod tests {
                 session.thread.boost_reasoning = boost_reasoning;
                 session.increment_version();
                 if save_as {
-                    save_trajectory_as_checked(
-                        gcx.clone(),
-                        &session.thread,
-                        &session.messages,
-                    )
-                    .await
-                    .unwrap();
+                    save_trajectory_as_checked(gcx.clone(), &session.thread, &session.messages)
+                        .await
+                        .unwrap();
                 } else {
                     save_trajectory_snapshot(
                         gcx.clone(),
@@ -13696,6 +14721,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listed_chats_carry_stable_distinct_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_gcx, app) = make_app_with_workspace(dir.path()).await;
+        let trajectories = dir.path().join(".refact").join("trajectories");
+        for (id, at) in [("alias-a", "2024-01-01T00:00:01Z"), ("alias-b", "2024-01-01T00:00:02Z")] {
+            write_trajectory_file(&trajectories.join(format!("{id}.json")), id, id, at).await;
+        }
+        let first = list_trajectories_page(app.clone(), 10, None, true).await.unwrap();
+        let aliases: std::collections::HashMap<String, String> = first
+            .items
+            .iter()
+            .map(|item| (item.id.clone(), item.alias.clone().expect("every listed chat has an alias")))
+            .collect();
+        assert_eq!(aliases.len(), 2);
+        assert_ne!(aliases["alias-a"], aliases["alias-b"]);
+        assert!(aliases.values().all(|alias| crate::chat::alias::looks_like_alias(alias)));
+        let again = list_trajectories_page(app, 10, None, true).await.unwrap();
+        for item in &again.items {
+            assert_eq!(item.alias.as_ref(), aliases.get(&item.id), "an alias never changes");
+        }
+        assert_eq!(
+            crate::chat::alias::resolve(dir.path(), &aliases["alias-a"]).await.as_deref(),
+            Some("alias-a"),
+            "the listed alias is the one tools resolve"
+        );
+    }
+
+    #[tokio::test]
     async fn paginated_list_displayable_only_filters_task_and_subagent_trajectories() {
         let dir = tempfile::tempdir().unwrap();
         let (gcx, app) = make_app_with_workspace(dir.path()).await;
@@ -14872,6 +15925,61 @@ mod tests {
             .await
             .is_none());
         assert!(load_trajectory_for_chat(gcx, chat_id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn saved_goal_source_requires_matching_identity_and_bounded_regular_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let (gcx, _) = make_app_with_workspace(&root).await;
+        let id = "saved-goal-source";
+        let relative = PathBuf::from(".refact/trajectories/owner/saved-goal-source.json");
+        let path = root.join(&relative);
+        write_trajectory_file(&path, id, "Goal source", "2024-01-01T00:00:00Z").await;
+        let load = || load_goal_source_at(gcx.clone(), id, root.clone(), relative.clone());
+        assert_eq!(load().await.unwrap().thread.id, id);
+
+        let mut invalid = sample_trajectory("other-chat", "Wrong chat", "2024-01-01T00:00:00Z");
+        fs::write(&path, invalid.to_string()).await.unwrap();
+        assert!(load().await.is_err());
+        invalid["id"] = json!(id);
+        invalid["task_meta"] = json!({"task_id": "task", "role": "planner"});
+        fs::write(&path, invalid.to_string()).await.unwrap();
+        assert!(load().await.is_err());
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(MAX_SAVED_GOAL_SOURCE_BYTES + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            load().await.err().unwrap(),
+            "Saved goal source exceeds the read limit"
+        );
+        fs::remove_file(&path).await.unwrap();
+        fs::create_dir(&path).await.unwrap();
+        assert!(load().await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_goal_source_refuses_symlinked_file_and_parent() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let (gcx, _) = make_app_with_workspace(&root).await;
+        let id = "saved-goal-source";
+        let relative = PathBuf::from(".refact/trajectories/owner/saved-goal-source.json");
+        let path = root.join(&relative);
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join("saved-goal-source.json");
+        write_trajectory_file(&foreign, id, "Not in the project", "2024-01-01T00:00:00Z").await;
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent).await.unwrap();
+        std::os::unix::fs::symlink(&foreign, &path).unwrap();
+        let load = || load_goal_source_at(gcx.clone(), id, root.clone(), relative.clone());
+        assert!(load().await.is_err());
+        fs::remove_file(&path).await.unwrap();
+        fs::remove_dir(parent).await.unwrap();
+        std::os::unix::fs::symlink(outside.path(), parent).unwrap();
+        assert!(load().await.is_err());
     }
 
     #[tokio::test]
@@ -16099,7 +17207,10 @@ mod tests {
             let mut live = session_arc.lock().await;
             live.thread.title = "New Chat".into();
             live.commands_taken = 1;
-            live.add_message(ChatMessage::new("user".into(), "Generic active request".into()));
+            live.add_message(ChatMessage::new(
+                "user".into(),
+                "Generic active request".into(),
+            ));
             live.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
             start_live_title(&app, &session_arc, &live);
         }
@@ -16115,7 +17226,9 @@ mod tests {
         assert!(!path.exists());
         drop(writer);
         wait_live_writer_for_test(&app, &session_arc).await;
-        let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id).await.unwrap();
+        let saved = load_trajectory_for_chat(app.gcx.clone(), chat_id)
+            .await
+            .unwrap();
         assert_eq!(saved.thread.title, title);
     }
 
@@ -16376,7 +17489,12 @@ mod tests {
         assert!(!live.trajectory_dirty);
         let status = live.persistence_source.as_ref().unwrap().status();
         assert_eq!(status.pending_since, None);
-        assert!(!dir.path().join(".refact/trajectories").join(chat_id).join(format!("{chat_id}.json")).exists());
+        assert!(!dir
+            .path()
+            .join(".refact/trajectories")
+            .join(chat_id)
+            .join(format!("{chat_id}.json"))
+            .exists());
         drop(live);
 
         let raw: serde_json::Value =
@@ -16488,7 +17606,10 @@ mod tests {
         process_trajectory_change(app.gcx.clone(), chat_id, false).await;
         let session = reopened.lock().await;
         assert_eq!(session.messages.len(), 2);
-        assert_eq!(session.messages[1].content.content_text_only(), "final answer");
+        assert_eq!(
+            session.messages[1].content.content_text_only(),
+            "final answer"
+        );
     }
 
     #[tokio::test]
@@ -18282,8 +19403,14 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
         let waker = futures::task::waker_ref(&wakes);
-        let mut idle = Box::pin(wait_for_trajectory_watcher(&mut rx, &overflow, &shutdown, None));
-        assert!(std::future::Future::poll(idle.as_mut(), &mut std::task::Context::from_waker(&waker)).is_pending());
+        let mut idle = Box::pin(wait_for_trajectory_watcher(
+            &mut rx, &overflow, &shutdown, None,
+        ));
+        assert!(std::future::Future::poll(
+            idle.as_mut(),
+            &mut std::task::Context::from_waker(&waker)
+        )
+        .is_pending());
         tokio::time::advance(Duration::from_secs(120)).await;
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
         drop(idle);
@@ -18302,33 +19429,53 @@ mod tests {
             tx.try_send(event(name, is_remove)).ok().unwrap();
             let deadline = trajectory_watcher_deadline(&pending, &scans, debounce);
             let TrajectoryWatcherWake::Notification(TrajectoryWatcherMessage::Trajectory {
-                chat_id, is_remove, source, path,
-            }) = wait_for_trajectory_watcher(&mut rx, &overflow, &shutdown, deadline).await else {
+                chat_id,
+                is_remove,
+                source,
+                path,
+            }) = wait_for_trajectory_watcher(&mut rx, &overflow, &shutdown, deadline).await
+            else {
                 panic!("watcher did not wake for a notification");
             };
             insert_pending_trajectory_change(
-                &mut pending, chat_id, is_remove, source, path, tokio::time::Instant::now(),
+                &mut pending,
+                chat_id,
+                is_remove,
+                source,
+                path,
+                tokio::time::Instant::now(),
             );
             tokio::time::advance(debounce / 2).await;
             assert!(take_ready_trajectory_watcher_changes(
-                &mut pending, tokio::time::Instant::now(), debounce,
-            ).is_empty());
+                &mut pending,
+                tokio::time::Instant::now(),
+                debounce,
+            )
+            .is_empty());
         }
 
         let deadline = trajectory_watcher_deadline(&pending, &scans, debounce);
         assert_eq!(deadline, Some(tokio::time::Instant::now() + debounce / 2));
-        let mut flush = Box::pin(wait_for_trajectory_watcher(&mut rx, &overflow, &shutdown, deadline));
+        let mut flush = Box::pin(wait_for_trajectory_watcher(
+            &mut rx, &overflow, &shutdown, deadline,
+        ));
         assert!(futures::poll!(flush.as_mut()).is_pending());
         tokio::time::advance(debounce / 2).await;
         assert!(matches!(flush.await, TrajectoryWatcherWake::Debounced));
-        let ready = take_ready_trajectory_watcher_changes(&mut pending, tokio::time::Instant::now(), debounce);
+        let ready = take_ready_trajectory_watcher_changes(
+            &mut pending,
+            tokio::time::Instant::now(),
+            debounce,
+        );
         assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].0.0, chat_id);
+        assert_eq!(ready[0].0 .0, chat_id);
         assert!(!ready[0].1.is_remove);
         assert_eq!(ready[0].1.path, PathBuf::from("replacement.json"));
         assert!(trajectory_watcher_deadline(&pending, &scans, debounce).is_none());
 
-        let mut idle = Box::pin(wait_for_trajectory_watcher(&mut rx, &overflow, &shutdown, None));
+        let mut idle = Box::pin(wait_for_trajectory_watcher(
+            &mut rx, &overflow, &shutdown, None,
+        ));
         assert!(futures::poll!(idle.as_mut()).is_pending());
         let before_shutdown = tokio::time::Instant::now();
         shutdown.cancel();
@@ -19169,12 +20316,16 @@ mod tests {
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
+            goal_wake_awaiting_preparation: false,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_notify: Arc::new(tokio::sync::Notify::new()),
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             task_goal_messages: None,
+            project_goal_custody: None,
+            project_goal_run: None,
+            project_goal_execution: None,
             task_goal_partial_write: None,
             planner_pause: None,
             planner_pause_revision: 0,
@@ -19256,6 +20407,7 @@ mod tests {
             dropped_deliveries: VecDeque::new(),
             turn_depth: 0,
             delivery_wake_sources: Default::default(),
+            landed_goal_wake: None,
             event_seq: 0,
             event_tx: tx,
             ui_event_tx: tokio::sync::broadcast::channel(16).0,
@@ -19295,6 +20447,8 @@ mod tests {
             last_tool_progress_at: None,
             trajectory_dirty: false,
             trajectory_version: 5,
+            verifier_trajectory_revision: 0,
+            task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
             trajectory_save_task: None,
@@ -19338,6 +20492,7 @@ mod tests {
             waiting_for_card_ids: Vec::new(),
             background_agents: std::collections::HashMap::new(),
             goal_stopped_by_abort: false,
+            run_serial: 0,
             goal_ledger: Vec::new(),
             sub_goal_graph_cache: Default::default(),
             goal_turn_evidence: false,
@@ -19386,12 +20541,16 @@ mod tests {
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
             commands_taken: 0,
+            goal_wake_awaiting_preparation: false,
             turn_origin: None,
             goal_wake_turn: false,
             recovery_budget: None,
             recovery_notify: Arc::new(tokio::sync::Notify::new()),
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             task_goal_messages: None,
+            project_goal_custody: None,
+            project_goal_run: None,
+            project_goal_execution: None,
             task_goal_partial_write: None,
             planner_pause: None,
             planner_pause_revision: 0,
@@ -19437,6 +20596,7 @@ mod tests {
             dropped_deliveries: VecDeque::new(),
             turn_depth: 0,
             delivery_wake_sources: Default::default(),
+            landed_goal_wake: None,
             event_seq: 0,
             event_tx: tx,
             ui_event_tx: tokio::sync::broadcast::channel(16).0,
@@ -19476,6 +20636,8 @@ mod tests {
             last_tool_progress_at: None,
             trajectory_dirty: false,
             trajectory_version: 1,
+            verifier_trajectory_revision: 0,
+            task_goal_verifier_revision: None,
             trajectory_committed_version: 0,
             trajectory_save_in_flight: false,
             trajectory_save_task: None,
@@ -19519,6 +20681,7 @@ mod tests {
             waiting_for_card_ids: Vec::new(),
             background_agents: std::collections::HashMap::new(),
             goal_stopped_by_abort: false,
+            run_serial: 0,
             goal_ledger: Vec::new(),
             sub_goal_graph_cache: Default::default(),
             goal_turn_evidence: false,
@@ -19712,6 +20875,7 @@ mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
 
@@ -19742,6 +20906,7 @@ mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
         assert_eq!(
@@ -19768,6 +20933,7 @@ mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
         assert_eq!(
@@ -19797,6 +20963,7 @@ mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
         assert_eq!(
@@ -19833,6 +21000,7 @@ mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
 
@@ -21352,18 +22520,36 @@ mod tests {
         session.persistence_binding = Some((backing, pin));
         session.trajectory_dirty = false;
         let owner = Arc::new(AMutex::new(session));
-        gcx.chat_sessions.write().await.insert(chat_id.clone(), owner.clone());
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), owner.clone());
         bind_live_writer(&app, &owner).await.unwrap();
         let original_task = source.join(".refact/tasks/task-1");
         tokio::fs::rename(&original_task, source.join("retained-task"))
             .await
             .unwrap();
         owner.lock().await.increment_version();
-        agent_binding.scope(app.chat.facade.maybe_save_session(&chat_id)).await.unwrap();
+        agent_binding
+            .scope(app.chat.facade.maybe_save_session(&chat_id))
+            .await
+            .unwrap();
         let failure = wait_live_writer_failure_for_test(&app, &owner).await;
-        assert_eq!(failure, refact_runtime_api::event_bus::payload::ChatPersistenceFailure::StorageUnavailable);
+        assert_eq!(
+            failure,
+            refact_runtime_api::event_bus::payload::ChatPersistenceFailure::StorageUnavailable
+        );
         assert!(!original_task.exists());
-        assert_eq!(tokio::fs::read(source.join("retained-task").join(relative.strip_prefix(".refact/tasks/task-1").unwrap())).await.unwrap(), accepted_before);
+        assert_eq!(
+            tokio::fs::read(
+                source
+                    .join("retained-task")
+                    .join(relative.strip_prefix(".refact/tasks/task-1").unwrap())
+            )
+            .await
+            .unwrap(),
+            accepted_before
+        );
         assert_eq!(
             tokio::fs::read(&foreign_path).await.unwrap(),
             foreign_before
@@ -22601,10 +23787,13 @@ mod tests {
     }
 
     fn assert_atomic_write_entries(dir: &Path, destination: &Path, staging: Option<&Path>) {
-        let actual: std::collections::BTreeSet<_> = std::fs::read_dir(dir).unwrap()
-            .map(|entry| entry.unwrap().path()).collect();
+        let actual: std::collections::BTreeSet<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
         let mut expected = std::collections::BTreeSet::from([
-            destination.to_owned(), destination.with_extension("trajectory.lock"),
+            destination.to_owned(),
+            destination.with_extension("trajectory.lock"),
         ]);
         expected.extend(staging.map(Path::to_owned));
         assert_eq!(actual, expected);
@@ -22696,7 +23885,11 @@ mod tests {
 
         let error = atomic_write_file(&tmp_path, &dest_path).await.unwrap_err();
 
-        assert!(error.to_ascii_lowercase().contains("not find") || error.to_ascii_lowercase().contains("no such file"), "{error}");
+        assert!(
+            error.to_ascii_lowercase().contains("not find")
+                || error.to_ascii_lowercase().contains("no such file"),
+            "{error}"
+        );
         assert_eq!(fs::read_to_string(&dest_path).await.unwrap(), "previous");
         assert!(!tmp_path.exists());
         assert_atomic_write_entries(dir.path(), &dest_path, None);

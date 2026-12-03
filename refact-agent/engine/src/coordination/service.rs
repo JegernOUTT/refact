@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use refact_work_core::{CoordinationStore, ProjectKey, WorkKey};
+use refact_work_core::store::goals::GoalWorkCustody;
 
 use crate::app_state::AppState;
 use super::catalog::{build_catalog_for_destination, WorkCatalog};
@@ -87,6 +89,17 @@ pub enum InspectSelector {
     /// Read-only view of who is waiting on whom, restricted to the runs this
     /// caller may already see.
     WaitGraph {},
+    /// Work that may collide with these paths, symbols, or behaviour and configuration terms,
+    /// with why each matched. A match is evidence to investigate, never authority to cancel
+    /// the other work.
+    Collisions {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        symbols: Vec<String>,
+        #[serde(default)]
+        terms: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -101,6 +114,8 @@ pub struct InspectRequest {
 pub struct Inspection {
     pub selector: InspectSelector,
     pub row: Option<WorkRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_work: Option<GoalWorkCustody>,
     /// Visible rows that touch the same repository-relative path from a
     /// separate checkout of this project. That is an integration conflict
     /// candidate, not a physical file conflict, and never a lock.
@@ -113,8 +128,39 @@ pub struct Inspection {
     /// that the file is free.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_provenance: Vec<super::file_provenance::ProvenanceEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collisions: Vec<CollisionMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_coverage: Option<CollisionCoverage>,
     #[serde(flatten)]
     pub page: WorkOverview,
+}
+
+/// One reason another piece of work may collide with the selection.
+#[derive(Debug, Clone, Serialize)]
+pub struct CollisionMatch {
+    pub work: String,
+    /// `live_work`, `goal_work` or `mail`.
+    pub source: &'static str,
+    /// `path`, `symbol` or `term`.
+    pub kind: &'static str,
+    pub matched: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// How completely each source was searched: `complete`, `partial`, `unavailable` or
+/// `not_requested`. `withheld` counts matches hidden by the caller's privacy rules.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CollisionCoverage {
+    pub live_work: &'static str,
+    pub symbols: &'static str,
+    pub goal_work: &'static str,
+    pub mail: &'static str,
+    pub withheld: usize,
 }
 
 pub fn now_ms() -> u64 {
@@ -810,11 +856,354 @@ fn overview_snapshot(
     ))
 }
 
+async fn inspect_goal_work(
+    app: &AppState,
+    caller: &WorkCaller,
+    request: InspectRequest,
+    key: WorkKey,
+) -> Result<Inspection, WorkError> {
+    if request.cursor.is_some() {
+        return Err(WorkError::invalid_cursor());
+    }
+    let disclosure = caller.model.as_ref().map(|model| privacy_guard::policy_key(&app.gcx, model)).transpose()?;
+    let root = tokio::fs::canonicalize(&caller.source_root).await.map_err(|_| WorkError::scope_denied())?;
+    let settings = crate::runtime_settings::coordination_for_project(&root).await
+        .map_err(|_| WorkError::projection_failure(WorkFailureCause::SettingsUnavailable))?;
+    let path = crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
+    if let Some(model) = &caller.model {
+        if !privacy_guard::check_model_paths(&app.gcx, model, [&path])? {
+            return Err(WorkError::not_visible());
+        }
+    }
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(WorkError::not_visible()),
+        _ => return Err(WorkError::unavailable()),
+    }
+    let project = ProjectKey::new(super::roots::project_identity(&root));
+    let goal = CoordinationStore::read_goal_custody(&path, &project, &key, settings.store_busy_timeout_ms)
+        .await.map_err(|_| WorkError::unavailable())?.ok_or_else(WorkError::not_visible)?;
+    if let Some(disclosure) = disclosure {
+        check_disclosure(app, caller, &disclosure)?;
+    }
+    let now = now_ms();
+    Ok(Inspection {
+        selector: request.selector,
+        row: None,
+        goal_work: Some(goal),
+        integration_overlaps: Vec::new(),
+        wait_graph: None,
+        file_provenance: Vec::new(),
+        collisions: Vec::new(),
+        collision_coverage: None,
+        page: WorkOverview {
+            snapshot_id: uuid::Uuid::new_v4().to_string(),
+            seq: 0,
+            project: project.0,
+            coverage: "exact_key".into(),
+            page_unit: "work".into(),
+            scope: OverviewScope::Project,
+            root: None,
+            generated_at_ms: now,
+            snapshot_observed_at_ms: now,
+            snapshot_stale: false,
+            rows: Vec::new(),
+            total: 0,
+            returned: 0,
+            truncated: false,
+            next_cursor: None,
+            roots: Vec::new(),
+            withheld_rows: 0,
+            degraded: Vec::new(),
+        },
+    })
+}
+
+const MAX_COLLISION_QUERIES: usize = 50;
+const MAX_GOAL_WORK_SCANNED: usize = 500;
+
+fn mentions(haystack: &str, term: &str) -> bool {
+    haystack.to_lowercase().contains(&term.to_lowercase())
+}
+
+async fn inspect_collisions(
+    app: &AppState,
+    caller: &WorkCaller,
+    request: InspectRequest,
+) -> Result<Inspection, WorkError> {
+    let InspectSelector::Collisions { paths, symbols, terms } = &request.selector else {
+        return Err(WorkError::invalid("expected a collisions selector"));
+    };
+    if request.cursor.is_some() {
+        return Err(WorkError::invalid_cursor());
+    }
+    let queries = paths.len() + symbols.len() + terms.len();
+    if queries == 0 || queries > MAX_COLLISION_QUERIES {
+        return Err(WorkError::invalid("give 1 to 50 paths, symbols or terms"));
+    }
+    if symbols.iter().chain(terms.iter()).any(|value| value.trim().is_empty() || value.len() > 200 || value.chars().any(char::is_control)) {
+        return Err(WorkError::invalid("symbols and terms must be short non-empty text"));
+    }
+    let mut coverage = CollisionCoverage {
+        live_work: "complete",
+        symbols: "not_requested",
+        goal_work: "not_requested",
+        mail: "not_requested",
+        withheld: 0,
+    };
+    let mut queried: Vec<(&'static str, String, PathBuf)> = Vec::new();
+    for path in paths {
+        queried.push(("path", path.clone(), resolve_path(path, caller)?));
+    }
+    if !symbols.is_empty() {
+        let service = app.gcx.codegraph.lock().await.clone();
+        coverage.symbols = match service {
+            Some(service) => {
+                let mut complete = true;
+                for symbol in symbols {
+                    match service.definitions(symbol).await {
+                        Ok(definitions) => {
+                            for definition in definitions {
+                                if let Ok(path) = resolve_path(&definition.cpath, caller) {
+                                    queried.push(("symbol", symbol.clone(), path));
+                                }
+                            }
+                        }
+                        Err(_) => complete = false,
+                    }
+                }
+                if complete { "complete" } else { "partial" }
+            }
+            None => "unavailable",
+        };
+    }
+    let resolved: Vec<PathBuf> = queried.iter().map(|(_, _, path)| path.clone()).collect();
+    if let Some(model) = &caller.model {
+        if !privacy_guard::check_model_paths(&app.gcx, model, &resolved)? {
+            return Err(WorkError::not_visible());
+        }
+    }
+    let (catalog, disclosure) = visible_projection(app, caller).await?;
+    let mut matches = Vec::new();
+    for row in catalog.all_rows() {
+        let status = serde_json::to_value(row.state)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
+        for (kind, matched, path) in &queried {
+            let single = std::slice::from_ref(path);
+            let physical = path_matches(&row, single);
+            if physical || logical_path_matches(&row, caller, &caller_relative_paths(caller, single)) {
+                matches.push(CollisionMatch {
+                    work: row.key.to_string(),
+                    source: "live_work",
+                    kind,
+                    matched: matched.clone(),
+                    reason: if physical {
+                        format!("declares or edited {}", path.display())
+                    } else {
+                        format!("touches {} from another checkout", path.display())
+                    },
+                    revision: None,
+                    status: status.clone(),
+                });
+            }
+        }
+        for term in terms {
+            let text = [row.title.as_deref(), row.summary.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if mentions(&text, term) {
+                matches.push(CollisionMatch {
+                    work: row.key.to_string(),
+                    source: "live_work",
+                    kind: "term",
+                    matched: term.clone(),
+                    reason: "its title or summary mentions it".into(),
+                    revision: None,
+                    status: status.clone(),
+                });
+            }
+        }
+    }
+    let root = tokio::fs::canonicalize(&caller.source_root)
+        .await
+        .map_err(|_| WorkError::scope_denied())?;
+    if !terms.is_empty() || !queried.is_empty() {
+        coverage.goal_work = "complete";
+        let settings = crate::runtime_settings::coordination_for_project(&root)
+            .await
+            .map_err(|_| WorkError::projection_failure(WorkFailureCause::SettingsUnavailable))?;
+        let store = crate::chat::goal_retention::store_path(&root).map_err(|_| WorkError::unavailable())?;
+        if tokio::fs::symlink_metadata(&store).await.is_ok_and(|meta| meta.is_file()) {
+            let project = ProjectKey::new(super::roots::project_identity(&root));
+            match CoordinationStore::list_goal_work(&store, &project, MAX_GOAL_WORK_SCANNED, settings.store_busy_timeout_ms).await {
+                Ok(goals) => {
+                    if goals.len() >= MAX_GOAL_WORK_SCANNED {
+                        coverage.goal_work = "partial";
+                    }
+                    for goal in goals {
+                        let sources = crate::chat::goal_retention::recorded_source_paths(goal.state.clone());
+                        if let Some(model) = &caller.model {
+                            // Unknown sources are withheld from a model, as adoption refuses them.
+                            if sources.is_empty()
+                                || !privacy_guard::check_model_paths(&app.gcx, model, &sources)?
+                            {
+                                coverage.withheld += 1;
+                                continue;
+                            }
+                        }
+                        let status = goal.state["goal"]["status"].as_str().map(str::to_owned);
+                        let revision = Some(format!("custody {} state {}", goal.revision.custody, goal.revision.state));
+                        let text = format!(
+                            "{}\n{}",
+                            goal.state["goal"]["content"].as_str().unwrap_or_default(),
+                            goal.state["goal"]["criteria"]
+                        );
+                        for term in terms {
+                            if mentions(&text, term) {
+                                matches.push(CollisionMatch {
+                                    work: format!("goal:{}", goal.key.id),
+                                    source: "goal_work",
+                                    kind: "term",
+                                    matched: term.clone(),
+                                    reason: "its goal or criteria mention it".into(),
+                                    revision: revision.clone(),
+                                    status: status.clone(),
+                                });
+                            }
+                        }
+                        for (kind, matched, path) in &queried {
+                            if sources
+                                .iter()
+                                .any(|source| path.starts_with(source) || source.starts_with(path))
+                            {
+                                matches.push(CollisionMatch {
+                                    work: format!("goal:{}", goal.key.id),
+                                    source: "goal_work",
+                                    kind,
+                                    matched: matched.clone(),
+                                    reason: "its recorded sources include it".into(),
+                                    revision: revision.clone(),
+                                    status: status.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(_) => coverage.goal_work = "unavailable",
+            }
+        }
+    }
+    if !terms.is_empty() {
+        // A chat sees only mail it sent or received, or mail to or for the work it directs now;
+        // the local operator sees the project's mail.
+        let reader = match caller.principal.as_str() {
+            "local_operator" => None,
+            principal => Some(principal.strip_prefix("chat:").unwrap_or(principal)),
+        };
+        // Without the caller's directed work, mail for that work cannot be judged: it is withheld
+        // and coverage says so.
+        let directed = match reader {
+            Some(chat) => crate::chat::goal_retention::directed_work(app, &root, chat).await,
+            None => Ok(None),
+        };
+        let custody_known = directed.is_ok();
+        let directed = directed.unwrap_or(None);
+        let visible = |record: &crate::chat::mail::MailRecord| match reader {
+            None => true,
+            Some(chat) => {
+                record.from_chat == chat
+                    || record.to_chat == chat
+                    || (directed.is_some()
+                        && (record.from_work == directed || record.to_work == directed))
+            }
+        };
+        coverage.mail = match crate::chat::mail::all(&root).await {
+            Ok(records) => {
+                for record in records {
+                    if !visible(&record) {
+                        coverage.withheld += 1;
+                        continue;
+                    }
+                    for term in terms {
+                        if mentions(&record.text, term) {
+                            matches.push(CollisionMatch {
+                                work: record.id.clone(),
+                                source: "mail",
+                                kind: "term",
+                                matched: term.clone(),
+                                reason: format!("a request from {} to {} mentions it", record.from_chat, record.to_chat),
+                                revision: None,
+                                status: serde_json::to_value(record.status)
+                                    .ok()
+                                    .and_then(|value| value.as_str().map(str::to_owned)),
+                            });
+                        }
+                    }
+                }
+                if custody_known {
+                    "complete"
+                } else {
+                    "partial"
+                }
+            }
+            Err(_) => "unavailable",
+        };
+    }
+    check_disclosure(app, caller, &disclosure)?;
+    let now = now_ms();
+    let total = matches.len();
+    Ok(Inspection {
+        selector: request.selector,
+        row: None,
+        goal_work: None,
+        integration_overlaps: Vec::new(),
+        wait_graph: None,
+        file_provenance: Vec::new(),
+        collisions: matches,
+        collision_coverage: Some(coverage),
+        page: WorkOverview {
+            snapshot_id: uuid::Uuid::new_v4().to_string(),
+            seq: 0,
+            project: super::roots::project_identity(&root),
+            coverage: "collisions".into(),
+            page_unit: "work".into(),
+            scope: OverviewScope::Project,
+            root: None,
+            generated_at_ms: now,
+            snapshot_observed_at_ms: now,
+            snapshot_stale: false,
+            rows: Vec::new(),
+            total,
+            returned: total,
+            truncated: false,
+            next_cursor: None,
+            roots: Vec::new(),
+            withheld_rows: 0,
+            degraded: Vec::new(),
+        },
+    })
+}
+
 pub async fn inspect(
     app: &AppState,
     caller: &WorkCaller,
     request: InspectRequest,
 ) -> Result<Inspection, WorkError> {
+    if let InspectSelector::Collisions { .. } = &request.selector {
+        return inspect_collisions(app, caller, request).await;
+    }
+    if let InspectSelector::Work { work_id } = &request.selector {
+        if let Some(id) = work_id.strip_prefix("goal:") {
+            if id.trim().is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
+                return Err(WorkError::invalid("invalid goal work ID"));
+            }
+            let key = WorkKey::goal(id);
+            return inspect_goal_work(app, caller, request, key).await;
+        }
+    }
     let paths = match &request.selector {
         InspectSelector::Files {
             paths,
@@ -896,7 +1285,7 @@ pub async fn inspect(
             roots = catalog.roots.by_id.values().cloned().collect();
             Vec::new()
         }
-        InspectSelector::WaitGraph {} => Vec::new(),
+        InspectSelector::WaitGraph {} | InspectSelector::Collisions { .. } => Vec::new(),
     };
     let mut wait_graph = match &request.selector {
         InspectSelector::WaitGraph {} => Some(super::deadlock::visible_view(
@@ -967,9 +1356,12 @@ pub async fn inspect(
     Ok(Inspection {
         selector: request.selector,
         row: snapshot.detail,
+        goal_work: None,
         integration_overlaps: snapshot.advisory.into_iter().collect(),
         wait_graph: snapshot.wait_graph,
         file_provenance: snapshot.file_provenance,
+        collisions: Vec::new(),
+        collision_coverage: None,
         page,
     })
 }

@@ -27,7 +27,7 @@ pub fn functions() -> Vec<EngineFn> {
             summary: "This chat's parameters, state, goal counters and what is pending (queue, pauses, Python approvals).",
             class: EngineClass::Read,
             input: none,
-            output: || Some(json!({"type":"object","required":["chat_id","model","mode","state"],"properties":{"chat_id":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},"mode":{"type":"string"},"tool_use":{"type":"string"},"reasoning":{"type":"object"},"sampling":{"type":"object"},"context":{"type":"object"},"flags":{"type":"object"},"approvals":{"type":"object"},"recovery_policy":{"type":"object"},"recovery_policy_source":{"enum":["global","project","thread"]},"active_skill":{"type":"string"},"worktree":{"type":"object"},"parent_id":{"type":"string"},"root_chat_id":{"type":"string"},"link_type":{"type":"string"},"state":{"type":"string"},"paused":{"type":"boolean"},"pause_reasons":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"tool_name":{"type":"string"},"rule":{"type":"string"}}}},"error":{"type":"string"},"queue_size":{"type":"integer"},"goal":{"type":"object"},"python":{"type":"object","properties":{"runs":{"type":"integer"},"pending_approvals":{"type":"integer"}}}}})),
+            output: || Some(json!({"type":"object","required":["chat_id","model","mode","state"],"properties":{"chat_id":{"type":"string"},"alias":{"type":"string"},"title":{"type":"string"},"model":{"type":"string"},"mode":{"type":"string"},"tool_use":{"type":"string"},"reasoning":{"type":"object"},"sampling":{"type":"object"},"context":{"type":"object"},"flags":{"type":"object"},"approvals":{"type":"object"},"recovery_policy":{"type":"object"},"recovery_policy_source":{"enum":["global","project","thread"]},"active_skill":{"type":"string"},"worktree":{"type":"object"},"parent_id":{"type":"string"},"root_chat_id":{"type":"string"},"link_type":{"type":"string"},"state":{"type":"string"},"paused":{"type":"boolean"},"pause_reasons":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string"},"tool_name":{"type":"string"},"rule":{"type":"string"}}}},"error":{"type":"string"},"queue_size":{"type":"integer"},"goal":{"type":"object"},"python":{"type":"object","properties":{"runs":{"type":"integer"},"pending_approvals":{"type":"integer"}}}}})),
             handler: get,
             preview: None,
             timeout: None,
@@ -386,10 +386,19 @@ fn get<'a>(
             "python".into(),
             json!({"runs":r.python_runs.len(),"pending_approvals":r.python_approvals.len()}),
         );
-        let text = format!(
+        let mut text = format!(
             "{}, mode {}, {}, {} queued",
             t.model, t.mode, r.state, queue_size
         );
+        let alias_root = crate::coordination::scope::session_source_root(&s);
+        let chat_id = s.chat_id.clone();
+        drop(s);
+        if let Some(root) = alias_root {
+            if let Ok(alias) = crate::chat::alias::alias_for(&root, &chat_id).await {
+                text = format!("{alias}: {text}");
+                data.insert("alias".into(), json!(alias));
+            }
+        }
         Ok(EngineOutput::new(Value::Object(data), text))
     })
 }
@@ -1309,9 +1318,28 @@ pub(super) async fn queue_built(
         &mut crate::chat::types::ChatSession,
     ) -> Result<refact_chat_api::ChatCommand, EngineError>,
 ) -> Result<String, EngineError> {
+    queue_built_as(ctx, session_arc, None, build)
+        .await
+        .map(|(request_id, _)| request_id)
+}
+
+/// Like `queue_built` with a caller-chosen request ID. A request this chat already accepted is
+/// reported as a duplicate (`true`) instead of being queued again.
+pub(super) async fn queue_built_as(
+    ctx: &EngineCtx,
+    session_arc: &std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+    request_id: Option<String>,
+    build: impl FnOnce(
+        &mut crate::chat::types::ChatSession,
+    ) -> Result<refact_chat_api::ChatCommand, EngineError>,
+) -> Result<(String, bool), EngineError> {
     use refact_chat_api::EnqueueCommandOutcome;
-    let request_id = format!("engine-{}", uuid::Uuid::new_v4());
+    let keyed = request_id.is_some();
+    let request_id = request_id.unwrap_or_else(|| format!("engine-{}", uuid::Uuid::new_v4()));
     let mut session = session_arc.lock().await;
+    if keyed && session.has_accepted_key(&request_id) {
+        return Ok((request_id, true));
+    }
     if session.closed {
         return Err(EngineError::Failed(
             "the chat is closed; nothing was queued".into(),
@@ -1348,6 +1376,11 @@ pub(super) async fn queue_built(
         }
     }
     session.remember_accepted_request(&request_id);
+    if keyed {
+        // The marker outlives the in-memory request set, so replaying the key after the chat is
+        // reopened is still recognised as the same start.
+        session.add_message(crate::chat::keyed_start_marker(&request_id, "turn", &ctx.chat_id));
+    }
     session.emit(refact_chat_api::ChatEvent::Ack {
         client_request_id: request_id.clone(),
         accepted: true,
@@ -1365,7 +1398,7 @@ pub(super) async fn queue_built(
     } else {
         notify.notify_one();
     }
-    Ok(request_id)
+    Ok((request_id, false))
 }
 
 /// Changes of this chat are refused in agent and child chats (the runner owns their session).
@@ -1803,6 +1836,7 @@ fn stop_goal<'a>(
             &session,
             refact_chat_api::ChatCommand::GoalControl {
                 action: "stop".into(),
+                work: None,
             },
         )
         .await?;

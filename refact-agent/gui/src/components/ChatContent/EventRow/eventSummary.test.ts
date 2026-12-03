@@ -43,6 +43,33 @@ describe("event presentation", () => {
   ])("collapses %s content", (kind) => {
     expect(eventSummary(event(kind))).toBe("note text");
   });
+  it("shows the trusted sender of project mail", () => {
+    const mail = {
+      from_chat: "chat-1",
+      from_alias: "fern-27",
+      kind: "request",
+      request_id: "req-1",
+    };
+    const fields = eventDetailFields({
+      ...event("system_notice", { mail }),
+      source: "chat.mail",
+    });
+    expect(
+      eventDetailFields(event("system_notice", { mail })),
+    ).not.toContainEqual({ label: "Mail from", value: "fern-27" });
+    expect(fields).toContainEqual({ label: "Mail from", value: "fern-27" });
+    expect(fields).toContainEqual({
+      label: "Sender chat",
+      value: "chat-1",
+      mono: true,
+    });
+    expect(fields).toContainEqual({ label: "Mail kind", value: "request" });
+    expect(fields).toContainEqual({
+      label: "Request",
+      value: "req-1",
+      mono: true,
+    });
+  });
   it("flattens settings changes and delta truncation", () => {
     expect(
       eventDetailFields(

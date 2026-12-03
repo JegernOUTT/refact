@@ -728,10 +728,7 @@ async fn subscribe_chat(
         {
             tracing::warn!(%chat_id, %error, "Task goal hydration before snapshot refused");
         } else if session_arc.lock().await.trajectory_version != version {
-            super::trajectories::maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
     }
     spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
@@ -902,6 +899,21 @@ pub(crate) fn abort_chat_locked(session: &mut ChatSession, request_id: &str) -> 
     should_save_trajectory
 }
 
+/// Stops only the current run of a locked chat: its goal pursuit and assignments stay as they
+/// are. True when the trajectory must be saved after the lock is released.
+pub(crate) fn abort_run_locked(session: &mut ChatSession, request_id: &str) -> bool {
+    let run = session.current_run();
+    session.apply_run_abort();
+    let should_save_trajectory = session.trajectory_dirty;
+    session.remember_accepted_request(request_id);
+    session.emit(ChatEvent::Ack {
+        client_request_id: request_id.to_string(),
+        accepted: true,
+        result: Some(serde_json::json!({"aborted": true, "run": run})),
+    });
+    should_save_trajectory
+}
+
 /// Removes one queued command, as the cancel-queued route does; false when it was not queued.
 pub(crate) fn cancel_queued_locked(
     session: &mut ChatSession,
@@ -928,7 +940,11 @@ pub(crate) fn cancel_queued_locked(
             });
         }
         if guarded_retry {
-            super::queue::reject_guard(session, client_request_id, "Retry cancelled before it was applied.".into());
+            super::queue::reject_guard(
+                session,
+                client_request_id,
+                "Retry cancelled before it was applied.".into(),
+            );
         }
         session.touch();
         session.emit_queue_update();
@@ -963,17 +979,34 @@ pub async fn handle_v1_create_chat(
     }
     let request = match serde_json::from_slice::<CreateChatRequest>(&body_bytes) {
         Ok(request) => request,
-        Err(_) => return command_error_response(
-            StatusCode::BAD_REQUEST, "invalid_command", "Invalid create chat request".into(),
-        ),
+        Err(_) => {
+            return command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                "Invalid create chat request".into(),
+            )
+        }
     };
     if let Err(error) = validate_request_id(&request.client_request_id) {
         return command_error_response(StatusCode::BAD_REQUEST, "invalid_command", error);
     }
-    if request.title.as_ref().is_some_and(|title| title.len() > 1024 || title.contains('\0')) {
-        return command_error_response(StatusCode::BAD_REQUEST, "invalid_title", "Invalid chat title".into());
+    if request
+        .title
+        .as_ref()
+        .is_some_and(|title| title.len() > 1024 || title.contains('\0'))
+    {
+        return command_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_title",
+            "Invalid chat title".into(),
+        );
     }
-    let seed = match request.seed.as_ref().map(OrdinaryPatch::normalize).transpose() {
+    let seed = match request
+        .seed
+        .as_ref()
+        .map(OrdinaryPatch::normalize)
+        .transpose()
+    {
         Ok(seed) => seed,
         Err(error) => {
             let (status, code, message) = super::draft_settings::DraftError::Patch(error).wire();
@@ -981,11 +1014,19 @@ pub async fn handle_v1_create_chat(
         }
     };
     match create_fresh_ordinary_chat(&app, seed.as_ref(), request.title).await {
-        Ok((chat_id, settings_revision)) => json_command_response(StatusCode::OK, serde_json::json!(CreateChatResponse {
-            status: CreateChatStatus::Created, chat_id, settings_revision, client_request_id: request.client_request_id,
-        })),
+        Ok((chat_id, settings_revision)) => json_command_response(
+            StatusCode::OK,
+            serde_json::json!(CreateChatResponse {
+                status: CreateChatStatus::Created,
+                chat_id,
+                settings_revision,
+                client_request_id: request.client_request_id,
+            }),
+        ),
         Err(FreshChatError::NotReady) => command_error_response(
-            StatusCode::SERVICE_UNAVAILABLE, "chat_settings_not_ready", "Published chat settings are not ready yet.".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chat_settings_not_ready",
+            "Published chat settings are not ready yet.".into(),
         ),
         Err(FreshChatError::ModesUnreadable(reason)) => command_error_response(
             StatusCode::CONFLICT, "chat_modes_unreadable",
@@ -996,7 +1037,9 @@ pub async fn handle_v1_create_chat(
             format!("Chat history cannot be stored ({reason}). Make sure the trajectories folder is a real directory, then try again."),
         ),
         Err(FreshChatError::Closing) => command_error_response(
-            StatusCode::SERVICE_UNAVAILABLE, "chat_storage_closing", "Chat storage is closing.".into(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chat_storage_closing",
+            "Chat storage is closing.".into(),
         ),
         Err(FreshChatError::Invalid(error)) => {
             let (status, code, message) = error.wire();
@@ -1005,27 +1048,167 @@ pub async fn handle_v1_create_chat(
     }
 }
 
+async fn handle_adopt_goal_work(
+    app: &AppState,
+    chat_id: &str,
+    request: refact_chat_api::send::AdoptGoalWorkRequest,
+) -> Result<Response<Body>, ScratchError> {
+    use super::goal_retention::{adopt_for_saved_receiver, adoption_target};
+
+    if let Err(error) = validate_request_id(&request.client_request_id) {
+        return Ok(command_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_command",
+            error,
+        ));
+    }
+    let (key, revision) = match adoption_target(&request) {
+        Ok(target) => target,
+        Err(error) => {
+            return Ok(command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_goal_reference",
+                error,
+            ))
+        }
+    };
+    if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+        return Ok(engine_stopping_response());
+    }
+    let caller = crate::coordination::scope::operator_caller(app)
+        .await
+        .map_err(|_| {
+            ScratchError::new(
+                StatusCode::FORBIDDEN,
+                "No authorized project is available".into(),
+            )
+        })?;
+    let sessions = &app.chat.sessions;
+    let receiver = sessions.read().await.get(chat_id).cloned();
+    let Some(receiver) = receiver else {
+        return Ok(command_error_response(
+            StatusCode::CONFLICT,
+            "receiver_not_open",
+            "Open the saved receiver before adopting work".into(),
+        ));
+    };
+    match adopt_for_saved_receiver(app, &receiver, &caller.source_root, None, &key, revision).await
+    {
+        Ok(receipt) => Ok(json_command_response(
+            StatusCode::OK,
+            serde_json::json!(receipt),
+        )),
+        Err(error) => Ok(command_error_response(
+            StatusCode::CONFLICT,
+            "adoption_refused",
+            error,
+        )),
+    }
+}
+
+async fn handle_read_goal_work(
+    app: &AppState,
+    chat_id: &str,
+    request: refact_chat_api::send::ReadGoalWorkRequest,
+) -> Result<Response<Body>, ScratchError> {
+    if let Err(error) = validate_request_id(&request.client_request_id) {
+        return Ok(command_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_command",
+            error,
+        ));
+    }
+    let caller = crate::coordination::scope::operator_caller(app)
+        .await
+        .map_err(|_| {
+            ScratchError::new(
+                StatusCode::FORBIDDEN,
+                "No authorized project is available".into(),
+            )
+        })?;
+    match super::goal_retention::read_saved_receiver_goal(app, chat_id, &caller.source_root).await {
+        Ok(Some((custody, goal))) => Ok(json_command_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "read_only", "custody": custody, "goal": goal,
+                "client_request_id": request.client_request_id,
+            }),
+        )),
+        Ok(None) => Ok(json_command_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "status": "no_adopted_goal", "client_request_id": request.client_request_id,
+            }),
+        )),
+        Err(error) => Ok(command_error_response(
+            StatusCode::CONFLICT,
+            "goal_readback_refused",
+            error,
+        )),
+    }
+}
+
+pub(crate) async fn handle_v1_chat_command_http(
+    State(app): State<AppState>,
+    Path(chat_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body_bytes: Bytes,
+) -> Result<Response<Body>, ScratchError> {
+    Box::pin(dispatch_chat_command(
+        app,
+        chat_id,
+        Some(&headers),
+        body_bytes,
+    ))
+    .await
+}
+
 pub async fn handle_v1_chat_command(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,
-    body_bytes: hyper::body::Bytes,
+    body_bytes: Bytes,
+) -> Result<Response<Body>, ScratchError> {
+    Box::pin(dispatch_chat_command(app, chat_id, None, body_bytes)).await
+}
+
+async fn dispatch_chat_command(
+    app: AppState,
+    chat_id: String,
+    headers: Option<&axum::http::HeaderMap>,
+    body_bytes: Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let accepted_at = std::time::Instant::now();
     validate_trajectory_id(&chat_id)?;
 
     match command_kind(&body_bytes) {
         Some(kind) if refact_chat_api::send::is_typed_command_type(&kind) => {
-            let command =
-                match serde_json::from_slice::<refact_chat_api::TypedCommand>(&body_bytes) {
-                    Ok(command) => command,
-                    Err(error) => {
-                        return Ok(command_error_response(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_command",
-                            format!("Invalid {kind} command: {error}"),
-                        ));
-                    }
-                };
+            let command = match serde_json::from_slice::<refact_chat_api::TypedCommand>(&body_bytes)
+            {
+                Ok(command) => command,
+                Err(error) => {
+                    return Ok(command_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_command",
+                        format!("Invalid {kind} command: {error}"),
+                    ));
+                }
+            };
+            if matches!(
+                command,
+                refact_chat_api::TypedCommand::AdoptGoalWork(_)
+                    | refact_chat_api::TypedCommand::ReadGoalWork(_)
+            ) {
+                let empty = axum::http::HeaderMap::new();
+                if let Err(error) =
+                    crate::http::routers::v1::work::authorize(&app, headers.unwrap_or(&empty))
+                {
+                    return Ok(command_error_response(
+                        StatusCode::UNAUTHORIZED,
+                        error.code,
+                        error.message,
+                    ));
+                }
+            }
             return match command {
                 refact_chat_api::TypedCommand::UserMessage(send) => {
                     Box::pin(admit_send(app, chat_id, send, accepted_at)).await
@@ -1035,21 +1218,35 @@ pub async fn handle_v1_chat_command(
                 }
                 refact_chat_api::TypedCommand::ResolveDraftSettings(request) => {
                     if let Err(error) = validate_request_id(&request.client_request_id) {
-                        return Ok(command_error_response(StatusCode::BAD_REQUEST, "invalid_command", error));
+                        return Ok(command_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_command",
+                            error,
+                        ));
                     }
                     if app.runtime.shutdown_flag.load(Ordering::Acquire) {
                         return Ok(engine_stopping_response());
                     }
-                    Ok(match Box::pin(super::draft_settings::resolve(&app, &chat_id, request)).await {
-                        Ok(payload) => json_command_response(StatusCode::OK, payload),
-                        Err(error) => {
-                            let (status, code, detail) = error.wire();
-                            command_error_response(status, code, detail)
-                        }
-                    })
+                    Ok(
+                        match Box::pin(super::draft_settings::resolve(&app, &chat_id, request))
+                            .await
+                        {
+                            Ok(payload) => json_command_response(StatusCode::OK, payload),
+                            Err(error) => {
+                                let (status, code, detail) = error.wire();
+                                command_error_response(status, code, detail)
+                            }
+                        },
+                    )
                 }
                 refact_chat_api::TypedCommand::OpenChat(request) => {
                     Box::pin(handle_open_chat(app, chat_id, request)).await
+                }
+                refact_chat_api::TypedCommand::AdoptGoalWork(request) => {
+                    Box::pin(handle_adopt_goal_work(&app, &chat_id, request)).await
+                }
+                refact_chat_api::TypedCommand::ReadGoalWork(request) => {
+                    Box::pin(handle_read_goal_work(&app, &chat_id, request)).await
                 }
             };
         }
@@ -1072,6 +1269,123 @@ pub async fn handle_v1_chat_command(
         ));
     }
 
+    if let ChatCommand::GoalControl {
+        action,
+        work: Some(work),
+    } = &request.command
+    {
+        let empty = axum::http::HeaderMap::new();
+        if let Err(error) =
+            crate::http::routers::v1::work::authorize(&app, headers.unwrap_or(&empty))
+        {
+            return Ok(command_error_response(
+                StatusCode::UNAUTHORIZED,
+                error.code,
+                error.message,
+            ));
+        }
+        if request.priority
+            || request.supervision_guard.is_some()
+            || request.native_approval_guard.is_some()
+        {
+            return Ok(command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                "A revision-checked goal stop does not accept queue or approval overrides".into(),
+            ));
+        }
+        if let Err(error) = validate_request_id(&request.client_request_id) {
+            return Ok(command_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_command",
+                error,
+            ));
+        }
+        let stop = action.trim().eq_ignore_ascii_case("stop");
+        if !stop && !action.trim().eq_ignore_ascii_case("resume") {
+            return Ok(command_error_response(
+                StatusCode::CONFLICT,
+                "goal_control_unavailable",
+                "Adopted work supports stop and resume".into(),
+            ));
+        }
+        let (key, revision) = match super::goal_retention::goal_work_target(
+            &work.work_id,
+            work.custody_revision,
+            work.state_revision,
+        ) {
+            Ok(target) => target,
+            Err(error) => {
+                return Ok(command_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_goal_reference",
+                    error,
+                ))
+            }
+        };
+        if app.gcx.shutdown.is_cancelled() || app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Ok(engine_stopping_response());
+        }
+        let caller = crate::coordination::scope::operator_caller(&app)
+            .await
+            .map_err(|_| {
+                ScratchError::new(
+                    StatusCode::FORBIDDEN,
+                    "No authorized project is available".into(),
+                )
+            })?;
+        if !stop {
+            let receiver = app.chat.sessions.read().await.get(&chat_id).cloned();
+            let Some(receiver) = receiver else {
+                return Ok(command_error_response(
+                    StatusCode::CONFLICT,
+                    "receiver_not_open",
+                    "Open the receiver before resuming adopted work".into(),
+                ));
+            };
+            let current = receiver.lock().await.project_goal_custody.clone();
+            if !current.as_ref().is_some_and(|custody| custody.key == key) {
+                return Ok(command_error_response(
+                    StatusCode::CONFLICT,
+                    "goal_resume_refused",
+                    "This chat does not control that goal work; reload the goal by exact work key".into(),
+                ));
+            }
+            return Ok(
+                match Box::pin(super::goal_retention::resume_saved_receiver_goal(
+                    &app,
+                    &receiver,
+                    &caller.source_root,
+                    Some((key, revision)),
+                ))
+                .await
+                {
+                    Ok(receipt) => json_command_response(StatusCode::OK, receipt),
+                    Err(error) => {
+                        command_error_response(StatusCode::CONFLICT, "goal_resume_refused", error)
+                    }
+                },
+            );
+        }
+        return Ok(
+            match Box::pin(super::goal_retention::stop_saved_receiver_goal(
+                &app,
+                &chat_id,
+                &caller.source_root,
+                None,
+                key,
+                revision,
+            ))
+            .await
+            {
+                Ok(receipt) => json_command_response(StatusCode::OK, serde_json::json!(receipt)),
+                Err(error) => {
+                    command_error_response(StatusCode::CONFLICT, "goal_stop_refused", error)
+                }
+            },
+        );
+    }
+
     let goal_policy = if matches!(
         &request.command,
         ChatCommand::SetGoal { .. } | ChatCommand::UpdateGoal { .. }
@@ -1083,7 +1397,8 @@ pub async fn handle_v1_chat_command(
     let sessions = app.chat.sessions.clone();
     let is_stop = matches!(request.command, ChatCommand::Abort {});
     let live_stop = if is_stop {
-        super::session_runtime::lock_live_session_for_stop(&sessions, &chat_id, &app.gcx.shutdown).await?
+        super::session_runtime::lock_live_session_for_stop(&sessions, &chat_id, &app.gcx.shutdown)
+            .await?
     } else {
         None
     };
@@ -1140,7 +1455,7 @@ pub async fn handle_v1_chat_command(
 
     if guarded_retry {
         let conflict = if !session.command_queue.is_empty()
-            || session.commands_taken > 0
+            || session.commands_taken > usize::from(session.goal_wake_awaiting_preparation)
             || !session.turn_finished()
             || super::queue::guarded_retry_blocked_at_dispatch(&session)
         {
@@ -1345,7 +1660,7 @@ pub async fn handle_v1_chat_command(
     }
 
     if let ChatCommand::GoalControl {
-        action,
+        action, ..
     } = &request.command
     {
         if let Err(error) = super::queue::validate_goal_control(&session, action) {
@@ -1354,7 +1669,7 @@ pub async fn handle_v1_chat_command(
         }
     }
 
-    if matches!(&request.command, ChatCommand::GoalControl { action } if matches!(action.trim().to_ascii_lowercase().as_str(), "pause" | "stop"))
+    if matches!(&request.command, ChatCommand::GoalControl { action, .. } if matches!(action.trim().to_ascii_lowercase().as_str(), "pause" | "stop"))
     {
         cancel_recovery_for_goal_stop(&mut session);
     }
@@ -1408,10 +1723,7 @@ pub async fn handle_v1_chat_command(
         let should_save_trajectory = abort_chat_locked(&mut session, &request.client_request_id);
         drop(session);
         if should_save_trajectory {
-            super::trajectories::maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -1452,10 +1764,7 @@ pub async fn handle_v1_chat_command(
         });
         drop(session);
         if result.is_ok() {
-            super::trajectories::maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         return Ok(Response::builder()
             .status(status)
@@ -1637,10 +1946,7 @@ pub async fn handle_v1_chat_command(
             super::generation::refresh_code_mode_status(&app, &session_arc).await;
         }
         if changed {
-            super::trajectories::maybe_save_trajectory_background(
-                app.clone(),
-                session_arc.clone(),
-            );
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         }
         return Ok(set_params_applied_response(revision));
     }
@@ -1917,15 +2223,28 @@ enum RepeatedSend {
     Conflict,
 }
 
-fn repeated_send(session: &ChatSession, request_id: &str, digest: &[u8; 32]) -> Option<RepeatedSend> {
+fn repeated_send(
+    session: &ChatSession,
+    request_id: &str,
+    digest: &[u8; 32],
+) -> Option<RepeatedSend> {
     let settings = session.settings.lock().unwrap();
     let ledger = &settings.sends;
     if let Some(row) = ledger.receipt(request_id) {
-        return Some(if ledger.digest(request_id).is_some_and(|(admitted, _)| &admitted == digest) {
-            RepeatedSend::Duplicate(row.clone())
-        } else { RepeatedSend::Conflict });
+        return Some(
+            if ledger
+                .digest(request_id)
+                .is_some_and(|(admitted, _)| &admitted == digest)
+            {
+                RepeatedSend::Duplicate(row.clone())
+            } else {
+                RepeatedSend::Conflict
+            },
+        );
     }
-    session.has_seen_request(request_id).then_some(RepeatedSend::Conflict)
+    session
+        .has_seen_request(request_id)
+        .then_some(RepeatedSend::Conflict)
 }
 
 /// Rejects a Send that reached the session; no queue entry, pin or settings change exists.
@@ -1971,7 +2290,9 @@ fn send_incarnation(
     session.settings.lock().unwrap().cas.current().incarnation()
 }
 
-pub(super) fn send_owner_scope(session: &ChatSession) -> (
+pub(super) fn send_owner_scope(
+    session: &ChatSession,
+) -> (
     Option<refact_chat_api::TaskMeta>,
     bool,
     Option<String>,
@@ -2078,12 +2399,7 @@ async fn admit_send(
     }
     if let Err(error) = super::queue::validate_guarded_command(&session, &request) {
         let payload = json!({"code":"authority_changed", "error":error});
-        let response = reject_send(
-            &mut session,
-            &request_id,
-            StatusCode::CONFLICT,
-            payload,
-        );
+        let response = reject_send(&mut session, &request_id, StatusCode::CONFLICT, payload);
         let snapshot = session.snapshot();
         session.emit(snapshot);
         return Ok(response);
@@ -2129,7 +2445,10 @@ async fn admit_send(
                 && *effective == draft.receipt.effective_project_root
                 && draft.request_id == request_id && draft.digest == digest
                 && super::draft_settings::ordinary_thread(&session.thread)
-                && super::draft_settings::confirmed_fields_equal(&session.thread, &draft.receipt.thread)
+                && super::draft_settings::confirmed_fields_equal(
+                    &session.thread,
+                    &draft.receipt.thread,
+                )
         }) {
             return Ok(draft_error(DraftError::Stale));
         }
@@ -2239,7 +2558,8 @@ async fn handle_versioned_settings_command(
         Err(error) => return Ok(invalid_patch_response(error)),
     };
     let sessions = &app.chat.sessions;
-    let session_arc = get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await?;
+    let session_arc =
+        get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await?;
     let owner_scope = send_owner_scope(&*session_arc.lock().await);
     let request = CommandRequest {
         client_request_id: client_request_id.clone(),
@@ -2265,9 +2585,13 @@ async fn handle_versioned_settings_command(
         let _ = AFTER_VERSIONED_SETTINGS_STAGE.try_with(|hook| hook(&app.gcx));
         let mut session = session_arc.clone().lock_owned().await;
         let busy = super::session_runtime::SessionOpenError::Busy;
-        let live = sessions.try_read().map_err(|_| super::session_runtime::SessionOpenError::Busy)?;
+        let live = sessions
+            .try_read()
+            .map_err(|_| super::session_runtime::SessionOpenError::Busy)?;
         if session.closed
-            || !live.get(&chat_id).is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
+            || !live
+                .get(&chat_id)
+                .is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
             || owner_scope != send_owner_scope(&session)
         {
             return Err(busy.into());
@@ -2401,17 +2725,22 @@ async fn handle_versioned_settings_command(
             accepted: true,
             result: Some(payload.clone()),
         });
-        let refresh_code_mode = !crate::tools::tools_list::same_provider_thread(
-            &session.thread, &provider_thread,
-        );
+        let refresh_code_mode =
+            !crate::tools::tools_list::same_provider_thread(&session.thread, &provider_thread);
         if refresh_code_mode {
             let background_app = app.clone();
             let target = Arc::downgrade(&session_arc);
-            super::observations::publish(&app, &session_arc, &mut session, super::observations::Kind::CodeMode, async move {
-                if let Some(target) = target.upgrade() {
-                    super::generation::refresh_code_mode_status(&background_app, &target).await;
-                }
-            });
+            super::observations::publish(
+                &app,
+                &session_arc,
+                &mut session,
+                super::observations::Kind::CodeMode,
+                async move {
+                    if let Some(target) = target.upgrade() {
+                        super::generation::refresh_code_mode_status(&background_app, &target).await;
+                    }
+                },
+            );
         }
         drop(native_mutation);
         drop(session);
@@ -2762,15 +3091,29 @@ mod tests {
         let mut events = live.subscribe();
         let revision = String::from(live.settings_revision());
         let session = Arc::new(Mutex::new(live));
-        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
         let valid = json!({
             "type":"retry_from_index", "client_request_id":"guarded", "index":0,
             "content":"edited", "expected_message_id":"original", "expected_settings_revision":revision,
         });
         for (state, field, value, code) in [
             (SessionState::Idle, "index", json!(1), "stale_retry"),
-            (SessionState::Idle, "expected_settings_revision", json!("stale"), "stale_retry"),
-            (SessionState::Idle, "expected_message_id", json!(null), "stale_retry"),
+            (
+                SessionState::Idle,
+                "expected_settings_revision",
+                json!("stale"),
+                "stale_retry",
+            ),
+            (
+                SessionState::Idle,
+                "expected_message_id",
+                json!(null),
+                "stale_retry",
+            ),
             (SessionState::Generating, "index", json!(0), "busy"),
             (SessionState::ExecutingTools, "index", json!(0), "busy"),
             (SessionState::Paused, "index", json!(0), "busy"),
@@ -2779,27 +3122,44 @@ mod tests {
             let mut body = valid.clone();
             body[field] = value;
             let response = handle_v1_chat_command(
-                State(app.clone()), Path(chat_id.clone()), serde_json::to_vec(&body).unwrap().into(),
-            ).await.unwrap();
+                State(app.clone()),
+                Path(chat_id.clone()),
+                serde_json::to_vec(&body).unwrap().into(),
+            )
+            .await
+            .unwrap();
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body: serde_json::Value = serde_json::from_slice(
-                &hyper::body::to_bytes(response.into_body()).await.unwrap(),
-            ).unwrap();
+            let body: serde_json::Value =
+                serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                    .unwrap();
             assert_eq!(body["code"], code);
             assert!(session.lock().await.command_queue.is_empty());
         }
 
-        session.lock().await.set_runtime_state(SessionState::Error, Some("recoverable".into()));
+        session
+            .lock()
+            .await
+            .set_runtime_state(SessionState::Error, Some("recoverable".into()));
         let response = handle_v1_chat_command(
-            State(app), Path(chat_id), serde_json::to_vec(&valid).unwrap().into(),
-        ).await.unwrap();
+            State(app),
+            Path(chat_id),
+            serde_json::to_vec(&valid).unwrap().into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let live = session.lock().await;
         assert_eq!(live.command_queue.len(), 1);
         assert_eq!(live.messages.len(), 2);
         while let Ok(raw) = events.try_recv() {
             let event = serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
-            assert!(!matches!(event, ChatEvent::Ack { accepted: true, .. }));
+            assert!(!matches!(
+                event,
+                ChatEvent::Ack {
+                    accepted: true,
+                    ..
+                }
+            ));
         }
     }
 
@@ -2904,32 +3264,52 @@ mod tests {
         let running = live.queue_processor_running.clone();
         let mut events = live.subscribe();
         let session = Arc::new(Mutex::new(live));
-        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
         let response = handle_v1_chat_command(
             State(app.clone()),
             Path(chat_id),
             serde_json::to_vec(&json!({
                 "type":"user_message", "client_request_id":request_id,
                 "content":"a queued message"
-            })).unwrap().into(),
-        ).await.unwrap();
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let body: serde_json::Value = serde_json::from_slice(
-            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
-        ).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
         assert_eq!(body["client_request_id"], request_id);
 
         let next = |raw: Arc<String>| serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
         let mut accepted = None;
         while let Ok(raw) = events.try_recv() {
             match next(raw) {
-                ChatEvent::Ack { client_request_id, accepted: true, result } => {
+                ChatEvent::Ack {
+                    client_request_id,
+                    accepted: true,
+                    result,
+                } => {
                     assert_eq!(client_request_id, request_id);
                     assert_eq!(result, Some(body.clone()));
                     assert!(accepted.replace(client_request_id).is_none());
                 }
-                ChatEvent::Ack { accepted: false, .. }
-                | ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected { .. }, .. } => {
+                ChatEvent::Ack {
+                    accepted: false, ..
+                }
+                | ChatEvent::SendEvent {
+                    event:
+                        refact_chat_api::SendEvent::SubmissionRejected {
+                            ..
+                        },
+                    ..
+                } => {
                     panic!("unexpected rejection before the queue was released")
                 }
                 _ => {}
@@ -2938,21 +3318,44 @@ mod tests {
         assert_eq!(accepted.as_deref(), Some(request_id));
         app.gcx.client_state_refresh.caps_changed();
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_command_queue(
-            app, session.clone(), running,
+            app,
+            session.clone(),
+            running,
         )));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match next(events.recv().await.unwrap()) {
-                    ChatEvent::Ack { accepted: false, .. }
-                    | ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected { .. }, .. } => {
+                    ChatEvent::Ack {
+                        accepted: false, ..
+                    }
+                    | ChatEvent::SendEvent {
+                        event:
+                            refact_chat_api::SendEvent::SubmissionRejected {
+                                ..
+                            },
+                        ..
+                    } => {
                         panic!("model cache refresh must not reject an accepted Send")
                     }
-                    ChatEvent::MessageAdded { message, .. } if message.role == "user" => break,
+                    ChatEvent::MessageAdded {
+                        message, ..
+                    } if message.role == "user" => break,
                     _ => {}
                 }
             }
-        }).await.unwrap();
-        assert_eq!(session.lock().await.messages.iter().filter(|m| m.role == "user").count(), 1);
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            session
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|m| m.role == "user")
+                .count(),
+            1
+        );
         drop(worker);
     }
 
@@ -2993,19 +3396,26 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
                     let live = session.lock().await;
-                    if live.runtime.code_mode.as_ref().is_some_and(|status| status.reason.as_deref() == Some("This mode doesn't include the python tool.")) == (enabled == Some(true))
-                        && (enabled == Some(true) || live.runtime.code_mode.is_none()) {
+                    if live.runtime.code_mode.as_ref().is_some_and(|status| {
+                        status.reason.as_deref()
+                            == Some("This mode doesn't include the python tool.")
+                    }) == (enabled == Some(true))
+                        && (enabled == Some(true) || live.runtime.code_mode.is_none())
+                    {
                         break;
                     }
                     drop(live);
                     let event = events.recv().await.unwrap();
                     let value: serde_json::Value = serde_json::from_str(&event).unwrap();
-                    if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some() {
+                    if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some()
+                    {
                         assert_eq!(value["code_mode_enabled"], serde_json::json!(enabled));
                         saw_thread_update = true;
                     }
                 }
-            }).await.expect("background Code mode refresh must publish current status");
+            })
+            .await
+            .expect("background Code mode refresh must publish current status");
             let live = session.lock().await;
             assert_eq!(live.thread.code_mode_enabled, enabled);
             if enabled == Some(true) {
@@ -3925,9 +4335,17 @@ mod tests {
             .insert(chat_id.to_string(), session_arc.clone());
 
         let path = crate::chat::trajectories::snapshot_target_path(
-            app.gcx.clone(), chat_id, None, false, Some(chat_id), None,
-        ).await.unwrap();
-        let writer = crate::chat::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
+            app.gcx.clone(),
+            chat_id,
+            None,
+            false,
+            Some(chat_id),
+            None,
+        )
+        .await
+        .unwrap();
+        let writer =
+            crate::chat::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
         let request = CommandRequest {
             native_approval_guard: None,
             supervision_guard: None,
@@ -3944,7 +4362,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.state, SessionState::Idle);
-        assert_eq!(session.messages[1].tool_calls.as_ref().unwrap()[0].id, "sleep-call");
+        assert_eq!(
+            session.messages[1].tool_calls.as_ref().unwrap()[0].id,
+            "sleep-call"
+        );
         assert_eq!(session.messages[2].tool_call_id, "sleep-call");
         assert_eq!(session.messages[2].tool_failed, Some(true));
         assert!(session.trajectory_dirty);
@@ -3954,8 +4375,13 @@ mod tests {
         let mut saw_sleep_cancelled = false;
         while let Ok(json) = events.try_recv() {
             let envelope: EventEnvelope = serde_json::from_str(&json).unwrap();
-            if let ChatEvent::MessageAdded { message, index: 2 } = envelope.event {
-                saw_sleep_cancelled |= message.tool_call_id == "sleep-call" && message.tool_failed == Some(true);
+            if let ChatEvent::MessageAdded {
+                message,
+                index: 2,
+            } = envelope.event
+            {
+                saw_sleep_cancelled |=
+                    message.tool_call_id == "sleep-call" && message.tool_failed == Some(true);
             }
         }
         assert!(saw_sleep_cancelled);

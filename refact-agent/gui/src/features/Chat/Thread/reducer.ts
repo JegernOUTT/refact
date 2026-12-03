@@ -3284,6 +3284,9 @@ export const chatReducer = createReducer(initialState, (builder) => {
           rt.compression_reason = undefined;
           rt.compression_pulse_seq = undefined;
         }
+        if (event.goal_projection !== undefined) {
+          rt.thread.goal = event.goal_projection.goal;
+        }
         applyGoalRuntimeMirror(rt, event);
         rt.last_applied_seq = event.seq;
         break;

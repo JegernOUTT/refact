@@ -60,11 +60,11 @@ pub struct GoalVerificationFork {
 impl GoalVerificationFork {
     pub fn capture(session: &ChatSession) -> Self {
         Self {
-            epoch: Some(session.goal_ledger_last_seq()),
-            trajectory_version: session.trajectory_version,
+            epoch: Some(session.goal_verifier_ledger_seq()),
+            trajectory_version: session.verifier_trajectory_revision,
             generation: session.goal_verification_generation(),
             goal_revision: crate::chat::goal_role::goal_revision(session),
-            owner_revision: session.goal.as_ref().map_or(0, |g| g.revision),
+            owner_revision: session.goal_verifier_owner_revision(),
         }
     }
 
@@ -173,12 +173,21 @@ pub async fn verify_goal_before_completion(
     verify_goal_before_completion_with_request(app, session_arc, trigger, None).await
 }
 
+async fn adopted_goal_not_running(session_arc: &Arc<AMutex<ChatSession>>) -> bool {
+    let session = session_arc.lock().await;
+    session.project_goal_custody.is_some() && session.project_goal_run.is_none()
+}
+
 pub(crate) async fn verify_goal_before_completion_with_request(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     trigger: &str,
     request_id: Option<&str>,
 ) -> GoalCompletionGateOutcome {
+    if adopted_goal_not_running(&session_arc).await {
+        tracing::debug!("durable adopted goal verification is not enabled");
+        return GoalCompletionGateOutcome::VerificationUnavailable;
+    }
     match crate::tasks::goal::hydrate_session_task_goal_for_pursuit(app.gcx.clone(), &session_arc)
         .await
     {
@@ -195,7 +204,9 @@ pub(crate) async fn verify_goal_before_completion_with_request(
     }
     let (begin, fork) = {
         let mut session = session_arc.lock().await;
-        if request_id.is_some_and(|id| super::goal_completion::current_request(&session, id).is_none()) {
+        if request_id
+            .is_some_and(|id| super::goal_completion::current_request(&session, id).is_none())
+        {
             return GoalCompletionGateOutcome::Passthrough;
         }
         let now_ms = epoch_ms_now();
@@ -802,6 +813,10 @@ pub(crate) async fn resume_ready_verifier(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
 ) -> bool {
+    if adopted_goal_not_running(session_arc).await {
+        session_arc.lock().await.invalidate_review_readiness();
+        return false;
+    }
     if app.runtime.shutdown_flag.load(Ordering::Relaxed) {
         session_arc.lock().await.invalidate_review_readiness();
         return false;
@@ -1195,6 +1210,7 @@ pub async fn run_goal_verifier(
     let verifier_abort_flag = Arc::new(AtomicBool::new(false));
     let params = StreamRunParams {
         recovery_budget: None,
+        goal_run: None,
         llm_request: prepared.llm_request,
         model_rec: model_rec.base.clone(),
         chat_id: None,
@@ -1404,6 +1420,9 @@ pub async fn run_goal_verification(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> Result<GoalVerifierReply, String> {
+    if adopted_goal_not_running(&session_arc).await {
+        return Err("durable adopted goal verification is not enabled".into());
+    }
     let chat_id = session_arc.lock().await.chat_id.clone();
     if crate::agents::seal::is_sealed(&app, &chat_id).await {
         return Err(ABORT_ERROR_MESSAGE.to_string());
@@ -1475,6 +1494,11 @@ pub async fn apply_goal_verdict_for_chat(
     push: PushMode,
     tool_call_id: Option<&str>,
 ) -> GoalVerificationApplyOutcome {
+    if adopted_goal_not_running(session_arc).await {
+        let chat_id = session_arc.lock().await.chat_id.clone();
+        crate::buddy::supervision_proof::discard_pending(&chat_id, &reply.verifier_reply);
+        return GoalVerificationApplyOutcome::Superseded;
+    }
     if is_readiness_deferral(&reply) {
         let chat_id = session_arc.lock().await.chat_id.clone();
         if crate::agents::seal::is_sealed(app, &chat_id).await {
@@ -1532,10 +1556,14 @@ pub async fn apply_goal_verdict_for_chat(
     let (outcome, completion) = {
         let mut session = session_arc.lock().await;
         let completion = if trigger == super::goal_completion::TRIGGER {
-            match tool_call_id.and_then(|id| super::goal_completion::current_request(&session, id)) {
+            match tool_call_id.and_then(|id| super::goal_completion::current_request(&session, id))
+            {
                 Some(request) => Some(request.report),
                 None => {
-                    crate::buddy::supervision_proof::discard_pending(&session.chat_id, &reply.verifier_reply);
+                    crate::buddy::supervision_proof::discard_pending(
+                        &session.chat_id,
+                        &reply.verifier_reply,
+                    );
                     if session.goal_status == Some(GoalStatus::Verifying) {
                         session.goal_set_status(GoalStatus::Active);
                     }
@@ -1561,11 +1589,17 @@ pub async fn apply_goal_verdict_for_chat(
     {
         return GoalVerificationApplyOutcome::Superseded;
     }
-    if let (GoalVerificationApplyOutcome::Finalized, Some(report), Some(call_id)) = (outcome, completion, tool_call_id) {
+    if let (GoalVerificationApplyOutcome::Finalized, Some(report), Some(call_id)) =
+        (outcome, completion, tool_call_id)
+    {
         let root_id = {
             let mut session = session_arc.lock().await;
             session.add_message(report.message());
-            session.thread.root_chat_id.clone().or_else(|| Some(chat_id.clone()))
+            session
+                .thread
+                .root_chat_id
+                .clone()
+                .or_else(|| Some(chat_id.clone()))
         };
         super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
         let gcx = app.gcx.clone();
@@ -1599,10 +1633,10 @@ pub fn apply_goal_verdict_guarded_with_delivery(
     tool_call_id: Option<&str>,
 ) -> GoalVerificationApplyOutcome {
     let superseded = session.goal.is_some()
-        && (session.trajectory_version != fork.trajectory_version
+        && (session.verifier_trajectory_revision != fork.trajectory_version
             || session.goal_verification_generation() != fork.generation
             || crate::chat::goal_role::goal_revision(session) != fork.goal_revision
-            || session.goal.as_ref().map_or(0, |g| g.revision) != fork.owner_revision);
+            || session.goal_verifier_owner_revision() != fork.owner_revision);
     if superseded {
         crate::buddy::supervision_proof::discard_pending(&session.chat_id, &reply.verifier_reply);
         if session.goal_status == Some(GoalStatus::Verifying) {
@@ -1797,6 +1831,45 @@ mod tests {
     }
 
     #[test]
+    fn progress_publication_preserves_parked_verification_and_other_commands_do_not() {
+        let mut session = session_with_goal();
+        session.verifier_readiness_pending = Some(verifier_pending(&session));
+        let progress = serde_json::from_value(json!({
+            "position": {"stage": {"label": "Waiting for checks"}}
+        }))
+        .unwrap();
+        let command = refact_chat_api::CommandRequest {
+            command: refact_chat_api::ChatCommand::UpdateGoal {
+                note: None,
+                plan: None,
+                progress: Some(progress),
+            },
+            client_request_id: "report-progress".into(),
+            priority: false,
+            native_approval_guard: None,
+            supervision_guard: None,
+        };
+        session.enqueue_command(command);
+        let command = session.command_queue.pop_front().unwrap().command;
+        let refact_chat_api::ChatCommand::UpdateGoal {
+            progress: Some(progress),
+            ..
+        } = command
+        else {
+            panic!("expected progress update");
+        };
+        let revision = crate::chat::goal_role::goal_revision(&session);
+        let persistence_version = session.trajectory_version;
+        assert!(session.publish_work_progress(progress, None, revision));
+        assert!(session.trajectory_version > persistence_version);
+        let parked = session.verifier_readiness_pending.as_ref().unwrap();
+        assert!(verifier_readiness_frontier_matches(&session, parked));
+        session.increment_version();
+        let parked = session.verifier_readiness_pending.as_ref().unwrap();
+        assert!(!verifier_readiness_frontier_matches(&session, parked));
+    }
+
+    #[test]
     fn verifier_readiness_accepts_only_own_paired_result_not_human_or_rewrites() {
         for case in ["own", "other", "human", "rewrite", "goal"] {
             let mut session = session_with_goal();
@@ -1836,37 +1909,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopted_goal_verifier_paths_fail_closed_without_mutation() {
+        use refact_work_core::store::goals::{GoalWorkCustody, GoalWorkRevision};
+        use refact_work_core::WorkKey;
+
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut session = session_with_goal();
+        session.goal_set_status(GoalStatus::Verifying);
+        session.project_goal_custody = Some(GoalWorkCustody {
+            key: WorkKey::goal("adopted-verifier"),
+            origin_chat_id: "origin".into(),
+            controller_chat_id: Some(session.chat_id.clone()),
+            revision: GoalWorkRevision { custody: 1, state: 2 },
+        });
+        let fork = GoalVerificationFork::capture(&session);
+        let session = Arc::new(AMutex::new(session));
+        assert!(matches!(
+            verify_goal_before_completion(app.clone(), session.clone(), "finish").await,
+            GoalCompletionGateOutcome::VerificationUnavailable
+        ));
+        let outcome = apply_goal_verdict_for_chat(
+            &app,
+            &session,
+            "finish",
+            GoalVerifierReply {
+                verdict: GoalVerdict::Met,
+                verifier_reply: "late verdict".into(),
+                tokens: 1,
+                criteria_verdicts: vec![],
+            },
+            fork,
+            PushMode::Append,
+            None,
+        ).await;
+        assert_eq!(outcome, GoalVerificationApplyOutcome::Superseded);
+        let live = session.lock().await;
+        assert_eq!(live.goal_status, Some(GoalStatus::Verifying));
+        assert!(live.goal.as_ref().unwrap().attempts.is_empty());
+    }
+
+    #[tokio::test]
     async fn completion_request_only_emits_report_for_current_met_verdict() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         for (verdict, stale, expected) in [
-            (GoalVerdict::Unmet(vec!["missing evidence".into()]), false, false),
+            (
+                GoalVerdict::Unmet(vec!["missing evidence".into()]),
+                false,
+                false,
+            ),
             (GoalVerdict::Met, true, false),
             (GoalVerdict::Met, false, true),
         ] {
             let mut session = session_with_goal();
-            let goal_id = super::super::goal_role::current_base_goal(&session).unwrap().message_id;
+            let goal_id = super::super::goal_role::current_base_goal(&session)
+                .unwrap()
+                .message_id;
             let revision = super::super::goal_role::goal_revision(&session);
             let mut result = ChatMessage::new("tool".into(), "verification_requested".into());
             result.tool_call_id = "complete".into();
-            result.extra.insert(super::super::goal_completion::REQUEST_KEY.into(), json!({
-                "goal_id": goal_id, "revision":revision,
-                "report":{"summary":"Done", "report":"Verified work"},
-            }));
+            result.extra.insert(
+                super::super::goal_completion::REQUEST_KEY.into(),
+                json!({
+                    "goal_id": goal_id, "revision":revision,
+                    "report":{"summary":"Done", "report":"Verified work"},
+                }),
+            );
             session.add_message(result);
             session.goal_set_status(GoalStatus::Verifying);
             let fork = GoalVerificationFork::capture(&session);
             if stale {
-                session.add_message(ChatMessage::new("user".into(), "Stop and reconsider".into()));
+                session.add_message(ChatMessage::new(
+                    "user".into(),
+                    "Stop and reconsider".into(),
+                ));
             }
             let session = Arc::new(AMutex::new(session));
             let outcome = apply_goal_verdict_for_chat(
-                &app, &session, super::super::goal_completion::TRIGGER,
-                GoalVerifierReply {verdict, verifier_reply: "evaluation".into(), tokens:0, criteria_verdicts:vec![]},
-                fork, PushMode::Append, Some("complete"),
-            ).await;
+                &app,
+                &session,
+                super::super::goal_completion::TRIGGER,
+                GoalVerifierReply {
+                    verdict,
+                    verifier_reply: "evaluation".into(),
+                    tokens: 0,
+                    criteria_verdicts: vec![],
+                },
+                fork,
+                PushMode::Append,
+                Some("complete"),
+            )
+            .await;
             assert_eq!(outcome == GoalVerificationApplyOutcome::Finalized, expected);
             let session = session.lock().await;
-            assert_eq!(session.messages.iter().filter(|message| message.extra.get("goal_completion").and_then(serde_json::Value::as_bool) == Some(true)).count(), usize::from(expected));
+            assert_eq!(
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| message
+                        .extra
+                        .get("goal_completion")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true))
+                    .count(),
+                usize::from(expected)
+            );
         }
     }
 

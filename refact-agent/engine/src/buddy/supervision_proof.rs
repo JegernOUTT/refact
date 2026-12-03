@@ -1254,6 +1254,7 @@ pub(crate) mod tests {
             stop_reason: None,
             transferred_from: None,
             transferred_to: None,
+            work_progress: None,
             sub_goals: Default::default(),
         };
         let proof = EngineeringProof {

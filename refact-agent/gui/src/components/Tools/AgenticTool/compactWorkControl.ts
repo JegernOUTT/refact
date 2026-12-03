@@ -284,7 +284,42 @@ export function buildCompactWorkControlPresentation(
       name === "work_overview" || name === "work_inspect"
         ? parseWorkPage(result)
         : null;
-    if (page !== null) {
+    const goal =
+      name === "work_inspect" && page?.coverage === "exact_key"
+        ? readCompactRecord(result?.goal_work)
+        : null;
+    const goalKey = readCompactRecord(goal?.key);
+    const revision = readCompactRecord(goal?.revision);
+    if (
+      goal !== null &&
+      goalKey?.runtime === "goal" &&
+      revision !== null &&
+      typeof revision.custody === "number" &&
+      Number.isSafeInteger(revision.custody) &&
+      revision.custody > 0 &&
+      typeof revision.state === "number" &&
+      Number.isSafeInteger(revision.state) &&
+      revision.state > 0 &&
+      (goal.controller_chat_id === null ||
+        typeof goal.controller_chat_id === "string")
+    ) {
+      title = readCompactText(goalKey, "id");
+      state = {
+        stateLabel:
+          goal.controller_chat_id === null
+            ? "Unassigned goal"
+            : "Assigned goal",
+        tone: "neutral",
+      };
+      facts = [
+        { label: "Origin", value: goal.origin_chat_id },
+        { label: "Controller", value: goal.controller_chat_id ?? "Unassigned" },
+        {
+          label: "Revisions",
+          value: `Custody ${revision.custody} · state ${revision.state}`,
+        },
+      ];
+    } else if (page !== null) {
       const detail =
         name === "work_inspect" && isWorkRow(result?.row) ? result.row : null;
       if (detail !== null) title = workTitle(detail);

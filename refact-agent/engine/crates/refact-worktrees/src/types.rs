@@ -502,6 +502,16 @@ pub struct CheckedMergeIdentity {
     pub target_files: Vec<String>,
 }
 
+/// The exact commits a protected landing checked together. A pinned merge applies precisely
+/// these commits and refuses, untouched, if the source or the target moved after the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergePin {
+    pub source_head: String,
+    pub target_head: String,
+    /// The tree the integrated check ran on. A pinned squash must stage exactly this tree.
+    pub tree: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MergeWorktreeRequest {
     #[serde(default)]

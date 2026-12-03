@@ -20,7 +20,8 @@ pub fn input_schema() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","work_id"],"properties":{"kind":{"const":"work"},"work_id":{"type":"string","minLength":1}}},
             {"type":"object","additionalProperties":false,"required":["kind","paths"],"properties":{"kind":{"const":"files"},"paths":{"type":"array","minItems":1,"maxItems":crate::file_activity::settings().inspect_max_paths,"items":{"type":"string","minLength":1}}}},
             {"type":"object","additionalProperties":false,"required":["kind","worktree_id"],"properties":{"kind":{"const":"worktree"},"worktree_id":{"type":"string","minLength":1}}},
-            {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"project_worktrees"}}}
+            {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"project_worktrees"}}},
+            {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"collisions"},"paths":{"type":"array","maxItems":50,"items":{"type":"string","minLength":1}},"symbols":{"type":"array","maxItems":50,"items":{"type":"string","minLength":1,"maxLength":200}},"terms":{"type":"array","maxItems":50,"items":{"type":"string","minLength":1,"maxLength":200}}}}
         ]},
         "cursor":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":crate::file_activity::settings().overview_max_rows}
     }})
@@ -30,7 +31,7 @@ pub fn input_schema() -> Value {
 impl Tool for ToolWorkInspect {
     fn tool_description(&self) -> ToolDesc {
         ToolDesc { name:"work_inspect".into(), display_name:"Work Inspect".into(), source:ToolSource { source_type:ToolSourceType::Builtin, config_path:self.config_path.clone() }, experimental:false, allow_parallel:true,
-            description:"Inspect permitted project work, declared/observed file activity, a registered worktree, or paginated project worktree inventory. Use exactly one selector variant. A files selector also lists integration_overlaps: peers touching the same repository-relative path from a separate checkout, an integration conflict candidate rather than a physical file conflict. No transcripts or new control authority are returned.".into(), input_schema:input_schema(), output_schema:None, annotations:None }
+            description:"Inspect permitted project work, declared/observed file activity, a registered worktree, or paginated project worktree inventory. Use exactly one selector variant. A files selector also lists integration_overlaps: peers touching the same repository-relative path from a separate checkout, an integration conflict candidate rather than a physical file conflict. Use kind=work with a goal:<id> key to inspect retained goal custody and revisions. Use kind=collisions with paths, symbols or behaviour/configuration terms to find live, unassigned and finished work that may collide, with why each matched, its revision and how completely each source was searched; a match is evidence to investigate, never authority to cancel other work. No transcripts or new control authority are returned.".into(), input_schema:input_schema(), output_schema:None, annotations:None }
     }
     async fn tool_execute(
         &mut self,

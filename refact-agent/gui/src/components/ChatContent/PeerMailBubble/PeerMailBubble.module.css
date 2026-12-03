@@ -1,0 +1,36 @@
+.bubble {
+  display: inline-flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  max-width: calc(100% - var(--rf-space-6));
+  padding: var(--rf-space-2) var(--rf-space-3);
+  text-align: left;
+  word-break: break-word;
+  background: color-mix(
+    in oklab,
+    var(--rf-color-accent-soft) 40%,
+    var(--rf-surface-glass)
+  );
+  border: var(--rf-hairline) solid var(--rf-border);
+  border-left-color: var(--rf-color-accent);
+  border-radius: var(--rf-radius-card);
+  box-shadow: var(--rf-elev-panel);
+}
+
+.header {
+  color: var(--rf-color-fg);
+}
+
+.sender {
+  font-weight: var(--rf-weight-semibold);
+}
+
+.body {
+  color: var(--rf-color-fg);
+}
+
+.meta {
+  color: var(--rf-color-muted);
+  font-family: var(--rf-font-mono);
+  font-size: var(--rf-text-1);
+}

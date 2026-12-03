@@ -1277,18 +1277,28 @@ pub fn is_python_workspace_path(path: &Path) -> bool {
 }
 
 pub async fn delete_for_trajectory(path: &Path) -> Result<(), String> {
+    delete_for_trajectory_guarded(path, ()).await
+}
+
+pub(crate) async fn delete_for_trajectory_guarded(
+    path: &Path,
+    guard: impl Send + 'static,
+) -> Result<(), String> {
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("Invalid trajectory path")?;
-    remove_dir(
-        &path
-            .parent()
-            .ok_or("Invalid trajectory parent")?
-            .join("python")
-            .join(id),
-    )
+    let dir = path.parent().ok_or("Invalid trajectory parent")?.join("python").join(id);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    })
     .await
+    .map_err(|error| error.to_string())?
 }
 
 pub async fn enforce_project_quota(

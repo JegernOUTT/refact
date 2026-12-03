@@ -261,7 +261,7 @@ async fn chat_set_auto_approve_off_is_a_change_and_deny_queues_nothing() {
 // ---------------------------------------------------------------- chats.set_auto_approve
 
 #[tokio::test]
-async fn chats_set_auto_approve_names_the_target_and_refuses_busy_chats() {
+async fn chats_set_auto_approve_names_the_target_and_refuses_unknown_chats() {
     let (_dir, app, _) = fixture().await;
     let target = other(&app, "zone-aa", |_| {}).await;
     let request = deny(
@@ -291,12 +291,7 @@ async fn chats_set_auto_approve_names_the_target_and_refuses_busy_chats() {
     .await;
     assert_eq!(request.engine.unwrap().class, Class::Change);
 
-    other(&app, "zone-aa-busy", |s| {
-        s.runtime.state = refact_chat_api::SessionState::Generating
-    })
-    .await;
     for (id, kind) in [
-        ("zone-aa-busy", "PermissionError"),
         ("python-test", "TypeError"),
         ("zone-aa-unknown", "TypeError"),
     ] {
@@ -370,7 +365,7 @@ async fn retry_from_cuts_at_a_user_message_and_starts_a_turn() {
     assert_eq!(engine.title, "rewrite another chat from a message");
     assert_eq!(
         engine.warning.as_deref(),
-        Some("Messages after this point in that chat will be deleted and cannot be restored.")
+        Some("Messages after this point in that chat will be deleted; the current history is kept as a revision (chats.revisions) when that chat has been saved.")
     );
     let removed = engine
         .items
@@ -495,7 +490,7 @@ async fn edit_message_refuses_non_user_and_unknown_messages() {
     assert_eq!(engine.class, Class::Destructive);
     assert_eq!(
         engine.warning.as_deref(),
-        Some("The original text will be overwritten and cannot be restored.")
+        Some("The original text will be overwritten; the current history is kept as a revision (chats.revisions) when that chat has been saved.")
     );
     assert_eq!(engine.items[0].old, Some(json!("zone second question")));
     assert_eq!(engine.items[0].new, Some(json!(long)), "full new text");
@@ -609,7 +604,7 @@ async fn remove_message_deletes_one_user_message_only() {
     assert_eq!(engine.title, "delete a message from another chat");
     assert_eq!(
         engine.warning.as_deref(),
-        Some("The message will be deleted and cannot be restored.")
+        Some("The message will be deleted; the current history is kept as a revision (chats.revisions) when that chat has been saved.")
     );
     assert_eq!(engine.items[0].old, Some(json!("zone third question")));
     assert_eq!(target.lock().await.messages.len(), 5);

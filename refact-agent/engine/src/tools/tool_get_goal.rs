@@ -68,10 +68,28 @@ fn goal_value(
         "latest_verdict": latest.map(|attempt| &attempt.verdict),
         "gaps": latest.map(|attempt| attempt.gaps.as_slice()).unwrap_or_default(),
     });
+    let facts = goal_role::work_facts(Some(&goal));
+    if facts.as_object().is_some_and(|facts| !facts.is_empty()) {
+        value["facts"] = facts;
+    }
+    if let Some(work_id) = crate::chat::goal_retention::session_work_id(session) {
+        value["work_id"] = json!(work_id);
+    }
+    let unreconciled = crate::chat::goal_retention::unreconciled_attempts(&session.goal_ledger);
+    if !unreconciled.is_empty() {
+        value["unreconciled_attempts"] = json!(unreconciled);
+    }
     if let Some(tasks) = goal.tasks {
         value["tasks"] = json!(tasks);
     }
+    if let Some(progress) = goal.work_progress {
+        value["work_progress"] = json!(progress);
+    }
     if include_history {
+        value["progress_history"] = json!(refact_chat_api::goal_progress::history(
+            &session.goal_ledger,
+            goal.version,
+        ));
         if !value["plan"].is_null() {
             let legacy_base = session
                 .messages
@@ -149,7 +167,7 @@ impl Tool for ToolGetGoal {
             },
             experimental: false,
             allow_parallel: true,
-            description: "Read the current goal installed on this chat. Returns the bounded goal projection, checkpoint provenance, status, version, delta count, budget counters, task list, latest verifier verdict, and gaps.".to_string(),
+            description: "Read the current goal installed on this chat, including its reported stage and progress, checkpoint, status, revisions, budget, tasks, and latest verification.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -191,22 +209,59 @@ impl Tool for ToolGetGoal {
             .cloned()
             .ok_or_else(|| format!("chat session `{chat_id}` not found"))?;
         crate::tasks::goal::hydrate_session_task_goal(gcx, &session_arc).await?;
-        let live = session_arc.lock().await;
-        let session = live.try_accepted_control_projection()?;
-        let goal = match goal_role::current_base_goal(&session) {
-            Some(message) => goal_value(
-                &session,
-                &live.messages,
-                &message,
-                live.goal.as_ref(),
-                include_history,
-            )?,
-            None => Value::Null,
+        let (goal, adopted) = {
+            let live = session_arc.lock().await;
+            let session = live.try_accepted_control_projection()?;
+            let goal = match goal_role::current_base_goal(&session) {
+                Some(message) => goal_value(
+                    &session,
+                    &live.messages,
+                    &message,
+                    live.goal.as_ref(),
+                    include_history,
+                )?,
+                None => Value::Null,
+            };
+            let adopted = goal
+                .is_null()
+                .then(|| {
+                    crate::chat::goal_retention::session_work_id(&live)
+                        .zip(crate::coordination::scope::session_source_root(&live))
+                })
+                .flatten();
+            (goal, adopted)
         };
-        Ok((
-            false,
-            vec![output_message(tool_call_id, json!({ "goal": goal }))?],
-        ))
+        let mut result = json!({ "goal": goal });
+        // A chat that controls adopted work but has no working copy yet still sees the durable
+        // record, including attempts whose effects are unreconciled.
+        if let Some((work_id, root)) = adopted {
+            let read = crate::chat::goal_retention::read_work(&root, &work_id)
+                .await
+                .and_then(|work| {
+                    work.map(|work| {
+                        crate::chat::goal_retention::durable_ledger(&work).map(|ledger| (work, ledger))
+                    })
+                    .transpose()
+                });
+            match read {
+                Ok(Some((work, ledger))) => {
+                    result["adopted_work"] = json!({
+                        "work_id": work_id,
+                        "custody_revision": work.revision.custody,
+                        "state_revision": work.revision.state,
+                        "status": work.state["goal"]["status"],
+                        "last_attempt": work.last_attempt,
+                        "unreconciled_attempts": crate::chat::goal_retention::unreconciled_attempts(&ledger),
+                        "next": "the user resumes it from this chat's goal controls, or another chat calls chats.goal_control(chat_id=<this chat>, action='resume'); resuming installs the working copy and claims a new attempt",
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    result["adopted_work"] = json!({"work_id": work_id, "error": error});
+                }
+            }
+        }
+        Ok((false, vec![output_message(tool_call_id, result)?]))
     }
 }
 

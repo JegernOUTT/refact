@@ -92,10 +92,19 @@ impl BedrockEventStreamDecoder {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> Result<(), String> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
+    pub fn has_unfinished_frame(&self) -> bool {
+        !self.buffer.is_empty() && self.failure.is_none()
+    }
+
+    pub fn check_failure(&self) -> Result<(), String> {
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
+    }
+
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.check_failure()?;
         if !self.buffer.is_empty() {
             self.failure = Some("Truncated Bedrock event stream".into());
             return Err("Truncated Bedrock event stream".into());

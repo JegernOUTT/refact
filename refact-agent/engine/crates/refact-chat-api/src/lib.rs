@@ -9,6 +9,7 @@ pub mod code_lens;
 pub mod deliverable;
 pub mod diagnostics;
 pub mod goal_ledger;
+pub mod goal_progress;
 pub mod goal_role;
 pub mod handoff;
 pub mod internal_roles;
@@ -631,6 +632,8 @@ pub struct GoalSnapshot {
     pub status: GoalStatus,
     pub budget: GoalBudget,
     pub progress: GoalProgress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_progress: Option<goal_progress::WorkProgress>,
     pub attempts: Vec<GoalAttempt>,
     pub events: Vec<GoalEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -647,6 +650,11 @@ pub struct GoalSnapshot {
     /// never declared any, so an older snapshot reads unchanged.
     #[serde(default, skip_serializing_if = "sub_goal::SubGoalGraph::is_empty")]
     pub sub_goals: sub_goal::SubGoalGraph,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoalProjectionUpdate {
+    pub goal: Option<GoalSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1331,6 +1339,8 @@ pub enum ChatEvent {
         goal_tokens_used: u64,
         #[serde(default)]
         goal_no_progress_turns: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_projection: Option<Box<GoalProjectionUpdate>>,
         #[serde(default)]
         is_compressing: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1477,6 +1487,20 @@ pub struct QueuedPatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalWorkPin {
+    pub work_id: String,
+    pub custody_revision: i64,
+    pub state_revision: i64,
+}
+
+fn deserialize_goal_work_pin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<GoalWorkPin>, D::Error> {
+    GoalWorkPin::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatCommand {
     PythonApprovalDecision {
@@ -1546,9 +1570,17 @@ pub enum ChatCommand {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan: Option<GoalPlanMutation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<goal_progress::WorkProgressUpdate>,
     },
     GoalControl {
         action: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_goal_work_pin",
+            skip_serializing_if = "Option::is_none"
+        )]
+        work: Option<GoalWorkPin>,
     },
     Abort {},
     AnswerQuestions {
@@ -1917,6 +1949,7 @@ impl CommandRequest {
             ChatCommand::UpdateGoal {
                 note,
                 plan,
+                ..
             } => {
                 let text = note
                     .clone()
@@ -1924,7 +1957,7 @@ impl CommandRequest {
                 ("update_goal".to_string(), text.clone(), text)
             }
             ChatCommand::GoalControl {
-                action,
+                action, ..
             } => ("goal_control".to_string(), action.clone(), String::new()),
             ChatCommand::Abort {} => ("abort".to_string(), String::new(), String::new()),
             ChatCommand::SubmitQuestionResponse {
@@ -2338,6 +2371,7 @@ mod tests {
             stop_reason: None,
             transferred_from: Some("source-chat".to_string()),
             transferred_to: Some("target-chat".to_string()),
+            work_progress: None,
             sub_goals: sub_goal::SubGoalGraph::default(),
         }
     }
@@ -2886,6 +2920,28 @@ mod tests {
     }
 
     #[test]
+    fn goal_control_requires_a_complete_work_pin_when_present() {
+        let legacy = json!({"type": "goal_control", "action": "stop"});
+        let decoded: ChatCommand = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(decoded, ChatCommand::GoalControl { work: None, .. }));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), legacy);
+
+        let mut durable = legacy.clone();
+        durable["work"] = json!({"work_id": "goal:origin:base", "custody_revision": 2, "state_revision": 3});
+        let decoded: ChatCommand = serde_json::from_value(durable.clone()).unwrap();
+        assert!(matches!(&decoded, ChatCommand::GoalControl { work: Some(pin), .. }
+            if pin.work_id == "goal:origin:base" && pin.custody_revision == 2 && pin.state_revision == 3));
+        assert_eq!(serde_json::to_value(decoded).unwrap(), durable);
+
+        for malformed in [json!(null), json!({"work_id": "goal:origin:base"})] {
+            let mut command = legacy.clone();
+            command["work"] = malformed;
+            command["client_request_id"] = json!("stop");
+            assert!(serde_json::from_value::<CommandRequest>(command).is_err());
+        }
+    }
+
+    #[test]
     fn test_set_goal_command_budget_is_optional() {
         let cmd: ChatCommand =
             serde_json::from_str(r#"{"type":"set_goal","content":"ship"}"#).unwrap();
@@ -2966,6 +3022,7 @@ mod tests {
             goal_turns_used: 0,
             goal_tokens_used: 0,
             goal_no_progress_turns: 0,
+            goal_projection: None,
             is_compressing: false,
             compression_phase: None,
             compression_reason: None,
@@ -2987,6 +3044,7 @@ mod tests {
             goal_turns_used: 4,
             goal_tokens_used: 5678,
             goal_no_progress_turns: 2,
+            goal_projection: None,
             is_compressing: true,
             compression_phase: Some(CompressionPhase::Failed),
             compression_reason: Some(CompressionReason::TransientFailure),
@@ -3024,6 +3082,7 @@ mod tests {
                 goal_turns_used,
                 goal_tokens_used,
                 goal_no_progress_turns,
+                goal_projection,
                 is_compressing,
                 compression_phase,
                 compression_reason,
@@ -3040,6 +3099,7 @@ mod tests {
                 assert_eq!(goal_turns_used, 0);
                 assert_eq!(goal_tokens_used, 0);
                 assert_eq!(goal_no_progress_turns, 0);
+                assert!(goal_projection.is_none());
                 assert!(!is_compressing);
                 assert_eq!(compression_phase, None);
                 assert_eq!(compression_reason, None);

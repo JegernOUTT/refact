@@ -20,8 +20,8 @@ pub use refact_chat_api::{
     GoalAttempt, GoalBudget, GoalCriterion, GoalEvent, GoalLedgerEntry, GoalLedgerOp, GoalProgress,
     GoalSnapshot, GoalStatus, GoalWait, GoalWaitResume, GoalWaitSubject, PauseReason,
     PendingDelivery, PendingQuestion, PendingQuestionSet, PendingQuestionStatus, PushMode,
-    QuestionAnswer, QueuedItem, RuntimeState, SessionState, TaskMeta, ThreadParams,
-    TimelineEntry, ToolDecisionItem, VerdictSource, WindowBounds, WorktreeMeta, CLIENT_MESSAGE_ID_EXTRA_KEY,
+    QuestionAnswer, QueuedItem, RuntimeState, SessionState, TaskMeta, ThreadParams, TimelineEntry,
+    ToolDecisionItem, VerdictSource, WindowBounds, WorktreeMeta, CLIENT_MESSAGE_ID_EXTRA_KEY,
     DELIVERY_COMMAND_TYPE, DELIVERY_EXTRA_KEY,
 };
 
@@ -284,6 +284,7 @@ pub(crate) struct ReviewReadinessContinuation {
     pub turn_nonce: String,
     pub receipt: crate::tool_jobs::JobReceipt,
     pub command: ActiveCommandContext,
+    pub(super) goal_wake: Option<super::queue::GoalWakePin>,
     pub trajectory_version: u64,
     pub thread_fingerprint: serde_json::Value,
     pub cancelled: Arc<AtomicBool>,
@@ -308,6 +309,8 @@ pub struct ChatSession {
     pub(crate) native_commands_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Commands the queue processor has taken off the queue and not finished handling.
     pub(crate) commands_taken: usize,
+    // A selected goal wake yields to a queued command until it enters preparation.
+    pub(super) goal_wake_awaiting_preparation: bool,
     /// Who started the current turn, latched when it started; `None` until a turn starts.
     pub(crate) turn_origin: Option<refact_chat_history::history_gates::TurnOrigin>,
     pub(crate) goal_wake_turn: bool,
@@ -329,6 +332,9 @@ pub struct ChatSession {
     pub(crate) board_restored_pending_tools: bool,
     pub(crate) task_goal_messages: Option<Vec<ChatMessage>>,
     pub(crate) task_goal_partial_write: Option<Arc<crate::tasks::goal::TaskGoalPartialWrite>>,
+    pub(super) project_goal_custody: Option<refact_work_core::store::goals::GoalWorkCustody>,
+    pub(crate) project_goal_run: Option<crate::coordination::launch_intents::GoalRunOwner>,
+    pub(crate) project_goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     pub goal: Option<GoalSnapshot>,
     pub goal_active: bool,
     pub goal_status: Option<GoalStatus>,
@@ -396,6 +402,8 @@ pub struct ChatSession {
     pub last_tool_progress_at: Option<Instant>,
     pub trajectory_dirty: bool,
     pub trajectory_version: u64,
+    pub(crate) verifier_trajectory_revision: u64,
+    pub(crate) task_goal_verifier_revision: Option<u64>,
     pub trajectory_committed_version: u64,
     pub trajectory_save_in_flight: bool,
     pub(crate) trajectory_save_task: Option<tokio::task::JoinHandle<()>>,
@@ -442,6 +450,7 @@ pub struct ChatSession {
     pub turn_depth: usize,
     /// Coalesced non-interrupting generation request from landed deliveries.
     pub delivery_wake_sources: HashSet<&'static str>,
+    pub(super) landed_goal_wake: Option<refact_core::chat_types::GoalWakeOrigin>,
     pub active_command: ActiveCommandContext,
     pub skills_available_count: usize,
     pub skills_included: Vec<String>,
@@ -456,6 +465,9 @@ pub struct ChatSession {
     /// every `ChatEvent::Snapshot` carries the current agent set instead of an empty list.
     pub background_agents: HashMap<String, BackgroundAgentSummary>,
     pub goal_stopped_by_abort: bool,
+    /// Identity of the current or most recent run: stamped when the outermost turn starts and
+    /// never inherited by a replacement, so a stop addressed to one run cannot stop the next.
+    pub run_serial: u64,
     pub goal_ledger: Vec<GoalLedgerEntry>,
     /// Memoized reduction of `goal_ledger` into the sub-goal DAG. The ledger
     /// stays the only source of truth; this is discarded whenever it changes.

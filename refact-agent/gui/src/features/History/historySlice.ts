@@ -64,6 +64,7 @@ export type ChatHistoryItem = Omit<ChatThread, "new_chat_suggested"> & {
   total_cache_read_tokens?: number;
   total_cache_creation_tokens?: number;
   total_cost_usd?: number;
+  alias?: string;
 };
 
 export function isTaskChatLike(
@@ -329,6 +330,7 @@ function trajectoryMetaToHistoryItem(meta: TrajectoryMeta): ChatHistoryItem {
     total_cache_creation_tokens: meta.total_cache_creation_tokens,
     total_cost_usd: meta.total_cost_usd,
     worktree: meta.worktree,
+    alias: meta.alias,
   };
 }
 
@@ -370,6 +372,7 @@ export const historySlice = createSlice({
         chat.task_role = chat.task_role ?? existing.task_role;
         chat.agent_id = chat.agent_id ?? existing.agent_id;
         chat.card_id = chat.card_id ?? existing.card_id;
+        chat.alias = chat.alias ?? existing.alias;
       }
       state.chats[chat.id] = chat;
     },
@@ -428,6 +431,7 @@ export const historySlice = createSlice({
           existing.total_cache_creation_tokens =
             meta.total_cache_creation_tokens;
           existing.total_cost_usd = meta.total_cost_usd;
+          existing.alias = meta.alias ?? existing.alias;
         }
       }
     },
@@ -490,6 +494,7 @@ export const historySlice = createSlice({
           existing.total_cache_creation_tokens =
             meta.total_cache_creation_tokens;
           existing.total_cost_usd = meta.total_cost_usd;
+          existing.alias = meta.alias ?? existing.alias;
         }
       }
       if (pagination) {

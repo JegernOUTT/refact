@@ -1,4 +1,5 @@
 pub mod filesystem;
+pub mod goals;
 pub mod records;
 pub mod schema;
 
@@ -109,6 +110,7 @@ pub enum StoreError {
         presented: i64,
         held: i64,
     },
+    GoalRunIntent(&'static str),
     Settings(SettingsError),
 }
 
@@ -189,6 +191,7 @@ impl fmt::Display for StoreError {
                 "lease `{lease_key}` moved to generation {held}; a write stamped with \
                  generation {presented} is fenced out and was rejected"
             ),
+            StoreError::GoalRunIntent(reason) => f.write_str(reason),
             StoreError::Settings(err) => write!(f, "{err}"),
         }
     }
@@ -271,10 +274,23 @@ impl ProjectAccess {
     }
 }
 
+fn require_goal_run_lease(run: &RunKey, authority: Option<&LeaseAuthority>) -> Result<(), StoreError> {
+    if run.runtime() == RuntimeKind::Goal
+        && (run.attempt == 0
+            || i64::try_from(run.attempt).is_err()
+            || !authority.is_some_and(|lease| lease.lease_key == run.lease_key()))
+    {
+        return Err(StoreError::GoalRunIntent("goal intent requires a positive attempt and its exact run lease"));
+    }
+    Ok(())
+}
+
 enum CasOutcome {
     Updated(Box<RunIntentRecord>),
     Missing,
     Conflict(i64),
+    GoalOutOfOrder,
+    GoalRunNotCurrent,
 }
 
 impl CasOutcome {
@@ -627,6 +643,7 @@ impl CoordinationStore {
         record: &RunIntentRecord,
     ) -> Result<(), StoreError> {
         let scope = self.scope_for(access, &record.project)?;
+        require_goal_run_lease(&record.run, None)?;
         let record = record.clone();
         self.conn
             .call(move |conn| {
@@ -716,6 +733,7 @@ impl CoordinationStore {
         updated_at_ms: i64,
     ) -> Result<RunIntentRecord, StoreError> {
         let scope = self.scope(access)?;
+        require_goal_run_lease(run, None)?;
         let runtime = run.work.runtime.as_str();
         let work_id = run.work.id.clone();
         let attempt = run.attempt as i64;
@@ -762,6 +780,7 @@ impl CoordinationStore {
         updated_at_ms: i64,
     ) -> Result<RunIntentRecord, StoreError> {
         let scope = self.scope(access)?;
+        require_goal_run_lease(run, Some(authority))?;
         let runtime = run.work.runtime.as_str();
         let work_id = run.work.id.clone();
         let attempt = run.attempt as i64;
@@ -816,6 +835,7 @@ impl CoordinationStore {
         updated_at_ms: i64,
     ) -> Result<RunIntentRecord, StoreError> {
         let scope = self.scope(access)?;
+        require_goal_run_lease(run, Some(authority))?;
         let project = access.project().clone();
         let run_key = run.clone();
         let runtime = run.work.runtime.as_str();
@@ -830,7 +850,7 @@ impl CoordinationStore {
                 let tx =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let outcome = match lease_refusal(&tx, &scope, &authority, now_at_ms)? {
-                    Some(refusal) => Err(refusal),
+                    Some(refusal) => Err(lease_refused(refusal, lease_key, presented, now_at_ms)),
                     None => {
                         let held: Option<(i64, String, i64)> = tx
                             .query_row(
@@ -858,6 +878,15 @@ impl CoordinationStore {
                                 ))
                             }
                             None => {
+                                if runtime == RuntimeKind::Goal.as_str()
+                                    && tx.query_row(
+                                        "SELECT EXISTS(SELECT 1 FROM goal_work WHERE project = ?1 AND goal_id = ?2 AND last_attempt >= ?3)",
+                                        params![scope, work_id, attempt],
+                                        |row| row.get::<_, bool>(0),
+                                    )?
+                                {
+                                    return Ok(Err(StoreError::GoalRunIntent("a previously claimed goal intent cannot be recreated")));
+                                }
                                 tx.execute(
                                     "INSERT INTO run_intents (project, runtime, work_id, \
                                      attempt, generation, state, updated_at_ms) \
@@ -895,7 +924,7 @@ impl CoordinationStore {
             .map_err(|err| from_tokio(&self.path, err))?;
         match outcome {
             Ok((_, record)) => Ok(record),
-            Err(refusal) => Err(lease_refused(refusal, lease_key, presented, now_at_ms)),
+            Err(error) => Err(error),
         }
     }
 
@@ -2294,12 +2323,19 @@ impl CoordinationStore {
             .map_err(|err| from_tokio(&self.path, err))
     }
 
+    /// Enforce count limits on prunable records. Unsettled goal attempts remain
+    /// outside the run-intent limit until their effects have been reconciled.
     pub async fn prune(&self, access: &ProjectAccess) -> Result<PruneReport, StoreError> {
         let scope = self.scope(access)?;
         let settings = self.settings.clone();
         self.conn
             .call(move |conn| {
                 let settled = format!("AND state IN ({})", sql_terminal_delivery_states());
+                let prunable_runs = format!(
+                    "AND (runtime <> '{}' OR state = '{}')",
+                    RuntimeKind::Goal.as_str(),
+                    IntentState::Terminal.as_str(),
+                );
                 let specs: [(&str, &[&str], &str, i64, &str); 10] = [
                     (
                         "engine_instances",
@@ -2313,7 +2349,7 @@ impl CoordinationStore {
                         &["runtime", "work_id", "attempt"],
                         "updated_at_ms",
                         settings.store_max_run_intents as i64,
-                        "",
+                        prunable_runs.as_str(),
                     ),
                     (
                         "queued_work",
@@ -2659,19 +2695,41 @@ fn cas_run_intent(
     next_state: IntentState,
     updated_at_ms: i64,
 ) -> Result<CasOutcome, tokio_rusqlite::Error> {
-    let current: Option<i64> = tx
+    let current: Option<(i64, String)> = tx
         .query_row(
-            "SELECT generation FROM run_intents WHERE project = ?1 AND runtime = ?2 \
+            "SELECT generation, state FROM run_intents WHERE project = ?1 AND runtime = ?2 \
              AND work_id = ?3 AND attempt = ?4",
             params![scope, runtime, work_id, attempt],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(generation) = current else {
+    let Some((generation, state)) = current else {
         return Ok(CasOutcome::Missing);
     };
     if generation != expected_generation {
         return Ok(CasOutcome::Conflict(generation));
+    }
+    if runtime == RuntimeKind::Goal.as_str() {
+        let from = IntentState::parse(&state)
+            .ok_or_else(|| decode("unknown goal run intent state".to_owned()))?;
+        use IntentState::*;
+        if !matches!((from, next_state),
+            (Persisted, Dispatched) | (Dispatched, Acknowledged)
+                | (Persisted | Dispatched | Acknowledged, Terminal))
+        {
+            return Ok(CasOutcome::GoalOutOfOrder);
+        }
+        // Historical attempts can still settle, but only the claimed attempt can start.
+        if next_state != Terminal
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goal_work WHERE project = ?1 AND goal_id = ?2
+                     AND last_attempt = ?3 AND attempt_custody_revision = custody_revision)",
+                params![scope, work_id, attempt],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(CasOutcome::GoalRunNotCurrent);
+        }
     }
     let next_generation = generation + 1;
     tx.execute(
@@ -2709,6 +2767,12 @@ fn cas_result(
             kind: "run intent",
             id: run_label,
         }),
+        CasOutcome::GoalOutOfOrder => Err(StoreError::GoalRunIntent(
+            "goal intent cannot repeat, skip or reverse a launch boundary",
+        )),
+        CasOutcome::GoalRunNotCurrent => Err(StoreError::GoalRunIntent(
+            "claim the current goal attempt before dispatch",
+        )),
         CasOutcome::Conflict(found) => Err(StoreError::GenerationConflict {
             expected: expected_generation,
             found,
