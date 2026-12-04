@@ -280,6 +280,20 @@ async def test_restart_replaces_failed_attempt(tmp_path, mode, stop):
         restart = json.loads(await s.tool("restart_agent", card_id="T-1", mode=mode))
         replacement, new_checkout = await s.worker(restart["agent_chat_id"])
         assert replacement.id != original.id
+
+        async def replacement_started():
+            card = s.card("T-1")
+            assert (
+                card["column"] == "doing" and card["agent_chat_id"] == replacement.id
+            ), card
+            snapshot = await replacement.snapshot()
+            return snapshot["runtime"]["state"] == "idle" and any(
+                msg["role"] == "assistant"
+                and msg["content"] == "Ownership test turn finished."
+                for msg in snapshot["messages"]
+            )
+
+        await until("replacement initial turn settled", replacement_started)
         rejected, _ = await original.command(
             "user_message", expected=403, content="Do not reopen the replaced attempt"
         )

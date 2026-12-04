@@ -215,12 +215,14 @@ impl RestartRecovery {
                 for parent in path.ancestors().skip(1).take(3) {
                     let meta = tokio::fs::symlink_metadata(parent)
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| format!("Previous trajectory unavailable; inspect the retained checkout: {error}"))?;
                     if !meta.is_dir() || meta.file_type().is_symlink() {
                         return Err("Previous trajectory directory is not canonical".into());
                     }
                 }
-                storage::require_regular_task_file(&path).await?;
+                storage::require_regular_task_file(&path)
+                    .await
+                    .map_err(|error| format!("Previous trajectory unavailable; inspect the retained checkout: {error}"))?;
                 let body = crate::coordination::board_bootstrap::read_bounded(
                     &path,
                     source.root(),
@@ -490,13 +492,23 @@ impl RestartRecovery {
             .map_err(|_| {
                 "Previous operation did not stop; checkout and ownership retained".to_string()
             })??;
+        if let Some(attempt) = &self.attempt {
+            attempt.end();
+        }
+        crate::tasks::admission::Attempt::verify_restart_admission(
+            app,
+            chat,
+            None,
+            &crate::tasks::admission::board_scope(source.project(), planner),
+        )?;
         if let Some(expected) = &self.session {
             let final_recovery =
                 Self::capture(app, source, task_id, planner, original, true).await?;
-            if !final_recovery
-                .session
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(expected, current))
+            if final_recovery.attempt.is_some()
+                || !final_recovery
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(expected, current))
             {
                 return Err("Previous session replaced during stop; checkout retained".into());
             }
@@ -508,9 +520,6 @@ impl RestartRecovery {
                 .ok_or("Previous session unavailable")?;
             let session = session.lock().await;
             self.stopped_state = Some(Self::session_state(&session)?);
-        }
-        if let Some(attempt) = &self.attempt {
-            attempt.end();
         }
         Ok(())
     }
@@ -2142,6 +2151,10 @@ mod tests {
     }
 
     async fn restart_response(ccx: Arc<AMutex<AtCommandsContext>>) -> Value {
+        restart_response_with_force(ccx, false).await
+    }
+
+    async fn restart_response_with_force(ccx: Arc<AMutex<AtCommandsContext>>, force: bool) -> Value {
         let (_, result) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             ToolTaskRestartAgent::new().tool_execute(
@@ -2150,6 +2163,7 @@ mod tests {
                 &HashMap::from([
                     ("card_id".into(), json!("T-1")),
                     ("mode".into(), json!("resume")),
+                    ("force".into(), json!(force)),
                 ]),
             ),
         )
@@ -2464,9 +2478,19 @@ mod tests {
 
     #[tokio::test]
     async fn restart_tool_queues_at_capacity_then_admits_without_losing_retained_edits() {
+        exercise_retained_restart(false).await;
+    }
+
+    #[tokio::test]
+    async fn force_restart_of_parked_worker_retires_its_old_ticket_and_preserves_checkout() {
+        exercise_retained_restart(true).await;
+    }
+
+    async fn exercise_retained_restart(force_parked: bool) {
         use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade, await_started};
         use crate::app_state::AppState;
         let (gcx, _temp, source) = setup_repo_task().await;
+        let old_chat = if force_parked { "old-parked-chat" } else { "old-chat" };
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),
@@ -2494,7 +2518,7 @@ mod tests {
             "task-1",
             "old-agent",
             "T-1",
-            "old-chat",
+            old_chat,
         )
         .await
         .unwrap();
@@ -2506,7 +2530,7 @@ mod tests {
             old.branch_name(),
         );
         failed.agent_worktree_name = Some(old.worktree_name());
-        failed.agent_chat_id = Some("old-chat".into());
+        failed.agent_chat_id = Some(old_chat.into());
         failed.column = "doing".into();
         failed.completed_at = None;
         failed.final_report = None;
@@ -2535,9 +2559,9 @@ mod tests {
             generations: Default::default(),
         });
         app.chat.facade = recorder.clone();
-        let mut previous = crate::chat::types::ChatSession::new("old-chat".into());
+        let mut previous = crate::chat::types::ChatSession::new(old_chat.into());
         previous.thread = build_agent_thread_params(
-            "old-chat",
+            old_chat,
             "Previous",
             "test/model",
             "task-1",
@@ -2578,10 +2602,10 @@ mod tests {
             .sessions
             .write()
             .await
-            .insert("old-chat".into(), previous.clone());
-        assert!(app.agent_executions.get("old-chat").is_none());
+            .insert(old_chat.into(), previous.clone());
+        assert!(app.agent_executions.get(old_chat).is_none());
         assert!(
-            crate::tasks::admission::Attempt::capture_for_app(&app, "old-chat")
+            crate::tasks::admission::Attempt::capture_for_app(&app, old_chat)
                 .unwrap()
                 .is_none()
         );
@@ -2671,7 +2695,7 @@ mod tests {
             .goal_set_status(refact_chat_api::GoalStatus::Active);
         let pending = refact_work_core::PendingApproval {
             id: "old-consent".into(),
-            child_work_id: "board:old-chat".into(),
+            child_work_id: format!("board:{old_chat}"),
             parent_chat_id: "planner".into(),
             run_generation: 777,
             tool_call_id: "dangerous-old-call".into(),
@@ -2723,7 +2747,30 @@ mod tests {
         assert_eq!(app.work_scheduler.snapshot().outstanding, 1);
         assert!(facade.created.lock().unwrap().is_empty());
         assert!(!before.is_empty());
-        let response = restart_response(ccx.clone()).await;
+        let (response, holder) = if force_parked {
+            holder.release();
+            crate::tasks::admission::reserve(&app, old_chat, &project, "planner", 0)
+                .await
+                .unwrap();
+            crate::tasks::admission::wait_for_permit(old_chat).await.unwrap();
+            app.agent_executions.get(old_chat).unwrap().park_now().unwrap();
+            assert_eq!(app.work_scheduler.snapshot().parked, 1);
+            let unforced = ToolTaskRestartAgent::new()
+                .tool_execute(ccx.clone(), &"unforced-parked".into(), &HashMap::from([
+                    ("card_id".into(), json!("T-1")), ("mode".into(), json!("resume")),
+                ]))
+                .await;
+            assert!(unforced.err().unwrap().contains("live owned work"));
+            assert_eq!(app.work_scheduler.snapshot().parked, 1);
+            let holder = app.work_scheduler.reserve(refact_work_core::AdmissionRequest::new(
+                refact_work_core::WorkKey::background_agent("holder").run(2),
+                crate::tasks::admission::board_scope(&project, "planner"),
+            )).unwrap().acquire().await.unwrap();
+            let response = restart_response_with_force(ccx.clone(), true).await;
+            (response, holder)
+        } else {
+            (restart_response(ccx.clone()).await, holder)
+        };
         assert_eq!(response["execution_state"], "queued");
         assert!(response["worktree"].is_null());
         assert!(facade.created.lock().unwrap().is_empty());
@@ -2733,30 +2780,42 @@ mod tests {
         );
         let queued = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         assert!(queued.get_card("T-1").unwrap().started_at.is_none());
-        let cancelled_chat = response["agent_chat_id"].as_str().unwrap().to_string();
-        let cancelled_attempt = crate::tasks::admission::current_attempt(&cancelled_chat).unwrap();
-        cancelled_attempt
-            .cancel_setup_and_wait(std::time::Duration::from_secs(5))
-            .await
-            .unwrap();
-        cancelled_attempt.end();
-        let restored = storage::load_board(gcx.clone(), "task-1").await.unwrap();
-        assert_eq!(
-            restored.get_card("T-1").unwrap().agent_chat_id,
-            original.agent_chat_id
-        );
-        assert_eq!(
-            restored.get_card("T-1").unwrap().agent_worktree,
-            original.agent_worktree
-        );
-        assert_eq!(app.work_scheduler.snapshot().outstanding, 1);
-        assert!(facade.created.lock().unwrap().is_empty());
-        let response = restart_response(ccx.clone()).await;
-        assert_ne!(response["agent_chat_id"], cancelled_chat);
-        cancelled_attempt.end();
-        assert_eq!(app.work_scheduler.snapshot().outstanding, 2);
+        let response = if force_parked {
+            response
+        } else {
+            let cancelled_chat = response["agent_chat_id"].as_str().unwrap().to_string();
+            let cancelled_attempt = crate::tasks::admission::current_attempt(&cancelled_chat).unwrap();
+            cancelled_attempt
+                .cancel_setup_and_wait(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            cancelled_attempt.end();
+            let restored = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            assert_eq!(
+                restored.get_card("T-1").unwrap().agent_chat_id,
+                original.agent_chat_id
+            );
+            assert_eq!(
+                restored.get_card("T-1").unwrap().agent_worktree,
+                original.agent_worktree
+            );
+            assert_eq!(app.work_scheduler.snapshot().outstanding, 1);
+            assert!(facade.created.lock().unwrap().is_empty());
+            let response = restart_response(ccx.clone()).await;
+            assert_ne!(response["agent_chat_id"], cancelled_chat);
+            cancelled_attempt.end();
+            assert_eq!(app.work_scheduler.snapshot().outstanding, 2);
+            response
+        };
         holder.release();
         await_started(&facade, 1).await;
+        if force_parked {
+            assert!(crate::tasks::admission::Attempt::capture_for_app(&app, old_chat)
+                .unwrap()
+                .is_none());
+            assert!(app.agent_executions.get(old_chat).is_none());
+            assert_eq!(app.work_scheduler.snapshot().parked, 0);
+        }
         assert_eq!(*facade.confirmation_flags.lock().unwrap(), vec![true]);
         let chat = response["agent_chat_id"].as_str().unwrap();
         assert_eq!(
@@ -2935,6 +2994,58 @@ mod tests {
         assert_eq!(card.agent_worktree, original.agent_worktree);
         assert_eq!(card.column, "failed");
         assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
+    }
+
+    #[tokio::test]
+    async fn interrupted_resume_without_a_replacement_trajectory_preserves_checkout() {
+        use crate::tools::tool_spawn_ab::tests::setup_repo_task;
+        let (gcx, _temp, root) = setup_repo_task().await;
+        let source = AcceptedAgentSource::capture(gcx.clone(), &root, None).await.unwrap();
+        let task = "task-1";
+        let meta = storage::load_task_meta(gcx.clone(), task).await.unwrap();
+        let old = prepare_agent_worktree(
+            gcx.clone(), &source, &meta, task, "old-worker", "T-1", "old-chat",
+        ).await.unwrap();
+        let checkout = old.worktree_path();
+        std::fs::write(checkout.join("retained.txt"), "keep dirty edits").unwrap();
+        let mut original = failed_card("T-1", Some(checkout.to_string_lossy().into_owned()), old.branch_name());
+        original.assignee = Some("old-worker".into());
+        original.agent_chat_id = Some("old-chat".into());
+        original.agent_worktree_name = Some(old.worktree_name());
+        storage::update_board_atomic(gcx.clone(), task, |board| {
+            board.owner_chat_id = Some("planner".into());
+            *board.get_card_mut("T-1").unwrap() = original.clone();
+            Ok(())
+        }).await.unwrap();
+        let queued = crate::file_activity::TOOL_ACTOR.scope("planner".into(), claim_restart(
+            gcx.clone(), task, &original, "replacement-worker", "replacement-chat", "resume", None, None,
+        )).await.unwrap();
+        let task_dir = storage::find_task_dir(gcx.clone(), task).await.unwrap();
+        let trajectory_dir = task_dir.join("trajectories/agents/replacement-worker");
+        tokio::fs::create_dir_all(&trajectory_dir).await.unwrap();
+        let board_path = task_dir.join("board.yaml");
+        let claimed_bytes = tokio::fs::read(&board_path).await.unwrap();
+        let service = WorktreeService::new_async(gcx.cache_dir.clone(), root).await.unwrap();
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        assert!(app.chat.sessions.read().await.get("replacement-chat").is_none());
+
+        let mut expected = service.get_worktree(&old.worktree_name()).await.unwrap().meta;
+        for expected_chat in ["old-chat", "replacement-chat"] {
+            if expected_chat == "replacement-chat" {
+                expected = service.rebind_task_agent_attempt(
+                    &expected, "old-chat", "replacement-worker", "replacement-chat",
+                ).await.unwrap();
+            }
+            let result = RestartRecovery::capture(&app, &source, task, "planner", &queued, true).await;
+            assert!(result.err().unwrap().contains("Previous trajectory unavailable"));
+            assert!(!trajectory_dir.join("replacement-chat.json").exists());
+            assert_eq!(tokio::fs::read(&board_path).await.unwrap(), claimed_bytes);
+            let current = service.get_worktree(&old.worktree_name()).await.unwrap();
+            assert_eq!(current.meta, expected);
+            assert_eq!(current.references.len(), 1);
+            assert_eq!(current.references[0].chat_id.as_deref(), Some(expected_chat));
+            assert_eq!(std::fs::read_to_string(checkout.join("retained.txt")).unwrap(), "keep dirty edits");
+        }
     }
 
     #[tokio::test]

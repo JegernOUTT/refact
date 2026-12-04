@@ -1906,6 +1906,125 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn pick_ab_winner_verifies_success_even_if_loser_cleanup_fails() {
+        let (gcx, _temp, source) = setup_repo_task().await;
+        crate::chat::verifier::tests::register_candidate(gcx.clone(), "task-1", "T-1", "model")
+            .await;
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let worker = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get("worker-chat")
+            .cloned()
+            .unwrap();
+        worker.lock().await.runtime.state = refact_runtime_api::SessionState::Completed;
+
+        let meta = storage::load_task_meta(gcx.clone(), "task-1")
+            .await
+            .unwrap();
+        let prepared = prepare_ab_worktrees(
+            gcx.clone(),
+            &meta,
+            "task-1",
+            "T-1",
+            "unused".into(),
+            "loser".into(),
+        )
+        .await
+        .unwrap();
+        cleanup_ab_variant(gcx.clone(), &variant_info(&prepared.a))
+            .await
+            .unwrap();
+        let mut loser = variant_info(&prepared.b);
+        let loser_root = prepared.b.prepared.worktree_path();
+        let loser_name = loser.worktree_name.clone().unwrap();
+        // Keep the real checkout, but make its board registration incomplete so cleanup
+        // deterministically refuses to delete it.
+        loser.worktree_name = None;
+
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let card = board.get_card("T-1").unwrap();
+        let winner = AbVariantInfo {
+            agent_id: card.assignee.clone().unwrap(),
+            chat_id: card.agent_chat_id.clone().unwrap(),
+            worktree: card.agent_worktree.clone().unwrap(),
+            worktree_name: card.agent_worktree_name.clone(),
+            branch: card.agent_branch.clone(),
+            model: Some("model".into()),
+            finish: Some(AbVariantFinish {
+                success: true,
+                final_report: "winner report".into(),
+                completed_at: Utc::now().to_rfc3339(),
+                ..Default::default()
+            }),
+        };
+        let winner_root = std::path::PathBuf::from(&winner.worktree);
+        storage::update_board_atomic(gcx.clone(), "task-1", move |board| {
+            let card = board.get_card_mut("T-1").unwrap();
+            card.column = "doing".into();
+            card.assignee = Some("ab".into());
+            // grep exits 1: real execution is observable without invoking the LLM reviewer.
+            card.instructions =
+                "## Acceptance Criteria\n- Verify: `grep missing-sentinel file.txt`".into();
+            card.ab_variants = Some(AbVariants {
+                a: winner,
+                b: loser,
+                winner: None,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let error = pick_ab_winner_with_app(&app, "task-1", "T-1", "a")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "A/B checkout registration is missing; checkout retained for reconciliation"
+        );
+
+        let mut tasks = gcx.card_verifier_tasks.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), tasks.join_next())
+            .await
+            .expect("verifier did not complete")
+            .expect("successful winner was not scheduled for verification")
+            .expect("verifier task panicked");
+        drop(tasks);
+
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let card = board.get_card("T-1").unwrap();
+        assert_eq!(
+            card.ab_variants.as_ref().unwrap().winner.as_deref(),
+            Some("a")
+        );
+        assert_eq!(card.assignee.as_deref(), Some("worker"));
+        assert_eq!(card.agent_chat_id.as_deref(), Some("worker-chat"));
+        let report = card
+            .verifier_report
+            .as_ref()
+            .expect("verifier did not record its result");
+        assert_eq!(report.command_results.len(), 1, "{report:?}");
+        let result = &report.command_results[0];
+        assert_eq!(result.command, "grep missing-sentinel file.txt");
+        assert_eq!(result.exit_code, Some(1), "{result:?}");
+        assert!(!result.passed);
+        assert!(!result.from_cache, "verification must actually execute");
+        assert!(winner_root.is_dir());
+        assert!(loser_root.is_dir());
+        let service = WorktreeService::new_async(gcx.cache_dir.clone(), source)
+            .await
+            .unwrap();
+        assert!(
+            service.get_worktree(&loser_name).await.is_ok(),
+            "loser registration must remain"
+        );
+    }
+
+    #[tokio::test]
     async fn pick_ab_winner_stale_state_noops_before_loser_cleanup() {
         let (gcx, _temp, _source) = setup_repo_task().await;
         let meta = storage::load_task_meta(gcx.clone(), "task-1")
