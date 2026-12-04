@@ -84,18 +84,17 @@ async def test_owned_planner_lifecycle(tmp_path):
         async with running_engine(binary, ws, cfg, cache, "planner-lifecycle") as (engine, http):
             task = (await http.request("POST", "/tasks", {"name": "Planner lifecycle"}))["id"]
             route = f"/tasks/{task}/planner-chats"
-            owner, reviewer = [
+            owner, successor, reviewer = [
                 (await http.request("POST", route, {"mode": "task_planner"}))["chat_id"]
-                for _ in range(2)
+                for _ in range(3)
             ]
             planner = await open_bound_chat(engine, http, owner, task, "task_planner", "planner")
+            next_planner = await open_bound_chat(engine, http, successor, task, "task_planner", "planner")
             peer = await open_bound_chat(engine, http, reviewer, task, "task_planner", "planner")
             task_dir = ws / ".refact/tasks" / task
 
             def board():
-                result = yaml.safe_load((task_dir / "board.yaml").read_text())
-                assert result["owner_chat_id"] == owner
-                return result
+                return yaml.safe_load((task_dir / "board.yaml").read_text())
 
             def card(card_id):
                 return next(c for c in board()["cards"] if c["id"] == card_id)
@@ -143,8 +142,76 @@ async def test_owned_planner_lifecycle(tmp_path):
                      action="set_review_policy", review_policy="independent_required")
             assert board()["review_policy"] == "independent_required"
 
+            async def handoff():
+                before = board()
+                assert before["owner_chat_id"] == owner
+                assert card("T-1")["column"] == "done" and card("T-2")["column"] == "planned"
+                assert card("T-1")["verifier_report"]["passed"]
+                assert before["review_attestations"]["T-1"]["reviewer_chat_id"] == reviewer
+                assert before["card_outcomes"]["T-1"]["finalized"]["finalized_by"] == owner
+                request = json.loads(await ok("request-handoff", "task_board_authority", chat=next_planner,
+                                              action="request_transfer"))
+                assert not request["changed"] and request["notice"]["outcome"] == "delivered"
+                assert (request["task_id"], request["owner_chat_id"], request["target_chat_id"]) == (task, owner, successor)
+                assert request["owner_epoch"] == before["owner_epoch"] and board() == before
+
+                args = {"action": "transfer_owner", "target_chat_id": successor,
+                        "expected_owner_epoch": request["owner_epoch"]}
+                await call(planner, provider, "deny-handoff", "task_board_authority", accept=False, **args)
+                assert board() == before
+                transfer = json.loads(await ok("approve-handoff", "task_board_authority", accept=True, **args))
+                after = board()
+                assert transfer["changed"] and transfer["task_id"] == task
+                assert after["owner_chat_id"] == transfer["owner_chat_id"] == successor
+                assert after["rev"] == transfer["rev"] == before["rev"] + 1
+                assert after["owner_epoch"] == before["owner_epoch"] + 1
+                assert after["owner_custody"][:-1] == before["owner_custody"]
+                entry = after["owner_custody"][-1]
+                assert (entry["from"], entry["to"], entry["epoch"]) == (owner, successor, after["owner_epoch"])
+                assert after["reviewer_chat_ids"] == before["reviewer_chat_ids"] == [reviewer]
+                assert after["review_policy"] == before["review_policy"]
+                assert not after.get("review_attestations")
+                assert not card("T-1").get("verifier_report")
+                assert after["card_outcomes"]["T-1"] == {
+                    **before["card_outcomes"]["T-1"], "finalized": None,
+                }
+                assert after["cards"] == [
+                    {key: value for key, value in previous.items() if key != "verifier_report"}
+                    for previous in before["cards"]
+                ]
+
+                denied = await call(planner, provider, "former-owner-update", "board_update",
+                                    card_id="T-2", title="Former owner write must not land")
+                assert denied.get("tool_failed") and "owning planner" in denied["content"]
+                assert board() == after
+                assert yaml.safe_load(await ok("discover-after-handoff", "board_discover", chat=next_planner,
+                                               task_id=task))["owner_chat_id"] == successor
+                inherited = json.loads(await ok("goal-after-handoff", "get_goal", chat=next_planner))["goal"]
+                for key in ("owner", "status", "content", "revision"):
+                    assert inherited[key] == goal[key], inherited
+                assert inherited["plan"]["content"] == goal["plan"]["content"]
+                goal_path = task_dir / "goal.json"
+                saved_goal = goal_path.read_bytes()
+                denied = await call(planner, provider, "former-owner-goal", "update_goal",
+                                    plan={"note": "Former owner plan note must not land"})
+                assert denied.get("tool_failed") and "owns the task board" in denied["content"]
+                assert goal_path.read_bytes() == saved_goal
+                next_plan = "Finish beta from the merged alpha fixture."
+                await ok("successor-updates-plan", "update_goal", chat=next_planner,
+                         plan={"note": next_plan})
+                updated = json.loads(await ok("successor-reads-plan", "get_goal", chat=next_planner,
+                                              include_history=True))["goal"]
+                assert updated["revision"] > inherited["revision"]
+                assert updated["status"] == "paused"
+                assert updated["plan"]["history"][-1]["content"] == next_plan
+                assert "Disposable notes" in await ok("read-doc-after-handoff", "doc_get", chat=next_planner,
+                                                       slug="fixture")
+
             for card_id, name in (("T-1", "alpha"), ("T-2", "beta")):
-                launch = json.loads(await ok(f"spawn-{name}", "spawn_agent", card_id=card_id, base_branch=branch))
+                controller = planner if card_id == "T-1" else next_planner
+                assert board()["owner_chat_id"] == controller.id
+                launch = json.loads(await ok(f"spawn-{name}", "spawn_agent", chat=controller,
+                                             card_id=card_id, base_branch=branch, base_commit=git("rev-parse", branch)))
                 agent_id = launch["agent_chat_id"]
 
                 async def admitted():
@@ -157,8 +224,12 @@ async def test_owned_planner_lifecycle(tmp_path):
                 snapshot = await agent.snapshot()
                 thread = snapshot["thread"]
                 assert thread["task_meta"]["card_id"] == card_id
+                assert thread["task_meta"]["planner_chat_id"] == controller.id
+                assert thread["parent_id"] == thread["root_chat_id"] == controller.id
                 checkout = Path(thread["worktree"]["root"])
                 assert checkout.is_relative_to(tmp_path) and checkout != ws
+                if card_id == "T-2":
+                    assert (checkout / "alpha.txt").read_text() == "fixture alpha\n"
                 await agent.command("set_params_versioned", expected=200, patch={"code_mode_enabled": False})
                 await ok(f"write-{name}", "create_textdoc", chat=agent,
                          path=str(checkout / f"{name}.txt"), content=f"fixture {name}\n")
@@ -173,18 +244,24 @@ async def test_owned_planner_lifecycle(tmp_path):
                 report = await until(f"{card_id} automatic verification", verifier_report)
                 assert report["passed"], report
                 assert any(r["exit_code"] == 0 and r["passed"] for r in report["command_results"]), report
-                refused = json.loads(await ok(f"no-attestation-{name}", "finalize_card", card_id=card_id))
+                refused = json.loads(await ok(f"no-attestation-{name}", "finalize_card", chat=controller,
+                                               card_id=card_id))
                 assert not refused["finalized"] and any(
                     block["kind"] == "review_denied" for block in refused["decision"]["blocks"]
                 )
                 attested = json.loads(await ok(f"attest-{name}", "task_board_authority", chat=peer,
                                                action="attest", card_id=card_id))
                 assert attested["reviewer_chat_id"] == reviewer
-                assert json.loads(await ok(f"finalize-{name}", "finalize_card", card_id=card_id))["finalized"]
-                merged = await ok(f"merge-{name}", "merge_agent", card_id=card_id, strategy="squash")
+                assert json.loads(await ok(f"finalize-{name}", "finalize_card", chat=controller,
+                                            card_id=card_id))["finalized"]
+                assert board()["card_outcomes"][card_id]["finalized"]["finalized_by"] == controller.id
+                merged = await ok(f"merge-{name}", "merge_agent", chat=controller, card_id=card_id, strategy="squash")
                 assert "worktree_deleted=true" in merged
                 assert not checkout.exists()
                 assert git("show", f"{branch}:{name}.txt") == f"fixture {name}"
                 assert git("rev-parse", "main") == head
+                if card_id == "T-1":
+                    await handoff()
+            assert git("show", f"{branch}:alpha.txt") == "fixture alpha"
     finally:
         await provider.stop()
