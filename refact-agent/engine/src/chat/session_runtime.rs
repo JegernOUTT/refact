@@ -1027,12 +1027,27 @@ pub(crate) async fn create_fresh_session_with_params(
     .map(|opened| opened.session)
 }
 
+pub(crate) async fn create_fresh_worker_session(
+    app: AppState,
+    request: refact_runtime_api::CreateSessionRequest,
+) -> Result<(), SessionOpenError> {
+    let sessions = app.chat.sessions.clone();
+    let chat_id = request.chat_id.clone();
+    if request.thread.id != chat_id {
+        return Err(SessionOpenError::failed(&chat_id, "new session thread identity does not match"));
+    }
+    Box::pin(open_session_owned(app, &sessions, &chat_id, SessionOpen::Worker(request)))
+        .await
+        .map(|_| ())
+}
+
 enum SessionOpen<'a> {
     Ordinary,
     Draft(super::draft_settings::DraftAdmission),
     ClientOpen(Option<super::versioned_settings::OrdinaryPatch>),
     Pinned(&'a super::trajectories::TrajectoryDiskPin),
     FreshWithParams(&'a serde_json::Value),
+    Worker(refact_runtime_api::CreateSessionRequest),
 }
 
 fn fresh_session_id_taken(chat_id: &str) -> SessionOpenError {
@@ -1301,20 +1316,23 @@ async fn get_or_create_session_under_transition(
     }
     let gcx = app.gcx.clone();
     let client_open = matches!(request, SessionOpen::ClientOpen(_));
-    let (expected, fresh_params, seed, draft) = match request {
-        SessionOpen::Ordinary => (None, None, None, None),
-        SessionOpen::ClientOpen(seed) => (None, None, seed, None),
-        SessionOpen::Pinned(pin) => (Some(pin), None, None, None),
-        SessionOpen::FreshWithParams(params) => (None, Some(params), None, None),
-        SessionOpen::Draft(draft) => (None, None, None, Some(draft)),
+    let (expected, fresh_params, seed, draft, worker) = match request {
+        SessionOpen::Ordinary => (None, None, None, None, None),
+        SessionOpen::ClientOpen(seed) => (None, None, seed, None, None),
+        SessionOpen::Pinned(pin) => (Some(pin), None, None, None, None),
+        SessionOpen::FreshWithParams(params) => (None, Some(params), None, None, None),
+        SessionOpen::Draft(draft) => (None, None, None, Some(draft), None),
+        SessionOpen::Worker(worker) => (None, None, None, None, Some(worker)),
     };
+    let worker_open = worker.is_some();
+    let fresh_only = fresh_params.is_some() || worker_open;
     let maybe_existing = {
         let sessions_read = sessions.read().await;
         sessions_read.get(chat_id).cloned()
     };
 
     if let Some(session_arc) = maybe_existing {
-        if fresh_params.is_some() {
+        if fresh_only {
             return Err(fresh_session_id_taken(chat_id));
         }
         let is_closed = {
@@ -1353,7 +1371,7 @@ async fn get_or_create_session_under_transition(
         chat_id,
     ))
     .await;
-    if (fresh_params.is_some() || draft.is_some())
+    if (fresh_only || draft.is_some())
         && (loaded.is_some()
             || Box::pin(super::trajectories::find_trajectory_or_buddy_path(
                 gcx.clone(),
@@ -1580,6 +1598,30 @@ async fn get_or_create_session_under_transition(
             super::queue::apply_setparams_patch(&mut session.thread, params);
         }
     }
+    if let Some(worker) = worker {
+        session.thread = worker.thread;
+        let path = super::trajectories::snapshot_target_path(
+            gcx.clone(),
+            chat_id,
+            session.thread.task_meta.as_ref(),
+            session.thread.buddy_meta.is_some(),
+            session.thread.root_chat_id.as_deref(),
+            session.thread.link_type.as_deref(),
+        )
+        .await
+        .map_err(|error| SessionOpenError::failed(chat_id, error))?;
+        if tokio::fs::try_exists(&path)
+            .await
+            .map_err(|error| SessionOpenError::failed(chat_id, error))?
+        {
+            return Err(fresh_session_id_taken(chat_id));
+        }
+        session.persistence_binding = Some((path, None));
+        for message in worker.messages {
+            session.add_message(message);
+        }
+        session.increment_version();
+    }
 
     if let Some(meta) = session
         .thread
@@ -1717,7 +1759,7 @@ async fn get_or_create_session_under_transition(
                 e.insert(arc.clone());
                 (arc, true, Some(restoring))
             }
-            std::collections::hash_map::Entry::Occupied(_) if fresh_params.is_some() => {
+            std::collections::hash_map::Entry::Occupied(_) if fresh_only => {
                 return Err(fresh_session_id_taken(chat_id));
             }
             std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), false, None),
@@ -1731,7 +1773,7 @@ async fn get_or_create_session_under_transition(
             insert.await
         })
         .await?
-    } else if fresh_for_client || draft_open {
+    } else if fresh_for_client || draft_open || worker_open {
         super::trajectory_archive::with_trajectory_mutation_lock(async {
             // Staging can await model discovery. Do not publish a seeded candidate if a
             // trajectory was committed while it was still private; a retry can restore it.
@@ -1741,6 +1783,8 @@ async fn get_or_create_session_under_transition(
             {
                 return Err(if draft_open {
                     SessionOpenError::DraftStale
+                } else if worker_open {
+                    fresh_session_id_taken(chat_id)
                 } else {
                     SessionOpenError::Busy
                 });

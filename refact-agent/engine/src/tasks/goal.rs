@@ -42,6 +42,15 @@ fn control_message(message: &ChatMessage) -> bool {
                 .is_some_and(|kind| matches!(kind, "goal_delta" | "plan_delta" | "goal_pursuit")))
 }
 
+async fn migration_directory_exists(path: &std::path::Path) -> Result<bool, String> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err("Task goal migration conflict: unsafe source directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 async fn read_record(path: &std::path::Path) -> Result<Option<TaskGoalRecord>, String> {
     match tokio::fs::read(path).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -92,11 +101,14 @@ async fn resolve_task_goal_locked(
     if let Some(record) = read_record(&path).await? {
         return Ok(Some(record));
     }
-    let planner_dir = dir.join("trajectories/planner");
-    let mut entries = match tokio::fs::read_dir(&planner_dir).await {
-        Ok(entries) => Some(entries),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
+    let trajectories = dir.join("trajectories");
+    let planner_dir = trajectories.join("planner");
+    let mut entries = if migration_directory_exists(&trajectories).await?
+        && migration_directory_exists(&planner_dir).await?
+    {
+        Some(tokio::fs::read_dir(&planner_dir).await.map_err(|e| e.to_string())?)
+    } else {
+        None
     };
     let mut candidates = Vec::new();
     while let Some(entry) = match entries.as_mut() {
@@ -108,7 +120,9 @@ async fn resolve_task_goal_locked(
         {
             continue;
         }
-        let bytes = tokio::fs::read(entry.path())
+        let path = entry.path();
+        super::storage::require_regular_task_file(&path).await?;
+        let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| e.to_string())?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -148,10 +162,17 @@ async fn resolve_task_goal_locked(
         {
             continue;
         }
-        let id = value
-            .get("chat_id")
-            .and_then(|id| id.as_str())
-            .unwrap_or("")
+        let id = path
+            .file_stem()
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|id| crate::chat::trajectories::validate_trajectory_id(id).is_ok())
+            .filter(|id| super::custody::is_saved_planner_identity(&value, task_id, id, false))
+            .ok_or_else(|| {
+                format!(
+                    "Task goal migration conflict: invalid planner identity in {}",
+                    entry.file_name().to_string_lossy()
+                )
+            })?
             .to_string();
         candidates.push((id, value, messages));
     }
@@ -194,16 +215,20 @@ async fn resolve_task_goal_locked(
                 .is_some()
     }) {
         let mut plan_documents = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(dir.join("documents")).await {
+        let documents = dir.join("documents");
+        if migration_directory_exists(&documents).await? {
+            let mut entries = tokio::fs::read_dir(documents).await.map_err(|e| e.to_string())?;
             while let Some(entry) = entries
                 .next_entry()
                 .await
                 .map_err(|error| error.to_string())?
             {
-                if entry.path().extension().is_none_or(|ext| ext != "md") {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "md") {
                     continue;
                 }
-                let text = tokio::fs::read_to_string(entry.path())
+                super::storage::require_regular_task_file(&path).await?;
+                let text = tokio::fs::read_to_string(path)
                     .await
                     .map_err(|error| error.to_string())?;
                 if !text.starts_with("---") {
@@ -3538,6 +3563,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_goal_migration_accepts_a_pending_first_goal_from_the_owner() {
+        let (_temp, app, task_id, owner) = task_fixture().await;
+        let (mut session, controls) = replayed_session(&owner);
+        session.messages.clear();
+        session.thread.mode = "task_planner".into();
+        session.thread.task_meta = Some(TaskMeta {
+            task_id: task_id.clone(),
+            role: "planner".into(),
+            planner_chat_id: Some(owner.clone()),
+            ..Default::default()
+        });
+        session.pending_deliveries.push_back(crate::chat::types::PendingDelivery::new(
+            controls.clone(),
+            crate::chat::types::PushMode::Append,
+            "tool.set_goal",
+            false,
+        ));
+        let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
+        assert!(snapshot.messages.is_empty());
+        assert_eq!(snapshot.pending_deliveries.len(), 1);
+        crate::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot)
+            .await
+            .unwrap();
+
+        let dir = super::super::storage::find_task_dir(app.gcx.clone(), &task_id)
+            .await
+            .unwrap();
+        assert!(!dir.join("goal.json").exists());
+        let migrated = resolve_task_goal(app.gcx.clone(), &task_id)
+            .await
+            .unwrap()
+            .expect("recover the accepted pending goal from the trajectory");
+        assert_eq!(migrated.revision, 1);
+        assert_eq!(migrated.messages.len(), 1);
+        let record = commit_task_goal(app.gcx.clone(), &task_id, &owner, 0, controls, vec![])
+            .await
+            .unwrap();
+        assert_eq!(record.revision, 1);
+        assert_eq!(record.snapshot(&task_id).unwrap().status, GoalStatus::Paused);
+        let persisted = read_record(&dir.join("goal.json")).await.unwrap().unwrap();
+        assert_eq!(persisted.revision, 1);
+        assert_eq!(persisted.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn task_goal_migration_refuses_unlinked_or_alternate_planner_histories() {
+        let (_temp, app, task_id, owner) = task_fixture().await;
+        let dir = super::super::storage::find_task_dir(app.gcx.clone(), &task_id)
+            .await
+            .unwrap();
+        let planner_dir = dir.join("trajectories/planner");
+        tokio::fs::create_dir_all(&planner_dir).await.unwrap();
+        let (_, controls) = replayed_session(&owner);
+        let alternate = format!("planner-{task_id}-3");
+        for (file_id, stored_id, stored_task, role, expected) in [
+            (&owner, &alternate, &task_id, "planner", "invalid planner identity"),
+            (&owner, &owner, &alternate, "planner", "invalid planner identity"),
+            (&owner, &owner, &task_id, "agent", "invalid planner identity"),
+            (&alternate, &alternate, &task_id, "planner", "alternate planner control histories"),
+        ] {
+            let path = planner_dir.join(format!("{file_id}.json"));
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "id": stored_id,
+                "mode": "task_planner",
+                "task_meta": {"task_id": stored_task, "role": role, "planner_chat_id": stored_id},
+                "messages": controls,
+            }))
+            .unwrap();
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let error = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!dir.join("goal.json").exists());
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+            tokio::fs::remove_file(path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn task_goal_migration_refuses_an_aliased_plan_document() {
+        let (temp, app, task_id, owner) = task_fixture().await;
+        let dir = super::super::storage::find_task_dir(app.gcx.clone(), &task_id)
+            .await
+            .unwrap();
+        let planner_dir = dir.join("trajectories/planner");
+        tokio::fs::create_dir_all(&planner_dir).await.unwrap();
+        tokio::fs::write(
+            planner_dir.join(format!("{owner}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "id": owner,
+                "mode": "task_planner",
+                "task_meta": {"task_id": task_id, "role": "planner", "planner_chat_id": owner},
+                "messages": [],
+                "authoritative_plan_document": "linked-plan",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let documents = dir.join("documents");
+        tokio::fs::create_dir_all(&documents).await.unwrap();
+        let foreign = temp.path().join("foreign-plan.md");
+        let body = "---\nkind: plan\n---\nPlan in a different source";
+        tokio::fs::write(&foreign, body).await.unwrap();
+        let linked = documents.join("linked-plan.md");
+        tokio::fs::hard_link(&foreign, &linked).await.unwrap();
+
+        let error = resolve_task_goal(app.gcx.clone(), &task_id).await.unwrap_err();
+        assert!(error.contains("unsafe hardlink alias"), "{error}");
+        assert!(!dir.join("goal.json").exists());
+        assert_eq!(tokio::fs::read_to_string(&foreign).await.unwrap(), body);
+
+        tokio::fs::remove_file(&linked).await.unwrap();
+        tokio::fs::write(&linked, body).await.unwrap();
+        assert_eq!(resolve_task_goal(app.gcx, &task_id).await.unwrap().unwrap().revision, 1);
+    }
+
+    #[tokio::test]
     async fn replay_recovery_keeps_nonowner_readable_and_refuses_foreign_duplicate() {
         let (temp, app, task_id, owner) = task_fixture().await;
         let binding = super::super::storage::TaskDirectoryBinding::capture(
@@ -3552,15 +3694,26 @@ mod tests {
             .unwrap();
         let planner_dir = dir.join("trajectories/planner");
         tokio::fs::create_dir_all(&planner_dir).await.unwrap();
-        let (_, legacy_controls) = replayed_session(&owner);
-        let legacy = serde_json::to_vec(&serde_json::json!({
-            "chat_id": owner,
-            "messages": legacy_controls,
-            "goal_ledger": []
-        }))
+        let (mut saved, legacy_controls) = replayed_session(&owner);
+        saved.thread.mode = "task_planner".into();
+        saved.thread.task_meta = Some(TaskMeta {
+            task_id: task_id.clone(),
+            role: "planner".into(),
+            planner_chat_id: Some(owner.clone()),
+            ..Default::default()
+        });
+        crate::chat::trajectories::save_trajectory_as_checked(
+            app.gcx.clone(),
+            &saved.thread,
+            &legacy_controls,
+        )
+        .await
         .unwrap();
         let legacy_path = planner_dir.join(format!("{owner}.json"));
-        tokio::fs::write(&legacy_path, &legacy).await.unwrap();
+        let legacy = tokio::fs::read(&legacy_path).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        assert_eq!(payload["id"], owner);
+        assert!(payload.get("chat_id").is_none());
         let meta_bytes = tokio::fs::read(dir.join("meta.yaml")).await.unwrap();
         let board_before = tokio::fs::read(dir.join("board.yaml")).await.unwrap();
         let foreign = temp.path().join("foreign-source");

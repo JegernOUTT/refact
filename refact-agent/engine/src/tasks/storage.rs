@@ -2189,7 +2189,7 @@ pub(crate) async fn commit_recovered_owner(
     if current.owner_chat_id != board.owner_chat_id || current.owner_epoch != board.owner_epoch {
         return Err("Task planner owner changed during recovery".into());
     }
-    let mut recovered = current;
+    let mut recovered = current.clone();
     recovered.remove_reviewer(target);
     recovered
         .try_transfer_owner(target, 0)
@@ -2199,6 +2199,7 @@ pub(crate) async fn commit_recovered_owner(
         .checked_add(1)
         .ok_or("Board revision exhausted")?;
     validate_board(&recovered, &board_coordination_at(guard.dir()).await?)?;
+    let provenance = board_rows::write_provenance(&recovered, Some((&current, &provenance)));
     write_board_locked(&gcx, &guard, guard.dir(), &recovered, &provenance).await?;
     drop(guard);
     emit_task_event(
@@ -2709,13 +2710,14 @@ pub(super) async fn link_ownerless_planner(
         return Err("Saved planner changed before custody repair; retry".into());
     }
     require_regular_task_file(&planner_dir.join(&entry.file_name)).await?;
-    let mut board = existing;
+    let mut board = existing.clone();
     board
         .try_transfer_owner(planner, 0)
         .map_err(|e| e.to_string())?;
     board.rev = board.rev.checked_add(1).ok_or("Board revision exhausted")?;
     validate_board(&board, &board_coordination_at(&dir).await?)?;
     validate_opener()?;
+    let provenance = board_rows::write_provenance(&board, Some((&existing, &provenance)));
     write_board_locked(&gcx, &guard, &dir, &board, &provenance).await?;
     drop(guard);
     emit_task_event(
@@ -3770,13 +3772,13 @@ pub(crate) async fn create_task_chat(
         Uuid::new_v4().to_string()
     };
     let (dir, guard) = locked_task_dir(gcx.clone(), task_id).await.map_err(Board)?;
-    let (mut board, provenance) = read_board_with_provenance(&gcx, &dir)
+    let (existing, provenance) = read_board_with_provenance(&gcx, &dir)
         .await
         .map_err(Board)?;
     let bootstrap = planner
-        && board.owner_chat_id.is_none()
-        && board.owner_epoch == 0
-        && board.owner_custody.is_empty()
+        && existing.owner_chat_id.is_none()
+        && existing.owner_epoch == 0
+        && existing.owner_custody.is_empty()
         && !super::custody::has_saved_planner_history(&dir.join("trajectories/planner"), task_id)
             .await
             .map_err(Board)?;
@@ -3786,11 +3788,12 @@ pub(crate) async fn create_task_chat(
         planner_chat_id: if planner {
             Some(chat_id.clone())
         } else {
-            super::custody::current_planner_chat_id(&board)
+            super::custody::current_planner_chat_id(&existing)
         },
         ..Default::default()
     };
-    if bootstrap {
+    let bootstrap = if bootstrap {
+        let mut board = existing.clone();
         board
             .try_transfer_owner(&chat_id, 0)
             .map_err(|e| Board(e.to_string()))?;
@@ -3800,8 +3803,12 @@ pub(crate) async fn create_task_chat(
             .ok_or_else(|| Board("Board revision exhausted".into()))?;
         validate_board(&board, &board_coordination_at(&dir).await.map_err(Board)?)
             .map_err(Board)?;
-    }
-    let creation = if bootstrap {
+        let provenance = board_rows::write_provenance(&board, Some((&existing, &provenance)));
+        Some((board, provenance))
+    } else {
+        None
+    };
+    let creation = if bootstrap.is_some() {
         Some(PLANNER_BOOTSTRAP_CREATION)
     } else {
         planner.then_some(NON_OWNING_PLANNER_CREATION)
@@ -3809,12 +3816,12 @@ pub(crate) async fn create_task_chat(
     save_initial_task_chat(gcx.clone(), &chat_id, mode, meta.clone(), creation)
         .await
         .map_err(Trajectory)?;
-    if planner && !bootstrap {
+    if planner && bootstrap.is_none() {
         super::custody::record_recovery_target(&dir, &chat_id)
             .await
             .map_err(Trajectory)?;
     }
-    if bootstrap {
+    if let Some((board, provenance)) = bootstrap {
         #[cfg(test)]
         if let Ok(saved) = BEFORE_PLANNER_BOOTSTRAP_PUBLISH.try_with(Clone::clone) {
             saved.notify_one();
@@ -4839,6 +4846,21 @@ mod tests {
             .await
             .unwrap();
         gcx
+    }
+
+    #[tokio::test]
+    async fn planner_bootstrap_preserves_discoverable_board_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_id = "bootstrap-authority";
+        let gcx = task_with_board(temp.path(), task_id).await;
+        let (owner, _) = create_task_chat(gcx.clone(), task_id, "task_planner")
+            .await
+            .unwrap();
+        let dir = find_task_dir(gcx.clone(), task_id).await.unwrap();
+        let (board, provenance) = read_board_with_provenance(&gcx, &dir).await.unwrap();
+        assert_eq!(board.owner_chat_id.as_deref(), Some(owner.as_str()));
+        assert_eq!(board.rev, 1);
+        assert!(provenance.authority_valid_for(&board, &crate::file_activity::settings()));
     }
 
     struct BoardLockSettingsGuard(crate::runtime_settings::TrajectoryRuntimeSettings);

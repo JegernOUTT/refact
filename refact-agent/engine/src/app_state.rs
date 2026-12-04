@@ -381,49 +381,10 @@ impl ChatSessionFacade for EngineChatSessionFacade {
     }
 
     async fn create_session(&self, request: CreateSessionRequest) -> Result<(), String> {
-        if request.thread.id != request.chat_id {
-            return Err("New session thread identity does not match requested chat".into());
-        }
         let app = AppState::from_gcx(self.gcx.clone()).await;
-        let session_arc = chat::get_or_create_session_with_trajectory(
-            app,
-            &self.gcx.chat_sessions,
-            &request.chat_id,
-        )
-        .await?;
-        let _transition = chat::worktree_lifecycle::try_transition_lock(&session_arc)?;
-        let sessions = self
-            .gcx
-            .chat_sessions
-            .try_read()
-            .map_err(|_| "Session registry busy; retry setup")?;
-        if !sessions
-            .get(&request.chat_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &session_arc))
-        {
-            return Err("Session changed during setup".into());
-        }
-        let mut session = session_arc
-            .try_lock()
-            .map_err(|_| "Session busy; retry setup")?;
-        chat::worktree_lifecycle::check_idle_attachment(&session)?;
-        if !session.messages.is_empty()
-            || session.thread.worktree.is_some()
-            || session.thread.task_meta.is_some()
-            || session.thread.buddy_meta.is_some()
-            || session.thread.parent_id.is_some()
-            || session.thread.root_chat_id.is_some()
-            || session.goal.is_some()
-            || !session.command_queue.is_empty()
-        {
-            return Err("Session already exists; retain its history and checkout and use authorized lifecycle recovery".into());
-        }
-        session.thread = request.thread;
-        for message in request.messages {
-            session.add_message(message);
-        }
-        session.increment_version();
-        Ok(())
+        chat::session_runtime::create_fresh_worker_session(app, request)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn push_command(
@@ -2049,6 +2010,59 @@ mod tests {
     use super::*;
     use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
     use serial_test::serial;
+
+    #[tokio::test]
+    async fn fresh_worker_session_binds_task_storage_and_rejects_id_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().into()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let task = crate::tasks::storage::create_task(gcx.clone(), "Worker admission")
+            .await
+            .unwrap();
+        let facade = EngineChatSessionFacade::new(gcx.clone());
+        let id = "worker-session-admission".to_string();
+        let request = CreateSessionRequest {
+            chat_id: id.clone(),
+            thread: crate::chat::types::ThreadParams {
+                id: id.clone(),
+                mode: "task_agent".into(),
+                task_meta: Some(crate::chat::types::TaskMeta {
+                    task_id: task.id.clone(),
+                    role: "agents".into(),
+                    agent_id: Some("assignment-1".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            messages: vec![ChatMessage::new("user".into(), "Worker assignment".into())],
+        };
+        let binding = crate::tasks::storage::TaskDirectoryBinding::capture(
+            gcx.clone(), temp.path(), &task.id,
+        )
+        .await
+        .unwrap();
+        let first = temp.path().join("other-workspace");
+        let other_task = first.join(".refact/tasks").join(&task.id);
+        tokio::fs::create_dir_all(&other_task).await.unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first, temp.path().into()];
+        binding.scope(facade.create_session(request.clone())).await.unwrap();
+        let owner = gcx.chat_sessions.committed_session(&id).unwrap();
+        let version = owner.lock().await.trajectory_version;
+        trajectories::publish_transition_source(&app, &owner, version).await.unwrap();
+        let saved = trajectories::load_trajectory_for_chat(gcx.clone(), &id).await.unwrap();
+        assert!(saved.source_path.starts_with(temp.path().join(".refact/tasks").join(&task.id)));
+        assert!(!other_task.join("trajectories").exists());
+        assert_eq!(saved.thread.task_meta, request.thread.task_meta);
+        assert_eq!(saved.messages.len(), 1);
+        assert!(facade.create_session(request).await.is_err());
+        assert!(Arc::ptr_eq(&owner, &gcx.chat_sessions.committed_session(&id).unwrap()));
+        assert_eq!(owner.lock().await.trajectory_version, version);
+    }
 
     #[tokio::test]
     #[serial(runtime_settings)]

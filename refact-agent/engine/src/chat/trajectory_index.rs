@@ -1763,9 +1763,6 @@ impl TrajectoryIndexCoordinator {
             .index
             .as_ref()
             .ok_or_else(|| "Work index unavailable".to_string())?;
-        if index.entries.len() > max_rows {
-            return Err("Work history exceeds configured projection limits".into());
-        }
         let size = match guard.work_validation {
             Some((cap, size)) if cap == max_bytes => size,
             _ => {
@@ -1788,10 +1785,22 @@ impl TrajectoryIndexCoordinator {
             }
         };
         size.ok_or_else(|| "Work history exceeds configured projection limits".to_string())?;
-        guard
+        let index = guard
             .index
             .clone()
-            .ok_or_else(|| "Work index unavailable".to_string())
+            .ok_or_else(|| "Work index unavailable".to_string())?;
+        drop(guard);
+        if index.entries.len() > max_rows
+            && index
+                .entries
+                .iter()
+                .filter(|entry| entry.displayable_chat)
+                .nth(max_rows)
+                .is_some()
+        {
+            return Err("Work history exceeds configured projection limits".into());
+        }
+        Ok(index)
     }
 
     pub(super) async fn prepare_required_upsert(
@@ -5554,6 +5563,33 @@ mod tests {
         );
         state.publish_flushed_index(Arc::new(spelling));
         assert_eq!(state.work_serialized_size, None);
+    }
+
+    #[tokio::test]
+    async fn work_snapshot_row_limit_counts_displayable_history_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        write_trajectory(dir, "chat-1", "Visible", "agent").await;
+        write_trajectory(dir, "task-agent", "Hidden", "task_agent").await;
+        let coordinator = TrajectoryIndexCoordinator::new();
+        let snapshot = coordinator
+            .work_snapshot_with_limits(dir, 1, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(
+            snapshot.entries.iter().filter(|entry| entry.displayable_chat).count(),
+            1
+        );
+        let exact_size = serde_json::to_vec(snapshot.as_ref()).unwrap().len();
+        assert!(coordinator
+            .work_snapshot_with_limits(dir, 1, exact_size - 1)
+            .await
+            .is_err());
+        assert!(coordinator
+            .work_snapshot_with_limits(dir, 0, exact_size)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
