@@ -952,6 +952,8 @@ tokio::task_local! {
     pub(super) static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
     static KNOWLEDGE_LOOKUP_RESULT: std::cell::RefCell<Option<futures::future::BoxFuture<'static, Option<ChatMessage>>>>;
+    /// Notified once the spawned work-context lookup has finished.
+    static WORK_LOOKUP_DONE: Arc<tokio::sync::Notify>;
 }
 
 pub(crate) async fn refresh_code_mode_status(
@@ -1066,7 +1068,7 @@ impl WorkContextInput {
 }
 
 impl WorkContextLookup {
-    fn insert(self, session: &mut ChatSession, version: u64) {
+    fn insert(self, app: &AppState, session: &mut ChatSession, version: u64) {
         if session.closed
             || self.input.version != version
             || session.thread.model != self.input.model
@@ -1074,6 +1076,14 @@ impl WorkContextLookup {
             || crate::coordination::scope::session_source_root(session) != self.input.source_root
             || session.work_capsule_state != self.input.original_state
         {
+            return;
+        }
+        // A capsule goes only to the destination it was cleared for; the send path never
+        // clears it again, so another destination drops it.
+        if self.message.as_ref().is_some_and(|capsule| {
+            crate::coordination::capsule::cleared_destination(capsule)
+                != Some(instant_enrichment::dispatch_destination(app, session))
+        }) {
             return;
         }
         session.work_capsule_state = self.next_state;
@@ -1181,16 +1191,19 @@ async fn prepare_automatic_enrichment(
             if !is_agentic_mode_id(&session.thread.mode) {
                 return None;
             }
-            let ticket =
-                InstantEnrichmentTicket::capture(app, &session)?.with_goal_wake(goal_wake.cloned());
             let knowledge = (!suppressed).then(|| capture_knowledge_input(&session)).flatten();
             let work = (settings.enabled && settings.auto_inject_enabled)
                 .then(|| WorkContextInput::capture(&mut session)).flatten();
-            if knowledge.is_some() || work.is_some() {
-                session.live_diagnostics.phase("automatic_enrichment", Instant::now());
-                if let Some(id) = turn_id {
-                    session.advance_turn_progress(id, TurnProgressStage::AutomaticEnrichment);
-                }
+            if knowledge.is_none() && work.is_none() {
+                return None;
+            }
+            let ticket =
+                InstantEnrichmentTicket::capture(app, &session)?.with_goal_wake(goal_wake.cloned());
+            session
+                .live_diagnostics
+                .phase("automatic_enrichment", Instant::now());
+            if let Some(id) = turn_id {
+                session.advance_turn_progress(id, TurnProgressStage::AutomaticEnrichment);
             }
             Some((ticket, session.chat_id.clone(), knowledge, work))
         })();
@@ -1201,18 +1214,19 @@ async fn prepare_automatic_enrichment(
     let (ticket, chat_id, knowledge, work) = inputs?;
 
     let expires = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
+    let lookups = &app.gcx.enrichment_cache.lookups;
     let knowledge = knowledge.and_then(|(turn, input)| {
         #[cfg(test)]
         let _ = KNOWLEDGE_LOOKUP_STARTED.try_with(|started| started.fetch_add(1, Ordering::Relaxed));
         #[cfg(test)]
         if let Some(result) = KNOWLEDGE_LOOKUP_RESULT.try_with(|result| result.borrow_mut().take()).ok().flatten() {
-            return instant_enrichment::spawn_lookup(expires, async move {
+            return instant_enrichment::spawn_lookup(lookups, expires, async move {
                 result.await.map(|message| (turn, message))
             });
         }
         let app = app.clone();
         let chat_id = chat_id.clone();
-        instant_enrichment::spawn_lookup(expires, async move {
+        instant_enrichment::spawn_lookup(lookups, expires, async move {
             let span = perf_diagnostics::span(PerfComponent::PreambleKnowledge, None, None);
             let message = instant_enrichment::with_fresh_privacy(
                 &app,
@@ -1225,11 +1239,17 @@ async fn prepare_automatic_enrichment(
     });
     let work = work.and_then(|input| {
         let app = app.clone();
-        instant_enrichment::spawn_lookup(expires, async move {
+        #[cfg(test)]
+        let done = WORK_LOOKUP_DONE.try_with(Clone::clone).ok();
+        instant_enrichment::spawn_lookup(lookups, expires, async move {
             let span = perf_diagnostics::span(PerfComponent::PreambleWorkContext, None, None);
             let result =
                 instant_enrichment::with_fresh_privacy(&app, input.lookup(&app, &chat_id)).await;
             span.finish(PerfOutcome::Success, None, None, None, None);
+            #[cfg(test)]
+            if let Some(done) = done {
+                done.notify_one();
+            }
             result
         })
     });
@@ -1249,7 +1269,7 @@ impl AutomaticEnrichment {
         session: &mut ChatSession,
     ) {
         let Self { ticket, expires, knowledge, work } = self;
-        if tokio::time::Instant::now() >= expires || !ticket.is_current(app, session) {
+        if !ticket.is_current(app, session) || tokio::time::Instant::now() >= expires {
             return;
         }
 
@@ -1273,7 +1293,7 @@ impl AutomaticEnrichment {
         match instant_enrichment::at_boundary(work, can_append) {
             AtBoundary::Finished(Some(work)) => {
                 let span = perf_diagnostics::span(PerfComponent::WorkContextPublish, None, None);
-                work.insert(session, version);
+                work.insert(app, session, version);
                 span.finish(PerfOutcome::Success, None, None, None, None);
             }
             AtBoundary::Finished(None) => {}
@@ -1330,7 +1350,7 @@ pub async fn prepare_project_work_context(app: &AppState, session_arc: &Arc<AMut
     if let Some(result) = input.lookup(app, &chat_id).await {
         let mut session = session_arc.lock().await;
         let version = session.trajectory_version;
-        result.insert(&mut session, version);
+        result.insert(app, &mut session, version);
     }
 }
 
@@ -3145,12 +3165,13 @@ impl TurnDepthGuard {
         let mut session = self.session_arc.lock().await;
         session.turn_depth = session.turn_depth.saturating_sub(1);
         session.state_changed.notify_waiters();
+        // Passive results are checked while the ending turn still holds its pinned settings.
+        let enrichment_appended = session.drain_instant_enrichment(&self.app);
         if session.turn_depth == 0 {
             session.project_goal_execution = None;
             session.live_diagnostics.clear_accepted();
             session.end_turn_settings();
         }
-        let enrichment_appended = session.drain_instant_enrichment(&self.app);
         session.queue_notify.notify_one();
         self.released = true;
         let chat_id = session.chat_id.clone();
@@ -5396,6 +5417,7 @@ mod tests {
             plan: Default::default(),
             run: None,
             completing: Default::default(),
+            settings_notice_owner: None,
         };
         let introspection =
             (lookup("chat.tools").unwrap().handler)(&context, &json!({"names_only":true}))
@@ -8507,6 +8529,436 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         }).await.expect("the blocked lookup eventually publishes a passive summary");
+    }
+
+    async fn publish_unrelated_caps(app: &AppState) {
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        let unrelated = crate::caps::ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: "test/unrelated".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        caps.chat_models
+            .insert("test/unrelated".into(), Arc::new(unrelated));
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_enrichment_survives_unrelated_caps_publication() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let enrichment = prepare_with_knowledge_result(&app, &session, async {
+            Some(automatic_enrichment_card())
+        })
+        .await
+        .expect("the prompt is eligible for knowledge");
+        publish_unrelated_caps(&app).await;
+        assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+        assert!(session
+            .lock()
+            .await
+            .has_enrichment_identity("test-enrichment-card"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_enrichment_notice_survives_unrelated_caps_publication() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let (finish, pending) = tokio::sync::oneshot::channel();
+        let enrichment =
+            prepare_with_knowledge_result(&app, &session, async move { pending.await.ok() })
+                .await
+                .expect("the prompt is eligible for knowledge");
+        session.lock().await.turn_depth = 1;
+        tokio::select! {
+            biased;
+            drained = drain_generation_deliveries(&app, &session, None, Some(enrichment)) => {
+                assert!(drained);
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                panic!("generation waited for a blocked lookup");
+            }
+        }
+        assert_eq!(session.lock().await.messages.last().unwrap().role, "user");
+        publish_unrelated_caps(&app).await;
+        finish.send(automatic_enrichment_card()).unwrap();
+        let summary = InstantEnrichmentResult::Knowledge.ui_summary();
+        let notices = |live: &ChatSession| {
+            live.messages
+                .iter()
+                .filter(|m| m.content.content_text_only() == summary)
+                .count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                {
+                    let mut live = session.lock().await;
+                    live.turn_depth = 0;
+                    live.drain_instant_enrichment(&app);
+                    if notices(&live) > 0 {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an unrelated caps publication dropped the late notice");
+        let mut live = session.lock().await;
+        live.drain_instant_enrichment(&app);
+        assert_eq!(notices(&live), 1);
+    }
+
+    /// Holds the workspace-roots mutex and a privacy reader with a writer queued behind it,
+    /// so any blocking read of either waits until both are released after `hold`.
+    fn hold_committed_locks(
+        app: &AppState,
+        hold: std::time::Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let policy = app.gcx.privacy_policy_load.clone();
+        let roots = app.gcx.documents_state.workspace_folders.clone();
+        let (held, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _roots = roots.lock().unwrap();
+            let reader = policy.read().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| drop(policy.write().unwrap()));
+                // Where readers may overtake a queued writer, stop waiting for it to queue.
+                let queued_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while policy.try_read().is_ok() && std::time::Instant::now() < queued_by {
+                    std::thread::yield_now();
+                }
+                held.send(()).unwrap();
+                std::thread::sleep(hold);
+                drop(reader);
+            });
+        });
+        held_rx.recv().unwrap();
+        holder
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn held_workspace_and_policy_locks_do_not_stall_the_turn_boundary() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let hold = std::time::Duration::from_secs(2);
+        let holder = hold_committed_locks(&app, hold);
+        let started = std::time::Instant::now();
+        let enrichment = KNOWLEDGE_LOOKUP_RESULT
+            .scope(
+                std::cell::RefCell::new(Some(Box::pin(async {
+                    Some(automatic_enrichment_card())
+                }))),
+                prepare_automatic_enrichment(&app, &session, None, false, None),
+            )
+            .await;
+        let sent = drain_generation_deliveries(&app, &session, None, enrichment).await;
+        let elapsed = started.elapsed();
+        tokio::task::spawn_blocking(move || holder.join().unwrap())
+            .await
+            .unwrap();
+        assert!(sent);
+        assert!(
+            elapsed < hold / 2,
+            "the turn boundary waited {elapsed:?} for held locks"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn held_client_state_hub_lock_does_not_stall_the_turn_boundary() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let hold = std::time::Duration::from_secs(2);
+        let hub = app.gcx.client_state.clone();
+        let (held, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _state = hub.hold_state_for_test();
+            held.send(()).unwrap();
+            std::thread::sleep(hold);
+        });
+        held_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        let enrichment = KNOWLEDGE_LOOKUP_RESULT
+            .scope(
+                std::cell::RefCell::new(Some(Box::pin(async {
+                    Some(automatic_enrichment_card())
+                }))),
+                prepare_automatic_enrichment(&app, &session, None, false, None),
+            )
+            .await;
+        // The ready card's lookup finishes before the boundary looks at it: on several workers
+        // nothing else orders the two.
+        let knowledge = enrichment
+            .as_ref()
+            .and_then(|enrichment| enrichment.knowledge.as_ref())
+            .expect("the prompt is eligible for knowledge");
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while !knowledge.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the ready knowledge lookup never finished");
+        let sent = drain_generation_deliveries(&app, &session, None, enrichment).await;
+        let elapsed = started.elapsed();
+        tokio::task::spawn_blocking(move || holder.join().unwrap())
+            .await
+            .unwrap();
+        assert!(sent);
+        assert!(
+            elapsed < hold / 2,
+            "the turn boundary waited {elapsed:?} for the client-state hub lock"
+        );
+        assert!(session
+            .lock()
+            .await
+            .has_enrichment_identity("test-enrichment-card"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_result_whose_deadline_passes_during_validation_is_dropped() {
+        let (app, session) = automatic_enrichment_fixture(true).await;
+        let mut enrichment = prepare_with_knowledge_result(&app, &session, async {
+            Some(automatic_enrichment_card())
+        })
+        .await
+        .expect("the prompt is eligible for knowledge");
+        let lifetime = std::time::Duration::from_millis(100);
+        enrichment.expires = tokio::time::Instant::now() + lifetime;
+        let slow: Arc<dyn Fn() + Send + Sync> = Arc::new(move || std::thread::sleep(2 * lifetime));
+        let boundary = drain_generation_deliveries(&app, &session, None, Some(enrichment));
+        assert!(
+            instant_enrichment::VALIDATION_HOOK
+                .scope(slow, boundary)
+                .await
+        );
+        assert!(
+            !session
+                .lock()
+                .await
+                .has_enrichment_identity("test-enrichment-card"),
+            "a result past its deadline was inserted"
+        );
+    }
+
+    async fn install_destination_caps(
+        gcx: &Arc<crate::global_context::GlobalContext>,
+        default: &str,
+    ) {
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        for id in ["x/default", "y/b"] {
+            caps.chat_models.insert(
+                id.into(),
+                Arc::new(crate::caps::ChatModelRecord {
+                    base: crate::caps::BaseModelRecord {
+                        id: id.into(),
+                        n_ctx: 200_000,
+                        ..Default::default()
+                    },
+                    supports_tools: true,
+                    supports_agent: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        caps.defaults.chat_default_model = default.into();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        crate::global_context::tests::install_stamped_caps(gcx, Arc::new(caps), now).await;
+    }
+
+    /// A chat on the default model alias with a peer in its project, so its turn has a capsule.
+    async fn work_capsule_fixture(
+        model_override: Option<&str>,
+    ) -> (AppState, tempfile::TempDir, Arc<AMutex<ChatSession>>) {
+        let dir = tempfile::tempdir_in(dunce::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        install_destination_caps(&gcx, "x/default").await;
+        let app = AppState::from_gcx(gcx).await;
+        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
+        let chat_id = format!("capsule-destination-{}", Uuid::new_v4());
+        let mut caller = ChatSession::new(chat_id.clone());
+        caller.thread.model = String::new();
+        caller.thread.mode = "agent".into();
+        caller.work_project_root = Some(dir.path().into());
+        caller.active_command.model_override = model_override.map(str::to_owned);
+        caller.add_message(make_user_msg("Coordinate with the peer"));
+        let caller = Arc::new(AMutex::new(caller));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id, caller.clone());
+        let mut peer = ChatSession::new(format!("capsule-destination-peer-{}", Uuid::new_v4()));
+        peer.work_project_root = Some(dir.path().into());
+        peer.thread.title = "Permitted peer".into();
+        let peer_id = peer.chat_id.clone();
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(peer_id, Arc::new(AMutex::new(peer)));
+        (app, dir, caller)
+    }
+
+    async fn sent_capsule(session: &Arc<AMutex<ChatSession>>) -> bool {
+        session.lock().await.messages.iter().any(|message| {
+            message
+                .extra
+                .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(runtime_settings)]
+    async fn work_capsule_cleared_for_another_destination_is_not_sent() {
+        for (model_override, move_default, sent) in
+            [(None, false, true), (Some("y/b"), true, false)]
+        {
+            let (app, _dir, session) = work_capsule_fixture(model_override).await;
+            let done = Arc::new(tokio::sync::Notify::new());
+            let enrichment = WORK_LOOKUP_DONE
+                .scope(
+                    done.clone(),
+                    prepare_automatic_enrichment(&app, &session, None, true, None),
+                )
+                .await
+                .expect("the turn has work-context input");
+            // The lookup cleared its capsule while the default alias resolved to provider x.
+            done.notified().await;
+            if move_default {
+                // The default now resolves to provider y, where the override lives.
+                install_destination_caps(&app.gcx, "y/b").await;
+            }
+            assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+            assert_eq!(
+                sent_capsule(&session).await,
+                sent,
+                "override {model_override:?}: a capsule cleared for x reached another destination"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_release_shows_a_pinned_prompts_passive_result() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let mut live = ChatSession::new(Uuid::new_v4().to_string());
+        live.thread.mode = "agent".into();
+        live.thread.model = instant_settings::install_test_send_caps(&app).await;
+        live.thread.auto_enrichment_enabled = Some(false);
+        let mut pinned = live.thread.clone();
+        pinned.auto_enrichment_enabled = Some(true);
+        live.settings.get_mut().unwrap().turn_settings =
+            Some(Arc::new(instant_settings::PinnedOrdinary::capture(&pinned)));
+        live.add_message(make_user_msg("Find related workspace knowledge"));
+        let session = Arc::new(AMutex::new(live));
+        let mut turn = TurnDepthGuard::enter(app.clone(), session.clone())
+            .await
+            .expect("the chat has no runner");
+        {
+            let mut live = session.lock().await;
+            let ticket = InstantEnrichmentTicket::capture(&app, &live).unwrap();
+            live.add_message(ChatMessage::new("assistant".into(), "answered".into()));
+            let deadline = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
+            let result = InstantEnrichmentResult::Knowledge;
+            assert!(
+                !live.accept_instant_enrichment(&app, &ticket, deadline, result),
+                "a running turn keeps the result queued"
+            );
+        }
+        turn.release().await;
+        let live = session.lock().await;
+        assert_eq!(
+            live.messages.last().unwrap().content.content_text_only(),
+            InstantEnrichmentResult::Knowledge.ui_summary(),
+            "ending the turn's pin discarded its prompt's passive result"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_finishes_after_its_pinned_turn_still_shows_once() {
+        for deny in [false, true] {
+            let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+            let mut live = ChatSession::new(Uuid::new_v4().to_string());
+            live.thread.mode = "agent".into();
+            live.thread.model = instant_settings::install_test_send_caps(&app).await;
+            live.thread.auto_enrichment_enabled = Some(false);
+            let mut pinned = live.thread.clone();
+            pinned.auto_enrichment_enabled = Some(true);
+            live.settings.get_mut().unwrap().turn_settings =
+                Some(Arc::new(instant_settings::PinnedOrdinary::capture(&pinned)));
+            live.add_message(make_user_msg("Find related workspace knowledge"));
+            let session = Arc::new(AMutex::new(live));
+            let mut turn = TurnDepthGuard::enter(app.clone(), session.clone())
+                .await
+                .expect("the chat has no runner");
+            let ticket = InstantEnrichmentTicket::capture(&app, &*session.lock().await).unwrap();
+            let expires = tokio::time::Instant::now() + instant_enrichment::LOOKUP_LIFETIME;
+            let (finish, found) = tokio::sync::oneshot::channel();
+            let lookup = instant_enrichment::spawn_lookup(
+                &app.gcx.enrichment_cache.lookups,
+                expires,
+                async move { found.await.ok() },
+            )
+            .expect("a lookup slot is free");
+            let delivered = instant_enrichment::deliver_late(
+                app.clone(),
+                &session,
+                ticket,
+                lookup,
+                expires,
+                |_: &str| Some(InstantEnrichmentResult::Knowledge),
+            );
+            session
+                .lock()
+                .await
+                .add_message(ChatMessage::new("assistant".into(), "answered".into()));
+            // The turn ends and its pinned settings with it; then the lookup finishes.
+            turn.release().await;
+            if deny {
+                tokio::fs::write(
+                    app.gcx.config_dir.join("privacy.yaml"),
+                    "blocked: [unclosed\n",
+                )
+                .await
+                .unwrap();
+                crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+            }
+            finish.send("found").unwrap();
+            delivered.await.unwrap();
+            let summary = InstantEnrichmentResult::Knowledge.ui_summary();
+            let shown = session
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|message| message.content.content_text_only() == summary)
+                .count();
+            assert_eq!(shown, usize::from(!deny), "policy denied: {deny}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enrichment_is_dropped_when_the_dispatch_destination_differs() {
+        for (model_override, kept) in [("other/model", false), ("test/sibling", true)] {
+            let (app, session) = automatic_enrichment_fixture(true).await;
+            // The command's override is in place when the turn prepares its enrichment.
+            session.lock().await.active_command.model_override = Some(model_override.into());
+            let enrichment = prepare_with_knowledge_result(&app, &session, async {
+                Some(automatic_enrichment_card())
+            })
+            .await
+            .expect("the prompt is eligible for knowledge");
+            assert!(drain_generation_deliveries(&app, &session, None, Some(enrichment)).await);
+            let inserted = session
+                .lock()
+                .await
+                .has_enrichment_identity("test-enrichment-card");
+            assert_eq!(inserted, kept, "override {model_override}");
+        }
     }
 
     #[tokio::test]

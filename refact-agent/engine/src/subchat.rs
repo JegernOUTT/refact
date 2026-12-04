@@ -1969,6 +1969,12 @@ fn runner_custody_thread(
 
 #[cfg(test)]
 tokio::task_local! {
+    /// Parks a subchat as it starts preparing its request.
+    static SUBCHAT_PREPARE_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+tokio::task_local! {
     static BEFORE_RUNNER_SAVE_COMMIT: std::cell::RefCell<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>;
     static RUNNER_SAVE_BUSY_RETRY: Arc<tokio::sync::Notify>;
 }
@@ -4914,6 +4920,10 @@ async fn subchat_stream_for_thread(
             cgcx.app.clone(),
         )
     };
+    // The chat's current turn owns this subchat's settings notice. It is captured before the
+    // subchat awaits anything else, so a stop or a new prompt during preparation drops it.
+    let notice_owner =
+        crate::chat::recovery::SettingsNoticeOwner::of_chat(&context_app, &context_chat_id).await;
 
     let caps = try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
@@ -5127,6 +5137,11 @@ async fn subchat_stream_for_thread(
     // a new nonce would resubmit preflight forever instead of consuming its batch.
     let execution = app.agent_executions.get(&meta.chat_id);
     let readiness_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    #[cfg(test)]
+    if let Ok((entered, release)) = SUBCHAT_PREPARE_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
     let (prepared, _operation) = loop {
         if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
             return Err("Aborted".into());
@@ -5186,10 +5201,23 @@ async fn subchat_stream_for_thread(
     };
     let progress_tool_call_id = progress_tool_call_id.map(|s| s.to_string());
 
+    let chat_session = app.chat.sessions.read().await.get(&stats_chat_id).cloned();
+    let (session_root, session_overrides) = match &chat_session {
+        Some(session) => {
+            let session = session.lock().await;
+            (
+                crate::coordination::scope::session_source_root(&session),
+                session.thread.recovery_policy.clone(),
+            )
+        }
+        None => (None, None),
+    };
+    // The chat's trusted project first; the first workspace root only for unbound helpers.
     let policy_root = thread
         .worktree
         .as_ref()
         .map(|worktree| worktree.source_workspace_root.clone())
+        .or(session_root)
         .or_else(|| {
             gcx.documents_state
                 .workspace_folders
@@ -5198,16 +5226,21 @@ async fn subchat_stream_for_thread(
                 .first()
                 .cloned()
         });
-    let (mut policy, _) =
-        crate::runtime_settings::effective_recovery_policy(policy_root.as_deref()).await?;
-    if live_thread.is_some() {
-        if let Some(overrides) = &thread.recovery_policy {
-            policy = overrides.resolve(policy)?;
-        }
-    } else if let Some(session) = app.chat.sessions.read().await.get(&stats_chat_id).cloned() {
-        if let Some(overrides) = &session.lock().await.thread.recovery_policy {
-            policy = overrides.resolve(policy)?;
-        }
+    let ((mut policy, _), notice) =
+        crate::runtime_settings::turn_recovery_policy(policy_root.as_deref()).await?;
+    let overrides = match live_thread {
+        Some(_) => thread.recovery_policy.clone(),
+        None => session_overrides,
+    };
+    if let Some(overrides) = &overrides {
+        policy = overrides.resolve(policy)?;
+    }
+    let complete = overrides
+        .as_ref()
+        .is_some_and(crate::chat::recovery::sets_every_field);
+    if let Some(notice) = notice.filter(|_| !complete) {
+        let owner = notice_owner;
+        crate::chat::recovery::notify_settings_fallback(&app, &stats_chat_id, owner, notice).await;
     }
     background_budget::apply_recovery_policy(&mut policy, allow_provider_retries);
     let recovery_budget = Arc::new(refact_core::recovery::RecoveryBudget::new(policy));
@@ -9778,5 +9811,313 @@ use crate::chat::trajectories::save_trajectory_as;
         assert!(err.contains("Light model required by subagent 'title_generation'"));
         assert!(err.contains("model_type: light"));
         assert!(err.contains("Default model settings"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn invalid_project_recovery_file_does_not_fail_a_subchat_request() {
+        crate::runtime_settings::reset_for_test();
+        let ccx = abort_test_ccx().await;
+        ccx.lock().await.chat_id = "subchat-invalid-recovery-file".into();
+        let workspace = tempfile::tempdir().unwrap();
+        let (app, chat_id) = {
+            let context = ccx.lock().await;
+            (context.app.clone(), context.chat_id.clone())
+        };
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
+        let path = crate::runtime_settings::project_coordination_path(workspace.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "recovery_max_retries: 101\n").unwrap();
+        *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "model".into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: "model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 4096,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+        let session = Arc::new(tokio::sync::Mutex::new(
+            crate::chat::types::ChatSession::new(chat_id.clone()),
+        ));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        super::install_model_fixture(
+            &chat_id,
+            vec![super::ChoiceFinal {
+                content: "done".into(),
+                ..Default::default()
+            }],
+            None,
+        );
+        let result = super::subchat_stream(
+            ccx,
+            "model",
+            "agent",
+            vec![ChatMessage::new("user".into(), "work".into())],
+            vec![],
+            false,
+            None,
+            128,
+            None,
+            CacheControl::Off,
+            false,
+            None,
+            false,
+        )
+        .await;
+        let fixture = super::take_model_fixture(&chat_id).unwrap();
+        crate::runtime_settings::reset_for_test();
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fixture.requests.len(), 1);
+        // The chat is at rest, so the notice is shown at once instead of waiting in the queue.
+        let source = serde_json::json!("chat.recovery_settings");
+        let live = session.lock().await;
+        let notices = live
+            .messages
+            .iter()
+            .chain(live.post_tool_side_effects.iter())
+            .filter(|m| m.extra.get("event").and_then(|e| e.get("source")) == Some(&source))
+            .map(|message| message.content.content_text_only())
+            .collect::<Vec<_>>();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("recovery_max_retries") && notice.contains("global")),
+            "{notices:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn a_subchat_notice_belongs_to_the_turn_that_started_it() {
+        // `None`: the parent stays in the turn that started the subchat, which shows the notice.
+        // `Some(stop)`: the parent stops, or takes a new prompt, while the subchat prepares.
+        for moves_on in [None, Some(false), Some(true)] {
+            crate::runtime_settings::reset_for_test();
+            let ccx = abort_test_ccx().await;
+            let chat_id = format!("subchat-notice-owner-{}", uuid::Uuid::new_v4());
+            ccx.lock().await.chat_id = chat_id.clone();
+            let workspace = tempfile::tempdir().unwrap();
+            let app = ccx.lock().await.app.clone();
+            *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+                vec![workspace.path().to_path_buf()];
+            let path = crate::runtime_settings::project_coordination_path(workspace.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "recovery_max_retries: 101\n").unwrap();
+            *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+            let mut caps = CodeAssistantCaps::default();
+            caps.chat_models.insert(
+                "model".into(),
+                Arc::new(ChatModelRecord {
+                    base: BaseModelRecord {
+                        id: "model".into(),
+                        tokenizer: "fake".into(),
+                        n_ctx: 4096,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+            let mut parent = crate::chat::types::ChatSession::new(chat_id.clone());
+            parent.add_message(ChatMessage::new("user".into(), "first".into()));
+            let session = Arc::new(tokio::sync::Mutex::new(parent));
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat_id.clone(), session.clone());
+            super::install_model_fixture(
+                &chat_id,
+                vec![super::ChoiceFinal {
+                    content: "done".into(),
+                    ..Default::default()
+                }],
+                None,
+            );
+            let (entered, release) = (
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(tokio::sync::Notify::new()),
+            );
+            let subchat = tokio::spawn(super::SUBCHAT_PREPARE_GATE.scope(
+                (entered.clone(), release.clone()),
+                async move {
+                    super::subchat_stream(
+                        ccx,
+                        "model",
+                        "agent",
+                        vec![ChatMessage::new("user".into(), "work".into())],
+                        vec![],
+                        false,
+                        None,
+                        128,
+                        None,
+                        CacheControl::Off,
+                        false,
+                        None,
+                        false,
+                    )
+                    .await
+                },
+            ));
+            // The parent moves on while the subchat prepares its request.
+            entered.notified().await;
+            {
+                let mut live = session.lock().await;
+                match moves_on {
+                    Some(true) => {
+                        live.abort_stream();
+                        live.abort_flag.store(false, Ordering::SeqCst);
+                    }
+                    Some(false) => {
+                        live.add_message(ChatMessage::new("user".into(), "second".into()));
+                    }
+                    None => {}
+                }
+            }
+            release.notify_one();
+            let result = subchat.await.unwrap();
+            let _ = super::take_model_fixture(&chat_id);
+            crate::runtime_settings::reset_for_test();
+            assert!(result.is_ok(), "{result:?}");
+            let source = serde_json::json!("chat.recovery_settings");
+            let live = session.lock().await;
+            let notices = live
+                .messages
+                .iter()
+                .chain(live.post_tool_side_effects.iter())
+                .filter(|m| m.extra.get("event").and_then(|e| e.get("source")) == Some(&source))
+                .count();
+            assert_eq!(
+                notices,
+                usize::from(moves_on.is_none()),
+                "case {moves_on:?}: the notice must show in the turn that started the subchat only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn subchat_reads_recovery_settings_from_its_chat_project_not_the_first_root() {
+        crate::runtime_settings::reset_for_test();
+        let ccx = abort_test_ccx().await;
+        ccx.lock().await.chat_id = "subchat-two-project-roots".into();
+        let (first, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (app, chat_id) = {
+            let context = ccx.lock().await;
+            (context.app.clone(), context.chat_id.clone())
+        };
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![first.path().to_path_buf(), own.path().to_path_buf()];
+        let write = |root: &Path, yaml: &str| {
+            let path = crate::runtime_settings::project_coordination_path(root);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, yaml).unwrap();
+            path
+        };
+        write(first.path(), "recovery_max_retries: 101\n");
+        write(own.path(), "recovery_max_retries: 2\n");
+        *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "model".into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: "model".into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 4096,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), now).await;
+        let mut session = crate::chat::types::ChatSession::new(chat_id.clone());
+        session.work_project_root = Some(own.path().to_path_buf());
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        let done = || super::ChoiceFinal {
+            content: "done".into(),
+            ..Default::default()
+        };
+        super::install_model_fixture(&chat_id, vec![done(), done()], None);
+        let subchat = |ccx| {
+            super::subchat_stream(
+                ccx,
+                "model",
+                "agent",
+                vec![ChatMessage::new("user".into(), "work".into())],
+                vec![],
+                false,
+                None,
+                128,
+                None,
+                CacheControl::Off,
+                false,
+                None,
+                false,
+            )
+        };
+        // A chat at rest shows the notice at once; a busy one keeps it queued.
+        let notices = |session: &crate::chat::types::ChatSession| {
+            let source = serde_json::json!("chat.recovery_settings");
+            session
+                .messages
+                .iter()
+                .chain(session.post_tool_side_effects.iter())
+                .filter(|m| m.extra.get("event").and_then(|e| e.get("source")) == Some(&source))
+                .map(|message| message.content.content_text_only())
+                .collect::<Vec<_>>()
+        };
+        let valid_own = subchat(ccx.clone()).await;
+        let after_valid_own = notices(&*session.lock().await);
+        let own_path = write(own.path(), "recovery_max_retries: 102\n");
+        let invalid_own = subchat(ccx).await;
+        let after_invalid_own = notices(&*session.lock().await);
+        let fixture = super::take_model_fixture(&chat_id).unwrap();
+        crate::runtime_settings::reset_for_test();
+        assert!(
+            valid_own.is_ok() && invalid_own.is_ok(),
+            "{valid_own:?} {invalid_own:?}"
+        );
+        assert_eq!(fixture.requests.len(), 2);
+        assert!(
+            after_valid_own.is_empty(),
+            "the first root's file was read: {after_valid_own:?}"
+        );
+        let own_path = own_path.display().to_string();
+        assert!(
+            after_invalid_own
+                .iter()
+                .any(|notice| notice.contains(&own_path)),
+            "{after_invalid_own:?}"
+        );
     }
 }

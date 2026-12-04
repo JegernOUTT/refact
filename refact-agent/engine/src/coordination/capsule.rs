@@ -454,6 +454,59 @@ pub async fn prepare_work_context(
     Some(message)
 }
 
+/// Whether a model-visible message may go to `destination`: any message but a work capsule, and
+/// a capsule only when it was cleared for exactly that destination.
+pub(crate) fn sendable_to(
+    message: &ChatMessage,
+    destination: &refact_privacy::DestinationId,
+) -> bool {
+    !message.extra.contains_key(CAPSULE_MARKER_KEY)
+        || cleared_destination(message).as_ref() == Some(destination)
+}
+
+/// A capsule's clearance alone, for a copy of it kept elsewhere: a request to another
+/// destination still drops the copy, while capsule state reads it as no capsule shown.
+pub(crate) fn clearance_only(message: &ChatMessage) -> Option<serde_json::Value> {
+    let model = message
+        .extra
+        .get(CAPSULE_MARKER_KEY)?
+        .get("resolved_model")?;
+    Some(serde_json::json!({ "resolved_model": model }))
+}
+
+/// A work capsule carrying `text`, cleared for the destination of `model`.
+#[cfg(test)]
+pub(crate) fn test_capsule_cleared_for(model: &str, text: &str) -> ChatMessage {
+    let mut capsule = crate::chat::internal_roles::event(
+        crate::chat::internal_roles::EventSubkind::SystemNotice,
+        "coordination.work",
+        serde_json::json!({"scope": "project", "coverage": "partial"}),
+        text,
+    );
+    capsule.extra.insert(
+        CAPSULE_MARKER_KEY.to_string(),
+        serde_json::json!({
+            "fingerprint": "1",
+            "generated_at_ms": 1,
+            "model_id": "",
+            "policy_key": "fixture",
+            "disclosure": "fixture",
+            "resolved_model": model,
+        }),
+    );
+    capsule
+}
+
+/// The destination a capsule was cleared for: the provider of the model its lookup resolved.
+pub(crate) fn cleared_destination(message: &ChatMessage) -> Option<refact_privacy::DestinationId> {
+    let model = message
+        .extra
+        .get(CAPSULE_MARKER_KEY)?
+        .get("resolved_model")?
+        .as_str()?;
+    Some(crate::privacy::records::provider_destination(model).id)
+}
+
 pub(crate) fn still_cleared(app: &AppState, message: &ChatMessage) -> bool {
     let Some(marker) = message.extra.get(CAPSULE_MARKER_KEY) else {
         return false;

@@ -1200,9 +1200,15 @@ async fn plan_recovery(
             "reset removes this chat's retry override; give no other retry fields with it".into(),
         ));
     }
-    let (base, _) = crate::runtime_settings::effective_recovery_policy(ctx.project_root.as_deref())
-        .await
-        .map_err(EngineError::Failed)?;
+    let ((base, _), notice) =
+        crate::runtime_settings::turn_recovery_policy(ctx.project_root.as_deref())
+            .await
+            .map_err(EngineError::Failed)?;
+    if let Some(notice) = notice {
+        let owner = ctx.settings_notice_owner.clone();
+        crate::chat::recovery::notify_settings_fallback(&ctx.app, &ctx.chat_id, owner, notice)
+            .await;
+    }
     let old_effective = thread
         .recovery_policy
         .as_ref()

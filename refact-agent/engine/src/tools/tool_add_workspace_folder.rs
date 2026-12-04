@@ -84,6 +84,7 @@ impl Tool for ToolAddWorkspaceFolder {
         {
             let mut workspace_folders = gcx.documents_state.workspace_folders.lock().unwrap();
             workspace_folders.push(abs_path.clone());
+            gcx.client_state_refresh.workspace_changed(&gcx);
             tracing::info!(
                 "add_workspace_folder: added {} to workspace folders",
                 abs_path.display()
@@ -107,5 +108,60 @@ impl Tool for ToolAddWorkspaceFolder {
                 ..Default::default()
             })],
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn added_folder_publishes_the_workspace_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let folder = temp.path().join("extra");
+        std::fs::create_dir_all(&folder).unwrap();
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let ccx = Arc::new(AMutex::new(
+            AtCommandsContext::new_from_app(
+                app,
+                4096,
+                10,
+                false,
+                vec![],
+                "add-folder-test".into(),
+                None,
+                String::new(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        let before = gcx.client_state.workspace_generation();
+        let args = HashMap::from([(
+            "path".to_string(),
+            Value::String(folder.to_string_lossy().into_owned()),
+        )]);
+        ToolAddWorkspaceFolder {
+            config_path: String::new(),
+        }
+        .tool_execute(ccx, &"add-folder-call".to_string(), &args)
+        .await
+        .unwrap();
+        assert!(gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .contains(&folder.canonicalize().unwrap()));
+        assert_ne!(
+            gcx.client_state.workspace_generation(),
+            before,
+            "the root change was not published"
+        );
     }
 }

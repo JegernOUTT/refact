@@ -829,6 +829,7 @@ async fn fixture() -> (NestedDispatcher, tempfile::TempDir) {
         workspace_folders: vec![dir.path().into()],
         deny_read: Default::default(),
         filename_filter: None,
+        settings_notice_owner: None,
     });
     (dispatcher, dir)
 }

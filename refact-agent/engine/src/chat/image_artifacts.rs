@@ -85,6 +85,20 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
 
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn r11_image_artifact_write_rejects_warm_malformed_settings() {
+        use crate::tools::tool_python::tests::{fixture, warm_malformed_workspace};
+        let (dir, app, _ccx) = fixture().await;
+        let workspace = warm_malformed_workspace(dir.path(), &app).await;
+        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF2sAAAAASUVORK5CYII=").unwrap();
+        let error = save(&app, "python-test", "image/png", &png)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "project coordination settings invalid");
+        assert!(!workspace.artifacts_dir().exists());
+    }
+
     #[test]
     fn artifact_name_is_stable_and_rejects_mislabeled_images() {
         let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF2sAAAAASUVORK5CYII=").unwrap();

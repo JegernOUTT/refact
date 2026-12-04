@@ -12,7 +12,7 @@ use crate::{
     app_state::AppState,
     at_commands::at_commands::AtCommandsContext,
     call_validation::{ChatMessage, ChatContent, ContextEnum},
-    python_tool::{CallSink, NestedDispatcher, NestedDispatchConfig, workspace::PythonWorkspace},
+    python_tool::{CallSink, NestedDispatcher, NestedDispatchConfig, ProjectSettingsRead, workspace::PythonWorkspace},
     tools::tools_description::{Tool, ToolDesc},
 };
 
@@ -48,6 +48,7 @@ async fn recover_python(
     chat: &str,
     id: &str,
     root: std::path::PathBuf,
+    policy: ProjectSettingsRead<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
     if engine_shutting_down(app) || cancel.is_cancelled() {
@@ -68,7 +69,7 @@ async fn recover_python(
                 .map_err(|error| error.to_string())?
         }
     };
-    let workspace = PythonWorkspace::for_chat(app, chat).await?;
+    let workspace = PythonWorkspace::for_chat_with_policy(app, chat, policy).await?;
     let mut changes = app.python_tool.registry.workspace_changes().0.subscribe();
     let drained = tokio::time::timeout(Duration::from_secs(10), async {
         while workspace.has_active_run_output() {
@@ -87,7 +88,7 @@ async fn recover_python(
     }
     workspace.ensure_dirs().await?;
     lease.stop_worker_for_recovery().await?;
-    lease.ensure_ready_at(app, true, root).await?;
+    lease.ensure_ready_with_policy(app, true, root, policy).await?;
     lease.remember_reset_reason(Some("hard restart requested".into()));
     lease.remember_restored(false);
     Ok(())
@@ -325,6 +326,14 @@ impl Tool for ToolPython {
             app = invocation.app;
             ccx.lock().await.app = app.clone();
         }
+        // The turn this call runs in owns its settings notices, including a detached run's.
+        let invocation = INVOCATION.try_with(Clone::clone).ok();
+        let goal_execution = invocation
+            .as_ref()
+            .and_then(|value| value.goal_execution.clone());
+        let notice_owner = crate::chat::recovery::SettingsNoticeOwner::of_chat(&app, &chat)
+            .await
+            .map(|owner| owner.in_attempt(goal_execution.clone()));
         let (root, workspace_folders) = match scope.as_ref() {
             Some(scope) => {
                 scope.ensure_active_root()?;
@@ -340,14 +349,15 @@ impl Tool for ToolPython {
                 crate::files_correction::get_project_dirs(app.gcx.clone()).await,
             ),
         };
-        let settings = crate::runtime_settings::coordination_for_project(&root).await?;
+        let policy = ProjectSettingsRead::for_python_turn(notice_owner.as_ref());
+        let settings = policy.resolve(&app, &root).await?;
         if !settings.python_tool_enabled {
             return Err(
                 "Python tool is disabled for this project (python_tool_enabled=false)".into(),
             );
         }
         let Some(code) = code else {
-            recover_python(&app, &chat, id, root, &execution_cancellation).await?;
+            recover_python(&app, &chat, id, root, policy, &execution_cancellation).await?;
             let text = "Python worker restarted. Variables were cleared; artifacts were kept.";
             return Ok((
                 false,
@@ -376,19 +386,20 @@ impl Tool for ToolPython {
         if lease.recovery_waiting() {
             return Err("Python turn cancelled for workspace recovery".into());
         }
-        let workspace = PythonWorkspace::for_chat(&app, &chat).await?;
+        let workspace = PythonWorkspace::for_chat_with_policy(&app, &chat, policy).await?;
         workspace.ensure_dirs().await?;
-        let parent_artifacts = crate::python_tool::workspace::parent_artifacts_dir(&app, &chat).await;
+        let parent_artifacts = crate::python_tool::workspace::parent_artifacts_with_policy(&app, &chat, policy).await;
         let permit = app
             .python_tool
             .registry
             .run_publication_permit()
             .ok_or("Python run storage is busy; try again after current runs publish")?;
         let mut start = lease
-            .ensure_ready_at(
+            .ensure_ready_with_policy(
                 &app,
                 args.get("restart") == Some(&Value::Bool(true)),
                 root.clone(),
+                policy,
             )
             .await?;
         if args.get("restart") == Some(&Value::Bool(true)) {
@@ -422,8 +433,6 @@ impl Tool for ToolPython {
         tokio::fs::write(run_dir.join("code.py"), &code)
             .await
             .map_err(|e| e.to_string())?;
-        let invocation = INVOCATION.try_with(Clone::clone).ok();
-        let goal_execution = invocation.as_ref().and_then(|value| value.goal_execution.clone());
         let session = app.chat.sessions.read().await.get(&chat).cloned();
         let (mut thread, allowed_tools) = if let Some(session) = session {
             let session = session.lock().await;
@@ -476,7 +485,7 @@ impl Tool for ToolPython {
         });
         let write_policy = script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await;
         let read_only = script_read_only(&write_policy);
-        let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace).await;
+        let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace, policy).await;
         crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
         let filename_policy = python_filename_policy(&app.gcx)?;
         let filename_filter =
@@ -570,6 +579,7 @@ impl Tool for ToolPython {
             workspace_folders,
             deny_read: deny_read.clone(),
             filename_filter: filename_filter.clone(),
+            settings_notice_owner: notice_owner,
         }));
         let mut globals: Vec<GlobalBinding> = catalog
             .functions
@@ -1795,6 +1805,7 @@ async fn protected_paths(
     app: &AppState,
     root: &std::path::Path,
     workspace: &PythonWorkspace,
+    policy: ProjectSettingsRead<'_>,
 ) -> (PathDenyRules, PathDenyRules) {
     let gcx = &app.gcx;
     let ext = crate::ext::config_dirs::get_ext_dirs(app.clone()).await;
@@ -1841,7 +1852,7 @@ async fn protected_paths(
     }
     let mut read_allow = vec![workspace.dir().to_path_buf()];
     if let Some(parent) =
-        crate::python_tool::workspace::parent_artifacts_dir(app, &workspace.chat_id()).await
+        crate::python_tool::workspace::parent_artifacts_with_policy(app, &workspace.chat_id(), policy).await
     {
         read_allow.push(parent);
     }

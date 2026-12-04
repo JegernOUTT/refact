@@ -28,6 +28,11 @@ const CANCELLED: &str = "tokenizer prewarm cancelled";
 static TOKENIZER_PARSE_PERMITS: Semaphore = Semaphore::const_new(2);
 static TOKENIZER_BACKGROUND_PARSE: Semaphore = Semaphore::const_new(1);
 
+#[cfg(test)]
+tokio::task_local! {
+    static PARSE_HOLD: Arc<dyn Fn() + Send + Sync>;
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum TokenizerSource {
     Local(PathBuf, FileVersion, Option<[u8; 32]>),
@@ -65,9 +70,12 @@ impl FileVersion {
     }
 }
 
+/// Foreground and prewarm loads of one source single-flight separately: a foreground
+/// load never queues behind a prewarm read or parse of the same file.
 #[derive(Default)]
 struct SourceFlight {
-    lock: Arc<tokio::sync::Mutex<()>>,
+    foreground_lock: Arc<tokio::sync::Mutex<()>>,
+    prewarm_lock: Arc<tokio::sync::Mutex<()>>,
     foreground: AtomicUsize,
     changed: Notify,
 }
@@ -127,22 +135,20 @@ async fn tokenizer_blocking<F>(
 where
     F: FnOnce() -> Result<Tokenizer, String> + Send + 'static,
 {
-    let (permit, background) = if let Some(cancel) = cancel {
+    // Prewarm parses have their own slot and never take a foreground parse permit.
+    let permit = if let Some(cancel) = cancel {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CANCELLED.into()),
-            permits = async {
-                let background = TOKENIZER_BACKGROUND_PARSE.acquire().await.unwrap();
-                (TOKENIZER_PARSE_PERMITS.acquire().await.unwrap(), Some(background))
-            } => permits,
+            permit = TOKENIZER_BACKGROUND_PARSE.acquire() => permit.unwrap(),
         }
     } else {
-        (TOKENIZER_PARSE_PERMITS.acquire().await.unwrap(), None)
+        TOKENIZER_PARSE_PERMITS.acquire().await.unwrap()
     };
     let cancel = cancel.cloned();
     let worker_cancel = cancel.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _permits = (permit, background);
+        let _permit = permit;
         if worker_cancel
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
@@ -174,8 +180,14 @@ async fn open_tokenizer(
     cancel: Option<&CancellationToken>,
 ) -> Result<Tokenizer, String> {
     let path = path.to_path_buf();
+    #[cfg(test)]
+    let hold = PARSE_HOLD.try_with(|hold| hold.clone()).ok();
     tokenizer_blocking(cancel, move || {
         let _lease = lease;
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            hold();
+        }
         let inspect = |metadata: std::io::Result<std::fs::Metadata>| {
             FileVersion::read(
                 &metadata.map_err(|_| "failed to inspect tokenizer file".to_string())?,
@@ -672,10 +684,10 @@ async fn load_resolved_tokenizer(
                 biased;
                 _ = cancel.cancelled() => return Ok(None),
                 _ = flight.foreground_arrived() => return Ok(None),
-                lock = flight.lock.clone().lock_owned() => lock,
+                lock = flight.prewarm_lock.clone().lock_owned() => lock,
             }
         } else {
-            flight.lock.clone().lock_owned().await
+            flight.foreground_lock.clone().lock_owned().await
         };
         let cached = cache.lock().unwrap().parsed.get(&source).cloned();
         if let Some(cached) = cached {
@@ -718,7 +730,9 @@ async fn load_resolved_tokenizer(
             // Keep the cache bounded even when caps files are repeatedly rewritten.
             // Live/assigned sources are still held by the model aliases or callers.
             let mut cache = cache.lock().unwrap();
-            if cache.parsed.len() >= 128 {
+            // Overlapping foreground and prewarm loads share whichever published first.
+            let published = cache.parsed.get(&source).cloned();
+            if published.is_none() && cache.parsed.len() >= 128 {
                 if let Some(key) = cache
                     .parsed
                     .iter()
@@ -736,8 +750,10 @@ async fn load_resolved_tokenizer(
             {
                 return Ok(None);
             }
-            cache.parsed.insert(source.clone(), parsed.clone());
-            parsed
+            published.unwrap_or_else(|| {
+                cache.parsed.insert(source.clone(), parsed.clone());
+                parsed
+            })
         }
     };
     let alias = || {
@@ -982,6 +998,120 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(job.await.unwrap().is_ok());
         assert!(foreground.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(tokenizer_blocking)]
+    async fn prewarm_parse_leaves_both_foreground_parse_slots_free() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let prewarm = tokio::spawn(async move {
+            tokenizer_blocking(Some(&CancellationToken::new()), move || {
+                let _ = started_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(small_tokenizer())
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        // Each foreground parse succeeds only while the other one runs at the same time.
+        let arrived = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let parse = |arrived: Arc<(Mutex<usize>, std::sync::Condvar)>| {
+            tokenizer_blocking(None, move || {
+                let (count, changed) = &*arrived;
+                let mut count = count.lock().unwrap();
+                *count += 1;
+                changed.notify_all();
+                let (count, wait) = changed
+                    .wait_timeout_while(count, Duration::from_secs(2), |count| *count < 2)
+                    .unwrap();
+                drop(count);
+                if wait.timed_out() {
+                    return Err("foreground parses did not overlap".into());
+                }
+                Ok(small_tokenizer())
+            })
+        };
+        let (first, second) = futures::future::join(parse(arrived.clone()), parse(arrived)).await;
+        release_tx.send(()).unwrap();
+        assert!(prewarm.await.unwrap().is_ok());
+        assert!(
+            first.is_ok() && second.is_ok(),
+            "a prewarm parse took a foreground parse slot"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(tokenizer_blocking)]
+    async fn foreground_load_does_not_wait_for_prewarm_parse_of_the_same_source() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let dir = tempfile::tempdir().unwrap();
+        let json = small_tokenizer().to_string(false).unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, &json).unwrap();
+        let local = BaseModelRecord {
+            id: "held-local".into(),
+            tokenizer: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        // An unreachable URL whose cache file exists: both loaders read the cached file.
+        let remote = BaseModelRecord {
+            id: "held-remote".into(),
+            tokenizer: "http://127.0.0.1:9/held/tokenizer.json".into(),
+            ..Default::default()
+        };
+        let (_, cached, _) = resolve_source(&gcx, &remote, "").await.unwrap();
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, &json).unwrap();
+        let mut caps = CodeAssistantCaps::default();
+        add_prewarm_model(&mut caps, &local.id, &local.tokenizer);
+        add_prewarm_model(&mut caps, &remote.id, &remote.tokenizer);
+        let caps = Arc::new(caps);
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            caps.clone(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let generation = gcx.client_state_refresh.caps_generation();
+        for model in [local, remote] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let release_rx = Mutex::new(release_rx);
+            let hold: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            });
+            let prewarm = {
+                let (gcx, caps, model) = (gcx.clone(), caps.clone(), model.clone());
+                tokio::spawn(PARSE_HOLD.scope(hold, async move {
+                    let cancel = CancellationToken::new();
+                    load_resolved_tokenizer(&gcx, &model, "", Some((&caps, generation, &cancel)))
+                        .await
+                }))
+            };
+            tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .unwrap()
+                .expect("prewarm did not enter the blocking parse");
+            let foreground = tokio::time::timeout(
+                Duration::from_secs(2),
+                cached_tokenizer(gcx.clone(), &model),
+            )
+            .await;
+            release_tx.send(()).unwrap();
+            let warmed = prewarm.await.unwrap().unwrap();
+            let foreground = foreground
+                .unwrap_or_else(|_| panic!("{} waited for the prewarm parse", model.id))
+                .unwrap()
+                .expect("foreground tokenizer absent");
+            assert!(foreground.encode("hello", false).is_ok());
+            let warmed = warmed.expect("prewarm aliases the published tokenizer");
+            assert!(Arc::ptr_eq(&foreground, &warmed), "{}", model.id);
+        }
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
+use super::ProjectSettingsRead;
 use crate::app_state::AppState;
 use super::workspace::{
     interrupted, pause_point, NewState, PersistOutcome, Pin, PinnedState, PythonWorkspace,
@@ -759,14 +760,24 @@ impl SessionLease {
         restart: bool,
         root: PathBuf,
     ) -> Result<SessionStart, String> {
+        self.ensure_ready_with_policy(app, restart, root, ProjectSettingsRead::Strict).await
+    }
+
+    pub(crate) async fn ensure_ready_with_policy(
+        &mut self,
+        app: &AppState,
+        restart: bool,
+        root: PathBuf,
+        policy: ProjectSettingsRead<'_>,
+    ) -> Result<SessionStart, String> {
         let session = app.chat.sessions.read().await.get(&self.chat_id).cloned();
         let incarnation = match session {
             Some(session) => Some(session.lock().await.delivery_save_id),
             None => None,
         };
-        let workspace = PythonWorkspace::for_chat(app, &self.chat_id).await?;
+        let workspace = PythonWorkspace::for_chat_with_policy(app, &self.chat_id, policy).await?;
         workspace.ensure_dirs().await?;
-        let settings = crate::runtime_settings::coordination_for_project(&root).await?;
+        let settings = policy.resolve(app, &root).await?;
         self.registry
             .0
             .idle_cap

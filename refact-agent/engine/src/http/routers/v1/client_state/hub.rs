@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::response::sse::Event;
@@ -162,6 +162,9 @@ impl State {
 
 pub(crate) struct ClientStateHub {
     state: Mutex<State>,
+    /// `State::workspace_generation`, stored inside the same critical section so hot paths can
+    /// read it without the hub lock.
+    published_workspace: AtomicU64,
     changed: watch::Sender<Cursor>,
     workspace_changed: watch::Sender<u64>,
     indexing_refresh: Notify,
@@ -188,6 +191,7 @@ impl ClientStateHub {
                 replay: VecDeque::with_capacity(REPLAY_COUNT),
                 replay_bytes: 0,
             }),
+            published_workspace: AtomicU64::new(0),
             changed,
             workspace_changed: watch::channel(0).0,
             indexing_refresh: Notify::new(),
@@ -307,6 +311,17 @@ impl ClientStateHub {
 
     pub(crate) fn workspace_generation(&self) -> u64 {
         self.state.lock().workspace_generation
+    }
+
+    /// The generation the last workspace change published; never waits on the hub lock.
+    pub(crate) fn published_workspace_generation(&self) -> u64 {
+        self.published_workspace.load(Ordering::SeqCst)
+    }
+
+    /// Holds the hub's state lock, as a long publication would.
+    #[cfg(test)]
+    pub(crate) fn hold_state_for_test(&self) -> impl Sized + '_ {
+        self.state.lock()
     }
 
     pub(crate) fn indexing_origin(&self) -> Option<u64> {
@@ -433,6 +448,8 @@ impl ClientStateHub {
         let mut state = self.state.lock();
         invalidate();
         state.workspace_generation = state.workspace_generation.wrapping_add(1);
+        self.published_workspace
+            .store(state.workspace_generation, Ordering::SeqCst);
         state.cursor = Cursor {
             epoch: Uuid::new_v4(),
             seq: 0,

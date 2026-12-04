@@ -487,10 +487,15 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     // Boundary projection must precede UI filtering, enrichment, and provider conversion.
     let messages = apply_summarization_linearize(messages)?;
     let mut has_rag_results = HasRagResults::new();
+    // A work capsule reaches this request only if it was cleared for the request's resolved
+    // destination; one cleared elsewhere stays in history but is never sent.
+    let destination = crate::privacy::records::provider_destination(&model_record.base.id).id;
     let messages = messages
         .into_iter()
         .filter(|message| {
-            !is_never_model_visible(message) && message.role != COMPRESSION_REPORT_ROLE
+            !is_never_model_visible(message)
+                && message.role != COMPRESSION_REPORT_ROLE
+                && crate::coordination::capsule::sendable_to(message, &destination)
         })
         .collect();
     let execution_tools = options

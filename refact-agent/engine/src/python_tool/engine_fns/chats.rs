@@ -2165,11 +2165,15 @@ async fn artifact_root(ctx: &EngineCtx, chat: &str) -> Result<std::path::PathBuf
     if chat != ctx.chat_id {
         target_view(ctx, chat).await?;
     }
-    crate::python_tool::workspace::PythonWorkspace::existing_for_chat(&ctx.app, chat)
-        .await
-        .map_err(EngineError::Failed)?
-        .map(|workspace| workspace.artifacts_dir())
-        .ok_or_else(|| EngineError::Failed(format!("chat {chat} has no artifacts")))
+    crate::python_tool::workspace::PythonWorkspace::existing_with_policy(
+        &ctx.app,
+        chat,
+        crate::python_tool::ProjectSettingsRead::for_python_turn(ctx.settings_notice_owner.as_ref()),
+    )
+    .await
+    .map_err(EngineError::Failed)?
+    .map(|workspace| workspace.artifacts_dir())
+    .ok_or_else(|| EngineError::Failed(format!("chat {chat} has no artifacts")))
 }
 
 async fn readable_artifact(ctx: &EngineCtx, link: &str) -> Result<(String, String, std::path::PathBuf), EngineError> {

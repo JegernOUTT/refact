@@ -21,6 +21,38 @@ pub use refact_privacy::{PolicyLoad, PrivacyPolicy};
 
 const PRIVACY_TOO_OLD: Duration = Duration::from_secs(3);
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Runs after a policy change is committed and before its catalog generation advances.
+    pub(crate) static POLICY_COMMITTED: Arc<dyn Fn() + Send + Sync>;
+}
+
+/// X2 interim; slice F carries this into its committed snapshot. The committed load's state for
+/// lock-free readers: bit 0 is set while a load error stands, the higher bits count commits that
+/// changed the policy or its error. It is published inside every commit's write section, so a
+/// reader that never takes the policy lock still sees each committed denial and replacement.
+#[derive(Default)]
+pub(crate) struct PrivacyCommit(std::sync::atomic::AtomicU64);
+
+impl PrivacyCommit {
+    /// The committed state, or `None` while a committed load error stands. Never waits.
+    pub(crate) fn current(&self) -> Option<u64> {
+        let state = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        (state & 1 == 0).then_some(state)
+    }
+
+    /// Only inside the write section that replaces `current` with `next`.
+    fn publish(&self, current: &PolicyLoad, next: &PolicyLoad) {
+        if current.policy == next.policy && current.error == next.error {
+            return;
+        }
+        let error = u64::from(next.error.is_some());
+        let advance = |state: u64| Some(((state >> 1).wrapping_add(1) << 1) | error);
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        let _ = self.0.fetch_update(ordering, ordering, advance);
+    }
+}
+
 #[derive(Default)]
 pub struct PrivacyMatchCounts {
     pub counts: std::collections::BTreeMap<String, usize>,
@@ -312,7 +344,13 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
                 settings.loaded_ts = live.loaded_ts;
                 Arc::new(settings)
             });
-            let changed = publish_policy_load(&mut current, &mut live, loaded, settings);
+            let changed = publish_policy_load(
+                &gcx.privacy_commit,
+                &mut current,
+                &mut live,
+                loaded,
+                settings,
+            );
             *policy_io = policy_io.wrapping_add(1);
             Some(changed)
         }) else {
@@ -331,6 +369,7 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
 }
 
 fn publish_policy_load(
+    commit: &PrivacyCommit,
     current: &mut PolicyLoad,
     live: &mut Arc<PrivacySettings>,
     mut loaded: PolicyLoad,
@@ -340,6 +379,7 @@ fn publish_policy_load(
     if !policy_changed {
         loaded.policy = current.policy.clone();
     }
+    commit.publish(current, &loaded);
     *current = loaded;
     if let Some(settings) = settings {
         *live = settings;
@@ -394,11 +434,19 @@ fn try_install_policy_load(
         let mut current = gcx.privacy_policy_load.write().unwrap();
         let mut live = gcx.privacy_settings.write().unwrap();
         commit(gcx, scope, || {
-            let changed = publish_policy_load(&mut current, &mut live, loaded, settings);
+            let changed = publish_policy_load(
+                &gcx.privacy_commit,
+                &mut current,
+                &mut live,
+                loaded,
+                settings,
+            );
             (live.clone(), changed)
         })?
     };
     if policy_changed {
+        #[cfg(test)]
+        let _ = POLICY_COMMITTED.try_with(|hook| hook());
         gcx.tool_catalog_generations.advance_privacy();
     }
     Ok(settings)

@@ -393,3 +393,88 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
     let unknown = result(&run(&app, "try:\n    await engine('chat.cancel_queued', id='zone-missing')\n    r = 'ok'\nexcept TypeError as e:\n    r = 'TypeError'\nr").await);
     assert_eq!(unknown, "TypeError");
 }
+
+fn settings_notices(session: &crate::chat::types::ChatSession) -> Vec<String> {
+    let source = json!("chat.recovery_settings");
+    session
+        .messages
+        .iter()
+        .chain(session.post_tool_side_effects.iter())
+        .filter(|m| m.extra.get("event").and_then(|e| e.get("source")) == Some(&source))
+        .map(|m| m.content.content_text_only())
+        .collect()
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn invalid_coordination_after_a_valid_one_keeps_python_and_set_recovery_on_last_valid_values()
+{
+    let (dir, app, _) = fixture().await;
+    busy_chat(&app).await;
+    coordination(&dir, "recovery_max_retries: 3\n");
+    assert_eq!(result(&run(&app, "1 + 1").await), json!(2));
+    coordination(&dir, "recovery_max_retries: 101\n");
+    assert_eq!(result(&run(&app, "2 + 2").await), json!(4));
+    let (request, _) = approve(&app, "await engine('chat.set_recovery', max_retries=5)").await;
+    let engine = request.engine.unwrap();
+    let retries = engine
+        .items
+        .iter()
+        .find(|i| i.label == "retry max_retries")
+        .unwrap();
+    assert_eq!(
+        (retries.old.clone(), retries.new.clone()),
+        (Some(json!(3)), Some(json!(5)))
+    );
+    let warning = engine.warning.unwrap_or_default();
+    assert!(
+        !warning.contains("recovery_max_retries"),
+        "the notice reached the card: {warning}"
+    );
+    let notices = settings_notices(&*session(&app).await.lock().await);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("recovery_max_retries") && n.contains("last valid")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn cold_invalid_coordination_keeps_python_fail_closed() {
+    let (dir, app, ccx) = fixture().await;
+    coordination(&dir, "python_tool_enabled: maybe\n");
+    let refused = crate::tools::tool_python::ToolPython::default()
+        .tool_execute(
+            ccx,
+            &uuid::Uuid::new_v4().to_string(),
+            &HashMap::from([("code".into(), json!("1 + 1"))]),
+        )
+        .await;
+    assert!(refused.is_err(), "an unread invalid file enabled Python");
+    assert!(settings_notices(&*session(&app).await.lock().await).is_empty());
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn absent_coordination_warm_up_then_invalid_file_keeps_python_disabled() {
+    let (dir, app, ccx) = fixture().await;
+    // The catalog and prompt warm-up read the project while it has no coordination file.
+    assert!(crate::tools::tools_list::python_enabled_for_project(app.gcx.clone()).await);
+    crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
+    coordination(&dir, "python_tool_enabled: maybe\n");
+    let refused = crate::tools::tool_python::ToolPython::default()
+        .tool_execute(
+            ccx,
+            &uuid::Uuid::new_v4().to_string(),
+            &HashMap::from([("code".into(), json!("1 + 1"))]),
+        )
+        .await;
+    let error = match refused {
+        Ok(_) => panic!("an absent file seeded the Python switches"),
+        Err(error) => error,
+    };
+    assert!(error.contains("coordination settings"), "{error}");
+    assert!(settings_notices(&*session(&app).await.lock().await).is_empty());
+}

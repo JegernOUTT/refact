@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::fs;
 
+use super::ProjectSettingsRead;
 use crate::app_state::AppState;
 
 #[derive(Clone, Debug)]
@@ -326,19 +327,35 @@ pub(crate) fn arm_blocking_pause(dir: &Path, step: &str) -> BlockingPause {
 
 impl PythonWorkspace {
     pub async fn for_chat(app: &AppState, chat_id: &str) -> Result<Self, String> {
+        Self::for_chat_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
+    }
+
+    pub(crate) async fn for_chat_with_policy(
+        app: &AppState,
+        chat_id: &str,
+        policy: ProjectSettingsRead<'_>,
+    ) -> Result<Self, String> {
         let path =
             crate::chat::trajectories::python_workspace_trajectory_path(app, chat_id).await?;
-        Self::for_trajectory(app, chat_id, path).await
+        Self::for_trajectory(app, chat_id, path, policy).await
     }
 
     pub async fn existing_for_chat(app: &AppState, chat_id: &str) -> Result<Option<Self>, String> {
+        Self::existing_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
+    }
+
+    pub(crate) async fn existing_with_policy(
+        app: &AppState,
+        chat_id: &str,
+        policy: ProjectSettingsRead<'_>,
+    ) -> Result<Option<Self>, String> {
         let Some(path) =
             crate::chat::trajectories::existing_python_workspace_trajectory_path(app, chat_id)
                 .await?
         else {
             return Ok(None);
         };
-        Self::for_trajectory(app, chat_id, path).await.map(Some)
+        Self::for_trajectory(app, chat_id, path, policy).await.map(Some)
     }
 
     pub(crate) fn for_bus_chat(
@@ -386,7 +403,9 @@ impl PythonWorkspace {
         ))
     }
 
-    async fn for_trajectory(app: &AppState, chat_id: &str, path: PathBuf) -> Result<Self, String> {
+    async fn for_trajectory(
+        app: &AppState, chat_id: &str, path: PathBuf, policy: ProjectSettingsRead<'_>,
+    ) -> Result<Self, String> {
         let mut workspace = Self::from_trajectory(
             &path,
             chat_id,
@@ -394,7 +413,7 @@ impl PythonWorkspace {
         );
         for root in crate::files_correction::get_project_dirs(app.gcx.clone()).await {
             if path.starts_with(&root) {
-                let settings = crate::runtime_settings::coordination_for_project(&root).await?;
+                let settings = policy.resolve(app, &root).await?;
                 workspace.project_quota =
                     Some((root.join(".refact"), settings.python_disk_quota_bytes));
                 break;
@@ -1232,6 +1251,14 @@ pub(crate) async fn is_own_artifact_path(app: &AppState, chat_id: &str, path: &P
 }
 
 pub async fn parent_artifacts_dir(app: &AppState, chat_id: &str) -> Option<PathBuf> {
+    parent_artifacts_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
+}
+
+pub(crate) async fn parent_artifacts_with_policy(
+    app: &AppState,
+    chat_id: &str,
+    policy: ProjectSettingsRead<'_>,
+) -> Option<PathBuf> {
     let session = app.chat.sessions.read().await.get(chat_id).cloned();
     if let Some(session) = &session {
         let session = session.lock().await;
@@ -1256,7 +1283,7 @@ pub async fn parent_artifacts_dir(app: &AppState, chat_id: &str) -> Option<PathB
             .flatten(),
     }?;
     Some(
-        PythonWorkspace::for_chat(app, &parent)
+        PythonWorkspace::for_chat_with_policy(app, &parent, policy)
             .await
             .ok()?
             .artifacts_dir(),

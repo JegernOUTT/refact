@@ -1,5 +1,5 @@
 use std::sync::{Arc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::Mutex;
 
@@ -8,10 +8,14 @@ use crate::coordination::reconcile::GoalRunAuthority;
 
 use super::types::ChatSession;
 
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct GoalExecution {
     pub(super) authority: Arc<GoalRunAuthority>,
     pub(super) owner: Weak<Mutex<ChatSession>>,
     pub(super) origin: Arc<AtomicBool>,
+    /// Tells this attempt apart in memory, e.g. on a notice it queued.
+    id: u64,
 }
 
 impl GoalExecution {
@@ -24,13 +28,37 @@ impl GoalExecution {
             authority,
             owner: Arc::downgrade(owner),
             origin: live.execution_abort.clone(),
+            id: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
         };
         pin.matches(live).then_some(pin)
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) async fn with_live<T>(
         &self,
         app: &AppState,
+        apply: impl FnOnce(&mut ChatSession) -> T,
+    ) -> Option<T> {
+        self.apply_live(app, true, apply).await
+    }
+
+    /// Like `with_live` once the caller checked this attempt's authority without the session
+    /// lock: under the lock the session is checked in memory only, so no store I/O holds it.
+    pub(crate) async fn with_live_in_memory<T>(
+        &self,
+        app: &AppState,
+        apply: impl FnOnce(&mut ChatSession) -> T,
+    ) -> Option<T> {
+        self.apply_live(app, false, apply).await
+    }
+
+    async fn apply_live<T>(
+        &self,
+        app: &AppState,
+        check_store: bool,
         apply: impl FnOnce(&mut ChatSession) -> T,
     ) -> Option<T> {
         let owner = self.owner.upgrade()?;
@@ -40,9 +68,11 @@ impl GoalExecution {
             if app.gcx.shutdown.is_cancelled() || !self.matches(&live) {
                 return None;
             }
-            if let Err(error) = self.authority.validate().await {
-                tracing::debug!(%error, "durable goal execution boundary refused");
-                return None;
+            if check_store {
+                if let Err(error) = self.authority.validate().await {
+                    tracing::debug!(%error, "durable goal execution boundary refused");
+                    return None;
+                }
             }
             let registered = match sessions.try_read() {
                 Ok(registered) => registered,

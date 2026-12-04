@@ -169,9 +169,19 @@ struct EnrichmentCacheState {
     bytes: usize,
 }
 
-#[derive(Default)]
 pub struct EnrichmentCache {
     state: StdMutex<EnrichmentCacheState>,
+    /// Bounds this engine's concurrent automatic chat enrichment lookups.
+    pub(crate) lookups: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for EnrichmentCache {
+    fn default() -> Self {
+        Self {
+            state: StdMutex::default(),
+            lookups: Arc::new(tokio::sync::Semaphore::new(8)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

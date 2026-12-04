@@ -77,6 +77,451 @@ async fn durable_python_progress_never_reaches_a_stopped_or_replacement_session(
     intent.terminal(now_ms()).await.unwrap();
 }
 
+async fn settings_notices(session: &AMutex<crate::chat::types::ChatSession>) -> usize {
+    let live = session.lock().await;
+    live.messages
+        .iter()
+        .chain(live.post_tool_side_effects.iter())
+        .filter(|message| crate::chat::recovery::is_settings_notice(message))
+        .count()
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn a_durable_python_run_lands_its_settings_notice_only_while_its_attempt_holds_the_chat() {
+    use crate::chat::goal_execution::GoalExecution;
+    use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+    use refact_work_core::store::{CoordinationStore, records::now_ms};
+    use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+
+    let (dir, app, ccx) = fixture().await;
+    // The last valid file turns Python off; a malformed edit falls back to it with a notice.
+    let file = dir.path().join("project/.refact/coordination.yaml");
+    std::fs::write(&file, "python_tool_enabled: false\n").unwrap();
+    crate::runtime_settings::python_coordination_for_project(&dir.path().join("project"))
+        .await
+        .unwrap();
+    std::fs::write(&file, "python_tool_enabled: maybe\n").unwrap();
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let settings = CoordinationSettings::default();
+    let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+    let access = store.authorize(ProjectKey::new("python-notice"));
+    let key = WorkKey::goal("python-notice");
+    let goal = store
+        .import_goal_work(&access, &key, "python-test", json!({"status":"active"}))
+        .await
+        .unwrap();
+    let leases = Arc::new(
+        LeaseManager::new(store.clone(), access.clone(), "python-engine", &settings).unwrap(),
+    );
+    let (mut intent, authority) =
+        LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, "python-test")
+            .await
+            .unwrap();
+    intent.dispatched(now_ms()).await.unwrap();
+    intent.acknowledged(now_ms()).await.unwrap();
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog("agent", Some("model"), None)
+        .await;
+    // `true`: the chat began another execution after the attempt captured it; the notice's
+    // turn owner is unchanged, so only the attempt's authority keeps it out.
+    for moved_on in [true, false] {
+        let attempt = {
+            let live = session.lock().await;
+            Arc::new(GoalExecution::capture(authority.clone(), &session, &live).unwrap())
+        };
+        if moved_on {
+            session.lock().await.begin_execution_origin();
+        }
+        let invocation = Invocation {
+            app: app.clone(),
+            catalog: catalog.clone(),
+            pool: None,
+            mode: "agent".into(),
+            foreground: true,
+            goal_execution: Some(attempt),
+        };
+        let error = INVOCATION
+            .scope(
+                invocation,
+                ToolPython::default().tool_execute(
+                    ccx.clone(),
+                    &format!("durable-{moved_on}"),
+                    &HashMap::from([("code".into(), json!("1"))]),
+                ),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("disabled"), "{error}");
+        assert_eq!(
+            settings_notices(&session).await,
+            usize::from(!moved_on),
+            "the attempt moved on: {moved_on}"
+        );
+    }
+    store
+        .stop_goal_work_guarded(
+            &access,
+            &key,
+            goal.revision,
+            "python-test",
+            json!({"status":"stopped"}),
+            (),
+        )
+        .await
+        .unwrap();
+    intent.terminal(now_ms()).await.unwrap();
+}
+
+/// Only a secondary read encounters the malformed file. The outer gate and all unrelated
+/// reads succeed, so neither a notice from the outer gate nor a later read can mask a loss.
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn r10_secondary_python_settings_reads_notify_the_owning_turn_once() {
+    use crate::runtime_settings::{project_coordination_path, COORDINATION_BEFORE_READ_GATE};
+    use tokio::sync::Notify;
+    // Outer gate, workspace quota, registry workspace quota, registry settings.
+    // The last case exercises dedup when several secondary reads report the same fallback.
+    for bad_reads in [2..=2, 4..=4, 2..=4] {
+        let (dir, app, ccx) = fixture().await;
+        let path = project_coordination_path(&dir.path().join("project"));
+        let session = app.chat.sessions.read().await["python-test"].clone();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let call = COORDINATION_BEFORE_READ_GATE.scope(
+            (entered.clone(), release.clone()), run_live(ccx, "1 + 2", false),
+        );
+        tokio::pin!(call);
+        let mut reads = 0;
+        let message = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    message = &mut call => break message,
+                    () = entered.notified() => {
+                        reads += 1;
+                        let yaml = if bad_reads.contains(&reads) {
+                            "python_tool_enabled: [\n"
+                        } else {
+                            "python_tool_enabled: true\n"
+                        };
+                        tokio::fs::write(&path, yaml).await.unwrap();
+                        release.notify_one();
+                    }
+                }
+            }
+        }).await.expect("Python call did not complete");
+        assert_eq!(message.tool_failed, Some(false), "{message:?}");
+        assert!(reads >= *bad_reads.end(), "secondary read did not run");
+        assert_eq!(settings_notices(&session).await, 1, "bad reads {bad_reads:?}");
+    }
+}
+
+/// Warm the exact project's allow through the public workspace reader, then make the
+/// file malformed. No clocks, concurrent writes or global-default assumptions.
+pub(crate) async fn warm_malformed_workspace(
+    dir: &std::path::Path,
+    app: &AppState,
+) -> PythonWorkspace {
+    let path = crate::runtime_settings::project_coordination_path(&dir.join("project"));
+    std::fs::write(&path, "python_tool_enabled: true\n").unwrap();
+    let workspace = PythonWorkspace::for_chat(app, "python-test").await.unwrap();
+    std::fs::write(path, "python_tool_enabled: [\n").unwrap();
+    workspace
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn r11_non_turn_workspace_readers_reject_warm_invalid_and_unavailable_settings() {
+    let (dir, app, _ccx) = fixture().await;
+    warm_malformed_workspace(dir.path(), &app).await;
+    let path = crate::runtime_settings::project_coordination_path(&dir.path().join("project"));
+    for (bad_file, error) in [
+        (
+            &b"python_tool_enabled: [\n"[..],
+            "project coordination settings invalid",
+        ),
+        // Invalid UTF-8 gives a stable read error without racing the metadata checks.
+        (&b"\xff"[..], "project coordination settings unavailable"),
+    ] {
+        std::fs::write(&path, bad_file).unwrap();
+        assert_eq!(
+            PythonWorkspace::for_chat(&app, "python-test")
+                .await
+                .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            PythonWorkspace::existing_for_chat(&app, "python-test")
+                .await
+                .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            crate::python_tool::workspace_view::workspace_view(&app, "python-test")
+                .await
+                .unwrap_err(),
+            error
+        );
+    }
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    assert_eq!(settings_notices(&session).await, 0);
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn r11_python_turn_uses_warm_settings_with_one_notice() {
+    let (dir, app, ccx) = fixture().await;
+    warm_malformed_workspace(dir.path(), &app).await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    // A nested engine read resolves settings again (including the workspace view).
+    let message = run(
+        ccx,
+        "s = await engine('session.status')\nassert s['data']['status'] == 'running'",
+        false,
+    )
+    .await;
+    assert_eq!(message.tool_failed, Some(false), "{message:?}");
+    assert_eq!(settings_notices(&session).await, 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn r11_python_without_a_notice_owner_rejects_warm_malformed_settings() {
+    let (dir, app, ccx) = fixture().await;
+    warm_malformed_workspace(dir.path(), &app).await;
+    app.chat.sessions.write().await.remove("python-test");
+    let result = ToolPython::default()
+        .tool_execute(
+            ccx,
+            &"without-owner".to_owned(),
+            &HashMap::from([("code".into(), json!("1 + 2"))]),
+        )
+        .await;
+    assert_eq!(
+        result.err().as_deref(),
+        Some("project coordination settings invalid")
+    );
+}
+
+/// A run that opened the allow before a newer deny replaced it must not start Python.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(runtime_settings)]
+async fn a_python_run_that_read_a_replaced_allow_does_not_start() {
+    use crate::runtime_settings::{
+        project_coordination_path, python_coordination_for_project, COORDINATION_OPENED_GATE,
+    };
+    let (dir, _app, ccx) = fixture().await;
+    let root = dir.path().join("project");
+    let path = project_coordination_path(&root);
+    std::fs::write(&path, "python_tool_enabled: true\n").unwrap();
+    let staged = path.with_extension("yaml.staged");
+    std::fs::write(&staged, "python_tool_enabled: false\n").unwrap();
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let run = tokio::spawn(COORDINATION_OPENED_GATE.scope(
+        (entered.clone(), release.clone()),
+        async move {
+            ToolPython::default()
+                .tool_execute(
+                    ccx,
+                    &"replaced".into(),
+                    &HashMap::from([("code".into(), json!("1"))]),
+                )
+                .await
+        },
+    ));
+    // The run holds the allow open; the deny replaces it and another reader observes it.
+    entered.notified().await;
+    std::fs::rename(&staged, &path).unwrap();
+    assert!(
+        !python_coordination_for_project(&root)
+            .await
+            .unwrap()
+            .0
+            .python_tool_enabled
+    );
+    // This read, and every later one of the run's own, goes on.
+    let releaser = tokio::spawn(async move {
+        loop {
+            release.notify_one();
+            entered.notified().await;
+        }
+    });
+    let outcome = run.await.unwrap();
+    releaser.abort();
+    let error = outcome.err().expect("the replaced allow started Python");
+    assert!(error.contains("disabled"), "{error}");
+}
+
+async fn settings_notices_saying(
+    session: &AMutex<crate::chat::types::ChatSession>,
+    text: &str,
+) -> usize {
+    let live = session.lock().await;
+    live.messages
+        .iter()
+        .filter(|message| {
+            crate::chat::recovery::is_settings_notice(message)
+                && message.content.content_text_only() == text
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_durable_settings_notice_never_holds_the_chat_during_the_authority_check() {
+    use crate::chat::goal_execution::GoalExecution;
+    use crate::chat::recovery::{notify_settings_fallback, SettingsNoticeOwner};
+    use crate::coordination::reconcile::GOAL_AUTHORITY_CHECK_GATE;
+    use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+    use refact_work_core::store::{CoordinationStore, records::now_ms};
+    use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+
+    let (_dir, app, _ccx) = fixture().await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let settings = CoordinationSettings::default();
+    let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+    let access = store.authorize(ProjectKey::new("durable-notice"));
+    let key = WorkKey::goal("durable-notice");
+    let goal = store
+        .import_goal_work(&access, &key, "python-test", json!({"status":"active"}))
+        .await
+        .unwrap();
+    let leases = Arc::new(
+        LeaseManager::new(store.clone(), access.clone(), "python-engine", &settings).unwrap(),
+    );
+    let (mut intent, authority) =
+        LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, "python-test")
+            .await
+            .unwrap();
+    intent.dispatched(now_ms()).await.unwrap();
+    intent.acknowledged(now_ms()).await.unwrap();
+    let attempt = {
+        let live = session.lock().await;
+        Arc::new(GoalExecution::capture(authority, &session, &live).unwrap())
+    };
+    let owner = SettingsNoticeOwner::capture(&*session.lock().await).in_attempt(Some(attempt));
+
+    // The durable store is asked while the chat stays free for its other commands.
+    let (entered, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let landing = tokio::spawn({
+        let (app, owner) = (app.clone(), owner.clone());
+        GOAL_AUTHORITY_CHECK_GATE.scope((entered.clone(), release.clone()), async move {
+            notify_settings_fallback(&app, "python-test", Some(owner), "checked notice".into())
+                .await
+        })
+    });
+    entered.notified().await;
+    let other = tokio::time::timeout(Duration::from_secs(2), session.lock())
+        .await
+        .expect("another command waited for the durable store");
+    drop(other);
+    release.notify_one();
+    landing.await.unwrap();
+    assert_eq!(settings_notices_saying(&session, "checked notice").await, 1);
+    store
+        .stop_goal_work_guarded(
+            &access,
+            &key,
+            goal.revision,
+            "python-test",
+            json!({"status":"stopped"}),
+            (),
+        )
+        .await
+        .unwrap();
+    // A nested engine-policy or retry fallback holds the same captured owner, but only the
+    // store has revoked the attempt. An ordinary turn-owner check would still admit it.
+    notify_settings_fallback(&app, "python-test", Some(owner), "nested after stop".into()).await;
+    assert_eq!(
+        settings_notices_saying(&session, "nested after stop").await,
+        0
+    );
+    intent.terminal(now_ms()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_attempts_queued_settings_notice_is_dropped_at_settlement() {
+    use crate::chat::goal_execution::GoalExecution;
+    use crate::chat::recovery::{notify_settings_fallback_in, SettingsNoticeOwner};
+    use crate::coordination::{launch_intents::LaunchIntent, leases::LeaseManager};
+    use refact_work_core::store::{CoordinationStore, records::now_ms};
+    use refact_work_core::{CoordinationSettings, ProjectKey, WorkKey};
+
+    let (_dir, app, _ccx) = fixture().await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let settings = CoordinationSettings::default();
+    let store = Arc::new(CoordinationStore::open_in_memory(&settings).await.unwrap());
+    let access = store.authorize(ProjectKey::new("cancelled-notice"));
+    let key = WorkKey::goal("cancelled-notice");
+    let goal = store
+        .import_goal_work(&access, &key, "python-test", json!({"status":"active"}))
+        .await
+        .unwrap();
+    let leases = Arc::new(
+        LeaseManager::new(store.clone(), access.clone(), "python-engine", &settings).unwrap(),
+    );
+    let (mut intent, authority) =
+        LaunchIntent::claim_for_goal(leases, key.run(1), goal.revision, "python-test")
+            .await
+            .unwrap();
+    intent.dispatched(now_ms()).await.unwrap();
+    intent.acknowledged(now_ms()).await.unwrap();
+    let attempt = {
+        let live = session.lock().await;
+        Arc::new(GoalExecution::capture(authority, &session, &live).unwrap())
+    };
+    let owner = SettingsNoticeOwner::capture(&*session.lock().await);
+    // In a running turn the notice waits for its boundary; once the attempt's execution is
+    // cancelled in this chat, the drain drops it.
+    for cancelled in [false, true] {
+        let text = format!("queued notice, cancelled: {cancelled}");
+        {
+            let mut live = session.lock().await;
+            live.turn_depth = 1;
+            live.project_goal_execution = Some(attempt.clone());
+        }
+        notify_settings_fallback_in(&app, &attempt, Some(owner.clone()), text.clone()).await;
+        {
+            let mut live = session.lock().await;
+            assert_eq!(
+                live.post_tool_side_effects.len(),
+                1,
+                "cancelled: {cancelled}"
+            );
+            if cancelled {
+                live.cancel_execution();
+            }
+            live.drain_post_tool_side_effects();
+            live.turn_depth = 0;
+            live.project_goal_execution = None;
+        }
+        assert_eq!(
+            settings_notices_saying(&session, &text).await,
+            usize::from(!cancelled),
+            "cancelled: {cancelled}"
+        );
+    }
+    store
+        .stop_goal_work_guarded(
+            &access,
+            &key,
+            goal.revision,
+            "python-test",
+            json!({"status":"stopped"}),
+            (),
+        )
+        .await
+        .unwrap();
+    intent.terminal(now_ms()).await.unwrap();
+}
+
 #[test]
 fn render_respects_result_char_budget() {
     let extra = json!({"error":{"type":"Error","message":"x".repeat(5000),"traceback":"trace"},"state":{"persisted":true}});
@@ -1067,7 +1512,7 @@ async fn protected_path_rules_cover_engine_configuration() {
     let ws = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();
-    let (write, read) = protected_paths(&app, &root, &ws).await;
+    let (write, read) = protected_paths(&app, &root, &ws, ProjectSettingsRead::Strict).await;
     assert!(write.files.contains(&root.join(".refact/hooks.yaml")));
     assert!(write.files.contains(
         &dunce::canonicalize(root.join(".refact"))
@@ -1445,7 +1890,7 @@ async fn engine_state_protected_but_artifacts_and_project_writes_open() {
     let m = run(ccx, "from pathlib import Path\nimport os\nPath(PROJECT_ROOT).mkdir(parents=True, exist_ok=True)\nos.makedirs(ARTIFACTS_DIR, exist_ok=True)\nPath('root.txt').write_text('ok')\nPath(ARTIFACTS_DIR + '/out.txt').write_text('ok')", false).await;
     assert_eq!(m.tool_failed, Some(false), "{:?}", m.content);
     assert!(ws.artifacts_dir().join("out.txt").exists());
-    let (rules, _) = protected_paths(&app, &dir.path().join("project"), &ws).await;
+    let (rules, _) = protected_paths(&app, &dir.path().join("project"), &ws, ProjectSettingsRead::Strict).await;
     if let Some(home) = home::home_dir() {
         assert!(rules.prefixes.contains(&home.join(".claude")));
     }
@@ -1917,7 +2362,7 @@ async fn config_contained_workspace_can_read_and_overwrite_artifacts() {
     workspace.ensure_dirs().await.unwrap();
     std::fs::write(workspace.artifacts_dir().join("out"), "before").unwrap();
     std::fs::write(workspace.runs_dir().join("earlier"), "saved").unwrap();
-    let (deny_write, deny_read) = protected_paths(&app, &config, &workspace).await;
+    let (deny_write, deny_read) = protected_paths(&app, &config, &workspace, ProjectSettingsRead::Strict).await;
     assert!(deny_read
         .allow_prefixes
         .contains(&workspace.dir().to_owned()));

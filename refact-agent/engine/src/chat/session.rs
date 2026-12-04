@@ -90,6 +90,17 @@ fn is_background_agent_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "interrupted")
 }
 
+/// States that end a turn; they release its turn-only state once nothing is queued.
+fn ends_turn(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Completed
+            | SessionState::Interrupted
+            | SessionState::Error
+            | SessionState::WaitingUserInput
+    )
+}
+
 fn is_terminal_runtime_state(state: SessionState) -> bool {
     matches!(
         state,
@@ -3488,8 +3499,29 @@ impl ChatSession {
             return;
         }
         let side_effects = std::mem::take(&mut self.post_tool_side_effects);
-        for message in side_effects {
-            self.add_message(message);
+        // Settings notices are checked against the turn as the batch starts.
+        let owner = side_effects
+            .iter()
+            .any(super::recovery::is_settings_notice)
+            .then(|| super::recovery::current_owner_marker(self));
+        let attempt = super::recovery::current_settings_attempt(self);
+        for mut message in side_effects {
+            if super::recovery::claim_side_effect(owner.as_ref(), attempt, &mut message) {
+                self.add_message(message);
+            }
+        }
+    }
+
+    /// A queued settings notice lands at the next safe point of its own turn: at a terminal
+    /// state, or at rest, the post-tool side effects drain with that drain's own guards and
+    /// order. A terminal state that empties the queue releases the turn-only state it held.
+    pub(crate) fn settle_settings_notices(&mut self) {
+        if !super::recovery::has_queued_settings_notice(self) {
+            return;
+        }
+        self.drain_post_tool_side_effects();
+        if self.post_tool_side_effects.is_empty() && ends_turn(self.runtime.state) {
+            self.release_turn_only_state();
         }
     }
 
@@ -3630,14 +3662,20 @@ impl ChatSession {
         self.instant_enrichment_results.clear();
     }
 
+    /// Takes a late lookup result only before `deadline`, the lookup's own, checked after the
+    /// ticket so validation time counts against it.
     pub(crate) fn accept_instant_enrichment(
         &mut self,
         app: &crate::app_state::AppState,
         ticket: &super::instant_enrichment::InstantEnrichmentTicket,
+        deadline: tokio::time::Instant,
         result: super::instant_enrichment::InstantEnrichmentResult,
     ) -> bool {
         const CAPACITY: usize = 8;
-        if self.instant_enrichment_results.len() >= CAPACITY || !ticket.is_current(app, self) {
+        if self.instant_enrichment_results.len() >= CAPACITY
+            || !ticket.owns_turn(app, self)
+            || tokio::time::Instant::now() >= deadline
+        {
             return false;
         }
         self.instant_enrichment_results
@@ -3655,7 +3693,7 @@ impl ChatSession {
         }
         let mut appended = false;
         while let Some((ticket, result)) = self.instant_enrichment_results.pop_front() {
-            if !ticket.is_current(app, self) {
+            if !ticket.owns_turn(app, self) {
                 continue;
             }
             let id = format!(
@@ -4758,11 +4796,16 @@ impl ChatSession {
                 || self.active_compression_attempt.is_some()
                 || is_active_compression_phase(self.compression_phase)
                 || is_active_compression_phase(self.runtime.compression_phase));
+        let terminal = ends_turn(state);
         if old_state == state
             && old_error == error
             && !should_clear_terminal_stream
             && !should_clear_terminal_compression
         {
+            // A settings notice queued since the transition must not wait for another one.
+            if terminal {
+                self.settle_settings_notices();
+            }
             return;
         }
 
@@ -4787,14 +4830,7 @@ impl ChatSession {
         self.runtime.error = error.clone();
         self.runtime.queued_items = self.build_queued_items();
         self.runtime.queue_size = self.runtime.queued_items.len();
-        if matches!(
-            state,
-            SessionState::Completed
-                | SessionState::Interrupted
-                | SessionState::Error
-                | SessionState::WaitingUserInput
-        ) && self.post_tool_side_effects.is_empty()
-        {
+        if terminal && self.post_tool_side_effects.is_empty() {
             self.release_turn_only_state();
         }
         if should_clear_terminal_compression {
@@ -4815,6 +4851,9 @@ impl ChatSession {
         self.runtime.is_compressing = self.is_compressing;
         self.runtime.compression_phase = self.compression_phase;
         self.runtime.compression_reason = self.compression_reason;
+        if terminal {
+            self.settle_settings_notices();
+        }
         self.refresh_goal_runtime_mirror();
         self.touch();
 

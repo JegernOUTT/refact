@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use super::registry::SessionStatus;
 use super::workspace::PythonWorkspace;
+use super::ProjectSettingsRead;
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
 use crate::http::routers::v1::chat_activity::ChatBinding;
@@ -100,11 +101,19 @@ pub struct DiskView {
 }
 
 pub async fn workspace_view(app: &AppState, chat_id: &str) -> Result<WorkspaceView, String> {
-    let workspace = PythonWorkspace::for_chat(app, chat_id).await?;
+    workspace_view_with_policy(app, chat_id, ProjectSettingsRead::Strict).await
+}
+
+pub(crate) async fn workspace_view_with_policy(
+    app: &AppState,
+    chat_id: &str,
+    policy: ProjectSettingsRead<'_>,
+) -> Result<WorkspaceView, String> {
+    let workspace = PythonWorkspace::for_chat_with_policy(app, chat_id, policy).await?;
     let mut quota = 0;
     for root in crate::files_correction::get_project_dirs(app.gcx.clone()).await {
         if workspace.dir().starts_with(&root) {
-            quota = crate::runtime_settings::coordination_for_project(&root)
+            quota = policy.resolve(app, &root)
                 .await?
                 .python_disk_quota_bytes;
             break;

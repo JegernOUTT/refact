@@ -1053,22 +1053,338 @@ pub fn project_coordination_path(project_root: &Path) -> PathBuf {
     project_root.join(".refact").join("coordination.yaml")
 }
 
+type RecoveryPolicyWithSource = (
+    refact_core::recovery::RecoveryPolicy,
+    refact_core::recovery::RecoveryPolicySource,
+);
+
+/// The state of a project file as one read saw it: identity, size and timestamps. A read holds
+/// still when this is the same before and after it and at the file's path when it ends.
+/// Stamps detect change during a read; they never order two observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileRevision {
+    changed_ns: i128,
+    modified_ns: i128,
+    len: u64,
+    dev: u64,
+    ino: u64,
+}
+
+impl FileRevision {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ns =
+                |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            Some(Self {
+                changed_ns: ns(meta.ctime(), meta.ctime_nsec()),
+                modified_ns: ns(meta.mtime(), meta.mtime_nsec()),
+                len: meta.size(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Some(Self {
+                changed_ns: i128::from(meta.change_time()?) * 100,
+                modified_ns: i128::from(meta.last_write_time()) * 100,
+                len: meta.file_size(),
+                dev: u64::from(meta.volume_serial_number()?),
+                ino: meta.file_index()?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            None // Size and mtime alone do not establish identity.
+        }
+    }
+}
+
+/// A caller retries only its own I/O if the file changes or a conflicting read commits.
+const PROJECT_READS: usize = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+enum ProjectReadError {
+    Unavailable(String),
+    Ambiguous(String),
+    Invalid(String),
+}
+
+impl ProjectReadError {
+    fn detail(&self) -> &str {
+        match self {
+            Self::Ambiguous(detail) | Self::Unavailable(detail) | Self::Invalid(detail) => detail,
+        }
+    }
+
+    fn fail_closed(&self) -> String {
+        match self {
+            Self::Ambiguous(_) => "project coordination settings changed during read".into(),
+            Self::Unavailable(_) => "project coordination settings unavailable".into(),
+            Self::Invalid(_) => "project coordination settings invalid".into(),
+        }
+    }
+}
+
+/// What one read found at a project file's path.
+#[derive(Clone, Debug, PartialEq)]
+enum Held {
+    /// No file.
+    Absent,
+    /// These sparse overrides (an empty file holds none).
+    Valid(CoordinationOverride),
+    /// A file that cannot be used, and why.
+    Invalid(ProjectReadError),
+}
+
+/// One project file as a read found it.
+struct ProjectFileRead {
+    held: Held,
+    /// Whether the read held still: the same file, unchanged, from its open to its end. An
+    /// in-place write of the same size within one filesystem tick can go unnoticed; the next
+    /// stable read observes the current content.
+    stable: bool,
+}
+
+/// Versioned by publications, never by when an async read was scheduled.
+#[derive(Default)]
+struct ProjectObservation {
+    version: u64,
+    held: Option<Held>,
+    last_valid: Option<CoordinationOverride>,
+}
+
+type ProjectObservations = std::sync::Mutex<std::collections::HashMap<PathBuf, ProjectObservation>>;
+
+static PROJECT_COORDINATION_OBSERVATIONS: LazyLock<ProjectObservations> =
+    LazyLock::new(Default::default);
+
+fn project_observations(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, ProjectObservation>> {
+    PROJECT_COORDINATION_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ProjectCoordination {
+    current: Result<CoordinationOverride, ProjectReadError>,
+    last_valid: Option<CoordinationOverride>,
+}
+
+/// Optimistic publication: the lock spans only a comparison and in-memory updates. If another
+/// reader published during our I/O we cannot order two different results; read again rather
+/// than choose by start time, finish time, or mtime. Matching observations can share a result.
+fn publish(path: &Path, version: u64, held: Held) -> Option<ProjectCoordination> {
+    let mut observations = project_observations();
+    let entry = observations.entry(path.to_owned()).or_default();
+    if version != entry.version && entry.held.as_ref() != Some(&held) {
+        // A conflicting valid file (or deletion) may have superseded the cached fallback. Do
+        // not revive it if the retry finds a malformed/unreadable file instead of a valid one.
+        if match &held {
+            Held::Valid(value) => entry.last_valid.as_ref().is_some_and(|last| last != value),
+            Held::Absent => entry.last_valid.is_some(),
+            Held::Invalid(_) => false,
+        } {
+            entry.last_valid = None;
+            entry.held = None;
+            entry.version += 1;
+        }
+        return None;
+    }
+    entry.version += 1;
+    entry.held = Some(held.clone());
+    let current = match held {
+        Held::Absent => {
+            entry.last_valid = None;
+            Ok(CoordinationOverride::new())
+        }
+        Held::Valid(value) => {
+            entry.last_valid = Some(value.clone());
+            Ok(value)
+        }
+        Held::Invalid(error) => Err(error),
+    };
+    Some(ProjectCoordination {
+        current,
+        last_valid: entry.last_valid.clone(),
+    })
+}
+
+/// Reads a project file, commits a read that held still, and returns what is committed. A
+/// read that saw the file change is made again; readers never wait for one another.
+async fn read_project_coordination(
+    path: &Path,
+    global: &CoordinationSettings,
+) -> ProjectCoordination {
+    for attempt in 0..PROJECT_READS {
+        let version = project_observations()
+            .get(path)
+            .map_or(0, |entry| entry.version);
+        let read = match read_project_coordination_file(path, attempt == 0).await {
+            Ok(read) => read,
+            Err(error) => {
+                return ProjectCoordination {
+                    // An open or stat failed before we could verify the handle and its path.
+                    current: Err(ProjectReadError::Ambiguous(error)),
+                    last_valid: project_observations()
+                        .get(path)
+                        .and_then(|e| e.last_valid.clone()),
+                };
+            }
+        };
+        if !read.stable {
+            continue;
+        }
+        let held = match read.held {
+            Held::Valid(overrides) => match resolve_coordination(global, &overrides) {
+                Ok(_) => Held::Valid(overrides),
+                Err(error) => Held::Invalid(ProjectReadError::Invalid(error)),
+            },
+            held => held,
+        };
+        #[cfg(test)]
+        if attempt == 0 {
+            if let Ok((entered, release)) = COORDINATION_BEFORE_PUBLISH_GATE.try_with(Clone::clone)
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        if let Some(result) = publish(path, version, held) {
+            if result.current.is_ok() {
+                logged_fallbacks().remove(path);
+            }
+            return result;
+        }
+    }
+    ProjectCoordination {
+        current: Err(ProjectReadError::Ambiguous(format!(
+            "{} changed during coordination settings reads",
+            path.display()
+        ))),
+        // Recovery may report and use last-known settings. An ambiguous read is never Python
+        // authority, even when this exact path once allowed it.
+        last_valid: project_observations()
+            .get(path)
+            .and_then(|e| e.last_valid.clone()),
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Parks a read before it opens the file.
+    pub(crate) static COORDINATION_BEFORE_READ_GATE: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+    /// Parks a read after it opened the file, before it takes the file's revision.
+    pub(crate) static COORDINATION_OPENED_GATE: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+    /// Parks a read in the middle of reading its file.
+    pub(crate) static COORDINATION_IN_READ_GATE: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+    /// Parks a read after it read its file, before it publishes what it saw.
+    pub(crate) static COORDINATION_BEFORE_PUBLISH_GATE: (
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    );
+    /// Every read observes these stamps, as with copies that keep their stamps, coarse clocks or
+    /// a clock stepped back.
+    static COORDINATION_REVISION: FileRevision;
+}
+
+/// The error each file's fallback last logged: once per error, until the file is valid again.
+static LOGGED_FALLBACKS: LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, String>>> =
+    LazyLock::new(Default::default);
+
+fn logged_fallbacks() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, String>>
+{
+    LOGGED_FALLBACKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The notice for a fallback from an unusable project file; logged once per file and error.
+fn report_fallback(path: &Path, error: &str, fallback: &str) -> String {
+    let shown = path.display().to_string();
+    let file = if error.contains(&shown) {
+        String::new()
+    } else {
+        format!(" in {shown}")
+    };
+    let notice =
+        format!("Coordination settings{file} were not applied: {error}. Using {fallback}.");
+    let mut logged = logged_fallbacks();
+    if logged.get(path).map(String::as_str) != Some(error) {
+        logged.insert(path.to_path_buf(), error.to_string());
+        tracing::warn!("{notice}");
+    }
+    notice
+}
+
 /// Resolve live global settings and the selected project's sparse overrides.
-pub async fn effective_recovery_policy(
+#[cfg(test)]
+async fn effective_recovery_policy(
     project_root: Option<&Path>,
-) -> Result<
-    (
-        refact_core::recovery::RecoveryPolicy,
-        refact_core::recovery::RecoveryPolicySource,
-    ),
-    String,
-> {
-    use refact_core::recovery::{RecoveryMode, RecoveryPolicy, RecoveryPolicySource};
+) -> Result<RecoveryPolicyWithSource, String> {
     let global = current().coordination;
     let overrides = match project_root {
         Some(root) => load_project_coordination_override(&project_coordination_path(root)).await?,
         None => CoordinationOverride::new(),
     };
+    recovery_policy_with(&global, &overrides)
+}
+
+/// A turn start never fails on an unusable project file: it keeps what that file last held
+/// while valid (or the global settings) and returns a notice saying why.
+pub async fn turn_recovery_policy(
+    project_root: Option<&Path>,
+) -> Result<(RecoveryPolicyWithSource, Option<String>), String> {
+    let global = current().coordination;
+    let Some(root) = project_root else {
+        return Ok((
+            recovery_policy_with(&global, &CoordinationOverride::new())?,
+            None,
+        ));
+    };
+    let path = project_coordination_path(root);
+    let coordination = read_project_coordination(&path, &global).await;
+    let error = match coordination
+        .current
+        .map(|overrides| recovery_policy_with(&global, &overrides))
+    {
+        Ok(Ok(policy)) => return Ok((policy, None)),
+        Ok(Err(error)) => ProjectReadError::Invalid(error),
+        Err(error) => error,
+    };
+    let previous = coordination.last_valid.unwrap_or_default();
+    let resolved = match recovery_policy_with(&global, &previous) {
+        Ok(resolved) => resolved,
+        Err(_) => recovery_policy_with(&global, &CoordinationOverride::new())?,
+    };
+    let fallback = match resolved.1 {
+        refact_core::recovery::RecoveryPolicySource::Project => "the last valid project settings",
+        _ => "the global recovery settings",
+    };
+    Ok((
+        resolved,
+        Some(report_fallback(&path, error.detail(), fallback)),
+    ))
+}
+
+fn recovery_policy_with(
+    global: &CoordinationSettings,
+    overrides: &CoordinationOverride,
+) -> Result<RecoveryPolicyWithSource, String> {
+    use refact_core::recovery::{RecoveryMode, RecoveryPolicy, RecoveryPolicySource};
     let project_policy = [
         "recovery_auto_retry_enabled",
         "recovery_max_retries",
@@ -1077,7 +1393,7 @@ pub async fn effective_recovery_policy(
     ]
     .iter()
     .any(|key| overrides.contains_key(*key));
-    let settings = resolve_coordination(&global, &overrides)?;
+    let settings = resolve_coordination(global, overrides)?;
     Ok((
         RecoveryPolicy {
             mode: if settings.recovery_auto_retry_enabled {
@@ -1097,39 +1413,147 @@ pub async fn effective_recovery_policy(
     ))
 }
 
-pub async fn coordination_for_project(project_root: &Path) -> Result<CoordinationSettings, String> {
-    let overrides = load_project_coordination_override(&project_coordination_path(project_root))
-        .await
-        .map_err(|_| "project coordination settings unavailable")?;
-    resolve_coordination(&current().coordination, &overrides)
-        .map_err(|_| "project coordination settings invalid".to_string())
+/// Only the Python tool and its engine context use this fallback (X2): an unusable project file
+/// keeps what this exact file last held while valid, with a notice. Without that it fails
+/// closed, so the project's Python switches never fall back to global values.
+pub async fn python_coordination_for_project(
+    project_root: &Path,
+) -> Result<(CoordinationSettings, Option<String>), String> {
+    let global = current().coordination;
+    let path = project_coordination_path(project_root);
+    let coordination = read_project_coordination(&path, &global).await;
+    let error = match coordination
+        .current
+        .map(|overrides| resolve_coordination(&global, &overrides))
+    {
+        Ok(Ok(settings)) => return Ok((settings, None)),
+        Ok(Err(error)) => ProjectReadError::Invalid(error),
+        Err(error) => error,
+    };
+    if matches!(error, ProjectReadError::Ambiguous(_)) {
+        return Err(error.fail_closed());
+    }
+    let previous = coordination.last_valid.ok_or_else(|| error.fail_closed())?;
+    let settings = resolve_coordination(&global, &previous).map_err(|_| error.fail_closed())?;
+    let notice = report_fallback(&path, error.detail(), "the last valid project settings");
+    Ok((settings, Some(notice)))
 }
 
+/// Every other reader keeps the base rule: an unusable project file fails closed.
+pub async fn coordination_for_project(project_root: &Path) -> Result<CoordinationSettings, String> {
+    let global = current().coordination;
+    let coordination =
+        read_project_coordination(&project_coordination_path(project_root), &global).await;
+    match coordination.current {
+        Ok(overrides) => resolve_coordination(&global, &overrides)
+            .map_err(|error| ProjectReadError::Invalid(error).fail_closed()),
+        Err(error) => Err(error.fail_closed()),
+    }
+}
+
+/// The project file at `path` read raw, for settings and admin callers that display it: nothing
+/// is committed and no policy is decided from it.
 pub async fn load_project_coordination_override(
     path: &Path,
 ) -> Result<CoordinationOverride, String> {
-    let raw = match tokio::fs::read_to_string(path).await {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CoordinationOverride::new())
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot read coordination overrides {}: {error}",
-                path.display()
-            ))
-        }
-    };
-    if raw.trim().is_empty() {
-        return Ok(CoordinationOverride::new());
+    let read = read_project_coordination_file(path, true).await?;
+    if !read.stable {
+        return Err(format!("{} changed while it was read", path.display()));
     }
-    let parsed: CoordinationOverride = serde_yaml::from_str(&raw).map_err(|error| {
+    match read.held {
+        Held::Absent => Ok(CoordinationOverride::new()),
+        Held::Valid(overrides) => Ok(overrides),
+        Held::Invalid(error) => Err(error.detail().to_string()),
+    }
+}
+
+/// A project file as one read found it, and whether it held still.
+async fn read_project_coordination_file(
+    path: &Path,
+    _first: bool,
+) -> Result<ProjectFileRead, String> {
+    use tokio::io::AsyncReadExt;
+    let unreadable = |error: std::io::Error| {
         format!(
-            "invalid coordination overrides in {}: {error}",
+            "cannot read coordination overrides {}: {error}",
             path.display()
         )
-    })?;
-    normalize_coordination_override(parsed)
+    };
+    #[cfg(test)]
+    if _first {
+        if let Ok((entered, release)) = COORDINATION_BEFORE_READ_GATE.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        // A missing file is an observation too: nothing was at the path when it was opened.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectFileRead {
+                held: Held::Absent,
+                stable: true,
+            });
+        }
+        Err(error) => return Err(unreadable(error)),
+    };
+    #[cfg(test)]
+    if _first {
+        if let Ok((entered, release)) = COORDINATION_OPENED_GATE.try_with(Clone::clone) {
+            entered.notify_one();
+            release.notified().await;
+        }
+    }
+    let before = FileRevision::of(&file.metadata().await.map_err(unreadable)?);
+    #[cfg(test)]
+    if let Ok((entered, release)) = COORDINATION_IN_READ_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    let mut raw = String::new();
+    // A failed read needs the same stability check as successful content. E.g. invalid
+    // UTF-8 on an unlinked handle says nothing about the file now at this path.
+    let read = file.read_to_string(&mut raw).await;
+    let after = FileRevision::of(&file.metadata().await.map_err(unreadable)?);
+    // The path must still name the file the read saw, as it saw it: a file replaced during the
+    // read is someone else's state.
+    let at_path = match tokio::fs::metadata(path).await {
+        Ok(meta) => FileRevision::of(&meta),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(unreadable(error)),
+    };
+    #[cfg(test)]
+    let (before, after, at_path) = match COORDINATION_REVISION.try_with(|revision| *revision) {
+        Ok(revision) => (Some(revision), Some(revision), Some(revision)),
+        Err(_) => (before, after, at_path),
+    };
+    let stable = before.is_some() && before == after && after == at_path;
+    let held = if let Err(error) = read {
+        let detail = unreadable(error);
+        if !stable {
+            // A concurrent rewrite can make this read fail *and* leave invalid bytes for a
+            // retry. That must not turn this failed, unverified read into permission.
+            return Err(detail);
+        }
+        Held::Invalid(ProjectReadError::Unavailable(detail))
+    } else if raw.trim().is_empty() {
+        Held::Valid(CoordinationOverride::new())
+    } else {
+        match serde_yaml::from_str::<CoordinationOverride>(&raw) {
+            Ok(parsed) => match normalize_coordination_override(parsed) {
+                Ok(overrides) => Held::Valid(overrides),
+                Err(error) => Held::Invalid(ProjectReadError::Invalid(error)),
+            },
+            Err(error) => Held::Invalid(ProjectReadError::Invalid(format!(
+                "invalid coordination overrides in {}: {error}",
+                path.display()
+            ))),
+        }
+    };
+    Ok(ProjectFileRead {
+        held,
+        stable,
+    })
 }
 
 /// Accept only published coordination leaves, each already inside its range, so
@@ -1513,6 +1937,786 @@ mod tests {
             .await
             .unwrap();
         assert!(effective_recovery_policy(Some(dir.path())).await.is_err());
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn turn_recovery_policy_keeps_the_last_valid_project_value() {
+        use refact_core::recovery::RecoveryPolicySource;
+        reset_for_test();
+        let mut global = TrajectoryRuntimeSettings::default();
+        global.coordination.recovery_delay_ms = 123;
+        install_live(&global);
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = project_coordination_path(dir.path());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, "recovery_max_retries: 101\n")
+            .await
+            .unwrap();
+        let ((policy, source), notice) = turn_recovery_policy(Some(dir.path())).await.unwrap();
+        assert_eq!(source, RecoveryPolicySource::Global);
+        assert_eq!(policy.delay_ms, 123);
+        let notice = notice.expect("an unusable file is reported");
+        assert!(
+            notice.contains("recovery_max_retries") && notice.contains("global"),
+            "{notice}"
+        );
+
+        tokio::fs::write(&path, "recovery_max_retries: 7\n")
+            .await
+            .unwrap();
+        let ((policy, source), notice) = turn_recovery_policy(Some(dir.path())).await.unwrap();
+        assert_eq!(
+            (policy.max_retries, source, notice),
+            (7, RecoveryPolicySource::Project, None)
+        );
+
+        let broken = [
+            "recovery_max_retries: [\n",
+            "unknown_key: 1\n",
+            "recovery_delay_ms: x\n",
+        ];
+        for broken in broken {
+            tokio::fs::write(&path, broken).await.unwrap();
+            let ((policy, source), notice) = turn_recovery_policy(Some(dir.path())).await.unwrap();
+            assert_eq!(source, RecoveryPolicySource::Project, "{broken}");
+            assert_eq!((policy.max_retries, policy.delay_ms), (7, 123), "{broken}");
+            assert!(
+                notice.is_some_and(|notice| notice.contains("last valid")),
+                "{broken}"
+            );
+            assert!(
+                effective_recovery_policy(Some(dir.path())).await.is_err(),
+                "{broken}"
+            );
+        }
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+        let ((policy, _), notice) = turn_recovery_policy(Some(dir.path())).await.unwrap();
+        assert_eq!(policy.max_retries, 7);
+        assert!(
+            notice.is_some(),
+            "a read error other than NotFound is reported"
+        );
+
+        let other_path = project_coordination_path(other.path());
+        tokio::fs::create_dir_all(other_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&other_path, "recovery_max_retries: 101\n")
+            .await
+            .unwrap();
+        let ((policy, source), notice) = turn_recovery_policy(Some(other.path())).await.unwrap();
+        assert_eq!(
+            source,
+            RecoveryPolicySource::Global,
+            "another project's value never applies"
+        );
+        assert_eq!(policy.max_retries, global.coordination.recovery_max_retries);
+        assert!(notice.is_some());
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn settings_fallback_notice_names_the_file_once() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = project_coordination_path(dir.path());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, "recovery_max_retries: [\n")
+            .await
+            .unwrap();
+        let (_, notice) = turn_recovery_policy(Some(dir.path())).await.unwrap();
+        let notice = notice.expect("an unusable file is reported");
+        assert_eq!(
+            notice.matches(&path.display().to_string()).count(),
+            1,
+            "{notice}"
+        );
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn python_fallback_keeps_the_last_valid_value_and_fails_closed_cold() {
+        reset_for_test();
+        let (dir, cold) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = project_coordination_path(dir.path());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &path,
+            "python_tool_enabled: false\nrecovery_max_retries: 4\n",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .python_tool_enabled
+        );
+        tokio::fs::write(&path, "python_tool_enabled: maybe\n")
+            .await
+            .unwrap();
+        assert!(
+            coordination_for_project(dir.path()).await.is_err(),
+            "other readers fail closed"
+        );
+        let (settings, notice) = python_coordination_for_project(dir.path())
+            .await
+            .expect("the last valid project value applies");
+        assert!(
+            !settings.python_tool_enabled,
+            "a switch keeps its last valid project value"
+        );
+        assert_eq!(settings.recovery_max_retries, 4);
+        assert!(notice.is_some());
+        let cold_path = project_coordination_path(cold.path());
+        tokio::fs::create_dir_all(cold_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cold_path, "python_tool_enabled: maybe\n")
+            .await
+            .unwrap();
+        assert!(
+            python_coordination_for_project(cold.path()).await.is_err(),
+            "a never-valid file has no global fallback for its switches"
+        );
+        reset_for_test();
+    }
+
+    async fn write_project_coordination(root: &Path, yaml: &str) -> PathBuf {
+        let path = project_coordination_path(root);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, yaml).await.unwrap();
+        path
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_read_parked_in_its_file_never_delays_another_reader() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        write_project_coordination(dir.path(), "recovery_max_retries: 3\n").await;
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let root = dir.path().to_path_buf();
+        let parked = tokio::spawn(
+            COORDINATION_IN_READ_GATE.scope((entered.clone(), release.clone()), async move {
+                coordination_for_project(&root).await
+            }),
+        );
+        entered.notified().await;
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), coordination_for_project(dir.path()))
+                .await
+                .expect("a read waited for another reader's file I/O");
+        assert_eq!(read.unwrap().recovery_max_retries, 3);
+        let turn = tokio::time::timeout(
+            Duration::from_secs(2),
+            turn_recovery_policy(Some(dir.path())),
+        )
+        .await
+        .expect("a turn start waited for another reader's file I/O");
+        assert_eq!(turn.unwrap().0 .0.max_retries, 3);
+        release.notify_one();
+        assert_eq!(parked.await.unwrap().unwrap().recovery_max_retries, 3);
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r10_failed_read_of_a_replaced_file_cannot_reuse_a_prior_allow() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = write_project_coordination(root, "python_tool_enabled: true\n").await;
+        assert!(python_coordination_for_project(root).await.unwrap().0.python_tool_enabled);
+        // A stable invalid document and a stable unreadable (non-UTF8) file both have an
+        // exact project fallback, and neither can be used without reporting it.
+        for bytes in [&b"python_tool_enabled: [\n"[..], &[0xff][..]] {
+            tokio::fs::write(&path, bytes).await.unwrap();
+            let (settings, notice) = python_coordination_for_project(root).await.unwrap();
+            assert!(settings.python_tool_enabled);
+            assert!(notice.is_some_and(|s| s.contains("last valid project")));
+        }
+        let deny = path.with_extension("staged");
+        tokio::fs::write(&deny, "python_tool_enabled: false\n").await.unwrap();
+        let (opened, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = COORDINATION_OPENED_GATE.scope(
+            (opened.clone(), release.clone()), python_coordination_for_project(root),
+        );
+        let replace = async {
+            opened.notified().await;
+            tokio::fs::rename(&deny, &path).await.unwrap();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::join!(read, replace);
+        assert!(!result.is_ok_and(|(s, _)| s.python_tool_enabled),
+            "the failed read of the replaced file resurrected an allow");
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r10_in_place_rewrite_that_breaks_a_read_cannot_reuse_a_prior_allow() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project_coordination(dir.path(), "python_tool_enabled: true\n").await;
+        assert!(python_coordination_for_project(dir.path()).await.unwrap().0.python_tool_enabled);
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let read = COORDINATION_IN_READ_GATE.scope(
+            (entered.clone(), release.clone()), python_coordination_for_project(dir.path()),
+        );
+        let rewrite = async {
+            entered.notified().await;
+            tokio::fs::write(&path, [0xff]).await.unwrap();
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(read, rewrite)
+        }).await.expect("an unverified I/O error was retried");
+        assert!(result.is_err(), "a rewrite that broke the read resurrected an allow");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r10_unstamped_open_failure_cannot_reuse_a_prior_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project_coordination(dir.path(), "python_tool_enabled: true\n").await;
+        assert!(python_coordination_for_project(dir.path()).await.unwrap().0.python_tool_enabled);
+        tokio::fs::remove_file(&path).await.unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(python_coordination_for_project(dir.path()).await.is_err(),
+            "no handle or path stamp established what failed to open");
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r9_exhausted_reads_do_not_authorize_prior_allow() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        write_project_coordination(
+            dir.path(),
+            "python_tool_enabled: true\nrecovery_max_retries: 3\n",
+        )
+        .await;
+        coordination_for_project(dir.path()).await.unwrap();
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let root = dir.path().to_path_buf();
+        let reader = tokio::spawn(
+            COORDINATION_IN_READ_GATE.scope((entered.clone(), release.clone()), async move {
+                python_coordination_for_project(&root).await
+            }),
+        );
+        // The file changes (and grows) during every read that reader makes of it.
+        let mut changed = String::from("python_tool_enabled: false\nrecovery_max_retries: 15\n");
+        for _ in 0..PROJECT_READS {
+            entered.notified().await;
+            write_project_coordination(dir.path(), &changed).await;
+            changed.push('\n');
+            release.notify_one();
+        }
+        assert!(
+            reader.await.unwrap().is_err(),
+            "unstable file reauthorized a prior allow"
+        );
+        // A subsequent stable malformed file legitimately uses the exact project's last valid
+        // overrides, not the content of an unstable read, and reports that it did so.
+        write_project_coordination(dir.path(), "recovery_max_retries: [\n").await;
+        let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert_eq!(
+            settings.recovery_max_retries, 3,
+            "a read that saw the file change was published"
+        );
+        assert!(settings.python_tool_enabled);
+        assert!(notice.is_some_and(|s| s.contains("last valid project")));
+        let cold = tempfile::tempdir().unwrap();
+        write_project_coordination(cold.path(), "python_tool_enabled: maybe\n").await;
+        assert!(python_coordination_for_project(cold.path()).await.is_err());
+        reset_for_test();
+    }
+
+    /// A unix editor replaces a file by renaming over it, even while a reader holds it open.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_read_of_a_replaced_file_never_authorizes_its_old_content() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = project_coordination_path(dir.path());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let staged = path.with_extension("yaml.staged");
+        let deny = "python_tool_enabled: false\nrecovery_max_retries: 5\n";
+        tokio::fs::write(&staged, deny).await.unwrap();
+        let allow = "python_tool_enabled: true\nrecovery_max_retries: 3\n";
+        write_project_coordination(dir.path(), allow).await;
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let root = dir.path().to_path_buf();
+        let replaced = tokio::spawn(
+            COORDINATION_OPENED_GATE.scope((entered.clone(), release.clone()), async move {
+                coordination_for_project(&root).await
+            }),
+        );
+        // That read holds the allow open while the deny replaces it at the path.
+        entered.notified().await;
+        tokio::fs::rename(&staged, &path).await.unwrap();
+        assert!(
+            !coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .python_tool_enabled
+        );
+        // That read and any read of its own after it go on.
+        let releaser = tokio::spawn(async move {
+            loop {
+                release.notify_one();
+                entered.notified().await;
+            }
+        });
+        // Its caller acts on the newest observation, the deny, never on the allow it read.
+        let replaced = replaced.await.unwrap().unwrap();
+        releaser.abort();
+        assert!(
+            !replaced.python_tool_enabled,
+            "the replaced allow authorized its caller"
+        );
+        assert_eq!(replaced.recovery_max_retries, 5);
+
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "a read of the replaced file brought back its allow"
+        );
+        assert_eq!(settings.recovery_max_retries, 5);
+        assert!(notice.is_some());
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_valid_read_lets_the_next_fallback_log_again() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project_coordination(dir.path(), "recovery_max_retries: 101\n").await;
+        assert!(turn_recovery_policy(Some(dir.path()))
+            .await
+            .unwrap()
+            .1
+            .is_some());
+        assert!(logged_fallbacks().contains_key(&path));
+        write_project_coordination(dir.path(), "recovery_max_retries: 2\n").await;
+        coordination_for_project(dir.path()).await.unwrap();
+        assert!(
+            !logged_fallbacks().contains_key(&path),
+            "a valid read kept the earlier failure muted"
+        );
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r9_allow_read_first_then_rename_before_open() {
+        read_deny_after_allow(true).await;
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn r9_allow_read_first_then_rewrite_open_inode() {
+        read_deny_after_allow(false).await;
+    }
+
+    async fn read_deny_after_allow(before_open: bool) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_project_coordination(dir.path(), "python_tool_enabled: true\n").await;
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let root = dir.path().to_path_buf();
+        let gate = if before_open {
+            &COORDINATION_BEFORE_READ_GATE
+        } else {
+            &COORDINATION_OPENED_GATE
+        };
+        let earlier = tokio::spawn(gate.scope((entered.clone(), release.clone()), async move {
+            python_coordination_for_project(&root).await
+        }));
+        entered.notified().await;
+        let (allow, notice) = tokio::time::timeout(
+            Duration::from_secs(2),
+            python_coordination_for_project(dir.path()),
+        )
+        .await
+        .expect("independent reader blocked")
+        .unwrap();
+        assert!(allow.python_tool_enabled && notice.is_none());
+        let deny = "python_tool_enabled: false\nrecovery_max_retries: 5\n";
+        if before_open {
+            let replacement = path.with_extension("tmp");
+            tokio::fs::write(&replacement, deny).await.unwrap();
+            tokio::fs::rename(&replacement, &path).await.unwrap();
+        } else {
+            tokio::fs::write(&path, deny).await.unwrap();
+        }
+        release.notify_one();
+        let (observed, notice) = earlier.await.unwrap().unwrap();
+        assert!(
+            !observed.python_tool_enabled,
+            "stable, later-observed deny discarded"
+        );
+        assert!(notice.is_none());
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "later fallback revived displaced allow"
+        );
+        assert_eq!(settings.recovery_max_retries, 5);
+        assert!(notice.is_some_and(|s| s.contains("last valid project")));
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn conflicting_valid_observations_then_invalid_file_cannot_restore_allow() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        write_project_coordination(dir.path(), "python_tool_enabled: true\n").await;
+        let before = Arc::new(Notify::new());
+        let open = Arc::new(Notify::new());
+        let read = Arc::new(Notify::new());
+        let publish = Arc::new(Notify::new());
+        let root = dir.path().to_owned();
+        let deny = tokio::spawn(COORDINATION_BEFORE_READ_GATE.scope(
+            (before.clone(), open.clone()),
+            COORDINATION_BEFORE_PUBLISH_GATE.scope((read.clone(), publish.clone()), async move {
+                python_coordination_for_project(&root).await
+            }),
+        ));
+        before.notified().await;
+        assert!(
+            python_coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .0
+                .python_tool_enabled
+        );
+        write_project_coordination(dir.path(), "python_tool_enabled: false\n").await;
+        open.notify_one();
+        read.notified().await;
+        // Neither conflicting observation proves which came last. A malformed reread must
+        // not revive the earlier allow via last-valid fallback.
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        publish.notify_one();
+        assert!(deny.await.unwrap().is_err());
+        assert!(python_coordination_for_project(dir.path()).await.is_err());
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn an_older_read_published_late_never_replaces_a_newer_deny() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let allow = "python_tool_enabled: true\nrecovery_max_retries: 3\n";
+        write_project_coordination(dir.path(), allow).await;
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let root = dir.path().to_path_buf();
+        let older = tokio::spawn(
+            COORDINATION_BEFORE_PUBLISH_GATE
+                .scope((entered.clone(), release.clone()), async move {
+                    coordination_for_project(&root).await
+                }),
+        );
+        // The older read has read the allow whole and not published it yet; the newer read
+        // publishes the deny without waiting for it.
+        entered.notified().await;
+        let deny = "python_tool_enabled: false\nrecovery_max_retries: 5\n";
+        write_project_coordination(dir.path(), deny).await;
+        let newer =
+            tokio::time::timeout(Duration::from_secs(2), coordination_for_project(dir.path()))
+                .await
+                .expect("a read waited for another reader");
+        assert!(!newer.unwrap().python_tool_enabled);
+        // The older read publishes last; its caller acts on the newer deny.
+        release.notify_one();
+        let older = older.await.unwrap().unwrap();
+        assert!(
+            !older.python_tool_enabled,
+            "an older read published late authorized its caller"
+        );
+        assert_eq!(older.recovery_max_retries, 5);
+
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "an older read published late brought back the allow the deny replaced"
+        );
+        assert_eq!(settings.recovery_max_retries, 5);
+        assert!(notice.is_some());
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn an_older_allow_with_the_same_stamps_never_replaces_a_deny() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        // The allow and the deny that replaced it land within one coarse tick: every read
+        // sees the same stamps, so a conflicting publication requires an independent reread.
+        let tick = FileRevision {
+            changed_ns: 1,
+            modified_ns: 1,
+            len: 1,
+            dev: 1,
+            ino: 1,
+        };
+        let allow = "python_tool_enabled: true\nrecovery_max_retries: 3\n";
+        let deny = "python_tool_enabled: false\nrecovery_max_retries: 5\n";
+        // `true`: the older allow is published after the deny; `false`: before it.
+        for allow_last in [true, false] {
+            reset_for_test();
+            let dir = tempfile::tempdir().unwrap();
+            write_project_coordination(dir.path(), allow).await;
+            let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let root = dir.path().to_path_buf();
+            let mut older = Some(tokio::spawn(
+                COORDINATION_REVISION.scope(
+                    tick,
+                    COORDINATION_BEFORE_PUBLISH_GATE
+                        .scope((entered.clone(), release.clone()), async move {
+                            python_coordination_for_project(&root).await
+                        }),
+                ),
+            ));
+            // The older read has read the allow and not published it yet.
+            entered.notified().await;
+            if !allow_last {
+                release.notify_one();
+                older.take().unwrap().await.unwrap().unwrap();
+            }
+            write_project_coordination(dir.path(), deny).await;
+            let (newer, _) = COORDINATION_REVISION
+                .scope(tick, python_coordination_for_project(dir.path()))
+                .await
+                .unwrap();
+            assert!(!newer.python_tool_enabled, "allow last: {allow_last}");
+            if let Some(older) = older.take() {
+                release.notify_one();
+                let (older, _) = older.await.unwrap().unwrap();
+                assert!(
+                    !older.python_tool_enabled,
+                    "an older allow published after the deny authorized its caller"
+                );
+            }
+
+            write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+            let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+            assert!(
+                !settings.python_tool_enabled,
+                "allow last: {allow_last}: a malformed edit fell back to the allow"
+            );
+            assert_eq!(settings.recovery_max_retries, 5, "allow last: {allow_last}");
+            assert!(notice.is_some());
+        }
+        reset_for_test();
+    }
+
+    /// Stamps a read observes: the hook stands in for a filesystem whose copies keep their
+    /// stamps (Windows, FAT) or a clock stepped back.
+    fn stamped(nanos: i128) -> FileRevision {
+        FileRevision {
+            changed_ns: nanos,
+            modified_ns: nanos,
+            len: 1,
+            dev: 1,
+            ino: 1,
+        }
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_deny_copied_over_with_older_stamps_is_acted_on() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let allow = "python_tool_enabled: true\nrecovery_max_retries: 3\n";
+        let path = write_project_coordination(dir.path(), allow).await;
+        let (warm, _) = COORDINATION_REVISION
+            .scope(stamped(2_000), python_coordination_for_project(dir.path()))
+            .await
+            .unwrap();
+        assert!(warm.python_tool_enabled);
+        // A deny copied over the file keeps the older stamps it was written with.
+        let staged = dir.path().join("deny.yaml");
+        std::fs::write(
+            &staged,
+            "python_tool_enabled: false\nrecovery_max_retries: 5\n",
+        )
+        .unwrap();
+        std::fs::copy(&staged, &path).unwrap();
+        let (settings, _) = COORDINATION_REVISION
+            .scope(stamped(1_000), python_coordination_for_project(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "a deny with older stamps was ignored"
+        );
+        assert_eq!(settings.recovery_max_retries, 5);
+        reset_for_test();
+    }
+
+    /// The same without the hook: a Windows copy keeps the source's last write time.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_deny_copied_over_with_its_older_write_time_is_acted_on() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let allow = "python_tool_enabled: true\nrecovery_max_retries: 3\n";
+        let path = write_project_coordination(dir.path(), allow).await;
+        let (warm, _) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(warm.python_tool_enabled);
+        let staged = dir.path().join("deny.yaml");
+        std::fs::write(
+            &staged,
+            "python_tool_enabled: false\nrecovery_max_retries: 5\n",
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
+        std::fs::copy(&staged, &path).unwrap();
+        let (settings, _) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "a deny with an older write time was ignored"
+        );
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn a_prepopulated_directory_moved_into_place_is_acted_on() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let prepared = elsewhere.path().join(".refact");
+        std::fs::create_dir_all(&prepared).unwrap();
+        std::fs::write(
+            prepared.join("coordination.yaml"),
+            "python_tool_enabled: false\nrecovery_max_retries: 5\n",
+        )
+        .unwrap();
+        // The project has no settings yet: its absence is committed.
+        let (absent, _) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(absent.python_tool_enabled);
+        // The prepared directory moves into place; its file keeps its older stamps.
+        std::fs::rename(&prepared, dir.path().join(".refact")).unwrap();
+        let (settings, _) = COORDINATION_REVISION
+            .scope(stamped(1), python_coordination_for_project(dir.path()))
+            .await
+            .unwrap();
+        assert!(
+            !settings.python_tool_enabled,
+            "a deny moved into place was ignored"
+        );
+        assert_eq!(settings.recovery_max_retries, 5);
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn an_absent_file_never_seeds_the_python_switches() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        // Catalog and prompt warm-up read the project while it has no file.
+        coordination_for_project(dir.path()).await.unwrap();
+        assert!(python_coordination_for_project(dir.path())
+            .await
+            .unwrap()
+            .1
+            .is_none());
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        assert!(
+            python_coordination_for_project(dir.path()).await.is_err(),
+            "an absent file seeded the Python switches"
+        );
+
+        // A deleted file ends what it last held.
+        let path = write_project_coordination(dir.path(), "python_tool_enabled: false\n").await;
+        assert!(
+            !python_coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .0
+                .python_tool_enabled
+        );
+        tokio::fs::remove_file(&path).await.unwrap();
+        coordination_for_project(dir.path()).await.unwrap();
+        write_project_coordination(dir.path(), "python_tool_enabled: maybe\n").await;
+        assert!(
+            python_coordination_for_project(dir.path()).await.is_err(),
+            "a deleted file's old content came back"
+        );
+        reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial(runtime_settings)]
+    async fn other_project_readers_stay_fail_closed_after_a_valid_file() {
+        reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        write_project_coordination(
+            dir.path(),
+            "python_tool_enabled: false\nrecovery_max_retries: 4\nlaunch_source_bytes: 4096\n",
+        )
+        .await;
+        assert_eq!(
+            coordination_for_project(dir.path())
+                .await
+                .unwrap()
+                .launch_source_bytes,
+            4096
+        );
+        write_project_coordination(dir.path(), "launch_source_bytes: 0\n").await;
+        assert!(
+            coordination_for_project(dir.path()).await.is_err(),
+            "a launch limit fell back to the last valid file"
+        );
+        // Only the decided Python paths keep the exact file's last valid value.
+        let (settings, notice) = python_coordination_for_project(dir.path()).await.unwrap();
+        assert!(!settings.python_tool_enabled);
+        assert_eq!(settings.recovery_max_retries, 4);
+        assert!(notice.is_some_and(|notice| notice.contains("last valid")));
         reset_for_test();
     }
 

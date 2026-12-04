@@ -145,6 +145,25 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn r11_http_artifact_resolve_rejects_warm_malformed_settings() {
+        use crate::tools::tool_python::tests::{fixture, warm_malformed_workspace};
+        let (dir, app, _ccx) = fixture().await;
+        warm_malformed_workspace(dir.path(), &app).await;
+        let error = handle_v1_artifacts_resolve(
+            State(app),
+            Query(ArtifactQuery {
+                chat_id: "python-test".into(),
+                path: "report.html".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.message, "project coordination settings invalid");
+    }
+
+    #[tokio::test]
     async fn artifacts_resolve_existing_missing_and_unknown_without_creating() {
         let temp = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;

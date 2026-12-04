@@ -159,6 +159,7 @@ async fn logs_refuse_when_the_privacy_policy_cannot_be_loaded() {
         plan: Default::default(),
         run: None,
         completing: Default::default(),
+        settings_notice_owner: None,
     };
     for name in ["system.logs", "system.errors"] {
         let function = super::super::lookup(name).unwrap();

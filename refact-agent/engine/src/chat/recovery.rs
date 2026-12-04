@@ -52,19 +52,22 @@ pub fn apply_model_patch(session: &mut ChatSession, model: &str) -> bool {
 }
 
 pub async fn install_budget(session_arc: &Arc<Mutex<ChatSession>>) -> Result<(), String> {
-    let (root, overrides, existing) = {
+    let (root, overrides, existing, owner) = {
         let s = session_arc.lock().await;
         (
             s.work_project_root.clone(),
             s.thread.recovery_policy.clone().filter(|p| !p.is_empty()),
             s.recovery_budget.clone(),
+            SettingsNoticeOwner::capture(&s),
         )
     };
     if existing.is_some() {
         return Ok(());
     }
-    let (policy, mut source) =
-        crate::runtime_settings::effective_recovery_policy(root.as_deref()).await?;
+    let ((policy, mut source), notice) =
+        crate::runtime_settings::turn_recovery_policy(root.as_deref()).await?;
+    // A per-thread override that sets every field uses no project or global value.
+    let notice = notice.filter(|_| !overrides.as_ref().is_some_and(sets_every_field));
     let policy = if let Some(overrides) = overrides {
         source = RecoveryPolicySource::Thread;
         overrides.resolve(policy)?
@@ -72,9 +75,256 @@ pub async fn install_budget(session_arc: &Arc<Mutex<ChatSession>>) -> Result<(),
         policy
     };
     let mut session = session_arc.lock().await;
+    if let Some(notice) = notice {
+        queue_settings_notice(&mut session, &owner, None, notice);
+    }
     session.recovery_policy_source = source;
     session.recovery_budget = Some(Arc::new(RecoveryBudget::new(policy)));
     Ok(())
+}
+
+pub(crate) fn sets_every_field(overrides: &RecoveryPolicyOverrides) -> bool {
+    overrides.mode.is_some()
+        && overrides.max_retries.is_some()
+        && overrides.delay_ms.is_some()
+        && overrides.total_timeout_ms.is_some()
+}
+
+const SETTINGS_NOTICE_SOURCE: &str = "chat.recovery_settings";
+const SETTINGS_NOTICE_OWNER: &str = "settings_notice_owner";
+const SETTINGS_NOTICE_ATTEMPT: &str = "settings_notice_attempt";
+
+/// The turn a settings notice belongs to, captured from the live session before the operation
+/// awaits its settings: the session incarnation, its enrichment epoch (which a stop, restore
+/// or truncation advances) and its prompt. The notice is shown only while all three hold.
+#[derive(Clone)]
+pub(crate) struct SettingsNoticeOwner {
+    chat: String,
+    attempt: Option<std::sync::Arc<super::goal_execution::GoalExecution>>,
+    session: uuid::Uuid,
+    epoch: u64,
+    prompt: Option<String>,
+}
+
+impl SettingsNoticeOwner {
+    pub(crate) fn capture(session: &ChatSession) -> Self {
+        Self {
+            chat: session.chat_id.clone(),
+            attempt: None,
+            session: session.delivery_save_id,
+            epoch: session.instant_enrichment_epoch(),
+            prompt: super::instant_enrichment::current_prompt_id(session).map(str::to_owned),
+        }
+    }
+
+    /// The owner of the current turn of `chat_id`, when that chat is open.
+    pub(crate) async fn of_chat(app: &crate::app_state::AppState, chat_id: &str) -> Option<Self> {
+        let session = app.chat.sessions.read().await.get(chat_id).cloned()?;
+        let session = session.lock().await;
+        Some(Self::capture(&session))
+    }
+
+    /// Nested and detached calls inherit the outer invocation's admission identity, not the
+    /// goal execution (if any) that happens to occupy the chat when the fallback is reported.
+    pub(crate) fn in_attempt(
+        mut self,
+        attempt: Option<std::sync::Arc<super::goal_execution::GoalExecution>>,
+    ) -> Self {
+        self.attempt = attempt;
+        self
+    }
+
+    /// A workspace can belong to another chat; its fallback still belongs to the caller.
+    pub(crate) async fn notify(&self, app: &crate::app_state::AppState, notice: String) {
+        notify_settings_fallback(app, &self.chat, Some(self.clone()), notice).await;
+    }
+
+    fn marker(&self) -> serde_json::Value {
+        serde_json::json!({
+            "session": self.session.to_string(),
+            "epoch": self.epoch,
+            "prompt": self.prompt,
+        })
+    }
+}
+
+/// Shows a settings fallback notice in the turn that owns it. The fallback was logged where it
+/// happened, so a notice without a live owner (none could be captured, the chat closed, or its
+/// turn passed, stopped or was restored) is dropped.
+pub(crate) async fn notify_settings_fallback(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    owner: Option<SettingsNoticeOwner>,
+    notice: String,
+) {
+    let Some(owner) = owner else {
+        tracing::info!("settings notice dropped: no owning turn in chat {chat_id}");
+        return;
+    };
+    if let Some(attempt) = owner.attempt.clone() {
+        notify_settings_fallback_in(app, &attempt, Some(owner), notice).await;
+        return;
+    }
+    let Some(session) = app.chat.sessions.read().await.get(chat_id).cloned() else {
+        return;
+    };
+    land_settings_notice(&mut *session.lock().await, &owner, None, notice);
+}
+
+/// The same for a durable goal attempt. Enqueueing is where the notice is admitted: the
+/// attempt's authority is validated against the durable store before the chat is locked, so no
+/// store I/O ever holds the chat, and under the lock the attempt is checked in memory. A notice
+/// that waits for a boundary names its attempt; the drain rechecks in memory only that the
+/// attempt still holds the chat, so a revocation only the durable store has recorded by then
+/// can still let this UI-only notice land.
+pub(crate) async fn notify_settings_fallback_in(
+    app: &crate::app_state::AppState,
+    attempt: &super::goal_execution::GoalExecution,
+    owner: Option<SettingsNoticeOwner>,
+    notice: String,
+) {
+    let Some(owner) = owner else {
+        tracing::info!("settings notice dropped: no owning turn in a durable goal attempt");
+        return;
+    };
+    if let Err(error) = attempt.authority.validate().await {
+        tracing::info!(%error, "settings notice dropped: its durable goal attempt lost its authority");
+        return;
+    }
+    let id = attempt.id();
+    let landed = attempt
+        .with_live_in_memory(app, |session| {
+            land_settings_notice(session, &owner, Some(id), notice)
+        })
+        .await;
+    if landed.is_none() {
+        tracing::info!(
+            "settings notice dropped: its durable goal attempt no longer holds the chat"
+        );
+    }
+}
+
+fn land_settings_notice(
+    session: &mut ChatSession,
+    owner: &SettingsNoticeOwner,
+    attempt: Option<u64>,
+    notice: String,
+) {
+    // At rest no later boundary of this turn would deliver it: it lands now, under the lock
+    // its attempt was checked under. In a running turn it waits for a boundary of that turn,
+    // naming its attempt.
+    let at_rest = session.turn_finished();
+    queue_settings_notice(session, owner, attempt.filter(|_| !at_rest), notice);
+    if at_rest {
+        session.settle_settings_notices();
+    }
+}
+
+pub(crate) fn has_queued_settings_notice(session: &ChatSession) -> bool {
+    session
+        .post_tool_side_effects
+        .iter()
+        .any(is_settings_notice)
+}
+
+/// The marker of the current turn's owner; the post-tool drain reads it once per batch.
+pub(crate) fn current_owner_marker(session: &ChatSession) -> serde_json::Value {
+    SettingsNoticeOwner::capture(session).marker()
+}
+
+/// The durable goal attempt that holds this chat now, as far as memory shows (the durable
+/// store is not asked here): notices it queued may land.
+pub(crate) fn current_settings_attempt(session: &ChatSession) -> Option<u64> {
+    session
+        .project_goal_execution
+        .as_ref()
+        .filter(|attempt| attempt.matches(session))
+        .map(|attempt| attempt.id())
+}
+
+/// Whether a drained side effect may land now. A settings notice must still be owned by the
+/// current turn, and one a durable attempt queued by an attempt that still holds the chat; its
+/// markers never reach the history.
+pub(crate) fn claim_side_effect(
+    current: Option<&serde_json::Value>,
+    attempt: Option<u64>,
+    message: &mut crate::call_validation::ChatMessage,
+) -> bool {
+    if !is_settings_notice(message) {
+        return true;
+    }
+    let owned = message.extra.remove(SETTINGS_NOTICE_OWNER).as_ref() == current;
+    let held = message
+        .extra
+        .remove(SETTINGS_NOTICE_ATTEMPT)
+        .is_none_or(|queued| attempt.is_some_and(|attempt| queued == serde_json::json!(attempt)));
+    if !owned {
+        tracing::info!("settings notice dropped: its turn has passed");
+    } else if !held {
+        tracing::info!(
+            "settings notice dropped: its durable goal attempt no longer holds the chat"
+        );
+    }
+    owned && held
+}
+
+pub(crate) fn is_settings_notice(message: &crate::call_validation::ChatMessage) -> bool {
+    message
+        .extra
+        .get("event")
+        .and_then(|event| event.get("source"))
+        == Some(&serde_json::json!(SETTINGS_NOTICE_SOURCE))
+}
+
+/// One UI-only notice per prompt, queued for its own turn. It lands at the next delivery
+/// boundary, after the prepared enrichment was matched against the history it was captured
+/// from; notices from passed turns never stand in for it.
+fn queue_settings_notice(
+    session: &mut ChatSession,
+    owner: &SettingsNoticeOwner,
+    attempt: Option<u64>,
+    text: String,
+) {
+    let current = current_owner_marker(session);
+    if owner.marker() != current {
+        tracing::info!("settings notice dropped: its turn has passed");
+        return;
+    }
+    let queued = session.post_tool_side_effects.len();
+    session.post_tool_side_effects.retain(|message| {
+        !is_settings_notice(message) || message.extra.get(SETTINGS_NOTICE_OWNER) == Some(&current)
+    });
+    if session.post_tool_side_effects.len() < queued {
+        tracing::info!("settings notice dropped: its turn has passed");
+    }
+    let same = |message: &crate::call_validation::ChatMessage| {
+        message.content.content_text_only() == text && is_settings_notice(message)
+    };
+    let shown = session.post_tool_side_effects.iter().any(same)
+        || session
+            .messages
+            .iter()
+            .rev()
+            .take_while(|message| message.role != "user")
+            .any(same);
+    if !shown {
+        let mut notice = super::internal_roles::event(
+            super::internal_roles::EventSubkind::SystemNotice,
+            SETTINGS_NOTICE_SOURCE,
+            serde_json::json!({}),
+            text,
+        );
+        notice
+            .extra
+            .insert("_ui_only".into(), serde_json::json!(true));
+        notice.extra.insert(SETTINGS_NOTICE_OWNER.into(), current);
+        if let Some(attempt) = attempt {
+            notice
+                .extra
+                .insert(SETTINGS_NOTICE_ATTEMPT.into(), serde_json::json!(attempt));
+        }
+        session.queue_post_tool_side_effect(notice);
+    }
 }
 
 pub fn exhaust_deadline(session: &mut ChatSession, budget: &Arc<RecoveryBudget>) {
@@ -670,6 +920,304 @@ mod tests {
             session.messages[1].extra["recovery_record"],
             stamped_value(session.runtime.recovery.as_ref().unwrap())
         );
+    }
+
+    async fn settings_notice_session(project: &std::path::Path) -> Arc<Mutex<ChatSession>> {
+        let path = crate::runtime_settings::project_coordination_path(project);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "recovery_max_retries: 101\n").unwrap();
+        let mut session = ChatSession::new(format!("settings-notice-{}", uuid::Uuid::new_v4()));
+        session.work_project_root = Some(project.to_path_buf());
+        let prompt = crate::call_validation::ChatMessage::new("user".into(), "hello".into());
+        session.add_message(prompt);
+        Arc::new(Mutex::new(session))
+    }
+
+    fn settings_notices(session: &ChatSession) -> usize {
+        let source = serde_json::json!("chat.recovery_settings");
+        session
+            .messages
+            .iter()
+            .chain(session.post_tool_side_effects.iter())
+            .filter(|m| m.extra.get("event").and_then(|e| e.get("source")) == Some(&source))
+            .count()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn settings_notice_settles_when_the_turn_ends_before_its_boundary() {
+        crate::runtime_settings::reset_for_test();
+        let project = tempfile::tempdir().unwrap();
+        let session_arc = settings_notice_session(project.path()).await;
+        install_budget(&session_arc).await.unwrap();
+        let mut session = session_arc.lock().await;
+        let turn_only = crate::call_validation::ChatMessage::new("user".into(), "turn".into());
+        session.last_prompt_messages = vec![turn_only];
+        session.set_runtime_state(
+            SessionState::Error,
+            Some("failed before the boundary".into()),
+        );
+        assert!(
+            session.post_tool_side_effects.is_empty(),
+            "the notice stayed queued"
+        );
+        assert_eq!(settings_notices(&session), 1);
+        assert!(
+            session.last_prompt_messages.is_empty(),
+            "turn-only state was kept"
+        );
+        drop(session);
+        crate::runtime_settings::reset_for_test();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
+    async fn complete_thread_recovery_override_shows_no_settings_notice() {
+        crate::runtime_settings::reset_for_test();
+        let project = tempfile::tempdir().unwrap();
+        let session_arc = settings_notice_session(project.path()).await;
+        session_arc.lock().await.thread.recovery_policy = Some(RecoveryPolicyOverrides {
+            mode: Some(RecoveryMode::Transient),
+            max_retries: Some(1),
+            delay_ms: Some(0),
+            total_timeout_ms: Some(1_000),
+        });
+        install_budget(&session_arc).await.unwrap();
+        let session = session_arc.lock().await;
+        assert_eq!(session.recovery_policy_source, RecoveryPolicySource::Thread);
+        assert_eq!(settings_notices(&session), 0);
+        drop(session);
+        crate::runtime_settings::reset_for_test();
+    }
+
+    fn assistant_calling(id: &str) -> crate::call_validation::ChatMessage {
+        use crate::call_validation::{ChatMessage, ChatToolCall, ChatToolFunction};
+        ChatMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![ChatToolCall {
+                id: id.into(),
+                index: None,
+                function: ChatToolFunction {
+                    name: "python".into(),
+                    arguments: "{}".into(),
+                },
+                tool_type: "function".into(),
+                extra_content: None,
+                started_at_ms: None,
+                completed_at_ms: None,
+            }]),
+            ..Default::default()
+        }
+    }
+
+    fn tool_result(id: &str, text: &str) -> crate::call_validation::ChatMessage {
+        crate::call_validation::ChatMessage {
+            role: "tool".into(),
+            tool_call_id: id.into(),
+            content: crate::call_validation::ChatContent::SimpleText(text.into()),
+            ..Default::default()
+        }
+    }
+
+    fn roles(session: &ChatSession) -> Vec<String> {
+        session
+            .messages
+            .iter()
+            .map(|m| {
+                if is_settings_notice(m) {
+                    "notice".to_string()
+                } else {
+                    m.role.clone()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn board_interruption_keeps_settings_notices_out_of_an_open_tool_window() {
+        let mut session = ChatSession::new("settings-notice-window".into());
+        session.add_message(crate::call_validation::ChatMessage::new(
+            "user".into(),
+            "run it".into(),
+        ));
+        session.add_message(assistant_calling("call-1"));
+        session.set_runtime_state(SessionState::ExecutingTools, None);
+        queue_notice(&mut session, "Coordination settings were not applied.");
+        crate::chat::session_runtime::interrupt_board_execution(
+            &mut session,
+            crate::tasks::admission::ExecutionUnavailable::Missing,
+        );
+        assert_eq!(session.runtime.state, SessionState::Interrupted);
+        assert_eq!(
+            roles(&session),
+            ["user", "assistant"],
+            "a settings notice landed inside the open tool window"
+        );
+        assert!(
+            has_queued_settings_notice(&session) && session.pending_deliveries.is_empty(),
+            "the notice left its place in the post-tool queue"
+        );
+        session.clear_pending_tool_calls_for_interruption();
+        assert_eq!(
+            roles(&session),
+            ["user", "assistant", "tool"],
+            "the dangling tool call was not closed"
+        );
+        assert_eq!(session.messages[2].tool_call_id, "call-1");
+        session.drain_post_tool_side_effects();
+        assert_eq!(roles(&session), ["user", "assistant", "tool", "notice"]);
+        assert!(session.post_tool_side_effects.is_empty());
+    }
+
+    #[test]
+    fn same_state_terminal_update_delivers_a_queued_settings_notice() {
+        let mut session = ChatSession::new("settings-notice-same-state".into());
+        session.add_message(crate::call_validation::ChatMessage::new(
+            "user".into(),
+            "run it".into(),
+        ));
+        session.add_message(assistant_calling("call-1"));
+        session.set_runtime_state(SessionState::WaitingUserInput, None);
+        session.last_prompt_messages = vec![crate::call_validation::ChatMessage::new(
+            "user".into(),
+            "turn".into(),
+        )];
+        queue_notice(&mut session, "Coordination settings were not applied.");
+        // The tool window closes without a drain; the state is already terminal.
+        session.add_message(tool_result("call-1", "done"));
+        session.set_runtime_state(SessionState::WaitingUserInput, None);
+        assert_eq!(
+            roles(&session),
+            ["user", "assistant", "tool", "notice"],
+            "the same-state update stranded the notice"
+        );
+        assert!(session.post_tool_side_effects.is_empty());
+        assert!(
+            session.last_prompt_messages.is_empty(),
+            "turn-only state was kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_notices_show_only_in_the_turn_that_owns_them() {
+        let app = crate::app_state::AppState::from_gcx(
+            crate::global_context::tests::make_test_gcx().await,
+        )
+        .await;
+        let chat_id = format!("settings-notice-owner-{}", uuid::Uuid::new_v4());
+        let mut session = ChatSession::new(chat_id.clone());
+        session.add_message(crate::call_validation::ChatMessage::new(
+            "user".into(),
+            "first".into(),
+        ));
+        session.add_message(assistant_calling("call-1"));
+        session.add_message(tool_result("call-1", "running in the background"));
+        session.add_message(crate::call_validation::ChatMessage::new(
+            "assistant".into(),
+            "done".into(),
+        ));
+        session.set_runtime_state(SessionState::Completed, None);
+        let session = Arc::new(Mutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat_id.clone(), session.clone());
+        let first = SettingsNoticeOwner::of_chat(&app, &chat_id).await;
+        assert!(first.is_some());
+        let shown = |live: &ChatSession, text: &str| {
+            live.messages
+                .iter()
+                .chain(live.post_tool_side_effects.iter())
+                .any(|m| m.content.content_text_only() == text)
+        };
+
+        // At rest, in its own prompt: shown now, not held for a later turn.
+        notify_settings_fallback(&app, &chat_id, first.clone(), "first notice".into()).await;
+        {
+            let live = session.lock().await;
+            assert_eq!(
+                roles(&live).last().map(String::as_str),
+                Some("notice"),
+                "a notice at rest waited for a later turn"
+            );
+            assert!(live.post_tool_side_effects.is_empty());
+        }
+
+        // No owner could be established: dropped.
+        notify_settings_fallback(&app, &chat_id, None, "ownerless notice".into()).await;
+        // The next prompt is running: a late notice from the first turn is not shown in it.
+        {
+            let mut live = session.lock().await;
+            live.add_message(crate::call_validation::ChatMessage::new(
+                "user".into(),
+                "second".into(),
+            ));
+            live.set_runtime_state(SessionState::Generating, None);
+            live.turn_depth = 1;
+        }
+        notify_settings_fallback(&app, &chat_id, first, "late notice".into()).await;
+        // A turn that was stopped no longer owns its notices, even in the same prompt.
+        let second = SettingsNoticeOwner::of_chat(&app, &chat_id).await;
+        {
+            let mut live = session.lock().await;
+            live.abort_stream();
+            live.abort_flag.store(false, Ordering::SeqCst);
+            live.turn_depth = 0;
+        }
+        notify_settings_fallback(&app, &chat_id, second, "stopped notice".into()).await;
+        let mut live = session.lock().await;
+        live.set_runtime_state(SessionState::Completed, None);
+        live.drain_post_tool_side_effects();
+        for dropped in ["ownerless notice", "late notice", "stopped notice"] {
+            assert!(!shown(&*live, dropped), "{dropped} was shown");
+        }
+        assert!(live
+            .messages
+            .iter()
+            .all(|m| !m.extra.contains_key(SETTINGS_NOTICE_OWNER)));
+    }
+
+    /// Queues a settings notice for the session's current turn.
+    fn queue_notice(session: &mut ChatSession, text: &str) {
+        let owner = SettingsNoticeOwner::capture(session);
+        queue_settings_notice(session, &owner, None, text.into());
+    }
+
+    #[test]
+    fn a_notice_from_an_aborted_turn_never_shows_in_the_next_prompt() {
+        let mut session = ChatSession::new("settings-notice-aborted".into());
+        let first = crate::call_validation::ChatMessage::new("user".into(), "first".into());
+        session.add_message(first);
+        session.set_runtime_state(SessionState::Generating, None);
+        session.turn_depth = 1;
+        queue_notice(&mut session, "Coordination settings were not applied.");
+        session.abort_stream();
+        session.turn_depth = 0;
+        let second = crate::call_validation::ChatMessage::new("user".into(), "second".into());
+        session.add_message(second);
+        session.drain_post_tool_side_effects();
+        session.set_runtime_state(SessionState::Completed, None);
+        assert!(
+            !roles(&session).iter().any(|role| role == "notice"),
+            "a notice from the aborted turn showed in the next prompt"
+        );
+        assert!(!has_queued_settings_notice(&session));
+    }
+
+    #[test]
+    fn the_side_effect_drain_drops_a_notice_whose_prompt_passed() {
+        let mut session = ChatSession::new("settings-notice-passed".into());
+        let first = crate::call_validation::ChatMessage::new("user".into(), "first".into());
+        session.add_message(first);
+        session.add_message(assistant_calling("call-1"));
+        queue_notice(&mut session, "Coordination settings were not applied.");
+        session.add_message(tool_result("call-1", "done"));
+        let second = crate::call_validation::ChatMessage::new("user".into(), "second".into());
+        session.add_message(second);
+        session.drain_post_tool_side_effects();
+        assert_eq!(roles(&session), ["user", "assistant", "tool", "user"]);
+        assert!(session.post_tool_side_effects.is_empty());
     }
 
     #[test]

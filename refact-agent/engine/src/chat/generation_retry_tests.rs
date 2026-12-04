@@ -904,3 +904,97 @@ async fn deadline_cancels_pending_retry_stream() {
         .unwrap()
         .unwrap();
 }
+
+fn destination_caps(address: std::net::SocketAddr, default: &str) -> Arc<CodeAssistantCaps> {
+    let mut caps = CodeAssistantCaps::default();
+    caps.chat_models = IndexMap::new();
+    for id in ["x/default", "y/b"] {
+        caps.chat_models.insert(
+            id.to_string(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".to_string(),
+                    n_ctx: 8192,
+                    ..Default::default()
+                },
+                supports_temperature: false,
+                ..Default::default()
+            }),
+        );
+    }
+    caps.defaults.chat_default_model = default.to_string();
+    Arc::new(caps)
+}
+
+#[tokio::test]
+#[serial(coordination_metrics, runtime_settings)]
+async fn a_capsule_cleared_for_another_destination_never_reaches_the_provider() {
+    for (default_moves, sent) in [(false, true), (true, false)] {
+        let mut tasks = TestTasks::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = tasks.track(tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = read_provider_request(&mut socket).await;
+            let answer = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(body).unwrap()
+        }));
+        let (app, session_arc) = generation_fixture(address).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            destination_caps(address, "x/default"),
+            now,
+        )
+        .await;
+        {
+            let mut session = session_arc.lock().await;
+            // The default alias: the request resolves its model only when it is assembled.
+            session.thread.model = String::new();
+            session.add_message(crate::coordination::capsule::test_capsule_cleared_for(
+                "x/default",
+                "CAPSULE-CLEARED-FOR-X",
+            ));
+            session.add_message(ChatMessage::new("user".into(), "continue".into()));
+        }
+        if default_moves {
+            // Caps move the default to provider y before the request resolves its model.
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                destination_caps(address, "y/b"),
+                now,
+            )
+            .await;
+        }
+        let generation = tasks.track(tokio::spawn(start_generation(app, session_arc.clone())));
+        tokio::time::timeout(SAFETY_TIMEOUT, generation)
+            .await
+            .expect("generation must terminate")
+            .unwrap();
+        let body = tokio::time::timeout(SAFETY_TIMEOUT, provider)
+            .await
+            .expect("the provider received the request")
+            .unwrap();
+        assert_eq!(
+            body.contains("CAPSULE-CLEARED-FOR-X"),
+            sent,
+            "default moved: {default_moves}; request body: {body}"
+        );
+    }
+}

@@ -269,6 +269,8 @@ pub struct EngineCtx {
     /// Set by a handler whose approved change a task now completes even if the call ends: a
     /// timeout of the call then says so instead of leaving the outcome unexplained.
     pub completing: std::sync::Mutex<Option<String>>,
+    /// The turn that started the run, which owns its settings notices.
+    pub settings_notice_owner: Option<crate::chat::recovery::SettingsNoticeOwner>,
 }
 
 impl EngineCtx {

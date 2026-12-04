@@ -70,6 +70,8 @@ pub struct NestedDispatchConfig {
     /// The read rules of the run's file access, which `git()` applies to every file it shows.
     pub deny_read: refact_python_kernel::protocol::PathDenyRules,
     pub filename_filter: Option<refact_python_kernel::protocol::FilenameFilterSnapshot>,
+    /// The turn that started the run, which owns its settings notices even after it detaches.
+    pub settings_notice_owner: Option<crate::chat::recovery::SettingsNoticeOwner>,
 }
 
 pub struct NestedDispatcher {

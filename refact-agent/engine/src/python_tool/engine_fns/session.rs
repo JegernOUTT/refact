@@ -139,9 +139,13 @@ fn limits<'a>(
 async fn view(
     ctx: &EngineCtx,
 ) -> Result<crate::python_tool::workspace_view::WorkspaceView, EngineError> {
-    crate::python_tool::workspace_view::workspace_view(&ctx.app, &ctx.chat_id)
-        .await
-        .map_err(EngineError::Failed)
+    crate::python_tool::workspace_view::workspace_view_with_policy(
+        &ctx.app,
+        &ctx.chat_id,
+        crate::python_tool::ProjectSettingsRead::for_python_turn(ctx.settings_notice_owner.as_ref()),
+    )
+    .await
+    .map_err(EngineError::Failed)
 }
 
 fn status<'a>(

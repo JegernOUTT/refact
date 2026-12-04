@@ -4808,4 +4808,126 @@ mod recovery_acceptance_regressions {
             .any(|m| m.content.content_text_only() == "new user"));
         assert_ne!(session.runtime.state, SessionState::Error);
     }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn invalid_project_recovery_file_does_not_fail_regenerate() {
+        use crate::chat::generation_retry_tests::{generation_fixture, serve_statuses};
+        use refact_core::recovery::RecoveryPolicySource;
+
+        crate::runtime_settings::reset_for_test();
+        let project = tempfile::tempdir().unwrap();
+        let path = crate::runtime_settings::project_coordination_path(project.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "recovery_max_retries: 101\n").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, session_arc) = generation_fixture(listener.local_addr().unwrap()).await;
+        let answer = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answered\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (hits, provider) = serve_statuses(listener, vec![(200, None, answer); 3]).await;
+        let _provider = tokio_util::task::AbortOnDropHandle::new(provider);
+        {
+            let mut session = session_arc.lock().await;
+            session.thread.recovery_policy = None;
+            session.work_project_root = Some(project.path().to_path_buf());
+        }
+        let notices = |session: &ChatSession| {
+            session
+                .messages
+                .iter()
+                .filter(|message| {
+                    message
+                        .extra
+                        .get("event")
+                        .and_then(|event| event.get("source"))
+                        == Some(&serde_json::json!("chat.recovery_settings"))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let turn = |id: &'static str, prompt: Option<&'static str>| {
+            let (app, session_arc) = (app.clone(), session_arc.clone());
+            async move {
+                if let Some(prompt) = prompt {
+                    let message = ChatMessage::new("user".into(), prompt.into());
+                    session_arc.lock().await.add_message(message);
+                }
+                let request = CommandRequest {
+                    client_request_id: id.into(),
+                    priority: false,
+                    native_approval_guard: None,
+                    supervision_guard: None,
+                    command: ChatCommand::Regenerate {},
+                };
+                let turn = handle_queue_command(app, session_arc, request);
+                tokio::time::timeout(std::time::Duration::from_secs(10), Box::pin(turn))
+                    .await
+                    .expect("the turn must finish");
+            }
+        };
+
+        turn("invalid-project-file", None).await;
+        {
+            let session = session_arc.lock().await;
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "{:?}",
+                session.runtime.error
+            );
+            assert_eq!(session.runtime.error, None);
+            assert_eq!(session.recovery_policy_source, RecoveryPolicySource::Global);
+            assert_eq!(session.messages.last().unwrap().role, "assistant");
+            let notices = notices(&session);
+            assert_eq!(notices.len(), 1);
+            let text = notices[0].content.content_text_only();
+            assert!(
+                text.contains("recovery_max_retries") && text.contains("global"),
+                "{text}"
+            );
+            assert!(refact_chat_api::diagnostics::is_never_model_visible(
+                &notices[0]
+            ));
+        }
+
+        std::fs::write(&path, "recovery_auto_retry_enabled: false\n").unwrap();
+        turn("valid-project-file", Some("again")).await;
+        {
+            let session = session_arc.lock().await;
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "{:?}",
+                session.runtime.error
+            );
+            assert_eq!(
+                session.recovery_policy_source,
+                RecoveryPolicySource::Project
+            );
+            assert_eq!(notices(&session).len(), 1);
+        }
+
+        std::fs::write(&path, "recovery_auto_retry_enabled: maybe\n").unwrap();
+        turn("invalid-again", Some("once more")).await;
+        let session = session_arc.lock().await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "{:?}",
+            session.runtime.error
+        );
+        assert_eq!(
+            session.recovery_policy_source,
+            RecoveryPolicySource::Project
+        );
+        let notices = notices(&session);
+        assert_eq!(notices.len(), 2);
+        let text = notices[1].content.content_text_only();
+        assert!(text.contains("last valid"), "{text}");
+        drop(session);
+        crate::runtime_settings::reset_for_test();
+    }
 }

@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+#![cfg_attr(windows, feature(windows_by_handle, windows_change_time))]
 
 use std::io::Write;
 use std::env;

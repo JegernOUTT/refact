@@ -167,6 +167,32 @@ pub(crate) fn replace_live_agents_context(
         .collect()
 }
 
+/// Redact before *any* analyzer input (including derived file lists and size estimates).
+/// Keep source indices: MSG_IDs in the analyzer's response address the original history.
+fn capsule_free_history(messages: &[ChatMessage]) -> std::borrow::Cow<'_, [ChatMessage]> {
+    let capsule = |m: &ChatMessage| {
+        m.extra
+            .contains_key(crate::coordination::capsule::CAPSULE_MARKER_KEY)
+    };
+    if !messages.iter().any(capsule) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+    std::borrow::Cow::Owned(
+        messages
+            .iter()
+            .map(|m| {
+                if capsule(m) {
+                    let mut empty = ChatMessage::default();
+                    empty.extra.insert("_ui_only".into(), true.into());
+                    empty
+                } else {
+                    m.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
 /// The current request and plan/goal controls are mandatory; everything else gets a
 /// bounded preview and may be omitted when the conversation is too long.
 fn analysis_entries(metadata: &ConversationMetadata) -> Vec<AnalysisEntry<'_>> {
@@ -668,6 +694,7 @@ pub(crate) async fn reconstruct_context_with_failure(
         Some(snapshot) => replace_live_agents_context(request.messages, snapshot.to_message()),
         None => request.messages.to_vec(),
     };
+    let source = capsule_free_history(&source);
     let request = ReconstructionRequest {
         messages: &source,
         target_mode: request.target_mode,
@@ -829,10 +856,11 @@ pub async fn analyze_mode_transition(
     target_mode_description: &str,
     parent_chat_id: Option<&str>,
 ) -> Result<ParsedDecisions, String> {
+    let source = capsule_free_history(messages);
     analyze_reconstruction(
         gcx,
         &ReconstructionRequest {
-            messages,
+            messages: &source,
             target_mode,
             target_mode_description,
             parent_chat_id,
@@ -864,6 +892,25 @@ pub async fn assemble_new_chat<T: PathsAccess + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsule_metadata_and_size_do_not_enter_analysis() {
+        let mut capsule = crate::coordination::capsule::test_capsule_cleared_for(
+            "x/default",
+            "+++ b/CAPSULE-PATH.py\n",
+        );
+        capsule.role = "diff".into();
+        let user = ChatMessage::new("user".into(), "continue".into());
+        let source = [capsule, user.clone()];
+        let clean = capsule_free_history(&source);
+        let metadata = extract_conversation_metadata(&clean);
+        assert!(metadata.edited_files.is_empty());
+        assert_eq!(analysis_entries(&metadata)[0].id, "MSG_ID:1");
+        assert_eq!(
+            calculate_transition_context_budget(&clean).previous_symbols,
+            message_symbols(&user)
+        );
+    }
 
     #[test]
     fn reconstruction_analysis_excludes_bare_errors_and_preserves_source_ids() {
@@ -1190,6 +1237,115 @@ mod tests {
 
         fn workspace_folders(&self) -> Vec<PathBuf> {
             self.workspace_folders.clone()
+        }
+    }
+
+    /// The body of one HTTP request with a Content-Length.
+    async fn request_body(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0, "the request ended early");
+            request.extend_from_slice(&chunk[..count]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = std::str::from_utf8(&request[..end])
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .expect("a fixed-length request");
+            if request.len() >= end + 4 + length {
+                return String::from_utf8(request[end + 4..end + 4 + length].to_vec()).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_analysis_prompt_never_carries_a_work_capsule() {
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
+        use tokio::io::AsyncWriteExt;
+        // Not even to the destination it was cleared for: a summary built from it would carry
+        // its content into the reconstructed chat, where no clearance applies.
+        for analysis_model in ["y/b", "x/default"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let provider = tokio::spawn({
+                let bodies = bodies.clone();
+                async move {
+                    loop {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let body = request_body(&mut socket).await;
+                        bodies.lock().unwrap().push(body);
+                        let answer = concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"no decisions\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        );
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+            let mut caps = CodeAssistantCaps::default();
+            for id in ["x/default", "y/b"] {
+                caps.chat_models.insert(
+                    id.into(),
+                    Arc::new(ChatModelRecord {
+                        base: BaseModelRecord {
+                            id: id.into(),
+                            name: id.into(),
+                            endpoint: format!("http://{address}/v1/chat/completions"),
+                            wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+                            tokenizer: "fake".into(),
+                            n_ctx: 64_000,
+                            ..Default::default()
+                        },
+                        max_output_tokens: Some(256),
+                        ..Default::default()
+                    }),
+                );
+            }
+            caps.defaults.chat_default_model = analysis_model.into();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                chrono::Utc::now().timestamp() as u64,
+            )
+            .await;
+            let messages = vec![
+                ChatMessage::new("user".into(), "continue the work".into()),
+                crate::coordination::capsule::test_capsule_cleared_for(
+                    "x/default",
+                    "CAPSULE-CLEARED-FOR-X",
+                ),
+                ChatMessage::new("assistant".into(), "working on it".into()),
+            ];
+            let _ = analyze_mode_transition(gcx, &messages, "agent", "Agent mode", None).await;
+            provider.abort();
+            let bodies = bodies.lock().unwrap().clone();
+            assert!(
+                !bodies.is_empty(),
+                "the analysis never reached {analysis_model}"
+            );
+            assert!(
+                !bodies
+                    .iter()
+                    .any(|body| body.contains("CAPSULE-CLEARED-FOR-X")),
+                "analysis on {analysis_model} saw the capsule"
+            );
         }
     }
 }

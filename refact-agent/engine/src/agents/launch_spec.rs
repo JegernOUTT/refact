@@ -525,9 +525,12 @@ fn historical_context<'a>(
     scope: &LaunchScope,
     kind: &str,
 ) -> Result<Vec<ChatMessage>, String> {
+    // A parent's work capsule reaches a child only on the destination it was cleared for.
+    let child = crate::privacy::records::provider_destination(&scope.child_model.id).id;
     let messages: Vec<_> = messages
         .into_iter()
         .filter(|message| !refact_chat_api::diagnostics::is_never_model_visible(message))
+        .filter(|message| crate::coordination::capsule::sendable_to(message, &child))
         .take(scope.limits.launch_context_messages.saturating_add(1))
         .collect();
     if messages.len() > scope.limits.launch_context_messages
@@ -546,6 +549,13 @@ fn historical_context<'a>(
                 "Historical parent context, not this child's control state:\n{}",
                 message.content.content_text_only(),
             ));
+            // The copy keeps the capsule's clearance, so a request elsewhere still drops it.
+            if let Some(clearance) = crate::coordination::capsule::clearance_only(message) {
+                selected.extra.insert(
+                    crate::coordination::capsule::CAPSULE_MARKER_KEY.to_string(),
+                    clearance,
+                );
+            }
         }
         Ok(with_source(selected, serde_json::json!({
             "type":kind, "principal":scope.caller.principal,
@@ -1397,6 +1407,52 @@ mod tests {
         let bounded = resolve_with_limits(gcx, &spec, &messages, limits).await;
         assert!(bounded.prepended_messages.is_empty());
         assert_eq!(bounded.skipped.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_forked_child_gets_a_parent_work_capsule_only_where_it_was_cleared() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let root = tempfile::tempdir().unwrap();
+        let messages = vec![
+            msg("question", "user", "parent question"),
+            crate::coordination::capsule::test_capsule_cleared_for(
+                "x/default",
+                "PARENT-CAPSULE-FOR-X",
+            ),
+            msg("answer", "assistant", "parent answer"),
+        ];
+        let spec = LaunchSpec {
+            history_mode: Some(HistoryForkMode::ForkCompletedPrefix),
+            ..Default::default()
+        };
+        for (child, reaches) in [("y/b", false), ("x/other", true)] {
+            let scope = LaunchScope {
+                caller: WorkCaller {
+                    source_root: root.path().into(),
+                    checkout_root: root.path().into(),
+                    principal: "parent".into(),
+                    root_chat_id: None,
+                    model: Some(crate::caps::BaseModelRecord {
+                        id: "x/default".into(),
+                        ..Default::default()
+                    }),
+                },
+                child_model: crate::caps::BaseModelRecord {
+                    id: child.into(),
+                    ..Default::default()
+                },
+                limits: refact_work_core::CoordinationSettings::default(),
+            };
+            let fork = resolve_scoped_launch_spec(gcx.clone(), &spec, &messages, &scope).await;
+            assert!(fork.skipped.is_empty(), "{:?}", fork.skipped);
+            let forked = serde_json::to_string(&fork.prepended_messages).unwrap();
+            assert!(forked.contains("parent question"), "child on {child}");
+            assert_eq!(
+                forked.contains("PARENT-CAPSULE-FOR-X"),
+                reaches,
+                "child on {child}"
+            );
+        }
     }
 
     #[test]

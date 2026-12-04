@@ -964,7 +964,8 @@ impl NestedDispatcher {
             None => crate::files_correction::get_active_project_path(c.app.gcx.clone()).await,
         };
         let settings = match &project_root {
-            Some(root) => crate::runtime_settings::coordination_for_project(root)
+            Some(root) => crate::python_tool::ProjectSettingsRead::for_python_turn(c.settings_notice_owner.as_ref())
+                .resolve(&c.app, root)
                 .await
                 .map_err(|e| ("RuntimeError", e, false))?,
             None => crate::runtime_settings::current().coordination,
@@ -986,6 +987,7 @@ impl NestedDispatcher {
             plan: std::sync::Mutex::new(None),
             run: c.engine.clone(),
             completing: std::sync::Mutex::new(None),
+            settings_notice_owner: c.settings_notice_owner.clone(),
         })
     }
 
