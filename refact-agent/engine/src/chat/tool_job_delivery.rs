@@ -16,21 +16,56 @@ pub(crate) mod tests {
     // Current-thread tests install per-invocation hooks; no process-global hook
     // can intercept another test or a completion bridge on a different thread.
     type LandingHook = Box<dyn FnMut(&str, &super::super::types::ChatSession)>;
+    #[derive(Clone, Copy, Debug)]
+    enum Fence {
+        Customization,
+        Caps,
+        Policy,
+        Classification,
+        Registry,
+        Workspace,
+    }
+
     thread_local! {
+        static METADATA_WORKER: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+        static INSPECTION_WORKER: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+        static AFTER_METADATA_OBSERVATION: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static METADATA_BOUNDARY: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static BEFORE_METADATA_LOCK: RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { RefCell::new(None) };
+        static HELD_FENCE: std::cell::Cell<Option<Fence>> = const { std::cell::Cell::new(None) };
         static LANDING_HOOK: RefCell<Option<LandingHook>> = RefCell::new(None);
+        static BEFORE_INSPECTION_COMMIT: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static BEFORE_FINAL_AUDIT: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
+        static FINAL_AUDIT_GATE: RefCell<Option<Arc<AuditGate>>> = RefCell::new(None);
         static LOSE_LANDING_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BRIDGE_SCAN_DONE: RefCell<Option<Arc<tokio::sync::Notify>>> = RefCell::new(None);
+        static AUDIT_LOG: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+        static FORCED_REFUSAL: RefCell<Option<(String, Reconcile)>> = const { RefCell::new(None) };
+        static BRIDGE_START_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BEFORE_BRIDGE_OWNER_CHECK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        static RETRY_IDS: RefCell<std::collections::HashMap<String, Vec<String>>> =
+            RefCell::new(std::collections::HashMap::new());
     }
     struct HookReset;
     impl Drop for HookReset {
         fn drop(&mut self) {
+            METADATA_WORKER.with(|slot| *slot.borrow_mut() = None);
+            INSPECTION_WORKER.with(|slot| *slot.borrow_mut() = None);
+            AFTER_METADATA_OBSERVATION.with(|slot| *slot.borrow_mut() = None);
+            METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = None);
+            BEFORE_METADATA_LOCK.with(|slot| *slot.borrow_mut() = None);
+            HELD_FENCE.with(|slot| slot.set(None));
             LANDING_HOOK.with(|hook| *hook.borrow_mut() = None);
             BEFORE_FINAL_AUDIT.with(|hook| *hook.borrow_mut() = None);
+            FINAL_AUDIT_GATE.with(|gate| *gate.borrow_mut() = None);
+            BEFORE_INSPECTION_COMMIT.with(|hook| *hook.borrow_mut() = None);
             BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = None);
             BEFORE_BRIDGE_OWNER_CHECK.with(|hook| *hook.borrow_mut() = None);
             LOSE_LANDING_ACK.with(|lose| lose.set(false));
+            AUDIT_LOG.with(|log| log.borrow_mut().clear());
+            FORCED_REFUSAL.with(|forced| *forced.borrow_mut() = None);
+            BRIDGE_START_FAILURE.with(|fail| fail.set(false));
+            RETRY_IDS.with(|slot| slot.borrow_mut().clear());
         }
     }
     pub(super) fn landing_hook(stage: &str, session: &super::super::types::ChatSession) {
@@ -41,12 +76,155 @@ pub(crate) mod tests {
         });
     }
 
+    pub(super) fn with_held_fence<T>(app: &AppState, commit: impl FnOnce() -> T) -> T {
+        match HELD_FENCE.with(std::cell::Cell::get) {
+            Some(Fence::Customization) => {
+                let _held = app.gcx.project_registry_cache.try_write().unwrap();
+                commit()
+            }
+            Some(Fence::Caps) => {
+                let _held = app.gcx.hold_chat_caps_publication();
+                commit()
+            }
+            Some(Fence::Policy) => {
+                let _held = app.gcx.privacy_policy_load.try_write().unwrap();
+                commit()
+            }
+            Some(Fence::Classification) => {
+                let _held = app.gcx.privacy_classification.hold_publication_for_test();
+                commit()
+            }
+            Some(Fence::Registry) => {
+                let registry = refact_worktrees::service::registry_revision(&app.gcx.cache_dir);
+                let _held = registry.hold_publication_for_test();
+                commit()
+            }
+            Some(Fence::Workspace) => {
+                let _held = app.gcx.documents_state.workspace_folders.try_lock().unwrap();
+                commit()
+            }
+            None => commit(),
+        }
+    }
+
+    pub(super) fn metadata_worker() -> Option<Box<dyn FnOnce() + Send>> {
+        METADATA_WORKER.with(|slot| slot.borrow_mut().take())
+    }
+
+    pub(super) fn inspection_worker() -> Option<Box<dyn FnOnce() + Send>> {
+        INSPECTION_WORKER.with(|slot| slot.borrow_mut().take())
+    }
+
+    struct MetadataObservation;
+    impl Drop for MetadataObservation {
+        fn drop(&mut self) {
+            if let Some(hook) = AFTER_METADATA_OBSERVATION.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+        }
+    }
+
+    pub(super) fn metadata_observation() -> impl Drop { MetadataObservation }
+
+    pub(super) fn metadata_boundary() {
+        if let Some(hook) = METADATA_BOUNDARY.with(|slot| slot.borrow_mut().take()) { hook(); }
+    }
+
+    pub(super) fn before_metadata_lock() {
+        if let Some(sender) = BEFORE_METADATA_LOCK.with(|slot| slot.borrow_mut().take()) {
+            let _ = sender.send(());
+        }
+    }
+
+    pub(super) fn before_inspection_commit() {
+        if let Some(hook) = BEFORE_INSPECTION_COMMIT.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     pub(super) fn before_final_audit() -> Option<Box<dyn FnOnce() + Send>> {
+        if let Some(gate) = FINAL_AUDIT_GATE.with(|gate| gate.borrow().clone()) {
+            return Some(Box::new(move || gate.park()));
+        }
         BEFORE_FINAL_AUDIT.with(|hook| hook.borrow_mut().take())
+    }
+
+    /// Parks every final landing audit, not only the first, until released.
+    #[derive(Default)]
+    struct AuditGate {
+        released: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+        entered: tokio::sync::Notify,
+        parked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AuditGate {
+        fn park(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.parked.fetch_add(1, SeqCst);
+            self.entered.notify_one();
+            let released = self.released.lock().unwrap();
+            let _ = self
+                .changed
+                .wait_timeout_while(released, Duration::from_secs(30), |released| !*released)
+                .unwrap();
+            self.parked.fetch_sub(1, SeqCst);
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+
+        fn parked(&self) -> usize {
+            self.parked.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     pub(super) fn lose_landing_ack() -> bool {
         LOSE_LANDING_ACK.with(|lose| lose.replace(false))
+    }
+
+    pub(super) fn audit_log(stage: &'static str, job_id: &str) {
+        AUDIT_LOG.with(|log| log.borrow_mut().push((stage, job_id.to_owned())));
+    }
+
+    fn audited(stage: &str, job_id: &str) -> usize {
+        AUDIT_LOG.with(|log| {
+            log.borrow()
+                .iter()
+                .filter(|(logged, job)| *logged == stage && job == job_id)
+                .count()
+        })
+    }
+
+    pub(super) fn forced_refusal(job_id: &str) -> Option<Reconcile> {
+        FORCED_REFUSAL.with(|forced| {
+            forced
+                .borrow()
+                .as_ref()
+                .filter(|(job, _)| job == job_id)
+                .map(|(_, outcome)| *outcome)
+        })
+    }
+
+    pub(super) fn take_bridge_start_failure() -> bool {
+        BRIDGE_START_FAILURE.with(|fail| fail.replace(false))
+    }
+
+    pub(super) fn observe_retries<T>(
+        retries: &std::collections::HashMap<String, std::collections::HashMap<String, T>>,
+    ) {
+        RETRY_IDS.with(|slot| {
+            *slot.borrow_mut() = retries
+                .iter()
+                .map(|(chat, envelopes)| (chat.clone(), envelopes.keys().cloned().collect()))
+                .collect();
+        });
+    }
+
+    fn retry_ids(chat: &str) -> Vec<String> {
+        RETRY_IDS.with(|slot| slot.borrow().get(chat).cloned().unwrap_or_default())
     }
 
     pub(super) fn bridge_scan_done() {
@@ -87,6 +265,29 @@ pub(crate) mod tests {
         );
         assert_eq!(message.tool_call_id, "call-1");
         assert_eq!(message.tool_failed, None);
+    }
+
+    /// The assistant turn a job answers (its message id is the job's turn) and the job's
+    /// accepted receipt, as in a real chat.
+    fn call_and_receipt(receipt: &JobReceipt) -> [ChatMessage; 2] {
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = receipt.binding.turn_id.clone();
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": receipt.binding.tool_call_id,
+            "type": "function",
+            "function": {"name": receipt.binding.tool_name, "arguments": "{}"},
+        }))
+        .unwrap()]);
+        [call, receipt_message(receipt)]
+    }
+
+    pub(crate) fn add_call_and_receipt(
+        session: &mut super::super::types::ChatSession,
+        receipt: &JobReceipt,
+    ) {
+        for message in call_and_receipt(receipt) {
+            session.add_message(message);
+        }
     }
 
     pub(crate) async fn policy_race_fixture(
@@ -164,6 +365,19 @@ pub(crate) mod tests {
         Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
         JobReceipt,
     ) {
+        policy_fixture_with_scope(chat_id, include_path, None).await
+    }
+
+    async fn policy_fixture_with_scope(
+        chat_id: &str,
+        include_path: bool,
+        scoped: Option<bool>,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        JobReceipt,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let app = app_in(&temp).await;
         let root = temp.path().join("workspace");
@@ -181,6 +395,19 @@ pub(crate) mod tests {
         let mut session = super::super::types::ChatSession::new(chat_id.into());
         session.thread.mode = "agent".into();
         session.thread.model = "model".into();
+        let scope_keys = if scoped == Some(true) {
+            let worktree = root.join("worktree");
+            std::fs::create_dir(&worktree).unwrap();
+            session.thread.worktree = Some(serde_json::from_value(serde_json::json!({
+                "id": "fixture", "kind": "git", "root": worktree,
+                "source_workspace_root": root, "repo_root": root,
+            })).unwrap());
+            vec![crate::tool_jobs::ScopeKey::Worktree { project: root.clone(), root: worktree }]
+        } else if scoped == Some(false) {
+            vec![crate::tool_jobs::ScopeKey::Worktree { project: root.clone(), root: root.clone() }]
+        } else {
+            vec![]
+        };
         session.work_project_root = Some(root);
         let session = Arc::new(tokio::sync::Mutex::new(session));
         app.chat
@@ -193,7 +420,7 @@ pub(crate) mod tests {
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
-                    scope_keys: vec![],
+                    scope_keys,
                     chat_id: chat_id.into(),
                     tool_call_id: "call".into(),
                     tool_name: "cat".into(),
@@ -238,12 +465,17 @@ pub(crate) mod tests {
             model: "model".into(),
             turn_id: "turn".into(),
         });
-        session.lock().await.enqueue_delivery(pending).unwrap();
+        {
+            let mut live = session.lock().await;
+            add_call_and_receipt(&mut live, &receipt);
+            live.enqueue_delivery(pending).unwrap();
+        }
         // A successful initial clearance prevents an early return from making
         // either race test vacuously pass.
-        checked_snapshot(&app, chat_id, &receipt.job_id)
+        let initial = checked_snapshot(&app, chat_id, &receipt.job_id)
             .await
             .unwrap();
+        assert!(!initial.pending && initial.snapshot.result.is_some());
         (temp, app, session, receipt)
     }
 
@@ -259,13 +491,12 @@ pub(crate) mod tests {
             let delivery_id = format!("tool_job:{}:{}", receipt.job_id, snapshot.revision);
             {
                 let mut session = session.lock().await;
-                // The pre-restart chat has only its accepted receipt, not an
-                // already-enqueued completion hint.
+                // The pre-restart chat has only its call and accepted receipt,
+                // not an already-enqueued completion hint.
                 session.pending_deliveries.clear();
                 if use_default_model {
                     session.thread.model.clear();
                 }
-                session.add_message(receipt_message(&receipt));
             }
             if lost_ack {
                 let mut pending = super::super::types::PendingDelivery::with_id(
@@ -301,7 +532,7 @@ pub(crate) mod tests {
             let restored = session.clone();
             assert_eq!(
                 restored.lock().await.messages.len(),
-                if lost_ack { 2 } else { 1 }
+                if lost_ack { 3 } else { 2 }
             );
             // Suppress model execution, not completion reconciliation. This
             // keeps the oracle local and prevents any external model request.
@@ -322,20 +553,16 @@ pub(crate) mod tests {
             });
             // This is the shipping startup entry point. No submit, explicit
             // ensure_bridge, or manual landing call occurs during recovery.
-            let scan_done = Arc::new(tokio::sync::Notify::new());
-            BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(scan_done.clone()));
             super::super::session_runtime::start_session_cleanup_task(app.clone());
-            tokio::time::timeout(Duration::from_secs(10), scan_done.notified())
-                .await
-                .expect("shipping startup must reconcile retained completion");
+            app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
             assert!(app.runtime.tool_jobs.background_terminals().is_empty());
             let locked = restored.lock().await;
-            assert_eq!(locked.messages.len(), 2);
+            assert_eq!(locked.messages.len(), 3);
             assert_eq!(
-                locked.messages[1].content.content_text_only(),
+                locked.messages[2].content.content_text_only(),
                 "native race result"
             );
-            assert_eq!(locked.messages[1].message_id, format!("{delivery_id}:0"));
+            assert_eq!(locked.messages[2].message_id, format!("{delivery_id}:0"));
             assert!(locked.delivered_delivery_ids.contains(&delivery_id));
             assert!(locked.pending_deliveries.is_empty());
             if !lost_ack {
@@ -353,7 +580,7 @@ pub(crate) mod tests {
                     .unwrap();
             assert_eq!(
                 persisted.messages.len(),
-                2,
+                3,
                 "the accepted live append must eventually be saved"
             );
             app.runtime
@@ -362,6 +589,2578 @@ pub(crate) mod tests {
             app.runtime.tool_jobs.shutdown().await;
             assert!(!restored.lock().await.closed);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_freshness_bridge_lands_and_wakes_after_publication() {
+        for (chat, publish_caps) in [("equivalent-caps", true), ("classification-epoch", false)] {
+            let (_temp, app, session, receipt) = policy_fixture(chat).await;
+            {
+                let mut live = session.lock().await;
+                live.pending_deliveries.clear();
+                assert!(!live.queue_processor_running.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            let gcx = app.gcx.clone();
+            let mut change = true;
+            let _reset = HookReset;
+            LANDING_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |stage, _| {
+                    if stage != "before_guard" {
+                        return;
+                    }
+                    if std::mem::take(&mut change) {
+                        if publish_caps {
+                            crate::global_context::tests::republish_test_caps(&gcx, false);
+                        } else {
+                            crate::privacy::classification_cache::invalidate(&gcx);
+                        }
+                    }
+                }));
+            });
+            ensure_bridge(&app);
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{chat}: bridge did not acknowledge the retained result"));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let live = session.lock().await;
+                    let queue_started = live.queue_processor_counters.processor_starts
+                        .load(std::sync::atomic::Ordering::Relaxed) != 0;
+                    if queue_started && live.delivery_wake_sources.is_empty() {
+                        break;
+                    }
+                    let changed = live.queue_notify.clone().notified_owned();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    drop(live);
+                    changed.await;
+                }
+            }).await.expect("idle bridge must dispatch the automatic continuation");
+            let live = session.lock().await;
+            assert!(live.pending_deliveries.is_empty(), "{chat}");
+            assert_eq!(live.messages.iter().filter(|message| {
+                message.content.content_text_only() == "native race result"
+            }).count(), 1);
+            assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+            drop(live);
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_freshness_inspection_ignores_unrelated_customization_invalidation() {
+        let chat = "unrelated-customization-during-inspection";
+        let (_temp, app, _session, receipt) = policy_fixture(chat).await;
+        let gcx = app.gcx.clone();
+        let _reset = HookReset;
+        BEFORE_INSPECTION_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                crate::yaml_configs::customization_registry::invalidate_customization_caches(
+                    &gcx, false,
+                );
+            }));
+        });
+        let snapshot = checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .expect("unrelated customization invalidation must not hide a retained result");
+        assert_eq!(snapshot.snapshot.result.unwrap().messages[0].content.content_text_only(),
+            "native race result");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_freshness_inspection_uses_default_model_mcp_policy() {
+        let chat = "default-model-mcp";
+        let temp = tempfile::tempdir().unwrap();
+        let app = app_in(&temp).await;
+        crate::tools::tools_list::tests::install_job_mcp_fixture(&app.gcx).await;
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        for id in ["default/model", "explicit/model", "receipt/model"] {
+            let mut model = (*caps.chat_models["model"]).clone();
+            model.base.id = id.into();
+            caps.chat_models.insert(id.into(), Arc::new(model));
+        }
+        caps.defaults.chat_default_model = "default/model".into();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
+        let privacy_path = app.gcx.config_dir.join("privacy.yaml");
+        let policy = |servers| format!(
+            "tool_access:\n  providers:\n    default: {{mcp: [{servers}]}}\n    explicit: {{mcp: [fixture]}}\n    receipt: {{mcp: [other]}}\n"
+        );
+        std::fs::write(&privacy_path, policy("fixture")).unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        let mut live = super::super::types::ChatSession::new(chat.into());
+        live.thread.mode = "agent".into();
+        live.thread.model = "explicit/model".into();
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        app.chat.sessions.write().await.insert(chat.into(), session.clone());
+        let receipt = app.runtime.tool_jobs.submit_background(
+            crate::tool_jobs::JobBinding {
+                scope_keys: vec![],
+                chat_id: chat.into(),
+                tool_call_id: "call".into(),
+                tool_name: "mcp_fixture_read".into(),
+                model: "receipt/model".into(),
+                turn_id: "turn".into(),
+            },
+            |_| async {
+                (JobStatus::Succeeded, crate::tool_jobs::JobResult {
+                    had_corrections: false,
+                    messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
+                    context_files: vec![],
+                })
+            },
+        ).await.unwrap();
+        app.runtime.tool_jobs.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        session.lock().await.thread.model.clear();
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        std::fs::write(&privacy_path, policy("other")).unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err());
+        session.lock().await.thread.model = "explicit/model".into();
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        // Hold the publication window: install the policy but leave the catalog key unchanged.
+        let saved = app.gcx.privacy_policy_load.read().unwrap().clone();
+        let mut revoked = (*saved.policy).clone();
+        revoked.tool_access.providers.get_mut("explicit").unwrap().mcp.clear();
+        app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(revoked);
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "the installed policy must win over a cached tool allowance");
+        *app.gcx.privacy_policy_load.write().unwrap() = saved;
+        app.gcx.tool_catalog_generations.advance_privacy();
+        let gcx = app.gcx.clone();
+        let _reset = HookReset;
+        BEFORE_INSPECTION_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools(&gcx, &[])));
+        });
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some(),
+            "user-facing execution still offers MCP with empty tools and allow_mcp");
+        session.lock().await.thread.link_type = Some("agent".into());
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "Policy intent must still deny MCP when the tool list is empty");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round3_provider_revision_drift_is_pending() {
+        let chat = "provider-revision-drift";
+        let (_temp, app, _, receipt) = policy_fixture(chat).await;
+        set_result_provider(&app, "http://127.0.0.1:1").await;
+        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+        set_result_provider(&app, "http://127.0.0.1:2").await;
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await
+            .expect("provider revision drift must yield a pending observation").result.is_none());
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    fn publish_agent_tools(gcx: &crate::global_context::GlobalContext, tools: &[&str]) {
+        let file = gcx.config_dir.join("modes/agent.yaml");
+        let mut mode: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        mode["tools"] = serde_yaml::to_value(tools).unwrap();
+        mode["allow_mcp"] = serde_yaml::Value::Bool(true);
+        std::fs::write(file, serde_yaml::to_string(&mode).unwrap()).unwrap();
+        crate::yaml_configs::customization_registry::invalidate_customization_caches(gcx, true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_reaudit_saved_mode_revocation_withholds_landing() {
+        let (_temp, app, session, receipt) = policy_fixture("saved-mode-landing").await;
+        let gcx = app.gcx.clone();
+        let mut publish = true;
+        let _reset = HookReset;
+        LANDING_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |stage, _| {
+                if stage == "before_guard" && std::mem::take(&mut publish) {
+                    publish_agent_tools(&gcx, &["tree"]);
+                }
+            }));
+        });
+        land_deferred_jobs(&app, &session).await;
+        assert_eq!(
+            session.lock().await.messages.len(),
+            2,
+            "saved revocation must withhold native output"
+        );
+        land_deferred_jobs(&app, &session).await;
+        assert_eq!(
+            session.lock().await.messages.len(),
+            2,
+            "the re-audit must also withhold output"
+        );
+        assert!(app.runtime.tool_jobs.background_terminal_ref("saved-mode-landing", &receipt.job_id).is_some());
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_reaudit_saved_mode_revocation_withholds_inspection() {
+        let chat = "saved-mode-inspection";
+        let (_temp, app, _, receipt) = policy_fixture(chat).await;
+        let gcx = app.gcx.clone();
+        let _reset = HookReset;
+        BEFORE_INSPECTION_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || publish_agent_tools(&gcx, &["tree"])));
+        });
+        let observation = checked_snapshot(&app, chat, &receipt.job_id).await;
+        assert!(observation.is_err(), "a real saved revocation must deny inspection");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_reaudit_reconciles_after_retry_budget_on_caps_publication() {
+        let chat = "caps-publish-after-reconciliation-budget";
+        let (temp, app, session, receipt) = policy_fixture(chat).await;
+        let root = temp.path().join("new-workspace");
+        std::fs::create_dir(&root).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        {
+            let mut live = session.lock().await;
+            live.pending_deliveries.clear();
+        }
+        let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
+        let _reset = HookReset;
+        let idle = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(idle.clone()));
+        tokio::time::pause();
+        ensure_bridge(&app);
+        for _ in 0..=MAX_BRIDGE_RECONCILE_ATTEMPTS {
+            tokio::time::timeout(Duration::from_secs(10), idle.notified()).await.unwrap();
+        }
+        // Outlast every timed retry: only the caps publication wake can land it now.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round3_unlock_only_reconciles_after_the_fast_budget() {
+        let chat = "caps-contention-after-fast-budget";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        {
+            let mut live = session.lock().await;
+            live.pending_deliveries.clear();
+        }
+        let _reset = HookReset;
+        let idle = Arc::new(tokio::sync::Notify::new());
+        BRIDGE_SCAN_DONE.with(|slot| *slot.borrow_mut() = Some(idle.clone()));
+        tokio::time::pause();
+        let guard = app.gcx.hold_chat_caps_publication();
+        ensure_bridge(&app);
+        for _ in 0..=MAX_BRIDGE_RECONCILE_ATTEMPTS {
+            tokio::time::timeout(Duration::from_secs(10), idle.notified()).await.unwrap();
+        }
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+        drop(guard);
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let live = session.lock().await;
+                if live.queue_processor_counters.processor_starts
+                    .load(std::sync::atomic::Ordering::Relaxed) > 0
+                    && live.delivery_wake_sources.is_empty()
+                {
+                    assert_eq!(live.messages.iter().filter(|message| {
+                        message.content.content_text_only() == "native race result"
+                    }).count(), 1);
+                    break;
+                }
+                let wake = live.queue_notify.clone().notified_owned();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                drop(live);
+                wake.await;
+            }
+        }).await.expect("unlock must dispatch the continuation without a publication");
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_reaudit_inspection_reports_metadata_across_revision_change() {
+        let chat = "job-status-race";
+        let (_temp, app, _, _) = policy_fixture(chat).await;
+        let (started, started_rx) = tokio::sync::oneshot::channel();
+        let (finish, finish_rx) = tokio::sync::oneshot::channel();
+        let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
+            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "running".into(),
+            tool_name: "cat".into(), model: "model".into(), turn_id: "turn".into(),
+        }, |_| async move {
+            started.send(()).unwrap();
+            let _ = finish_rx.await;
+            (JobStatus::Succeeded, crate::tool_jobs::JobResult {
+                had_corrections: false, messages: vec![], context_files: vec![],
+            })
+        }).await.unwrap();
+        started_rx.await.unwrap();
+        let jobs = app.runtime.tool_jobs.clone();
+        let job = receipt.job_id.clone();
+        let _reset = HookReset;
+        BEFORE_INSPECTION_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(jobs.cancel(chat, &job), Some(JobStatus::CancelRequested));
+            }));
+        });
+        let observation = checked_snapshot(&app, chat, &receipt.job_id)
+            .await.expect("a revision transition must not fail authorized inspection");
+        assert!(observation.result.is_none());
+        assert_eq!(observation.receipt.job_id, receipt.job_id);
+        assert_eq!(observation.status, JobStatus::CancelRequested);
+        finish.send(()).unwrap();
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_reaudit_inspection_reports_unavailable_for_unpublished_workspace() {
+        let chat = "job-caps-workspace-drift";
+        let (temp, app, _, receipt) = policy_fixture(chat).await;
+        let root = temp.path().join("new-workspace");
+        std::fs::create_dir(&root).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let observation = checked_snapshot(&app, chat, &receipt.job_id)
+            .await.expect("caps publication drift must not fail authorized inspection");
+        assert!(observation.result.is_none());
+        assert_eq!(observation.receipt.job_id, receipt.job_id);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round3_result_route_returns_pending_then_payload() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+        let chat = "result-route-pending";
+        let (_temp, app, _, receipt) = policy_fixture(chat).await;
+        let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
+        let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
+        let get = || router.clone().oneshot(Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap());
+        let old = app.gcx.published_chat_caps.swap(None).unwrap();
+        let response = get().await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["result"].is_null());
+        assert!(json["result_unavailable_reason"].as_str().unwrap().contains("not available yet"));
+        app.gcx.published_chat_caps.store(Some(old));
+        let response = get().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["result"]["messages"].is_array());
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round3_catalog_reconnect_wakes_withheld_result() {
+        use crate::tools::tools_list::tests::set_job_mcp_fixture;
+        let chat = "deferred-tool-reconnect";
+        let temp = tempfile::tempdir().unwrap();
+        let app = app_in(&temp).await;
+        set_job_mcp_fixture(&app.gcx, false).await;
+        let mut live = super::super::types::ChatSession::new(chat.into());
+        live.thread.mode = "agent".into();
+        live.thread.model = "model".into();
+        let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
+            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "call".into(),
+            tool_name: "mcp_fixture_read".into(), model: "model".into(), turn_id: "turn".into(),
+        }, |_| async {
+            (JobStatus::Succeeded, crate::tool_jobs::JobResult {
+                had_corrections: false,
+                messages: vec![ChatMessage::new("tool".into(), "MCP result".into())],
+                context_files: vec![],
+            })
+        }).await.unwrap();
+        app.runtime.tool_jobs.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        add_call_and_receipt(&mut live, &receipt);
+        let session = Arc::new(tokio::sync::Mutex::new(live));
+        app.chat.sessions.write().await.insert(chat.into(), session.clone());
+        let _reset = HookReset;
+        bridge_scan(&app).await;
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+        set_job_mcp_fixture(&app.gcx, true).await;
+        app.gcx.tool_catalog_generations.advance_integrations();
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        assert!(session.lock().await.pending_deliveries.is_empty());
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_followup_stale_filename_denial_becomes_allowed() {
+        let chat = "stale-filename-denial";
+        let (temp, app, _, receipt) = policy_fixture_with_path(chat, true).await;
+        let path = temp.path().join("workspace/readme.txt");
+        let saved = app.gcx.privacy_policy_load.read().unwrap().clone();
+        let mut denying = (*saved.policy).clone();
+        denying.enabled = Some(true);
+        denying.blocked.push("**/readme.txt".into());
+        app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(denying);
+        let destination = crate::privacy::records::provider_destination("model");
+        assert!(matches!(check_paths(&app.gcx, &destination, [path.as_path()]), Err(PathCheckError::Denied(_))));
+        let gcx = app.gcx.clone();
+        let _reset = HookReset;
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = published.clone();
+        BEFORE_INSPECTION_COMMIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                *gcx.privacy_policy_load.write().unwrap() = saved;
+                published.store(true, std::sync::atomic::Ordering::Relaxed);
+            }));
+        });
+        let snapshot = checked_snapshot(&app, chat, &receipt.job_id).await.unwrap();
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(snapshot.snapshot.result.unwrap().context_files.len(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_followup_held_fence_matrix() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        for fence in [
+            Fence::Customization, Fence::Caps, Fence::Policy,
+            Fence::Classification, Fence::Registry, Fence::Workspace,
+        ] {
+            let chat = format!("held-result-fence-{fence:?}");
+            let (_temp, app, session, receipt) = policy_fixture_with_scope(&chat, true, Some(true)).await;
+            let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
+            let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
+            let get = || router.clone().oneshot(
+                Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap(),
+            );
+            let _reset = HookReset;
+            HELD_FENCE.with(|slot| slot.set(Some(fence)));
+            let observation = checked_snapshot(&app, &chat, &receipt.job_id).await.unwrap();
+            assert!(observation.result.is_none(), "held {fence:?} leaked native output");
+            assert_eq!(observation.receipt.job_id, receipt.job_id);
+            let response = get().await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "held {fence:?}");
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(json["result"].is_null(), "held {fence:?}");
+
+            land_deferred_jobs(&app, &session).await;
+            {
+                let live = session.lock().await;
+                assert_eq!(
+                    live.messages.len(),
+                    2,
+                    "held {fence:?} landed native output"
+                );
+                assert_eq!(live.pending_deliveries.len(), 1, "held {fence:?}");
+            }
+            assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0, "held {fence:?}");
+            HELD_FENCE.with(|slot| slot.set(None));
+
+            let response = get().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "released {fence:?}");
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["result"]["context_files"].as_array().unwrap().len(), 1);
+            land_deferred_jobs(&app, &session).await;
+            land_deferred_jobs(&app, &session).await;
+            assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1, "released {fence:?}");
+            let live = session.lock().await;
+            assert!(live.pending_deliveries.is_empty(), "released {fence:?}");
+            assert_eq!(live.messages.iter().filter(|message| {
+                message.content.content_text_only() == "native race result"
+            }).count(), 1, "released {fence:?}");
+            drop(live);
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round4_mcp_proxy_rechecks_concrete_target() {
+        use crate::tools::tools_description::Tool;
+        let chat = "deferred-proxy-target";
+        let (_temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        session.lock().await.pending_deliveries.clear();
+        crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
+        app.gcx.tool_catalog_generations.advance_integrations();
+        let mut receipts = Vec::new();
+        for target in ["mcp_alpha_0", "mcp_beta_1"] {
+            let ccx = Arc::new(tokio::sync::Mutex::new(
+                crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                    app.clone(), 4096, 1, false, vec![], chat.into(), None,
+                    "model".into(), None, None,
+                ).await,
+            ));
+            let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+                scope_keys: vec![], chat_id: chat.into(), tool_call_id: target.into(),
+                tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
+            }, |_| async move {
+                let args = std::collections::HashMap::from([
+                    ("tool_name".into(), serde_json::json!(target)),
+                    ("args".into(), serde_json::json!({})),
+                ]);
+                let (_, output) = crate::tools::tool_mcp_call::ToolMcpCall {}
+                    .tool_execute(ccx, &target.into(), &args).await.unwrap();
+                let messages = output.into_iter().filter_map(|item| match item {
+                    crate::call_validation::ContextEnum::ChatMessage(message) => Some(message),
+                    _ => None,
+                }).collect();
+                (JobStatus::Succeeded, crate::tool_jobs::JobResult {
+                    had_corrections: false, messages, context_files: vec![],
+                })
+            }).await.unwrap();
+            runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+            assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
+            add_call_and_receipt(&mut *session.lock().await, &receipt);
+            receipts.push(receipt);
+        }
+        let policy = app.gcx.config_dir.join("privacy.yaml");
+        std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [beta]}\n").unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        let alpha = checked_snapshot(&app, chat, &receipts[0].job_id).await;
+        assert!(alpha.map_or(true, |observation| observation.result.is_none()),
+            "revoked proxy target must not be returned");
+        assert!(checked_snapshot(&app, chat, &receipts[1].job_id).await.unwrap().result.is_some());
+        let _reset = HookReset;
+        ensure_bridge(&app);
+        runtime.wait_background_ack_for_test(chat, &receipts[1].job_id).await;
+        // A transient refusal can end alpha's first attempt before its guard and schedule a
+        // retry while the bridge is idle, so wait for alpha's own guard visit, not for idle.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while audited("before_guard", &receipts[0].job_id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("alpha must reach its guard");
+        // Nothing awaits between the guard and its append, so a pass would already show here.
+        assert_eq!(
+            landed_for(&*session.lock().await, &receipts[0].job_id),
+            0,
+            "alpha is withheld at its guard"
+        );
+        assert!(runtime.background_terminal_ref(chat, &receipts[0].job_id).is_some());
+        assert!(runtime.background_terminal_ref(chat, &receipts[1].job_id).is_none());
+        std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [alpha, beta]}\n").unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        runtime.wait_background_ack_for_test(chat, &receipts[0].job_id).await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round4_metadata_rechecks_workspace_after_session_wait() {
+        let chat = "metadata-workspace-detach";
+        let (_temp, app, _, receipt) = policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        app.gcx.published_chat_caps.store(None);
+        let gcx = app.gcx.clone();
+        METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            gcx.documents_state.workspace_folders.lock().unwrap().clear();
+        })));
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "detached scope must not produce metadata");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round4_released_result_is_not_http_pending() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+        let chat = "released-result-not-pending";
+        let (_temp, app, _, receipt) = policy_fixture(chat).await;
+        app.runtime.tool_jobs.release_results_over(0);
+        let _reset = HookReset;
+        HELD_FENCE.with(|slot| slot.set(Some(Fence::Policy)));
+        let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
+        let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
+        let response = router.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "released results are definitive");
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    async fn install_loopback_model(app: &AppState) -> tokio::net::TcpListener {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        let model = Arc::make_mut(caps.chat_models.get_mut("model").unwrap());
+        model.base.name = "deferred-job-loopback-fixture".into();
+        model.base.endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        model.base.wire_format = crate::llm::WireFormat::OpenaiChatCompletions;
+        model.base.tokenizer = "fake".into();
+        model.base.n_ctx = 131_072;
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        ).await;
+        listener
+    }
+
+    async fn install_continuation_history(
+        session: &Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        receipt: &JobReceipt,
+    ) {
+        {
+            let mut live = session.lock().await;
+            live.thread.include_project_info = false;
+            live.thread.auto_enrichment_enabled = Some(false);
+            live.pending_deliveries.clear();
+            let [call, accepted] = call_and_receipt(receipt);
+            live.replace_messages(vec![
+                ChatMessage::new("system".into(), "fixture instructions".into()),
+                ChatMessage::new("user".into(), "fixture question".into()),
+                call,
+                accepted,
+            ]);
+        }
+    }
+
+    async fn read_loopback_continuation(listener: tokio::net::TcpListener) -> serde_json::Value {
+        use tokio::io::AsyncWriteExt;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"continued\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&request).unwrap()
+        }).await.expect("idle result must reach the loopback provider without another send")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round4_idle_landing_reaches_provider() {
+        let chat = "idle-result-continuation";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        let listener = install_loopback_model(&app).await;
+        install_continuation_history(&session, &receipt).await;
+        // Force the first audit to lose its fence; only the bridge may start this turn.
+        let gcx = app.gcx.clone();
+        let mut change = true;
+        LANDING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage, _| {
+            if stage == "before_guard" && std::mem::take(&mut change) {
+                crate::privacy::classification_cache::invalidate(&gcx);
+            }
+        })));
+        ensure_bridge(&app);
+        let request = read_loopback_continuation(listener).await;
+        assert!(request["messages"].to_string().contains("native race result"));
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round5_metadata_worker_does_not_hold_session() {
+        use axum::extract::{Path, State};
+        let chat = "metadata-worker-unlocked";
+        let (_temp, app, session, receipt) = policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        // Exercise real Send admission, but stop the processor from changing
+        // the destination while the earlier observation is parked.
+        session.lock().await.queue_processor_running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let caps = app.gcx.published_chat_caps.swap(None).unwrap();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        METADATA_WORKER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        })));
+        let inspect = checked_snapshot(&app, chat, &receipt.job_id);
+        tokio::pin!(inspect);
+        tokio::select! {
+            _ = &mut inspect => panic!("inspection finished before the worker barrier"),
+            reached = entered_rx => reached.unwrap(),
+        }
+        let unlocked = session.try_lock().is_ok();
+        if !unlocked {
+            release.send(()).unwrap();
+            panic!("metadata attachment worker must not hold the chat mutex");
+        }
+        app.gcx.published_chat_caps.store(Some(caps));
+        let response = tokio::time::timeout(Duration::from_secs(5),
+            super::super::handlers::handle_v1_chat_command(
+                State(app.clone()), Path(chat.into()),
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "user_message", "client_request_id": "unlocked-metadata",
+                    "content": "send while metadata attachment is checked",
+                })).unwrap().into(),
+            )).await.expect("send must not wait for the metadata worker").unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(session.lock().await.command_queue.front().unwrap().client_request_id,
+            "unlocked-metadata");
+        release.send(()).unwrap();
+        assert!(inspect.await.unwrap().pending);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round5_workspace_boundary_collision_is_http_pending() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use tower::ServiceExt;
+        let chat = "metadata-boundary-contention";
+        let (_temp, app, _, receipt) = policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        let caps = app.gcx.published_chat_caps.swap(None).unwrap();
+        let gcx = app.gcx.clone();
+        let (acquire, acquire_rx) = std::sync::mpsc::channel();
+        let (acquired, acquired_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            acquire_rx.recv().unwrap();
+            let _held = gcx.documents_state.workspace_folders.lock().unwrap();
+            acquired.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        // Release after checked_snapshot returns but before HTTP reauthorization reads roots.
+        let release = Rc::new(RefCell::new(Some(release)));
+        let release_at_return = release.clone();
+        AFTER_METADATA_OBSERVATION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            release_at_return.borrow_mut().take().unwrap().send(()).unwrap();
+        })));
+        METADATA_BOUNDARY.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            acquire.send(()).unwrap();
+            acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        })));
+        let router = crate::http::routers::v1::tool_jobs::router().with_state(app.clone());
+        let uri = format!("/chats/{chat}/tool-jobs/{}/result", receipt.job_id);
+        let get = || router.clone().oneshot(Request::builder().uri(uri.as_str()).body(Body::empty()).unwrap());
+        let response = get().await.unwrap();
+        worker.join().unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "scope contention must not become 404");
+        app.gcx.published_chat_caps.store(Some(caps));
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round5_cancelled_proxy_settles_without_native_output() {
+        check_undispatched_proxy_settlement(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round5_proxy_lookup_failure_settles_without_native_output() {
+        check_undispatched_proxy_settlement(false).await;
+    }
+
+    async fn check_undispatched_proxy_settlement(cancel: bool) {
+        use crate::tools::tools_description::Tool;
+        let chat = if cancel { "queued-proxy-cancel" } else { "proxy-lookup-failure" };
+        let (_temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(), 4096, 1, false, vec![], chat.into(), None,
+                "model".into(), None, None,
+            ).await,
+        ));
+        crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
+        app.gcx.tool_catalog_generations.advance_integrations();
+        let (waiting, waiting_rx) = tokio::sync::oneshot::channel();
+        let (dispatch, dispatch_rx) = tokio::sync::oneshot::channel();
+        let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
+            tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
+        }, |abort| async move {
+            waiting.send(()).unwrap();
+            dispatch_rx.await.unwrap();
+            let status = if abort.load(std::sync::atomic::Ordering::Acquire) {
+                JobStatus::Cancelled
+            } else {
+                let args = std::collections::HashMap::from([
+                    ("tool_name".into(), serde_json::json!("mcp_missing_target")),
+                    ("args".into(), serde_json::json!({})),
+                ]);
+                let error = crate::tools::tool_mcp_call::ToolMcpCall {}
+                    .tool_execute(ccx, &"proxy-call".into(), &args).await.unwrap_err();
+                assert!(error.contains("MCP tool 'mcp_missing_target' not found"), "{error}");
+                JobStatus::Failed
+            };
+            (status, crate::tool_jobs::JobResult {
+                had_corrections: false,
+                messages: vec![ChatMessage::new("tool".into(), "PRIVATE INTERNAL ERROR".into())],
+                context_files: vec![],
+            })
+        }).await.unwrap();
+        waiting_rx.await.unwrap();
+        if cancel {
+            assert_eq!(runtime.cancel(chat, &receipt.job_id), Some(JobStatus::CancelRequested));
+        }
+        dispatch.send(()).unwrap();
+        let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert_eq!(terminal.status, if cancel { JobStatus::Cancelled } else { JobStatus::Failed });
+        let observation = checked_snapshot(&app, chat, &receipt.job_id).await
+            .expect("undispatched proxy must be inspectable as a source-free terminal notice");
+        let result = observation.snapshot.result.unwrap();
+        assert!(result.context_files.is_empty());
+        assert_eq!(result.messages.len(), 1);
+        assert!(!result.messages[0].content.content_text_only().contains("PRIVATE INTERNAL ERROR"));
+        let notice = result.messages[0].content.content_text_only();
+        assert_eq!(notice, "Background MCP call ended before dispatch. It was not retried.");
+        let listener = install_loopback_model(&app).await;
+        install_continuation_history(&session, &receipt).await;
+        // Removing proxy exposure must not strand a notice with no native data.
+        publish_agent_tools(&app.gcx, &["tree"]);
+        let _reset = HookReset;
+        ensure_bridge(&app);
+        let request = read_loopback_continuation(listener).await;
+        let wire_messages = request["messages"].to_string();
+        assert_eq!(wire_messages.matches(&notice).count(), 1);
+        assert!(!wire_messages.contains("PRIVATE INTERNAL ERROR"));
+        runtime.wait_background_ack_for_test(chat, &receipt.job_id).await;
+        signal_bridge_destination(&app, chat).await;
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert_eq!(live.messages.iter().filter(|m| m.extra.get("tool_job_result")
+            .is_some_and(|meta| meta["job_id"] == receipt.job_id.as_str())).count(), 1);
+        assert_eq!(runtime.delivery_ack_count(), 2, "one ACK for this job and one for the fixture");
+        assert_eq!(runtime.jobs_for_chat(chat), 2, "the tool invocation must not be replayed");
+        drop(live);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round5_dispatched_proxy_without_provenance_stays_withheld() {
+        let chat = "missing-proxy-provenance";
+        let (_temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime.ack_delivered(chat, &old.receipt.job_id, old.revision).await.unwrap();
+        crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
+        app.gcx.tool_catalog_generations.advance_integrations();
+        let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+            scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
+            tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
+        }, |_| async {
+            crate::tool_jobs::mark_mcp_job_dispatched(None);
+            (JobStatus::Failed, crate::tool_jobs::JobResult {
+                had_corrections: false,
+                messages: vec![ChatMessage::new("tool".into(), "PRIVATE INTERNAL ERROR".into())],
+                context_files: vec![],
+            })
+        }).await.unwrap();
+        let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert!(matches!(runtime.mcp_dispatch(chat, &receipt.job_id, terminal.revision),
+            Some(crate::tool_jobs::McpJobDispatch::Dispatched(None))));
+        assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err());
+        {
+            let mut live = session.lock().await;
+            live.pending_deliveries.clear();
+            add_call_and_receipt(&mut live, &receipt);
+        }
+        let _reset = HookReset;
+        bridge_scan(&app).await;
+        assert_eq!(runtime.delivery_ack_count(), 1);
+        assert!(runtime.background_terminal_ref(chat, &receipt.job_id).is_some());
+        assert_eq!(session.lock().await.messages.len(), 4);
+        runtime.shutdown().await;
+    }
+
+    fn count_landing_stage(stage: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = count.clone();
+        LANDING_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |current, _| {
+                if current == stage {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }))
+        });
+        count
+    }
+
+    async fn set_params_versioned(app: &AppState, chat: &str, patch: serde_json::Value) {
+        use axum::extract::{Path, State};
+        let session = open_session(app, chat).unwrap();
+        let revision = session.lock().await.settings_revision();
+        let command = serde_json::json!({
+            "type": "set_params_versioned", "client_request_id": "deferred-settings-edit",
+            "mutation": {
+                "expected_revision": revision, "mutation_id": uuid::Uuid::new_v4(),
+                "patch": patch,
+            },
+        });
+        let response = super::super::handlers::handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat.into()),
+            serde_json::to_vec(&command).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    async fn wait_for_continuation_start(
+        session: &Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let live = session.lock().await;
+                let started = live
+                    .queue_processor_counters
+                    .processor_starts
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != 0;
+                if started && live.delivery_wake_sources.is_empty() {
+                    break;
+                }
+                let changed = live.queue_notify.clone().notified_owned();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                drop(live);
+                changed.await;
+            }
+        })
+        .await
+        .expect("the idle chat must start its continuation without another send");
+    }
+
+    /// Drops queued hints and keeps the job's call and receipt, as after a restart.
+    async fn retain_receipt_only(
+        session: &Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        receipt: &JobReceipt,
+    ) {
+        let mut live = session.lock().await;
+        live.pending_deliveries.clear();
+        if receipt_ownership(&live, &deferred_ref(receipt)).is_empty() {
+            add_call_and_receipt(&mut live, receipt);
+        }
+    }
+
+    fn deferred_ref(receipt: &JobReceipt) -> refact_core::chat_types::DeferredJobRef {
+        let binding = &receipt.binding;
+        refact_core::chat_types::DeferredJobRef {
+            job_id: receipt.job_id.clone(),
+            revision: 0,
+            chat_id: binding.chat_id.clone(),
+            tool_call_id: binding.tool_call_id.clone(),
+            tool_name: binding.tool_name.clone(),
+            model: binding.model.clone(),
+            turn_id: binding.turn_id.clone(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_sampling_change_at_parked_audit_lands_once_and_continues() {
+        let chat = "sampling-change-at-final-audit";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        let listener = install_loopback_model(&app).await;
+        install_continuation_history(&session, &receipt).await;
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        });
+        let landed = count_landing_stage("appended");
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the bridge must reach its final audit")
+            .unwrap();
+        set_params_versioned(&app, chat, serde_json::json!({"temperature": 0.5})).await;
+        assert_eq!(session.lock().await.thread.temperature, Some(0.5));
+        release.send(()).unwrap();
+        let request = read_loopback_continuation(listener).await;
+        let wire = request["messages"].to_string();
+        assert_eq!(wire.matches("native race result").count(), 1);
+        let runtime = &app.runtime.tool_jobs;
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let live = session.lock().await;
+                if live
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "assistant" && m.content.content_text_only() == "continued")
+                {
+                    break;
+                }
+                let changed = live.queue_notify.clone().notified_owned();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                drop(live);
+                let _ = tokio::time::timeout(Duration::from_millis(50), changed).await;
+            }
+        })
+        .await
+        .expect("the continuation reply must be recorded");
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(runtime.delivery_ack_count(), 1);
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            1,
+            "the tool invocation must not be replayed"
+        );
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert_eq!(
+            live.messages
+                .iter()
+                .filter(|m| { m.content.content_text_only() == "native race result" })
+                .count(),
+            1
+        );
+        assert!(!live.messages.iter().any(|m| m.role == "error"));
+        assert_eq!(live.thread.temperature, Some(0.5));
+        drop(live);
+        runtime.shutdown().await;
+    }
+
+    /// Runs one inspection, parked inside its blocking audit worker (the full audit,
+    /// or the metadata fallback) while `edit` commits a settings change.
+    async fn inspect_across_edit(
+        app: &AppState,
+        chat: &str,
+        job_id: &str,
+        metadata: bool,
+        edit: impl std::future::Future<Output = ()>,
+    ) -> Result<ObservedJob, String> {
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker: Box<dyn FnOnce() + Send> = Box::new(move || {
+            entered.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let slot = if metadata {
+            &METADATA_WORKER
+        } else {
+            &INSPECTION_WORKER
+        };
+        slot.with(|slot| *slot.borrow_mut() = Some(worker));
+        let inspection = tokio::spawn({
+            let (app, chat, job_id) = (app.clone(), chat.to_owned(), job_id.to_owned());
+            async move { checked_snapshot(&app, &chat, &job_id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the inspection must reach its audit worker")
+            .unwrap();
+        edit.await;
+        release.send(()).unwrap();
+        inspection.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_sampling_change_during_inspection_returns_the_result() {
+        let chat = "sampling-change-during-inspection";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let _reset = HookReset;
+        let job = receipt.job_id.as_str();
+        let edit = set_params_versioned(&app, chat, serde_json::json!({"temperature": 0.5}));
+        let observed = inspect_across_edit(&app, chat, job, false, edit)
+            .await
+            .expect("a sampling-only edit must not hide the result");
+        assert_eq!(session.lock().await.thread.temperature, Some(0.5));
+        assert!(!observed.pending);
+        assert_eq!(
+            observed.snapshot.result.unwrap().messages[0]
+                .content
+                .content_text_only(),
+            "native race result",
+        );
+        let edit = async { session.lock().await.thread.mode = "explore".into() };
+        assert!(
+            inspect_across_edit(&app, chat, job, false, edit)
+                .await
+                .is_err(),
+            "a real destination change must still withhold",
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_sampling_change_during_metadata_fallback_stays_pending() {
+        let chat = "sampling-change-during-metadata";
+        let (_temp, app, session, receipt) =
+            policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        app.gcx.published_chat_caps.store(None);
+        let job = receipt.job_id.as_str();
+        let edit = async { session.lock().await.thread.temperature = Some(0.5) };
+        let observed = inspect_across_edit(&app, chat, job, true, edit)
+            .await
+            .expect("a sampling-only edit must not fail metadata inspection");
+        assert!(observed.pending);
+        assert!(observed.snapshot.result.is_none());
+        let edit = async { session.lock().await.thread.mode = "explore".into() };
+        assert!(
+            inspect_across_edit(&app, chat, job, true, edit)
+                .await
+                .is_err(),
+            "a real destination change must still refuse metadata",
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_removed_provider_lands_when_publication_restores_it() {
+        let chat = "provider-authority-restored";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        set_result_provider(&app, "http://127.0.0.1:1").await;
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps.clone(), 0).await;
+        retain_receipt_only(&session, &receipt).await;
+        app.gcx.providers.write().await.remove("model").unwrap();
+        let _reset = HookReset;
+        let landed = count_landing_stage("appended");
+        bridge_scan(&app).await;
+        let runtime = &app.runtime.tool_jobs;
+        assert_eq!(runtime.delivery_ack_count(), 0);
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        assert!(session
+            .lock()
+            .await
+            .messages
+            .iter()
+            .all(|m| { m.content.content_text_only() != "native race result" }));
+        set_result_provider(&app, "http://127.0.0.1:1").await;
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        wait_for_continuation_start(&session).await;
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(runtime.delivery_ack_count(), 1);
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            1,
+            "the tool invocation must not be replayed"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_detached_scope_lands_when_workspace_publication_restores_it() {
+        let chat = "scope-restored-by-workspace";
+        let (temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
+        let root = temp.path().join("workspace");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&second).unwrap();
+        let attached = vec![root.clone(), second.clone()];
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = attached.clone();
+        let receipt = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scope_keys: vec![crate::tool_jobs::ScopeKey::Worktree {
+                        project: second.clone(),
+                        root: second.clone(),
+                    }],
+                    chat_id: chat.into(),
+                    tool_call_id: "scoped-call".into(),
+                    tool_name: "cat".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |_| async {
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new("tool".into(), "scoped result".into())],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert!(checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .unwrap()
+            .result
+            .is_some());
+        retain_receipt_only(&session, &receipt).await;
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let _reset = HookReset;
+        let landed = count_landing_stage("appended");
+        bridge_scan(&app).await;
+        assert_eq!(
+            runtime.delivery_ack_count(),
+            1,
+            "only the fixture job is acknowledged"
+        );
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = attached;
+        app.gcx.client_state_refresh.workspace_changed(&app.gcx);
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        wait_for_continuation_start(&session).await;
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(runtime.delivery_ack_count(), 2);
+        assert_eq!(
+            session
+                .lock()
+                .await
+                .messages
+                .iter()
+                .filter(|m| { m.content.content_text_only() == "scoped result" })
+                .count(),
+            1
+        );
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            2,
+            "the tool invocation must not be replayed"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_unresolved_destination_lands_when_caps_restore_the_model() {
+        let chat = "destination-restored-by-caps";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
+        let mut missing = (*caps).clone();
+        missing.chat_models.remove("model").unwrap();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(missing), 0).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        let landed = count_landing_stage("appended");
+        bridge_scan(&app).await;
+        let runtime = &app.runtime.tool_jobs;
+        assert_eq!(runtime.delivery_ack_count(), 0);
+        assert_eq!(session.lock().await.pending_deliveries.len(), 1);
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        wait_for_continuation_start(&session).await;
+        assert_eq!(landed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(runtime.delivery_ack_count(), 1);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_timed_retries_stop_after_the_backoff_cap() {
+        let chat = "bounded-timed-retries";
+        let (temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        // A workspace change that caps have not caught up with stays changed.
+        let root = temp.path().join("unpublished-workspace");
+        std::fs::create_dir(&root).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+        let caps = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
+        let _reset = HookReset;
+        tokio::time::pause();
+        ensure_bridge(&app);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let bounded = audited("attempt", &receipt.job_id);
+        assert!(
+            bounded > usize::from(MAX_BRIDGE_RECONCILE_ATTEMPTS),
+            "{bounded}"
+        );
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert_eq!(
+            audited("attempt", &receipt.job_id),
+            bounded,
+            "a destination that stays changed must not be re-audited on a timer forever",
+        );
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+        crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_metadata_fallback_waits_for_the_held_session() {
+        let chat = "metadata-waits-for-session";
+        let (_temp, app, session, receipt) =
+            policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        let (worker_entered, worker_entered_rx) = tokio::sync::oneshot::channel();
+        let (worker_release, worker_release_rx) = std::sync::mpsc::channel::<()>();
+        METADATA_WORKER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                worker_entered.send(()).unwrap();
+                worker_release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }))
+        });
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        BEFORE_METADATA_LOCK.with(|slot| *slot.borrow_mut() = Some(entered));
+        app.gcx.published_chat_caps.store(None);
+        let inspection = tokio::spawn({
+            let (app, job_id) = (app.clone(), receipt.job_id.clone());
+            async move { checked_snapshot(&app, chat, &job_id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), worker_entered_rx)
+            .await
+            .expect("the fallback must check its scope without the chat lock")
+            .unwrap();
+        let held = session.lock().await;
+        worker_release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered_rx)
+            .await
+            .expect("the fallback must reach its session check")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !inspection.is_finished(),
+            "the metadata fallback bypassed the held session"
+        );
+        app.gcx
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap()
+            .clear();
+        drop(held);
+        assert!(
+            inspection.await.unwrap().is_err(),
+            "a detach during the session wait must refuse",
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_detach_inside_the_writer_is_metadata_then_refused() {
+        let chat = "metadata-detach-inside-writer";
+        let (_temp, app, _, receipt) = policy_fixture_with_scope(chat, false, Some(false)).await;
+        let _reset = HookReset;
+        app.gcx.published_chat_caps.store(None);
+        let gcx = app.gcx.clone();
+        let (acquire, acquire_rx) = std::sync::mpsc::channel();
+        let (acquired, acquired_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            acquire_rx.recv().unwrap();
+            let mut roots = gcx.documents_state.workspace_folders.lock().unwrap();
+            roots.clear();
+            acquired.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        METADATA_BOUNDARY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                acquire.send(()).unwrap();
+                acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }))
+        });
+        // Accepted residual: the writer has not published the detach yet, so the
+        // answer comes from the last committed roots and carries no payload.
+        let observed = checked_snapshot(&app, chat, &receipt.job_id)
+            .await
+            .expect("an unpublished detach answers from the committed roots");
+        assert!(observed.pending);
+        assert!(
+            observed.snapshot.result.is_none(),
+            "no native payload during the write"
+        );
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        assert!(
+            checked_snapshot(&app, chat, &receipt.job_id).await.is_err(),
+            "the published detach must refuse at the next inspection",
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round6_proxy_cancelled_after_dispatch_is_not_reported_undispatched() {
+        use crate::tools::tools_description::Tool;
+        let chat = "proxy-cancelled-in-flight";
+        let (_temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        crate::tools::tools_list::tests::install_hanging_proxy_job_fixture(
+            &app.gcx,
+            entered.clone(),
+        )
+        .await;
+        app.gcx.tool_catalog_generations.advance_integrations();
+        let ccx = Arc::new(tokio::sync::Mutex::new(
+            crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                1,
+                false,
+                vec![],
+                chat.into(),
+                None,
+                "model".into(),
+                None,
+                None,
+            )
+            .await,
+        ));
+        let receipt = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "proxy-call".into(),
+                    tool_name: "mcp_call".into(),
+                    model: "model".into(),
+                    turn_id: "turn".into(),
+                },
+                |abort| async move {
+                    let args = std::collections::HashMap::from([
+                        ("tool_name".into(), serde_json::json!("mcp_slow_wait")),
+                        ("args".into(), serde_json::json!({})),
+                    ]);
+                    let mut proxy = crate::tools::tool_mcp_call::ToolMcpCall {};
+                    let call_id = "proxy-call".to_string();
+                    let call = proxy.tool_execute(ccx, &call_id, &args);
+                    tokio::pin!(call);
+                    while !abort.load(std::sync::atomic::Ordering::Acquire) {
+                        tokio::select! {
+                            _ = &mut call => panic!("the fixture call never finishes by itself"),
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                    }
+                    (
+                        JobStatus::Cancelled,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new(
+                                "tool".into(),
+                                "cancelled in flight".into(),
+                            )],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the proxy must reach its concrete target");
+        assert_eq!(
+            runtime.cancel(chat, &receipt.job_id),
+            Some(JobStatus::CancelRequested)
+        );
+        let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        assert_eq!(terminal.status, JobStatus::Cancelled);
+        assert!(matches!(
+            runtime.mcp_dispatch(chat, &receipt.job_id, terminal.revision),
+            Some(crate::tool_jobs::McpJobDispatch::Dispatched(Some(target)))
+                if target.tool == "mcp_slow_wait"
+        ));
+        let undispatched = "Background MCP call ended before dispatch. It was not retried.";
+        let observed = checked_snapshot(&app, chat, &receipt.job_id).await.unwrap();
+        let text = observed.snapshot.result.unwrap().messages[0]
+            .content
+            .content_text_only();
+        assert_eq!(text, "cancelled in flight");
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        session
+            .lock()
+            .await
+            .queue_processor_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        ensure_bridge(&app);
+        runtime
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        let live = session.lock().await;
+        let landed: Vec<_> = live
+            .messages
+            .iter()
+            .map(|m| m.content.content_text_only())
+            .collect();
+        assert_eq!(
+            landed
+                .iter()
+                .filter(|text| *text == "cancelled in flight")
+                .count(),
+            1
+        );
+        assert!(!landed.iter().any(|text| text == undispatched));
+        drop(live);
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            2,
+            "the tool invocation must not be replayed"
+        );
+        runtime.shutdown().await;
+    }
+
+    async fn wait_for_ack(app: &AppState, chat: &str, job_id: &str, limit: Duration) {
+        tokio::time::timeout(limit, async {
+            while app
+                .runtime
+                .tool_jobs
+                .background_terminal_ref(chat, job_id)
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the result must be acknowledged");
+    }
+
+    fn landed_for(session: &super::super::types::ChatSession, job_id: &str) -> usize {
+        session
+            .messages
+            .iter()
+            .filter(|m| {
+                m.extra
+                    .get("tool_job_result")
+                    .is_some_and(|meta| meta["job_id"].as_str() == Some(job_id))
+            })
+            .count()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_exhausted_envelope_does_not_strand_a_fresh_one() {
+        let chat = "per-envelope-budget";
+        let (_temp, app, session, first) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &first).await;
+        let _reset = HookReset;
+        // The first envelope keeps meeting a stale audit and spends its budget.
+        let refused = (first.job_id.clone(), Reconcile::Timed);
+        FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = Some(refused));
+        tokio::time::pause();
+        ensure_bridge(&app);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let spent = audited("attempt", &first.job_id);
+        assert!(
+            spent > usize::from(MAX_BRIDGE_RECONCILE_ATTEMPTS),
+            "{spent}"
+        );
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(
+            audited("attempt", &first.job_id),
+            spent,
+            "the first budget is spent"
+        );
+        tokio::time::resume();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let runtime = &app.runtime.tool_jobs;
+        let second = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "second-call".into(),
+                    tool_name: "cat".into(),
+                    model: "model".into(),
+                    turn_id: "second-turn".into(),
+                },
+                |_| async move {
+                    released.await.unwrap();
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new("tool".into(), "second result".into())],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        add_call_and_receipt(&mut *session.lock().await, &second);
+        // A busy final fence, released without any publication.
+        HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while audited("before_guard", &second.job_id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fresh envelope must reach its final fence");
+        // The fresh envelope's own timer retries it; the exhausted one is not re-audited.
+        let first_audits = audited("attempt", &first.job_id);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while audited("before_guard", &second.job_id) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fresh envelope retries its contention");
+        assert_eq!(
+            audited("attempt", &first.job_id),
+            first_audits,
+            "another envelope's retries never re-audit the exhausted one"
+        );
+        HELD_FENCE.with(|slot| slot.set(None));
+        wait_for_ack(&app, chat, &second.job_id, Duration::from_secs(10)).await;
+        wait_for_continuation_start(&session).await;
+        let live = session.lock().await;
+        assert_eq!(landed_for(&live, &second.job_id), 1);
+        assert_eq!(landed_for(&live, &first.job_id), 0);
+        assert_eq!(
+            live.pending_deliveries.len(),
+            1,
+            "the first envelope stays pending"
+        );
+        drop(live);
+        assert_eq!(runtime.delivery_ack_count(), 1);
+        assert!(runtime
+            .background_terminal_ref(chat, &first.job_id)
+            .is_some());
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            2,
+            "no tool invocation is replayed"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_long_contention_lands_after_release_without_publication() {
+        let chat = "long-contention";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        tokio::time::pause();
+        HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
+        ensure_bridge(&app);
+        // Far past the bounded budget for changed destinations (about 13.5 s).
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let attempts = audited("before_guard", &receipt.job_id);
+        assert!(attempts > 20, "contention must keep retrying: {attempts}");
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 0);
+        HELD_FENCE.with(|slot| slot.set(None));
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(60)).await;
+        assert_eq!(landed_for(&*session.lock().await, &receipt.job_id), 1);
+        assert_eq!(app.runtime.tool_jobs.delivery_ack_count(), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// A chat whose stored model is `a/model`, with `b/model` also available, and a
+    /// filename zone that lets the result's context file go only to `allowed`.
+    async fn zoned_destination_fixture(
+        chat: &str,
+        allowed: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        JobReceipt,
+    ) {
+        let (temp, app, session, receipt) = policy_fixture_with_path(chat, true).await;
+        let mut caps = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
+        for id in ["a/model", "b/model"] {
+            let mut model = (*caps.chat_models["model"]).clone();
+            model.base.id = id.into();
+            caps.chat_models.insert(id.into(), Arc::new(model));
+        }
+        caps.defaults.chat_default_model = "a/model".into();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
+        let send_to = allowed
+            .iter()
+            .map(|provider| format!("\"{provider}\""))
+            .collect::<Vec<_>>();
+        std::fs::write(
+            app.gcx.config_dir.join("privacy.yaml"),
+            format!(
+            "zones:\n  - name: restricted\n    patterns: [\"readme.txt\"]\n    send_to: [{}]\n  \
+             - name: normal\n    patterns: [\"*\"]\n    send_to: [\"*\"]\n",
+            send_to.join(", "),
+        ),
+        )
+        .unwrap();
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        session.lock().await.thread.model = "a/model".into();
+        (temp, app, session, receipt)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_command_override_is_the_clearance_destination() {
+        for (chat, allowed) in [
+            ("override-denied", &["a"][..]),
+            ("override-allowed", &["a", "b"]),
+        ] {
+            let (_temp, app, session, receipt) = zoned_destination_fixture(chat, allowed).await;
+            session.lock().await.active_command.model_override = Some("b/model".into());
+            let observed = checked_snapshot(&app, chat, &receipt.job_id).await;
+            land_deferred_jobs(&app, &session).await;
+            let live = session.lock().await;
+            let native = live
+                .messages
+                .iter()
+                .any(|m| m.content.content_text_only() == "native race result");
+            if allowed.contains(&"b") {
+                assert!(observed.unwrap().snapshot.result.is_some(), "{chat}");
+                assert!(
+                    native,
+                    "{chat}: the allowed override destination receives it"
+                );
+            } else {
+                assert!(
+                    observed.map_or(true, |observed| observed.snapshot.result.is_none()),
+                    "{chat}: inspection must not return the payload to a denied override",
+                );
+                assert!(!native, "{chat}: landing must withhold the native result");
+            }
+            drop(live);
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_empty_model_clears_for_the_project_default() {
+        let chat = "project-default-destination";
+        // The global default `a/model` may receive the file; the project default may not.
+        let (_temp, app, session, receipt) = zoned_destination_fixture(chat, &["a"]).await;
+        session.lock().await.thread.model.clear();
+        let global = app
+            .gcx
+            .published_chat_caps
+            .load_full()
+            .unwrap()
+            .caps
+            .clone();
+        // A publication that does not belong to the chat's root is stale: no destination yet.
+        crate::global_context::tests::republish_without_project_defaults(&app.gcx);
+        let stale = checked_snapshot(&app, chat, &receipt.job_id).await;
+        assert!(
+            stale.map_or(true, |observed| observed.snapshot.result.is_none()),
+            "a stale publication must not clear the result for its own default"
+        );
+        land_deferred_jobs(&app, &session).await;
+        {
+            let live = session.lock().await;
+            assert_eq!(
+                landed_for(&live, &receipt.job_id),
+                0,
+                "nothing lands while stale"
+            );
+            assert!(live.pending_deliveries.iter().any(|pending| {
+                pending
+                    .deferred_job
+                    .as_ref()
+                    .is_some_and(|reference| reference.job_id == receipt.job_id)
+            }));
+        }
+        // The publication for the chat's root carries the project default, as dispatch sees it.
+        let mut project = (*global).clone();
+        project.defaults.chat_default_model = "b/model".into();
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(project), 0).await;
+        let observed = checked_snapshot(&app, chat, &receipt.job_id).await;
+        assert!(
+            observed.map_or(true, |observed| observed.snapshot.result.is_none()),
+            "the project default may not receive the result"
+        );
+        land_deferred_jobs(&app, &session).await;
+        let live = session.lock().await;
+        assert!(!live
+            .messages
+            .iter()
+            .any(|m| m.content.content_text_only() == "native race result"));
+        assert_eq!(
+            landed_for(&live, &receipt.job_id),
+            1,
+            "only the refusal notice lands"
+        );
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_removed_call_voids_its_pending_result() {
+        let chat = "originating-call-removed";
+        let (_temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
+        session.lock().await.pending_deliveries.clear();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let receipt = runtime
+            .submit_background(
+                crate::tool_jobs::JobBinding {
+                    scope_keys: vec![],
+                    chat_id: chat.into(),
+                    tool_call_id: "edited-call".into(),
+                    tool_name: "cat".into(),
+                    model: "model".into(),
+                    turn_id: "edited-turn".into(),
+                },
+                |_| async move {
+                    released.await.unwrap();
+                    (
+                        JobStatus::Succeeded,
+                        crate::tool_jobs::JobResult {
+                            had_corrections: false,
+                            messages: vec![ChatMessage::new(
+                                "tool".into(),
+                                "edited-away result".into(),
+                            )],
+                            context_files: vec![],
+                        },
+                    )
+                },
+            )
+            .await
+            .unwrap();
+        let call_id = {
+            let mut live = session.lock().await;
+            add_call_and_receipt(&mut live, &receipt);
+            let call = live.messages[live.messages.len() - 2].message_id.clone();
+            assert!(live.remove_message(&call).is_some());
+            assert!(receipt_ownership(&live, &deferred_ref(&receipt)).is_empty());
+            call
+        };
+        let _reset = HookReset;
+        ensure_bridge(&app);
+        release.send(()).unwrap();
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let live = session.lock().await;
+        assert!(live.messages.iter().all(|m| m.message_id != call_id));
+        assert_eq!(
+            landed_for(&live, &receipt.job_id),
+            0,
+            "a voided result never lands"
+        );
+        assert!(
+            live.pending_deliveries.is_empty(),
+            "the envelope is settled"
+        );
+        let id = format!("tool_job:{}:{}", receipt.job_id, 2);
+        assert_eq!(
+            live.delivery_status(&id),
+            super::super::types::DeliveryStatus::Superseded
+        );
+        assert_eq!(
+            live.queue_processor_counters
+                .processor_starts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no continuation starts for a voided result",
+        );
+        drop(live);
+        assert_eq!(
+            runtime.delivery_ack_count(),
+            2,
+            "one ACK for the fixture and one terminal"
+        );
+        assert_eq!(
+            runtime.jobs_for_chat(chat),
+            2,
+            "the tool invocation is not replayed"
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_unrelated_history_edit_still_lands() {
+        let chat = "unrelated-history-edit";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        {
+            let mut live = session.lock().await;
+            live.add_message(ChatMessage::new(
+                "user".into(),
+                "an unrelated question".into(),
+            ));
+            let unrelated = live.messages.last().unwrap().message_id.clone();
+            assert!(live.remove_message(&unrelated).is_some());
+        }
+        land_deferred_jobs(&app, &session).await;
+        let live = session.lock().await;
+        assert_eq!(landed_for(&live, &receipt.job_id), 1);
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_failed_bridge_start_is_replaced_by_the_next_submission() {
+        let chat = "bridge-start-failure";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        BRIDGE_START_FAILURE.with(|fail| fail.set(true));
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !app.runtime.tool_jobs.completion_bridge_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the failed bridge task must finish");
+        assert!(app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+        // The next submission reinstalls the bridge, which lands the retained result.
+        ensure_bridge(&app);
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        assert_eq!(landed_for(&*session.lock().await, &receipt.job_id), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// Pure main stranded an idle completion when its final clearance saw a changed privacy
+    /// context (`finish_audit` → "privacy context changed"): it skipped the envelope and
+    /// nothing tried again. Written against helpers that main also has.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round7_changed_privacy_context_at_final_clearance_still_lands() {
+        let chat = "privacy-context-changed-at-final-clearance";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        {
+            let mut live = session.lock().await;
+            live.pending_deliveries.clear();
+            let receipted = live.messages.iter().any(|message| {
+                message
+                    .extra
+                    .get("tool_job")
+                    .is_some_and(|meta| meta["job_id"] == receipt.job_id.as_str())
+            });
+            if !receipted {
+                let mut call = ChatMessage::new("assistant".into(), String::new());
+                call.message_id = receipt.binding.turn_id.clone();
+                call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+                    "id": receipt.binding.tool_call_id,
+                    "type": "function",
+                    "function": {"name": receipt.binding.tool_name, "arguments": "{}"},
+                }))
+                .unwrap()]);
+                live.add_message(call);
+                live.add_message(receipt_message(&receipt));
+            }
+            // Keep the oracle local: the requested continuation is observed, not run.
+            live.queue_processor_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _reset = HookReset;
+        let gcx = app.gcx.clone();
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                crate::privacy::classification_cache::invalidate(&gcx);
+            }));
+        });
+        ensure_bridge(&app);
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert_eq!(
+            live.messages
+                .iter()
+                .filter(|m| m.content.content_text_only() == "native race result")
+                .count(),
+            1
+        );
+        assert!(
+            live.delivery_wake_sources.contains("external"),
+            "a continuation is requested"
+        );
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// A job bound to the turn `add_open_call` creates for the same call.
+    fn cat_binding(chat: &str, call_id: &str) -> crate::tool_jobs::JobBinding {
+        crate::tool_jobs::JobBinding {
+            scope_keys: vec![],
+            chat_id: chat.into(),
+            tool_call_id: call_id.into(),
+            tool_name: "cat".into(),
+            model: "model".into(),
+            turn_id: format!("turn-{call_id}"),
+        }
+    }
+
+    fn add_open_call(session: &mut super::super::types::ChatSession, call_id: &str) {
+        let mut call = ChatMessage::new("assistant".into(), String::new());
+        call.message_id = format!("turn-{call_id}");
+        call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": call_id,
+            "type": "function",
+            "function": {"name": "cat", "arguments": "{}"},
+        }))
+        .unwrap()]);
+        session.add_message(call);
+    }
+
+    fn tool_output(text: &str) -> crate::tool_jobs::JobResult {
+        crate::tool_jobs::JobResult {
+            had_corrections: false,
+            messages: if text.is_empty() {
+                vec![]
+            } else {
+                vec![ChatMessage::new("tool".into(), text.into())]
+            },
+            context_files: vec![],
+        }
+    }
+
+    /// A fixture chat whose only pending work is the result of a new job on `call_id`.
+    async fn fresh_call_fixture(
+        chat: &str,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+    ) {
+        let (temp, app, session, old) = policy_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let old = runtime.get(chat, &old.job_id).unwrap();
+        runtime
+            .ack_delivered(chat, &old.receipt.job_id, old.revision)
+            .await
+            .unwrap();
+        session.lock().await.pending_deliveries.clear();
+        (temp, app, session)
+    }
+
+    fn landed_text(session: &super::super::types::ChatSession, job_id: &str) -> Vec<String> {
+        session
+            .messages
+            .iter()
+            .filter(|m| {
+                m.extra
+                    .get("tool_job_result")
+                    .is_some_and(|meta| meta["job_id"].as_str() == Some(job_id))
+            })
+            .map(|m| format!("{}: {}", m.role, m.content.content_text_only()))
+            .collect()
+    }
+
+    /// Stop drops the inline claim, so the still-running job detaches, and the call is
+    /// closed as interrupted. The late result lands once, as an event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_stop_during_inline_claim_lands_the_late_result_once() {
+        let chat = "stop-during-inline-claim";
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = app.runtime.tool_jobs.clone();
+        add_open_call(&mut *session.lock().await, "stopped-call");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let mut claim = Box::pin(runtime.submit(
+            cat_binding(chat, "stopped-call"),
+            Duration::from_secs(60),
+            |_| async move {
+                released.await.unwrap();
+                (JobStatus::Succeeded, tool_output("late result"))
+            },
+        ));
+        assert!(futures::poll!(&mut claim).is_pending());
+        drop(claim);
+        session
+            .lock()
+            .await
+            .clear_pending_tool_calls_for_interruption();
+        let job_id = runtime
+            .list(Some(chat))
+            .into_iter()
+            .find(|(job, _)| job.receipt.binding.tool_call_id == "stopped-call")
+            .map(|(job, _)| job.receipt.job_id)
+            .expect("the stopped claim leaves its job running");
+        ensure_bridge(&app);
+        release.send(()).unwrap();
+        runtime.wait_terminal(chat, &job_id).await.unwrap();
+        wait_for_ack(&app, chat, &job_id, Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let live = session.lock().await;
+        assert_eq!(landed_text(&live, &job_id), ["event: late result"]);
+        assert!(live.messages.iter().any(|m| {
+            m.tool_call_id == "stopped-call"
+                && m.content.content_text_only() == "Tool call cancelled by interruption."
+        }));
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        assert_eq!(runtime.jobs_for_chat(chat), 2, "the tool is not replayed");
+        runtime.shutdown().await;
+    }
+
+    /// A durable run whose goal stopped refuses to merge the receipt, and the run's abort
+    /// closes the call. The late result still lands, as an event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_refused_goal_merge_lands_the_late_result() {
+        let chat = "refused-goal-merge";
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = app.runtime.tool_jobs.clone();
+        add_open_call(&mut *session.lock().await, "unmerged-call");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let receipt = runtime
+            .submit_background(cat_binding(chat, "unmerged-call"), |_| async move {
+                released.await.unwrap();
+                (JobStatus::Succeeded, tool_output("late goal result"))
+            })
+            .await
+            .unwrap();
+        {
+            let mut live = session.lock().await;
+            live.apply_run_abort();
+            assert!(receipt_ownership(&live, &deferred_ref(&receipt)).is_empty());
+        }
+        ensure_bridge(&app);
+        release.send(()).unwrap();
+        runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        let live = session.lock().await;
+        assert_eq!(
+            landed_text(&live, &receipt.job_id),
+            ["event: late goal result"]
+        );
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        assert_eq!(runtime.jobs_for_chat(chat), 2, "the tool is not replayed");
+        runtime.shutdown().await;
+    }
+
+    /// A call with no answer yet keeps waiting; once the turn closes it, the result lands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_unanswered_call_waits_for_its_answer() {
+        let chat = "unanswered-call-waits";
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = app.runtime.tool_jobs.clone();
+        add_open_call(&mut *session.lock().await, "open-call");
+        let receipt = runtime
+            .submit_background(cat_binding(chat, "open-call"), |_| async move {
+                (JobStatus::Succeeded, tool_output("answer later"))
+            })
+            .await
+            .unwrap();
+        runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        let _reset = HookReset;
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let pending = session.lock().await.pending_deliveries.iter().any(|d| {
+                    d.deferred_job
+                        .as_ref()
+                        .is_some_and(|reference| reference.job_id == receipt.job_id)
+                });
+                if pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the completion is enqueued");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let live = session.lock().await;
+            assert!(landed_text(&live, &receipt.job_id).is_empty());
+            assert_eq!(live.pending_deliveries.len(), 1);
+        }
+        assert!(runtime
+            .background_terminal_ref(chat, &receipt.job_id)
+            .is_some());
+        session
+            .lock()
+            .await
+            .clear_pending_tool_calls_for_interruption();
+        land_deferred_jobs(&app, &session).await;
+        let live = session.lock().await;
+        assert_eq!(landed_text(&live, &receipt.job_id), ["event: answer later"]);
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        runtime.shutdown().await;
+    }
+
+    /// Hard-cap eviction while the final audit runs must not strand the envelope: a fresh
+    /// pass settles it with the source-free not-kept notice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_eviction_during_final_audit_settles_with_the_notice() {
+        let chat = "evicted-during-final-audit";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        let runtime = app.runtime.tool_jobs.clone();
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Another chat's completion pushes this record past the hard cap.
+                runtime.evict_undelivered_over(0);
+            }));
+        });
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the envelope must settle");
+        assert!(!app.runtime.tool_jobs.knows(chat, &receipt.job_id));
+        let live = session.lock().await;
+        let landed = landed_text(&live, &receipt.job_id);
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        assert!(landed[0].contains(STRANDED_REASON), "{landed:?}");
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// Cancelling a parked envelope in an idle chat acknowledges its result at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_cancelled_parked_result_is_acknowledged() {
+        let chat = "cancelled-parked-result";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        let parked = (receipt.job_id.clone(), Reconcile::Publication);
+        FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = Some(parked));
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while audited("attempt", &receipt.job_id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the envelope is parked");
+        let id = session.lock().await.pending_deliveries[0].id.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !retry_ids(chat).contains(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the parked envelope is enrolled for a publication");
+        super::super::delivery::update_pending_delivery_in_chat(app.clone(), chat, &id, None, true)
+            .await
+            .unwrap();
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while retry_ids(chat).contains(&id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cancelled envelope's retry entry is forgotten");
+        let live = session.lock().await;
+        assert!(live.pending_deliveries.is_empty());
+        assert!(landed_text(&live, &receipt.job_id).is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// A result without output still answers its call with a notice. When the job did not
+    /// finish cleanly, its effects may be unknown and the call is not to be repeated blindly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_empty_result_lands_a_notice() {
+        let unknown = "event: Background tool `cat` ended without output; its effects may be \
+                       unknown. Do not repeat the call blindly.";
+        for (chat, status, notice) in [
+            (
+                "empty-result",
+                JobStatus::Succeeded,
+                "event: Background tool `cat` finished without output.",
+            ),
+            ("empty-cancelled-result", JobStatus::Cancelled, unknown),
+            ("empty-unknown-result", JobStatus::Unknown, unknown),
+        ] {
+            let (_temp, app, session) = fresh_call_fixture(chat).await;
+            let runtime = app.runtime.tool_jobs.clone();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let receipt = runtime
+                .submit_background(cat_binding(chat, "silent-call"), move |_| async move {
+                    released.await.unwrap();
+                    (status, tool_output(""))
+                })
+                .await
+                .unwrap();
+            add_call_and_receipt(&mut *session.lock().await, &receipt);
+            ensure_bridge(&app);
+            release.send(()).unwrap();
+            runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+            wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+            let live = session.lock().await;
+            assert_eq!(landed_text(&live, &receipt.job_id), [notice], "{chat}");
+            assert!(live.pending_deliveries.is_empty());
+            drop(live);
+            runtime.shutdown().await;
+        }
+    }
+
+    /// A panicked audit worker is retried instead of stranding the result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round8_panicked_audit_worker_is_retried() {
+        let chat = "panicked-audit-worker";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("injected audit worker panic")));
+        });
+        ensure_bridge(&app);
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &receipt.job_id)
+            .await;
+        assert_eq!(landed_for(&*session.lock().await, &receipt.job_id), 1);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// Retry-from-index drops the originating turn. A replacement turn that reuses the
+    /// provider's call id and answers it never receives the old job's late result.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round9_replacement_turn_reusing_the_call_id_voids_the_old_result() {
+        let chat = "replacement-turn-reuses-call-id";
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = app.runtime.tool_jobs.clone();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let receipt = runtime
+            .submit_background(cat_binding(chat, "reused-call"), |_| async move {
+                released.await.unwrap();
+                (JobStatus::Succeeded, tool_output("old turn result"))
+            })
+            .await
+            .unwrap();
+        {
+            let mut live = session.lock().await;
+            let index = live.messages.len();
+            add_call_and_receipt(&mut live, &receipt);
+            live.truncate_messages(index);
+            // The replacement turn reuses the provider's call id and answers it.
+            let mut call = ChatMessage::new("assistant".into(), String::new());
+            call.message_id = "replacement-turn".into();
+            call.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+                "id": "reused-call",
+                "type": "function",
+                "function": {"name": "cat", "arguments": "{}"},
+            }))
+            .unwrap()]);
+            live.add_message(call);
+            let mut answer = ChatMessage::new("tool".into(), "replacement answer".into());
+            answer.tool_call_id = "reused-call".into();
+            live.add_message(answer);
+        }
+        ensure_bridge(&app);
+        release.send(()).unwrap();
+        let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        let live = session.lock().await;
+        assert!(
+            landed_text(&live, &receipt.job_id).is_empty(),
+            "nothing lands in the replacement turn"
+        );
+        let id = format!("tool_job:{}:{}", receipt.job_id, terminal.revision);
+        assert_eq!(
+            live.delivery_status(&id),
+            super::super::types::DeliveryStatus::Superseded
+        );
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        assert_eq!(runtime.jobs_for_chat(chat), 2, "the tool is not replayed");
+        runtime.shutdown().await;
+    }
+
+    async fn legacy_call_id_bridge_case(idless: bool) {
+        let chat = if idless { "legacy-idless-turn" } else { "legacy-replacement-turn" };
+        let (_temp, app, session) = fresh_call_fixture(chat).await;
+        let runtime = &app.runtime.tool_jobs;
+        let call_id = "reused-legacy-call";
+        let mut binding = cat_binding(chat, call_id);
+        binding.turn_id = call_id.into();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let receipt = runtime.submit_background(binding, |_| async move {
+            released.await.unwrap();
+            (JobStatus::Succeeded, tool_output("legacy native output"))
+        }).await.unwrap();
+        {
+            let mut live = session.lock().await;
+            let index = live.messages.len();
+            let [mut assistant, answer] = call_and_receipt(&receipt);
+            if idless {
+                assistant.message_id.clear();
+                // A historical row may predate automatic ID assignment in add_message.
+                live.messages.push(assistant);
+            } else {
+                assistant.message_id = "persisted-replacement-uuid".into();
+                live.add_message(assistant);
+            }
+            live.add_message(answer);
+            let reference = refact_core::chat_types::DeferredJobRef {
+                job_id: receipt.job_id.clone(), revision: 0, chat_id: chat.into(),
+                tool_call_id: call_id.into(), tool_name: "cat".into(),
+                model: "model".into(), turn_id: call_id.into(),
+            };
+            assert_eq!(originating_turn(&live, &reference), idless.then_some(index));
+        }
+        ensure_bridge(&app);
+        release.send(()).unwrap();
+        let terminal = runtime.wait_terminal(chat, &receipt.job_id).await.unwrap();
+        wait_for_ack(&app, chat, &receipt.job_id, Duration::from_secs(10)).await;
+        let live = session.lock().await;
+        let landed = landed_text(&live, &receipt.job_id);
+        if idless {
+            assert_eq!(landed, ["event: legacy native output"]);
+        } else {
+            assert!(landed.is_empty());
+            let id = format!("tool_job:{}:{}", receipt.job_id, terminal.revision);
+            assert_eq!(live.delivery_status(&id), super::super::types::DeliveryStatus::Superseded);
+        }
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_legacy_call_id_cannot_match_a_persisted_replacement() {
+        legacy_call_id_bridge_case(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_legacy_call_id_can_settle_an_idless_historical_turn() {
+        legacy_call_id_bridge_case(true).await;
+    }
+
+    /// Long contention spends the shared attempt count; a record evicted under the next
+    /// audit still settles with the not-kept notice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round9_eviction_after_long_contention_settles_with_the_notice() {
+        let chat = "evicted-after-long-contention";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        tokio::time::pause();
+        HELD_FENCE.with(|slot| slot.set(Some(Fence::Caps)));
+        ensure_bridge(&app);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let attempts = audited("before_guard", &receipt.job_id);
+        assert!(attempts > 20, "far past the stale-audit budget: {attempts}");
+        let runtime = app.runtime.tool_jobs.clone();
+        BEFORE_FINAL_AUDIT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || runtime.evict_undelivered_over(0)));
+        });
+        HELD_FENCE.with(|slot| slot.set(None));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the evicted result must settle");
+        assert!(!app.runtime.tool_jobs.knows(chat, &receipt.job_id));
+        let live = session.lock().await;
+        let landed = landed_text(&live, &receipt.job_id);
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        assert!(landed[0].contains(STRANDED_REASON), "{landed:?}");
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// Hard-cap eviction of a parked envelope's job settles it with the not-kept notice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_round9_evicting_a_parked_result_settles_with_the_notice() {
+        let chat = "evicted-while-parked";
+        let (_temp, app, session, receipt) = policy_fixture(chat).await;
+        retain_receipt_only(&session, &receipt).await;
+        let _reset = HookReset;
+        let parked = (receipt.job_id.clone(), Reconcile::Publication);
+        FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = Some(parked));
+        ensure_bridge(&app);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while audited("attempt", &receipt.job_id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the envelope is parked");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(landed_text(&*session.lock().await, &receipt.job_id).is_empty());
+        FORCED_REFUSAL.with(|slot| *slot.borrow_mut() = None);
+        app.runtime.tool_jobs.evict_undelivered_over(0);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while landed_text(&*session.lock().await, &receipt.job_id).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the evicted parked result must settle");
+        let live = session.lock().await;
+        let landed = landed_text(&live, &receipt.job_id);
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        assert!(landed[0].contains(STRANDED_REASON), "{landed:?}");
+        assert!(live.pending_deliveries.is_empty());
+        drop(live);
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    /// A settlement pass runs at once and spends no budget, even with the budget spent;
+    /// a second settlement in a row is budgeted like a stale audit.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_round9_settlement_pass_ignores_the_spent_budget() {
+        let mut retries = BridgeRetries::default();
+        let stale = || vec![("envelope".to_owned(), Reconcile::Timed)];
+        for _ in 0..40 {
+            retries.record("chat", stale(), false, false);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            retries.fire(false);
+        }
+        retries.record("chat", stale(), false, false);
+        assert!(!retries.any_due(), "the stale-audit budget is spent");
+        let spent = retries.0["chat"]["envelope"].attempts;
+        let settle = || vec![("envelope".to_owned(), Reconcile::Settle)];
+        retries.record("chat", settle(), false, false);
+        let fired = retries.fire(false);
+        assert!(
+            matches!(&fired[..], [(chat, BridgeWork::Retry { delivery_id })]
+                if chat == "chat" && delivery_id == "envelope"),
+            "the settlement pass runs at once"
+        );
+        assert_eq!(retries.0["chat"]["envelope"].attempts, spent);
+        retries.record("chat", settle(), false, false);
+        assert!(!retries.any_due(), "a repeated settlement is budgeted");
     }
 
     async fn bridge_scan(app: &AppState) {
@@ -381,7 +3180,6 @@ pub(crate) mod tests {
             let mut live = session.lock().await;
             // The real bridge must enqueue the hint, land native output, and ACK.
             live.pending_deliveries.clear();
-            live.add_message(receipt_message(&receipt));
             live.queue_processor_running
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -404,14 +3202,15 @@ pub(crate) mod tests {
         assert!(snapshot.result.is_some());
 
         let _reset = HookReset;
-        bridge_scan(&app).await;
+        ensure_bridge(&app);
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
         drop(writer);
 
         let live = session.lock().await;
         assert!(live.pending_deliveries.is_empty());
-        assert_eq!(live.messages.len(), 2);
+        assert_eq!(live.messages.len(), 3);
         assert_eq!(
-            live.messages[1].content.content_text_only(),
+            live.messages[2].content.content_text_only(),
             "native race result"
         );
         drop(live);
@@ -475,14 +3274,9 @@ pub(crate) mod tests {
             assert_eq!(live.pending_deliveries.len(), 2);
         }
 
-        let (audit_entered, audit_ready) = oneshot::channel();
-        let (release_audit, audit_release) = std::sync::mpsc::channel();
-        BEFORE_FINAL_AUDIT.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                let _ = audit_entered.send(());
-                let _ = audit_release.recv();
-            }));
-        });
+        // Park every final audit, so Send cannot finish if it awaits any of them.
+        let gate = Arc::new(AuditGate::default());
+        FINAL_AUDIT_GATE.with(|slot| *slot.borrow_mut() = Some(gate.clone()));
         let (sent, wire) = oneshot::channel();
         let (finish, finish_rx) = oneshot::channel::<()>();
         let server = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -500,24 +3294,32 @@ pub(crate) mod tests {
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             socket.write_all(response.as_bytes()).await.unwrap();
         }));
-        let response = super::super::handlers::handle_v1_chat_command(
-            State(app.clone()),
-            Path(chat.into()),
-            serde_json::to_vec(&serde_json::json!({
-                "type": "user_message", "client_request_id": "send-with-held-audit",
-                "content": "deferred audit fixture question",
-            }))
-            .unwrap()
-            .into(),
+        // Establish the race we mean to test: the worker is already parked
+        // before Send can open a draft and legitimately defer a new audit.
+        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .expect("deferred result must reach its real audit");
+        // Admission must finish well before the gate's own 30 s safety release.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::super::handlers::handle_v1_chat_command(
+                State(app.clone()),
+                Path(chat.into()),
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "user_message", "client_request_id": "send-with-held-audit",
+                    "content": "deferred audit fixture question",
+                }))
+                .unwrap()
+                .into(),
+            ),
         )
         .await
+        .expect("Send admission must not wait for a parked landing audit")
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
-        tokio::time::timeout(Duration::from_secs(10), audit_ready)
-            .await
-            .expect("deferred result must reach its real audit")
-            .unwrap();
-        let body = match tokio::time::timeout(Duration::from_secs(10), wire).await {
+        assert!(gate.parked() >= 1, "the landing audit must still be parked");
+        let body = match tokio::time::timeout(Duration::from_secs(5), wire).await {
             Ok(body) => body.expect("the loopback server must receive a valid request"),
             Err(error) => {
                 let live = session.lock().await;
@@ -538,7 +3340,7 @@ pub(crate) mod tests {
 
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
-        release_audit.send(()).unwrap();
+        gate.release();
         tokio::time::timeout(Duration::from_secs(10), done.notified())
             .await
             .expect("bridge must finish its audit while the provider is held");
@@ -578,7 +3380,6 @@ pub(crate) mod tests {
         {
             let mut live = session.lock().await;
             live.pending_deliveries.clear();
-            live.add_message(receipt_message(&receipt));
             live.queue_processor_running
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(live.start_stream().is_some());
@@ -589,14 +3390,15 @@ pub(crate) mod tests {
             let mut live = session.lock().await;
             assert_eq!(live.pending_deliveries.len(), 1);
             assert!(!live.delivery_envelope_boundary_open(&live.pending_deliveries[0]));
-            assert_eq!(live.messages.len(), 1);
+            assert_eq!(live.messages.len(), 2);
             live.finish_stream(None);
             assert!(live.delivery_envelope_boundary_open(&live.pending_deliveries[0]));
         }
 
         signal_bridge_destination(&app, "unrelated-destination").await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
-        signal_bridge_destination(&app, chat).await;
+        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
         {
             let live = session.lock().await;
             assert!(
@@ -695,7 +3497,7 @@ pub(crate) mod tests {
         bridge_scan(&app).await;
         {
             let locked = session.lock().await;
-            assert!(locked.messages.is_empty());
+            assert_eq!(locked.messages.len(), 2);
         }
         app.runtime
             .tool_jobs
@@ -714,7 +3516,7 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(10), done.notified())
             .await
             .unwrap();
-        assert!(session.lock().await.messages.is_empty());
+        assert_eq!(session.lock().await.messages.len(), 2);
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -732,7 +3534,7 @@ pub(crate) mod tests {
         drop(writer);
         let snapshot = result.expect("native inspection waited for caps bookkeeping").unwrap();
         assert_eq!(snapshot.receipt.job_id, receipt.job_id);
-        let messages = snapshot.result.unwrap().messages;
+        let messages = snapshot.snapshot.result.unwrap().messages;
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content.content_text_only(), "native race result");
         app.runtime.tool_jobs.shutdown().await;
@@ -749,8 +3551,11 @@ pub(crate) mod tests {
         {
             let live = session.lock().await;
             assert!(live.pending_deliveries.is_empty());
-            assert_eq!(live.messages.len(), 1);
-            assert_eq!(live.messages[0].content.content_text_only(), "native race result");
+            assert_eq!(live.messages.len(), 3);
+            assert_eq!(
+                live.messages[2].content.content_text_only(),
+                "native race result"
+            );
         }
         app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
         app.runtime.tool_jobs.shutdown().await;
@@ -789,8 +3594,8 @@ pub(crate) mod tests {
         land_deferred_jobs(&app, &session).await;
         {
             let locked = session.lock().await;
-            assert_eq!(locked.messages.len(), 1);
-            let notice = &locked.messages[0];
+            assert_eq!(locked.messages.len(), 3);
+            let notice = &locked.messages[2];
             assert_eq!(notice.role, "event");
             let text = notice.content.content_text_only();
             assert!(text.contains("`cat`") && text.contains("`call`"));
@@ -811,7 +3616,7 @@ pub(crate) mod tests {
         let _reset = HookReset;
         bridge_scan(&app).await;
         land_deferred_jobs(&app, &session).await;
-        assert_eq!(session.lock().await.messages.len(), 1);
+        assert_eq!(session.lock().await.messages.len(), 3);
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -837,7 +3642,6 @@ pub(crate) mod tests {
         let chat = "stranded-after-destination-lag";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
         let _reset = HookReset;
-        session.lock().await.add_message(receipt_message(&receipt));
         app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id);
         assert!(!app.runtime.tool_jobs.knows(chat, &receipt.job_id));
         bridge_scan(&app).await;
@@ -939,7 +3743,6 @@ pub(crate) mod tests {
         let chat = "stranded-behind-another-chat";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
         let _reset = HookReset;
-        session.lock().await.add_message(receipt_message(&receipt));
         app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id);
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
 
@@ -1011,8 +3814,7 @@ pub(crate) mod tests {
         other.binding.tool_call_id = "other-call".into();
         {
             let mut locked = session.lock().await;
-            locked.add_message(receipt_message(&receipt));
-            locked.add_message(receipt_message(&other));
+            add_call_and_receipt(&mut locked, &other);
         }
         app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id);
         assert!(!app.runtime.tool_jobs.knows(chat, &receipt.job_id));
@@ -1152,7 +3954,6 @@ pub(crate) mod tests {
     async fn restore_reports_unknown_deferred_job_once_and_retires_its_envelope() {
         let chat = "restored-stale-envelope";
         let (temp, app, session, receipt) = policy_fixture(chat).await;
-        session.lock().await.add_message(receipt_message(&receipt));
         crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
         drop(session);
@@ -1215,7 +4016,6 @@ pub(crate) mod tests {
         let (temp, app, session, receipt) = policy_fixture(chat).await;
         {
             let mut locked = session.lock().await;
-            locked.add_message(receipt_message(&receipt));
             // A closed delivery queue refuses the orphan report at restore.
             locked.test_queue_capacity = Some(super::super::types::max_queue_size());
             for index in 0..super::super::types::max_queue_size() {
@@ -1348,7 +4148,7 @@ pub(crate) mod tests {
             let locked = session.lock().await;
             assert_eq!(locked.trajectory_version, version);
             assert!(locked.pending_deliveries.is_empty());
-            assert!(locked.messages.is_empty());
+            assert_eq!(locked.messages.len(), 2);
         }
         assert!(
             super::super::generation::take_ready_review_continuation(&session)
@@ -1391,14 +4191,27 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn parked_final_audit_leaves_chat_and_map_unlocked_and_rechecks_before_append() {
-        for change in ["title", "thread-model", "caps", "provider", "session-map", "cancel-delivery"] {
+        for change in [
+            "title",
+            "sampling",
+            "thread-model",
+            "mode",
+            "allowed-tools",
+            "caps",
+            "provider",
+            "session-map",
+            "cancel-delivery",
+        ] {
             let chat = format!("parked-job-audit-{change}");
             let (_temp, app, session, receipt) = policy_race_fixture(&chat).await;
             if change == "provider" {
                 set_result_provider(&app, "http://127.0.0.1:1").await;
                 let caps = app.gcx.published_chat_caps.load_full().unwrap().caps.clone();
                 crate::global_context::tests::install_stamped_caps(&app.gcx, caps, 0).await;
-                assert!(checked_snapshot(&app, &chat, &receipt.job_id).await.is_ok());
+                let initial = checked_snapshot(&app, &chat, &receipt.job_id)
+                    .await
+                    .unwrap();
+                assert!(!initial.pending && initial.snapshot.result.is_some());
             }
             let _reset = HookReset;
             let (entered, entered_rx) = tokio::sync::oneshot::channel();
@@ -1422,7 +4235,21 @@ pub(crate) mod tests {
                         .try_lock()
                         .unwrap()
                         .set_title("Renamed chat".into(), true),
+                    "sampling" => {
+                        let mut locked = session.try_lock().unwrap();
+                        locked.thread.temperature = Some(0.5);
+                        locked.thread.frequency_penalty = Some(0.25);
+                        locked.thread.max_tokens = Some(1234);
+                        locked.thread.boost_reasoning = Some(true);
+                        locked.thread.reasoning_effort = Some("high".into());
+                        locked.thread.thinking_budget = Some(2048);
+                    }
                     "thread-model" => session.try_lock().unwrap().thread.model = "other".into(),
+                    "mode" => session.try_lock().unwrap().thread.mode = "explore".into(),
+                    "allowed-tools" => {
+                        session.try_lock().unwrap().active_command.allowed_tools =
+                            vec!["tree".into()];
+                    }
                     "caps" => {
                         let mut updated = (*app.gcx.published_chat_caps.load_full().unwrap().caps).clone();
                         updated.chat_models.remove("model").unwrap();
@@ -1449,23 +4276,32 @@ pub(crate) mod tests {
             });
 
             let locked = session.lock().await;
-            if change == "title" {
-                assert_eq!(locked.thread.title, "Renamed chat");
-                assert!(locked.thread.is_title_generated);
-                assert_eq!(locked.messages.len(), 1, "renaming must not withhold the result");
+            if matches!(change, "title" | "sampling") {
+                if change == "title" {
+                    assert_eq!(locked.thread.title, "Renamed chat");
+                    assert!(locked.thread.is_title_generated);
+                } else {
+                    assert_eq!(locked.thread.temperature, Some(0.5));
+                }
                 assert_eq!(
-                    locked.messages[0].content.content_text_only(),
+                    locked.messages.len(),
+                    3,
+                    "{change} must not withhold the result"
+                );
+                assert_eq!(
+                    locked.messages[2].content.content_text_only(),
                     "native race result",
                 );
                 assert!(locked.pending_deliveries.is_empty());
                 drop(locked);
                 land_deferred_jobs(&app, &session).await;
-                assert_eq!(session.lock().await.messages.len(), 1);
+                assert_eq!(session.lock().await.messages.len(), 3);
                 app.runtime.tool_jobs.shutdown().await;
                 continue;
             }
-            assert!(
-                locked.messages.is_empty(),
+            assert_eq!(
+                locked.messages.len(),
+                2,
                 "stale result landed after {change}"
             );
             assert_eq!(
@@ -1485,9 +4321,14 @@ pub(crate) mod tests {
                 .result
                 .is_some());
             if matches!(change, "caps" | "provider") {
-                assert!(checked_snapshot(&app, &chat, &receipt.job_id).await.is_err());
+                let observed = checked_snapshot(&app, &chat, &receipt.job_id).await;
+                if change == "caps" {
+                    assert!(observed.is_err());
+                } else {
+                    assert!(observed.expect("provider revision drift is pending").result.is_none());
+                }
                 land_deferred_jobs(&app, &session).await;
-                assert!(session.lock().await.messages.is_empty());
+                assert_eq!(session.lock().await.messages.len(), 2);
             }
             app.runtime.tool_jobs.shutdown().await;
         }
@@ -1506,7 +4347,6 @@ pub(crate) mod tests {
         ] {
             let chat = format!("file-backed-job-audit-{change}");
             let (_temp, app, session, receipt) = policy_fixture_with_path(&chat, true).await;
-            session.lock().await.add_message(receipt_message(&receipt));
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let _reset = HookReset;
@@ -1525,7 +4365,7 @@ pub(crate) mod tests {
                 let mut locked = session
                     .try_lock()
                     .expect("chat unlocked during real clearance");
-                assert_eq!(locked.messages.len(), 1);
+                assert_eq!(locked.messages.len(), 2);
                 assert!(locked.pending_deliveries[0].messages.is_empty());
                 let inserted = locked.try_add_event_at_boundary(ChatMessage::new(
                     "event".into(),
@@ -1540,7 +4380,7 @@ pub(crate) mod tests {
                     }
                     "attachment" => locked.work_project_root = None,
                     "receipt" => {
-                        assert!(locked.messages[0].extra.remove("tool_job").is_some());
+                        assert!(locked.messages[1].extra.remove("tool_job").is_some());
                     }
                     "privacy-epoch" => crate::privacy::classification_cache::invalidate(&app.gcx),
                     "evicted" => app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id),
@@ -1551,23 +4391,23 @@ pub(crate) mod tests {
             });
             let locked = session.lock().await;
             assert_eq!(
-                locked.messages[1].content.content_text_only(),
+                locked.messages[2].content.content_text_only(),
                 "unrelated in-memory action"
             );
             if change == "unrelated" {
-                assert_eq!(locked.messages.len(), 4);
+                assert_eq!(locked.messages.len(), 5);
                 assert_eq!(
-                    locked.messages[2].content.content_text_only(),
+                    locked.messages[3].content.content_text_only(),
                     "native race result"
                 );
                 assert!(
-                    matches!(&locked.messages[3].content, ChatContent::ContextFiles(files) if files.len() == 1)
+                    matches!(&locked.messages[4].content, ChatContent::ContextFiles(files) if files.len() == 1)
                 );
                 assert!(locked.pending_deliveries.is_empty());
             } else {
                 assert_eq!(
                     locked.messages.len(),
-                    2,
+                    3,
                     "stale clearance landed after {change}"
                 );
                 assert_eq!(locked.pending_deliveries.len(), 1);
@@ -1629,9 +4469,9 @@ pub(crate) mod tests {
                         ),
                         "the policy read guard must still be held at append"
                     );
-                    assert_eq!(session.messages.len(), 1);
+                    assert_eq!(session.messages.len(), 3);
                     assert_eq!(
-                        session.messages[0].content.content_text_only(),
+                        session.messages[2].content.content_text_only(),
                         "native race result"
                     );
                     assert!(session.pending_deliveries.is_empty());
@@ -1653,7 +4493,7 @@ pub(crate) mod tests {
         );
         writer.join().unwrap();
         // Replacement after a valid append does not retroactively erase it.
-        assert_eq!(session.lock().await.messages.len(), 1);
+        assert_eq!(session.lock().await.messages.len(), 3);
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1697,7 +4537,7 @@ pub(crate) mod tests {
                         done_rx.try_recv(),
                         Err(std::sync::mpsc::TryRecvError::Empty)
                     ));
-                    assert_eq!(session.messages.len(), 1);
+                    assert_eq!(session.messages.len(), 3);
                     assert!(session.pending_deliveries.is_empty());
                     saw_append.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1708,7 +4548,7 @@ pub(crate) mod tests {
         writer.join().unwrap();
         drop(reset);
         land_deferred_jobs(&app, &session).await;
-        assert_eq!(session.lock().await.messages.len(), 1);
+        assert_eq!(session.lock().await.messages.len(), 3);
         app.runtime.tool_jobs.shutdown().await;
 
         let (_temp, app, session, receipt) =
@@ -1740,13 +4580,13 @@ pub(crate) mod tests {
         drop(reset);
         {
             let session = session.lock().await;
-            assert!(session.messages.is_empty());
+            assert_eq!(session.messages.len(), 2);
             assert_eq!(session.pending_deliveries.len(), 1);
             assert!(session.pending_deliveries[0].messages.is_empty());
             assert!(session.pending_deliveries[0].deferred_job.is_some());
         }
         land_deferred_jobs(&app, &session).await;
-        assert!(session.lock().await.messages.is_empty());
+        assert_eq!(session.lock().await.messages.len(), 2);
         let retained = app
             .runtime
             .tool_jobs
@@ -1767,7 +4607,7 @@ pub(crate) mod tests {
         }
         land_deferred_jobs(&app, &session).await;
         land_deferred_jobs(&app, &session).await;
-        assert_eq!(session.lock().await.messages.len(), 1);
+        assert_eq!(session.lock().await.messages.len(), 3);
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1834,7 +4674,7 @@ pub(crate) mod tests {
                     assert!(probe_rx.recv_timeout(Duration::from_secs(5)).unwrap());
                 } else if stage == "appended" {
                     assert!(append_registry.config_writer_blocked_for_test());
-                    assert_eq!(session.messages.len(), 1);
+                    assert_eq!(session.messages.len(), 3);
                     assert!(matches!(
                         done_rx.try_recv(),
                         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -1847,7 +4687,7 @@ pub(crate) mod tests {
         assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
         writer.join().unwrap();
         land_deferred_jobs(&app, &session).await;
-        assert_eq!(session.lock().await.messages.len(), 1);
+        assert_eq!(session.lock().await.messages.len(), 3);
         app.runtime.tool_jobs.shutdown().await;
     }
 
@@ -1881,7 +4721,7 @@ pub(crate) mod tests {
             land_deferred_jobs(&app, &session).await;
             assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
             let locked = session.lock().await;
-            assert!(locked.messages.is_empty());
+            assert_eq!(locked.messages.len(), 2);
             assert_eq!(locked.pending_deliveries.len(), 1);
             assert!(locked.pending_deliveries[0].messages.is_empty());
             assert!(locked.pending_deliveries[0].deferred_job.is_some());
@@ -1930,7 +4770,7 @@ pub(crate) mod tests {
         assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
         {
             let session = session.lock().await;
-            assert!(session.messages.is_empty());
+            assert_eq!(session.messages.len(), 2);
             assert_eq!(session.pending_deliveries.len(), 1);
             assert!(session.pending_deliveries[0].messages.is_empty());
             assert!(session.pending_deliveries[0].deferred_job.is_some());
@@ -2021,19 +4861,23 @@ pub(crate) mod tests {
             model: "model".into(),
             turn_id: "turn".into(),
         });
-        session.lock().await.enqueue_delivery(pending).unwrap();
+        {
+            let mut live = session.lock().await;
+            add_call_and_receipt(&mut live, &receipt);
+            live.enqueue_delivery(pending).unwrap();
+        }
         // The queue boundary is a deterministic barrier: revoke after acceptance,
         // before the async coordinator can resolve any native payload.
         session.lock().await.thread.mode = "NO_TOOLS".into();
         land_deferred_jobs(&app, &session).await;
         {
             let session = session.lock().await;
-            assert!(session.messages.is_empty());
+            assert_eq!(session.messages.len(), 2);
             assert_eq!(session.pending_deliveries.len(), 1);
         }
         session.lock().await.closed = true;
         land_deferred_jobs(&app, &session).await;
-        assert!(session.lock().await.messages.is_empty());
+        assert_eq!(session.lock().await.messages.len(), 2);
         app.chat.sessions.write().await.remove(chat_id);
         land_deferred_jobs(&app, &session).await;
         assert!(!app.chat.sessions.read().await.contains_key(chat_id));
@@ -2146,156 +4990,357 @@ pub(crate) async fn checked_snapshot(
     app: &AppState,
     chat_id: &str,
     job_id: &str,
-) -> Result<JobSnapshot, String> {
-    let snapshot = app
-        .runtime
-        .tool_jobs
-        .get_result(chat_id, job_id)
-        .await?
-        .ok_or("tool job not found")?;
+) -> Result<ObservedJob, String> {
+    let snapshot = Arc::new(app.runtime.tool_jobs.get_result(chat_id, job_id)
+        .await?.ok_or("tool job not found")?);
     let session_arc = open_session(app, chat_id).ok_or("chat unavailable")?;
     let (thread, owner) = {
         let session = session_arc.lock().await;
         if session.closed || session.chat_id != chat_id {
             return Err("chat unavailable".into());
         }
-        (session.thread.clone(), DeliveryOwner::capture(&session)?)
+        (
+            destination_thread(&session),
+            DeliveryOwner::capture(&session),
+        )
     };
-    let stamp = capture_current_clearance(app).await?;
-    let destination = if snapshot.result.is_some() {
-        Some(ResultDestination::resolve(app, &thread.model, &stamp).await?)
-    } else {
-        None
-    };
-    let customization =
-        crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
     let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await;
-    let authority = current_tool_authority(
-        app,
-        &thread,
-        &thread.model,
-        agent_id.as_deref(),
-        &snapshot.receipt.binding.tool_name,
-    );
-    if destination.is_some() {
-        super::handlers::instant_settings::with_cache_only_caps(authority).await?;
-    } else {
-        authority.await?;
-    }
-    let gcx = app.gcx.clone();
-    let audit_model = destination.as_ref().map(|destination| destination.model.clone());
-    let (checked, stamp) = tokio::task::spawn_blocking(move || {
-        check_execution_scope(&thread, &snapshot.receipt.binding, &stamp)?;
-        if let Some(result) = snapshot.result.as_ref() {
-            let model = audit_model.ok_or("result destination unresolved")?;
-            audit_native_result(&gcx, result, &model).map_err(|error| error.to_string())?;
-        }
-        stamp.finish_audit(&gcx)?;
-        Ok::<_, String>((snapshot, stamp))
-    })
-    .await
-    .map_err(|_| "job clearance unavailable")??;
-    if app.agents.find_agent_id_by_child_chat_id(chat_id).await != agent_id {
-        return Err("job destination changed".into());
-    }
-    let (_owner_guard, session) = lock_current_session(app, chat_id, &session_arc)
-        .await
-        .ok_or("chat unavailable")?;
-    let validate = |config: Option<&crate::subchat::SubchatConfig>| {
-        if agent_id.is_some() && !config_allows(config, &checked.receipt.binding.tool_name) {
-            return Err("job authority changed".into());
-        }
-        let _customization = app
-            .gcx
-            .project_registry_cache
-            .try_read()
-            .map_err(|_| "job authority changed")?;
-        if app
-            .gcx
-            .tool_catalog_generations
-            .customization
-            .load(std::sync::atomic::Ordering::Acquire)
-            != customization
-        {
-            return Err("job authority changed".into());
-        }
-        let _destination = destination
-            .as_ref()
-            .map(|destination| destination.try_pin(app).ok_or("result destination changed"))
-            .transpose()?;
-        if session.closed
-            || !owner.matches(&session)
-            || !owner.allows(&checked.receipt.binding.tool_name)
-        {
-            return Err("job destination changed".into());
-        }
-        let _privacy = stamp
-            .try_commit_scope(&app.gcx)
-            .ok_or("job clearance changed")?;
-        Ok(checked)
+    let audit = |snapshot| {
+        audit_checked_snapshot(app, &session_arc, &owner, &thread, snapshot, agent_id.as_deref())
     };
-    match agent_id.as_deref() {
-        Some(id) => app.agent_executions.with_config_read_scope(id, validate),
-        None => validate(None),
+    match audit(Arc::clone(&snapshot)).await {
+        Ok(checked) => Ok(checked),
+        Err(InspectionError::Denied(error)) => Err(error),
+        Err(InspectionError::Changed(_)) => match audit(Arc::clone(&snapshot)).await {
+            Ok(checked) => Ok(checked),
+            Err(InspectionError::Denied(error)) => Err(error),
+            Err(InspectionError::Changed(reason)) => {
+                if app.agents.find_agent_id_by_child_chat_id(chat_id).await != agent_id {
+                    return Err("job destination changed".into());
+                }
+                let scope_roots = if thread.worktree.is_none()
+                    && snapshot.receipt.binding.scope_keys.iter().any(|key| {
+                        matches!(key, crate::tool_jobs::ScopeKey::Worktree { .. })
+                    }) {
+                    let gcx = app.gcx.clone();
+                    let thread = thread.clone();
+                    let snapshot = Arc::clone(&snapshot);
+                    #[cfg(test)]
+                    let worker = tests::metadata_worker();
+                    Some(tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        if let Some(worker) = worker { worker(); }
+                        let roots = gcx.documents_state.workspace_folders.lock()
+                            .map_err(|_| "job execution scope unavailable")?.clone();
+                        check_execution_scope(&thread, &snapshot.receipt.binding, &roots)?;
+                        Ok::<_, String>(roots)
+                    }).await.map_err(|_| "job execution scope unavailable")??)
+                } else {
+                    check_execution_scope(&thread, &snapshot.receipt.binding, &[])?;
+                    None
+                };
+                #[cfg(test)]
+                tests::before_metadata_lock();
+                let (_owner_guard, session) = lock_current_session(app, chat_id, &session_arc)
+                    .await.ok_or("chat unavailable")?;
+                #[cfg(test)]
+                let _observation = tests::metadata_observation();
+                #[cfg(test)]
+                tests::metadata_boundary();
+                let _scope = if let Some(expected) = &scope_roots {
+                    match app.gcx.documents_state.workspace_folders.try_lock() {
+                        Ok(live) if *live == *expected => Some(live),
+                        Ok(_) => return Err("job execution scope changed".into()),
+                        // Accepted residual: while a writer holds the mutex, this metadata-only
+                        // answer relies on the roots observed when it was last released, even if
+                        // the writer already published a new generation inside its critical
+                        // section. No native payload is returned; landing takes the full guard.
+                        Err(std::sync::TryLockError::WouldBlock) => None,
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            return Err("job execution scope unavailable".into());
+                        }
+                    }
+                } else {
+                    None
+                };
+                let tool = &snapshot.receipt.binding.tool_name;
+                if session.closed || !owner.matches(&session) || !owner.allows(tool) {
+                    return Err("job destination changed".into());
+                }
+                let check = |config: Option<&crate::subchat::SubchatConfig>| {
+                    if agent_id.is_some() && !config_allows(config, tool) {
+                        return Err("job authority changed".into());
+                    }
+                    current_job_metadata(app, chat_id, &snapshot).ok_or("tool job not found")
+                };
+                let current = match agent_id.as_deref() {
+                    Some(id) => app.agent_executions.with_config_read_scope(id, check),
+                    None => check(None),
+                }?;
+                Ok(ObservedJob::pending(current.snapshot, &reason))
+            }
+        },
     }
 }
 
+pub(crate) struct ObservedJob {
+    pub(crate) snapshot: JobSnapshot,
+    pub(crate) pending: bool,
+}
+
+impl ObservedJob {
+    fn settled(mut snapshot: JobSnapshot) -> Self {
+        let pending = !snapshot.status.is_terminal() && !snapshot.result_released;
+        if pending {
+            snapshot.result_unavailable_reason = Some("tool job has not finished".into());
+        }
+        Self { snapshot, pending }
+    }
+
+    fn pending(mut snapshot: JobSnapshot, reason: &str) -> Self {
+        snapshot.result = None;
+        if snapshot.result_released {
+            return Self::settled(snapshot);
+        }
+        snapshot.result_unavailable_reason = Some(format!("result not available yet: {reason}"));
+        Self { snapshot, pending: true }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for ObservedJob {
+    type Target = JobSnapshot;
+
+    fn deref(&self) -> &JobSnapshot { &self.snapshot }
+}
+
+enum InspectionError {
+    Changed(String),
+    Denied(String),
+}
+
+impl From<String> for InspectionError {
+    fn from(message: String) -> Self {
+        Self::Denied(message)
+    }
+}
+
+impl From<&str> for InspectionError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn current_job_metadata(app: &AppState, chat_id: &str, snapshot: &JobSnapshot) -> Option<ObservedJob> {
+    app.runtime.tool_jobs.list(Some(chat_id)).into_iter().find_map(|(current, available)| {
+        (current.receipt.job_id == snapshot.receipt.job_id
+            && current.receipt.binding == snapshot.receipt.binding)
+            .then_some((current, available))
+    }).map(|(mut current, available)| {
+        if current.revision == snapshot.revision && available == snapshot.result.is_some()
+            && current.result_released == snapshot.result_released
+        {
+            current.result = snapshot.result.clone();
+        } else if available {
+            return ObservedJob::pending(current, "job revision changed");
+        }
+        ObservedJob::settled(current)
+    })
+}
+
+async fn audit_checked_snapshot(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    owner: &DeliveryOwner,
+    thread: &super::types::ThreadParams,
+    snapshot: Arc<JobSnapshot>,
+    agent_id: Option<&str>,
+) -> Result<ObservedJob, InspectionError> {
+    let chat_id = &owner.chat_id;
+    let (stamp, effective_root) = capture_current_clearance(app)
+        .await
+        .map_err(InspectionError::Changed)?;
+    let published = app.gcx.published_chat_caps.load_full();
+    let wants_destination = snapshot.result.is_some() || thread.model.is_empty() && published.is_some();
+    let destination = if wants_destination {
+        Some(ResultDestination::resolve(app, &thread.model, &stamp, effective_root)?)
+    } else {
+        None
+    };
+    let model = destination.as_ref().map_or(thread.model.as_str(), |dest| dest.model.id.as_str());
+    let tool = &snapshot.receipt.binding.tool_name;
+    let (catalog, descriptor) = CatalogRevision::audit(app, thread, model, tool).await;
+    let (proxy, undispatched_notice) = if tool == "mcp_call" && snapshot.result.is_some() {
+        match app.runtime.tool_jobs.mcp_dispatch(chat_id, &snapshot.receipt.job_id, snapshot.revision) {
+            Some(crate::tool_jobs::McpJobDispatch::Dispatched(Some(target))) => {
+                let current = current_mcp_target(app, &target).await;
+                (Some((target, current)), false)
+            }
+            Some(crate::tool_jobs::McpJobDispatch::NotDispatched)
+                if snapshot.status.is_terminal() && snapshot.status != JobStatus::Succeeded =>
+            {
+                (None, true)
+            }
+            _ => return Err("MCP result target unavailable".into()),
+        }
+    } else {
+        (None, false)
+    };
+    let gcx = app.gcx.clone();
+    let audit_model = destination.as_ref().map(|dest| dest.model.clone());
+    let audit_thread = thread.clone();
+    let audit_snapshot = Arc::clone(&snapshot);
+    #[cfg(test)]
+    let worker = tests::inspection_worker();
+    let (stamp, path_check) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(worker) = worker {
+            worker();
+        }
+        check_execution_scope(&audit_thread, &audit_snapshot.receipt.binding, stamp.workspaces())?;
+        let path_check = match (&audit_snapshot.result, audit_model) {
+            (Some(result), Some(model)) => audit_native_result(&gcx, result, &model),
+            _ => Ok(()),
+        };
+        stamp.finish_audit(&gcx).map_err(InspectionError::Changed)?;
+        Ok::<_, InspectionError>((stamp, path_check))
+    }).await.map_err(|_| "job clearance unavailable")??;
+    if app.agents.find_agent_id_by_child_chat_id(chat_id).await.as_deref() != agent_id {
+        return Err("job destination changed".into());
+    }
+    let (_owner_guard, session) = lock_current_session(app, chat_id, session_arc)
+        .await.ok_or("chat unavailable")?;
+    #[cfg(test)]
+    tests::before_inspection_commit();
+    let validate = |config: Option<&crate::subchat::SubchatConfig>| {
+        if session.closed || !owner.matches(&session) || !owner.allows(tool) {
+            return Err("job destination changed".into());
+        }
+        if agent_id.is_some() && !config_allows(config, tool) {
+            return Err("job authority changed".into());
+        }
+        let _customization = app.gcx.project_registry_cache.try_read()
+            .map_err(|_| InspectionError::Changed("customization publication is busy".into()))?;
+        if catalog != CatalogRevision::current(app) {
+            return Err(InspectionError::Changed("result authority changed during audit".into()));
+        }
+        let _destination = destination.as_ref().map(|destination| destination.try_pin(app))
+            .transpose()?;
+        let _privacy = stamp.try_commit_scope(&app.gcx).ok_or_else(|| {
+            InspectionError::Changed("privacy or execution scope changed during audit".into())
+        })?;
+        if !undispatched_notice
+            && !descriptor.as_ref().is_some_and(|desc| result_tool_allowed(&stamp, model, desc))
+        {
+            return Err("tool result withheld by current tool authority".into());
+        }
+        if let Some((target, current)) = &proxy {
+            if !*current || !mcp_target_allowed(&stamp, model, &owner, config, target) {
+                return Err("MCP result withheld by current target authority".into());
+            }
+        }
+        path_check.map_err(|error| match error {
+            PathCheckError::Denied(message) => message.into(),
+            PathCheckError::Unavailable(_) => InspectionError::Changed("filename clearance unavailable".into()),
+        })?;
+        current_job_metadata(app, chat_id, &snapshot).ok_or_else(|| "tool job not found".into())
+    };
+    let commit = || match agent_id {
+        Some(id) => app.agent_executions.with_config_read_scope(id, validate),
+        None => validate(None),
+    };
+    #[cfg(test)]
+    return tests::with_held_fence(app, commit);
+    #[cfg(not(test))]
+    commit()
+}
+
 struct ResultDestination {
-    caps: Arc<crate::caps::CodeAssistantCaps>,
+    requested: String,
+    project_root: Option<std::path::PathBuf>,
+    effective_root: Option<std::path::PathBuf>,
     model: crate::caps::BaseModelRecord,
     provider_revision: Option<u64>,
 }
 
 impl ResultDestination {
-    async fn resolve(app: &AppState, requested: &str, stamp: &ClearanceStamp) -> Result<Self, String> {
-        let published = app
-            .gcx
-            .published_chat_caps
-            .load_full()
-            .ok_or("result destination unresolved")?;
-        let caps = super::handlers::instant_settings::with_cache_only_caps(
-            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0),
-        )
-        .await
-        .map_err(|_| "result destination unresolved")?;
-        if !Arc::ptr_eq(&published.caps, &caps)
-            || published.raw_project_root.as_ref() != stamp.workspaces().first()
+    /// Resolves `requested` through the publication a reply is dispatched with, so an empty
+    /// model means that publication's project default. Like the commit fence of a Send, it
+    /// holds only while the publication belongs to the chat's effective project root; a
+    /// publication for another root is stale and waits for the next one.
+    fn resolve(
+        app: &AppState,
+        requested: &str,
+        stamp: &ClearanceStamp,
+        effective_root: Option<std::path::PathBuf>,
+    ) -> Result<Self, InspectionError> {
+        let published = app.gcx.published_chat_caps.load_full().ok_or_else(|| {
+            InspectionError::Changed("model capabilities are not published".into())
+        })?;
+        let project_root = stamp.workspaces().first().cloned();
+        if published.raw_project_root != project_root
+            || published.effective_project_root() != effective_root.as_deref()
         {
-            return Err("result destination changed".into());
+            return Err(InspectionError::Changed(
+                "result authority changed during audit".into(),
+            ));
         }
-        let model = crate::caps::resolve_chat_model(caps.clone(), requested)
+        let model = crate::caps::resolve_chat_model(published.caps.clone(), requested)
             .map_err(|_| "result destination unresolved")?
             .base
             .clone();
-        let provider = model.id.split('/').next().unwrap_or_default();
-        let destination = Self {
+        let provider = crate::tools::tools_list::provider_of_model(&model.id);
+        Ok(Self {
+            requested: requested.into(),
+            project_root,
+            effective_root,
             provider_revision: published.provider_revisions.get(provider).copied(),
-            caps,
             model,
-        };
-        if destination.try_pin(app).is_none() {
-            return Err("result destination changed".into());
-        }
-        Ok(destination)
+        })
     }
 
-    fn try_pin<'a>(&self, app: &'a AppState) -> Option<(
-        parking_lot::RwLockReadGuard<'a, ()>,
-        tokio::sync::watch::Ref<'a, refact_providers::ProviderDispatchSnapshot>,
-    )> {
-        let caps = app.gcx.try_pin_chat_caps(&self.caps)?;
+    fn try_pin<'a>(
+        &self,
+        app: &'a AppState,
+    ) -> Result<
+        (
+            parking_lot::RwLockReadGuard<'a, ()>,
+            tokio::sync::watch::Ref<'a, refact_providers::ProviderDispatchSnapshot>,
+        ),
+        InspectionError,
+    > {
+        let provider = crate::tools::tools_list::provider_of_model(&self.model.id);
+        let caps = app
+            .gcx
+            .try_pin_chat_caps(|current| {
+                current.raw_project_root == self.project_root
+                    && current.effective_project_root() == self.effective_root.as_deref()
+                    && current.provider_revisions.get(provider).copied() == self.provider_revision
+                    && crate::caps::resolve_chat_model(current.caps.clone(), &self.requested)
+                        .is_ok_and(|record| record.base == self.model)
+            })
+            .ok_or_else(|| {
+                InspectionError::Changed("model capabilities changed during audit".into())
+            })?;
         let authority = &app.gcx.provider_dispatch_authority;
         let providers = authority.snapshot();
-        let provider = self.model.id.split('/').next().unwrap_or_default();
-        (!authority.is_closed() && providers.instance(provider).caps_revision == self.provider_revision)
-            .then_some((caps, providers))
+        let live_revision = providers.instance(provider).caps_revision;
+        if authority.is_closed() || (self.provider_revision.is_some() && live_revision.is_none()) {
+            return Err("result provider authority removed".into());
+        }
+        if live_revision != self.provider_revision {
+            return Err(InspectionError::Changed(
+                "result authority changed during audit".into(),
+            ));
+        }
+        Ok((caps, providers))
     }
 }
 
 fn check_execution_scope(
     thread: &super::types::ThreadParams,
     binding: &crate::tool_jobs::JobBinding,
-    stamp: &ClearanceStamp,
+    workspaces: &[std::path::PathBuf],
 ) -> Result<(), String> {
     for key in &binding.scope_keys {
         if let crate::tool_jobs::ScopeKey::Worktree {
@@ -2307,7 +5352,7 @@ fn check_execution_scope(
                 Some(worktree) => {
                     &worktree.source_workspace_root == project && &worktree.root == root
                 }
-                None => stamp.workspaces().iter().any(|configured| {
+                None => workspaces.iter().any(|configured| {
                     std::fs::canonicalize(configured)
                         .ok()
                         .is_some_and(|canonical| {
@@ -2364,44 +5409,109 @@ fn audit_native_result(
     )
 }
 
-async fn capture_current_clearance(app: &AppState) -> Result<ClearanceStamp, String> {
+/// Also returns the chat's effective project root, which the publication must belong to.
+/// Accepted: the root is probed from the engine-wide workspace folders, the same unscoped
+/// selection a publication is made for.
+async fn capture_current_clearance(
+    app: &AppState,
+) -> Result<(ClearanceStamp, Option<std::path::PathBuf>), String> {
+    use crate::http::routers::v1::client_state::refresh::effective_fresh_chat_root;
     crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
     let gcx = app.gcx.clone();
-    tokio::task::spawn_blocking(move || ClearanceStamp::capture(&gcx))
-        .await
-        .map_err(|_| "job clearance unavailable")?
+    tokio::task::spawn_blocking(move || {
+        let stamp = ClearanceStamp::capture(&gcx)?;
+        let project_root = effective_fresh_chat_root(&gcx, stamp.workspaces());
+        Ok((stamp, project_root))
+    })
+    .await
+    .map_err(|_| "job clearance unavailable")?
 }
 
-/// Present tool authority for the exact captured chat destination.
-async fn current_tool_authority(
-    app: &AppState,
-    thread: &super::types::ThreadParams,
-    model_id: &str,
-    agent_id: Option<&str>,
-    tool_name: &str,
-) -> Result<(), String> {
-    let catalog = app
-        .tool_registry
-        .acquire_tool_catalog(
-            &thread.mode,
-            Some(model_id),
-            thread
-                .worktree
-                .as_ref()
-                .map(|w| w.root.to_string_lossy().into_owned())
-                .as_deref(),
-        )
-        .await;
-    if !catalog.index.tools.iter().any(|t| t.name == tool_name) {
-        return Err("tool result withheld by current tool authority".into());
+/// The thread a reply would be dispatched with: the running turn's pinned settings,
+/// then the active command's model override.
+fn destination_thread(session: &super::types::ChatSession) -> super::types::ThreadParams {
+    let mut thread = session.effective_thread();
+    let model_override = session.active_command.model_override.as_deref();
+    thread.model =
+        super::generation::effective_generation_model(&thread.model, model_override).to_owned();
+    thread
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogRevision([u64; 7]);
+
+impl CatalogRevision {
+    fn current(app: &AppState) -> Self {
+        use std::sync::atomic::Ordering::Acquire;
+        let gcx = &app.gcx;
+        let generations = &gcx.tool_catalog_generations;
+        Self([
+            generations.customization.load(Acquire),
+            generations.integrations.load(Acquire),
+            generations.mcp.load(Acquire),
+            generations.privacy.load(Acquire),
+            generations.capabilities.load(Acquire),
+            gcx.ext_cache_generation.load(Acquire),
+            gcx.client_state.workspace_generation(),
+        ])
     }
-    if let Some(agent_id) = agent_id {
-        let config = app.agent_executions.saved_config(agent_id);
-        if !config_allows(config.as_ref(), tool_name) {
-            return Err("tool is outside accepted child authority".into());
-        }
+
+    fn matches_for_landing(self, app: &AppState) -> bool {
+        self == Self::current(app)
     }
-    Ok(())
+
+    async fn audit(
+        app: &AppState,
+        thread: &super::types::ThreadParams,
+        model: &str,
+        name: &str,
+    ) -> (Self, Option<refact_tool_api::ToolDesc>) {
+        let revision = Self::current(app);
+        let scope = thread.worktree.as_ref().map(|worktree| worktree.root.to_string_lossy());
+        let intent = super::generation::tool_catalog_intent_for_thread(app, thread).await;
+        let catalog = super::handlers::instant_settings::with_cache_only_caps(
+            app.tool_registry.acquire_tool_catalog_with_intent(
+                &thread.mode, Some(model), scope.as_deref(), intent,
+            ),
+        ).await;
+        (revision, catalog.index.tools.iter().find(|tool| tool.name == name).cloned())
+    }
+}
+
+fn result_tool_allowed(stamp: &ClearanceStamp, model: &str, desc: &refact_tool_api::ToolDesc) -> bool {
+    use crate::tools::tools_list::{mcp_tool_allowed, provider_of_model};
+    let policy = stamp.policy();
+    policy.tool_access.providers.is_empty() || mcp_tool_allowed(policy, provider_of_model(model), desc)
+}
+
+async fn current_mcp_target(app: &AppState, target: &crate::tool_jobs::McpJobTarget) -> bool {
+    super::handlers::instant_settings::with_cache_only_caps(
+        crate::tools::tools_list::get_integration_mcp_tool_by_name(app.gcx.clone(), &target.tool),
+    ).await.is_some_and(|tool| {
+        let desc = tool.tool_description();
+        desc.name == target.tool && desc.source.config_path == target.config_path
+            && tool.config().unwrap_or_default().enabled
+    })
+}
+
+fn mcp_target_allowed(
+    stamp: &ClearanceStamp,
+    model: &str,
+    owner: &DeliveryOwner,
+    config: Option<&crate::subchat::SubchatConfig>,
+    target: &crate::tool_jobs::McpJobTarget,
+) -> bool {
+    use crate::tools::tools_list::provider_of_model;
+    let server = crate::integrations::mcp::mcp_interactions::server_name_from_config_path(
+        &target.config_path,
+    );
+    let policy = &stamp.policy().tool_access;
+    let provider_allowed = |provider: &str| {
+        policy.providers.is_empty() || !provider.is_empty() && policy.mcp_allowed(provider, &server)
+    };
+    provider_allowed(&target.provider) && provider_allowed(provider_of_model(model))
+        && (owner.allows(&target.tool) || owner.allows("mcp_call"))
+        && config.is_none_or(|config| config_allows(Some(config), &target.tool))
 }
 
 fn config_allows(config: Option<&crate::subchat::SubchatConfig>, name: &str) -> bool {
@@ -2415,11 +5525,21 @@ fn config_allows(config: Option<&crate::subchat::SubchatConfig>, name: &str) -> 
 
 const MAX_BRIDGE_CHATS: usize = 8;
 const BRIDGE_COMPACT_INTERVAL: usize = 1024;
+const BRIDGE_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+const MAX_BRIDGE_RECONCILE_ATTEMPTS: u8 = 8;
+const MAX_BRIDGE_RETRY_BACKOFF: u8 = 6;
+const MAX_BRIDGE_CONTENTION_BACKOFF: u8 = 7;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BridgeWork {
     Terminal { job_id: String, revision: u64 },
     Recover,
+    /// Re-audit every pending envelope of the chat: a publication or a destination wake.
+    Reconcile,
+    /// Re-audit one envelope whose own retry is due.
+    Retry {
+        delivery_id: String,
+    },
 }
 
 #[derive(Default)]
@@ -2443,7 +5563,13 @@ impl BridgeQueue {
             Default::default()
         });
         let new = match &work {
-            BridgeWork::Terminal { .. } => waiting.queued.insert(work.clone()),
+            BridgeWork::Terminal {
+                ..
+            }
+            | BridgeWork::Reconcile
+            | BridgeWork::Retry {
+                ..
+            } => waiting.queued.insert(work.clone()),
             BridgeWork::Recover => !matches!(waiting.work.back(), Some(BridgeWork::Recover)),
         };
         if new {
@@ -2502,6 +5628,10 @@ impl BridgeQueue {
                     true
                 }
                 BridgeWork::Recover => false,
+                BridgeWork::Reconcile
+                | BridgeWork::Retry {
+                    ..
+                } => true,
             });
         }
         self.ready.retain(|chat| {
@@ -2515,26 +5645,221 @@ impl BridgeQueue {
     }
 }
 
+/// What can still resolve a refused landing of one envelope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reconcile {
+    /// Landed, settled, or withheld until the chat itself changes.
+    None,
+    /// Only a publication or a destination wake can resolve it.
+    Publication,
+    /// The audit went stale: retried a bounded number of times, then by wakes.
+    Timed,
+    /// A writer held a fence: retried with capped backoff and no attempt limit.
+    Contended,
+    /// The job's record changed under the audit (evicted, released or replaced): one
+    /// settlement pass, outside the retry budget, lands what the runtime now holds.
+    Settle,
+}
+
+struct Retry {
+    attempts: u8,
+    due: Option<tokio::time::Instant>,
+    /// The due pass settles a runtime transition and spends no budget.
+    settle: bool,
+    /// The last pass was a settlement; another settlement in a row is budgeted.
+    settling: bool,
+}
+
+fn retry_delay(outcome: Reconcile, attempts: u8) -> Option<std::time::Duration> {
+    let exponent = attempts.saturating_sub(MAX_BRIDGE_RECONCILE_ATTEMPTS);
+    match outcome {
+        Reconcile::Contended => {
+            Some(BRIDGE_RECONCILE_INTERVAL * (1 << exponent.min(MAX_BRIDGE_CONTENTION_BACKOFF)))
+        }
+        // Past the capped backoff, only publications and destination wakes retry.
+        Reconcile::Timed => (exponent <= MAX_BRIDGE_RETRY_BACKOFF)
+            .then(|| BRIDGE_RECONCILE_INTERVAL * (1 << exponent)),
+        // Settlement is scheduled outside the budget, in `BridgeRetries::record`.
+        Reconcile::None | Reconcile::Publication | Reconcile::Settle => None,
+    }
+}
+
+/// Retry state of each pending envelope, keyed by chat and then delivery id, so one
+/// envelope's exhausted budget never delays another.
+#[derive(Default)]
+struct BridgeRetries(std::collections::HashMap<String, std::collections::HashMap<String, Retry>>);
+
+impl BridgeRetries {
+    fn record(
+        &mut self,
+        chat: &str,
+        outcomes: Vec<(String, Reconcile)>,
+        complete: bool,
+        published: bool,
+    ) {
+        let now = tokio::time::Instant::now();
+        let envelopes = self.0.entry(chat.to_owned()).or_default();
+        if complete {
+            envelopes.retain(|id, _| outcomes.iter().any(|(outcome_id, _)| outcome_id == id));
+        }
+        for (id, outcome) in outcomes {
+            if outcome == Reconcile::None {
+                envelopes.remove(&id);
+                continue;
+            }
+            let retry = envelopes.entry(id).or_insert(Retry {
+                attempts: 0,
+                due: None,
+                settle: false,
+                settling: false,
+            });
+            let settle_now = outcome == Reconcile::Settle && !retry.settling;
+            retry.settling = false;
+            if settle_now {
+                retry.settle = true;
+                retry.due = Some(now);
+                continue;
+            }
+            let outcome = if outcome == Reconcile::Settle {
+                Reconcile::Timed
+            } else {
+                outcome
+            };
+            retry.settle = false;
+            retry.due = if published {
+                Some(now)
+            } else {
+                retry_delay(outcome, retry.attempts).map(|delay| now + delay)
+            };
+        }
+        if envelopes.is_empty() {
+            self.0.remove(chat);
+        }
+    }
+
+    fn rearm(&mut self, chat: &str) {
+        for retry in self
+            .0
+            .get_mut(chat)
+            .into_iter()
+            .flat_map(|envelopes| envelopes.values_mut())
+        {
+            retry.attempts = 0;
+        }
+    }
+
+    fn any_due(&self) -> bool {
+        self.0
+            .values()
+            .flat_map(|envelopes| envelopes.values())
+            .any(|retry| retry.due.is_some())
+    }
+
+    /// After a publication, every enrolled chat is re-audited whole; otherwise only the
+    /// envelopes whose own retry is due, so one envelope's timer never re-audits another.
+    fn fire(&mut self, published: bool) -> Vec<(String, BridgeWork)> {
+        let now = tokio::time::Instant::now();
+        let mut work = Vec::new();
+        for (chat, envelopes) in &mut self.0 {
+            if published {
+                for retry in envelopes.values_mut() {
+                    retry.attempts = 0;
+                    retry.due = None;
+                    retry.settle = false;
+                }
+                work.push((chat.clone(), BridgeWork::Reconcile));
+                continue;
+            }
+            for (delivery_id, retry) in envelopes.iter_mut() {
+                if retry.due.is_some_and(|due| due <= now) {
+                    if std::mem::take(&mut retry.settle) {
+                        retry.settling = true;
+                    } else {
+                        retry.attempts = retry.attempts.saturating_add(1);
+                    }
+                    retry.due = None;
+                    work.push((
+                        chat.clone(),
+                        BridgeWork::Retry {
+                            delivery_id: delivery_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        work
+    }
+}
+
 pub(crate) fn ensure_bridge(app: &AppState) {
     use futures::StreamExt;
 
-    let mut events = app.runtime.tool_jobs.subscribe();
-    let mut destinations = app.runtime.tool_jobs.delivery_destinations.subscribe();
-    let app = app.clone();
+    // Every job submission calls this; subscribe only when creating the bridge.
     app.runtime
         .tool_jobs
         .clone()
         .install_completion_bridge(move |mut stop| {
+            let mut events = app.runtime.tool_jobs.subscribe();
+            let mut destinations = app.runtime.tool_jobs.delivery_destinations.subscribe();
+            let mut catalog_changes = app.gcx.tool_catalog_generations.subscribe_result_authority();
+            let mut workspace_changes = app.gcx.client_state_refresh.subscribe_caps_revisions();
+            let mut provider_changes = app.gcx.provider_dispatch_authority.clone();
+            #[cfg(test)]
+            let fail_start = tests::take_bridge_start_failure();
+            let app = app.clone();
             tokio::spawn(async move {
+                // The first lookup canonicalizes the cache path; keep it off async workers.
+                let cache_dir = app.gcx.cache_dir.clone();
+                let registry = match tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if fail_start {
+                        panic!("injected completion bridge start failure");
+                    }
+                    refact_worktrees::service::registry_revision(&cache_dir)
+                })
+                .await
+                {
+                    Ok(registry) => registry,
+                    // The finished task is replaced by the next ensure_bridge; a cancelled
+                    // start only happens while the runtime shuts down.
+                    Err(error) => {
+                        if error.is_panic() {
+                            tracing::error!(%error, "tool job completion bridge did not start");
+                        } else {
+                            tracing::debug!(%error, "tool job completion bridge start cancelled");
+                        }
+                        return;
+                    }
+                };
+                let mut worktree_changes = registry.changes();
                 let jobs = &app.runtime.tool_jobs;
                 let mut queue = BridgeQueue::default();
                 let mut active = futures::stream::FuturesUnordered::new();
                 queue.extend(jobs.background_terminal_refs());
+                let mut retry_tick = tokio::time::interval(BRIDGE_RECONCILE_INTERVAL);
+                retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Accepted: while retries are enrolled, a 1 Hz tick prunes closed chats and
+                // notices extension changes, which publish no event of their own.
+                let mut extension_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                extension_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut retries = BridgeRetries::default();
+                let mut publication = 0u64;
+                let mut publication_pending = false;
+                let mut extension_revision = app.gcx.ext_cache_generation.load(
+                    std::sync::atomic::Ordering::Acquire,
+                );
+                let mut provider_open = true;
                 loop {
                     while active.len() < MAX_BRIDGE_CHATS {
                         let Some((chat, work)) = queue.pop() else { break };
-                        active.push(run_bridge_work(&app, chat, work));
+                        let started_at = publication;
+                        let app = &app;
+                        active.push(async move {
+                            (run_bridge_work(app, chat, work).await, started_at)
+                        });
                     }
+                    #[cfg(test)]
+                    tests::observe_retries(&retries.0);
                     #[cfg(test)]
                     if active.is_empty() {
                         tests::bridge_scan_done();
@@ -2545,7 +5870,46 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         queue.compact(&app);
                     }
                     tokio::select! {
-                        Some(chat) = active.next(), if !active.is_empty() => queue.finish(chat),
+                        Some(((chat, outcomes, complete), started_at)) = active.next(), if !active.is_empty() => {
+                            queue.finish(chat.clone());
+                            let published = started_at != publication || publication_pending;
+                            retries.record(&chat, outcomes, complete, published);
+                        },
+                        _ = extension_tick.tick(), if !retries.0.is_empty() => {
+                            retries.0.retain(|chat, _| open_session(&app, chat).is_some_and(|session| {
+                                // A busy chat can stay enrolled until the next tick.
+                                session.try_lock().map_or(true, |live| !live.closed)
+                            }));
+                            let extension = app.gcx.ext_cache_generation.load(
+                                std::sync::atomic::Ordering::Acquire,
+                            );
+                            publication_pending |= extension != extension_revision;
+                            extension_revision = extension;
+                        },
+                        _ = retry_tick.tick(), if publication_pending || retries.any_due() => {
+                            let published = std::mem::take(&mut publication_pending);
+                            if published { publication = publication.wrapping_add(1); }
+                            retries.0.retain(|chat, _| open_session(&app, chat).is_some());
+                            for (chat, work) in retries.fire(published) {
+                                queue.push(&chat, work);
+                            }
+                        },
+                        changed = catalog_changes.changed() => {
+                            if changed.is_err() { break; }
+                            publication_pending = true;
+                        },
+                        changed = workspace_changes.changed() => {
+                            if changed.is_err() { break; }
+                            publication_pending = true;
+                        },
+                        changed = worktree_changes.changed() => {
+                            if changed.is_err() { break; }
+                            publication_pending = true;
+                        },
+                        changed = provider_changes.changed(), if provider_open => {
+                            provider_open = changed;
+                            publication_pending = true;
+                        },
                         event = events.recv() => match event {
                             Ok(event) => queue.extend(jobs.background_terminal_ref(&event.binding.chat_id, &event.job_id)),
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -2555,11 +5919,19 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         },
                         destination = destinations.recv() => match destination {
                             Ok(chat) => {
+                                retries.rearm(&chat);
                                 queue.push(&chat, BridgeWork::Recover);
-                                queue.extend(jobs.background_terminal_refs_for_chat(&chat));
+                                let terminals = jobs.background_terminal_refs_for_chat(&chat);
+                                // Without a terminal pass, a complete pass forgets envelopes
+                                // that left the chat (cancelled after eviction, for example).
+                                if terminals.is_empty() && retries.0.contains_key(&chat) {
+                                    queue.push(&chat, BridgeWork::Reconcile);
+                                }
+                                queue.extend(terminals);
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 for chat in app.chat.sessions.committed_session_candidates() {
+                                    retries.rearm(&chat);
                                     queue.push(&chat, BridgeWork::Recover);
                                 }
                                 queue.extend(jobs.background_terminal_refs());
@@ -2575,30 +5947,71 @@ pub(crate) fn ensure_bridge(app: &AppState) {
         });
 }
 
-async fn run_bridge_work(app: &AppState, chat: String, work: BridgeWork) -> String {
-    match work {
-        BridgeWork::Terminal { job_id, revision } => {
-            if let Some(snapshot) = app.runtime.tool_jobs.background_terminal_ref(&chat, &job_id)
-                .filter(|snapshot| snapshot.revision == revision)
+/// Returns the chat, each touched envelope's outcome, and whether the outcomes cover
+/// every pending reference of the chat.
+async fn run_bridge_work(
+    app: &AppState,
+    chat: String,
+    work: BridgeWork,
+) -> (String, Vec<(String, Reconcile)>, bool) {
+    let (outcomes, complete) = match &work {
+        BridgeWork::Terminal {
+            job_id,
+            revision,
+        } => {
+            match app
+                .runtime
+                .tool_jobs
+                .background_terminal_ref(&chat, job_id)
+                .filter(|snapshot| snapshot.revision == *revision)
             {
-                deliver_terminal_reference(app, snapshot).await;
+                Some(snapshot) => deliver_terminal_reference(app, snapshot).await,
+                None => (Vec::new(), false),
             }
         }
-        BridgeWork::Recover => {
+        BridgeWork::Recover => match open_session(app, &chat) {
+            Some(session) => (land_stranded_deferred_jobs(app, &session).await, false),
+            None => (Vec::new(), false),
+        },
+        BridgeWork::Reconcile => match open_session(app, &chat) {
+            Some(session) => {
+                let outcomes = land_deferred_jobs_matching(app, &session, |_| true).await;
+                release_bridge_wake(app, &chat, &session, None).await;
+                (outcomes, true)
+            }
+            None => (Vec::new(), false),
+        },
+        BridgeWork::Retry {
+            delivery_id,
+        } => {
+            let mut outcomes = Vec::new();
             if let Some(session) = open_session(app, &chat) {
-                land_stranded_deferred_jobs(app, &session).await;
+                outcomes = land_deferred_jobs_matching(app, &session, |pending| {
+                    pending.id == *delivery_id
+                })
+                .await;
+                release_bridge_wake(app, &chat, &session, None).await;
             }
+            if outcomes.is_empty() {
+                // The envelope already left the chat: forget its retry.
+                outcomes.push((delivery_id.clone(), Reconcile::None));
+            }
+            (outcomes, false)
         }
-    }
-    chat
+    };
+    (chat, outcomes, complete)
 }
 
-async fn deliver_terminal_reference(app: &AppState, snapshot: crate::tool_jobs::TerminalRef) {
+/// Returns the landing outcomes and whether a landing pass covered the whole chat.
+async fn deliver_terminal_reference(
+    app: &AppState,
+    snapshot: crate::tool_jobs::TerminalRef,
+) -> (Vec<(String, Reconcile)>, bool) {
     let binding = &snapshot.receipt.binding;
     let job_id = &snapshot.receipt.job_id;
     let id = format!("tool_job:{}:{}", job_id, snapshot.revision);
     let Some(session) = open_session(app, &binding.chat_id) else {
-        return;
+        return (Vec::new(), false);
     };
     #[cfg(test)]
     tests::before_bridge_owner_check();
@@ -2606,10 +6019,13 @@ async fn deliver_terminal_reference(app: &AppState, snapshot: crate::tool_jobs::
         .await
         .is_some_and(|(_owner, session)| dropped_delivery(&session, &id));
     if dropped {
-        let _ = app.runtime.tool_jobs
+        let _ = app
+            .runtime
+            .tool_jobs
             .ack_delivered(&binding.chat_id, job_id, snapshot.revision)
             .await;
-        return;
+        // A cancelled or superseded envelope no longer retries.
+        return (vec![(id, Reconcile::None)], false);
     }
     drop(session);
     let mut delivery = super::types::PendingDelivery::with_id(
@@ -2631,89 +6047,100 @@ async fn deliver_terminal_reference(app: &AppState, snapshot: crate::tool_jobs::
         turn_id: binding.turn_id.clone(),
     });
     delivery.after_tool_call_id = Some(binding.tool_call_id.clone());
-    if let Err(error) = super::delivery::deliver_to_open_chat_with_receipt(
-        app.clone(),
-        &binding.chat_id,
-        delivery,
-    )
-    .await
+    if let Err(error) =
+        super::delivery::deliver_to_open_chat_with_receipt(app.clone(), &binding.chat_id, delivery)
+            .await
     {
         tracing::debug!(%job_id, %error, "tool job reference remains retained");
-        return;
+        return (Vec::new(), false);
     }
-    if let Some(session) = open_session(app, &binding.chat_id) {
-        land_deferred_jobs(app, &session).await;
-        let status = lock_current_session(app, &binding.chat_id, &session)
-            .await
-            .map(|(_owner, live)| {
-                let wake = !live.closed
-                    && !live.delivery_wake_sources.is_empty()
-                    && matches!(
-                        live.runtime.state,
-                        super::types::SessionState::Idle
-                            | super::types::SessionState::Completed
-                            | super::types::SessionState::WaitingUserInput
-                    );
-                let settled = live.delivered_delivery_ids.contains(&id)
-                    || dropped_delivery(&live, &id);
-                (wake, live.queue_processor_running.clone(), live.queue_notify.clone(), settled)
-            });
-        let Some((wake, running, notify, settled)) = status else {
-            return;
-        };
-        if wake && !running.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            tokio::spawn(super::queue::process_command_queue(
-                app.clone(),
-                session.clone(),
-                running,
-            ));
-        } else if wake {
-            notify.notify_one();
-        }
-        if settled {
-            let _ = app
-                .runtime
-                .tool_jobs
-                .ack_delivered(&binding.chat_id, job_id, snapshot.revision)
-                .await;
-        }
+    let Some(session) = open_session(app, &binding.chat_id) else {
+        return (Vec::new(), false);
+    };
+    let outcomes = land_deferred_jobs_matching(app, &session, |_| true).await;
+    if release_bridge_wake(app, &binding.chat_id, &session, Some(&id)).await
+        && app
+            .runtime
+            .tool_jobs
+            .background_terminal_ref(&binding.chat_id, job_id)
+            .is_some()
+    {
+        let _ = app
+            .runtime
+            .tool_jobs
+            .ack_delivered(&binding.chat_id, job_id, snapshot.revision)
+            .await;
     }
+    (outcomes, true)
 }
 
+async fn release_bridge_wake(
+    app: &AppState,
+    chat: &str,
+    session: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    delivery_id: Option<&str>,
+) -> bool {
+    let Some((_owner, live)) = lock_current_session(app, chat, session).await else {
+        return false;
+    };
+    let settled = delivery_id.is_some_and(|id| {
+        live.delivered_delivery_ids.contains(id) || dropped_delivery(&live, id)
+    });
+    let wake = !live.closed && !live.delivery_wake_sources.is_empty() && matches!(
+        live.runtime.state,
+        super::types::SessionState::Idle
+            | super::types::SessionState::Completed
+            | super::types::SessionState::WaitingUserInput
+    );
+    let running = live.queue_processor_running.clone();
+    let notify = live.queue_notify.clone();
+    drop(live);
+    drop(_owner);
+    if wake && !running.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tokio::spawn(super::queue::process_command_queue(app.clone(), session.clone(), running));
+    } else if wake {
+        notify.notify_one();
+    }
+    settled
+}
+
+/// The authority a result is audited for: the exact chat, the model and mode a reply
+/// would be dispatched with, the inputs of its tool catalog and the active command's
+/// allowance. Sampling, title and other presentation settings never change where a
+/// result may land.
+#[derive(PartialEq)]
 struct DeliveryOwner {
     chat_id: String,
-    thread: serde_json::Value,
+    thread_id: String,
+    model: String,
+    mode: String,
+    worktree: Option<refact_core::worktree_meta::WorktreeMeta>,
+    link_type: Option<String>,
+    parent_id: Option<String>,
+    task_meta: Option<refact_chat_api::TaskMeta>,
     work_project_root: Option<std::path::PathBuf>,
     allowed_tools: Vec<String>,
 }
 
 impl DeliveryOwner {
-    fn thread_for_delivery(
-        thread: &super::types::ThreadParams,
-    ) -> serde_json::Result<serde_json::Value> {
-        let mut value = serde_json::to_value(thread)?;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("title");
-            fields.remove("is_title_generated");
-        }
-        Ok(value)
-    }
-
-    fn capture(session: &super::types::ChatSession) -> Result<Self, String> {
-        Ok(Self {
+    fn capture(session: &super::types::ChatSession) -> Self {
+        let thread = destination_thread(session);
+        Self {
             chat_id: session.chat_id.clone(),
-            thread: Self::thread_for_delivery(&session.thread)
-                .map_err(|_| "job destination unavailable")?,
+            thread_id: thread.id,
+            model: thread.model,
+            mode: thread.mode,
+            worktree: thread.worktree,
+            link_type: thread.link_type,
+            parent_id: thread.parent_id,
+            task_meta: thread.task_meta,
             work_project_root: session.work_project_root.clone(),
             allowed_tools: session.active_command.allowed_tools.clone(),
-        })
+        }
     }
 
     fn matches(&self, session: &super::types::ChatSession) -> bool {
-        session.chat_id == self.chat_id
-            && session.work_project_root == self.work_project_root
-            && session.active_command.allowed_tools == self.allowed_tools
-            && Self::thread_for_delivery(&session.thread).ok().as_ref() == Some(&self.thread)
+        *self == Self::capture(session)
     }
 
     fn allows(&self, tool: &str) -> bool {
@@ -2755,6 +6182,86 @@ fn receipt_ownership(
                 .then(|| (message.message_id.clone(), meta.clone()))
         })
         .collect()
+}
+
+/// How the originating turn answers a result's call.
+#[derive(Debug, PartialEq)]
+enum CallAnswer {
+    /// The job's accepted receipt.
+    Receipt(Vec<(String, serde_json::Value)>),
+    /// Another result already answered the call: an interruption closed it, or a durable
+    /// run refused the merge of its receipt. The late result still lands, as an event,
+    /// and wakes the chat as it does on main, including after the user's Stop.
+    Closed(Vec<String>),
+}
+
+impl CallAnswer {
+    /// Reads the answers in the originating turn's tool window only. `None` while the call
+    /// has no answer yet, so an empty window never matches.
+    fn current(
+        session: &super::types::ChatSession,
+        reference: &refact_core::chat_types::DeferredJobRef,
+    ) -> Option<Self> {
+        let turn = originating_turn(session, reference)?;
+        let mut receipt = Vec::new();
+        let mut closed = Vec::new();
+        for message in &session.messages[turn + 1..] {
+            match message.role.as_str() {
+                "tool" | "diff" => {}
+                "context_file" | "plain_text" | crate::chat::internal_roles::ERROR_ROLE => continue,
+                "event"
+                    if message
+                        .extra
+                        .get("event")
+                        .and_then(|event| event.get("subkind"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("tick") =>
+                {
+                    continue
+                }
+                _ => break,
+            }
+            if message.tool_call_id != reference.tool_call_id {
+                continue;
+            }
+            match message.extra.get("tool_job") {
+                Some(meta) if meta["status"] == "accepted" => {
+                    if message.role == "tool" && meta["job_id"] == reference.job_id {
+                        receipt.push((message.message_id.clone(), meta.clone()));
+                    }
+                }
+                _ => closed.push(message.message_id.clone()),
+            }
+        }
+        if !receipt.is_empty() {
+            Some(Self::Receipt(receipt))
+        } else {
+            (!closed.is_empty()).then_some(Self::Closed(closed))
+        }
+    }
+}
+
+/// The index of the assistant message the job was bound to (the job's turn), provided it
+/// still carries the call. A replacement turn that reuses the provider's call id is another
+/// message and never receives the old result. Legacy call-ID bindings can match only a
+/// genuinely ID-less assistant, not a persisted replacement with the same provider call ID.
+fn originating_turn(
+    session: &super::types::ChatSession,
+    reference: &refact_core::chat_types::DeferredJobRef,
+) -> Option<usize> {
+    session.messages.iter().position(|message| {
+        let same_turn = if message.message_id.is_empty() {
+            reference.turn_id == reference.tool_call_id
+        } else {
+            message.message_id == reference.turn_id
+        };
+        message.role == "assistant"
+            && same_turn
+            && message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.id == reference.tool_call_id))
+    })
 }
 
 fn format_landing_messages(
@@ -2805,290 +6312,510 @@ pub(crate) async fn land_deferred_jobs(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
 ) {
-    land_deferred_jobs_matching(app, session_arc, |_, _| true).await;
+    land_deferred_jobs_matching(app, session_arc, |_| true).await;
 }
 
 async fn land_stranded_deferred_jobs(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
-) {
-    land_deferred_jobs_matching(app, session_arc, |chat, job| {
-        !app.runtime.tool_jobs.knows(chat, job)
-    }).await;
+) -> Vec<(String, Reconcile)> {
+    land_deferred_jobs_matching(app, session_arc, |pending| {
+        pending.deferred_job.as_ref().is_some_and(|reference| {
+            !app.runtime
+                .tool_jobs
+                .knows(&reference.chat_id, &reference.job_id)
+        })
+    })
+    .await
 }
 
+/// Lands every included pending reference and reports, per envelope, what can
+/// still resolve a refusal.
 async fn land_deferred_jobs_matching(
     app: &AppState,
     session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
-    include: impl Fn(&str, &str) -> bool,
-) {
-    let candidates = {
+    include: impl Fn(&super::types::PendingDelivery) -> bool,
+) -> Vec<(String, Reconcile)> {
+    let envelopes = {
         let session = session_arc.lock().await;
         if session.closed {
-            return;
+            return Vec::new();
         }
         session
             .pending_deliveries
             .iter()
-            .filter(|d| d.deferred_job.is_some() && session.delivery_envelope_boundary_open(d))
-            .cloned()
+            .filter(|d| d.deferred_job.is_some() && include(d))
+            .map(|d| {
+                // An envelope whose turn left the history is voided even behind a boundary.
+                let reachable = session.delivery_envelope_boundary_open(d)
+                    || d.deferred_job
+                        .as_ref()
+                        .is_some_and(|reference| !originating_call_present(&session, reference));
+                (d.clone(), reachable)
+            })
             .collect::<Vec<_>>()
     };
-    for pending in candidates {
-        let Some(reference) = pending.deferred_job.as_ref() else {
-            continue;
-        };
-        if !include(&reference.chat_id, &reference.job_id) {
-            continue;
-        }
-        // Resolve identity before taking synchronous config/session fences.
-        let agent_id = app
-            .agents
-            .find_agent_id_by_child_chat_id(&reference.chat_id)
-            .await;
-        let (thread, owner, accepted_receipt) = {
-            let session = session_arc.lock().await;
-            if session.closed
-                || session.chat_id != reference.chat_id
-                || !session.delivery_envelope_boundary_open(&pending)
-                || !session.pending_deliveries.iter().any(|d| d == &pending)
-            {
-                continue;
-            }
-            let Ok(owner) = DeliveryOwner::capture(&session) else {
-                continue;
-            };
-            (
-                session.thread.clone(),
-                owner,
-                receipt_ownership(&session, reference),
-            )
-        };
-        if !owner.allows(&reference.tool_name) {
-            continue;
-        }
-        let Ok(stamp) = capture_current_clearance(app).await else {
-            continue;
-        };
-        let Ok(destination) = ResultDestination::resolve(app, &thread.model, &stamp).await else {
-            continue;
-        };
-        let model = destination.model.clone();
-        let customization =
-            crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
-        let policy_model_id = if thread.model.is_empty() {
-            &destination.caps.defaults.chat_default_model
+    let mut outcomes = Vec::with_capacity(envelopes.len());
+    for (pending, reachable) in envelopes {
+        // A closed boundary reopens with a destination wake.
+        let outcome = if reachable {
+            land_deferred_job(app, session_arc, &pending).await
         } else {
-            &thread.model
+            Reconcile::Publication
         };
-        if super::handlers::instant_settings::with_cache_only_caps(current_tool_authority(
-            app,
-            &thread,
-            policy_model_id,
-            agent_id.as_deref(),
-            &reference.tool_name,
-        ))
-        .await
-        .is_err()
-        {
-            continue;
-        }
-        let snapshot = app
-            .runtime
-            .tool_jobs
-            .get(&reference.chat_id, &reference.job_id);
-        let (released, stranded, binding, result) = match snapshot {
-            Some(snapshot) => {
-                let binding = snapshot.receipt.binding;
-                if snapshot.receipt.job_id != reference.job_id
-                    || snapshot.revision != reference.revision
-                    || binding.chat_id != reference.chat_id
-                    || binding.tool_call_id != reference.tool_call_id
-                    || binding.tool_name != reference.tool_name
-                    || binding.model != reference.model
-                    || binding.turn_id != reference.turn_id
-                    || !snapshot.status.is_terminal()
-                {
-                    continue;
-                }
-                let released = snapshot.result.is_none() && snapshot.result_released;
-                let Some(result) = snapshot
-                    .result
-                    .or_else(|| released.then(|| not_kept_notice(reference, RELEASED_REASON)))
-                else {
-                    continue;
-                };
-                (released, false, Some(binding), result)
-            }
-            None => {
-                if settled_job_ids(&*session_arc.lock().await, false).contains(&reference.job_id) {
-                    retire_reported_envelopes(app, session_arc).await;
-                    continue;
-                }
-                tracing::warn!(delivery_id = %pending.id, "tool job record no longer kept; landing a not-kept notice");
-                (
-                    true,
-                    true,
-                    None,
-                    not_kept_notice(reference, STRANDED_REASON),
-                )
-            }
-        };
-        let gcx = app.gcx.clone();
-        let runtime_binding = binding.clone();
-        let reference_for_audit = reference.clone();
-        #[cfg(test)]
-        let before_audit = tests::before_final_audit();
-        let Ok(Ok((messages, stamp))) = tokio::task::spawn_blocking(move || {
-            if let Some(binding) = runtime_binding {
-                check_execution_scope(&thread, &binding, &stamp)?;
-            }
-            #[cfg(test)]
-            if let Some(before_audit) = before_audit {
-                before_audit();
-            }
-            let result = if released {
-                result
-            } else {
-                match audit_native_result(&gcx, &result, &model) {
-                    Ok(()) => result,
-                    Err(PathCheckError::Denied(_)) => privacy_refusal_notice(&reference_for_audit),
-                    Err(error) => return Err(error.to_string()),
-                }
-            };
-            let messages = format_landing_messages(result, &reference_for_audit);
-            if messages.is_empty() {
-                return Err("job result empty".to_owned());
-            }
-            stamp.finish_audit(&gcx)?;
-            Ok::<_, String>((messages, stamp))
-        })
-        .await
-        else {
-            continue;
-        };
-        if app
-            .agents
-            .find_agent_id_by_child_chat_id(&reference.chat_id)
-            .await
-            != agent_id
-        {
-            continue;
-        }
+        outcomes.push((pending.id, outcome));
+    }
+    outcomes
+}
+
+async fn land_deferred_job(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    pending: &super::types::PendingDelivery,
+) -> Reconcile {
+    let Some(reference) = pending.deferred_job.as_ref() else {
+        return Reconcile::None;
+    };
+    #[cfg(test)]
+    tests::audit_log("attempt", &reference.job_id);
+    // Resolve identity before taking synchronous config/session fences.
+    let agent_id = app
+        .agents
+        .find_agent_id_by_child_chat_id(&reference.chat_id)
+        .await;
+    let (thread, owner, answer) = {
         let Some((session_owner, mut session)) =
             lock_current_session(app, &reference.chat_id, session_arc).await
         else {
-            continue;
+            return Reconcile::None;
         };
         if session.closed
-            || !owner.matches(&session)
-            || receipt_ownership(&session, reference) != accepted_receipt
-            || !session.delivery_envelope_boundary_open(&pending)
-            || !session.pending_deliveries.iter().any(|d| d == &pending)
+            || session.chat_id != reference.chat_id
+            || !session.pending_deliveries.iter().any(|d| d == pending)
         {
-            continue;
+            return Reconcile::None;
+        }
+        // A result whose turn left the history never lands, wherever the boundary is.
+        if !originating_call_present(&session, reference) {
+            let source_root = void_envelope(&mut session, pending);
+            drop(session);
+            drop(session_owner);
+            settle_void_envelope(app, session_arc, source_root, pending).await;
+            return Reconcile::None;
+        }
+        if !session.delivery_envelope_boundary_open(pending) {
+            return Reconcile::Publication;
+        }
+        // A call without any answer yet waits for its receipt or for the turn to close it.
+        let Some(answer) = CallAnswer::current(&session, reference) else {
+            return Reconcile::Publication;
+        };
+        (
+            destination_thread(&session),
+            DeliveryOwner::capture(&session),
+            answer,
+        )
+    };
+    if !owner.allows(&reference.tool_name) {
+        // The active command withholds this tool; its end or a publication re-audits.
+        return Reconcile::Publication;
+    }
+    #[cfg(test)]
+    if let Some(outcome) = tests::forced_refusal(&reference.job_id) {
+        return outcome;
+    }
+    let (stamp, effective_root) = match capture_current_clearance(app).await {
+        Ok(clearance) => clearance,
+        // A busy registry publication; any other failure needs a privacy publication.
+        Err(error) if error == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED => {
+            return Reconcile::Contended;
+        }
+        Err(_) => return Reconcile::Publication,
+    };
+    // A stale publication is Changed: the next publication or the timed retry resolves it.
+    let destination = match ResultDestination::resolve(app, &thread.model, &stamp, effective_root) {
+        Ok(destination) => destination,
+        Err(InspectionError::Changed(_)) => return Reconcile::Timed,
+        // A later caps or provider publication can restore the destination.
+        Err(InspectionError::Denied(_)) => return Reconcile::Publication,
+    };
+    let model = destination.model.clone();
+    let (catalog, descriptor) =
+        CatalogRevision::audit(app, &thread, &destination.model.id, &reference.tool_name).await;
+    let snapshot = app
+        .runtime
+        .tool_jobs
+        .get(&reference.chat_id, &reference.job_id);
+    let (released, stranded, binding, result, terminal_status) = match snapshot {
+        Some(snapshot) => {
+            let binding = snapshot.receipt.binding;
+            if snapshot.receipt.job_id != reference.job_id
+                || snapshot.revision != reference.revision
+                || binding.chat_id != reference.chat_id
+                || binding.tool_call_id != reference.tool_call_id
+                || binding.tool_name != reference.tool_name
+                || binding.model != reference.model
+                || binding.turn_id != reference.turn_id
+                || !snapshot.status.is_terminal()
+            {
+                return Reconcile::None;
+            }
+            let released = snapshot.result.is_none() && snapshot.result_released;
+            let Some(result) = snapshot
+                .result
+                .or_else(|| released.then(|| not_kept_notice(reference, RELEASED_REASON)))
+            else {
+                return Reconcile::None;
+            };
+            (
+                released,
+                false,
+                Some(binding),
+                result,
+                Some(snapshot.status),
+            )
+        }
+        None => {
+            if settled_job_ids(&*session_arc.lock().await, false).contains(&reference.job_id) {
+                retire_reported_envelopes(app, session_arc).await;
+                return Reconcile::None;
+            }
+            tracing::warn!(delivery_id = %pending.id, "tool job record no longer kept; landing a not-kept notice");
+            (
+                true,
+                true,
+                None,
+                not_kept_notice(reference, STRANDED_REASON),
+                None,
+            )
+        }
+    };
+    let (proxy, undispatched_notice) = if reference.tool_name == "mcp_call" && !released {
+        match app.runtime.tool_jobs.mcp_dispatch(
+            &reference.chat_id,
+            &reference.job_id,
+            reference.revision,
+        ) {
+            Some(crate::tool_jobs::McpJobDispatch::Dispatched(Some(target))) => {
+                let current = current_mcp_target(app, &target).await;
+                (Some((target, current)), false)
+            }
+            Some(crate::tool_jobs::McpJobDispatch::NotDispatched)
+                if terminal_status.is_some_and(|status| status != JobStatus::Succeeded) =>
+            {
+                (None, true)
+            }
+            _ => return Reconcile::Publication,
+        }
+    } else {
+        (None, false)
+    };
+    let gcx = app.gcx.clone();
+    let runtime_binding = binding.clone();
+    let reference_for_audit = reference.clone();
+    let status_for_audit = terminal_status;
+    #[cfg(test)]
+    let before_audit = tests::before_final_audit();
+    let Ok(audit) = tokio::task::spawn_blocking(move || {
+        if let Some(binding) = runtime_binding {
+            // A later workspace or worktree publication can reattach the scope.
+            check_execution_scope(&thread, &binding, stamp.workspaces())
+                .map_err(|_| Reconcile::Publication)?;
         }
         #[cfg(test)]
-        tests::landing_hook("before_guard", &session);
-        // Preserve the existing Session -> configs lock order (custody rebind
-        // and session_runtime). No await or session acquisition in this callback.
-        let apply_audit = |config: Option<&crate::subchat::SubchatConfig>| {
-            if agent_id.is_some() && !config_allows(config, &reference.tool_name) {
+        if let Some(before_audit) = before_audit {
+            before_audit();
+        }
+        let result = if released {
+            result
+        } else {
+            match audit_native_result(&gcx, &result, &model) {
+                Ok(()) => result,
+                Err(PathCheckError::Denied(_)) => privacy_refusal_notice(&reference_for_audit),
+                Err(PathCheckError::Unavailable(_)) => return Err(clearance_refusal(&stamp, &gcx)),
+            }
+        };
+        // A result without output still answers its call.
+        let result = if result.messages.is_empty() && result.context_files.is_empty() {
+            no_output_notice(&reference_for_audit, status_for_audit)
+        } else {
+            result
+        };
+        let messages = format_landing_messages(result, &reference_for_audit);
+        if stamp.finish_audit(&gcx).is_err() {
+            return Err(clearance_refusal(&stamp, &gcx));
+        }
+        Ok((messages, stamp))
+    })
+    .await
+    else {
+        // The audit worker panicked or was cancelled at shutdown: audit again later.
+        return Reconcile::Timed;
+    };
+    let (messages, stamp) = match audit {
+        Ok(checked) => checked,
+        Err(outcome) => return outcome,
+    };
+    if app
+        .agents
+        .find_agent_id_by_child_chat_id(&reference.chat_id)
+        .await
+        != agent_id
+    {
+        return Reconcile::None;
+    }
+    let Some((session_owner, mut session)) =
+        lock_current_session(app, &reference.chat_id, session_arc).await
+    else {
+        return Reconcile::None;
+    };
+    if session.closed || !session.pending_deliveries.iter().any(|d| d == pending) {
+        return Reconcile::None;
+    }
+    if !originating_call_present(&session, reference) {
+        let source_root = void_envelope(&mut session, pending);
+        drop(session);
+        drop(session_owner);
+        settle_void_envelope(app, session_arc, source_root, pending).await;
+        return Reconcile::None;
+    }
+    if !session.delivery_envelope_boundary_open(pending) {
+        return Reconcile::Publication;
+    }
+    if !owner.matches(&session)
+        || CallAnswer::current(&session, reference).as_ref() != Some(&answer)
+    {
+        // This audit is stale; audit again for the chat's current destination.
+        return Reconcile::Timed;
+    }
+    #[cfg(test)]
+    tests::landing_hook("before_guard", &session);
+    #[cfg(test)]
+    tests::audit_log("before_guard", &reference.job_id);
+    let mut outcome = Reconcile::None;
+    // Preserve the existing Session -> configs lock order (custody rebind
+    // and session_runtime). No await or session acquisition in this callback.
+    let apply_audit = |config: Option<&crate::subchat::SubchatConfig>| {
+        if agent_id.is_some() && !config_allows(config, &reference.tool_name) {
+            return false;
+        }
+        let _customization = match app.gcx.project_registry_cache.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                outcome = Reconcile::Contended;
                 return false;
             }
-            let Ok(_customization_guard) = app.gcx.project_registry_cache.try_read() else {
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                outcome = Reconcile::Publication;
+                return false;
+            }
+        };
+        if !catalog.matches_for_landing(app) {
+            outcome = Reconcile::Timed;
+            return false;
+        }
+        let _destination = match destination.try_pin(app) {
+            Ok(guard) => guard,
+            // A caps writer holding its fence is contention, not a change.
+            Err(InspectionError::Changed(_)) if app.gcx.chat_caps_publication_busy() => {
+                outcome = Reconcile::Contended;
+                return false;
+            }
+            Err(InspectionError::Changed(_)) => {
+                outcome = Reconcile::Timed;
+                return false;
+            }
+            // A later provider publication can restore its authority.
+            Err(InspectionError::Denied(_)) => {
+                outcome = Reconcile::Publication;
+                return false;
+            }
+        };
+        let Some(_privacy) = stamp.try_commit_scope(&app.gcx) else {
+            outcome = clearance_refusal(&stamp, &app.gcx);
+            return false;
+        };
+        if !undispatched_notice {
+            let Some(descriptor) = descriptor.as_ref() else {
+                outcome = Reconcile::Publication;
                 return false;
             };
-            if app
-                .gcx
-                .tool_catalog_generations
-                .customization
-                .load(std::sync::atomic::Ordering::Acquire)
-                != customization
+            if !result_tool_allowed(&stamp, &destination.model.id, descriptor)
+                || proxy.as_ref().is_some_and(|(target, current)| {
+                    !current
+                        || !mcp_target_allowed(
+                            &stamp,
+                            &destination.model.id,
+                            &owner,
+                            config,
+                            target,
+                        )
+                })
             {
+                outcome = Reconcile::Publication;
                 return false;
             }
-            let Some(_destination) = destination.try_pin(app) else {
-                return false;
-            };
-            let Some(_privacy) = stamp.try_commit_scope(&app.gcx) else {
-                return false;
-            };
-            let jobs = &app.runtime.tool_jobs;
-            let current = match binding.as_ref() {
-                Some(binding) => {
-                    jobs.background_terminal_refs().iter().any(|current| {
+        }
+        let jobs = &app.runtime.tool_jobs;
+        let current = match binding.as_ref() {
+            Some(binding) => {
+                jobs.background_terminal_refs().iter().any(|current| {
+                    current.receipt.job_id == reference.job_id
+                        && current.revision == reference.revision
+                        && &current.receipt.binding == binding
+                }) && jobs
+                    .list(Some(&reference.chat_id))
+                    .iter()
+                    .any(|(current, available)| {
                         current.receipt.job_id == reference.job_id
                             && current.revision == reference.revision
                             && &current.receipt.binding == binding
-                    }) && jobs
-                        .list(Some(&reference.chat_id))
-                        .iter()
-                        .any(|(current, available)| {
-                            current.receipt.job_id == reference.job_id
-                                && current.revision == reference.revision
-                                && &current.receipt.binding == binding
-                                && *available != released
-                                && current.result_released == released
-                        })
-                }
-                None => !jobs.knows(&reference.chat_id, &reference.job_id),
-            };
-            if !current {
-                return false;
+                            && *available != released
+                            && current.result_released == released
+                    })
             }
-            #[cfg(test)]
-            tests::landing_hook("compared", &session);
-            let mut landed = pending.clone();
-            landed.deferred_job = None;
-            landed.messages = messages;
-            if stranded && settled_job_ids(&session, false).contains(&reference.job_id) {
-                landed.messages.clear();
-            }
-            if released {
-                landed.wake = false;
-            }
-            session.pending_deliveries.retain(|d| d.id != pending.id);
-            session.delivery_capacity.notify_waiters();
-            session.append_delivery(&landed);
-            #[cfg(test)]
-            tests::landing_hook("appended", &session);
-            true
+            None => !jobs.knows(&reference.chat_id, &reference.job_id),
         };
-        let appended = match agent_id.as_deref() {
-            Some(id) => app.agent_executions.with_config_read_scope(id, apply_audit),
-            None => apply_audit(None),
-        };
-        if !appended {
-            continue;
-        }
-        session.emit_queue_update();
-        session.mark_persisted_runtime_changed();
-        let source_root = crate::coordination::scope::session_source_root(&session);
-        let notify = session.queue_notify.clone();
-        drop(session);
-        drop(session_owner);
-        super::delivery::persist_delivery_observation(
-            app.clone(),
-            session_arc.clone(),
-            source_root,
-            vec![(pending.id.clone(), super::types::DeliveryStatus::Delivered)],
-            vec![],
-        );
-        if pending.wake && !released {
-            notify.notify_one();
+        if !current {
+            // The record changed or was evicted after the snapshot: a settlement pass lands
+            // what the runtime now holds, the source-free not-kept notice once it is gone.
+            outcome = Reconcile::Settle;
+            return false;
         }
         #[cfg(test)]
-        if tests::lose_landing_ack() {
-            return;
+        tests::landing_hook("compared", &session);
+        let mut landed = pending.clone();
+        landed.deferred_job = None;
+        landed.messages = messages;
+        if stranded && settled_job_ids(&session, false).contains(&reference.job_id) {
+            landed.messages.clear();
         }
-        let runtime = app.runtime.tool_jobs.clone();
-        let reference = reference.clone();
-        tokio::spawn(async move {
-            let _ = runtime
-                .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
-                .await;
-        });
+        if released {
+            landed.wake = false;
+        }
+        session.pending_deliveries.retain(|d| d.id != pending.id);
+        session.delivery_capacity.notify_waiters();
+        session.append_delivery(&landed);
+        #[cfg(test)]
+        tests::landing_hook("appended", &session);
+        true
+    };
+    let commit = || match agent_id.as_deref() {
+        Some(id) => app.agent_executions.with_config_read_scope(id, apply_audit),
+        None => apply_audit(None),
+    };
+    #[cfg(test)]
+    let appended = tests::with_held_fence(app, commit);
+    #[cfg(not(test))]
+    let appended = commit();
+    if !appended {
+        return outcome;
+    }
+    session.emit_queue_update();
+    session.mark_persisted_runtime_changed();
+    let source_root = crate::coordination::scope::session_source_root(&session);
+    let notify = session.queue_notify.clone();
+    drop(session);
+    drop(session_owner);
+    super::delivery::persist_delivery_observation(
+        app.clone(),
+        session_arc.clone(),
+        source_root,
+        vec![(pending.id.clone(), super::types::DeliveryStatus::Delivered)],
+        vec![],
+    );
+    if pending.wake && !released {
+        notify.notify_one();
+    }
+    #[cfg(test)]
+    if tests::lose_landing_ack() {
+        return Reconcile::None;
+    }
+    let _ = app
+        .runtime
+        .tool_jobs
+        .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
+        .await;
+    Reconcile::None
+}
+
+/// Contention on a clearance fence is transient; anything else is a change.
+fn clearance_refusal(
+    stamp: &ClearanceStamp,
+    gcx: &crate::global_context::GlobalContext,
+) -> Reconcile {
+    if stamp.scope_busy(gcx) {
+        Reconcile::Contended
+    } else {
+        Reconcile::Timed
+    }
+}
+
+/// A result belongs to the tool call of the exact turn it answers.
+fn originating_call_present(
+    session: &super::types::ChatSession,
+    reference: &refact_core::chat_types::DeferredJobRef,
+) -> bool {
+    originating_turn(session, reference).is_some()
+}
+
+/// Settles an envelope whose originating call left the history; it never lands. Accepted:
+/// after a regenerate this is silent, as the call it answered is gone from the history too.
+fn void_envelope(
+    session: &mut super::types::ChatSession,
+    pending: &super::types::PendingDelivery,
+) -> Option<std::path::PathBuf> {
+    session.pending_deliveries.retain(|d| d.id != pending.id);
+    session.delivery_capacity.notify_waiters();
+    session.record_dropped_delivery(pending.id.clone(), super::types::DeliveryStatus::Superseded);
+    session.emit_queue_update();
+    session.mark_persisted_runtime_changed();
+    crate::coordination::scope::session_source_root(session)
+}
+
+async fn settle_void_envelope(
+    app: &AppState,
+    session_arc: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+    source_root: Option<std::path::PathBuf>,
+    pending: &super::types::PendingDelivery,
+) {
+    super::delivery::persist_delivery_observation(
+        app.clone(),
+        session_arc.clone(),
+        source_root,
+        vec![(pending.id.clone(), super::types::DeliveryStatus::Superseded)],
+        vec![],
+    );
+    if let Some(reference) = pending.deferred_job.as_ref() {
+        let _ = app
+            .runtime
+            .tool_jobs
+            .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
+            .await;
+    }
+}
+
+fn no_output_notice(
+    reference: &refact_core::chat_types::DeferredJobRef,
+    status: Option<JobStatus>,
+) -> crate::tool_jobs::JobResult {
+    let text = if matches!(status, Some(JobStatus::Unknown | JobStatus::Cancelled)) {
+        format!(
+            "Background tool `{}` ended without output; its effects may be unknown. Do not repeat the call blindly.",
+            reference.tool_name
+        )
+    } else {
+        format!(
+            "Background tool `{}` finished without output.",
+            reference.tool_name
+        )
+    };
+    let mut message = ChatMessage::new("tool".into(), text);
+    message.tool_call_id = reference.tool_call_id.clone();
+    crate::tool_jobs::JobResult {
+        had_corrections: false,
+        messages: vec![message],
+        context_files: vec![],
     }
 }
 

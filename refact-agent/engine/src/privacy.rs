@@ -338,12 +338,13 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
         let Ok(mut current) = gcx.privacy_policy_load.try_write() else {
             return;
         };
-        let Ok(Some(changed)) = scope.commit(&gcx, || {
+        let Ok(Some((changed, load_changed))) = scope.commit(&gcx, || {
             let mut live = gcx.privacy_settings.try_write().ok()?;
             let settings = legacy.map(|mut settings| {
                 settings.loaded_ts = live.loaded_ts;
                 Arc::new(settings)
             });
+            let load_changed = current.error != loaded.error || current.source_paths != loaded.source_paths;
             let changed = publish_policy_load(
                 &gcx.privacy_commit,
                 &mut current,
@@ -352,13 +353,15 @@ async fn refresh_committed_policy(gcx: Arc<GlobalContext>) {
                 settings,
             );
             *policy_io = policy_io.wrapping_add(1);
-            Some(changed)
+            Some((changed, load_changed))
         }) else {
             return;
         };
         drop(current);
         if changed {
             gcx.tool_catalog_generations.advance_privacy();
+        } else if load_changed {
+            gcx.tool_catalog_generations.notify_result_authority_changed();
         }
     }
     if let Some(error_message) = load_error {
@@ -430,10 +433,11 @@ fn try_install_policy_load(
             });
         }
     }
-    let (settings, policy_changed) = {
+    let (settings, policy_changed, load_changed) = {
         let mut current = gcx.privacy_policy_load.write().unwrap();
         let mut live = gcx.privacy_settings.write().unwrap();
         commit(gcx, scope, || {
+            let load_changed = current.error != loaded.error || current.source_paths != loaded.source_paths;
             let changed = publish_policy_load(
                 &gcx.privacy_commit,
                 &mut current,
@@ -441,13 +445,15 @@ fn try_install_policy_load(
                 loaded,
                 settings,
             );
-            (live.clone(), changed)
+            (live.clone(), changed, load_changed)
         })?
     };
     if policy_changed {
         #[cfg(test)]
         let _ = POLICY_COMMITTED.try_with(|hook| hook());
         gcx.tool_catalog_generations.advance_privacy();
+    } else if load_changed {
+        gcx.tool_catalog_generations.notify_result_authority_changed();
     }
     Ok(settings)
 }

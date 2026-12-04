@@ -96,7 +96,7 @@ impl Tool for ToolToolJob {
         }
         if action == "result" {
             snapshot =
-                crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, job_id).await?;
+                crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, job_id).await?.snapshot;
             if snapshot.result.is_none() && snapshot.result_released {
                 let meta = crate::chat::tool_job_delivery::metadata(
                     &snapshot.receipt,
@@ -138,12 +138,15 @@ impl Tool for ToolToolJob {
                 return Ok((result.had_corrections, output));
             }
         }
-        let meta = crate::chat::tool_job_delivery::metadata(
+        let mut meta = crate::chat::tool_job_delivery::metadata(
             &snapshot.receipt,
             snapshot.status,
             snapshot.revision,
             snapshot.result.is_some(),
         );
+        if let Some(reason) = snapshot.result_unavailable_reason {
+            meta["result_unavailable_reason"] = reason.into();
+        }
         let mut message = ChatMessage::new("tool".into(), meta.to_string());
         message.tool_call_id = call_id.clone();
         message.extra.insert("tool_job".into(), meta);

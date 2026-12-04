@@ -93,14 +93,14 @@ async def run(args):
                     terminal = await terminal_job_status(feed)
                 assert terminal["status"] == "succeeded" and "result" not in terminal, terminal
                 result_path = f"/chats/{chat}/tool-jobs/{job_id}/result"
-                result = await http.request("GET", result_path)
+                result = await http.job_result(result_path)
                 assert result["status"] == "succeeded" and result.get("result")
                 native = result["result"].get("messages", [])
                 assert len(native) == 1 and MARKER in text(native[0]), native
                 assert native[0].get("tool_call_id") == "call-smoke-once"
                 assert native[0].get("tool_failed") is False
                 assert native[0].get("exec", {}).get("exit_code") == 0
-                assert (await http.request("GET", result_path))["result"] == result["result"]
+                assert (await http.job_result(result_path))["result"] == result["result"]
                 after = await until("one completion notice", lambda: _completion_snapshot(http, chat, job_id))
                 notices = completion_notices(after, job_id)
                 assert len(notices) == 1, f"expected one completion notice, got {len(notices)}"

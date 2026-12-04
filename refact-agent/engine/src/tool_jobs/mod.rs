@@ -10,4 +10,4 @@ pub use runtime::{
     RESULT_NOT_KEPT, RESULT_RETENTION_BYTES, TERMINAL_RECORD_CAP,
 };
 
-pub(crate) use runtime::TerminalRef;
+pub(crate) use runtime::{mark_mcp_job_dispatched, McpJobDispatch, McpJobTarget, TerminalRef};

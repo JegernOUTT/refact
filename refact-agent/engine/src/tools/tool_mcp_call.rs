@@ -218,6 +218,12 @@ impl Tool for ToolMcpCall {
             return Err(format!("MCP tool '{}' is disabled.", tool_name));
         }
 
+        let descriptor = tool.tool_description();
+        crate::tool_jobs::mark_mcp_job_dispatched(Some(crate::tool_jobs::McpJobTarget {
+            provider: crate::tools::tools_list::provider_of_model(&model_id).into(),
+            tool: descriptor.name,
+            config_path: descriptor.source.config_path,
+        }));
         tool.tool_execute(ccx, tool_call_id, &tool_args).await
     }
 }

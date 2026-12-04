@@ -420,16 +420,40 @@ pub async fn update_pending_delivery_in_chat(
         return Err(format!("chat '{chat_id}' is not active"));
     };
 
-    let ready = {
+    let (ready, deferred) = {
         let mut session = session_arc.lock().await;
-        session.update_pending_delivery(delivery_id, push, cancel)?
+        let deferred = cancel && cancels_deferred_job(&session, delivery_id);
+        (
+            session.update_pending_delivery(delivery_id, push, cancel)?,
+            deferred,
+        )
     };
 
+    if deferred {
+        wake_cancelled_deferred_job(&app, chat_id);
+    }
     if ready {
         drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     }
     super::trajectories::maybe_save_trajectory_background(app, session_arc);
     Ok(())
+}
+
+fn cancels_deferred_job(session: &ChatSession, delivery_id: &str) -> bool {
+    session
+        .pending_deliveries
+        .iter()
+        .any(|pending| pending.id == delivery_id && pending.deferred_job.is_some())
+}
+
+/// A cancelled tool-job result is acknowledged by the completion bridge, which also forgets
+/// its retry; an idle chat has no other wake that would tell the bridge.
+fn wake_cancelled_deferred_job(app: &AppState, chat_id: &str) {
+    let _ = app
+        .runtime
+        .tool_jobs
+        .delivery_destinations
+        .send(chat_id.to_owned());
 }
 
 /// Cancels a pending delivery of an open chat under its lock once `admit` passed there; unlike
@@ -440,7 +464,7 @@ pub(crate) async fn cancel_pending_delivery_admitted(
     delivery_id: &str,
     admit: &(dyn Fn(&ChatSession, &PendingDelivery) -> Result<(), String> + Send + Sync),
 ) -> Result<(), String> {
-    let ready = {
+    let (ready, deferred) = {
         let mut session = session_arc.lock().await;
         let pending = session
             .pending_deliveries
@@ -449,8 +473,18 @@ pub(crate) async fn cancel_pending_delivery_admitted(
             .cloned()
             .ok_or_else(|| format!("{delivery_id} is no longer pending; nothing was removed"))?;
         admit(&session, &pending)?;
-        session.update_pending_delivery(delivery_id, None, true)?
+        let ready = session.update_pending_delivery(delivery_id, None, true)?;
+        (
+            ready,
+            pending
+                .deferred_job
+                .is_some()
+                .then(|| session.chat_id.clone()),
+        )
     };
+    if let Some(chat_id) = deferred {
+        wake_cancelled_deferred_job(&app, &chat_id);
+    }
     if ready {
         drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     }

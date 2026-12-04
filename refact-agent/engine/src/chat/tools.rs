@@ -73,6 +73,8 @@ pub struct ExecuteToolsOptions {
     pub catalog: Option<Arc<ToolCatalogSnapshot>>,
     pub turn_tool_pool: Option<TurnToolPool>,
     pub(crate) execution_context: Option<Arc<AMutex<AtCommandsContext>>>,
+    /// The persisted assistant making this batch, not a message from the prepared prompt.
+    pub(crate) assistant_message_id: Option<String>,
     pub(crate) goal_execution: Option<Arc<super::goal_execution::GoalExecution>>,
     /// Present only for authority-supervised native subchats. The gate is
     /// checked immediately before every native tool invocation, rather than
@@ -85,6 +87,27 @@ pub struct ExecuteToolsOptions {
     pub(crate) results_for_script: bool,
     pub(crate) direct_result: Option<Arc<GuiDirectResult>>,
     pub(crate) goal_pause_receipt: Option<crate::tools::tool_goal_pursuit_controls::GoalPauseReceipt>,
+}
+
+// The persisted session turn is authoritative, even if the provider prompt predates it.
+// Direct (e.g. subchat/prerun) dispatch instead has the originating assistant in its
+// input history. Never rediscover the owner from the live session after dispatch.
+#[derive(Clone, Copy, Default)]
+struct ToolDispatchTurn<'a> {
+    persisted_id: Option<&'a str>,
+    trailing_message: Option<&'a ChatMessage>,
+}
+
+impl<'a> ToolDispatchTurn<'a> {
+    fn timing_owner(self, call_id: &str) -> Option<&'a str> {
+        self.persisted_id.or_else(|| {
+            self.trailing_message
+                .filter(|m| m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|calls| {
+                    calls.iter().any(|call| call.id == call_id)
+                }))
+                .map(|m| m.message_id.as_str())
+        })
+    }
 }
 
 fn tool_execution_messages(
@@ -809,7 +832,7 @@ fn spawn_subchat_bridge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -998,6 +1021,27 @@ mod tests {
         }
     }
 
+    pub(crate) fn streamed_job_fixture_app(base: AppState) -> (AppState, Arc<tokio::sync::Barrier>) {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let fixture = BarrierToolRegistry {
+            started: Arc::new(AtomicUsize::new(0)),
+            barrier: barrier.clone(),
+        };
+        let tool_registry = Arc::new(crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+            base.gcx.clone(),
+            Arc::new(move || {
+                let mut tools = fixture.tools();
+                tools.push(Box::new(DeterministicTool {
+                    name: "alpha".into(),
+                    confirmation_result: MatchConfirmDenyResult::PASS,
+                    runtime_failure: false,
+                }));
+                tools
+            }),
+        ));
+        (AppState { tool_registry, ..base }, barrier)
+    }
+
     #[derive(Clone)]
     struct SerialPauseToolRegistry {
         control: Arc<SerialPauseToolControl>,
@@ -1102,6 +1146,130 @@ mod tests {
             ..Default::default()
         };
         (app, thread, control, first_started_rx, release_first)
+    }
+
+    #[test]
+    fn timing_checks_call_membership_in_the_dispatch_snapshot_and_live_turn() {
+        let call = deterministic_tool_call("reused", "serial_pause");
+        let mut origin = ChatMessage::new("assistant".into(), String::new());
+        origin.message_id = Uuid::new_v4().to_string();
+        origin.tool_calls = Some(vec![call.clone()]);
+        let direct = ToolDispatchTurn { persisted_id: None, trailing_message: Some(&origin) };
+        assert_eq!(direct.timing_owner(&call.id), Some(origin.message_id.as_str()));
+        assert_eq!(direct.timing_owner("not-a-member"), None);
+        assert_eq!(ToolDispatchTurn::default().timing_owner(&call.id), None);
+
+        let mut live = ChatSession::new("timing-membership".into());
+        let mut non_assistant = origin.clone();
+        non_assistant.role = "user".into();
+        let mut idless = origin.clone();
+        idless.message_id.clear();
+        let mut changed = origin.clone();
+        changed.tool_calls.as_mut().unwrap()[0].id = "different".into();
+        live.replace_messages(vec![non_assistant, idless, changed]);
+        assert!(!live.stamp_tool_call_timing_for_turn(direct.timing_owner(&call.id), &call.id, Some(1), Some(2)));
+        assert!(!live.stamp_tool_call_timing_for_turn(None, &call.id, Some(1), Some(2)));
+        assert!(live.messages.iter().all(|m| {
+            let call = &m.tool_calls.as_ref().unwrap()[0];
+            call.started_at_ms.is_none() && call.completed_at_ms.is_none()
+        }));
+    }
+
+    // A detached serial job holds the dispatch gate before the target is submitted.
+    // Its release therefore orders *both* target timing writes after the history change.
+    async fn detached_timing_case(followup: bool, idless: bool, replace: bool) {
+        const CALL: &str = "reused-provider-id";
+        let (app, thread, control, first_started, release_first) = serial_pause_execute_fixture().await;
+        let jobs = &app.runtime.tool_jobs;
+        jobs.set_test_inline_budget(None);
+        let timeout = std::time::Duration::from_secs(10);
+        let (blocker, _) = tokio::time::timeout(timeout, execute_tools(
+            app.clone(), &[deterministic_tool_call("gate-holder", "serial_pause")],
+            &[], &thread, "agent", None, ExecuteToolsOptions::default(),
+        )).await.unwrap();
+        assert_eq!(blocker[0].extra["tool_job"]["status"], "accepted");
+        tokio::time::timeout(timeout, first_started).await.unwrap().unwrap();
+
+        let mut live = ChatSession::new(thread.id.clone());
+        live.thread.model = thread.model.clone();
+        live.add_message(ChatMessage::new("user".into(), "Run the tool".into()));
+        if followup {
+            let mut previous = ChatMessage::new("assistant".into(), String::new());
+            previous.message_id = Uuid::new_v4().to_string();
+            previous.tool_calls = Some(vec![deterministic_tool_call("prior-call", "serial_pause")]);
+            live.add_message(previous);
+            let mut prior_result = ChatMessage::new("tool".into(), "prior result".into());
+            prior_result.tool_call_id = "prior-call".into();
+            live.add_message(prior_result);
+        }
+        // The provider's prompt snapshot predates the current assistant in either case.
+        let prompt = live.messages.clone();
+        let mut origin = ChatMessage::new("assistant".into(), String::new());
+        origin.message_id = if idless { String::new() } else { Uuid::new_v4().to_string() };
+        origin.tool_calls = Some(vec![deterministic_tool_call(CALL, "serial_pause")]);
+        let mut history = live.messages.clone();
+        let index = history.len();
+        history.push(origin.clone());
+        // Historical imports may lack IDs (normal add_message assigns one).
+        live.replace_messages(history);
+        live.last_prompt_messages = prompt;
+        let session = Arc::new(AMutex::new(live));
+        app.chat.sessions.write().await.insert(thread.id.clone(), session.clone());
+        let outcome = tokio::time::timeout(timeout,
+            process_tool_calls_once(app.clone(), session.clone(), "agent", None)
+        ).await.unwrap();
+        assert!(matches!(outcome, ToolStepOutcome::Continue));
+        let job_id = {
+            let mut live = session.lock().await;
+            let receipt = &live.messages[index + 1];
+            assert_eq!(receipt.tool_call_id, CALL);
+            assert_eq!(receipt.extra["tool_job"]["status"], "accepted");
+            let job_id = receipt.extra["tool_job"]["job_id"].as_str().unwrap().to_owned();
+            let call = &live.messages[index].tool_calls.as_ref().unwrap()[0];
+            assert_eq!((call.started_at_ms, call.completed_at_ms), (None, None));
+            if replace {
+                let mut replacement = origin.clone();
+                replacement.message_id = Uuid::new_v4().to_string();
+                assert_ne!(origin.message_id, replacement.message_id);
+                let mut history = live.messages[..index].to_vec();
+                history.push(replacement);
+                live.replace_messages(history);
+            }
+            job_id
+        };
+        release_first.send(()).unwrap();
+        let finished = tokio::time::timeout(timeout, jobs.wait_terminal(&thread.id, &job_id))
+            .await.unwrap().unwrap();
+        assert_eq!(finished.status, crate::tool_jobs::JobStatus::Succeeded);
+        assert_eq!(control.invocations.load(AtomicOrdering::SeqCst), 2);
+        {
+            let live = session.lock().await;
+            let message = &live.messages[index];
+            let call = &message.tool_calls.as_ref().unwrap()[0];
+            assert_eq!(call.id, CALL);
+            if replace {
+                assert_ne!(message.message_id, origin.message_id);
+                assert_eq!((call.started_at_ms, call.completed_at_ms), (None, None));
+            } else {
+                assert_eq!(message.message_id, origin.message_id);
+                assert!(call.started_at_ms.is_some() && call.completed_at_ms.is_some());
+            }
+        }
+        jobs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn detached_timing_cannot_stamp_replacement_on_first_or_followup_turn() {
+        for followup in [false, true] {
+            detached_timing_case(followup, false, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_timing_stamps_only_the_original_uuid_or_genuine_idless_turn() {
+        for (idless, replace) in [(false, false), (true, false), (true, true)] {
+            detached_timing_case(true, idless, replace).await;
+        }
     }
 
     #[tokio::test]
@@ -2000,11 +2168,17 @@ mod tests {
             .tools
             .iter()
             .any(|tool| tool.name == "tool_job"));
+        let assistant_message_id = Uuid::new_v4().to_string();
+        let call = deterministic_tool_call("custom-call", "parallel_barrier");
+        let mut assistant = ChatMessage::new("assistant".into(), String::new());
+        assistant.message_id = assistant_message_id.clone();
+        assistant.tool_calls = Some(vec![call.clone()]);
+        session.lock().await.add_message(assistant);
         let (messages, _) = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             execute_tools(
                 app.clone(),
-                &[deterministic_tool_call("custom-call", "parallel_barrier")],
+                &[call],
                 &[],
                 &thread,
                 mode,
@@ -2012,6 +2186,7 @@ mod tests {
                 ExecuteToolsOptions {
                     allowed_tools: vec!["parallel_barrier".into()],
                     catalog: Some(catalog),
+                    assistant_message_id: Some(assistant_message_id.clone()),
                     ..Default::default()
                 },
             ),
@@ -2031,7 +2206,16 @@ mod tests {
             .to_string();
         wait_for_count(&started, 1).await;
         assert_eq!(started.load(AtomicOrdering::SeqCst), 1);
-        session.lock().await.add_message(messages[0].clone());
+        {
+            // The accepted receipt answers the assistant turn already in the history.
+            let mut live = session.lock().await;
+            live.add_message(messages[0].clone());
+            let [turn, receipt] = live.messages.last_chunk::<2>().unwrap();
+            assert_eq!(turn.role, "assistant");
+            assert_eq!(turn.message_id, assistant_message_id);
+            assert_eq!(turn.tool_calls.as_ref().unwrap()[0].id, receipt.tool_call_id);
+            assert_eq!(receipt.role, "tool");
+        }
         barrier.wait().await;
         let terminal = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -2043,46 +2227,30 @@ mod tests {
         assert_eq!(terminal.status, crate::tool_jobs::JobStatus::Succeeded);
         assert_eq!(terminal.receipt.binding.chat_id, chat);
         assert_eq!(terminal.receipt.binding.tool_call_id, "custom-call");
+        assert_eq!(terminal.receipt.binding.turn_id, assistant_message_id);
         assert!(app.runtime.tool_jobs.get("another-chat", &id).is_none());
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let locked = session.lock().await;
-                if locked
-                    .messages
-                    .iter()
-                    .any(|message| message.content.content_text_only() == "released")
-                {
-                    assert_eq!(
-                        locked
-                            .messages
-                            .iter()
-                            .filter(|message| message.content.content_text_only() == "released")
-                            .count(),
-                        1
-                    );
-                    let landed = locked
-                        .messages
-                        .iter()
-                        .find(|message| message.content.content_text_only() == "released")
-                        .unwrap();
-                    assert_eq!(landed.role, "event");
-                    assert!(landed.tool_call_id.is_empty());
-                    assert_eq!(landed.extra["tool_job_result"]["job_id"], id);
-                    assert_eq!(
-                        landed.extra["tool_job_result"]["tool_call_id"],
-                        "custom-call"
-                    );
-                    assert_eq!(landed.extra["tool_job_result"]["original_role"], "tool");
-                    assert_eq!(landed.extra["tool_job_result"]["actor"], "tool_completion");
-                    assert_eq!(landed.extra["event"]["source"], "tool_job.completed");
-                    break;
-                }
-                drop(locked);
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("completion bridge automatically lands without a control tool");
+        app.runtime
+            .tool_jobs
+            .wait_background_ack_for_test(chat, &id)
+            .await;
+        {
+            let locked = session.lock().await;
+            let mut released = locked
+                .messages
+                .iter()
+                .filter(|message| message.content.content_text_only() == "released");
+            let landed = released
+                .next()
+                .expect("completion bridge automatically lands without a control tool");
+            assert!(released.next().is_none(), "result must land only once");
+            assert_eq!(landed.role, "event");
+            assert!(landed.tool_call_id.is_empty());
+            assert_eq!(landed.extra["tool_job_result"]["job_id"], id);
+            assert_eq!(landed.extra["tool_job_result"]["tool_call_id"], "custom-call");
+            assert_eq!(landed.extra["tool_job_result"]["original_role"], "tool");
+            assert_eq!(landed.extra["tool_job_result"]["actor"], "tool_completion");
+            assert_eq!(landed.extra["event"]["source"], "tool_job.completed");
+        }
         let current = app
             .tool_registry
             .acquire_tool_catalog(mode, Some("model"), None)
@@ -2702,6 +2870,7 @@ mod tests {
                 false,
                 false,
                 None,
+                ToolDispatchTurn::default(),
             )
             .await;
             assert!(
@@ -4442,6 +4611,7 @@ pub(super) async fn process_tool_calls_once_with_goal_execution(
             catalog: Some(catalog),
             turn_tool_pool,
             execution_context: approval_context,
+            assistant_message_id: Some(tool_message_id.clone()),
             goal_execution: goal_execution.clone(),
             goal_pause_receipt: goal_pause_receipt.clone(),
             ..Default::default()
@@ -5333,6 +5503,7 @@ pub async fn execute_tools_with_session(
         model_id,
         budget,
         options,
+        messages.last(),
         &prompt_messages,
         catalog,
         turn_tool_pool,
@@ -5570,6 +5741,7 @@ async fn execute_single_tool(
         false,
         false,
         None,
+        ToolDispatchTurn::default(),
     )
     .await
 }
@@ -5774,6 +5946,7 @@ async fn execute_admitted_tool(
     wait_until_terminal: bool,
     results_for_script: bool,
     direct_result: Option<DirectResultCapture>,
+    turn: ToolDispatchTurn<'_>,
 ) -> (usize, bool, Vec<ChatMessage>, Vec<ContextFile>) {
     // Per-call fallback covers admission errors before runtime ownership.
     let _ticket_cleanup = PythonTicketCleanup::new(
@@ -5793,6 +5966,7 @@ async fn execute_admitted_tool(
     let foreground_reason = tool_job_foreground_reason(&tool_call.function.name)
         .or(goal_execution.then_some("durable_goal_result_requires_foreground"))
         .or(unsupported_scope.then_some("authority_scope_not_async_fenced"));
+    let timing_owner = turn.timing_owner(&tool_call.id);
     if let Some(reason) = foreground_reason {
         let guards = operation_guards;
         let shell_binding = (tool_call.function.name == "shell").then(|| {
@@ -5817,6 +5991,7 @@ async fn execute_admitted_tool(
             native_pause,
             native_abort,
             expected_execution,
+            timing_owner,
         )
         .await;
         if let Some((tool_id, context, registry)) = shell_binding {
@@ -5891,13 +6066,19 @@ async fn execute_admitted_tool(
                 tool_call_id: parent,
             }];
         }
-        let turn_id = context
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "assistant")
-            .map(|m| m.message_id.clone())
+        // Session dispatch has an authoritative turn ID; the execution context can
+        // contain only the previous provider request, which predates this assistant.
+        let turn_id = turn.persisted_id
+            .or_else(|| {
+                context
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "assistant")
+                    .map(|m| m.message_id.as_str())
+            })
             .filter(|id| !id.is_empty())
+            .map(str::to_owned)
             .unwrap_or_else(|| tool_call.id.clone());
         (
             context.chat_id.clone(),
@@ -5972,6 +6153,7 @@ async fn execute_admitted_tool(
     let python_completed = python_completion
         .as_ref()
         .map(|state| (state.completed.clone(), state.detach.clone()));
+    let timing_owner = timing_owner.map(str::to_owned);
     let make = move |cancel: Arc<AtomicBool>, job_cancellation| async move {
         let python_detach = python_completion.as_ref().map(|state| state.detach.clone());
         let _python_completion = python_completion;
@@ -6034,6 +6216,7 @@ async fn execute_admitted_tool(
             native_pause,
             native_abort,
             expected_execution,
+            timing_owner.as_deref(),
         );
         let invocation = async {
             match python_detach {
@@ -6202,6 +6385,7 @@ async fn execute_single_tool_owned(
     native_pause: Option<Arc<refact_agents_core::registry::PauseGate>>,
     native_abort: Option<Arc<AtomicBool>>,
     expected_execution: Option<Arc<crate::agents::execution::RunExecution>>,
+    timing_owner: Option<&str>,
 ) -> (usize, bool, Vec<ChatMessage>, Vec<ContextFile>) {
     struct PythonTicketReturn {
         app: AppState,
@@ -6335,7 +6519,7 @@ async fn execute_single_tool_owned(
     if let Some(pin) = goal_execution.as_ref() {
         if pin.with_live(&app, |session| {
             session.mark_tool_started();
-            session.stamp_tool_call_timing(&tool_call.id, tool_timestamp_ms(), None);
+            session.stamp_tool_call_timing_for_turn(timing_owner, &tool_call.id, tool_timestamp_ms(), None);
         }).await.is_none() {
             return (idx, false, Vec::new(), Vec::new());
         }
@@ -6345,7 +6529,7 @@ async fn execute_single_tool_owned(
     } {
         let mut session = session_arc.lock().await;
         session.mark_tool_started();
-        session.stamp_tool_call_timing(&tool_call.id, tool_timestamp_ms(), None);
+        session.stamp_tool_call_timing_for_turn(timing_owner, &tool_call.id, tool_timestamp_ms(), None);
     }
 
     if goal_execution.is_some()
@@ -6456,7 +6640,7 @@ async fn execute_single_tool_owned(
 
     if let Some(pin) = goal_execution.as_ref() {
         if pin.with_live(&app, |session| {
-            session.stamp_tool_call_timing(&tool_call.id, None, tool_timestamp_ms());
+            session.stamp_tool_call_timing_for_turn(timing_owner, &tool_call.id, None, tool_timestamp_ms());
         }).await.is_none() {
             return (idx, false, Vec::new(), Vec::new());
         }
@@ -6465,7 +6649,7 @@ async fn execute_single_tool_owned(
         sessions.get(&session_id).cloned()
     } {
         let mut session = session_arc.lock().await;
-        session.stamp_tool_call_timing(&tool_call.id, None, tool_timestamp_ms());
+        session.stamp_tool_call_timing_for_turn(timing_owner, &tool_call.id, None, tool_timestamp_ms());
     }
 
     let (idx, had_corrections, mut msgs, files) = match execution {
@@ -6751,10 +6935,15 @@ async fn execute_tools_inner(
     model_id: Option<&str>,
     budget: ToolBudget,
     options: ExecuteToolsOptions,
+    dispatch_message: Option<&ChatMessage>,
     messages: &[ChatMessage],
     catalog: Arc<ToolCatalogSnapshot>,
     turn_tool_pool: Option<TurnToolPool>,
 ) -> (Vec<ChatMessage>, bool) {
+    let turn = ToolDispatchTurn {
+        persisted_id: options.assistant_message_id.as_deref(),
+        trailing_message: dispatch_message,
+    };
     let direct_result = options
         .direct_result
         .clone()
@@ -6889,6 +7078,7 @@ async fn execute_tools_inner(
                     options.wait_until_terminal,
                     options.results_for_script,
                     direct_result.clone(),
+                    turn,
                 )
                 .await;
                 all_results.extend(batch_results);
@@ -6952,6 +7142,7 @@ async fn execute_tools_inner(
                 options.wait_until_terminal,
                 options.results_for_script,
                 direct_result.clone(),
+                turn,
             )
             .await;
             all_results.push(result);
@@ -6975,6 +7166,7 @@ async fn execute_tools_inner(
             options.wait_until_terminal,
             options.results_for_script,
             direct_result.clone(),
+            turn,
         )
         .await;
         all_results.extend(batch_results);
@@ -7135,6 +7327,7 @@ async fn execute_parallel_batch(
     wait_until_terminal: bool,
     results_for_script: bool,
     direct_result: Option<DirectResultCapture>,
+    turn: ToolDispatchTurn<'_>,
 ) -> Vec<(usize, bool, Vec<ChatMessage>, Vec<ContextFile>)> {
     let _batch_ticket_cleanup = PythonTicketCleanup::new(
         app.clone(),
@@ -7296,6 +7489,7 @@ async fn execute_parallel_batch(
                     wait_until_terminal,
                     results_for_script,
                     direct_result,
+                    turn,
                 )
                 .await
             }
@@ -7522,6 +7716,7 @@ pub async fn execute_tools(
         model_id,
         budget,
         options,
+        messages.last(),
         messages,
         catalog,
         turn_tool_pool,

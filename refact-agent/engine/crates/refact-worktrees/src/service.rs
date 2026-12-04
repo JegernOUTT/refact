@@ -72,6 +72,11 @@ pub struct RegistryRevision {
 }
 
 impl RegistryRevision {
+    #[cfg(feature = "test-support")]
+    pub fn hold_publication_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.generation.publication.try_write().expect("registry publication is unheld")
+    }
+
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation.changes.subscribe()
     }

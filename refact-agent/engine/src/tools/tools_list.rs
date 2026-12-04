@@ -1132,7 +1132,7 @@ pub async fn get_integration_mcp_tools(gcx: Arc<GlobalContext>) -> Vec<Box<dyn T
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
@@ -1771,6 +1771,134 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    struct ProxyJobFixture;
+
+    #[async_trait::async_trait]
+    impl IntegrationTrait for ProxyJobFixture {
+        fn integr_schema(&self) -> &str { "type: object" }
+        async fn integr_settings_apply(&mut self, _: Arc<GlobalContext>, _: String,
+            _: &serde_json::Value) -> Result<(), serde_json::Error> { Ok(()) }
+        fn integr_settings_as_json(&self) -> serde_json::Value { serde_json::json!({}) }
+        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+            Default::default()
+        }
+        async fn integr_tools(&self, _: &str) -> Vec<Box<dyn Tool + Send>> {
+            (0..=MCP_LAZY_THRESHOLD + 1).map(|i| {
+                let server = if i == 0 { "alpha" } else { "beta" };
+                Box::new(AuthorityTestTool {
+                    desc: mcp_desc(&format!("mcp_{server}.yaml"), &format!("mcp_{server}_{i}")),
+                    executions: Arc::new(AtomicUsize::new(0)),
+                }) as Box<dyn Tool + Send>
+            }).collect()
+        }
+    }
+
+    struct HangingProxyTool {
+        desc: ToolDesc,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for HangingProxyTool {
+        async fn tool_execute(
+            &mut self,
+            _ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            _tool_call_id: &String,
+            _args: &HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+
+        fn tool_description(&self) -> ToolDesc {
+            self.desc.clone()
+        }
+    }
+
+    struct HangingProxyFixture(Arc<tokio::sync::Notify>);
+
+    #[async_trait::async_trait]
+    impl IntegrationTrait for HangingProxyFixture {
+        fn integr_schema(&self) -> &str {
+            "type: object"
+        }
+        async fn integr_settings_apply(
+            &mut self,
+            _: Arc<GlobalContext>,
+            _: String,
+            _: &serde_json::Value,
+        ) -> Result<(), serde_json::Error> {
+            Ok(())
+        }
+        fn integr_settings_as_json(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn integr_common(&self) -> crate::integrations::integr_abstract::IntegrationCommon {
+            Default::default()
+        }
+        async fn integr_tools(&self, _: &str) -> Vec<Box<dyn Tool + Send>> {
+            // Enough tools for lazy MCP mode, which exposes the `mcp_call` proxy.
+            let fillers = (0..=MCP_LAZY_THRESHOLD).map(|i| {
+                Box::new(AuthorityTestTool {
+                    desc: mcp_desc("mcp_slow.yaml", &format!("mcp_slow_filler_{i}")),
+                    executions: Arc::new(AtomicUsize::new(0)),
+                }) as Box<dyn Tool + Send>
+            });
+            let hanging = Box::new(HangingProxyTool {
+                desc: mcp_desc("mcp_slow.yaml", "mcp_slow_wait"),
+                entered: self.0.clone(),
+            }) as Box<dyn Tool + Send>;
+            std::iter::once(hanging).chain(fillers).collect()
+        }
+    }
+
+    /// One proxy target whose execution stays in flight until its call is dropped.
+    pub(crate) async fn install_hanging_proxy_job_fixture(
+        gcx: &GlobalContext,
+        entered: Arc<tokio::sync::Notify>,
+    ) {
+        let mut factories = test_integration_factory().lock().await;
+        factories.insert(
+            gcx.config_dir.clone(),
+            Arc::new(move |_| {
+                let mut integrations = LoadedIntegrations::new();
+                integrations.insert(
+                    "mcp_slow_fixture".into(),
+                    Box::new(HangingProxyFixture(entered.clone())),
+                );
+                (integrations, vec![])
+            }),
+        );
+    }
+
+    pub(crate) async fn install_proxy_job_fixture(gcx: &GlobalContext) {
+        test_integration_factory().lock().await.insert(gcx.config_dir.clone(), Arc::new(|_| {
+            let mut integrations = LoadedIntegrations::new();
+            integrations.insert("mcp_proxy_fixture".into(), Box::new(ProxyJobFixture));
+            (integrations, vec![])
+        }));
+    }
+
+    pub(crate) async fn install_job_mcp_fixture(gcx: &Arc<GlobalContext>) {
+        set_job_mcp_fixture(gcx, true).await;
+    }
+
+    pub(crate) async fn set_job_mcp_fixture(gcx: &Arc<GlobalContext>, connected: bool) {
+        test_integration_factory().lock().await.insert(
+            gcx.config_dir.clone(),
+            Arc::new(move |_| {
+                let mut integrations = LoadedIntegrations::new();
+                if connected {
+                    integrations.insert(
+                        "mcp_fixture".into(),
+                        Box::new(AuthorityTestIntegration(Arc::new(AtomicUsize::new(0)))),
+                    );
+                }
+                (integrations, vec![])
+            }),
+        );
     }
 
     #[tokio::test]

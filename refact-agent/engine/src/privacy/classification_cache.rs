@@ -81,6 +81,7 @@ pub fn invalidate(gcx: &GlobalContext) {
     gcx.privacy_classification
         .epoch
         .fetch_add(1, Ordering::SeqCst);
+    gcx.tool_catalog_generations.notify_result_authority_changed();
 }
 
 #[derive(Default)]
@@ -88,6 +89,13 @@ pub struct ClassificationCache {
     epoch: AtomicU64,
     publication: RwLock<()>,
     compiled: Mutex<Option<CompiledPolicyEntry>>,
+}
+
+#[cfg(test)]
+impl ClassificationCache {
+    pub(crate) fn hold_publication_for_test(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.publication.try_write().expect("privacy publication is unheld")
+    }
 }
 
 type CompiledPolicyEntry = (
@@ -182,6 +190,21 @@ impl ClearanceStamp {
             _workspaces: workspaces,
             _registry: registry,
         })
+    }
+
+    /// Whether a writer currently holds one of this stamp's commit fences.
+    pub(crate) fn scope_busy(&self, gcx: &GlobalContext) -> bool {
+        use std::sync::TryLockError::WouldBlock;
+        matches!(gcx.privacy_policy_load.try_read(), Err(WouldBlock))
+            || matches!(
+                gcx.documents_state.workspace_folders.try_lock(),
+                Err(WouldBlock)
+            )
+            || self.registry.try_read_current().is_none()
+            || matches!(
+                gcx.privacy_classification.publication.try_read(),
+                Err(WouldBlock)
+            )
     }
 
     pub(crate) fn try_commit_scope<'a>(

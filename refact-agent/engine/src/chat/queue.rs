@@ -2876,6 +2876,7 @@ async fn handle_regular_tool_decisions(
         has_remaining_pauses,
         tool_calls_to_execute,
         messages,
+        assistant_message_id,
         thread,
         any_rejected,
     ) = {
@@ -3092,6 +3093,10 @@ async fn handle_regular_tool_decisions(
             remaining,
             tool_calls,
             session.messages.clone(),
+            paused_msg_idx
+                .and_then(|idx| session.messages.get(idx))
+                .filter(|message| message.role == "assistant")
+                .map(|message| message.message_id.clone()),
             session.thread.clone(),
             any_rejected,
         )
@@ -3139,6 +3144,7 @@ async fn handle_regular_tool_decisions(
         session_arc,
         tool_calls_to_execute,
         messages,
+        assistant_message_id,
         thread,
         any_rejected,
     )
@@ -3150,6 +3156,7 @@ async fn execute_regular_tool_calls(
     session_arc: Arc<AMutex<ChatSession>>,
     tool_calls_to_execute: Vec<crate::call_validation::ChatToolCall>,
     messages: Vec<ChatMessage>,
+    assistant_message_id: Option<String>,
     thread: ThreadParams,
     any_rejected: bool,
 ) {
@@ -3210,6 +3217,7 @@ async fn execute_regular_tool_calls(
             super::tools::ExecuteToolsOptions {
                 catalog: Some(catalog),
                 turn_tool_pool,
+                assistant_message_id,
                 ..Default::default()
             },
         )
@@ -3691,6 +3699,63 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
     use std::process::Command;
+
+    #[tokio::test]
+    async fn deferred_confirmation_resume_binds_the_paused_assistant() {
+        use std::sync::atomic::Ordering;
+
+        const TURN_ID: &str = "confirmed-assistant-uuid";
+        const CALL_ID: &str = "confirmed-provider-call";
+        let base = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let (app, barrier) = super::super::tools::tests::streamed_job_fixture_app(base);
+        let runtime = &app.runtime.tool_jobs;
+        runtime.set_test_inline_budget(None);
+        let mut live = ChatSession::new("deferred-confirmation-resume".into());
+        let chat = live.chat_id.clone();
+        live.thread.mode = "agent".into();
+        let mut prior_assistant = ChatMessage::new("assistant".into(), "prior output".into());
+        prior_assistant.message_id = "preceding-assistant-uuid".into();
+        live.add_message(prior_assistant);
+        // Streaming published this request history before persisting the paused assistant.
+        live.last_prompt_messages = live.messages.clone();
+        let index = live.messages.len();
+        let mut paused = ChatMessage::new("assistant".into(), String::new());
+        paused.message_id = TURN_ID.into();
+        paused.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id": CALL_ID, "type": "function",
+            "function": {"name": "parallel_barrier", "arguments": "{}"},
+        })).unwrap()]);
+        live.add_message(paused);
+        live.set_paused_with_reasons_and_auto_approved(vec![PauseReason {
+            reason_type: "confirmation".into(), tool_name: "parallel_barrier".into(),
+            command: "parallel_barrier".into(), rule: "ask".into(),
+            tool_call_id: CALL_ID.into(), integr_config_path: None,
+        }], vec![], Some(index));
+        let session = Arc::new(AMutex::new(live));
+        app.chat.sessions.write().await.insert(chat.clone(), session.clone());
+        // Suppress only the next model request; the real queue still handles the
+        // decision, dispatches the tool, and merges its accepted receipt.
+        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let timeout = std::time::Duration::from_secs(15);
+        tokio::time::timeout(timeout, handle_regular_tool_decisions(
+            app.clone(), session.clone(), &[ToolDecisionItem {
+                tool_call_id: CALL_ID.into(), accepted: true,
+            }], &HashMap::new(), None, "confirm-once", None, None,
+        )).await.unwrap();
+        let job_id = {
+            let live = session.lock().await;
+            let receipt = live.messages.iter().find_map(|message| {
+                message.extra.get("tool_job").filter(|meta| meta["status"] == "accepted")
+            }).expect("the confirmed tool was admitted by the real producer");
+            receipt["job_id"].as_str().unwrap().to_owned()
+        };
+        let binding = runtime.get(&chat, &job_id).unwrap().receipt.binding;
+        assert_eq!(binding.tool_call_id, CALL_ID);
+        assert_eq!(binding.turn_id, TURN_ID);
+        tokio::time::timeout(timeout, barrier.wait()).await.unwrap();
+        tokio::time::timeout(timeout, runtime.wait_terminal(&chat, &job_id)).await.unwrap().unwrap();
+        runtime.shutdown().await;
+    }
 
     async fn restore_gate_fixture() -> (
         tempfile::TempDir,

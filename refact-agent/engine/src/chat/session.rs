@@ -2530,17 +2530,44 @@ impl ChatSession {
         self.state_changed.notify_waiters();
     }
 
-    pub fn stamp_tool_call_timing(
+    // Older persistence fixtures inject timing without dispatching a tool. Resolve an
+    // unambiguous fixture owner; production execution must supply its captured turn.
+    #[cfg(test)]
+    pub(crate) fn stamp_tool_call_timing(
         &mut self,
         tool_call_id: &str,
         started_at_ms: Option<u64>,
         completed_at_ms: Option<u64>,
     ) -> bool {
+        let mut owners = self.messages.iter().filter(|m| {
+            m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|c| c.id == tool_call_id)
+            })
+        });
+        let Some(owner) = owners.next() else { return false };
+        assert!(owners.next().is_none(), "fixture must supply a unique timing owner");
+        let id = owner.message_id.clone();
+        self.stamp_tool_call_timing_for_turn(Some(&id), tool_call_id, started_at_ms, completed_at_ms)
+    }
+
+    pub(super) fn stamp_tool_call_timing_for_turn(
+        &mut self,
+        assistant_message_id: Option<&str>,
+        tool_call_id: &str,
+        started_at_ms: Option<u64>,
+        completed_at_ms: Option<u64>,
+    ) -> bool {
+        // None means no originating assistant was supplied. Some("") is a real
+        // legacy assistant without an ID, not a wildcard for UUID-bearing messages.
+        let Some(owner) = assistant_message_id else { return false };
         let Some(start) = self.mutable_message_start() else {
             return false;
         };
         let mut updated_message = None;
         for (offset, message) in self.messages[start..].iter_mut().enumerate().rev() {
+            if message.role != "assistant" || message.message_id != owner {
+                continue;
+            }
             let Some(tool_call) = message
                 .tool_calls
                 .as_mut()

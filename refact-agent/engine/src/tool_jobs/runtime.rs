@@ -151,7 +151,37 @@ enum Owner {
     InternalReadiness,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct McpJobTarget {
+    pub(crate) provider: String,
+    pub(crate) tool: String,
+    pub(crate) config_path: String,
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum McpJobDispatch {
+    #[default]
+    NotDispatched,
+    Dispatched(Option<McpJobTarget>),
+}
+
+tokio::task_local! {
+    static MCP_JOB_DISPATCH: Option<std::cell::RefCell<McpJobDispatch>>;
+}
+
+pub(crate) fn mark_mcp_job_dispatched(target: Option<McpJobTarget>) {
+    let _ = MCP_JOB_DISPATCH.try_with(|slot| {
+        if let Some(slot) = slot {
+            let mut dispatch = slot.borrow_mut();
+            if matches!(*dispatch, McpJobDispatch::NotDispatched) {
+                *dispatch = McpJobDispatch::Dispatched(target);
+            }
+        }
+    });
+}
+
 struct Record {
+    mcp_dispatch: Option<McpJobDispatch>,
     receipt: JobReceipt,
     status: JobStatus,
     revision: u64,
@@ -168,7 +198,39 @@ struct Record {
     claiming: bool,
 }
 
+fn undispatched_mcp_notice(tool_call_id: String) -> JobResult {
+    let mut notice = ChatMessage::new(
+        "tool".into(),
+        "Background MCP call ended before dispatch. It was not retried.".into(),
+    );
+    notice.tool_failed = Some(true);
+    notice.tool_call_id = tool_call_id;
+    JobResult {
+        had_corrections: false,
+        messages: vec![notice],
+        context_files: vec![],
+    }
+}
+
 impl Record {
+    // If completion won the race against detachment, the raw result was
+    // retained for a possible inline claim. Replace it before publishing a
+    // background terminal event. Return the corresponding budget adjustment.
+    fn sanitize_on_detach(&mut self) -> (usize, usize) {
+        if matches!(self.mcp_dispatch, Some(McpJobDispatch::NotDispatched))
+            && self.status.terminal()
+            && self.status != JobStatus::Succeeded
+            && self.result.is_some()
+        {
+            let notice = undispatched_mcp_notice(self.receipt.binding.tool_call_id.clone());
+            let notice_bytes = serialized_size(&notice);
+            self.result = Some(notice);
+            (std::mem::replace(&mut self.result_bytes, notice_bytes), notice_bytes)
+        } else {
+            (0, 0)
+        }
+    }
+
     fn request_cancel(&mut self) {
         if !self.status.terminal() && self.status != JobStatus::CancelRequested {
             self.cancel.store(true, Ordering::Release);
@@ -199,6 +261,10 @@ pub struct JobRuntime {
     events: broadcast::Sender<JobEvent>,
     status_changes: broadcast::Sender<(String, String)>,
     changed: tokio::sync::Notify,
+    #[cfg(test)]
+    delivery_ack_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    claim_detach_swaps: std::sync::atomic::AtomicUsize,
     transition: tokio::sync::Mutex<()>,
     bridge: Mutex<Option<(tokio::sync::watch::Sender<bool>, JoinHandle<()>)>>,
     bridge_shutdown: AtomicBool,
@@ -232,16 +298,24 @@ impl Drop for ForegroundClaim {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade() {
             let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut budget_adjustment = (0, 0);
             if let Some(record) = state.records.get_mut(&self.job_id) {
                 record.claiming = false;
                 if record.owner == Owner::Undecided && !self.cancel_if_interrupted(record) {
                     record.owner = Owner::Background;
+                    budget_adjustment = record.sanitize_on_detach();
+                    #[cfg(test)]
+                    if budget_adjustment != (0, 0) {
+                        runtime.claim_detach_swaps.fetch_add(1, Ordering::Relaxed);
+                    }
                     runtime.status_changed(record);
                     if record.status.terminal() {
                         let _ = runtime.events.send(JobRuntime::event(record));
                     }
                 }
             }
+            state.retained_bytes = state.retained_bytes
+                .saturating_sub(budget_adjustment.0).saturating_add(budget_adjustment.1);
             runtime.enforce_retention(&mut state);
         }
     }
@@ -296,6 +370,10 @@ impl JobRuntime {
             events,
             status_changes: broadcast::channel(event_capacity.max(1)).0,
             changed: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            delivery_ack_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            claim_detach_swaps: std::sync::atomic::AtomicUsize::new(0),
             transition: tokio::sync::Mutex::new(()),
             bridge: Mutex::new(None),
             bridge_shutdown: AtomicBool::new(false),
@@ -308,6 +386,10 @@ impl JobRuntime {
         factory: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> JoinHandle<()>,
     ) {
         let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        // A bridge that stopped on its own (for example, failed to start) is replaced.
+        if bridge.as_ref().is_some_and(|(_, task)| task.is_finished()) {
+            *bridge = None;
+        }
         if !self.bridge_shutdown.load(Ordering::Acquire) && bridge.is_none() {
             let (stop, receiver) = tokio::sync::watch::channel(false);
             *bridge = Some((stop, factory(receiver)));
@@ -315,16 +397,23 @@ impl JobRuntime {
     }
 
     fn enforce_retention(&self, state: &mut State) {
-        self.enforce_retention_within(state, self.retention_bytes);
+        self.enforce_retention_within(state, self.retention_bytes, self.undelivered_cap);
     }
 
     #[cfg(test)]
     pub(crate) fn release_results_over(&self, budget: usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.enforce_retention_within(&mut state, budget);
+        self.enforce_retention_within(&mut state, budget, self.undelivered_cap);
     }
 
-    fn enforce_retention_within(&self, state: &mut State, budget: usize) {
+    /// Applies the hard cap on undelivered records as if it were `cap`.
+    #[cfg(test)]
+    pub(crate) fn evict_undelivered_over(&self, cap: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.enforce_retention_within(&mut state, self.retention_bytes, cap);
+    }
+
+    fn enforce_retention_within(&self, state: &mut State, budget: usize, undelivered_cap: usize) {
         let order = |state: &State, consumed: bool, payload: bool| {
             let mut ids = state
                 .records
@@ -373,7 +462,7 @@ impl JobRuntime {
         let consumed_excess = (consumed + undelivered)
             .saturating_sub(self.record_cap)
             .min(consumed);
-        let undelivered_excess = undelivered.saturating_sub(self.undelivered_cap);
+        let undelivered_excess = undelivered.saturating_sub(undelivered_cap);
         let mut evicted = Vec::new();
         if consumed_excess > 0 {
             evicted.extend(order(state, true, false).into_iter().take(consumed_excess));
@@ -391,6 +480,12 @@ impl JobRuntime {
                 if record.result.is_some() {
                     state.retained_bytes = state.retained_bytes.saturating_sub(record.result_bytes);
                 }
+                // An undelivered result may have a parked envelope: its chat settles it now.
+                if !record.consumed && record.owner == Owner::Background {
+                    let _ = self
+                        .delivery_destinations
+                        .send(record.receipt.binding.chat_id.clone());
+                }
             }
         }
     }
@@ -400,7 +495,7 @@ impl JobRuntime {
         chat_id: &str,
         job_id: &str,
     ) -> Result<Option<JobSnapshot>, String> {
-        Ok(self.get(chat_id, job_id))
+        Ok(self.snapshot(chat_id, job_id, true))
     }
 
     pub async fn ack_delivered(
@@ -422,8 +517,22 @@ impl JobRuntime {
         record.consumed = true;
         self.enforce_retention(&mut state);
         #[cfg(test)]
-        self.changed.notify_waiters();
+        {
+            self.delivery_ack_count.fetch_add(1, Ordering::Relaxed);
+            self.changed.notify_waiters();
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delivery_ack_count(&self) -> usize {
+        self.delivery_ack_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completion_bridge_finished(&self) -> bool {
+        let bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        bridge.as_ref().is_some_and(|(_, task)| task.is_finished())
     }
 
     #[cfg(test)]
@@ -749,6 +858,7 @@ impl JobRuntime {
             state.records.insert(
                 job_id.clone(),
                 Record {
+                    mcp_dispatch: None,
                     receipt: receipt.clone(),
                     status: JobStatus::Running,
                     revision: 1,
@@ -779,12 +889,16 @@ impl JobRuntime {
             // failure inside the same owned terminal path as a polling panic.
             let future =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(cancel.clone(), job_cancellation.clone())));
-            let task = tokio::spawn(async move {
+            let proxy = receipt.binding.tool_name == "mcp_call";
+            let task = tokio::spawn(MCP_JOB_DISPATCH.scope(proxy.then(Default::default), async move {
                 use futures::FutureExt;
                 let completed = match future {
                     Ok(future) => std::panic::AssertUnwindSafe(future).catch_unwind().await,
                     Err(panic) => Err(panic),
                 };
+                let mcp_dispatch = MCP_JOB_DISPATCH.with(|slot| {
+                    slot.as_ref().map(|slot| slot.take())
+                });
                 drop(lease);
                 let Some(runtime) = runtime.upgrade() else {
                     return;
@@ -812,10 +926,14 @@ impl JobRuntime {
                 if let Some(record) = state.records.get_mut(&id) {
                     if !record.status.terminal() {
                         record.status = status;
+                        record.mcp_dispatch = mcp_dispatch;
                         record.result = Some(result);
                         record.result_bytes = result_bytes;
                         record.finished = finished;
-                        retained = result_bytes;
+                        if record.owner == Owner::Background {
+                            record.sanitize_on_detach();
+                        }
+                        retained = record.result_bytes;
                         record.revision += 1;
                         runtime.status_changed(record);
                         if record.owner == Owner::Background {
@@ -828,7 +946,7 @@ impl JobRuntime {
                 drop(state);
                 runtime.changed.notify_waiters();
                 let _ = tx.send(());
-            });
+            }));
             state.records.get_mut(&job_id).expect("inserted job").task = Some(task);
         }
         drop(transition);
@@ -857,6 +975,7 @@ impl JobRuntime {
         let record = state.records.get_mut(&job_id).ok_or("job ownership lost")?;
         record.claiming = false;
         // A timeout is not a detach until this ownership decision.
+        let mut budget_adjustment = (0, 0);
         let submission = if claim.cancel_if_interrupted(record) {
             Submission::Interrupted
         } else if let Some(result) = record.result.as_ref().filter(|_| completed_inline) {
@@ -866,6 +985,11 @@ impl JobRuntime {
         } else {
             if !internal_readiness {
                 record.owner = Owner::Background;
+                budget_adjustment = record.sanitize_on_detach();
+                #[cfg(test)]
+                if budget_adjustment != (0, 0) {
+                    self.claim_detach_swaps.fetch_add(1, Ordering::Relaxed);
+                }
             }
             if record.status.terminal() && record.owner == Owner::Background {
                 let _ = self.events.send(Self::event(record));
@@ -873,6 +997,8 @@ impl JobRuntime {
             self.status_changed(record);
             Submission::Accepted(receipt)
         };
+        state.retained_bytes = state.retained_bytes
+            .saturating_sub(budget_adjustment.0).saturating_add(budget_adjustment.1);
         self.enforce_retention(&mut state);
         Ok(submission)
     }
@@ -906,7 +1032,20 @@ impl JobRuntime {
             .is_some_and(|record| record.receipt.binding.chat_id == chat_id)
     }
 
+    pub(crate) fn mcp_dispatch(&self, chat_id: &str, job_id: &str, revision: u64) -> Option<McpJobDispatch> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let record = state.records.get(job_id)?;
+        if record.receipt.binding.chat_id != chat_id || record.revision != revision {
+            return None;
+        }
+        record.mcp_dispatch.clone()
+    }
+
     pub fn get(&self, chat_id: &str, job_id: &str) -> Option<JobSnapshot> {
+        self.snapshot(chat_id, job_id, false)
+    }
+
+    fn snapshot(&self, chat_id: &str, job_id: &str, for_inspection: bool) -> Option<JobSnapshot> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let record = state.records.get(job_id)?;
         if record.receipt.binding.chat_id != chat_id {
@@ -916,7 +1055,16 @@ impl JobRuntime {
             receipt: record.receipt.clone(),
             status: record.status,
             revision: record.revision,
-            result: record.result.clone(),
+            result: if for_inspection && record.owner != Owner::Background
+                && matches!(record.mcp_dispatch, Some(McpJobDispatch::NotDispatched))
+                && record.status != JobStatus::Succeeded
+            {
+                record.result.as_ref().map(|_| {
+                    undispatched_mcp_notice(record.receipt.binding.tool_call_id.clone())
+                })
+            } else {
+                record.result.clone()
+            },
             result_unavailable_reason: record.unavailable.clone(),
             result_released: record.released,
         })
@@ -1114,6 +1262,135 @@ mod tests {
             messages: vec![ChatMessage::new("tool".into(), "plain, not JSON".into())],
             context_files: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn inline_undispatched_mcp_keeps_original_diagnostic_and_corrections() {
+        let runtime = JobRuntime::new(4, 65536);
+        let binding = JobBinding { tool_name: "mcp_call".into(), ..binding() };
+        let submission = runtime.submit(binding, Duration::from_secs(60), |_| async {
+            (JobStatus::Failed, JobResult { had_corrections: true, ..result() })
+        }).await.unwrap();
+        let Submission::Inline(result) = submission else { panic!("expected inline failure") };
+        assert!(result.had_corrections);
+        assert_eq!(result.messages[0].content.content_text_only(), "plain, not JSON");
+        assert!(runtime.background_terminal_refs().is_empty());
+        runtime.shutdown().await;
+    }
+
+    fn raw_proxy_failure() -> JobResult {
+        JobResult {
+            had_corrections: false,
+            messages: vec![ChatMessage::new(
+                "tool".into(),
+                "raw proxy diagnostic".into(),
+            )],
+            context_files: vec![],
+        }
+    }
+
+    fn assert_detached_with_notice_only(runtime: &JobRuntime, job_id: &str) {
+        let notice = undispatched_mcp_notice("call".into());
+        let state = runtime.state.lock().unwrap();
+        let record = &state.records[job_id];
+        assert!(record.owner == Owner::Background);
+        let result = record.result.as_ref().unwrap();
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(
+            result.messages[0].content.content_text_only(),
+            notice.messages[0].content.content_text_only(),
+        );
+        assert_eq!(record.result_bytes, serialized_size(&notice));
+        assert_eq!(state.retained_bytes, serialized_size(&notice));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_before_a_timed_out_claim_detaches_only_the_notice() {
+        let runtime = JobRuntime::new(4, 65536);
+        let binding = JobBinding {
+            tool_name: "mcp_call".into(),
+            ..binding()
+        };
+        let (release, released) = oneshot::channel::<()>();
+        let mut submit =
+            Box::pin(
+                runtime.submit(binding, Duration::from_secs(1), |_| async move {
+                    released.await.unwrap();
+                    (JobStatus::Failed, raw_proxy_failure())
+                }),
+            );
+        assert!(futures::poll!(&mut submit).is_pending());
+        assert_eq!(
+            runtime.jobs_for_chat("chat"),
+            1,
+            "the claim must be waiting inline"
+        );
+        // Hold the ownership decision so completion queues before the timed-out claim.
+        let decision = runtime.transition.lock().await;
+        release.send(()).unwrap();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut submit).is_pending());
+        drop(decision);
+        let Submission::Accepted(receipt) = submit.await.unwrap() else {
+            panic!("a timed-out claim must detach");
+        };
+        // The claim's own decision swapped the payload, so completion came first.
+        assert_eq!(runtime.claim_detach_swaps.load(Ordering::Relaxed), 1);
+        assert_detached_with_notice_only(&runtime, &receipt.job_id);
+        assert!(runtime
+            .background_terminal_ref("chat", &receipt.job_id)
+            .is_some());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completion_before_a_dropped_claim_detaches_only_the_notice() {
+        let runtime = JobRuntime::new(4, 65536);
+        let binding = JobBinding {
+            tool_name: "mcp_call".into(),
+            ..binding()
+        };
+        let (release, released) = oneshot::channel::<()>();
+        let mut submit =
+            Box::pin(
+                runtime.submit(binding, Duration::from_secs(60), |_| async move {
+                    released.await.unwrap();
+                    (JobStatus::Failed, raw_proxy_failure())
+                }),
+            );
+        assert!(futures::poll!(&mut submit).is_pending());
+        assert_eq!(
+            runtime.jobs_for_chat("chat"),
+            1,
+            "the claim must be waiting inline"
+        );
+        release.send(()).unwrap();
+        let job_id = loop {
+            let terminal = runtime
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .values()
+                .find(|record| record.status.terminal())
+                .map(|record| record.receipt.job_id.clone());
+            if let Some(job_id) = terminal {
+                break job_id;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            runtime.background_terminal_refs().is_empty(),
+            "the claim still owns it"
+        );
+        drop(submit);
+        assert_eq!(runtime.claim_detach_swaps.load(Ordering::Relaxed), 1);
+        assert_detached_with_notice_only(&runtime, &job_id);
+        assert_eq!(runtime.background_terminal_refs().len(), 1);
+        runtime.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

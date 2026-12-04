@@ -476,6 +476,7 @@ ignored = ["aws-lc-sys", "tokio-util", "proptest", "astral-tokio-tar"]
 [dev-dependencies]
 refact-agents-core = { path = "crates/refact-agents-core", features = ["test-support"] }
 refact-exec = { path = "crates/refact-exec", features = ["test-support"] }
+refact-worktrees = { path = "crates/refact-worktrees", features = ["test-support"] }
 # Same pinned rev as the main dependency; integration tests drive the MCP
 # client stack directly (tests/mcp_stdio_e2e.rs).
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "e81f92432dd8411ee5f021707e998c4a08e68b12", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }

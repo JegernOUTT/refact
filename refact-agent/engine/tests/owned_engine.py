@@ -171,6 +171,16 @@ class HTTP:
             assert response.status < 300, f"{method} {path}: HTTP {response.status}: {data}"
             return data
 
+    async def job_result(self, path, timeout=RECEIPT_TIMEOUT_SECONDS):
+        async with asyncio.timeout(timeout):
+            while True:
+                async with self.session.get(self.base + path) as response:
+                    data = await response.json()
+                    assert response.status < 300, f"GET {path}: HTTP {response.status}: {data}"
+                    if response.status != 202:
+                        return data
+                await asyncio.sleep(0.1)
+
     async def ready(self):
         return await worker_ready(self.session, self.base.removesuffix("/v1"))
 
@@ -329,6 +339,16 @@ async def terminal_job_status(feed):
             return record["payload"]
 
 
+async def poll_job_result(client, url, timeout=RECEIPT_TIMEOUT_SECONDS):
+    async with asyncio.timeout(timeout):
+        while True:
+            response = await client.get(url)
+            response.raise_for_status()
+            if response.status_code != 202:
+                return response.json()
+            await asyncio.sleep(0.1)
+
+
 async def native_messages(client, base_url, chat_id, data):
     messages = data["messages"]
     resolved = []
@@ -341,9 +361,9 @@ async def native_messages(client, base_url, chat_id, data):
             await feed.subscribe(("jobs.status", chat_id, job["job_id"]))
             state = await terminal_job_status(feed)
         assert state["status"] == "succeeded", state
-        response = await client.get(f"{base_url}/v1/chats/{chat_id}/tool-jobs/{job['job_id']}/result")
-        response.raise_for_status()
-        result = response.json()
+        result = await poll_job_result(
+            client, f"{base_url}/v1/chats/{chat_id}/tool-jobs/{job['job_id']}/result"
+        )
         native = result["result"]["messages"]
         expected_call = message.get("tool_call_id") or job.get("tool_call_id")
         assert expected_call, f"receipt lacks tool call identity: {message}"

@@ -65,8 +65,15 @@ class Client:
                         break
             assert state['status'] == 'succeeded', state
             path = f"/v1/chats/{self.chat}/tool-jobs/{job['job_id']}/result"
-            with self.http.open(self.engine + path, timeout=20) as response:
-                result = json.loads(response.read(24 * 1024 * 1024))
+            deadline = time.monotonic() + 20
+            while (remaining := deadline - time.monotonic()) > 0:
+                with self.http.open(self.engine + path, timeout=remaining) as response:
+                    result = json.loads(response.read(24 * 1024 * 1024))
+                    if response.status != 202:
+                        break
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            else:
+                raise TimeoutError(f"Job result stayed pending: {path}")
             resolved.extend(result['result']['messages'])
         elapsed = (time.perf_counter_ns() - start) / 1e9
         messages = [m for m in resolved if m.get('tool_call_id') == call and m['role'] == 'tool']

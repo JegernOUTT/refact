@@ -286,28 +286,42 @@ pub struct ToolCatalogGenerations {
     pub mcp: AtomicU64,
     pub privacy: AtomicU64,
     pub capabilities: AtomicU64,
+    result_authority_changes: tokio::sync::watch::Sender<()>,
 }
 
 impl ToolCatalogGenerations {
+    pub(crate) fn notify_result_authority_changed(&self) {
+        self.result_authority_changes.send_replace(());
+    }
+
+    pub(crate) fn subscribe_result_authority(&self) -> tokio::sync::watch::Receiver<()> {
+        self.result_authority_changes.subscribe()
+    }
+
     pub fn advance_customization(&self) {
         self.customization.fetch_add(1, Ordering::SeqCst);
+        self.notify_result_authority_changed();
     }
 
     pub fn advance_integrations(&self) {
         self.integrations.fetch_add(1, Ordering::SeqCst);
+        self.notify_result_authority_changed();
     }
 
     pub fn advance_mcp(&self) {
         self.mcp.fetch_add(1, Ordering::SeqCst);
+        self.notify_result_authority_changed();
     }
 
     pub fn advance_privacy(&self) {
         self.privacy.fetch_add(1, Ordering::SeqCst);
+        self.notify_result_authority_changed();
         crate::event_bus::state_topics::privacy_changed();
     }
 
     pub fn advance_capabilities(&self) {
         self.capabilities.fetch_add(1, Ordering::SeqCst);
+        self.notify_result_authority_changed();
     }
 }
 
@@ -737,14 +751,21 @@ impl GlobalContext {
         self.tool_catalog_generations.advance_capabilities();
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_chat_caps_publication(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.chat_caps_publication.write()
+    }
+
+    pub(crate) fn chat_caps_publication_busy(&self) -> bool {
+        self.chat_caps_publication.try_read().is_none()
+    }
+
     pub(crate) fn try_pin_chat_caps(
         &self,
-        expected: &Arc<CodeAssistantCaps>,
+        matches: impl FnOnce(&PublishedChatCaps) -> bool,
     ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
         let publication = self.chat_caps_publication.try_read()?;
-        self.published_chat_caps.load().as_ref()
-            .is_some_and(|current| Arc::ptr_eq(&current.caps, expected))
-            .then_some(publication)
+        self.published_chat_caps.load().as_deref().is_some_and(matches).then_some(publication)
     }
 }
 
@@ -1611,6 +1632,22 @@ pub mod tests {
             raw_project_root: current.raw_project_root.clone(),
             global_defaults: current.global_defaults.clone(),
             project_defaults: current.project_defaults.clone(),
+            other_project_defaults: Default::default(),
+            project_caps: Default::default(),
+            provider_revisions: current.provider_revisions.clone(),
+            custom_pricing: current.custom_pricing.clone(),
+        });
+    }
+
+    /// Republishes current caps with defaults that belong to no project root.
+    #[cfg(test)]
+    pub(crate) fn republish_without_project_defaults(gcx: &GlobalContext) {
+        let current = gcx.published_chat_caps.load_full().unwrap();
+        gcx.publish_chat_caps(PublishedChatCaps {
+            caps: current.caps.clone(),
+            raw_project_root: current.raw_project_root.clone(),
+            global_defaults: current.global_defaults.clone(),
+            project_defaults: Arc::new(crate::caps::ProjectDefaults::default()),
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
             provider_revisions: current.provider_revisions.clone(),

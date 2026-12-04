@@ -265,8 +265,14 @@ async fn session_emitter_flushes_on_upstream_abort_only_while_the_draft_is_curre
     }
 }
 
-async fn provider_fixture(address: SocketAddr) -> (AppState, BaseModelRecord, ChatSession) {
+async fn provider_fixture(
+    address: SocketAddr,
+    workspace: Option<&std::path::Path>,
+) -> (AppState, BaseModelRecord, ChatSession) {
     let gcx = crate::global_context::tests::make_test_gcx().await;
+    if let Some(root) = workspace {
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.into()];
+    }
     let app = AppState::from_gcx(gcx.clone()).await;
     *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
     let base = BaseModelRecord {
@@ -284,7 +290,8 @@ async fn provider_fixture(address: SocketAddr) -> (AppState, BaseModelRecord, Ch
         base.id.clone(),
         Arc::new(crate::caps::ChatModelRecord {
             base: base.clone(),
-            supports_tools: false,
+            supports_tools: workspace.is_some(),
+            supports_agent: workspace.is_some(),
             supports_temperature: false,
             ..Default::default()
         }),
@@ -302,6 +309,7 @@ async fn provider_fixture(address: SocketAddr) -> (AppState, BaseModelRecord, Ch
         .await;
     }
     let mut session = ChatSession::new(Uuid::new_v4().to_string());
+    session.work_project_root = workspace.map(Into::into);
     session.thread.model = base.id.clone();
     session.thread.mode = "ask".into();
     session.thread.title = "Generation fixture".into();
@@ -364,7 +372,7 @@ async fn serve_truncated_burst(listener: TcpListener) {
 #[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn saturated_session_collector_keeps_an_in_order_prefix_after_transport_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (app, base, mut session) = provider_fixture(listener.local_addr().unwrap()).await;
+    let (app, base, mut session) = provider_fixture(listener.local_addr().unwrap(), None).await;
     let provider = AbortOnDropHandle::new(tokio::spawn(serve_truncated_burst(listener)));
     let (draft_id, abort_flag) = session.start_stream().unwrap();
     let mut events = session.subscribe();
@@ -432,7 +440,7 @@ async fn run_generation_with_replies(
     broadcast::Receiver<Arc<String>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (app, _, session) = provider_fixture(listener.local_addr().unwrap()).await;
+    let (app, _, session) = provider_fixture(listener.local_addr().unwrap(), None).await;
     let chat_id = session.chat_id.clone();
     let events = session.subscribe();
     let session = Arc::new(AMutex::new(session));
@@ -462,6 +470,174 @@ async fn run_generation_with_replies(
         .unwrap();
     let requests = std::mem::take(&mut *requests.lock().await);
     (requests, session, events)
+}
+
+fn streamed_job_call(id: &str, name: &str) -> String {
+    let choice = json!({"index":0,"delta":{"tool_calls":[{
+        "index":0,"type":"function","id":id,"function":{"name":name,"arguments":"{}"}
+    }]},"finish_reason":"tool_calls"});
+    format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[choice]}))
+}
+
+async fn streamed_job_binding_and_landing(subsequent: bool) {
+    const CALL_ID: &str = "call_reused";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (base, _, mut live) =
+        provider_fixture(listener.local_addr().unwrap(), Some(workspace.path())).await;
+    live.thread.mode = "agent".into();
+    let chat_id = live.chat_id.clone();
+    let session = Arc::new(AMutex::new(live));
+    let (app, barrier) = crate::chat::tools::tests::streamed_job_fixture_app(base);
+    let runtime = &app.runtime.tool_jobs;
+    runtime.set_test_inline_budget(Some(TIMEOUT));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(chat_id.clone(), session.clone());
+
+    let mut replies = Vec::new();
+    if subsequent {
+        replies.push((streamed_job_call("call_previous", "alpha"), false));
+    }
+    replies.extend([
+        (streamed_job_call(CALL_ID, "parallel_barrier"), true),
+        (ANSWER.into(), false),
+    ]);
+    if !subsequent {
+        replies.extend([
+            (streamed_job_call(CALL_ID, "alpha"), false),
+            (ANSWER.into(), false),
+        ]);
+    }
+    let provider_runtime = runtime.clone();
+    let provider = AbortOnDropHandle::new(tokio::spawn(async move {
+        for (body, detach) in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // Select deferral before the matching streamed call can dispatch. The
+            // barrier still keeps the actual tool blocked until the test releases it.
+            provider_runtime.set_test_inline_budget((!detach).then_some(TIMEOUT));
+            let response = format!("HTTP/1.1 200 Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    }));
+    tokio::time::timeout(TIMEOUT, start_generation(app.clone(), session.clone()))
+        .await
+        .unwrap();
+    let (turn_index, turn_id, job_id) = {
+        let live = session.lock().await;
+        let (index, turn) = live
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, message)| {
+                message.role == "assistant"
+                    && message.tool_calls.as_ref().is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.id == CALL_ID && call.function.name == "parallel_barrier"
+                        })
+                    })
+            })
+            .expect("stream persisted the assistant call");
+        let receipt = &live.messages[index + 1];
+        assert_eq!(receipt.role, "tool");
+        assert_eq!(receipt.tool_call_id, CALL_ID);
+        assert_eq!(receipt.extra["tool_job"]["status"], "accepted");
+        (
+            index,
+            turn.message_id.clone(),
+            receipt.extra["tool_job"]["job_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    assert!(!turn_id.is_empty());
+    let binding = runtime.get(&chat_id, &job_id).unwrap().receipt.binding;
+    if subsequent {
+        assert_eq!(
+            binding.turn_id, turn_id,
+            "producer must bind the persisted streamed assistant, not the prior request or call ID"
+        );
+    }
+    if !subsequent {
+        // Retry from the assistant boundary, then complete an actual replacement
+        // stream whose provider reuses the old call ID with a new assistant UUID.
+        {
+            let mut live = session.lock().await;
+            live.truncate_messages(turn_index);
+        }
+        tokio::time::timeout(TIMEOUT, start_generation(app.clone(), session.clone()))
+            .await
+            .unwrap();
+        let live = session.lock().await;
+        let replacement = &live.messages[turn_index];
+        assert_ne!(replacement.message_id, turn_id);
+        assert_eq!(replacement.tool_calls.as_ref().unwrap()[0].id, CALL_ID);
+        let answer = &live.messages[turn_index + 1];
+        assert_eq!(answer.tool_call_id, CALL_ID);
+        assert_eq!(answer.content.content_text_only(), "deterministic result");
+    }
+    provider.await.unwrap();
+    // Observe bridge settlement without waking another unscripted generation.
+    session
+        .lock()
+        .await
+        .queue_processor_running
+        .store(true, Ordering::SeqCst);
+    tokio::time::timeout(TIMEOUT, barrier.wait()).await.unwrap();
+    let terminal = tokio::time::timeout(TIMEOUT, runtime.wait_terminal(&chat_id, &job_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.status, crate::tool_jobs::JobStatus::Succeeded);
+    runtime
+        .wait_background_ack_for_test(&chat_id, &job_id)
+        .await;
+    let live = session.lock().await;
+    let landed: Vec<_> = live
+        .messages
+        .iter()
+        .filter(|message| {
+            message
+                .extra
+                .get("tool_job_result")
+                .and_then(|meta| meta["job_id"].as_str())
+                == Some(job_id.as_str())
+        })
+        .collect();
+    if subsequent {
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].content.content_text_only(), "released");
+    } else {
+        assert!(landed.is_empty(), "the old result must not land in the replacement; producer bound {:?}, expected {turn_id:?}", binding.turn_id);
+        assert_eq!(
+            live.delivery_status(&format!("tool_job:{job_id}:{}", terminal.revision)),
+            super::super::types::DeliveryStatus::Superseded
+        );
+        assert_eq!(
+            binding.turn_id, turn_id,
+            "first streamed tool must use its persisted assistant ID"
+        );
+    }
+    assert!(live.pending_deliveries.is_empty());
+    drop(live);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn streamed_deferred_first_turn_binding_rejects_reused_call_in_replacement() {
+    streamed_job_binding_and_landing(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn streamed_deferred_subsequent_turn_binds_and_lands_its_result() {
+    streamed_job_binding_and_landing(true).await;
 }
 
 #[tokio::test]

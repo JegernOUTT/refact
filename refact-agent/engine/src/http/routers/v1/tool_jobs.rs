@@ -33,22 +33,27 @@ async fn result(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     authorize(&app, &headers, &chat_id, &job_id).await?;
-    let snapshot = crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, &job_id)
+    let observed = crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, &job_id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    if !snapshot.status.is_terminal() || snapshot.result.is_none() {
+    let pending = observed.pending;
+    let snapshot = observed.snapshot;
+    if !pending && snapshot.result.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
     authorize(&app, &headers, &chat_id, &job_id).await?;
-    let mut response = Json(snapshot).into_response();
+    let status = if pending { StatusCode::ACCEPTED } else { StatusCode::OK };
+    let mut response = (status, Json(snapshot)).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
     );
-    response.headers_mut().insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=tool-job-result.json"),
-    );
+    if !pending {
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=tool-job-result.json"),
+        );
+    }
     Ok(response)
 }
 
