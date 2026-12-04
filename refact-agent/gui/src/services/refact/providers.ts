@@ -218,7 +218,6 @@ export type AvailableModel = {
 export type AvailableModelsResponse = {
   models: AvailableModel[];
   source: "model_caps" | "api" | "local" | "manual";
-  revision?: number | null;
   error?: string | null;
 };
 
@@ -1246,7 +1245,7 @@ export const providersApi = createApi({
     // Get all available models for a provider (discovered + custom)
     getAvailableModels: builder.query<
       AvailableModelsResponse,
-      { providerName: string }
+      { providerName: string; revision?: number }
     >({
       providesTags: (_result, _error, { providerName }) => [
         { type: "AVAILABLE_MODELS", id: providerName },
@@ -1260,9 +1259,6 @@ export const providersApi = createApi({
         const getState = api.getState as () => RootState;
         const state = getState();
         const connection = providerUsageConnection(getState, state.config);
-        const revision = selectProviderCatalog(state)?.providers.find(
-          ({ name }) => name === args.providerName,
-        )?.revision;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}/available-models`,
@@ -1294,7 +1290,7 @@ export const providersApi = createApi({
           };
         }
 
-        return { data: { ...result.data, revision } };
+        return { data: result.data };
       },
     }),
 

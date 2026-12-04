@@ -495,7 +495,7 @@ pub async fn apply(
     providers.add(configured(&path.name, updated)?);
     drop(providers);
     refact_providers::credential::invalidate(&path.name);
-    super::http::invalidate_caps(app.gcx.clone()).await;
+    super::http::invalidate_provider_caps(&app.gcx);
     Ok(Json(json!({"success":true,"model_ids":request.model_ids})))
 }
 

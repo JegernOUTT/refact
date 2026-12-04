@@ -817,6 +817,7 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapsConfigProbe {
     pub(crate) generation: u64,
+    full_discovery_generation: u64,
     provider_revision: u64,
     project_root: Option<PathBuf>,
 }
@@ -827,8 +828,10 @@ async fn caps_config_probe(gcx: &Arc<GlobalContext>) -> CapsConfigProbe {
         .into_iter()
         .next();
     let providers = gcx.providers.read().await;
+    let (generation, full_discovery_generation) = gcx.client_state_refresh.caps_generations();
     CapsConfigProbe {
-        generation: gcx.client_state_refresh.caps_generation(),
+        generation,
+        full_discovery_generation,
         provider_revision: providers.caps_revision(),
         project_root,
     }
@@ -1014,8 +1017,10 @@ pub async fn try_load_caps_quickly_if_not_present(
     }
     let probe = gcx.providers.try_read().ok().and_then(|providers| {
         let roots = gcx.documents_state.workspace_folders.try_lock().ok()?;
+        let (generation, full_discovery_generation) = gcx.client_state_refresh.caps_generations();
         Some(CapsConfigProbe {
-            generation: gcx.client_state_refresh.caps_generation(),
+            generation,
+            full_discovery_generation,
             provider_revision: providers.caps_revision(),
             project_root: roots.first().cloned(),
         })
@@ -1064,7 +1069,7 @@ pub(crate) async fn refresh_caps_if_needed(
     let _reader = reader.lock().await;
     let now = caps_clock();
     let probe = caps_config_probe(gcx).await;
-    let previous = {
+    let (previous, reuse_revisions) = {
         let state = gcx.caps_state.read().await;
         if gcx.client_state_refresh.caps_generation() != probe.generation {
             return Err(stale_caps_load());
@@ -1083,9 +1088,21 @@ pub(crate) async fn refresh_caps_if_needed(
                 return Ok(caps.clone());
             }
         }
-        state.caps.clone()
+        let reuse_revisions = (state.last_error.is_empty()
+            && gcx
+                .caps_config_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|previous| {
+                    previous != &probe
+                        && previous.full_discovery_generation == probe.full_discovery_generation
+                        && previous.project_root == probe.project_root
+                }))
+        .then(|| state.provider_revisions.clone());
+        (state.caps.clone(), reuse_revisions)
     };
-    rebuild_caps(gcx, probe, now, previous).await
+    rebuild_caps(gcx, probe, now, previous, reuse_revisions.as_deref()).await
 }
 
 fn caps_clock() -> u64 {
@@ -1127,8 +1144,10 @@ pub(crate) fn caps_snapshot_is_current(
     let Ok(state) = gcx.caps_state.try_read() else {
         return false;
     };
+    let (_, full_discovery_generation) = gcx.client_state_refresh.caps_generations();
     let probe = CapsConfigProbe {
         generation,
+        full_discovery_generation,
         provider_revision: providers.caps_revision(),
         project_root: workspace.first().cloned(),
     };
@@ -1161,7 +1180,7 @@ pub(crate) fn refresh_restored_oauth_caps(gcx: Arc<GlobalContext>, provider_id: 
             }
             caps
         };
-        let _ = rebuild_caps(&gcx, probe, now, Some(previous)).await;
+        let _ = rebuild_caps(&gcx, probe, now, Some(previous), None).await;
     });
 }
 
@@ -1170,12 +1189,14 @@ async fn rebuild_caps(
     probe: CapsConfigProbe,
     now: u64,
     previous: Option<Arc<CodeAssistantCaps>>,
+    reuse_revisions: Option<&HashMap<String, u64>>,
 ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
     if probe.generation != gcx.client_state_refresh.caps_generation() {
         return Err(stale_caps_load());
     }
     let revisions = gcx.providers.read().await.instance_revisions().clone();
-    let result = crate::caps::load_caps(gcx.cmdline.clone(), gcx.clone()).await;
+    let reuse = previous.as_deref().zip(reuse_revisions);
+    let result = crate::caps::load_caps(gcx.clone(), reuse).await;
     publish_caps_rebuild(gcx, probe, now, previous, revisions, result).await
 }
 

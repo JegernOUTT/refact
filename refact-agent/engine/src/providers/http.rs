@@ -41,6 +41,11 @@ pub(crate) async fn invalidate_caps(gcx: Arc<GlobalContext>) {
     gcx.client_state_refresh.caps_changed();
     crate::event_bus::metadata::changed(&gcx);
 }
+
+pub(crate) fn invalidate_provider_caps(gcx: &GlobalContext) {
+    gcx.client_state_refresh.provider_caps_changed();
+    crate::event_bus::metadata::changed(gcx);
+}
 use crate::providers::config::ProviderDefaults;
 use refact_core::provider_types::{ProjectModelDefaults, project_model_defaults_path};
 use crate::providers::config_store;
@@ -1054,7 +1059,7 @@ pub(crate) async fn update_provider_settings(
         super::litellm_mcp::on_provider_saved(gcx.clone(), &identity.instance_id).await;
     }
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
     Ok(())
 }
 
@@ -1144,7 +1149,7 @@ pub async fn handle_v1_provider_delete(
         super::litellm_mcp::on_provider_deleted(gcx.clone(), &params.name).await;
     }
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
 
     json_response(StatusCode::OK, &json!({"success": true}))
 }
@@ -2021,7 +2026,7 @@ pub(crate) async fn set_provider_model_enabled(
 
     reload_provider_from_disk(gcx.clone(), provider_name, &config_dir).await?;
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
     Ok(())
 }
 
@@ -2064,7 +2069,7 @@ async fn update_model_selected_provider_state(
 
     reload_provider_from_disk(gcx.clone(), provider_name, &config_dir).await?;
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
 
     json_response(
         StatusCode::OK,
@@ -2159,7 +2164,7 @@ pub(crate) async fn add_provider_custom_model(
 
     reload_provider_from_disk(gcx.clone(), provider_name, &config_dir).await?;
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
     Ok(previous_config)
 }
 
@@ -2288,7 +2293,7 @@ pub(crate) async fn remove_provider_custom_model(
 
     reload_provider_from_disk(gcx.clone(), provider_name, &config_dir).await?;
 
-    invalidate_caps(gcx).await;
+    invalidate_provider_caps(&gcx);
     Ok(())
 }
 
@@ -5379,7 +5384,7 @@ async fn save_provider_oauth_tokens(
     }
 
     super::litellm_http::invalidate(gcx, provider_name);
-    invalidate_caps(gcx.clone()).await;
+    invalidate_provider_caps(gcx);
     Ok(())
 }
 

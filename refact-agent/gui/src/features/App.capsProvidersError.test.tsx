@@ -120,10 +120,13 @@ function selectCaps(store: AppStore) {
   return caps ? { status: "ready", data: caps } : undefined;
 }
 
-function mockCaps(initial: unknown = STUB_CAPS_RESPONSE) {
+function mockCaps(
+  initial: unknown = STUB_CAPS_RESPONSE,
+  provider = activeProvider,
+) {
   const bus = catalogEventBus({
     "catalog.caps": { schema_version: 1, sections: { caps: initial } },
-    "provider.catalog": { providers: [activeProvider] },
+    "provider.catalog": { providers: [provider] },
     "provider.readiness": { providers: [activeProvider] },
   });
   return {
@@ -193,15 +196,21 @@ describe("App-level caps/providers error surface", () => {
   it.each(["model toggle", "provider update"] as const)(
     "keeps the selected provider mounted during caps refresh after a %s",
     async (action) => {
-      const feed = mockCaps();
+      let provider = { ...activeProvider, revision: 1 };
+      const feed = mockCaps(STUB_CAPS_RESPONSE, provider);
       const legacyHits = vi.fn();
+      const discoveryHits = vi.fn();
       let modelEnabled = false;
+      const publishProviderChange = () => {
+        provider = { ...provider, revision: provider.revision + 1 };
+        feed.update("provider.catalog", { providers: [provider] }, "snapshot");
+      };
       server.use(
         http.get("*/v1/providers", () =>
           HttpResponse.json({ providers: [activeProvider] }),
         ),
         http.get("*/v1/providers/openai", () =>
-          HttpResponse.json({ ...activeProvider, settings: {}, runtime: null }),
+          HttpResponse.json({ ...provider, settings: {}, runtime: null }),
         ),
         http.get("*/v1/providers/openai/schema", () =>
           HttpResponse.json({ name: "openai", schema: "fields: {}" }),
@@ -209,21 +218,28 @@ describe("App-level caps/providers error surface", () => {
         http.get("*/v1/providers/openai/quota", () =>
           HttpResponse.json({ detail: "Unavailable" }, { status: 503 }),
         ),
-        http.get("*/v1/providers/openai/available-models", () =>
-          HttpResponse.json({
+        http.get("*/v1/providers/openai/available-models", () => {
+          discoveryHits(provider.revision);
+          return HttpResponse.json({
             source: "model_caps",
             models: [
-              { id: "navigation-model", enabled: modelEnabled, n_ctx: 8192 },
+              {
+                id: `navigation-model-${provider.revision}`,
+                enabled: modelEnabled,
+                n_ctx: 8192,
+              },
             ],
-          }),
-        ),
+          });
+        }),
         http.post("*/v1/providers/openai/models/toggle", () => {
           modelEnabled = true;
+          publishProviderChange();
           return HttpResponse.json({ success: true });
         }),
-        http.post("*/v1/providers/openai", () =>
-          HttpResponse.json({ success: true }),
-        ),
+        http.post("*/v1/providers/openai", () => {
+          publishProviderChange();
+          return HttpResponse.json({ success: true });
+        }),
         http.get("*/v1/caps", () => {
           legacyHits();
           return HttpResponse.json(STUB_CAPS_RESPONSE);
@@ -238,12 +254,8 @@ describe("App-level caps/providers error surface", () => {
       await user.click(
         await screen.findByRole("button", { name: /^OpenAI openai/ }),
       );
-      await user.click(
-        await screen.findByRole("button", {
-          name: "Discover available models",
-        }),
-      );
-      await screen.findByText("navigation-model");
+      await screen.findByText("navigation-model-1");
+      expect(discoveryHits.mock.calls).toEqual([[1]]);
       const heading = screen.getByRole("heading", {
         name: "OpenAI Configuration",
       });
@@ -263,6 +275,8 @@ describe("App-level caps/providers error surface", () => {
         });
       }
 
+      await screen.findByText("navigation-model-2");
+      expect(discoveryHits.mock.calls).toEqual([[1], [2]]);
       expect(selectCaps(store)).toMatchObject({
         status: "ready",
         data: { chat_default_model: STUB_CAPS_RESPONSE.chat_default_model },

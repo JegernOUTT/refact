@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ pub(crate) struct FreshChatModes {
 #[derive(Default)]
 pub(crate) struct MetadataRefresh {
     caps: RefreshSection,
+    full_discovery_generation: AtomicU64,
     legacy_caps: RefreshSection,
     requested_caps_age: Mutex<Option<u64>>,
     caps_revisions: tokio::sync::watch::Sender<()>,
@@ -164,9 +166,30 @@ impl MetadataRefresh {
     }
 
     pub(crate) fn caps_changed(&self) {
-        self.caps.update();
+        self.invalidate_caps(true);
+    }
+
+    pub(crate) fn provider_caps_changed(&self) {
+        self.invalidate_caps(false);
+    }
+
+    fn invalidate_caps(&self, full_discovery: bool) {
+        let mut generation = self.caps.generation.write();
+        *generation = generation.wrapping_add(1);
+        if full_discovery {
+            self.full_discovery_generation
+                .store(*generation, Ordering::Relaxed);
+        }
         self.legacy_caps.update();
         self.caps_revisions.send_replace(());
+    }
+
+    pub(crate) fn caps_generations(&self) -> (u64, u64) {
+        let generation = self.caps.generation.read();
+        (
+            *generation,
+            self.full_discovery_generation.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn modes_changed(&self) {
@@ -181,6 +204,7 @@ impl MetadataRefresh {
         let mut caps = self.caps.generation.write();
         *modes = modes.wrapping_add(1);
         *caps = caps.wrapping_add(1);
+        self.full_discovery_generation.store(*caps, Ordering::Relaxed);
         self.caps_revisions.send_replace(());
         gcx.client_state.reset_workspace_with(|| {
             use crate::event_bus::hub::Partition;

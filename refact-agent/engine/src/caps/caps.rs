@@ -516,15 +516,28 @@ fn discover_provider_models(
     })
 }
 
-pub async fn populate_chat_models_from_providers(
+type ReusableProviderCaps<'a> = (&'a CodeAssistantCaps, &'a HashMap<String, u64>);
+
+async fn populate_chat_models_from_providers(
     caps: &mut CodeAssistantCaps,
     gcx: Arc<GlobalContext>,
+    reuse: Option<ReusableProviderCaps<'_>>,
 ) {
-    let (http_client, providers_snapshot, auth_epochs) = {
+    let (providers, providers_snapshot, auth_epochs) = {
         let registry = gcx.providers.read().await;
+        let mut providers = Vec::new();
         let mut snapshot = Vec::new();
         let mut auth_epochs = HashMap::new();
         for (id, provider) in registry.iter() {
+            let unchanged = reuse.is_some_and(|(_, revisions)| {
+                registry
+                    .instance_caps_revision(id)
+                    .is_some_and(|revision| revisions.get(id) == Some(&revision))
+            });
+            providers.push((id.to_owned(), unchanged));
+            if unchanged {
+                continue;
+            }
             snapshot.push(provider.clone_box());
             if matches!(
                 provider.base_provider_name(),
@@ -535,22 +548,62 @@ pub async fn populate_chat_models_from_providers(
                 }
             }
         }
-        (gcx.http_client.clone(), snapshot, auth_epochs)
+        (providers, snapshot, auth_epochs)
     };
-    let mut discovered =
-        discover_provider_models(providers_snapshot, http_client, caps.model_caps.clone()).await;
-    for provider in &mut discovered {
-        if let Some(epoch) = auth_epochs.get(provider.provider.name()) {
-            provider.runtime.extra_headers.insert(
-                crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
-                epoch.to_string(),
-            );
+    let discovered = discover_provider_models(
+        providers_snapshot,
+        gcx.http_client.clone(),
+        caps.model_caps.clone(),
+    )
+    .await;
+    let mut discovered: HashMap<_, _> = discovered
+        .into_iter()
+        .map(|mut provider| {
+            if let Some(epoch) = auth_epochs.get(provider.provider.name()) {
+                provider.runtime.extra_headers.insert(
+                    crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+                    epoch.to_string(),
+                );
+            }
+            (provider.provider.name().to_owned(), provider)
+        })
+        .collect();
+
+    let mut previous_models: HashMap<&str, Vec<_>> = HashMap::new();
+    if let Some((previous, _)) = reuse {
+        for (id, record) in &previous.chat_models {
+            if let Some((provider, _)) = id.split_once('/') {
+                previous_models
+                    .entry(provider)
+                    .or_default()
+                    .push((id, record));
+            }
         }
     }
-    add_discovered_chat_models(caps, discovered);
+    for (id, unchanged) in providers {
+        if unchanged {
+            if let Some((previous, _)) = reuse {
+                if let Some(names) = previous.provider_base_names.get(&id) {
+                    caps.provider_base_names.insert(id.clone(), names.clone());
+                }
+            }
+            if let Some(models) = previous_models.remove(id.as_str()) {
+                caps.chat_models.extend(
+                    models
+                        .into_iter()
+                        .map(|(id, record)| (id.clone(), record.clone())),
+                );
+            }
+        } else if let Some(provider) = discovered.remove(&id) {
+            add_discovered_chat_models(caps, std::iter::once(provider));
+        }
+    }
 }
 
-fn add_discovered_chat_models(caps: &mut CodeAssistantCaps, discovered: Vec<DiscoveredProvider>) {
+fn add_discovered_chat_models(
+    caps: &mut CodeAssistantCaps,
+    discovered: impl IntoIterator<Item = DiscoveredProvider>,
+) {
     let model_caps = &*caps.model_caps;
 
     for DiscoveredProvider {
@@ -729,8 +782,8 @@ pub async fn project_model_defaults_state(
 
 #[allow(deprecated)]
 pub(crate) async fn load_caps(
-    _cmdline: crate::global_context::CommandLine,
     gcx: Arc<GlobalContext>,
+    reuse: Option<ReusableProviderCaps<'_>>,
 ) -> Result<(Arc<CodeAssistantCaps>, RootNeutralDefaults, ProjectDefaults), String> {
     let (config_dir, cmdline_api_key, experimental) = {
         (
@@ -760,14 +813,17 @@ pub(crate) async fn load_caps(
         }
     }
 
-    let force_models_dev_refresh = take_models_dev_startup_refresh_flag(gcx.clone()).await;
-    if force_models_dev_refresh {
-        info!("Refreshing models.dev catalog on engine startup");
-    }
-    let model_caps_map = get_model_caps(gcx.clone(), force_models_dev_refresh).await.map_err(|e| {
-        format!("Failed to load models.dev capabilities. Check the bundled snapshot or runtime cache: {e}")
-    })?;
-    caps.model_caps = Arc::new(model_caps_map);
+    caps.model_caps = if let Some((previous, _)) = reuse {
+        previous.model_caps.clone()
+    } else {
+        let force_models_dev_refresh = take_models_dev_startup_refresh_flag(gcx.clone()).await;
+        if force_models_dev_refresh {
+            info!("Refreshing models.dev catalog on engine startup");
+        }
+        Arc::new(get_model_caps(gcx.clone(), force_models_dev_refresh).await.map_err(|e| {
+            format!("Failed to load models.dev capabilities. Check the bundled snapshot or runtime cache: {e}")
+        })?)
+    };
 
     // Clear chat models from legacy CapsProviders that have a new ProviderTrait implementation.
     // The new system (populate_chat_models_from_providers) is the sole source of truth for
@@ -783,7 +839,7 @@ pub(crate) async fn load_caps(
     }
 
     add_models_to_caps(&mut caps, providers);
-    populate_chat_models_from_providers(&mut caps, gcx.clone()).await;
+    populate_chat_models_from_providers(&mut caps, gcx.clone(), reuse).await;
     apply_model_caps_to_all_chat_models(&mut caps);
     remove_legacy_refact_models_from_caps(&mut caps);
 
@@ -1410,6 +1466,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_settings_refresh_reuses_unrelated_caps() {
+        use crate::global_context::refresh_caps_if_needed;
+        use crate::providers::http::{invalidate_caps, update_provider_settings};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut other = discovery_provider("unrelated", &started, &counter, &counter);
+        other
+            .inner
+            .custom_models
+            .insert("first".into(), Default::default());
+        let release_other = other.release.clone();
+        gcx.providers.write().await.add(Box::new(other));
+
+        let save = |settings: &'static str| {
+            let gcx = gcx.clone();
+            async move {
+                update_provider_settings(gcx, "custom", serde_yaml::from_str(settings).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        save("enabled: true\nchat_endpoint: https://one.invalid/chat\nenabled_models: [test-model]\ncustom_models: {test-model: {n_ctx: 8192}}\n").await;
+
+        let full_refresh = async {
+            let refresh = refresh_caps_if_needed(&gcx, 0);
+            tokio::pin!(refresh);
+            tokio::select! {
+                result = &mut refresh => panic!("expected unrelated provider discovery: {result:?}"),
+                name = starts.recv() => assert_eq!(name.as_deref(), Some("unrelated")),
+            }
+            release_other.notify_one();
+            refresh.await.unwrap()
+        };
+        let initial = full_refresh.await;
+        assert!(initial.chat_models.contains_key("unrelated/first"));
+        assert!(initial.chat_models.contains_key("custom/test-model"));
+
+        for (settings, expected_endpoint) in [
+            (
+                "chat_endpoint: https://two.invalid/chat",
+                Some("https://two.invalid/chat"),
+            ),
+            ("enabled: false", None),
+            ("enabled: true", Some("https://two.invalid/chat")),
+        ] {
+            save(settings).await;
+            let refresh = refresh_caps_if_needed(&gcx, 0);
+            tokio::pin!(refresh);
+            let caps = tokio::select! {
+                biased;
+                name = starts.recv() => panic!("provider settings refresh probed {name:?}"),
+                result = &mut refresh => result.unwrap(),
+            };
+            assert!(starts.try_recv().is_err());
+            assert!(caps.chat_models.contains_key("unrelated/first"));
+            assert_eq!(
+                caps.chat_models
+                    .get("custom/test-model")
+                    .map(|model| model.base.endpoint.as_str()),
+                expected_endpoint,
+            );
+        }
+
+        invalidate_caps(gcx.clone()).await;
+        save("chat_endpoint: https://three.invalid/chat").await;
+        let refresh = refresh_caps_if_needed(&gcx, 0);
+        tokio::pin!(refresh);
+        tokio::select! {
+            result = &mut refresh => panic!("provider save hid an explicit full refresh: {result:?}"),
+            name = starts.recv() => assert_eq!(name.as_deref(), Some("unrelated")),
+        }
+        release_other.notify_one();
+        assert!(refresh
+            .await
+            .unwrap()
+            .chat_models
+            .contains_key("custom/test-model"));
+    }
+
+    #[tokio::test]
     async fn caps_refresh_keeps_live_readers_on_last_publication_until_discovery_finishes() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let (started, mut starts) = mpsc::unbounded_channel();
@@ -1490,7 +1628,7 @@ mod tests {
         let mut caps = discovery_caps();
         let defaults_before = serde_json::to_value(&caps.defaults).unwrap();
         {
-            let discovery = populate_chat_models_from_providers(&mut caps, gcx);
+            let discovery = populate_chat_models_from_providers(&mut caps, gcx, None);
             tokio::pin!(discovery);
             // Explicitly poll to pending: all four slots must be waiting on Notify, not a clock.
             assert!(futures::poll!(&mut discovery).is_pending());
@@ -1562,7 +1700,7 @@ mod tests {
         }
         let mut caps = discovery_caps();
         {
-            let discovery = populate_chat_models_from_providers(&mut caps, gcx);
+            let discovery = populate_chat_models_from_providers(&mut caps, gcx, None);
             tokio::pin!(discovery);
             assert!(futures::poll!(&mut discovery).is_pending());
             assert_eq!(starts.try_recv().unwrap(), "timed_out");

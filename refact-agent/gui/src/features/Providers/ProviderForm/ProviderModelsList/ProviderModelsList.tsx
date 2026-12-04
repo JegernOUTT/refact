@@ -30,20 +30,17 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const baseProvider = provider.base_provider;
   const isCustomProvider = baseProvider === "custom";
-  const [
-    loadModels,
-    {
-      currentData: modelsData,
-      isLoading,
-      isFetching,
-      isError,
-      isUninitialized,
-      error,
-    },
-  ] = providersApi.useLazyGetAvailableModelsQuery();
-  const modelsStale =
-    modelsData !== undefined && modelsData.revision !== provider.revision;
-  const load = () => void loadModels({ providerName: provider.name });
+  const {
+    currentData: modelsData,
+    isFetching,
+    isError,
+    error,
+    refetch,
+  } = providersApi.useGetAvailableModelsQuery(
+    { providerName: provider.name, revision: provider.revision ?? undefined },
+    { refetchOnMountOrArgChange: true },
+  );
+  const load = () => void refetch();
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingModel, setEditingModel] = useState<
@@ -100,25 +97,7 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
     return Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
   }, [baseProvider, filteredModels]);
 
-  if (isLoading || (modelsStale && isFetching)) return <Spinner spinning />;
-
-  if (isUninitialized || modelsStale) {
-    return (
-      <section className={styles.modelsSection}>
-        {modelsStale ? (
-          <div role="status">
-            Provider settings changed. Reload available models to see their
-            current configuration.
-          </div>
-        ) : null}
-        <Button size="sm" variant="soft" onClick={load}>
-          {modelsStale
-            ? "Reload available models"
-            : "Discover available models"}
-        </Button>
-      </section>
-    );
-  }
+  if (isFetching && !modelsData) return <Spinner spinning />;
 
   if (isError) {
     const err = error as
