@@ -395,6 +395,7 @@ async fn fresh_live_agents_are_reserved_before_source_size_budget_cap() {
         true,
         &Default::default(),
         std::slice::from_ref(&live),
+        true,
     )
     .await
     .unwrap();
@@ -567,7 +568,7 @@ async fn automatic_compression_does_not_send_files_to_a_denied_analyzer() {
 
 #[tokio::test]
 #[serial_test::serial(coordination_metrics, runtime_settings)]
-async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_estimate() {
+async fn automatic_compression_uses_only_the_latest_fresh_provider_usage() {
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
     use crate::llm::WireFormat;
 
@@ -584,6 +585,10 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
         ("restored", Some(30_000), 31_000, false, false, false),
         ("default cap", None, 55_000, true, false, true),
         ("below default cap", None, 46_000, true, false, false),
+        ("reply crosses cap", Some(30_000), 29_800, true, false, true),
+        ("exactly at cap", Some(30_000), 29_600, true, false, false),
+        ("only local estimate crosses cap", Some(2_000), 1_000, true, false, false),
+        ("no usage on latest reply", Some(2_000), 31_000, false, false, false),
     ] {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -646,16 +651,23 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
             });
             s.add_message(reply);
         }
+        if label == "no usage on latest reply" {
+            s.add_message(msg("no-usage", "assistant", "The provider sent no count."));
+        }
+        if confirmed || label == "no usage on latest reply" {
+            let last_reply = s.messages.last().unwrap().message_id.clone();
+            s.confirm_provider_usage(&last_reply);
+        }
         s.add_message(msg("current", "user", "Continue the current task."));
-        s.provider_usage_confirmed = confirmed;
         s.provider_usage_stale = stale;
         let thread = s.thread.clone();
+        let pending = s.messages.last().unwrap().clone();
         let session = Arc::new(Mutex::new(s));
 
         let (calls, server) =
             super::generation_retry_tests::serve_statuses(listener, vec![(200, None, answer)])
                 .await;
-        let outcome = apply_context_rebuild_with_reason(gcx, &session, &thread, false, None).await;
+        let outcome = maybe_auto_compact(gcx, &session, &thread).await;
         server.abort();
         let _ = server.await;
 
@@ -677,6 +689,15 @@ async fn automatic_compression_trusts_fresh_provider_usage_over_a_low_local_esti
                 .any(refact_core::active_context::is_reconstruction_report),
             compacts
         );
+        if compacts {
+            let active = active_context(&session.messages).unwrap();
+            let carried = active.messages.last().unwrap();
+            assert_eq!(carried.message_id, pending.message_id);
+            assert_eq!(
+                carried.content.content_text_only(),
+                pending.content.content_text_only()
+            );
+        }
     }
 }
 
@@ -764,6 +785,15 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
             &"An older answer. ".repeat(80),
         ));
     }
+    let last_reply = s.messages.last_mut().unwrap();
+    last_reply.usage = Some(crate::call_validation::ChatUsage {
+        prompt_tokens: primary_window,
+        completion_tokens: 1,
+        total_tokens: primary_window + 1,
+        ..Default::default()
+    });
+    let last_reply_id = last_reply.message_id.clone();
+    s.confirm_provider_usage(&last_reply_id);
     if prune || denied {
         let mut file = msg("source-file", "context_file", "");
         let name = if prune {
@@ -830,7 +860,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
         } => (vec![answer], 0),
     };
     let (calls, server) = super::generation_retry_tests::serve_statuses(listener, responses).await;
-    let applied = apply_context_rebuild_with_reason(gcx, &session, &thread, false, None).await;
+    let applied = maybe_auto_compact(gcx, &session, &thread).await;
     server.abort();
     let _ = server.await;
 

@@ -1284,7 +1284,7 @@ impl ChatSession {
             cache_guard_force_next: false,
             sent_history_confirmation: None,
             provider_usage_stale: false,
-            provider_usage_confirmed: false,
+            provider_context_tokens: None,
             task_agent_error: None,
             pending_browser_message: None,
             post_tool_side_effects: VecDeque::new(),
@@ -1477,7 +1477,7 @@ impl ChatSession {
             cache_guard_force_next: false,
             sent_history_confirmation: None,
             provider_usage_stale: false,
-            provider_usage_confirmed: false,
+            provider_context_tokens: None,
             task_agent_error: None,
             pending_browser_message: None,
             post_tool_side_effects: VecDeque::new(),
@@ -2423,18 +2423,18 @@ impl ChatSession {
         self.reset_cache_guard_snapshot();
     }
 
-    pub(crate) fn provider_usage_fresh(&self) -> bool {
-        self.provider_usage_confirmed && !self.provider_usage_stale
+    pub(crate) fn fresh_provider_context_tokens(&self) -> Option<usize> {
+        if self.provider_usage_stale {
+            return None;
+        }
+        self.provider_context_tokens
     }
 
     pub(crate) fn confirm_provider_usage(&mut self, message_id: &str) {
-        let reported = self.messages.last().is_some_and(|message| {
-            message.role == "assistant"
-                && message.message_id == message_id
-                && super::context_rebuild::reported_prompt_tokens(message).is_some()
-        });
-        self.provider_usage_confirmed = reported;
-        if reported {
+        self.provider_context_tokens = self.messages.last()
+            .filter(|message| message.message_id == message_id)
+            .and_then(super::context_rebuild::reported_context_tokens);
+        if self.provider_context_tokens.is_some() {
             self.provider_usage_stale = false;
         }
     }
@@ -3415,6 +3415,9 @@ impl ChatSession {
             && tool_result_counts_as_goal_evidence(&message, &self.messages)
         {
             self.goal_turn_evidence = true;
+        }
+        if message.role == "assistant" {
+            self.provider_context_tokens = None;
         }
         let index = self.messages.len();
         self.persistence_history.insert(index, &message);
@@ -5164,6 +5167,7 @@ impl ChatSession {
             ..Default::default()
         });
         self.draft_usage = None;
+        self.provider_context_tokens = None;
         self.stream_started_at = perf_diagnostics::is_enabled().then(Instant::now);
         self.set_runtime_state(SessionState::Generating, None);
         self.emit(ChatEvent::StreamStarted {
@@ -6068,7 +6072,7 @@ mod tests {
             None,
         );
         assert!(!restored.provider_usage_stale);
-        assert!(!restored.provider_usage_fresh());
+        assert_eq!(restored.fresh_provider_context_tokens(), None);
 
         let mut session = ChatSession::new("live".into());
         session.provider_usage_stale = true;
@@ -6078,7 +6082,7 @@ mod tests {
             let id = message.message_id.clone();
             session.messages.push(message);
             session.confirm_provider_usage(&id);
-            session.provider_usage_fresh()
+            session.fresh_provider_context_tokens().is_some()
         };
         assert!(!generate(None));
         assert!(!generate(Some(crate::call_validation::ChatUsage::default())));
@@ -6088,17 +6092,47 @@ mod tests {
 
         session.messages.push(ChatMessage::new("user".into(), "no reply".into()));
         session.confirm_provider_usage("empty-reply");
-        assert!(!session.provider_usage_fresh());
+        assert!(!session.fresh_provider_context_tokens().is_some());
         let older = session.messages.len() - 2;
         let older_id = session.messages[older].message_id.clone();
         session.messages.truncate(older + 1);
         session.provider_usage_stale = true;
         session.confirm_provider_usage("empty-reply");
-        assert!(!session.provider_usage_fresh());
+        assert!(!session.fresh_provider_context_tokens().is_some());
         session.confirm_provider_usage(&older_id);
-        assert!(session.provider_usage_fresh());
+        assert!(session.fresh_provider_context_tokens().is_some());
         session.provider_usage_stale = true;
-        assert!(!session.provider_usage_fresh());
+        assert!(!session.fresh_provider_context_tokens().is_some());
+    }
+
+    #[test]
+    fn unconfirmed_replies_do_not_reuse_an_older_provider_count() {
+        let mut session = ChatSession::new("unconfirmed-provider-usage".into());
+        let mut reply = ChatMessage::new("assistant".into(), "provider reply".into());
+        reply.usage = Some(crate::call_validation::ChatUsage {
+            prompt_tokens: 100,
+            completion_tokens: 25,
+            cache_read_tokens: Some(50),
+            cache_creation_tokens: Some(10),
+            ..Default::default()
+        });
+        let record_reply = |session: &mut ChatSession| {
+            session.add_message(reply.clone());
+            let id = session.messages.last().unwrap().message_id.clone();
+            session.confirm_provider_usage(&id);
+            assert_eq!(session.fresh_provider_context_tokens(), Some(185));
+        };
+
+        record_reply(&mut session);
+        session.add_message(ChatMessage::new("user".into(), "next question".into()));
+        assert_eq!(session.fresh_provider_context_tokens(), Some(185));
+        session.add_message(ChatMessage::new("assistant".into(), "local reply".into()));
+        assert_eq!(session.fresh_provider_context_tokens(), None);
+
+        record_reply(&mut session);
+        session.start_stream().unwrap();
+        session.finish_stream_with_error("request failed before a reply".into());
+        assert_eq!(session.fresh_provider_context_tokens(), None);
     }
 
     #[tokio::test]

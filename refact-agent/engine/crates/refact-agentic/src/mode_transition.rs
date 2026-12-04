@@ -505,6 +505,7 @@ pub async fn assemble_reconstruction(
         preserve_goal_messages,
         preloaded_files,
         &[],
+        true,
     )
     .await
 }
@@ -531,6 +532,7 @@ pub async fn assemble_reconstruction_with_mandatory(
     preserve_goal_messages: bool,
     preloaded_files: &std::collections::HashMap<String, String>,
     mandatory: &[ChatMessage],
+    enforce_symbol_budget: bool,
 ) -> Result<Vec<ChatMessage>, String> {
     let mut controls = if let Some(base) = current_base_plan_message(messages) {
         let mut controls = vec![base.clone()];
@@ -565,7 +567,7 @@ pub async fn assemble_reconstruction_with_mandatory(
         })
         .sum::<usize>();
     let mandatory_symbols = controls.iter().map(message_symbols).sum::<usize>() + live_agents;
-    if mandatory_symbols >= budget.total_symbols {
+    if enforce_symbol_budget && mandatory_symbols >= budget.total_symbols {
         if live_agents > 0 {
             return Err(format!("Mandatory live-agent and plan/goal context ({mandatory_symbols} symbols, of which live agents {live_agents}) does not fit reconstruction budget ({}); refusing to truncate agent IDs or tasks", budget.total_symbols));
         }
@@ -578,10 +580,10 @@ pub async fn assemble_reconstruction_with_mandatory(
         decisions.handoff_message
     );
     let continuation_symbols = text_symbols(&continuation);
-    if mandatory_symbols + continuation_symbols > budget.total_symbols {
+    if enforce_symbol_budget && mandatory_symbols.saturating_add(continuation_symbols) > budget.total_symbols {
         return Err("Mandatory controls and continuation exceed reconstruction budget".into());
     }
-    let available = budget.total_symbols - mandatory_symbols - continuation_symbols;
+    let available = budget.total_symbols.saturating_sub(mandatory_symbols).saturating_sub(continuation_symbols);
     let narrative_budget = TransitionContextBudget {
         total_symbols: available,
         files_symbols: budget.files_symbols.min(available / 2),
@@ -607,7 +609,7 @@ pub async fn assemble_reconstruction_with_mandatory(
     result.extend(controls);
     result.extend(artifacts);
     let size = result.iter().map(message_symbols).sum::<usize>();
-    if size > budget.total_symbols {
+    if enforce_symbol_budget && size > budget.total_symbols {
         return Err("Reconstruction exceeded its output budget".into());
     }
     if !result
@@ -2087,6 +2089,7 @@ mod tests {
             true,
             &Default::default(),
             std::slice::from_ref(&snapshot),
+            true,
         )
         .await
         .unwrap();
@@ -2109,11 +2112,52 @@ mod tests {
             true,
             &Default::default(),
             std::slice::from_ref(&snapshot),
+            true,
         )
         .await
         .unwrap_err();
         assert!(error.contains("live-agent"), "{error}");
     }
+    #[tokio::test]
+    async fn token_validated_rebuild_keeps_continuation_and_live_agents_over_symbol_target() {
+        let snapshot = live_agents_event("finish the review");
+        let old = ChatMessage::new("user".into(), "optional old conversation".repeat(40));
+        let summary = "Continue the current task. ".repeat(40);
+        let decisions = ParsedDecisions {
+            summary: summary.clone(),
+            messages_to_preserve: vec!["MSG_ID:0".into()],
+            ..Default::default()
+        };
+        let budget = TransitionContextBudget {
+            previous_symbols: 10_000,
+            total_symbols: 500,
+            files_symbols: 250,
+            messages_symbols: 250,
+            max_images: 0,
+        };
+        let preloaded = Default::default();
+        let rebuild = |enforce_symbol_budget| {
+            assemble_reconstruction_with_mandatory(
+                std::slice::from_ref(&old),
+                &decisions,
+                "agent",
+                &[],
+                budget,
+                true,
+                &preloaded,
+                std::slice::from_ref(&snapshot),
+                enforce_symbol_budget,
+            )
+        };
+        let error = rebuild(true).await.unwrap_err();
+        assert_eq!(error, "Mandatory controls and continuation exceed reconstruction budget");
+        let rebuilt = rebuild(false).await.unwrap();
+        assert_eq!(rebuilt.len(), 2);
+        assert!(rebuilt[0].content.content_text_only().contains(&summary));
+        assert_eq!(rebuilt[1].message_id, snapshot.message_id);
+        assert_eq!(rebuilt[1].extra, snapshot.extra);
+    }
+
     #[tokio::test]
     async fn reconstruction_appends_artifacts_after_conversation_and_controls() {
         let file = "src/main.rs";
@@ -2164,6 +2208,7 @@ mod tests {
             true,
             &preloaded,
             std::slice::from_ref(&snapshot),
+            true,
         )
         .await
         .unwrap();

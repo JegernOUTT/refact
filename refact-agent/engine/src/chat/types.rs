@@ -429,7 +429,7 @@ pub struct ChatSession {
     pub(super) sent_history_confirmation: Option<super::cache_guard::SentHistoryConfirmation>,
     pub provider_usage_stale: bool,
     /// Usage restored from disk may describe history edited before the restart.
-    pub provider_usage_confirmed: bool,
+    pub provider_context_tokens: Option<usize>,
     pub task_agent_error: Option<String>,
     pub pending_browser_message: Option<PendingBrowserMessage>,
     pub post_tool_side_effects: VecDeque<ChatMessage>,

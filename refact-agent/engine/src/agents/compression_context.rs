@@ -459,6 +459,7 @@ mod tests {
                 true,
                 &Default::default(),
                 std::slice::from_ref(&fresh),
+                true,
             )
             .await
             .unwrap();
@@ -493,6 +494,7 @@ mod tests {
             true,
             &Default::default(),
             &[snapshot],
+            true,
         )
         .await
         .unwrap_err();

@@ -610,15 +610,6 @@ pub(super) fn status(
     );
     session.emit(event);
 }
-pub(crate) fn emit_compression_skipped_status(
-    session: &mut ChatSession,
-    reason: CompressionReason,
-) {
-    if !compression_attempt_active(session) {
-        status(session, CompressionPhase::Skipped, Some(reason));
-    }
-}
-
 struct AttemptGuard {
     session: Arc<Mutex<ChatSession>>,
     attempt: u64,
@@ -735,21 +726,16 @@ async fn model_tokenizer(
 fn estimated_tokens(
     messages: &[ChatMessage],
     tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    fresh_usage: bool,
 ) -> usize {
     let Ok(visible) = crate::chat::linearize::apply_summarization_linearize(messages.to_vec())
     else {
         return usize::MAX;
     };
-    let mut counts = HistoryTokenCounts::default();
+    let mut counts = MessageTokenCost::default();
     for message in &visible {
-        counts.push(
-            message_token_cost(message, &tokenizer),
-            message.role == "system",
-            reported_prompt_tokens(message),
-        );
+        counts.add(message_token_cost(message, &tokenizer));
     }
-    counts.history(fresh_usage)
+    counts.total()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -766,73 +752,6 @@ impl MessageTokenCost {
 
     fn total(self) -> usize {
         self.structural.max(self.encoded)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct HistoryTokenCounts {
-    full: MessageTokenCost,
-    first_system: Option<MessageTokenCost>,
-    anchored: Option<(usize, MessageTokenCost)>,
-}
-
-impl HistoryTokenCounts {
-    fn push(&mut self, cost: MessageTokenCost, is_system: bool, prompt_tokens: Option<usize>) {
-        if is_system && self.first_system.is_none() {
-            self.first_system = Some(cost);
-        }
-        self.full.add(cost);
-        if let Some(prompt_tokens) = prompt_tokens {
-            self.anchored = Some((prompt_tokens, MessageTokenCost::default()));
-        }
-        if let Some((_, tail)) = &mut self.anchored {
-            tail.add(cost);
-        }
-    }
-
-    fn history(self, fresh_usage: bool) -> usize {
-        match self.anchored.filter(|_| fresh_usage) {
-            Some((input, tail)) => input.saturating_add(tail.total()),
-            None => self.full.total(),
-        }
-    }
-
-    fn current_request(self, prefix: Option<(MessageTokenCost, usize)>, output: usize) -> usize {
-        let mut messages = self.full;
-        let tools = if let Some((system, tools)) = prefix {
-            if let Some(existing) = self.first_system {
-                messages.structural = messages.structural.saturating_sub(existing.structural);
-                messages.encoded = messages.encoded.saturating_sub(existing.encoded);
-            }
-            messages.add(system);
-            tools
-        } else {
-            0
-        };
-        messages
-            .total()
-            .saturating_add(tools)
-            .saturating_add(output)
-    }
-
-    /// Fresh provider usage covers input the local estimate cannot see, such as preserved
-    /// reasoning, so it can raise the estimate but never lowers it.
-    fn next_request(
-        self,
-        prefix: Option<(MessageTokenCost, usize)>,
-        output: usize,
-        fresh_usage: bool,
-    ) -> usize {
-        let local = self.current_request(prefix, output);
-        let Some((input, tail)) = self.anchored.filter(|_| fresh_usage) else {
-            return local;
-        };
-        let mandatory = prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
-        input
-            .max(mandatory)
-            .saturating_add(tail.total())
-            .saturating_add(output)
-            .max(local)
     }
 }
 
@@ -878,247 +797,7 @@ fn request_message_token_cost(
     }
 }
 
-struct MessageFingerprint(sha2::Sha256);
-
-impl std::io::Write for MessageFingerprint {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        use sha2::Digest;
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn message_count_key(message: &ChatMessage) -> Option<[u8; 32]> {
-    use crate::call_validation::ChatContent;
-    use sha2::Digest;
-    let mut digest = MessageFingerprint(sha2::Sha256::new());
-    if let ChatContent::SimpleText(text) = &message.content {
-        if !matches!(message.role.as_str(), "event" | "diff")
-            && !(message.role == "tool" && message.extra.contains_key("edit_result"))
-            && message.tool_calls.is_none()
-            && message.thinking_blocks.is_none()
-        {
-            digest.0.update([0]);
-            digest.0.update(text.as_bytes());
-            return Some(digest.0.finalize().into());
-        }
-    }
-    digest.0.update([1]);
-    serde_json::to_writer(&mut digest, message).ok()?;
-    Some(digest.0.finalize().into())
-}
-
-struct IncrementalHistory {
-    revision: u64,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-    image_mode: ImageTokenMode,
-    counts: HistoryTokenCounts,
-    costs: Vec<Option<([u8; 32], MessageTokenCost)>>,
-    stored_len: usize,
-}
-
-impl IncrementalHistory {
-    fn matches_budget(
-        &self,
-        tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
-        image_mode: ImageTokenMode,
-    ) -> bool {
-        self.image_mode == image_mode
-            && match (&self.tokenizer, tokenizer) {
-                (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
-struct HistoryCountEntry {
-    session: std::sync::Weak<Mutex<ChatSession>>,
-    history: Arc<IncrementalHistory>,
-}
-
-static HISTORY_COUNTS: std::sync::Mutex<Vec<HistoryCountEntry>> = std::sync::Mutex::new(Vec::new());
-
-fn cached_history_counts(session: &Arc<Mutex<ChatSession>>) -> Option<Arc<IncrementalHistory>> {
-    let weak = Arc::downgrade(session);
-    let mut cache = HISTORY_COUNTS.lock().unwrap();
-    cache.retain(|entry| entry.session.strong_count() != 0);
-    let index = cache.iter().position(|entry| entry.session.ptr_eq(&weak))?;
-    let entry = cache.remove(index);
-    let history = entry.history.clone();
-    cache.push(entry);
-    Some(history)
-}
-
-fn cache_history_counts(session: &Arc<Mutex<ChatSession>>, history: Arc<IncrementalHistory>) {
-    let weak = Arc::downgrade(session);
-    let mut cache = HISTORY_COUNTS.lock().unwrap();
-    cache.retain(|entry| entry.session.strong_count() != 0 && !entry.session.ptr_eq(&weak));
-    if cache.len() >= 32 {
-        cache.remove(0);
-    }
-    cache.push(HistoryCountEntry {
-        session: weak,
-        history,
-    });
-}
-
-enum HistoryCountInput {
-    Cached(Arc<IncrementalHistory>),
-    Project {
-        active_storage: Vec<ChatMessage>,
-        previous: Option<Arc<IncrementalHistory>>,
-        stored_len: usize,
-    },
-    Incremental(Vec<HistoryCountItem>),
-}
-
-struct HistoryCountItem {
-    prompt_tokens: Option<usize>,
-    is_system: bool,
-    key: Option<[u8; 32]>,
-    cost: Option<MessageTokenCost>,
-    message: Option<ChatMessage>,
-}
-
-impl HistoryCountInput {
-    fn prepare(
-        messages: &[ChatMessage],
-        revision: u64,
-        previous: Option<Arc<IncrementalHistory>>,
-        tokenizer: &Option<Arc<tokenizers::Tokenizer>>,
-        image_mode: ImageTokenMode,
-    ) -> Option<Self> {
-        let previous = previous.filter(|entry| entry.matches_budget(tokenizer, image_mode));
-        if let Some(entry) = previous
-            .as_ref()
-            .filter(|entry| entry.revision == revision && entry.stored_len == messages.len())
-        {
-            return Some(Self::Cached(entry.clone()));
-        }
-        if let Some(index) = messages.iter().rposition(|message| {
-            message.extra.contains_key(COMPRESSION_REPORT_KEY)
-                && !refact_core::active_context::is_static_compression_report(message)
-                && (message.role == COMPRESSION_REPORT_KEY
-                    || !refact_core::active_context::is_legacy_summary(message))
-        }) {
-            return Some(Self::Project {
-                active_storage: messages[index..].to_vec(),
-                previous,
-                stored_len: messages.len(),
-            });
-        }
-        if !matches!(active_context_mutable_start(messages), Ok(0)) {
-            return None;
-        }
-        let mut items = Vec::with_capacity(messages.len());
-        for (index, message) in messages.iter().enumerate() {
-            if !refact_chat_history::linearize::reaches_wire(message) {
-                items.push(HistoryCountItem {
-                    prompt_tokens: None,
-                    is_system: false,
-                    key: None,
-                    cost: None,
-                    message: None,
-                });
-                continue;
-            }
-            let key = message_count_key(message);
-            let cost = previous
-                .as_ref()
-                .and_then(|entry| entry.costs.get(index))
-                .copied()
-                .flatten()
-                .filter(|(previous, _)| Some(*previous) == key)
-                .map(|(_, cost)| cost);
-            items.push(HistoryCountItem {
-                prompt_tokens: reported_prompt_tokens(message),
-                is_system: message.role == "system",
-                key,
-                cost,
-                message: cost
-                    .is_none()
-                    .then(|| refact_core::edit_results::project_edit_result(message).into_owned()),
-            });
-        }
-        Some(Self::Incremental(items))
-    }
-
-    fn count(
-        self,
-        revision: u64,
-        tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-        image_mode: ImageTokenMode,
-        mut encode: impl FnMut(&ChatMessage, &Option<Arc<tokenizers::Tokenizer>>) -> MessageTokenCost,
-    ) -> Option<Arc<IncrementalHistory>> {
-        let mut counts = HistoryTokenCounts::default();
-        let (costs, stored_len) = match self {
-            Self::Cached(entry) => return Some(entry),
-            Self::Project {
-                active_storage,
-                previous,
-                stored_len,
-            } => {
-                let visible =
-                    crate::chat::linearize::apply_summarization_linearize(active_storage).ok()?;
-                let costs = visible
-                    .iter()
-                    .enumerate()
-                    .map(|(index, message)| {
-                        let key = message_count_key(message);
-                        let cost = previous
-                            .as_ref()
-                            .and_then(|entry| entry.costs.get(index))
-                            .copied()
-                            .flatten()
-                            .filter(|(old, _)| Some(*old) == key)
-                            .map(|(_, cost)| cost)
-                            .unwrap_or_else(|| encode(message, &tokenizer));
-                        counts.push(
-                            cost,
-                            message.role == "system",
-                            reported_prompt_tokens(message),
-                        );
-                        key.map(|key| (key, cost))
-                    })
-                    .collect();
-                (costs, stored_len)
-            }
-            Self::Incremental(items) => {
-                let stored_len = items.len();
-                (
-                    items
-                        .into_iter()
-                        .map(|item| {
-                            let cost = item.cost.or_else(|| {
-                                item.message
-                                    .as_ref()
-                                    .map(|message| encode(message, &tokenizer))
-                            })?;
-                            counts.push(cost, item.is_system, item.prompt_tokens);
-                            item.key.map(|key| (key, cost))
-                        })
-                        .collect(),
-                    stored_len,
-                )
-            }
-        };
-        Some(Arc::new(IncrementalHistory {
-            revision,
-            tokenizer,
-            image_mode,
-            counts,
-            costs,
-            stored_len,
-        }))
-    }
-}
-
-pub(crate) fn reported_prompt_tokens(message: &ChatMessage) -> Option<usize> {
+pub(crate) fn reported_context_tokens(message: &ChatMessage) -> Option<usize> {
     if message.role != "assistant" {
         return None;
     }
@@ -1127,131 +806,7 @@ pub(crate) fn reported_prompt_tokens(message: &ChatMessage) -> Option<usize> {
         .prompt_tokens
         .saturating_add(usage.cache_read_tokens.unwrap_or(0))
         .saturating_add(usage.cache_creation_tokens.unwrap_or(0));
-    (input > 0).then_some(input)
-}
-
-fn fallback_message_token_bound(message: &ChatMessage) -> Option<usize> {
-    if matches!(message.role.as_str(), "event" | "diff")
-        || (message.role == "tool" && message.extra.contains_key("edit_result"))
-    {
-        return None;
-    }
-    use crate::call_validation::{ChatContent, ChatToolCall, ChatToolFunction};
-    let (mut structural_bytes, content_tokens) = match &message.content {
-        ChatContent::SimpleText(text) => (text.len(), text.len() / 3 + 1),
-        ChatContent::ContextFiles(files) => {
-            files
-                .iter()
-                .try_fold((0usize, 0usize), |(bytes, tokens), file| {
-                    let len = file.file_content.len();
-                    Some((bytes.checked_add(len)?, tokens.checked_add(len / 3 + 1)?))
-                })?
-        }
-        ChatContent::Multimodal(_) => return None,
-    };
-    i32::try_from(content_tokens).ok()?;
-    let mut calls_json_bytes = 0usize;
-    if let Some(calls) = &message.tool_calls {
-        calls_json_bytes = 2; // Array brackets.
-        for call in calls {
-            let ChatToolCall {
-                id,
-                index: _,
-                function:
-                    ChatToolFunction {
-                        arguments,
-                        name,
-                    },
-                tool_type,
-                extra_content,
-                started_at_ms: _,
-                completed_at_ms: _,
-            } = call;
-            if extra_content.is_some() {
-                return None;
-            }
-            structural_bytes = structural_bytes
-                .checked_add(name.len())?
-                .checked_add(arguments.len())?;
-            let strings = id
-                .len()
-                .checked_add(name.len())?
-                .checked_add(arguments.len())?
-                .checked_add(tool_type.len())?;
-            // JSON escaping can take six bytes per input byte. Allow 256 more for keys,
-            // punctuation (including the separator), and the three optional integers.
-            calls_json_bytes = calls_json_bytes
-                .checked_add(strings.checked_mul(6)?)?
-                .checked_add(256)?;
-        }
-    }
-    for block in message.thinking_blocks.iter().flatten() {
-        structural_bytes = structural_bytes.checked_add(
-            block
-                .get("thinking")
-                .and_then(serde_json::Value::as_str)
-                .map_or(64, str::len),
-        )?;
-    }
-    // Match the two additive arms of estimated_tokens. The fallback for call JSON
-    // is <= bytes / 3 + 1; the structural estimate adds ten tokens per message.
-    let structural = structural_bytes / 4 + 10;
-    let counted = content_tokens
-        .checked_add(calls_json_bytes / 3 + 1)?
-        .checked_add(8)?;
-    Some(structural.max(counted))
-}
-
-fn auto_compaction_token_upper_bound(
-    stored: &[ChatMessage],
-    tokenizer: Option<&tokenizers::Tokenizer>,
-    fresh_usage: bool,
-) -> Option<usize> {
-    // A custom tokenizer can expand input (normalization, pre-tokenization, etc.).
-    // Raw storage can also expand on reconstruction; only bound the ordinary view.
-    if tokenizer.is_some()
-        || stored
-            .iter()
-            .any(|m| m.extra.contains_key(COMPRESSION_REPORT_KEY))
-        || !matches!(active_context_mutable_start(stored), Ok(0))
-    {
-        return None;
-    }
-    let mut bound = 0usize;
-    for message in stored.iter().rev() {
-        if !refact_chat_history::linearize::reaches_wire(message) {
-            continue;
-        }
-        bound = bound.checked_add(fallback_message_token_bound(message)?)?;
-        if fresh_usage {
-            if let Some(input) = reported_prompt_tokens(message) {
-                return input.checked_add(bound);
-            }
-        }
-    }
-    Some(bound)
-}
-
-#[cfg(test)]
-fn proven_below_auto_cap(
-    messages: &[ChatMessage],
-    tokenizer: Option<&tokenizers::Tokenizer>,
-    fresh_usage: bool,
-    cap: usize,
-) -> bool {
-    auto_compaction_token_upper_bound(messages, tokenizer, fresh_usage)
-        .is_some_and(|bound| bound < cap)
-}
-
-fn at_auto_cap(used: usize, cap: usize) -> bool {
-    cap > 0 && used >= cap
-}
-
-fn fallback_proves_below_budget(stored: &[ChatMessage], fresh_usage: bool, budget: usize) -> bool {
-    let below = |fresh| {
-        auto_compaction_token_upper_bound(stored, None, fresh).is_some_and(|bound| bound < budget)
-    };
-    below(false) && (!fresh_usage || below(true))
+    (input > 0).then(|| input.saturating_add(usage.completion_tokens))
 }
 
 /// A prefix can budget the next request only when both mandatory parts are present
@@ -1295,24 +850,6 @@ fn frozen_request_parts(thread: &ThreadParams) -> Result<(&str, &[serde_json::Va
         .as_ref()
         .and_then(serde_json::Value::as_array)
         .ok_or("Next-request budget unavailable: missing canonical tools")?;
-    Ok((system, tools))
-}
-
-fn frozen_request_cost(
-    thread: &ThreadParams,
-    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
-) -> Result<(MessageTokenCost, usize), String> {
-    let (system, tools) = frozen_request_parts(thread)?;
-    let system = message_token_cost(
-        &ChatMessage::new("system".into(), system.into()),
-        &tokenizer,
-    );
-    let tools = if tools.is_empty() {
-        0
-    } else {
-        let serialized = serde_json::to_string(tools).map_err(|e| e.to_string())?;
-        tool_request_tokens(&serialized, tokenizer)?
-    };
     Ok((system, tools))
 }
 
@@ -1386,8 +923,8 @@ fn validate_output(
     {
         return Err("Reconstruction produced no useful completed context".into());
     }
-    let before = estimated_tokens(source, tokenizer.clone(), false);
-    let after = estimated_tokens(output, tokenizer, false);
+    let before = estimated_tokens(source, tokenizer.clone());
+    let after = estimated_tokens(output, tokenizer);
     if before == usize::MAX || after == usize::MAX || after >= before || after > cap {
         return Err(format!(
             "Reconstruction must be smaller and fit request cap (before={before}, after={after}, cap={cap})"
@@ -1680,8 +1217,7 @@ pub async fn rebuild_session(
 
 struct AutoBudgetFence {
     thread: serde_json::Value,
-    provider_usage_fresh: bool,
-    output_boost: Option<usize>,
+    provider_context_tokens: usize,
 }
 
 impl AutoBudgetFence {
@@ -1692,8 +1228,7 @@ impl AutoBudgetFence {
             session.active_command.model_override.as_deref(),
         )
         .to_owned();
-        session.provider_usage_fresh() == self.provider_usage_fresh
-            && session.pending_max_new_tokens_boost == self.output_boost
+        session.fresh_provider_context_tokens() == Some(self.provider_context_tokens)
             && serde_json::to_value(&effective).is_ok_and(|thread| thread == self.thread)
     }
 }
@@ -2009,6 +1544,21 @@ async fn rebuild_session_reserved(
             session.pending_max_new_tokens_boost.unwrap_or(0),
         )
     };
+    let pending_user_messages = if budget_fence.is_some() {
+        let after_last_reply = rebuild_input
+            .iter()
+            .rposition(|message| message.role == "assistant")
+            .map_or(0, |index| index + 1);
+        rebuild_input[after_last_reply..]
+            .iter()
+            .filter(|message| {
+                message.role == "user" && super::generation::is_prompt_turn_message(message)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let (target_model, n_ctx) = resolve_model(gcx.clone(), &thread, None).await?;
     let tokenizer = model_tokenizer(gcx.clone(), &target_model).await;
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
@@ -2122,7 +1672,7 @@ async fn rebuild_session_reserved(
     let tail_tokens = if live_tail.is_empty() {
         0
     } else {
-        estimated_tokens(&live_tail, tokenizer.clone(), false)
+        estimated_tokens(&live_tail, tokenizer.clone())
     };
     let request_cap = request_cap
         .checked_sub(tail_tokens)
@@ -2132,6 +1682,11 @@ async fn rebuild_session_reserved(
         .checked_sub(notes_tokens(&notes, tokenizer.clone()))
         .filter(|cap| *cap > 0)
         .ok_or("Abandoned-call notice exceeds the request cap")?;
+    let builder_cap = builder_cap.saturating_sub(if pending_user_messages.is_empty() {
+        0
+    } else {
+        estimated_tokens(&pending_user_messages, tokenizer.clone())
+    });
     let outcome =
         retry_reconstruction_input(rebuild_input, &abort, &abort_token, |rebuild_input| {
             let target_budget_symbols =
@@ -2159,12 +1714,14 @@ async fn rebuild_session_reserved(
                         preserve_goal_messages: true,
                         live_agents_scope: Some(&thread.id),
                     },
+                    false,
                 )
                 .await
             }
         })
         .await?;
-    let output = with_abandoned_notes(outcome.messages, notes);
+    let mut output = with_abandoned_notes(outcome.messages, notes);
+    output.extend(pending_user_messages);
     let metrics = validate_output(&messages, &output, request_cap, tokenizer)?;
     let report = make_reconstruction_report(
         output,
@@ -2271,25 +1828,15 @@ pub enum CompactionOutcome {
     NothingToCompact,
     LlmUnavailable,
 }
-impl CompactionOutcome {
-    pub fn applied(self) -> bool {
-        self == Self::Applied
-    }
-}
-
-pub async fn apply_context_rebuild_with_reason(
+pub async fn maybe_auto_compact(
     gcx: Arc<GlobalContext>,
     session: &Arc<Mutex<ChatSession>>,
     thread: &ThreadParams,
-    force: bool,
-    _reason: Option<CompressionReason>,
 ) -> CompactionOutcome {
     if !thread.auto_compact_enabled_effective() {
         return CompactionOutcome::NothingToCompact;
     }
-    let (expected_version, budget_fence) = if force {
-        (None, None)
-    } else {
+    let (version, budget_fence) = {
         let Ok(caps) =
             crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await
         else {
@@ -2298,134 +1845,42 @@ pub async fn apply_context_rebuild_with_reason(
         let Ok(record) = crate::caps::resolve_chat_model(caps.clone(), &thread.model) else {
             return CompactionOutcome::NothingToCompact;
         };
-        let tokenizer = crate::tokens::cached_tokenizer_for_caps(gcx.clone(), &record.base, &caps)
-            .await
-            .ok()
-            .flatten();
         let n_ctx = if record.base.n_ctx > 0 {
             record.base.n_ctx
         } else {
             super::config::tokens().default_n_ctx
         };
         let cap = thread.effective_auto_compression_cap(n_ctx);
-        let fallback_mandatory = tokenizer
-            .is_none()
-            .then(|| frozen_request_cost(thread, None).ok())
-            .flatten();
         let Ok(checked_thread) = serde_json::to_value(thread) else {
             return CompactionOutcome::NothingToCompact;
         };
-        let previous = cached_history_counts(session);
-        let image_mode = record.base.image_token_mode;
-        let (input, fence, output, boosted_output, version) = {
-            let s = session.lock().await;
-            let fence = AutoBudgetFence {
-                thread: checked_thread,
-                provider_usage_fresh: s.provider_usage_fresh(),
-                output_boost: s.pending_max_new_tokens_boost,
-            };
-            if !idle(&s)
-                || s.last_rebuild_attempt_version == Some(s.trajectory_version)
-                || !fence.matches(&s)
-            {
-                return CompactionOutcome::NothingToCompact;
-            }
-            let requested = super::prepare::sampling_parameters_for_thread(
-                &caps.user_defaults,
-                &caps.defaults,
-                thread,
-                &record.base.id,
-            )
-            .max_new_tokens;
-            let request_window =
-                super::prepare::effective_context_window(n_ctx, thread.context_tokens_cap);
-            let output =
-                super::prepare::requested_output_tokens(requested, &record, request_window);
-            let boosted_output = super::prepare::requested_output_tokens(
-                requested.max(s.pending_max_new_tokens_boost.unwrap_or(0)),
-                &record,
-                request_window,
-            );
-            if let Some((system, tools)) = fallback_mandatory {
-                let mandatory = system.total().saturating_add(tools);
-                let reserve = compression_output_reserve(boosted_output, cap, mandatory);
-                let budget = cap.saturating_sub(mandatory.saturating_add(reserve));
-                if fallback_proves_below_budget(&s.messages, s.provider_usage_fresh(), budget) {
-                    return CompactionOutcome::NothingToCompact;
-                }
-            }
-            let Some(input) = HistoryCountInput::prepare(
-                &s.messages,
-                s.trajectory_version,
-                previous,
-                &tokenizer,
-                image_mode,
-            ) else {
-                return CompactionOutcome::NothingToCompact;
-            };
-            (input, fence, output, boosted_output, s.trajectory_version)
-        };
-        let (history, prefix) = {
-            let tokenizer = tokenizer.clone();
-            let budget_thread = ThreadParams {
-                frozen_request_prefix: thread.frozen_request_prefix.clone(),
-                ..Default::default()
-            };
-            let Ok(result) = tokio::task::spawn_blocking(move || {
-                let history = input.count(
-                    version,
-                    tokenizer.clone(),
-                    image_mode,
-                    |message, tokenizer| request_message_token_cost(message, tokenizer, image_mode),
-                );
-                let prefix = frozen_request_cost(&budget_thread, tokenizer).ok();
-                (history, prefix)
-            })
-            .await
-            else {
-                return CompactionOutcome::NothingToCompact;
-            };
-            result
-        };
-        let Some(history) = history else {
+        let s = session.lock().await;
+        let Some(tokens) = s.fresh_provider_context_tokens() else {
             return CompactionOutcome::NothingToCompact;
         };
+        let fence = AutoBudgetFence {
+            thread: checked_thread,
+            provider_context_tokens: tokens,
+        };
+        if tokens <= cap
+            || !idle(&s)
+            || s.last_rebuild_attempt_version == Some(s.trajectory_version)
+            || !fence.matches(&s)
         {
-            let mut s = session.lock().await;
-            if !idle(&s)
-                || s.trajectory_version != version
-                || !fence.matches(&s)
-                || s.last_rebuild_attempt_version == Some(version)
-            {
-                return CompactionOutcome::NothingToCompact;
-            }
-            cache_history_counts(session, history.clone());
-            let mandatory =
-                prefix.map_or(0, |(system, tools)| system.total().saturating_add(tools));
-            let fresh_usage = fence.provider_usage_fresh;
-            let used = |desired: usize| {
-                let reserve = compression_output_reserve(desired, cap, mandatory);
-                history.counts.next_request(prefix, reserve, fresh_usage)
-            };
-            if !at_auto_cap(used(output), cap) {
-                if boosted_output > output && at_auto_cap(used(boosted_output), cap) {
-                    s.pending_max_new_tokens_boost = None;
-                }
-                return CompactionOutcome::NothingToCompact;
-            }
+            return CompactionOutcome::NothingToCompact;
         }
-        (Some(version), Some(fence))
+        (s.trajectory_version, fence)
     };
     match rebuild_session_checked(
         gcx,
         session,
         PendingContextRebuild {
             model: None,
-            trigger: if force { "overflow" } else { "automatic" }.into(),
+            trigger: "automatic".into(),
         },
-        expected_version,
+        Some(version),
         false,
-        budget_fence,
+        Some(budget_fence),
     )
     .await
     {
@@ -2860,7 +2315,7 @@ mod tests {
     fn unavailable_legacy_estimate_is_not_zero_or_a_successful_fit() {
         let mut legacy = ChatMessage::new("assistant".into(), "legacy".into());
         legacy.summarized_range = Some((0, 0));
-        assert_eq!(estimated_tokens(&[legacy.clone()], None, false), usize::MAX);
+        assert_eq!(estimated_tokens(&[legacy.clone()], None), usize::MAX);
         assert!(validate_output(
             &[legacy],
             &[ChatMessage::new("user".into(), "x".into())],
@@ -2983,429 +2438,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_compaction_uses_current_history_even_when_provider_usage_is_below_cap() {
-        let system = ChatMessage::new("system".into(), "s".repeat(120_000));
-        let user = ChatMessage::new("user".into(), "u".repeat(400_000));
-        let mut answer = ChatMessage::new("assistant".into(), "answer".into());
-        answer.usage = Some(crate::call_validation::ChatUsage {
-            prompt_tokens: 1_592,
-            completion_tokens: 542,
-            total_tokens: 134_486,
-            cache_read_tokens: Some(132_352),
-            ..Default::default()
-        });
-        let follow_up = ChatMessage::new("user".into(), "continue".into());
-        let messages = vec![system, user, answer, follow_up];
-        let fresh = estimated_tokens(&messages, None, true);
-        let counted =
-            HistoryCountInput::prepare(&messages, 1, None, &None, ImageTokenMode::default())
-                .unwrap()
-                .count(1, None, ImageTokenMode::default(), message_token_cost)
-                .unwrap();
-        let cap = 160_000;
-        assert!(!at_auto_cap(fresh, cap), "{fresh}");
-        assert!(at_auto_cap(counted.counts.current_request(None, 0), cap));
-        assert!(at_auto_cap(counted.counts.next_request(None, 0, true), cap));
-    }
-
-    #[test]
-    fn fresh_provider_usage_reaches_a_cap_the_local_estimate_misses() {
-        let mut answer = ChatMessage::new("assistant".into(), "answer".into());
-        answer.usage = Some(crate::call_validation::ChatUsage {
-            prompt_tokens: 2,
-            completion_tokens: 126,
-            total_tokens: 950_088,
-            cache_creation_tokens: Some(945),
-            cache_read_tokens: Some(949_015),
-            ..Default::default()
-        });
-        let messages = vec![
-            ChatMessage::new("system".into(), "s".repeat(4_000)),
-            ChatMessage::new("user".into(), "u".repeat(40_000)),
-            answer,
-            ChatMessage::new("user".into(), "continue".into()),
-        ];
-        let counts =
-            HistoryCountInput::prepare(&messages, 1, None, &None, ImageTokenMode::default())
-                .unwrap()
-                .count(1, None, ImageTokenMode::default(), message_token_cost)
-                .unwrap()
-                .counts;
-        let cap = 784_800;
-        assert!(!at_auto_cap(counts.current_request(None, 256), cap));
-        assert!(!at_auto_cap(counts.next_request(None, 256, false), cap));
-        assert!(at_auto_cap(counts.next_request(None, 256, true), cap));
-
-        let mut tail = MessageTokenCost::default();
-        tail.add(message_token_cost(&messages[2], &None));
-        tail.add(message_token_cost(&messages[3], &None));
-        let prefix = (
-            MessageTokenCost {
-                structural: 0,
-                encoded: 10_000,
-            },
-            5_000,
-        );
-        assert_eq!(
-            counts.next_request(Some(prefix), 256, true),
-            949_962 + tail.total() + 256
-        );
-
-        assert!(fallback_proves_below_budget(&messages, false, cap));
-        assert!(!fallback_proves_below_budget(&messages, true, cap));
-    }
-
-    #[test]
-    fn current_request_counts_the_frozen_system_and_tools_once() {
-        let mut messages = vec![
-            ChatMessage::new("system".into(), "old system prompt ".repeat(300)),
-            ChatMessage::new("user".into(), "request ".repeat(100)),
-        ];
-        let tools = vec![serde_json::json!({"name": "read"})];
-        let system = "frozen prompt";
-        let thread = ThreadParams {
-            frozen_request_prefix: Some(refact_chat_api::FrozenRequestPrefix {
-                schema_version: 1,
-                system_prompt: Some(system.into()),
-                tools_canonical: Some(serde_json::json!(tools)),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let image_mode = ImageTokenMode::default();
-        let history = HistoryCountInput::prepare(&messages, 1, None, &None, image_mode)
-            .unwrap()
-            .count(1, None, image_mode, message_token_cost)
-            .unwrap();
-        let prefix = frozen_request_cost(&thread, None).unwrap();
-        messages[0].content = crate::call_validation::ChatContent::SimpleText(system.into());
-        let prepared = estimate_request_input_tokens(&messages, &tools, None, image_mode).unwrap();
-        assert_eq!(
-            history.counts.current_request(Some(prefix), 256),
-            prepared + 256
-        );
-    }
-
-    #[test]
-    fn tokenizer_compaction_counts_only_changed_long_history_and_budgets_the_request() {
-        use tokenizers::models::wordlevel::WordLevel;
-        use tokenizers::pre_tokenizers::whitespace::Whitespace;
-
-        let mut tokenizer = tokenizers::Tokenizer::new(
-            WordLevel::builder()
-                .vocab(
-                    [("[UNK]".to_string(), 0), ("word".to_string(), 1)]
-                        .into_iter()
-                        .collect(),
-                )
-                .unk_token("[UNK]".into())
-                .build()
-                .unwrap(),
-        );
-        tokenizer.with_pre_tokenizer(Some(Whitespace));
-        let tokenizer = Some(Arc::new(tokenizer));
-        let long = "word ".repeat(1024);
-        let mut messages: Vec<_> = (0..512)
-            .map(|index| {
-                ChatMessage::new(
-                    if index % 2 == 0 { "user" } else { "assistant" }.into(),
-                    long.clone(),
-                )
-            })
-            .collect();
-        let count = |input: HistoryCountInput, revision| {
-            let start = std::time::Instant::now();
-            let mut called = 0;
-            let counted = input
-                .count(
-                    revision,
-                    tokenizer.clone(),
-                    ImageTokenMode::default(),
-                    |message, tokenizer| {
-                        called += 1;
-                        message_token_cost(message, tokenizer)
-                    },
-                )
-                .unwrap();
-            (counted, called, start.elapsed())
-        };
-        let (first, cold, cold_elapsed) = count(
-            HistoryCountInput::prepare(&messages, 1, None, &tokenizer, ImageTokenMode::default())
-                .unwrap(),
-            1,
-        );
-        let previous = first.counts.history(false);
-        assert_eq!(cold, 512);
-        let (_, same_revision, _) = count(
-            HistoryCountInput::prepare(
-                &messages,
-                1,
-                Some(first.clone()),
-                &tokenizer,
-                ImageTokenMode::default(),
-            )
-            .unwrap(),
-            1,
-        );
-        assert_eq!(same_revision, 0);
-        messages.push(ChatMessage::new("user".into(), "word".into()));
-        let append_start = std::time::Instant::now();
-        let (appended, append, _) = count(
-            HistoryCountInput::prepare(
-                &messages,
-                2,
-                Some(first),
-                &tokenizer,
-                ImageTokenMode::default(),
-            )
-            .unwrap(),
-            2,
-        );
-        let append_elapsed = append_start.elapsed();
-        assert_eq!(append, 1);
-        assert!(appended.counts.history(false) > previous);
-        messages[1].content = crate::call_validation::ChatContent::SimpleText("word".into());
-        messages[1].usage = Some(crate::call_validation::ChatUsage {
-            prompt_tokens: 67_000,
-            ..Default::default()
-        });
-        let (edited, edit, _) = count(
-            HistoryCountInput::prepare(
-                &messages,
-                3,
-                Some(appended),
-                &tokenizer,
-                ImageTokenMode::default(),
-            )
-            .unwrap(),
-            3,
-        );
-        assert_eq!(
-            edit, 1,
-            "an in-place edit with the same message ID must be recounted"
-        );
-        assert_eq!(
-            edited.counts.history(false),
-            estimated_tokens(&messages, tokenizer.clone(), false)
-        );
-        assert_eq!(
-            edited.counts.history(true),
-            estimated_tokens(&messages, tokenizer.clone(), true)
-        );
-        let thread = ThreadParams {
-            frozen_request_prefix: Some(refact_chat_api::FrozenRequestPrefix {
-                schema_version: 1,
-                system_prompt: Some("word ".repeat(150)),
-                tools_canonical: Some(
-                    serde_json::json!([{"name": "tool", "description": "word ".repeat(250)}]),
-                ),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let prefix = frozen_request_cost(&thread, tokenizer.clone()).unwrap();
-        let mandatory = prefix.0.total() + prefix.1;
-        assert!(mandatory >= 1024 + 150 + 250);
-        let output = 4096;
-        let history = edited.counts.history(false);
-        let request = history + mandatory + output;
-        assert!(!at_auto_cap(history, request));
-        assert!(at_auto_cap(
-            edited.counts.current_request(Some(prefix), output),
-            request
-        ));
-        let report = make_reconstruction_report(
-            messages
-                .iter()
-                .take(3)
-                .cloned()
-                .enumerate()
-                .map(|(index, mut message)| {
-                    message.message_id = format!("projected-{index}");
-                    message
-                })
-                .collect(),
-            ReconstructionMetadata::default(),
-        )
-        .unwrap();
-        messages.push(report);
-        let (projected, initial_projection, _) = count(
-            HistoryCountInput::prepare(
-                &messages,
-                4,
-                Some(edited),
-                &tokenizer,
-                ImageTokenMode::default(),
-            )
-            .unwrap(),
-            4,
-        );
-        assert!(initial_projection <= 3);
-        messages.push(ChatMessage::new("user".into(), "new tool turn".into()));
-        let (_, projected_append, _) = count(
-            HistoryCountInput::prepare(
-                &messages,
-                5,
-                Some(projected),
-                &tokenizer,
-                ImageTokenMode::default(),
-            )
-            .unwrap(),
-            5,
-        );
-        assert_eq!(projected_append, 1);
-        eprintln!(
-            "long history (512 × 5 KiB): cold {cold} counts in {cold_elapsed:?}; same revision {same_revision}; append {append} in {append_elapsed:?}; in-place edit {edit}"
-        );
-    }
-
-    #[test]
-    fn proactive_bound_includes_structural_and_serialized_tool_costs() {
-        use crate::call_validation::{ChatContent, ChatToolCall, ContextFile};
-
-        let mut answer = ChatMessage::new("assistant".into(), "é🦀".into());
-        answer.tool_calls = Some(vec![ChatToolCall {
-            id: "\0\"\\🦀".repeat(70),
-            index: Some(usize::MAX),
-            tool_type: "function".into(),
-            function: crate::call_validation::ChatToolFunction {
-                name: "write".into(),
-                arguments: "\0\t\n\u{001f}🦀".repeat(300),
-            },
-            extra_content: None,
-            started_at_ms: Some(u64::MAX),
-            completed_at_ms: Some(u64::MAX),
-        }]);
-        answer.thinking_blocks = Some(vec![
-            serde_json::json!({"thinking": "analysis".repeat(400)}),
-            serde_json::json!({"signature": "hidden"}),
-        ]);
-        let files = ChatMessage {
-            content: ChatContent::ContextFiles(vec![ContextFile::default(); 100]),
-            ..ChatMessage::new("context_file".into(), String::new())
-        };
-        let mut thinking = ChatMessage::new("assistant".into(), "short".into());
-        thinking.thinking_blocks = Some(vec![serde_json::json!({"thinking": "x".repeat(5000)})]);
-        for messages in [vec![files], vec![answer], vec![thinking]] {
-            let estimate = estimated_tokens(&messages, None, false);
-            let bound = auto_compaction_token_upper_bound(&messages, None, false).unwrap();
-            assert!(
-                bound >= estimate && estimate >= 100,
-                "bound={bound}, exact={estimate}"
-            );
-            assert!(!proven_below_auto_cap(&messages, None, false, bound));
-            assert!(proven_below_auto_cap(&messages, None, false, bound + 1));
-        }
-    }
-
-    #[test]
-    fn proactive_bound_honors_fresh_cache_usage_and_ignores_stale_usage() {
-        use crate::call_validation::ChatUsage;
-
-        let mut older = ChatMessage::new("assistant".into(), "older".into());
-        older.usage = Some(ChatUsage {
-            prompt_tokens: 5000,
-            ..Default::default()
-        });
-        let mut anchor = ChatMessage::new("assistant".into(), "tiny".into());
-        anchor.usage = Some(ChatUsage {
-            prompt_tokens: 10,
-            cache_read_tokens: Some(700),
-            cache_creation_tokens: Some(200),
-            ..Default::default()
-        });
-        let mut empty_usage = ChatMessage::new("assistant".into(), "zero".into());
-        empty_usage.usage = Some(ChatUsage::default());
-        let messages = [
-            older,
-            anchor,
-            empty_usage,
-            ChatMessage::new("user".into(), "continue".into()),
-        ];
-        let estimate = estimated_tokens(&messages, None, true);
-        let bound = auto_compaction_token_upper_bound(&messages, None, true).unwrap();
-        assert!(bound >= estimate && estimate > 910 && bound < 5000);
-        assert!(!proven_below_auto_cap(&messages, None, true, 910));
-        assert!(proven_below_auto_cap(&messages, None, false, 910));
-    }
-
-    #[test]
-    fn proactive_bound_defers_projections_images_and_custom_tokenizers() {
-        use crate::call_validation::{ChatContent, MultimodalElement};
-
-        let text = ChatMessage::new("user".into(), "a".into());
-        let tokenizer = tokenizers::Tokenizer::new(
-            tokenizers::models::wordlevel::WordLevel::builder()
-                .build()
-                .unwrap(),
-        );
-        assert!(!proven_below_auto_cap(
-            std::slice::from_ref(&text),
-            Some(&tokenizer),
-            false,
-            usize::MAX,
-        ));
-
-        let payload = "<&".repeat(1_000);
-        let mut edit = ChatMessage::new("tool".into(), "tiny".into());
-        edit.extra.insert(
-            "edit_result".into(),
-            serde_json::json!({"version": 1, "model_content": payload}),
-        );
-        let mut event = ChatMessage::new("event".into(), "tiny".into());
-        event.extra.insert(
-            "event".into(),
-            serde_json::json!({"subkind": "tasks_snapshot", "payload": {"tasks": payload}}),
-        );
-        let report = make_reconstruction_report(
-            vec![ChatMessage {
-                message_id: "rebuilt".into(),
-                ..ChatMessage::new("user".into(), payload)
-            }],
-            ReconstructionMetadata::default(),
-        )
-        .unwrap();
-        for message in [edit, event, report] {
-            assert!(!proven_below_auto_cap(
-                std::slice::from_ref(&message),
-                None,
-                false,
-                100,
-            ));
-            let view = active_context(&[message]).unwrap();
-            assert!(at_auto_cap(
-                estimated_tokens(&view.messages, None, false),
-                100
-            ));
-        }
-
-        let image = ChatMessage {
-            content: ChatContent::Multimodal(vec![MultimodalElement {
-                m_type: "image/png".into(),
-                m_content: "not parsed by the fast path".into(),
-            }]),
-            ..ChatMessage::new("user".into(), String::new())
-        };
-        assert!(!proven_below_auto_cap(&[image], None, false, usize::MAX));
-        let mut legacy = text.clone();
-        legacy.summarized_range = Some((0, 0));
-        assert!(!proven_below_auto_cap(&[legacy], None, false, usize::MAX));
-        let mut text = text;
-        text.message_id = "duplicate".into();
-        assert!(!proven_below_auto_cap(
-            &[text.clone(), text],
-            None,
-            false,
-            usize::MAX,
-        ));
-    }
-
-    #[test]
-    fn exact_auto_boundary_and_no_savings_percentage_gate() {
-        assert!(!at_auto_cap(850, 1000));
-        assert!(!at_auto_cap(999, 1000));
-        assert!(at_auto_cap(1000, 1000));
-        assert!(at_auto_cap(1001, 1000));
+    fn reconstruction_requires_savings_but_not_a_minimum_percentage() {
         let source = vec![ChatMessage::new("user".into(), "a".repeat(1000))];
         let smaller = vec![ChatMessage::new("user".into(), "a".repeat(950))];
         assert!(validate_output(&source, &smaller, usize::MAX, None).is_ok());
@@ -3751,7 +2784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_automatic_compression_blocks_forced_rebuild_without_model_call() {
+    async fn disabled_automatic_compression_never_starts_a_rebuild() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut s = ChatSession::new("disabled-auto".into());
         s.thread.auto_compact_enabled = Some(false);
@@ -3759,12 +2792,8 @@ mod tests {
         let thread = s.thread.clone();
         let before = serde_json::to_value(&s.messages).unwrap();
         let session = Arc::new(Mutex::new(s));
-        for force in [false, true] {
-            let outcome =
-                apply_context_rebuild_with_reason(gcx.clone(), &session, &thread, force, None)
-                    .await;
-            assert_eq!(outcome, CompactionOutcome::NothingToCompact);
-        }
+        let outcome = maybe_auto_compact(gcx, &session, &thread).await;
+        assert_eq!(outcome, CompactionOutcome::NothingToCompact);
         let s = session.lock().await;
         assert_eq!(serde_json::to_value(&s.messages).unwrap(), before);
         assert!(s.last_rebuild_attempt_version.is_none());
@@ -3784,7 +2813,7 @@ mod tests {
         let wire = refact_llm::adapters::render_extra::render_event_message(&event);
         let wire_tokens = crate::tokens::count_text_tokens(None, &wire).unwrap();
         assert!(wire_tokens > 128);
-        assert!(estimated_tokens(&[event.clone()], None, false) >= wire_tokens);
+        assert!(estimated_tokens(&[event.clone()], None) >= wire_tokens);
         assert!(validate_output(&source, &[event.clone()], usize::MAX, None).is_ok());
         assert!(validate_output(&source, &[event], 128, None).is_err());
     }

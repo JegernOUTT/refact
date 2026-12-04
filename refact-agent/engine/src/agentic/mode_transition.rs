@@ -649,12 +649,13 @@ pub async fn reconstruct_context(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
 ) -> Result<ReconstructionOutcome, String> {
-    reconstruct_context_with_failure(gcx, request).await.map_err(|error| error.message)
+    reconstruct_context_with_failure(gcx, request, true).await.map_err(|error| error.message)
 }
 
 pub(crate) async fn reconstruct_context_with_failure(
     gcx: Arc<GlobalContext>,
     request: ReconstructionRequest<'_>,
+    enforce_symbol_budget: bool,
 ) -> Result<ReconstructionOutcome, ReconstructionFailure> {
     check_cancelled(&request)?;
     let live_before = match request.live_agents_scope {
@@ -769,6 +770,7 @@ pub(crate) async fn reconstruct_context_with_failure(
         request.preserve_goal_messages,
         &preloaded,
         live_agents.as_slice(),
+        enforce_symbol_budget,
     )
     .await?;
     let reread_paths = messages

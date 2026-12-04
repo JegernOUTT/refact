@@ -341,13 +341,6 @@ pub(crate) fn normalize_stop_reason(reason: &str) -> Option<NormalizedStopReason
     }
 }
 
-fn compression_reason_for_stop_reason(reason: NormalizedStopReason) -> CompressionReason {
-    match reason {
-        NormalizedStopReason::ProviderLengthStop => CompressionReason::ProviderLengthStop,
-        NormalizedStopReason::ContextLengthStop => CompressionReason::ContextLengthStop,
-    }
-}
-
 fn is_responses_incomplete_stream_error(error: &LlmStreamError) -> bool {
     error.message.contains(RESPONSES_INCOMPLETE_STREAM_ERROR)
         || error
@@ -1563,85 +1556,10 @@ pub(crate) fn is_high_pressure_length_stop(
     )
 }
 
-fn is_length_stop_compression_candidate(message: &ChatMessage) -> bool {
-    message.role == "assistant"
-        && !message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
-        && length_like_finish_reason(message.finish_reason.as_deref()).is_some()
-        && has_empty_or_near_empty_visible_output(message)
-}
-
 fn last_length_stop_message(messages: &[ChatMessage]) -> Option<&ChatMessage> {
     messages.iter().rev().find(|message| {
         !(message.role == "cd_instruction" && message.tool_call_id == "token_budget_info")
     })
-}
-
-async fn maybe_compact_after_high_pressure_length_stop(
-    gcx: Arc<crate::global_context::GlobalContext>,
-    session_arc: &Arc<AMutex<ChatSession>>,
-    thread: &ThreadParams,
-    effective_n_ctx: Option<usize>,
-    image_token_mode: refact_core::provider_types::ImageTokenMode,
-) -> bool {
-    let Some(effective_n_ctx) = effective_n_ctx else {
-        let mut session = session_arc.lock().await;
-        if matches!(
-            session.runtime.state,
-            SessionState::Idle | SessionState::Completed
-        ) && last_length_stop_message(&session.messages)
-            .is_some_and(is_length_stop_compression_candidate)
-        {
-            crate::chat::context_rebuild::emit_compression_skipped_status(
-                &mut session,
-                CompressionReason::EffectiveContextUnknown,
-            );
-        }
-        return false;
-    };
-    let reason = {
-        let session = session_arc.lock().await;
-        if !matches!(
-            session.runtime.state,
-            SessionState::Idle | SessionState::Completed
-        ) {
-            return false;
-        }
-        let Some(message) = last_length_stop_message(&session.messages) else {
-            return false;
-        };
-        if !is_high_pressure_length_stop(
-            message,
-            &session.messages,
-            effective_n_ctx,
-            session.provider_usage_stale,
-            image_token_mode,
-        ) {
-            return false;
-        }
-        length_like_finish_reason(message.finish_reason.as_deref())
-            .map(compression_reason_for_stop_reason)
-    };
-
-    warn!("High-pressure length stop, rebuilding active context");
-    let outcome = crate::chat::context_rebuild::apply_context_rebuild_with_reason(
-        gcx,
-        session_arc,
-        thread,
-        true,
-        reason,
-    )
-    .await;
-    if outcome.applied() {
-        let mut session = session_arc.lock().await;
-        session.thread.previous_response_id = None;
-        session.reset_cache_guard_snapshot();
-        return true;
-    }
-
-    false
 }
 
 const LENGTH_STOP_CONTINUE_MARKER: &str = "length_stop_continue";
@@ -1707,7 +1625,7 @@ pub(crate) async fn maybe_recover_after_length_stop(
     session_arc: &Arc<AMutex<ChatSession>>,
     thread: &ThreadParams,
     effective_n_ctx: Option<usize>,
-    image_token_mode: refact_core::provider_types::ImageTokenMode,
+    _image_token_mode: refact_core::provider_types::ImageTokenMode,
 ) -> bool {
     let app = AppState::from_gcx(gcx.clone()).await;
     let chat_id = session_arc.lock().await.chat_id.clone();
@@ -1739,31 +1657,11 @@ pub(crate) async fn maybe_recover_after_length_stop(
         return false;
     }
 
-    let compacted = maybe_compact_after_high_pressure_length_stop(
-        gcx.clone(),
-        session_arc,
-        thread,
-        effective_n_ctx,
-        image_token_mode,
-    )
-    .await;
-
     if crate::agents::seal::is_sealed(&app, &chat_id).await {
         return false;
     }
     if thread.max_tokens.is_some() && kind == LengthStopKind::PartialOutput {
-        if !compacted {
-            return false;
-        }
-        let mut session = session_arc.lock().await;
-        session.add_message(length_stop_continue_instruction(kind));
-        warn!(
-            "Recovering from {:?} length stop after compaction (attempt {}/{})",
-            kind,
-            attempts + 1,
-            MAX_LENGTH_STOP_RECOVERY_ATTEMPTS,
-        );
-        return true;
+        return false;
     }
 
     let mut session = session_arc.lock().await;
@@ -1784,11 +1682,10 @@ pub(crate) async fn maybe_recover_after_length_stop(
     }
     session.add_message(length_stop_continue_instruction(kind));
     warn!(
-        "Recovering from {:?} length stop (attempt {}/{}, compacted={})",
+        "Recovering from {:?} length stop (attempt {}/{})",
         kind,
         attempts + 1,
         MAX_LENGTH_STOP_RECOVERY_ATTEMPTS,
-        compacted,
     );
     true
 }
@@ -2176,13 +2073,7 @@ async fn start_generation_iteration(
         };
     }
 
-    let compaction = super::context_rebuild::apply_context_rebuild_with_reason(
-        gcx.clone(),
-        session_arc,
-        &thread,
-        false,
-        None,
-    )
+    let compaction = super::context_rebuild::maybe_auto_compact(gcx.clone(), session_arc, &thread)
     .await;
     match compaction {
         super::context_rebuild::CompactionOutcome::LlmUnavailable => {
@@ -2447,7 +2338,6 @@ async fn process_successful_generation(
     let GenerationAttemptContext {
         chat_id,
         abort_flag,
-        message_id,
         ..
     } = context;
 
@@ -2456,9 +2346,6 @@ async fn process_successful_generation(
     }
     {
         let mut session = session_arc.lock().await;
-        if let Some(message_id) = message_id {
-            session.confirm_provider_usage(message_id);
-        }
         if session.thread.reactive_compact_attempts.take().is_some() {
             session.increment_version();
             session.touch();
@@ -4744,6 +4631,11 @@ fn reconcile_stream_draft(
         SessionState::Idle
     };
     session.finish_stream_with_next_state(result.finish_reason, next_state);
+    if result.usage.is_some() {
+        if let Some(draft_id) = draft_id {
+            session.confirm_provider_usage(draft_id);
+        }
+    }
     true
 }
 
@@ -4839,14 +4731,13 @@ async fn finish_stream_attempt(
 
     let mut result = results.into_iter().next().unwrap_or_default();
 
-    if result.usage.is_none() {
-        if let Some(count) = cloud_input_usage.clone() {
-            result.usage = Some(count.usage);
-        }
-    }
-    if let Some(usage) = result.usage.clone() {
+    let usage_for_display = result
+        .usage
+        .clone()
+        .or_else(|| cloud_input_usage.as_ref().map(|count| count.usage.clone()));
+    if let Some(usage) = usage_for_display {
         if with_stream_result_session(app, session_arc, goal_stream, |session| {
-        session.draft_usage = Some(usage);
+            session.draft_usage = Some(usage);
         })
         .await
         .is_none()
@@ -7601,6 +7492,72 @@ mod tests {
             receiver.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[tokio::test]
+    async fn cloud_input_only_usage_is_visible_but_cannot_trigger_compression() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let session = Arc::new(AMutex::new(ChatSession::new("usage-provenance".into())));
+        let cloud_count = Some(crate::chat::cloud_token_count::CloudInputTokenCount {
+            usage: crate::call_validation::ChatUsage {
+                prompt_tokens: 50_000,
+                total_tokens: 50_000,
+                ..Default::default()
+            },
+            output_token_reserve: 256,
+        });
+        for completed_usage in [false, true] {
+            let (id, _) = session.lock().await.start_stream().unwrap();
+            let reply = ChoiceFinal {
+                content: "Completed answer".into(),
+                usage: completed_usage.then(|| crate::call_validation::ChatUsage {
+                    prompt_tokens: 50_000,
+                    completion_tokens: 10,
+                    total_tokens: 50_010,
+                    ..Default::default()
+                }),
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            };
+            let AttemptResult::Success(result, event) = finish_stream_attempt(
+                &app,
+                &session,
+                &LlmRequest::new("provider/model".into(), vec![]),
+                "usage-provenance",
+                &None,
+                "agent",
+                &None,
+                &None,
+                &None,
+                &None,
+                1,
+                1,
+                false,
+                &cloud_count,
+                0,
+                String::new(),
+                String::new(),
+                Ok(vec![reply]),
+                false,
+                None,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected a completed reply");
+            };
+            assert_eq!(event.prompt_tokens, 50_000);
+            let mut session = session.lock().await;
+            assert!(reconcile_stream_draft(
+                &mut session,
+                &Default::default(),
+                result,
+                None,
+                false,
+                Some(&id),
+            ));
+            assert_eq!(session.messages.last().unwrap().usage.as_ref().unwrap().prompt_tokens, 50_000);
+            assert_eq!(session.fresh_provider_context_tokens(), completed_usage.then_some(50_010));
+        }
     }
 
     #[tokio::test]
