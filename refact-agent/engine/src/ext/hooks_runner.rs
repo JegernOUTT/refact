@@ -854,7 +854,7 @@ pub fn build_hook_surface(
 /// hooks that did run actually returned.
 pub async fn hook_surface(app: AppState, limit: usize) -> HookSurface {
     let hooks = app.gcx.hooks_config.clone();
-    let ext_dirs = get_ext_dirs(app).await;
+    let ext_dirs = hook_ext_dirs(app).await;
     let compiled = get_compiled_hooks_from_ext_dirs(&ext_dirs).await;
     let configs: Vec<HookConfig> = compiled.iter().map(|hook| hook.config.clone()).collect();
     build_hook_surface(&configs, &hooks, hook_activity().recent(limit))
@@ -862,7 +862,7 @@ pub async fn hook_surface(app: AppState, limit: usize) -> HookSurface {
 
 pub(crate) async fn read_hook_registrations(app: AppState) -> Vec<HookRegistration> {
     let hooks = app.gcx.hooks_config.clone();
-    let ext_dirs = get_ext_dirs(app).await;
+    let ext_dirs = hook_ext_dirs(app).await;
     compile_hooks(load_hooks(&ext_dirs).await)
         .iter()
         .map(|hook| hook_registration(&hook.config, &hooks))
@@ -1075,13 +1075,24 @@ async fn apply_privacy_filter(app: &AppState, payload: &mut HookPayload) {
     }
 }
 
+/// The extension dirs hooks load from. Tests never read the developer's home: its hooks would
+/// run inside the tests (prompt hooks skip it the same way).
+async fn hook_ext_dirs(app: AppState) -> ExtDirs {
+    let mut dirs = get_ext_dirs(app).await;
+    if cfg!(test) {
+        let home = home::home_dir().map(|home| home.join(".claude"));
+        dirs.global_dirs.retain(|dir| Some(dir) != home.as_ref());
+    }
+    dirs
+}
+
 async fn matching_hooks(
     app: AppState,
     event: &HookEvent,
     tool_name: Option<&str>,
     trusted_projects: &[String],
 ) -> Vec<HookConfig> {
-    let ext_dirs = get_ext_dirs(app).await;
+    let ext_dirs = hook_ext_dirs(app).await;
     let compiled = get_compiled_hooks_from_ext_dirs(&ext_dirs).await;
     filter_matching_hooks(&compiled, event, tool_name, trusted_projects)
 }
@@ -2558,22 +2569,25 @@ async fn run_with_permit<F: std::future::Future>(fut: F) -> F::Output {
     fut.await
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
+/// Reads to EOF, keeping at most `max_bytes` in `buf`; what was read stays there if cancelled.
+async fn read_bounded_into<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) {
+    let Some(mut reader) = reader else {
+        return;
+    };
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
-            Ok(0) => break,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
                 let to_store = (max_bytes.saturating_sub(buf.len())).min(n);
-                if to_store > 0 {
-                    buf.extend_from_slice(&chunk[..to_store]);
-                }
+                buf.extend_from_slice(&chunk[..to_store]);
             }
-            Err(_) => break,
         }
     }
-    buf
 }
 
 #[cfg(test)]
@@ -3050,12 +3064,19 @@ struct PromptHookChild {
 }
 
 impl PromptHookChild {
-    fn spawn(mut cmd: tokio::process::Command) -> io::Result<Self> {
+    fn spawn(cmd: tokio::process::Command) -> io::Result<Self> {
+        Self::spawn_grouped(cmd, true)
+    }
+
+    /// `grouped`: the command leads its own process group, which is killed along with it.
+    fn spawn_grouped(mut cmd: tokio::process::Command, grouped: bool) -> io::Result<Self> {
         #[cfg(unix)]
         let exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
         let child = cmd.spawn()?;
         #[cfg(unix)]
-        let group = Some(child.id().expect("just spawned") as libc::pid_t);
+        let group = grouped.then(|| child.id().expect("just spawned") as libc::pid_t);
+        #[cfg(not(unix))]
+        let _ = grouped;
         Ok(Self {
             child,
             #[cfg(unix)]
@@ -3065,24 +3086,40 @@ impl PromptHookChild {
         })
     }
 
+    /// Resolves once the group leader has exited, without reaping it.
+    #[cfg(unix)]
+    async fn group_leader_exited(&mut self, pid: libc::pid_t) -> io::Result<()> {
+        loop {
+            match prompt_hook_exit_ready(pid) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    if self.exits.recv().await.is_none() {
+                        return Err(io::Error::other("prompt hook exit signal closed"));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         #[cfg(unix)]
         if let Some(pid) = self.group {
-            loop {
-                match prompt_hook_exit_ready(pid) {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        if self.exits.recv().await.is_none() {
-                            return Err(io::Error::other("prompt hook exit signal closed"));
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
+            self.group_leader_exited(pid).await?;
             self.kill_group()?;
         }
         self.child.wait().await
+    }
+
+    /// Resolves once the leader has exited. A group leader stays unreaped: its PID is the
+    /// group's ID, so the group can still be killed safely afterwards.
+    async fn leader_exited(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(pid) = self.group {
+            return self.group_leader_exited(pid).await;
+        }
+        self.child.wait().await.map(drop)
     }
 
     #[cfg(unix)]
@@ -3108,6 +3145,16 @@ impl PromptHookChild {
             self.group = None;
         }
         Ok(())
+    }
+
+    /// Reaps only the leader; a reaped PID can be reused, so its group is never signalled again.
+    async fn wait_leader(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await;
+        #[cfg(unix)]
+        if status.is_ok() {
+            self.group = None;
+        }
+        status
     }
 
     async fn kill_and_reap(&mut self) -> io::Result<()> {
@@ -3146,6 +3193,38 @@ fn prompt_hook_exit_ready(pid: libc::pid_t) -> io::Result<bool> {
     Ok(unsafe { info.assume_init().si_pid() } != 0)
 }
 
+/// Whether the engine is the foreground process group of its controlling terminal (CLI use).
+/// Opening /dev/tty never blocks (`O_NONBLOCK`) nor acquires a terminal (`O_NOCTTY`); `ENXIO`
+/// (no controlling terminal) and any other error count as no terminal.
+#[cfg(unix)]
+fn engine_owns_terminal_foreground() -> bool {
+    #[cfg(test)]
+    if let Ok(foreground) = HOOK_TERMINAL_FOREGROUND.try_with(|foreground| *foreground) {
+        return foreground;
+    }
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open("/dev/tty")
+        .is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() })
+}
+
+#[cfg(all(test, unix))]
+tokio::task_local! {
+    /// Stands in for the terminal probe, so a test chooses how its hooks are spawned.
+    static HOOK_TERMINAL_FOREGROUND: bool;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Woken when a hook's leader has exited while its output is still open.
+    static HOOK_DRAIN_ENTERED: Arc<tokio::sync::Notify>;
+    /// When set, that drain waits for it before looking at its output, shutdown or deadline.
+    static HOOK_DRAIN_RESUME: Arc<tokio::sync::Notify>;
+}
+
 async fn run_single_hook(
     config: &HookConfig,
     payload: &HookPayload,
@@ -3164,7 +3243,20 @@ async fn run_single_hook(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
     let mut cmd = make_hook_command(config, payload);
-    let mut child = match cmd.spawn() {
+    cmd.kill_on_drop(true);
+    // In the foreground of a terminal (CLI use) the hook stays in the engine's group as it always
+    // did: job control reaches it and only its own process is killed. Elsewhere it leads its own
+    // group, killed as a whole on drop, timeout or shutdown. Unlike prompt hooks it never starts a
+    // session: without a pre_exec hook std spawns it via posix_spawn instead of forking the engine.
+    #[cfg(unix)]
+    let grouped = !engine_owns_terminal_foreground();
+    #[cfg(not(unix))]
+    let grouped = false;
+    #[cfg(unix)]
+    if grouped {
+        cmd.process_group(0);
+    }
+    let mut child = match PromptHookChild::spawn_grouped(cmd, grouped) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("hooks_runner: failed to spawn '{}': {}", config.command, e);
@@ -3172,80 +3264,115 @@ async fn run_single_hook(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload_json.as_bytes()).await;
-        drop(stdin);
-    }
-
+    let stdin = child.child.stdin.take();
+    let stdout = child.child.stdout.take();
+    let stderr = child.child.stderr.take();
     let max_output = limits.max_output_bytes;
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|out| tokio::spawn(read_bounded(out, max_output)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|err| tokio::spawn(read_bounded(err, max_output)));
-
-    let terminal = tokio::select! {
-        biased;
-        _ = async {
-            if let Some(shutdown) = shutdown {
-                shutdown.cancelled().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        } => {
-            tracing::info!("hooks_runner: shutdown requested, killing hook: {}", config.command);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            RawHookOutcome::Cancelled
-        }
-        _ = tokio::time::sleep_until(deadline) => {
-            tracing::warn!("hooks_runner: hook timed out after {}s, killing process: {}", timeout_secs, config.command);
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            RawHookOutcome::Timeout
-        }
-        result = child.wait() => match result {
-            Ok(status) => RawHookOutcome::Completed {
-                code: status.code().unwrap_or(-1),
-                stdout: String::new(),
-                stderr: String::new(),
-            },
-            Err(e) => {
-                tracing::warn!("hooks_runner: failed to wait for '{}': {}", config.command, e);
-                RawHookOutcome::Failed(format!("failed to wait: {}", e))
-            }
+    let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
+    let cancelled = async {
+        match shutdown {
+            Some(shutdown) => shutdown.cancelled().await,
+            None => std::future::pending::<()>().await,
         }
     };
-
-    match terminal {
-        RawHookOutcome::Completed {
-            code, ..
-        } => {
-            let stdout_bytes = match stdout_task {
-                Some(t) => t.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let stderr_bytes = match stderr_task {
-                Some(t) => t.await.unwrap_or_default(),
-                None => Vec::new(),
-            };
-            RawHookOutcome::Completed {
-                code,
-                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    tokio::pin!(cancelled);
+    let leader = {
+        // Writing the payload, reading the output and waiting for the leader all share the
+        // hook's deadline and shutdown: a hook that never reads its stdin cannot hold us.
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(payload_json.as_bytes()).await;
+            }
+        };
+        let read = async {
+            tokio::join!(
+                read_bounded_into(stdout, &mut stdout_bytes, max_output),
+                read_bounded_into(stderr, &mut stderr_bytes, max_output),
+            )
+        };
+        tokio::pin!(write, read);
+        let (mut written, mut drained) = (false, false);
+        let exited = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    tracing::info!("hooks_runner: shutdown requested, killing hook: {}", config.command);
+                    let _ = child.kill_and_reap().await;
+                    return RawHookOutcome::Cancelled;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    tracing::warn!("hooks_runner: hook timed out after {}s, killing process: {}", timeout_secs, config.command);
+                    let _ = child.kill_and_reap().await;
+                    return RawHookOutcome::Timeout;
+                }
+                _ = &mut write, if !written => written = true,
+                _ = &mut read, if !drained => drained = true,
+                exited = child.leader_exited() => break exited,
+            }
+        };
+        if let Err(e) = exited {
+            tracing::warn!(
+                "hooks_runner: failed to wait for '{}': {}",
+                config.command,
+                e
+            );
+            let _ = child.kill_and_reap().await;
+            return RawHookOutcome::Failed(format!("failed to wait: {}", e));
+        }
+        // A background child that inherited stdout or stderr can hold them open after the
+        // leader exits: they are read only until the same deadline or shutdown, and no result
+        // is ever taken from output that was cut off.
+        #[cfg(test)]
+        if !drained {
+            if let Ok(entered) = HOOK_DRAIN_ENTERED.try_with(Arc::clone) {
+                entered.notify_one();
+            }
+            if let Ok(resume) = HOOK_DRAIN_RESUME.try_with(Arc::clone) {
+                resume.notified().await;
             }
         }
-        other => {
-            if let Some(t) = stdout_task {
-                t.abort();
+        let cut_off = loop {
+            if drained {
+                break None;
             }
-            if let Some(t) = stderr_task {
-                t.abort();
+            tokio::select! {
+                biased;
+                // As before the exit, shutdown and the deadline beat output that ends with them.
+                _ = &mut cancelled => break Some(RawHookOutcome::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => break Some(RawHookOutcome::Timeout),
+                _ = &mut read => drained = true,
+                _ = &mut write, if !written => written = true,
             }
-            other
+        };
+        if let Some(outcome) = cut_off {
+            let until = match outcome {
+                RawHookOutcome::Cancelled => "shutdown".to_string(),
+                _ => format!("its {timeout_secs}s timeout"),
+            };
+            tracing::warn!(
+                "hooks_runner: '{}' exited but its output stayed open until {until}; its result is discarded",
+                config.command
+            );
+            #[cfg(unix)]
+            let _ = child.kill_group();
+            let _ = child.wait_leader().await;
+            return outcome;
+        }
+        child.wait_leader().await
+    };
+    match leader {
+        Ok(status) => RawHookOutcome::Completed {
+            code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        },
+        Err(e) => {
+            tracing::warn!(
+                "hooks_runner: failed to wait for '{}': {}",
+                config.command,
+                e
+            );
+            RawHookOutcome::Failed(format!("failed to wait: {}", e))
         }
     }
 }
@@ -4265,7 +4392,7 @@ mod tests {
         use prompt_hook_launch_fixture::LaunchPoint;
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        let (app, source, root) = attached_worktree_app(&base, "touch ran").await;
+        let (app, source, root) = attached_worktree_app(&base, "cat >/dev/null; touch ran").await;
         let unrelated = base.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         let cache_dir = app.paths.cache_dir.clone();
@@ -4292,7 +4419,7 @@ mod tests {
         use prompt_hook_launch_fixture::LaunchPoint;
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        let (app, source, root) = attached_worktree_app(&base, "touch ran").await;
+        let (app, source, root) = attached_worktree_app(&base, "cat >/dev/null; touch ran").await;
         let unrelated = base.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         let cache_dir = app.paths.cache_dir.clone();
@@ -4336,7 +4463,7 @@ mod tests {
         use prompt_hook_launch_fixture::LaunchPoint;
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        let (app, source, root) = attached_worktree_app(&base, "touch ran").await;
+        let (app, source, root) = attached_worktree_app(&base, "cat >/dev/null; touch ran").await;
         let unrelated = base.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         let view = attached_worktree_view(&app, &source, &root).await;
@@ -5181,7 +5308,10 @@ mod tests {
         for dir in [&project, &other] {
             fs::create_dir(dir).unwrap();
         }
-        write_prompt_config(&config, &["echo 'denied by fixture' >&2; exit 2"]);
+        write_prompt_config(
+            &config,
+            &["cat >/dev/null; echo 'denied by fixture' >&2; exit 2"],
+        );
         let app = test_app(&config, &project, true).await;
         let folders = app.workspace.documents_state.workspace_folders.clone();
         for removed in [&other, &project] {
@@ -5269,7 +5399,7 @@ mod tests {
         let base = dunce::canonicalize(temp.path()).unwrap();
         let (config, workspace) = (base.join("config"), base.join("workspace"));
         fs::create_dir(&workspace).unwrap();
-        write_prompt_config(&config, &["exit 0"]);
+        write_prompt_config(&config, &["cat >/dev/null; exit 0"]);
         let app = test_app(&config, &workspace, true).await;
         let view = isolated_prompt_view(
             &app,
@@ -6292,6 +6422,439 @@ mod tests {
             }
             other => panic!("Expected Completed, got {:?}", other),
         }
+    }
+
+    #[cfg(unix)]
+    async fn reaped_within(pid: libc::pid_t, limit: Duration) -> bool {
+        let gone = || {
+            let probed = unsafe { libc::kill(pid, 0) };
+            probed < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        tokio::time::timeout(limit, async {
+            while !gone() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[cfg(unix)]
+    fn single_hook(command: &str, timeout: u64) -> (HookConfig, HookPayload, HookLimits) {
+        let mut config = make_hook_config(HookEvent::PreToolUse, None, command);
+        config.timeout = Some(timeout);
+        let payload = make_payload(&HookEvent::PreToolUse, Some("shell"));
+        let limits = HookLimits {
+            default_timeout_secs: timeout,
+            max_output_bytes: 2048,
+            max_recursion_depth: 2,
+        };
+        (config, payload, limits)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_hook_joins_the_engine_group_only_in_the_terminal_foreground() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (foreground, mode) in [(true, "foreground"), (false, "background")] {
+            let pid_file = tmp.path().join(mode);
+            let command = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let (config, payload, limits) = single_hook(&command, 60);
+            HOOK_TERMINAL_FOREGROUND
+                .scope(foreground, async {
+                    let mut run = Box::pin(run_single_hook(&config, &payload, &limits, None));
+                    let pid = tokio::select! {
+                        outcome = &mut run => panic!("the hook must still be running: {outcome:?}"),
+                        pid = prompt_hook_wait_for_pid(&pid_file) => pid,
+                    };
+                    let expected = if foreground {
+                        unsafe { libc::getpgrp() }
+                    } else {
+                        pid
+                    };
+                    assert_eq!(unsafe { libc::getpgid(pid) }, expected, "{mode} hook group");
+                    drop(run);
+                    assert!(
+                        reaped_within(pid, Duration::from_secs(10)).await,
+                        "a dropped {mode} hook must not leave its process running"
+                    );
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hooks_never_load_from_the_developers_home_in_tests() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let app = test_app(config.path(), workspace.path(), true).await;
+        let Some(home) = home::home_dir() else {
+            return;
+        };
+        let claude = home.join(".claude");
+        assert!(get_ext_dirs(app.clone())
+            .await
+            .global_dirs
+            .contains(&claude));
+        assert!(!hook_ext_dirs(app).await.global_dirs.contains(&claude));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn single_hook_that_never_reads_a_large_payload_ends_at_its_timeout() {
+        let (config, mut payload, limits) = single_hook("sleep 30", 2);
+        // Far beyond any pipe buffer, so writing it blocks for as long as the hook does not read.
+        payload.tool_input = Some(serde_json::Value::String("x".repeat(2 << 20)));
+        let run = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_single_hook(&config, &payload, &limits, None),
+        );
+        let outcome = HOOK_TERMINAL_FOREGROUND
+            .scope(false, run)
+            .await
+            .expect("a hook that never reads its payload must end at its timeout");
+        assert_eq!(outcome, RawHookOutcome::Timeout);
+    }
+
+    /// A hook shell (the group leader) that records its PID and keeps a grandchild running.
+    #[cfg(target_os = "linux")]
+    struct HookTree {
+        _dir: tempfile::TempDir,
+        command: String,
+        leader: PathBuf,
+        grandchild: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HookTree {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (leader, grandchild) = (dir.path().join("pid"), dir.path().join("gpid"));
+            let command = format!(
+                "echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+                leader.display(),
+                grandchild.display()
+            );
+            Self {
+                _dir: dir,
+                command,
+                leader,
+                grandchild,
+            }
+        }
+
+        async fn pids(&self) -> (libc::pid_t, libc::pid_t) {
+            (
+                prompt_hook_wait_for_pid(&self.leader).await,
+                prompt_hook_wait_for_pid(&self.grandchild).await,
+            )
+        }
+
+        /// The leader is our child; the grandchild is adopted by this subreaper process once
+        /// the leader exits, so both are checked without depending on PID 1.
+        async fn assert_killed(&self, (leader, grandchild): (libc::pid_t, libc::pid_t), how: &str) {
+            assert!(
+                reaped_within(leader, Duration::from_secs(10)).await,
+                "a {how} hook must not leave its process running"
+            );
+            assert_eq!(
+                adopted_exit_signal(grandchild).await,
+                Some(libc::SIGKILL),
+                "a {how} hook must kill its grandchild"
+            );
+        }
+    }
+
+    /// Waits for an adopted process to exit and reaps it: the signal that killed it, or `None`
+    /// if it exited on its own.
+    #[cfg(target_os = "linux")]
+    async fn adopted_exit_signal(pid: libc::pid_t) -> Option<libc::c_int> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut status = 0;
+                match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+                    reaped if reaped == pid => {
+                        break libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status));
+                    }
+                    // Still running, or its parent has not exited yet to hand it to us.
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the hook's grandchild never exited")
+    }
+
+    #[cfg(target_os = "linux")]
+    const SINGLE_HOOK_CASE_ENV: &str = "REFACT_TEST_SINGLE_HOOK_CASE";
+
+    /// Runs `case` in a child test process that is a child subreaper, so the hook's orphaned
+    /// members are reaped and checked there with waitpid instead of depending on PID 1.
+    #[cfg(target_os = "linux")]
+    async fn run_isolated_single_hook_case(case: &str) {
+        let fixture = tempfile::tempdir().unwrap();
+        let selector = format!(
+            "{}::single_hook_isolated_case",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .kill_on_drop(true)
+            .current_dir(fixture.path())
+            .env(SINGLE_HOOK_CASE_ENV, case)
+            .args(["--ignored", "--exact", &selector, "--nocapture"]);
+        let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success() && fixture.path().join("proved").exists(),
+            "{case}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "isolates the single-hook oracle's process-wide subreaper flag"]
+    async fn single_hook_isolated_case() {
+        // Runs only inside run_isolated_single_hook_case's child process.
+        let Ok(case) = std::env::var(SINGLE_HOOK_CASE_ENV) else {
+            return;
+        };
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+            0
+        );
+        HOOK_TERMINAL_FOREGROUND
+            .scope(false, single_hook_case(&case))
+            .await;
+        fs::write("proved", b"ok").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn single_hook_case(case: &str) {
+        let tree = HookTree::new();
+        match case {
+            "dropped" => {
+                let (config, payload, limits) = single_hook(&tree.command, 60);
+                let mut run = Box::pin(run_single_hook(&config, &payload, &limits, None));
+                let pids = tokio::select! {
+                    outcome = &mut run => panic!("the hook must still be running: {outcome:?}"),
+                    pids = tree.pids() => pids,
+                };
+                drop(run);
+                tree.assert_killed(pids, "dropped").await;
+            }
+            "timed-out" => {
+                let (config, payload, limits) = single_hook(&tree.command, 3);
+                let mut run = Box::pin(run_single_hook(&config, &payload, &limits, None));
+                // The tree must be up before the deadline can matter.
+                let pids = tokio::select! {
+                    outcome = &mut run => panic!("the hook ended before its tree started: {outcome:?}"),
+                    pids = tree.pids() => pids,
+                };
+                assert_eq!(run.await, RawHookOutcome::Timeout);
+                tree.assert_killed(pids, "timed-out").await;
+            }
+            "shut-down" => {
+                let (config, payload, limits) = single_hook(&tree.command, 60);
+                let shutdown = CancellationToken::new();
+                let mut run =
+                    Box::pin(run_single_hook(&config, &payload, &limits, Some(&shutdown)));
+                let pids = tokio::select! {
+                    outcome = &mut run => panic!("the hook must still be running: {outcome:?}"),
+                    pids = tree.pids() => pids,
+                };
+                shutdown.cancel();
+                assert_eq!(run.await, RawHookOutcome::Cancelled);
+                tree.assert_killed(pids, "shut-down").await;
+            }
+            "held-output" => {
+                // A complete deny before exit, but a background child still holds stdout.
+                let command = format!(
+                    "echo '{{\"decision\":\"block\",\"reason\":\"held\"}}'; sleep 30 & echo $! > '{}'; exit 0",
+                    tree.grandchild.display()
+                );
+                let (config, payload, limits) = single_hook(&command, 2);
+                let hook = ControlHook::new(config).unwrap();
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    hook.evaluate(&payload, &limits, None),
+                )
+                .await
+                .expect("a hook whose child holds its output must end at its timeout");
+                assert_eq!(outcome, ControlOutcome::Timeout);
+                assert!(matches!(
+                    resolve_control_verdict(&[outcome]),
+                    ControlVerdict::Deny(_)
+                ));
+                let grandchild = prompt_hook_wait_for_pid(&tree.grandchild).await;
+                assert_eq!(adopted_exit_signal(grandchild).await, Some(libc::SIGKILL));
+            }
+            other => panic!("unknown single-hook case {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropped_single_hook_kills_its_leader_and_grandchild() {
+        run_isolated_single_hook_case("dropped").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timed_out_single_hook_kills_its_leader_and_grandchild() {
+        run_isolated_single_hook_case("timed-out").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shut_down_single_hook_kills_its_leader_and_grandchild() {
+        run_isolated_single_hook_case("shut-down").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn control_hook_whose_child_holds_its_output_denies_at_its_timeout() {
+        run_isolated_single_hook_case("held-output").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_hook_whose_verdict_is_cut_off_at_its_timeout_denies() {
+        // Exit 0 with half a deny; a background child holds stdout and writes the rest only
+        // after the deadline, which would otherwise read as an allow.
+        let command =
+            r#"printf '{"decision":"deny",'; (sleep 4; printf '"reason":"late"}') & exit 0"#;
+        let (config, payload, limits) = single_hook(command, 2);
+        let hook = ControlHook::new(config).unwrap();
+        let evaluate = tokio::time::timeout(
+            Duration::from_secs(10),
+            hook.evaluate(&payload, &limits, None),
+        );
+        let outcome = HOOK_TERMINAL_FOREGROUND
+            .scope(false, evaluate)
+            .await
+            .expect("a hook whose output is held must end at its timeout");
+        assert_eq!(outcome, ControlOutcome::Timeout);
+        assert!(matches!(
+            resolve_control_verdict(&[outcome]),
+            ControlVerdict::Deny(_)
+        ));
+    }
+
+    /// Whether `pid` has exited (a zombie, or already reaped), without waiting on it.
+    #[cfg(target_os = "linux")]
+    async fn exited_within(pid: libc::pid_t, limit: Duration) -> bool {
+        let exited = || match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z')),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        tokio::time::timeout(limit, async {
+            while !exited() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Runs a control hook that prints a complete allow, then exits while a child holds its
+    /// output until released. Its drain pauses until both the output's EOF and shutdown (or,
+    /// without shutdown, the deadline) are ready, and only then looks at them.
+    #[cfg(target_os = "linux")]
+    async fn drain_with_eof_and(shut_down: bool) -> ControlOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (holder, release) = (dir.path().join("holder"), dir.path().join("release"));
+        let command = format!(
+            "printf '{{\"decision\":\"allow\"}}'; \
+             sh -c 'echo $$ > {}; while [ ! -f {} ]; do sleep 0.01; done' & exit 0",
+            holder.display(),
+            release.display()
+        );
+        let (config, payload, limits) = single_hook(&command, if shut_down { 60 } else { 2 });
+        let hook = ControlHook::new(config).unwrap();
+        let shutdown = CancellationToken::new();
+        let (entered, resume) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let evaluate = hook.evaluate(&payload, &limits, Some(&shutdown));
+        let evaluate = HOOK_DRAIN_ENTERED.scope(entered.clone(), evaluate);
+        let evaluate = HOOK_DRAIN_RESUME.scope(resume.clone(), evaluate);
+        let mut evaluate = Box::pin(HOOK_TERMINAL_FOREGROUND.scope(false, evaluate));
+        tokio::select! {
+            outcome = &mut evaluate => panic!("the hook's output is still held: {outcome:?}"),
+            _ = entered.notified() => {}
+        }
+        let holder = prompt_hook_wait_for_pid(&holder).await;
+        if shut_down {
+            shutdown.cancel();
+        } else {
+            // The drain began right after the start: 3 s later the 2 s deadline has passed.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        fs::write(&release, b"").unwrap();
+        assert!(exited_within(holder, Duration::from_secs(10)).await);
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), evaluate)
+            .await
+            .expect("the drain must end once resumed")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn control_hook_shut_down_as_its_output_ends_is_cancelled() {
+        let outcome = drain_with_eof_and(true).await;
+        assert_eq!(outcome, ControlOutcome::Cancelled);
+        assert!(matches!(
+            resolve_control_verdict(&[outcome]),
+            ControlVerdict::Deny(_)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn control_hook_past_its_deadline_as_its_output_ends_times_out() {
+        let outcome = drain_with_eof_and(false).await;
+        assert_eq!(outcome, ControlOutcome::Timeout);
+        assert!(matches!(
+            resolve_control_verdict(&[outcome]),
+            ControlVerdict::Deny(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_hook_shut_down_while_its_output_drains_is_cancelled() {
+        // A complete allow, but a background child still holds stdout when shutdown comes.
+        let command = r#"printf '{"decision":"allow"}'; sleep 30 & exit 0"#;
+        let (config, payload, limits) = single_hook(command, 60);
+        let hook = ControlHook::new(config).unwrap();
+        let shutdown = CancellationToken::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let evaluate = HOOK_DRAIN_ENTERED.scope(
+            entered.clone(),
+            hook.evaluate(&payload, &limits, Some(&shutdown)),
+        );
+        let mut evaluate = Box::pin(HOOK_TERMINAL_FOREGROUND.scope(false, evaluate));
+        tokio::select! {
+            outcome = &mut evaluate => panic!("the hook's output is still held: {outcome:?}"),
+            _ = entered.notified() => {}
+        }
+        shutdown.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), evaluate)
+            .await
+            .expect("shutdown must end the drain");
+        assert_eq!(outcome, ControlOutcome::Cancelled);
+        assert!(matches!(
+            resolve_control_verdict(&[outcome]),
+            ControlVerdict::Deny(_)
+        ));
     }
 
     #[cfg(unix)]

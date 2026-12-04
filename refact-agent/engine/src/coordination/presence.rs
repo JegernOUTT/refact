@@ -530,6 +530,10 @@ mod tests {
         CoordinationSettings::default()
     }
 
+    fn project_id() -> String {
+        format!("project-{}", uuid::Uuid::new_v4())
+    }
+
     fn host() -> HostIdentity {
         HostIdentity {
             host_id: "host-a".into(),
@@ -737,27 +741,28 @@ mod tests {
 
     #[tokio::test]
     async fn the_four_states_stay_distinguishable_end_to_end() {
+        let project = project_id();
         let store = store().await;
-        let access = store.authorize(ProjectKey::new("alpha"));
+        let access = store.authorize(ProjectKey::new(&project));
         for record in [
-            peer_record("alpha", "active", 11, 110, NOW_MS, PresenceMark::Active),
-            peer_record("alpha", "idle", 12, 120, NOW_MS, PresenceMark::Idle),
+            peer_record(&project, "active", 11, 110, NOW_MS, PresenceMark::Active),
+            peer_record(&project, "idle", 12, 120, NOW_MS, PresenceMark::Idle),
             peer_record(
-                "alpha",
+                &project,
                 "unreachable",
                 13,
                 130,
                 NOW_MS - STALE_AFTER_MS - 1,
                 PresenceMark::Active,
             ),
-            peer_record("alpha", "dead", 14, 140, NOW_MS, PresenceMark::Active),
-            peer_record("alpha", "unsure", 15, 150, NOW_MS, PresenceMark::Active),
+            peer_record(&project, "dead", 14, 140, NOW_MS, PresenceMark::Active),
+            peer_record(&project, "unsure", 15, 150, NOW_MS, PresenceMark::Active),
         ] {
             store.put_engine_instance(&access, &record).await.unwrap();
         }
         let engine = presence(
             store.clone(),
-            "alpha",
+            &project,
             identity("engine-self", 10, 100),
             true,
             fake_probe(&[
@@ -771,12 +776,12 @@ mod tests {
         );
 
         engine.refresh(NOW_MS).await.unwrap();
-        let peers = project_presence("alpha").unwrap().peers;
+        let peers = project_presence(&project).unwrap().peers;
         let states: BTreeMap<String, PresenceState> = peers
             .iter()
             .map(|peer| (peer.instance_id.clone(), peer.state))
             .collect();
-        forget("alpha");
+        forget(&project);
 
         assert_eq!(states.len(), 5);
         assert_eq!(states["active"], PresenceState::AliveActive);
@@ -789,18 +794,26 @@ mod tests {
 
     #[tokio::test]
     async fn another_projects_engines_are_not_disclosed() {
+        let (project, other_project) = (project_id(), project_id());
         let store = store().await;
-        let other = store.authorize(ProjectKey::new("beta"));
+        let other = store.authorize(ProjectKey::new(&other_project));
         store
             .put_engine_instance(
                 &other,
-                &peer_record("beta", "beta-engine", 21, 210, NOW_MS, PresenceMark::Active),
+                &peer_record(
+                    &other_project,
+                    "beta-engine",
+                    21,
+                    210,
+                    NOW_MS,
+                    PresenceMark::Active,
+                ),
             )
             .await
             .unwrap();
         let engine = presence(
             store.clone(),
-            "alpha",
+            &project,
             identity("engine-self", 10, 100),
             true,
             fake_probe(&[
@@ -810,9 +823,9 @@ mod tests {
         );
 
         engine.refresh(NOW_MS).await.unwrap();
-        let peers = project_presence("alpha").unwrap().peers;
-        let beta = project_presence("beta");
-        forget("alpha");
+        let peers = project_presence(&project).unwrap().peers;
+        let beta = project_presence(&other_project);
+        forget(&project);
 
         assert!(peers.is_empty());
         assert_eq!(peer_liveness(&peers), PeerLiveness::NoOtherEngine);
@@ -821,11 +834,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_heartbeat_task_is_cancelled_and_joined_on_shutdown() {
+        let project = project_id();
         let store = store().await;
-        let access = store.authorize(ProjectKey::new("alpha"));
+        let access = store.authorize(ProjectKey::new(&project));
         let engine = Arc::new(presence(
             store.clone(),
-            "alpha",
+            &project,
             identity("engine-1", 4242, 990),
             true,
             fake_probe(&[(4242, StartIdentity::Started(990))]),
@@ -862,7 +876,7 @@ mod tests {
 
         assert_eq!(after_shutdown.presence_mark, PresenceMark::Closed);
         assert_eq!(later, after_shutdown);
-        assert_eq!(project_presence("alpha"), None);
+        assert_eq!(project_presence(&project), None);
     }
 
     #[tokio::test]

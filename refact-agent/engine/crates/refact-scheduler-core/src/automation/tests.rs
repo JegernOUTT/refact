@@ -879,6 +879,65 @@ fn migration_retires_json_preserves_fields_and_places_retry_review_hold() {
 }
 #[cfg(unix)]
 #[test]
+fn migration_without_legacy_jobs_keeps_catalog_revision_and_bytes() {
+    let fresh = crate::test_support::tempdir();
+    let j = AutomationJournal::open(fresh.path()).unwrap();
+    let lease = ProjectAutomationLease::acquire(fresh.path()).unwrap();
+    j.activate_owner(&lease).unwrap();
+    assert_eq!(j.migrate_legacy_jobs(fresh.path(), &lease).unwrap(), 0);
+    assert!(j.legacy_authority_retired().unwrap());
+    assert!(!fresh.path().join(".refact/automations.json").exists());
+    assert_eq!(
+        AutomationCatalog::open(fresh.path())
+            .unwrap()
+            .read()
+            .unwrap()
+            .revision,
+        0
+    );
+
+    let t = crate::test_support::tempdir();
+    let j = AutomationJournal::open(t.path()).unwrap();
+    let lease = ProjectAutomationLease::acquire(t.path()).unwrap();
+    j.activate_owner(&lease).unwrap();
+    let catalog = AutomationCatalog::open(t.path()).unwrap();
+    let saved = catalog
+        .compare_and_swap(0, vec![generic_definition()])
+        .unwrap();
+    let path = t.path().join(".refact/automations.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(j.migrate_legacy_jobs(t.path(), &lease).unwrap(), 0);
+    assert!(j.legacy_authority_retired().unwrap());
+    assert_eq!(catalog.read().unwrap().revision, saved.revision);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+#[cfg(unix)]
+#[test]
+fn migration_resume_with_canonical_jobs_keeps_catalog_revision_and_bytes() {
+    let t = crate::test_support::tempdir();
+    let j = AutomationJournal::open(t.path()).unwrap();
+    let lease = ProjectAutomationLease::acquire(t.path()).unwrap();
+    j.activate_owner(&lease).unwrap();
+    let job = job("resumed");
+    let catalog = AutomationCatalog::open(t.path()).unwrap();
+    let saved = catalog
+        .compare_and_swap_legacy_jobs(0, vec![job.clone()])
+        .unwrap();
+    std::fs::write(
+        t.path().join(".refact/scheduled_tasks.migrated.json"),
+        serde_json::to_vec(&vec![&job]).unwrap(),
+    )
+    .unwrap();
+    let path = t.path().join(".refact/automations.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(j.migrate_legacy_jobs(t.path(), &lease).unwrap(), 1);
+    assert!(j.legacy_authority_retired().unwrap());
+    assert_eq!(catalog.read().unwrap().revision, saved.revision);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(j.load_legacy_jobs().unwrap(), vec![job]);
+}
+#[cfg(unix)]
+#[test]
 fn catalog_cas_and_external_deletion_are_authoritative() {
     let t = crate::test_support::tempdir();
     let j = AutomationJournal::open(t.path()).unwrap();
@@ -1523,4 +1582,131 @@ fn explicit_run_delivery_accepts_large_payload_once_and_rejects_stale_claim() {
     stale.run_id = "missing-run".into();
     assert!(j.enqueue_run_delivery(&stale, &payload, "view").is_err());
     assert_eq!(j.pending_deliveries(10, 0).unwrap().len(), 1);
+}
+
+/// Roots whose next legacy catalog commit is followed by an injected failure.
+static FAIL_AFTER_LEGACY_COMMIT: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn fail_after_next_legacy_commit(root: &std::path::Path) {
+    FAIL_AFTER_LEGACY_COMMIT
+        .lock()
+        .unwrap()
+        .push(std::fs::canonicalize(root).unwrap());
+}
+
+pub(super) fn take_failure_after_legacy_commit(root: &std::path::Path) -> bool {
+    let mut roots = FAIL_AFTER_LEGACY_COMMIT.lock().unwrap();
+    let found = roots.iter().position(|armed| armed == root);
+    found.map(|index| roots.remove(index)).is_some()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_announces_a_catalog_commit_even_when_a_later_step_fails() {
+    use crate::store::{CronStore, JsonFileCronStore};
+
+    let root = crate::test_support::tempdir();
+    let store = JsonFileCronStore::new(root.path()).unwrap();
+    let notify = store.change_notify();
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    fail_after_next_legacy_commit(root.path());
+    assert_eq!(
+        store.add(job("after-commit")).await.unwrap_err(),
+        "injected failure after the catalog commit"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+        .await
+        .expect("a committed catalog revision must be announced");
+    assert!(AutomationCatalog::open(root.path())
+        .unwrap()
+        .read()
+        .unwrap()
+        .legacy_jobs
+        .iter()
+        .any(|stored| stored.id == "after-commit"));
+}
+
+#[cfg(unix)]
+#[test]
+fn import_notice_runs_when_a_committed_import_fails_afterwards() {
+    let root = crate::test_support::tempdir();
+    std::fs::create_dir(root.path().join(".refact")).unwrap();
+    std::fs::write(
+        root.path().join(".refact/scheduled_tasks.json"),
+        serde_json::to_vec(&vec![job("imported")]).unwrap(),
+    )
+    .unwrap();
+    fail_after_next_legacy_commit(root.path());
+    let mut announced = false;
+    let opened =
+        crate::store::JsonFileCronStore::with_import_notice(root.path(), || announced = true);
+    assert_eq!(
+        opened.err().as_deref(),
+        Some("injected failure after the catalog commit")
+    );
+    assert!(
+        announced,
+        "the import moved the catalog revision before the failure"
+    );
+    assert_eq!(
+        AutomationCatalog::open(root.path())
+            .unwrap()
+            .read()
+            .unwrap()
+            .legacy_jobs
+            .len(),
+        1
+    );
+}
+
+thread_local! {
+    /// Whether this thread's next catalog swap fails right after its rename.
+    static FAIL_AFTER_CATALOG_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn take_failure_after_catalog_rename() -> bool {
+    FAIL_AFTER_CATALOG_RENAME.with(|fail| fail.replace(false))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_catalog_swap_renamed_into_place_counts_as_a_commit_even_if_its_sync_fails() {
+    let t = crate::test_support::tempdir();
+    let j = AutomationJournal::open(t.path()).unwrap();
+    let lease = ProjectAutomationLease::acquire(t.path()).unwrap();
+    j.activate_owner(&lease).unwrap();
+    let before = j.legacy_catalog_commits();
+    FAIL_AFTER_CATALOG_RENAME.with(|fail| fail.set(true));
+    assert_eq!(
+        j.put_legacy_job(&job("renamed")).unwrap_err(),
+        "injected failure after the catalog rename"
+    );
+    assert_eq!(j.legacy_catalog_commits(), before + 1);
+    assert!(AutomationCatalog::open(t.path())
+        .unwrap()
+        .read()
+        .unwrap()
+        .legacy_jobs
+        .iter()
+        .any(|stored| stored.id == "renamed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_catalog_swap_that_loses_to_another_writer_reports_no_rename() {
+    let t = crate::test_support::tempdir();
+    let catalog = AutomationCatalog::open(t.path()).unwrap();
+    let stale = catalog.read().unwrap().revision;
+    // Another writer commits first: the revision moves, but this swap renamed nothing.
+    AutomationCatalog::open(t.path())
+        .unwrap()
+        .compare_and_swap_legacy_jobs(stale, vec![job("other-writer")])
+        .unwrap();
+    let swap = catalog.swap_legacy_jobs(stale, vec![job("loser")]);
+    assert_eq!(swap.result.unwrap_err(), "catalog revision conflict");
+    assert!(!swap.renamed);
 }

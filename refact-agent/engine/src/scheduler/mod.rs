@@ -48,11 +48,28 @@ pub async fn active_durable_cron_store(
 ) -> Result<Option<std::sync::Arc<dyn CronStore>>, String> {
     match crate::files_correction::get_active_project_path(gcx).await {
         None => Ok(None),
-        Some(path) => tokio::task::spawn_blocking(move || JsonFileCronStore::new(path))
+        Some(path) => tokio::task::spawn_blocking(move || open_durable_cron_store(path))
             .await
             .map_err(|error| format!("Scheduler storage task failed: {error}"))?
             .map(|store| Some(std::sync::Arc::new(store) as std::sync::Arc<dyn CronStore>)),
     }
+}
+
+/// An open that imports legacy jobs can rewrite automations.json, so automation topics recompute.
+pub fn open_durable_cron_store(
+    project_root: impl AsRef<std::path::Path>,
+) -> Result<JsonFileCronStore, String> {
+    open_durable_cron_store_signalling(
+        project_root,
+        &crate::event_bus::insight_topics::AUTOMATION_CHANGED,
+    )
+}
+
+fn open_durable_cron_store_signalling(
+    project_root: impl AsRef<std::path::Path>,
+    automation_changed: &crate::event_bus::keyed::ChangeSignal,
+) -> Result<JsonFileCronStore, String> {
+    JsonFileCronStore::with_import_notice(project_root, || automation_changed.bump())
 }
 
 #[cfg(test)]
@@ -154,6 +171,46 @@ pub(crate) mod tests {
                 note: Some(DURABLE_DISABLED_NOTE.to_string()),
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_store_open_signals_automation_change_only_for_a_legacy_import() {
+        let signal = crate::event_bus::keyed::ChangeSignal::new();
+        let fresh = crate::test_paths::tempdir();
+        let untouched = signal.subscribe();
+        drop(open_durable_cron_store_signalling(fresh.path(), &signal).unwrap());
+        assert!(!untouched.has_changed().unwrap());
+
+        let project = crate::test_paths::tempdir();
+        let path = scheduled_tasks_path(project.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let job = Job::new_cron_agent_chat(
+            "* * * * *".into(),
+            "legacy".into(),
+            "legacy".into(),
+            true,
+            true,
+            0,
+        );
+        std::fs::write(&path, serde_json::to_vec(&vec![&job]).unwrap()).unwrap();
+        let imported = signal.subscribe();
+        drop(open_durable_cron_store_signalling(project.path(), &signal).unwrap());
+        assert!(imported.has_changed().unwrap());
+        let catalog = refact_scheduler_core::automation::AutomationCatalog::open(project.path())
+            .unwrap()
+            .read()
+            .unwrap();
+        let ids: Vec<_> = catalog
+            .legacy_jobs
+            .iter()
+            .map(|legacy| &legacy.id)
+            .collect();
+        assert_eq!(ids, vec![&job.id]);
+
+        let reopened = signal.subscribe();
+        drop(open_durable_cron_store_signalling(project.path(), &signal).unwrap());
+        assert!(!reopened.has_changed().unwrap());
     }
 }
 

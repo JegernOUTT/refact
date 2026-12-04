@@ -22,6 +22,7 @@ pub struct AutomationJournal {
     catalog: Arc<super::AutomationCatalog>,
     connection: Arc<Mutex<Connection>>,
     _directory: Arc<cap_std::fs::Dir>,
+    legacy_commits: Arc<std::sync::atomic::AtomicU64>,
 }
 pub fn legacy_job_digest(job: &crate::types::Job) -> Result<String, String> {
     digest_json(
@@ -251,7 +252,34 @@ impl AutomationJournal {
             catalog: Arc::new(super::AutomationCatalog::from_directory(refact)),
             connection: Arc::new(Mutex::new(connection)),
             _directory: Arc::new(directory),
+            legacy_commits: Arc::default(),
         })
+    }
+    /// Swaps the catalog's legacy jobs, counting the commit: the catalog revision moves at
+    /// once, so a later step that fails must not hide it from callers that announce changes.
+    fn commit_legacy_jobs(
+        &self,
+        revision: u64,
+        jobs: Vec<crate::types::Job>,
+    ) -> Result<(), String> {
+        let swap = self.catalog.swap_legacy_jobs(revision, jobs);
+        // Counted exactly when this swap renamed its document into place, which stays visible
+        // even if syncing the directory afterwards failed.
+        if swap.renamed {
+            self.legacy_commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        swap.result?;
+        #[cfg(test)]
+        if super::tests::take_failure_after_legacy_commit(&self.root) {
+            return Err("injected failure after the catalog commit".into());
+        }
+        Ok(())
+    }
+    /// How many legacy catalog swaps this handle (and its clones) committed.
+    pub fn legacy_catalog_commits(&self) -> u64 {
+        self.legacy_commits
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     fn db(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.connection.lock().map_err(err)
@@ -361,8 +389,7 @@ impl AutomationJournal {
         } else {
             doc.legacy_jobs.push(job.clone());
         }
-        self.catalog
-            .compare_and_swap_legacy_jobs(doc.revision, doc.legacy_jobs)?;
+        self.commit_legacy_jobs(doc.revision, doc.legacy_jobs)?;
         self.put_job(job, None)
     }
     fn reconcile_legacy_catalog(&self) -> Result<(), String> {
@@ -415,8 +442,7 @@ impl AutomationJournal {
         } else {
             doc.legacy_jobs.remove(index);
         }
-        self.catalog
-            .compare_and_swap_legacy_jobs(doc.revision, doc.legacy_jobs)?;
+        self.commit_legacy_jobs(doc.revision, doc.legacy_jobs)?;
         if keep {
             self.put_job(&job, None)?;
         } else {
@@ -505,8 +531,7 @@ impl AutomationJournal {
         let before = doc.legacy_jobs.len();
         doc.legacy_jobs.retain(|job| job.id != id);
         if before != doc.legacy_jobs.len() {
-            self.catalog
-                .compare_and_swap_legacy_jobs(doc.revision, doc.legacy_jobs)?;
+            self.commit_legacy_jobs(doc.revision, doc.legacy_jobs)?;
         }
         Ok(self
             .write_execute("DELETE FROM cron_jobs WHERE id=?1", [id])
@@ -1201,13 +1226,16 @@ impl AutomationJournal {
         }
         let _gate = self.catalog_gate.lock().map_err(err)?;
         let mut doc = self.catalog.read()?;
+        let known = doc.legacy_jobs.len();
         for job in &jobs {
             if !doc.legacy_jobs.iter().any(|j| j.id == job.id) {
                 doc.legacy_jobs.push(job.clone());
             }
         }
-        self.catalog
-            .compare_and_swap_legacy_jobs(doc.revision, doc.legacy_jobs)?;
+        // Without new jobs the catalog stays byte-identical: no revision bump for readers to race.
+        if doc.legacy_jobs.len() != known {
+            self.commit_legacy_jobs(doc.revision, doc.legacy_jobs)?;
+        }
         self.owner_epoch_for_write()?;
         let mut db = self.db()?;
         let tx = self.transaction(&mut db)?;

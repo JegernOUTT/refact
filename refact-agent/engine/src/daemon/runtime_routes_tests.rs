@@ -691,9 +691,13 @@ async fn runtime_network_holds_no_global_locks_and_postcheck_reports_cache_uncer
     tokio::time::timeout(Duration::from_secs(5), network.entered.notified())
         .await
         .unwrap();
-    let execution = crate::buddy::resource_execution::execution_gate()
-        .try_lock()
-        .expect("network must not block buddy execution");
+    // Other tests may hold this process-wide gate briefly; the paused stage must never hold it.
+    let execution = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::buddy::resource_execution::execution_gate().lock(),
+    )
+    .await
+    .expect("network must not block buddy execution");
     let mut update = f
         .state
         .update_state

@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: setup_hooks
 title: Setup Hooks
 description: Guided setup for lifecycle hooks that run shell commands on agent events
@@ -142,6 +142,7 @@ prompt: |
 
   - **Least privilege**: prefer narrow matchers and the smallest command that does the job.
   - **Idempotent and fast**: hooks run on every matching event; keep them under the timeout and safe to repeat.
+  - **Detach background work**: a process a hook starts in the background must redirect its output (e.g. `cmd >/dev/null 2>&1 &`); otherwise the hook only ends at its timeout and a blocking hook then denies the action.
   - **Blocking is intentional**: only use exit code 2 on `PreToolUse` when you truly want to veto the action.
   - **Right scope**: machine-wide policy -> global; repo-specific -> project (with the trust entry disclosed).
   - **Validated commands only**: never document a hook command you have not run.

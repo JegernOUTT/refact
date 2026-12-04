@@ -156,13 +156,29 @@ pub struct JsonFileCronStore {
 
 impl JsonFileCronStore {
     pub fn new(project_root: impl AsRef<Path>) -> Result<Self, String> {
+        Self::with_import_notice(project_root, || {})
+    }
+
+    /// `imported` runs once a legacy import commits, even if a later step of the open fails.
+    pub fn with_import_notice(
+        project_root: impl AsRef<Path>,
+        imported: impl FnOnce(),
+    ) -> Result<Self, String> {
         let root = project_root.as_ref();
         let journal = crate::automation::AutomationJournal::open(root)?;
         let lease = crate::automation::ProjectAutomationLease::acquire(root)?;
         journal.activate_owner(&lease)?;
-        journal.migrate_legacy_jobs(root, &lease)?;
+        let commits = journal.legacy_catalog_commits();
+        let migration = journal.migrate_legacy_jobs(root, &lease);
         // Opening the projection performs the single legacy import/catalog reconciliation.
-        journal.load_legacy_jobs()?;
+        let projection = migration.is_ok().then(|| journal.load_legacy_jobs());
+        // A committed import moved the catalog revision even if a later step failed.
+        if journal.legacy_catalog_commits() != commits || matches!(migration, Ok(jobs) if jobs > 0)
+        {
+            imported();
+        }
+        migration?;
+        projection.transpose()?;
         let path = scheduled_tasks_path(root);
         type Shared = (Arc<Notify>, Arc<tokio::sync::Mutex<()>>);
         static STORES: OnceLock<Mutex<HashMap<PathBuf, Shared>>> = OnceLock::new();
@@ -204,8 +220,10 @@ impl JsonFileCronStore {
         let notify = self.change_notify.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            let commits = journal.legacy_catalog_commits();
             let result = operation(&journal);
-            if write && result.is_ok() {
+            // A committed catalog swap moved the visible revision even if a later step failed.
+            if write && (result.is_ok() || journal.legacy_catalog_commits() != commits) {
                 notify.notify_waiters();
             }
             result

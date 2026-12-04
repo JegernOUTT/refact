@@ -344,6 +344,7 @@ async fn retired_passive_work_routes_return_404() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn work_changes_on_session_publication_and_model_switch_without_polling() {
     let f = Fixture::new(Some(TOKEN)).await;
@@ -420,6 +421,7 @@ async fn work_changes_on_session_publication_and_model_switch_without_polling() 
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn causal_updates_on_recording_and_redacts_guarded_path() {
     use crate::coordination::causal::{self, CausalEvent};
@@ -479,6 +481,7 @@ async fn causal_updates_on_recording_and_redacts_guarded_path() {
     }
 }
 
+#[serial_test::serial(coordination_metrics, runtime_settings)]
 #[tokio::test]
 async fn attention_metrics_and_organization_push_mutations() {
     use crate::attention::{AttentionRequest, AttentionScope};
@@ -601,6 +604,7 @@ fn board_reconcile_fresh_boards_keep_their_turn_when_a_board_requeues() {
         "a requeued hot board overtook an already-ready board");
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_background_seeds_local_and_rereads_global() {
     use crate::tasks::{storage, types::TaskBoard};
@@ -631,6 +635,7 @@ async fn board_reconcile_background_seeds_local_and_rereads_global() {
     assert!(storage::load_board(f.app.gcx.clone(), "local-board").await.is_ok());
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_drops_retries_for_removed_roots_and_shuts_down() {
     use crate::tasks::{board_lock, storage};
@@ -666,6 +671,7 @@ async fn board_reconcile_drops_retries_for_removed_roots_and_shuts_down() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_lag_revokes_deleted_task() {
     use crate::tasks::storage;
@@ -686,6 +692,7 @@ async fn board_reconcile_lag_revokes_deleted_task() {
     }).await;
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_parent_only_event_revokes_removed_task() {
     use crate::tasks::storage;
@@ -706,6 +713,7 @@ async fn board_reconcile_parent_only_event_revokes_removed_task() {
     }).await;
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_listener_progresses_while_inventory_bootstrap_is_held() {
     use crate::tasks::storage;
@@ -772,6 +780,7 @@ async fn board_reconcile_listener_progresses_while_inventory_bootstrap_is_held()
         "execution refresh waited for inventory");
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k9_model_topic_only_reports_generic_pending_health() {
     use crate::coordination::board_index::AFTER_BOOTSTRAP_LOAD_GATE;
@@ -822,6 +831,7 @@ async fn k9_model_topic_only_reports_generic_pending_health() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k9_index_rewrites_do_not_erase_committed_inventory() {
     use crate::tasks::storage;
@@ -880,12 +890,14 @@ async fn k9_index_rewrites_do_not_erase_committed_inventory() {
     app.gcx.shutdown.cancel();
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k10_root_removal_discards_committed_rows_during_inventory_scan() {
     assert_root_event_fence(notify::EventKind::Remove(notify::event::RemoveKind::Folder), 0, true)
         .await;
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k11_rename_events_fence_only_the_ambiguous_or_departing_task_root() {
     use notify::event::{ModifyKind, RenameMode};
@@ -904,6 +916,7 @@ async fn k11_rename_events_fence_only_the_ambiguous_or_departing_task_root() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k12_repeated_root_modifications_keep_committed_inventory_visible() {
     use notify::event::ModifyKind;
@@ -991,6 +1004,7 @@ async fn assert_root_event_fence(kind: notify::EventKind, position: usize, full:
     app.gcx.shutdown.cancel();
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k11_first_verified_write_cannot_undo_accepted_absence() {
     use crate::tasks::storage;
@@ -1030,6 +1044,7 @@ async fn k11_first_verified_write_cannot_undo_accepted_absence() {
     app.gcx.shutdown.cancel();
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn k10_verified_publication_cannot_undo_membership_deletion() {
     use crate::coordination::board_index::AFTER_BOOTSTRAP_LOAD_GATE;
@@ -1103,6 +1118,7 @@ async fn k10_verified_publication_cannot_undo_membership_deletion() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_inventory_keeps_replacement_after_a_verified_write() {
     use crate::tasks::{board_lock, storage};
@@ -1162,6 +1178,7 @@ async fn board_reconcile_inventory_keeps_replacement_after_a_verified_write() {
         ["External replacement"]);
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn board_reconcile_retries_a_timed_out_watcher_event() {
     use crate::tasks::{board_lock, storage};
@@ -1196,6 +1213,7 @@ async fn board_reconcile_retries_a_timed_out_watcher_event() {
     }).await;
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn task_board_freshness_rereads_committed_boards_after_watcher_lag() {
     use crate::tasks::storage;
@@ -1236,6 +1254,7 @@ async fn task_board_freshness_rereads_committed_boards_after_watcher_lag() {
     }
 }
 
+#[serial_test::serial(runtime_settings)]
 #[tokio::test]
 async fn external_board_repair_publishes_without_polling() {
     let f = Fixture::new(Some(TOKEN)).await;

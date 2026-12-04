@@ -28,7 +28,7 @@ use super::exec_action::{command_error_summary, run_command, CommandRunResult};
 use super::jitter::{jittered_next_run_ms_for, one_shot_jittered_next_run_ms_for, JitterConfig};
 use super::retry::{classify, retry_delay_ms};
 use super::schedule::{next_run_ms, recurring_missed_grace_state, MissedRunGraceConfig};
-use super::store::{CronStore, InMemoryCronStore, JsonFileCronStore};
+use super::store::{CronStore, InMemoryCronStore};
 use super::types::{
     Action, AgentTarget, CommandSpec, CronRunRecord, Delivery, Job, SchedulerConfig, Trigger,
 };
@@ -1440,7 +1440,9 @@ pub async fn spawn_from_active_project(gcx: SharedGlobalContext) -> Vec<JoinHand
 
     let mut handles = vec![spawn(session_cron_store(), gcx.clone())];
     if let Some(project_root) = get_active_project_path(gcx.clone()).await {
-        match tokio::task::spawn_blocking(move || JsonFileCronStore::new(project_root)).await {
+        match tokio::task::spawn_blocking(move || super::open_durable_cron_store(project_root))
+            .await
+        {
             Ok(Ok(store)) => handles.push(spawn(Arc::new(store), gcx)),
             Ok(Err(error)) => tracing::warn!("durable scheduler runner disabled: {error}"),
             Err(error) => tracing::warn!("durable scheduler storage task failed: {error}"),
@@ -2021,6 +2023,8 @@ mod tests {
     use crate::chat::types::{ChatSession, SessionState};
     use crate::coordination::outbox;
     use crate::scheduler::store::InMemoryCronStore;
+    #[cfg(unix)]
+    use crate::scheduler::store::JsonFileCronStore;
     use crate::scheduler::types::{DEFAULT_RECURRING_AUTO_EXPIRE_AFTER_MS, RECENT_RUNS_CAP};
 
     fn task(id: &str, now: u64) -> Job {

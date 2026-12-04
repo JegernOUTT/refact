@@ -190,45 +190,148 @@ fn start_graph_signals(gcx: &Arc<GlobalContext>) {
     });
 }
 
-fn start_cron_signals(gcx: &Arc<GlobalContext>) {
-    let session = crate::scheduler::session_cron_store().change_notify();
-    let globals = crate::scheduler::runner_change_notify();
+/// What the cron watcher wakes on and what it bumps: the process-wide ones, or a test's own,
+/// so no other test can wake its watcher or refresh its topics.
+#[derive(Clone)]
+struct CronSignals {
+    session: Arc<tokio::sync::Notify>,
+    globals: Arc<tokio::sync::Notify>,
+    cron: &'static ChangeSignal,
+    automation: &'static ChangeSignal,
+    /// Fires the retry in place of its timer.
+    #[cfg(test)]
+    retry_now: Option<Arc<tokio::sync::Notify>>,
+    /// A cron change ready on every pass: an endless stream of them.
+    #[cfg(test)]
+    session_every_pass: bool,
+}
+
+impl CronSignals {
+    fn process() -> Self {
+        Self {
+            session: crate::scheduler::session_cron_store().change_notify(),
+            globals: crate::scheduler::runner_change_notify(),
+            cron: &CRON_CHANGED,
+            automation: &AUTOMATION_CHANGED,
+            #[cfg(test)]
+            retry_now: None,
+            #[cfg(test)]
+            session_every_pass: false,
+        }
+    }
+
+    async fn retry_due(&self, retry: Duration) {
+        #[cfg(test)]
+        if let Some(retry_now) = &self.retry_now {
+            return retry_now.notified().await;
+        }
+        tokio::time::sleep(retry).await
+    }
+
+    /// Durable cron writes also move the automations.json catalog revision. Every cron signal
+    /// refreshes both topics: `select!` drops a notification that is ready next to another arm.
+    fn changed(&self) {
+        self.cron.bump();
+        self.automation.bump();
+    }
+}
+
+/// Retry bounds for a durable store that could not be opened.
+const DURABLE_RETRY_MIN: Duration = Duration::from_secs(1);
+const DURABLE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+async fn open_durable(
+    gcx: Arc<GlobalContext>,
+) -> Result<Option<Arc<dyn crate::scheduler::CronStore>>, String> {
+    #[cfg(all(test, unix))]
+    if tests::scripted_open_fails(&gcx) {
+        return Err("injected durable store open failure".into());
+    }
+    crate::scheduler::active_durable_cron_store(gcx).await
+}
+
+fn start_cron_signals(gcx: &Arc<GlobalContext>, signals: CronSignals) {
     let workspace = gcx.workspace_changed_tx.as_ref().map(|tx| tx.subscribe());
     let closed = gcx.client_state.cancellation();
-    let shutdown = gcx.shutdown_flag.clone();
+    let shutdown = gcx.shutdown.clone();
+    let shutdown_flag = gcx.shutdown_flag.clone();
     let gcx_weak = Arc::downgrade(gcx);
     keyed::spawn(gcx, async move {
         let mut workspace = workspace;
-        loop {
-            let Some(gcx) = gcx_weak.upgrade() else {
-                return;
-            };
-            let durable = crate::scheduler::active_durable_cron_store(gcx)
-                .await
-                .ok()
-                .flatten()
-                .map(|store| store.change_notify());
-            let mut active = true;
-            while active {
-                if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        // One pass per active project.
+        'project: loop {
+            // `None` until the project's durable store opens: a failed open is retried on every
+            // wake and on a backoff, and a later open catches up on the writes it missed.
+            let mut durable: Option<Option<Arc<tokio::sync::Notify>>> = None;
+            let mut retry = DURABLE_RETRY_MIN;
+            let mut changed = true;
+            loop {
+                if shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                tokio::select! {
+                // Arm before opening and refreshing: a change while nothing waited, even during a
+                // failed open, wakes the select below or is covered by this pass's bump.
+                let session_changed = signals.session.notified();
+                let globals_changed = signals.globals.notified();
+                if durable.is_none() {
+                    let Some(gcx) = gcx_weak.upgrade() else {
+                        return;
+                    };
+                    match open_durable(gcx).await {
+                        Ok(store) => {
+                            durable = Some(store.map(|store| store.change_notify()));
+                            changed = true;
+                        }
+                        // Without private runtime permissions the store can never open.
+                        Err(error) if cfg!(not(unix)) => {
+                            static UNSUPPORTED: std::sync::Once = std::sync::Once::new();
+                            UNSUPPORTED.call_once(|| {
+                                tracing::info!("insight cron signals: no durable scheduler store: {error}")
+                            });
+                            durable = Some(None);
+                        }
+                        Err(error) => tracing::warn!(
+                            "insight cron signals: durable scheduler store unavailable, retrying within {retry:?}: {error}"
+                        ),
+                    }
+                }
+                let durable_changed = durable.as_ref().and_then(|notify| notify.as_ref());
+                let durable_changed = durable_changed.map(|notify| notify.notified());
+                if changed {
+                    signals.changed();
+                }
+                let unbound = durable.is_none();
+                #[cfg(test)]
+                if signals.session_every_pass {
+                    tokio::task::yield_now().await;
+                    signals.session.notify_waiters();
+                }
+                // Biased. A project switch comes first: it restarts this loop with a catch-up that
+                // covers any change ready with it, while a stream of changes must not defer it. A
+                // change ready together with the retry must not be swallowed by it, since a retry
+                // that fails to open announces nothing.
+                changed = tokio::select! {
+                    biased;
                     _ = closed.cancelled() => return,
-                    _ = session.notified() => CRON_CHANGED.bump(),
-                    _ = globals.notified() => CRON_CHANGED.bump(),
-                    _ = async { match &durable {
-                        Some(notify) => notify.notified().await,
-                        None => std::future::pending().await,
-                    } } => CRON_CHANGED.bump(),
+                    _ = shutdown.cancelled() => return,
                     event = async { match &mut workspace {
                         Some(receiver) => receiver.recv().await,
                         None => std::future::pending().await,
                     } } => match event {
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                        _ => active = false,
+                        _ => continue 'project,
                     },
-                }
+                    _ = session_changed => true,
+                    _ = globals_changed => true,
+                    _ = async { match durable_changed {
+                        Some(changed) => changed.await,
+                        None => std::future::pending().await,
+                    } } => true,
+                    _ = signals.retry_due(retry), if unbound => {
+                        retry = (retry * 2).min(DURABLE_RETRY_MAX);
+                        false
+                    }
+                };
             }
         }
     });
@@ -254,6 +357,10 @@ fn start_producer(
 }
 
 pub(crate) fn start(gcx: &Arc<GlobalContext>) {
+    start_with(gcx, CronSignals::process());
+}
+
+fn start_with(gcx: &Arc<GlobalContext>, signals: CronSignals) {
     start_producer(
         gcx,
         owns_code_intel,
@@ -281,16 +388,16 @@ pub(crate) fn start(gcx: &Arc<GlobalContext>) {
         |key| key.topic == Topic::SchedulerAutomation,
         |gcx| vec![super::project_key(gcx, Topic::SchedulerAutomation)],
         120,
-        AUTOMATION_CHANGED.subscribe(),
+        signals.automation.subscribe(),
     );
     start_producer(
         gcx,
         |key| key.topic == Topic::SchedulerCron,
         |gcx| vec![super::project_key(gcx, Topic::SchedulerCron)],
         50,
-        CRON_CHANGED.subscribe(),
+        signals.cron.subscribe(),
     );
-    start_cron_signals(gcx);
+    start_cron_signals(gcx, signals);
     start_graph_signals(gcx);
     keyed::forward_watch(
         gcx,
@@ -313,6 +420,93 @@ mod tests {
     use tower::ServiceExt;
 
     const OPERATOR: &str = "insight-tests";
+
+    /// A watcher only this test can wake, bumping signals only its topics follow.
+    #[cfg(unix)]
+    fn local_signals() -> CronSignals {
+        CronSignals {
+            session: Arc::default(),
+            globals: Arc::default(),
+            cron: Box::leak(Box::new(ChangeSignal::new())),
+            automation: Box::leak(Box::new(ChangeSignal::new())),
+            retry_now: None,
+            session_every_pass: false,
+        }
+    }
+
+    /// How a context's durable store opens from the cron watcher behave in a test.
+    #[cfg(unix)]
+    struct OpenScript {
+        owner: usize,
+        failing: bool,
+        attempts: usize,
+        /// Notified while that attempt is in progress.
+        wake_during: Option<(usize, Arc<tokio::sync::Notify>)>,
+    }
+
+    #[cfg(unix)]
+    static OPEN_SCRIPTS: std::sync::Mutex<Vec<OpenScript>> = std::sync::Mutex::new(Vec::new());
+
+    /// Counts the attempt, wakes its scripted notify, and says whether it must fail.
+    #[cfg(unix)]
+    pub(super) fn scripted_open_fails(gcx: &Arc<GlobalContext>) -> bool {
+        let mut scripts = OPEN_SCRIPTS.lock().unwrap();
+        let owner = Arc::as_ptr(gcx) as usize;
+        let Some(script) = scripts.iter_mut().find(|script| script.owner == owner) else {
+            return false;
+        };
+        script.attempts += 1;
+        if let Some((attempt, notify)) = &script.wake_during {
+            if *attempt == script.attempts {
+                notify.notify_waiters();
+            }
+        }
+        script.failing
+    }
+
+    /// Fails this context's durable store opens until told otherwise; dropped, it stops scripting.
+    #[cfg(unix)]
+    struct FailingOpens(usize);
+
+    #[cfg(unix)]
+    impl FailingOpens {
+        fn new(gcx: &Arc<GlobalContext>) -> Self {
+            let owner = Arc::as_ptr(gcx) as usize;
+            OPEN_SCRIPTS.lock().unwrap().push(OpenScript {
+                owner,
+                failing: true,
+                attempts: 0,
+                wake_during: None,
+            });
+            Self(owner)
+        }
+
+        fn update(&self, change: impl FnOnce(&mut OpenScript)) {
+            let mut scripts = OPEN_SCRIPTS.lock().unwrap();
+            change(
+                scripts
+                    .iter_mut()
+                    .find(|script| script.owner == self.0)
+                    .unwrap(),
+            );
+        }
+
+        fn attempts(&self) -> usize {
+            let mut attempts = 0;
+            self.update(|script| attempts = script.attempts);
+            attempts
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FailingOpens {
+        fn drop(&mut self) {
+            OPEN_SCRIPTS
+                .lock()
+                .unwrap()
+                .retain(|script| script.owner != self.0);
+        }
+    }
 
     async fn fixture(observation: bool) -> (Arc<GlobalContext>, Router, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -746,6 +940,217 @@ mod tests {
         gcx.client_state.cancellation().cancel();
         runtime.shutdown().await;
         runtime.sources.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_automation_catalog_refreshes_after_a_durable_cron_create() {
+        let (gcx, router, dir) = fixture(false).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        // Only this watcher's bump can refresh the topic: no other test can mask a lost one.
+        start_with(&gcx, local_signals());
+        let catalog = key(&gcx, Topic::SchedulerAutomation, None);
+        let mut list_stream = subscribe(&router, &catalog).await;
+        let initial = next_data(&mut list_stream, &catalog).await;
+        let created = request(
+            &router,
+            "POST",
+            "/scheduler/cron",
+            Some(json!({"every":"30m","prompt":"durable cron fixture",
+                "description":"durable cron","isolated":true,"durable":true})),
+            false,
+            "http://localhost",
+        )
+        .await;
+        let status = created.status();
+        let body = to_bytes(created.into_body()).await.unwrap();
+        assert!(
+            status.is_success(),
+            "{status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let before = initial["catalog_revision"].as_u64().unwrap();
+        let refreshed = loop {
+            let snapshot = next_data(&mut list_stream, &catalog).await;
+            if snapshot["catalog_revision"].as_u64().unwrap() > before {
+                break snapshot;
+            }
+        };
+        let runtime = crate::scheduler::automation_api::active_project(gcx.clone())
+            .await
+            .unwrap();
+        let definition: refact_scheduler_core::automation::Definition =
+            serde_json::from_value(json!({"schema_version":1,"id":"after-cron","revision":1,
+            "owner":{"kind":"project"},"description":"after cron","enabled":false,
+            "trigger":{"kind":"continuous"},"action":{"kind":"collect","driver":{"type":"manual"}},
+            "deliveries":[],"lifecycle":{"kind":"on_demand"},
+            "policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}}))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .save(before, vec![definition.clone()])
+                .await
+                .unwrap_err(),
+            "catalog revision conflict"
+        );
+        runtime
+            .save(
+                refreshed["catalog_revision"].as_u64().unwrap(),
+                vec![definition],
+            )
+            .await
+            .unwrap();
+        gcx.client_state.cancellation().cancel();
+        runtime.shutdown().await;
+        runtime.sources.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_automation_catalog_recovers_after_a_failed_durable_store_open() {
+        use crate::scheduler::CronStore;
+
+        let (gcx, router, dir) = fixture(false).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let signals = local_signals();
+        let mut bumps = signals.automation.subscribe();
+        let opens = FailingOpens::new(&gcx);
+        start_with(&gcx, signals);
+        // The watcher's first pass: its open fails, then it announces what it has.
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("the watcher's first pass must announce")
+            .unwrap();
+        assert!(opens.attempts() >= 1);
+        let catalog = key(&gcx, Topic::SchedulerAutomation, None);
+        let mut list_stream = subscribe(&router, &catalog).await;
+        let initial = next_data(&mut list_stream, &catalog).await;
+        let before = initial["catalog_revision"].as_u64().unwrap();
+        bumps.borrow_and_update();
+        // Only the durable store sees this write, and opens keep failing until it is done:
+        // the reopen can only come after it and must catch up on it.
+        let job = crate::scheduler::Job::new_cron_agent_chat(
+            "*/5 * * * *".into(),
+            "store-only fixture".into(),
+            "store only".into(),
+            true,
+            true,
+            1,
+        );
+        crate::scheduler::JsonFileCronStore::new(dir.path())
+            .unwrap()
+            .add(job)
+            .await
+            .unwrap();
+        opens.update(|script| script.failing = false);
+        // Past the longest retry delay, so only a missing catch-up can time out.
+        tokio::time::timeout(Duration::from_secs(70), bumps.changed())
+            .await
+            .expect("the watcher must reopen the store and announce the write it missed")
+            .unwrap();
+        loop {
+            let snapshot = next_data(&mut list_stream, &catalog).await;
+            if snapshot["catalog_revision"].as_u64().unwrap() > before {
+                break;
+            }
+        }
+        let runtime = crate::scheduler::automation_api::active_project(gcx.clone())
+            .await
+            .unwrap();
+        gcx.client_state.cancellation().cancel();
+        runtime.shutdown().await;
+        runtime.sources.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_watcher_announces_a_wake_that_arrives_during_a_failed_open() {
+        let (gcx, _router, dir) = fixture(false).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let signals = local_signals();
+        let session = signals.session.clone();
+        let mut bumps = signals.automation.subscribe();
+        let opens = FailingOpens::new(&gcx);
+        // The second open runs on a retry-timer wake, which alone announces nothing; the cron
+        // change that arrives while it fails must still be announced.
+        opens.update(|script| script.wake_during = Some((2, session)));
+        start_with(&gcx, signals);
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("the watcher's first pass must announce")
+            .unwrap();
+        bumps.borrow_and_update();
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("a change during a failed open must be announced")
+            .unwrap();
+        assert!(opens.attempts() >= 2);
+        gcx.client_state.cancellation().cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_watcher_prefers_a_cron_change_over_a_co_ready_retry() {
+        let (gcx, _router, dir) = fixture(false).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+        let mut signals = local_signals();
+        let (session, retry) = (
+            signals.session.clone(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        signals.retry_now = Some(retry.clone());
+        let mut bumps = signals.automation.subscribe();
+        let opens = FailingOpens::new(&gcx);
+        start_with(&gcx, signals);
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("the watcher's first pass must announce")
+            .unwrap();
+        bumps.borrow_and_update();
+        // The watcher now waits for a change or its retry. Both become ready before it looks
+        // again, and every open still fails: only the change can lead to an announcement.
+        retry.notify_waiters();
+        session.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("a change ready together with the retry must be announced")
+            .unwrap();
+        assert!(opens.attempts() >= 2);
+        gcx.client_state.cancellation().cancel();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn insight_watcher_switches_project_despite_a_stream_of_cron_changes() {
+        let (gcx, _router, dir) = fixture(false).await;
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        for project in [&first, &second] {
+            std::fs::create_dir_all(project).unwrap();
+        }
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first];
+        let mut signals = local_signals();
+        signals.session_every_pass = true;
+        let mut bumps = signals.automation.subscribe();
+        // Counts opens; none fail, so only a project switch opens again.
+        let opens = FailingOpens::new(&gcx);
+        opens.update(|script| script.failing = false);
+        start_with(&gcx, signals);
+        tokio::time::timeout(Duration::from_secs(10), bumps.changed())
+            .await
+            .expect("the watcher's first pass must announce")
+            .unwrap();
+        assert_eq!(opens.attempts(), 1);
+        // From now on the switch is ready together with a cron change on every pass.
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![second];
+        gcx.workspace_changed_tx.as_ref().unwrap().send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while opens.attempts() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an endless stream of cron changes must not defer the project switch");
+        gcx.client_state.cancellation().cancel();
     }
 
     #[tokio::test]

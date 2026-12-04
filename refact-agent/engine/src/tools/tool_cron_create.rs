@@ -15,8 +15,8 @@ use crate::files_correction::get_active_project_path;
 use crate::scheduler::schedule::parse_schedule;
 use crate::scheduler::{
     delivery_kind, human_schedule_for_trigger as scheduler_human_schedule_for_trigger, next_run_ms,
-    push_from_value, push_schema, scheduler_timezone, session_cron_store, Action, AgentTarget,
-    CronStore, Delivery, Job, JsonFileCronStore, Trigger, delivery_from_value,
+    open_durable_cron_store, push_from_value, push_schema, scheduler_timezone, session_cron_store,
+    Action, AgentTarget, CronStore, Delivery, Job, Trigger, delivery_from_value,
 };
 use refact_core::chat_types::PushMode;
 use crate::tools::tools_description::{ToolDesc, ToolSource, ToolSourceType};
@@ -385,7 +385,7 @@ fn runtime_for_project(
 ) -> Result<CronCreateRuntime, String> {
     let durable_store = project_root
         .map(|project_root| {
-            JsonFileCronStore::new(project_root).map(|store| Arc::new(store) as Arc<dyn CronStore>)
+            open_durable_cron_store(project_root).map(|store| Arc::new(store) as Arc<dyn CronStore>)
         })
         .transpose()?;
     Ok(CronCreateRuntime {
@@ -692,6 +692,8 @@ mod tests {
 
     use super::*;
     use crate::scheduler::InMemoryCronStore;
+    #[cfg(unix)]
+    use crate::scheduler::JsonFileCronStore;
 
     fn fixed_now_ms() -> u64 {
         Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0)

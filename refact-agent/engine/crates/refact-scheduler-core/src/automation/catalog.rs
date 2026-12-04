@@ -172,6 +172,13 @@ pub struct AutomationCatalog {
     dir: Dir,
 }
 
+/// A legacy-jobs swap's result, and whether this swap renamed its document into place: a
+/// later failure (syncing the directory) leaves it visible all the same.
+pub(crate) struct CatalogSwap {
+    pub(crate) result: Result<CatalogDocument, String>,
+    pub(crate) renamed: bool,
+}
+
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
@@ -233,13 +240,36 @@ impl AutomationCatalog {
         expected_revision: u64,
         jobs: Vec<crate::types::Job>,
     ) -> Result<CatalogDocument, String> {
-        self.compare_and_swap_document(expected_revision, Vec::new(), Some(jobs))
+        self.swap_legacy_jobs(expected_revision, jobs).result
+    }
+    pub(crate) fn swap_legacy_jobs(
+        &self,
+        expected_revision: u64,
+        jobs: Vec<crate::types::Job>,
+    ) -> CatalogSwap {
+        let mut renamed = false;
+        let result = self.swap_document(expected_revision, Vec::new(), Some(jobs), &mut renamed);
+        CatalogSwap {
+            result,
+            renamed,
+        }
     }
     fn compare_and_swap_document(
         &self,
         expected_revision: u64,
         definitions: Vec<Definition>,
         jobs: Option<Vec<crate::types::Job>>,
+    ) -> Result<CatalogDocument, String> {
+        self.swap_document(expected_revision, definitions, jobs, &mut false)
+    }
+    /// `renamed` is set once the new document is renamed into place: from then on the swap is
+    /// visible, even if syncing the directory afterwards fails.
+    fn swap_document(
+        &self,
+        expected_revision: u64,
+        definitions: Vec<Definition>,
+        jobs: Option<Vec<crate::types::Job>>,
+        renamed: &mut bool,
     ) -> Result<CatalogDocument, String> {
         let lock = regular(&self.dir, ".automations.catalog.lock", true, true)?.into_std();
         lock.lock().map_err(err)?;
@@ -284,6 +314,11 @@ impl AutomationCatalog {
             self.dir
                 .rename(&temporary, &self.dir, "automations.json")
                 .map_err(err)?;
+            *renamed = true;
+            #[cfg(test)]
+            if super::tests::take_failure_after_catalog_rename() {
+                return Err("injected failure after the catalog rename".into());
+            }
             self.dir.open(".").map_err(err)?.sync_all().map_err(err)
         })();
         if result.is_err() {

@@ -13,6 +13,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// Releases a blocked fixture hook even when the test fails before it writes the file itself.
+#[cfg(unix)]
+struct ReleaseOnDrop(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "release");
+    }
+}
+
 async fn test_context() -> (tempfile::TempDir, Arc<GlobalContext>) {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("project");
@@ -219,13 +230,22 @@ async fn blocked_precompact_finalization(drop_future: bool) {
     let (dir, gcx) = test_context().await;
     let entered = dir.path().join("entered");
     let release = dir.path().join("release");
+    let _release = ReleaseOnDrop(release.clone());
+    let expired = dir.path().join("expired");
+    let acknowledged = dir.path().join("acknowledged");
     let post = dir.path().join("post");
+    // The wait is finite so a stray hook cannot outlive the test; reaching its end leaves a
+    // marker the test rejects, and only a hook that saw the release acknowledges it.
     write_hooks(
         &gcx,
         Some(&format!(
-            "touch {}; while [ ! -f {} ]; do sleep 0.01; done; echo policy-block >&2; exit 2",
+            "touch {}; for i in $(seq 1 3000); do [ -f {} ] && break; sleep 0.01; done; \
+             [ -f {} ] || {{ touch {}; exit 97; }}; touch {}; echo policy-block >&2; exit 2",
             entered.display(),
-            release.display()
+            release.display(),
+            release.display(),
+            expired.display(),
+            acknowledged.display()
         )),
         Some(&format!("touch {}", post.display())),
     )
@@ -327,6 +347,12 @@ async fn blocked_precompact_finalization(drop_future: bool) {
     assert!(!post.exists());
     assert!(!crate::chat::delivery::drain_deliveries_at_boundary(app, session.clone()).await);
     assert_eq!(session.lock().await.messages.len(), 4);
+    assert!(
+        !expired.exists(),
+        "the PreCompact barrier expired before the test released it"
+    );
+    // A dropped wrapper kills the hook before the release; otherwise the hook saw it.
+    assert_eq!(acknowledged.exists(), !drop_future);
 }
 
 #[cfg(unix)]
@@ -352,13 +378,22 @@ async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_he
     let (dir, gcx) = test_context().await;
     let entered = dir.path().join("post-entered");
     let release = dir.path().join("post-release");
+    let _release = ReleaseOnDrop(release.clone());
+    let expired = dir.path().join("post-expired");
+    let acknowledged = dir.path().join("post-acknowledged");
+    // Finite like the PreCompact barrier, with the same expiry marker and acknowledgement: the
+    // PostCompact outcome itself is discarded, so only the files show what the hook saw.
     write_hooks(
         &gcx,
         None,
         Some(&format!(
-            "touch {}; while [ ! -f {} ]; do sleep 0.01; done",
+            "touch {}; for i in $(seq 1 3000); do [ -f {} ] && break; sleep 0.01; done; \
+             [ -f {} ] || {{ touch {}; exit 97; }}; touch {}",
             entered.display(),
-            release.display()
+            release.display(),
+            release.display(),
+            expired.display(),
+            acknowledged.display()
         )),
     )
     .await;
@@ -435,4 +470,12 @@ async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_he
     drop(s);
     tokio::fs::write(release, "release").await.unwrap();
     commit.await.unwrap();
+    assert!(
+        !expired.exists(),
+        "the PostCompact barrier expired before the test released it"
+    );
+    assert!(
+        acknowledged.exists(),
+        "the PostCompact hook must have seen the release"
+    );
 }
