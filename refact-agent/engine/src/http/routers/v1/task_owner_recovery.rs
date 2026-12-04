@@ -38,6 +38,7 @@ struct Confirmation {
     worker: Weak<GlobalContext>,
     dir: PathBuf,
     request: Request,
+    provenance: Option<(String, String)>,
     expires: Instant,
 }
 
@@ -95,7 +96,7 @@ async fn authenticate(
     let check = crate::daemon::proxy::RecoveryOperatorCheck {
         receipt,
         project: cmdline.project_id.clone(),
-        operation: format!("{method} /v1/tasks/{task}/board/owner-recovery{suffix}"),
+        operation: format!("{method} /v1/tasks/{task}/board/{suffix}"),
     };
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -121,36 +122,34 @@ async fn lock_board(
     task: &str,
     project_root: &FsPath,
 ) -> Result<(BoardLockGuard, TaskBoard), ApiError> {
-    storage::load_task_meta(app.gcx.clone(), task)
-        .await
-        .map_err(|message| error(StatusCode::NOT_FOUND, "task_not_found", message))?;
-    let (dir, guard) = storage::locked_task_dir(app.gcx.clone(), task)
-        .await
-        .map_err(storage_error)?;
+    storage::validate_task_id(task).map_err(storage_error)?;
     let project_root =
         dunce::canonicalize(project_root).map_err(|e| storage_error(e.to_string()))?;
-    if dir != project_root.join(".refact/tasks").join(task) {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "project_task_required",
-            "Recovery is only available for tasks stored in this project",
-        ));
-    }
-    for ancestor in dir.ancestors().take(3) {
-        if !tokio::fs::symlink_metadata(ancestor)
-            .await
-            .map_err(|e| storage_error(e.to_string()))?
-            .is_dir()
-        {
-            return Err(storage_error("Unsafe recovery task directory"));
+    let dir = project_root.join(".refact/tasks").join(task);
+    for path in [project_root.join(".refact"), project_root.join(".refact/tasks"), dir.clone()] {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(meta) if meta.is_dir() => {},
+            Ok(_) => return Err(storage_error("Unsafe recovery task directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(match storage::find_task_dir_for_mutation(app.gcx.clone(), task).await {
+                    Ok(_) => error(StatusCode::FORBIDDEN, "project_task_required", "Recovery is only available for tasks stored in this project"),
+                    Err(storage::TaskDirLookupError::NotFound(_)) => error(StatusCode::NOT_FOUND, "task_not_found", "Task not found in this project"),
+                    Err(storage::TaskDirLookupError::InvalidId(message) | storage::TaskDirLookupError::Other(message)) => storage_error(message),
+                });
+            }
+            Err(e) => return Err(storage_error(e.to_string())),
         }
     }
+    let pin = storage::PinnedTaskRead::capture(dir.clone()).await.map_err(storage_error)?;
+    let guard = crate::tasks::board_lock::acquire_board(&dir).await.map_err(storage_error)?;
+    if guard.dir() != dir {
+        return Err(storage_error("Recovery task directory changed while locking"));
+    }
+    pin.validate().await.map_err(storage_error)?;
     storage::require_regular_task_file(&dir.join("board.yaml"))
         .await
         .map_err(storage_error)?;
-    storage::require_regular_task_file(&dir.join("meta.yaml"))
-        .await
-        .map_err(storage_error)?;
+    pin.load_meta(task).await.map_err(storage_error)?;
     let board = storage::load_board_locked(app.gcx.clone(), task, &guard)
         .await
         .map_err(storage_error)?;
@@ -197,7 +196,7 @@ pub(super) async fn status(
     Path(task): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let root = authenticate(&app, &headers, &task, "GET", "").await?;
+    let root = authenticate(&app, &headers, &task, "GET", "owner-recovery").await?;
     let (guard, board) = lock_board(&app, &task, &root).await?;
     let state = custody::planner_owner_state(&app.gcx, guard.dir(), &task, &board)
         .await
@@ -215,7 +214,7 @@ pub(super) async fn preview(
     headers: HeaderMap,
     Json(req): Json<Request>,
 ) -> Result<Json<Value>, ApiError> {
-    let root = authenticate(&app, &headers, &task, "POST", "/preview").await?;
+    let root = authenticate(&app, &headers, &task, "POST", "owner-recovery/preview").await?;
     prepare_recovery(&app, &task, &root, req).await
 }
 
@@ -227,6 +226,15 @@ async fn prepare_recovery(
 ) -> Result<Json<Value>, ApiError> {
     let (guard, board) = lock_board(app, task, root).await?;
     check_request(app, task, guard.dir(), &board, &req).await?;
+    confirmation(app, guard.dir(), req, None)
+}
+
+fn confirmation(
+    app: &AppState,
+    dir: &FsPath,
+    req: Request,
+    provenance: Option<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
     let token = uuid::Uuid::new_v4().to_string();
     let mut confirmations = CONFIRMATIONS
         .lock()
@@ -250,15 +258,16 @@ async fn prepare_recovery(
         token,
         Confirmation {
             worker: std::sync::Arc::downgrade(&app.gcx),
-            dir: guard.dir().to_owned(),
+            dir: dir.to_owned(),
             request: req,
+            provenance,
             expires: now + Duration::from_secs(120),
         },
     );
     Ok(result)
 }
 
-fn consume(app: &AppState, dir: &FsPath, req: &Request, token: &str) -> Result<(), ApiError> {
+fn consume(app: &AppState, dir: &FsPath, req: &Request, token: &str, provenance: Option<&(String, String)>) -> Result<(), ApiError> {
     let mut confirmations = CONFIRMATIONS
         .lock()
         .map_err(|_| storage_error("Operator confirmation store unavailable"))?;
@@ -266,6 +275,7 @@ fn consume(app: &AppState, dir: &FsPath, req: &Request, token: &str) -> Result<(
         entry.expires > Instant::now()
             && entry.dir == dir
             && entry.request == *req
+            && entry.provenance.as_ref() == provenance
             && entry.worker.ptr_eq(&std::sync::Arc::downgrade(&app.gcx))
     }) {
         confirmations.remove(token);
@@ -284,7 +294,7 @@ pub(super) async fn apply(
     headers: HeaderMap,
     Json(body): Json<ApplyRequest>,
 ) -> Result<Json<TaskBoard>, ApiError> {
-    let root = authenticate(&app, &headers, &task, "POST", "").await?;
+    let root = authenticate(&app, &headers, &task, "POST", "owner-recovery").await?;
     apply_recovery(&app, &task, &root, body).await
 }
 
@@ -300,7 +310,7 @@ async fn apply_recovery(
         target_chat_id: body.target_chat_id,
     };
     let (guard, board) = lock_board(app, task, root).await?;
-    consume(app, guard.dir(), &req, &body.confirmation_token)?;
+    consume(app, guard.dir(), &req, &body.confirmation_token, None)?;
     check_request(app, task, guard.dir(), &board, &req).await?;
     let recovered =
         storage::commit_recovered_owner(app.gcx.clone(), task, guard, &board, &req.target_chat_id)
@@ -312,9 +322,156 @@ async fn apply_recovery(
     Ok(Json(recovered))
 }
 
+async fn provenance_proof(
+    app: &AppState,
+    task: &str,
+    guard: &BoardLockGuard,
+) -> Result<(Request, (String, String), std::fs::File), ApiError> {
+    let conflict = |message| error(StatusCode::CONFLICT, "provenance_repair_refused", message);
+    let (board, fingerprint) = storage::stale_bootstrap_board(&app.gcx, guard)
+        .await
+        .map_err(conflict)?;
+    let owner = board.owner_chat_id.ok_or_else(|| conflict("Planner owner missing".into()))?;
+    crate::chat::trajectories::validate_trajectory_id(&owner)
+        .map_err(|_| conflict("Invalid planner owner".into()))?;
+    let directory = guard.dir().join("trajectories/planner");
+    for dir in [guard.dir().join("trajectories"), directory.clone()] {
+        if !tokio::fs::symlink_metadata(&dir).await.map_err(|e| conflict(e.to_string()))?.is_dir() {
+            return Err(conflict("Unsafe planner directory".into()));
+        }
+    }
+    let path = directory.join(format!("{owner}.json"));
+    storage::require_regular_task_file(&path).await.map_err(conflict)?;
+    let backing = crate::chat::trajectories::lock_trajectory_backing(&path).await.map_err(conflict)?;
+    let body = crate::coordination::board_bootstrap::read_bounded(
+        &path, guard.dir(), crate::file_activity::settings().max_work_history_bytes,
+    )
+    .await
+    .map_err(|_| conflict("Planner trajectory unavailable".into()))?;
+    let mut value: Value = serde_json::from_str(&body).map_err(|e| conflict(e.to_string()))?;
+    if !custody::is_saved_planner_identity(&value, task, &owner, true) {
+        return Err(conflict("Saved planner identity does not match board owner".into()));
+    }
+    let messages = value.get_mut("messages").filter(|messages| messages.is_array())
+        .ok_or_else(|| conflict("Saved planner messages are missing".into()))?.take();
+    tokio::task::spawn_blocking(move || crate::chat::trajectories::parse_stored_messages(messages))
+        .await.map_err(|e| conflict(e.to_string()))?.map_err(|e| conflict(e.to_string()))?;
+    use sha2::{Digest, Sha256};
+    Ok((Request {
+        expected_owner_chat_id: owner.clone(),
+        expected_owner_epoch: board.owner_epoch,
+        target_chat_id: owner,
+    }, (fingerprint, hex::encode(Sha256::digest(body.as_bytes()))), backing))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProvenanceApproval {
+    confirmation_token: String,
+}
+
+pub(super) async fn preview_provenance(
+    State(app): State<AppState>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let root = authenticate(&app, &headers, &task, "POST", "provenance-repair/preview").await?;
+    prepare_provenance(&app, &task, &root).await
+}
+
+async fn prepare_provenance(app: &AppState, task: &str, root: &FsPath) -> Result<Json<Value>, ApiError> {
+    let (guard, _) = lock_board(app, task, root).await?;
+    let (request, proof, _backing) = provenance_proof(app, task, &guard).await?;
+    let Json(mut result) = confirmation(app, guard.dir(), request, Some(proof.clone()))?;
+    result["board_revision"] = json!(1);
+    result["board_sha256"] = json!(proof.0);
+    result["planner_sha256"] = json!(proof.1);
+    result["approval"] = json!("Re-attest this empty board and trust the current planner owner. This does not transfer ownership or certify historical ownership.");
+    Ok(Json(result))
+}
+
+pub(super) async fn apply_provenance(
+    State(app): State<AppState>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ProvenanceApproval>,
+) -> Result<Json<TaskBoard>, ApiError> {
+    let root = authenticate(&app, &headers, &task, "POST", "provenance-repair").await?;
+    confirm_provenance(&app, &task, &root, &body.confirmation_token).await
+}
+
+async fn confirm_provenance(app: &AppState, task: &str, root: &FsPath, token: &str) -> Result<Json<TaskBoard>, ApiError> {
+    let (guard, _) = lock_board(app, task, root).await?;
+    let (request, proof, backing) = provenance_proof(app, task, &guard).await?;
+    consume(app, guard.dir(), &request, token, Some(&proof))?;
+    let board = storage::repair_stale_bootstrap_board(app.gcx.clone(), task, &guard, &proof.0)
+        .await.map_err(storage_error)?;
+    drop(backing);
+    drop(guard);
+    tracing::info!(%task, owner = %request.expected_owner_chat_id, "Operator re-attested empty stale bootstrap board");
+    crate::tasks::events::emit_task_event(app.gcx.clone(), crate::tasks::events::TaskEvent::BoardChanged {
+        task_id: task.into(), rev: board.rev, board: board.clone(),
+    }).await;
+    Ok(Json(board))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provenance_repair_confirms_exact_board_and_planner_without_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = worker(tmp.path(), "provenance").await;
+        let task = storage::create_task(app.gcx.clone(), "Legacy bootstrap").await.unwrap().id;
+        let (owner, _) = storage::create_task_chat(app.gcx.clone(), &task, "task_planner")
+            .await.unwrap();
+        let dir = storage::find_task_dir(app.gcx.clone(), &task).await.unwrap();
+        let board_file = dir.join("board.yaml");
+        let saved = tokio::fs::read_to_string(&board_file).await.unwrap();
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(&saved).unwrap();
+        yaml["work_provenance"]["digest"] = serde_yaml::to_value(
+            crate::coordination::board_rows::board_digest(&TaskBoard::default()).unwrap()
+        ).unwrap();
+        let stale = serde_yaml::to_string(&yaml).unwrap();
+        tokio::fs::write(&board_file, &stale).await.unwrap();
+        let planner = dir.join(format!("trajectories/planner/{owner}.json"));
+        let original = tokio::fs::read_to_string(&planner).await.unwrap();
+        let mut trajectory: Value = serde_json::from_str(&original).unwrap();
+        trajectory.as_object_mut().unwrap().remove("initial_planner_creation");
+        let original = serde_json::to_string(&trajectory).unwrap();
+        tokio::fs::write(&planner, &original).await.unwrap();
+
+        let preview = || prepare_provenance(&app, &task, tmp.path());
+        let unsupported = format!("{stale}future_field: preserve me\n");
+        tokio::fs::write(&board_file, &unsupported).await.unwrap();
+        assert!(preview().await.is_err());
+        assert_eq!(tokio::fs::read_to_string(&board_file).await.unwrap(), unsupported);
+        tokio::fs::write(&board_file, &stale).await.unwrap();
+        let Json(first) = preview().await.unwrap();
+        let unauthorized = preview_provenance(State(app.clone()), Path(task.clone()), HeaderMap::new()).await;
+        assert_eq!(unauthorized.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(first["expected_owner_chat_id"], owner);
+        let token = first["confirmation_token"].as_str().unwrap();
+        tokio::fs::write(&planner, format!("{original}\n")).await.unwrap();
+        assert!(confirm_provenance(&app, &task, tmp.path(), token).await.is_err());
+        assert_eq!(tokio::fs::read_to_string(&board_file).await.unwrap(), stale);
+        tokio::fs::write(&planner, &original).await.unwrap();
+        tokio::fs::write(&board_file, format!("{stale}\n")).await.unwrap();
+        assert!(confirm_provenance(&app, &task, tmp.path(), token).await.is_err());
+        tokio::fs::write(&board_file, &stale).await.unwrap();
+        let Json(next) = preview().await.unwrap();
+        let token = next["confirmation_token"].as_str().unwrap();
+        let Json(repaired) = confirm_provenance(&app, &task, tmp.path(), token).await.unwrap();
+        assert_eq!(repaired.rev, 2);
+        assert_eq!(repaired.owner_chat_id.as_deref(), Some(owner.as_str()));
+        let before: TaskBoard = serde_yaml::from_str(&stale).unwrap();
+        assert_eq!(before.owner_custody, repaired.owner_custody);
+        let saved: serde_yaml::Value = serde_yaml::from_str(&tokio::fs::read_to_string(&board_file).await.unwrap()).unwrap();
+        let provenance: crate::coordination::board_rows::BoardProvenance = serde_yaml::from_value(saved["work_provenance"].clone()).unwrap();
+        assert!(provenance.authority_valid_for(&repaired, &crate::file_activity::settings()));
+        assert!(confirm_provenance(&app, &task, tmp.path(), token).await.is_err());
+    }
 
     async fn worker(root: &FsPath, label: &str) -> AppState {
         let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(

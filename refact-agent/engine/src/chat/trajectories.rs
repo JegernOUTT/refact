@@ -3678,6 +3678,8 @@ async fn load_trajectory_candidate_with_delivery_view(
 
     let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
     let restore_chat_id = chat_id.to_string();
+    let is_task_planner = t["mode"].as_str() == Some("task_planner")
+        && t["task_meta"]["role"].as_str() == Some("planner");
 
     let messages_value = t
         .as_object_mut()
@@ -3714,6 +3716,12 @@ async fn load_trajectory_candidate_with_delivery_view(
                 return None;
             }
         };
+        if let Some(first) = messages.first_mut().filter(|message| {
+            is_task_planner && message.role == "assistant" && message.tool_calls.is_none()
+                && message.content.content_text_only() == PLANNER_GREETING
+        }) {
+            *first = planner_greeting(first.message_id.clone());
+        }
         fix_tool_call_indexes(&mut messages);
 
         for (message_index, msg) in messages.iter_mut().enumerate() {
@@ -4591,14 +4599,7 @@ pub(crate) async fn save_initial_task_chat_trajectory(
     .await
 }
 
-pub(crate) async fn save_initial_task_chat(
-    gcx: Arc<GlobalContext>,
-    chat_id: &str,
-    mode: &str,
-    task_meta: TaskMeta,
-    creation: Option<&str>,
-) -> Result<(), String> {
-    let greeting = "## 🎯 Task Planner
+const PLANNER_GREETING: &str = "## 🎯 Task Planner
 
 I'm your **Task Planner**. I handle the complete task lifecycle - from investigation to execution.
 
@@ -4622,14 +4623,24 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
 
 **Ready when you are!** Tell me what you'd like to build or fix.";
 
-    let greeting_msg = ChatMessage {
-        message_id: Uuid::new_v4().to_string(),
-        role: "assistant".to_string(),
-        content: ChatContent::SimpleText(greeting.to_string()),
-        finish_reason: Some("stop".to_string()),
-        ..Default::default()
-    };
+fn planner_greeting(message_id: String) -> ChatMessage {
+    let mut message = super::internal_roles::event(
+        super::internal_roles::EventSubkind::SystemNotice,
+        "task.planner_welcome",
+        json!({}),
+        PLANNER_GREETING,
+    );
+    message.message_id = message_id;
+    message
+}
 
+pub(crate) async fn save_initial_task_chat(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+    mode: &str,
+    task_meta: TaskMeta,
+    creation: Option<&str>,
+) -> Result<(), String> {
     let snapshot = TrajectorySnapshot {
         generation_baseline: None,
         persistence: None,
@@ -4647,7 +4658,7 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
         mode: mode.to_string(),
         tool_use: "agent".to_string(),
         messages: if mode == "task_planner" {
-            vec![greeting_msg]
+            vec![planner_greeting(Uuid::new_v4().to_string())]
         } else {
             Vec::new()
         },

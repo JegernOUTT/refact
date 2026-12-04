@@ -420,6 +420,7 @@ fn board_owner_recovery_endpoint(path: &str) -> bool {
                 && matches!(
                     tail,
                     "board/owner-recovery" | "board/owner-recovery/preview"
+                        | "board/provenance-repair" | "board/provenance-repair/preview"
                 )
         })
 }

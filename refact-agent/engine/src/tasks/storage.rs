@@ -2177,6 +2177,61 @@ async fn write_board_locked(
     Ok(())
 }
 
+pub(crate) async fn stale_bootstrap_board(
+    gcx: &GlobalContext,
+    guard: &BoardLockGuard,
+) -> Result<(TaskBoard, String), String> {
+    let (path, bytes) = read_verified_board_content(guard).await.map_err(|e| e.to_string())?;
+    let (board, provenance) = read_board_content(gcx, path, &bytes).map_err(|e| e.to_string())?;
+    let raw: serde_yaml::Value = serde_yaml::from_str(&bytes).map_err(|e| e.to_string())?;
+    let mut canonical = serde_yaml::to_value(&board).map_err(|e| e.to_string())?;
+    canonical["work_provenance"] = serde_yaml::to_value(&provenance).map_err(|e| e.to_string())?;
+    if raw != canonical {
+        return Err("Board contains missing or unsupported fields".into());
+    }
+    let initial = TaskBoard::default();
+    let mut original = board.clone();
+    original.rev = 0;
+    original.owner_chat_id = None;
+    original.owner_epoch = 0;
+    original.owner_custody.clear();
+    let owner = board.owner_chat_id.as_deref();
+    if board.rev != 1 || board.owner_epoch != 1 || owner.is_none()
+        || !matches!(board.owner_custody.as_slice(), [c] if c.epoch == 1 && c.from.is_none() && Some(c.to.as_str()) == owner)
+        || serde_json::to_value(&original).map_err(|e| e.to_string())?
+            != serde_json::to_value(&initial).map_err(|e| e.to_string())?
+        || !provenance.authority_valid_for(&initial, &crate::file_activity::settings())
+    {
+        return Err("Board is not an empty stale bootstrap board".into());
+    }
+    use sha2::{Digest, Sha256};
+    Ok((board, hex::encode(Sha256::digest(bytes.as_bytes()))))
+}
+
+pub(crate) async fn repair_stale_bootstrap_board(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    guard: &BoardLockGuard,
+    digest: &str,
+) -> Result<TaskBoard, String> {
+    validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
+    let (mut board, current) = stale_bootstrap_board(&gcx, guard).await?;
+    if current != digest {
+        return Err("Board changed since preview".into());
+    }
+    board.rev += 1;
+    let provenance = board_rows::write_provenance(&board, None);
+    write_board_locked(&gcx, guard, guard.dir(), &board, &provenance).await?;
+    let (persisted, verified) = read_verified_board(&gcx, guard).await.map_err(|e| e.to_string())?;
+    if !verified.authority_valid_for(&persisted, &crate::file_activity::settings())
+        || serde_json::to_value(&persisted).map_err(|e| e.to_string())?
+            != serde_json::to_value(&board).map_err(|e| e.to_string())?
+    {
+        return Err("Repaired board could not be verified".into());
+    }
+    Ok(board)
+}
+
 pub(crate) async fn commit_recovered_owner(
     gcx: Arc<GlobalContext>,
     task_id: &str,

@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planner_authority_actions_do_not_require_approval() {
+    async fn sensitive_planner_authority_actions_require_human_approval() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(
             &gcx.config_dir,
@@ -721,6 +721,7 @@ mod tests {
             id: "review-policy-test".into(),
             mode: "task_planner".into(),
             autonomous_no_confirm: true,
+            auto_approve_dangerous_commands: true,
             ..Default::default()
         };
         let tool = "task_board_authority";
@@ -757,6 +758,14 @@ mod tests {
         )
         .await;
         assert!(denials.is_empty(), "{denials:?}");
-        assert!(asks.is_empty(), "{asks:?}");
+        use crate::chat::tools::ForcedAsk;
+        assert_eq!(
+            asks.iter().map(|ask| (ask.tool_call_id.as_str(), ask.rule.as_str())).collect::<Vec<_>>(),
+            [
+                ("claim", ForcedAsk::BoardOwnership.rule()),
+                ("transfer", ForcedAsk::BoardOwnership.rule()),
+                ("set", ForcedAsk::BoardReviewPolicy.rule()),
+            ]
+        );
     }
 }

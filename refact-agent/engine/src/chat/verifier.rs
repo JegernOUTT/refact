@@ -307,6 +307,11 @@ pub(crate) struct RuntimeVerifierActor {
     scheduled_head: String,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static VERIFIER_DRAIN_PENDING: Arc<tokio::sync::Notify>;
+}
+
 impl RuntimeVerifierActor {
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
@@ -431,7 +436,7 @@ impl RuntimeVerifierActor {
         }
         if let Some(run) = app.agent_executions.get(&self.chat_id) {
             if Some(run.admission_generation()) != self.admission_generation || run.is_cancelled() {
-                return Err(stale());
+                return Err(format!("{}; execution admission changed", stale()));
             }
         }
         let queued = {
@@ -457,13 +462,15 @@ impl RuntimeVerifierActor {
             {
                 return Err(format!("{}; session interrupted", stale()));
             }
-            if !state_ok
-                || session.closed
+            if !state_ok {
+                return Err(format!("{}; worker is not at its finish boundary ({:?})", stale(), session.runtime.state));
+            }
+            if self.terminal_version.is_some_and(|version| session.trajectory_version != version) {
+                return Err(format!("{}; worker changed after completion", stale()));
+            }
+            if session.closed
                 || !Arc::ptr_eq(&self.abort, &session.abort_flag)
                 || !Arc::ptr_eq(&self.execution_abort, &session.execution_abort)
-                || self
-                    .terminal_version
-                    .is_some_and(|version| session.trajectory_version != version)
                 || task.role != "agents"
                 || task.task_id != self.task_id
                 || task.card_id.as_deref() != Some(&self.card_id)
@@ -476,7 +483,7 @@ impl RuntimeVerifierActor {
                 || crate::coordination::scope::session_source_root(&session).as_deref()
                     != Some(&self.source)
             {
-                return Err(stale());
+                return Err(format!("{}; worker session identity changed", stale()));
             }
             session.command_queue.len()
         };
@@ -512,18 +519,31 @@ impl RuntimeVerifierActor {
     }
 
     async fn wait_completed(&mut self, app: &AppState) -> Result<(), String> {
-        let mut events = self.session.lock().await.event_tx.subscribe();
+        let (mut events, state_changed) = {
+            let session = self.session.lock().await;
+            (session.event_tx.subscribe(), session.state_changed.clone())
+        };
         let wait = async {
             loop {
+                let changed = state_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 self.ensure_current(app, true).await?;
                 {
                     let session = self.session.lock().await;
-                    if session.runtime.state == refact_runtime_api::SessionState::Completed {
+                    // Completed is published before the accepted Send receipt is settled.
+                    if session.runtime.state == refact_runtime_api::SessionState::Completed
+                        && session.turn_depth == 0
+                        && session.commands_taken == 0
+                    {
                         self.terminal_version = Some(session.trajectory_version);
                         break;
                     }
                 }
+                #[cfg(test)]
+                let _ = VERIFIER_DRAIN_PENDING.try_with(|pending| pending.notify_one());
                 tokio::select! {
+                    _ = changed => {},
                     event = events.recv() => {
                         if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                             return Err("finished session events closed".to_string());
@@ -3580,6 +3600,59 @@ pub(crate) mod tests {
         );
         assert!(!gates.judge_allowed(), "the judge must not even be asked");
         assert!(!completion_decision(&gates, true).allowed);
+    }
+
+    #[tokio::test]
+    async fn verifier_pins_after_turn_and_command_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut completed = card("");
+        completed.id = "T-1".into();
+        write_task(tmp.path(), gcx.clone(), completed).await;
+        register_candidate(gcx.clone(), "task-1", "T-1", "model").await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let board = storage::load_board(gcx, "task-1").await.unwrap();
+        let request = VerifyCardRequest {
+            task_id: "task-1".into(),
+            card_id: "T-1".into(),
+            expected_state: Some(ExpectedCardState::from_card(board.rev, board.get_card("T-1").unwrap())),
+        };
+        let mut actor = RuntimeVerifierActor::after_finish(&app, &request).await.unwrap();
+        let session = actor.session.clone();
+        {
+            let mut live = session.lock().await;
+            live.turn_depth = 1;
+            live.commands_taken = 1;
+        }
+        let pending = Arc::new(tokio::sync::Notify::new());
+        {
+            let wait = VERIFIER_DRAIN_PENDING.scope(pending.clone(), actor.wait_completed(&app));
+            tokio::pin!(wait);
+            tokio::select! {
+                _ = pending.notified() => {},
+                result = &mut wait => panic!("verifier did not wait for the turn: {result:?}"),
+            }
+            {
+                let mut live = session.lock().await;
+                live.turn_depth = 0;
+                live.increment_version();
+                live.state_changed.notify_waiters();
+            }
+            tokio::select! {
+                _ = pending.notified() => {},
+                result = &mut wait => panic!("verifier did not wait for command settlement: {result:?}"),
+            }
+            {
+                let mut live = session.lock().await;
+                live.commands_taken = 0;
+                live.increment_version();
+                live.state_changed.notify_waiters();
+            }
+            wait.await.unwrap();
+        }
+        session.lock().await.increment_version();
+        assert!(actor.ensure_current(&app, false).await.unwrap_err().contains("worker changed after completion"));
     }
 
     #[tokio::test]

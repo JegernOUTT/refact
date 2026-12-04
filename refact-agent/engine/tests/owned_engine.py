@@ -433,12 +433,13 @@ def main():
                             *[str(tests / name) for name in (
                                 "test_owned_engine.py", "test_tool_jobs_smoke.py",
                                 "test_background_notifications_e2e.py", "test_pty_stdin_e2e.py",
-                                "test_scheduler_e2e.py", "test_hidden_roles_e2e.py")]], plugins=[results])
+                                "test_scheduler_e2e.py", "test_hidden_roles_e2e.py",
+                                "test_planner_board_ownership.py", "test_planner_lifecycle.py")]], plugins=[results])
         summary = {"binary_sha256": args.binary_sha256, "version": identity,
                    "passed": results.passed, "skipped": results.skipped, "pytest_exit": int(code)}
         (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary), flush=True)
-        raise SystemExit(int(code) or int(bool(results.skipped)) or int(results.passed != 18))
+        raise SystemExit(int(code) or int(bool(results.skipped)) or int(results.passed != 20))
 
 
 if __name__ == "__main__":

@@ -2441,6 +2441,7 @@ async fn process_command_queue_inner(
             if !pinned && settings.sends.finish(&request_id, disposition) {
                 session.increment_version();
             }
+            session.state_changed.notify_waiters();
             if let Some(turn_id) = turn_id {
                 use refact_chat_api::TurnProgressStage;
                 let stage = if session.user_interrupt_flag.load(Ordering::Acquire) {

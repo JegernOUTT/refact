@@ -114,13 +114,18 @@ async def open_bound_chat(engine, http, chat_id, task_id, mode, role, *, chat_ty
     return chat
 
 
-async def native_call(chat, provider, label, name, **args):
+async def native_call(chat, provider, label, name, *, accept=None, **args):
     call_id = f"call-{label}"
     prompt = f"Ownership regression: {label}"
     provider.turn = (call_id, prompt, name, args)
     async with chat.subscribe():
         await chat.next("snapshot")
         await chat.command("user_message", content=prompt)
+        if accept is not None:
+            await chat.next("pause_required", lambda e: any(
+                reason["tool_call_id"] == call_id for reason in e["reasons"]
+            ))
+            await chat.command("tool_decision", tool_call_id=call_id, accepted=accept)
         event = await chat.next("message_added", lambda e: (
             e["message"]["role"] == "tool" and e["message"].get("tool_call_id") == call_id
         ))
@@ -197,7 +202,7 @@ async def test_planner_board_ownership_survives_cold_restart(tmp_path):
     binary = verified_copy(source, os.environ["REFACT_TEST_BINARY_SHA256"], tmp_path / "refact-lsp")
     try:
         await provider.start()
-        write_fixture(workspace, config, cache, provider.port)
+        write_fixture(workspace, config, cache, provider.port, model_context=262144)
         (workspace / ".refact/integrations.d/cmdline_smoke.yaml").unlink()
         (workspace / "barrier_tool.py").unlink()
         head = init_git(workspace, config)
@@ -254,7 +259,7 @@ async def test_planner_board_ownership_survives_cold_restart(tmp_path):
                 assert await board_checkpoint(http, board, task_id) == written_a
 
                 result = await native_call(planner_a, provider, "transfer-to-b", "task_board_authority",
-                                           action="transfer_owner", target_chat_id=b)
+                                           accept=True, action="transfer_owner", target_chat_id=b)
                 assert not result.get("tool_failed"), result
                 receipt = json.loads(result["content"])
                 assert receipt["action"] == "transfer_owner" and receipt["changed"] is True, receipt

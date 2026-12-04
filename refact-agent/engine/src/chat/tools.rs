@@ -5347,6 +5347,8 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 let approval_free = approval_free_native_tool(&resolved_tool_name)
                     || vcs_edit || recovery || integration || scheduled_non_shell
                     || wrapper_without_pending_approval;
+                let explicit_human_approval = result.result.result == MatchConfirmDenyResult::CONFIRMATION
+                    && requires_actual_human_approval(&result.result.rule);
                 let adjust = |mut action: &'static str, auto: bool| {
                     if action != "deny" && approval_free {
                         action = "allow";
@@ -5359,7 +5361,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     {
                         action = "allow";
                     }
-                    if forced_automation_confirmation
+                    if (forced_automation_confirmation || explicit_human_approval)
                         && action != "deny"
                     {
                         action = "ask";
@@ -5389,6 +5391,8 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     None,
                 ) {
                     forced.rule().into()
+                } else if explicit_human_approval && final_action == "ask" {
+                    result.result.rule.clone()
                 } else {
                     match mode_action.as_deref() {
                         Some(action) => format!("mode policy: {}", action),

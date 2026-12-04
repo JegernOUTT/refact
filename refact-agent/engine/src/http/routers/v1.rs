@@ -856,6 +856,14 @@ fn tasks_routes() -> Router<AppState> {
             post(task_owner_recovery::preview),
         )
         .route(
+            "/tasks/:task_id/board/provenance-repair/preview",
+            post(task_owner_recovery::preview_provenance),
+        )
+        .route(
+            "/tasks/:task_id/board/provenance-repair",
+            post(task_owner_recovery::apply_provenance),
+        )
+        .route(
             "/tasks/:task_id/cards/:card_id/comments",
             post(handle_create_card_comment),
         )
