@@ -514,6 +514,21 @@ pub(crate) async fn rebind_task_agents(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<usize, String> {
+    rebind_task_agents_with_status(gcx, task_id)
+        .await
+        .map(|result| result.rebound)
+}
+
+#[derive(Default)]
+pub(crate) struct AgentRebindStatus {
+    pub(crate) rebound: usize,
+    pub(crate) busy: bool,
+}
+
+pub(crate) async fn rebind_task_agents_with_status(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+) -> Result<AgentRebindStatus, String> {
     #[cfg(test)]
     if REBIND_FAILURE.try_with(|fail| *fail).unwrap_or(false) {
         return Err("injected custody reconciliation failure".into());
@@ -542,60 +557,44 @@ pub(crate) async fn rebind_task_agents(
             chats
         })
         .collect::<std::collections::HashSet<_>>();
-    for chat in chats {
-        if !gcx.chat_sessions.read().await.contains_key(&chat) {
-            if let Err(error) =
-                crate::chat::trajectories::rebind_persisted_task_agent(gcx.clone(), task_id, &chat)
-                    .await
-            {
-                tracing::warn!(%error, "persisted custody reconciliation deferred");
-            }
-        }
-    }
-    let sessions = gcx
-        .chat_sessions
-        .read()
-        .await
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
     let mut matching = Vec::new();
-    for session_arc in sessions {
-        let matches = session_arc.try_lock().is_ok_and(|session| {
-            session
-                .thread
-                .task_meta
-                .as_ref()
-                .is_some_and(|meta| meta.role == "agents" && meta.task_id == task_id)
-        });
-        if matches {
-            matching.push(session_arc);
+    for chat in chats {
+        let live = gcx.chat_sessions.read().await.get(&chat).cloned();
+        if let Some(session) = live {
+            matching.push(session);
+        } else if let Err(error) =
+            crate::chat::trajectories::rebind_persisted_task_agent(gcx.clone(), task_id, &chat)
+                .await
+        {
+            tracing::warn!(%error, "persisted custody reconciliation deferred");
         }
     }
+    let mut result = AgentRebindStatus::default();
     if matching.is_empty() {
-        return Ok(0);
+        return Ok(result);
     }
     let (_, guard) = match super::storage::locked_task_dir(gcx.clone(), task_id).await {
         Ok(locked) => locked,
         Err(error) => {
             tracing::warn!(%error, "live custody reconciliation deferred");
-            return Ok(0);
+            return Ok(result);
         }
     };
     let board = match super::storage::load_board_locked(gcx.clone(), task_id, &guard).await {
         Ok(board) => board,
         Err(error) => {
             tracing::warn!(%error, "live custody reconciliation deferred");
-            return Ok(0);
+            return Ok(result);
         }
     };
     let Some(owner) = current_planner_chat_id(&board) else {
-        return Ok(0);
+        return Ok(result);
     };
     let mut changed_sessions = Vec::new();
     for session_arc in matching {
         let changed = {
             let Ok(mut session) = session_arc.try_lock() else {
+                result.busy = true;
                 continue;
             };
             let Some(old) = session
@@ -655,7 +654,7 @@ pub(crate) async fn rebind_task_agents(
         }
     }
     drop(guard);
-    let rebound = changed_sessions.len();
+    result.rebound = changed_sessions.len();
     for (session_arc, chat, old, owner) in changed_sessions {
         if let Err(error) = gcx.agents.rebind_parent(&chat, &old, &owner).await {
             tracing::warn!(%error, "agent registry custody reconciliation deferred");
@@ -675,7 +674,7 @@ pub(crate) async fn rebind_task_agents(
             }
         }
     }
-    Ok(rebound)
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -737,7 +736,23 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(rebind_task_agents(app.gcx.clone(), &task).await.unwrap(), 1);
+        {
+            let held = session.lock().await;
+            let deferred = rebind_task_agents_with_status(app.gcx.clone(), &task)
+                .await
+                .unwrap();
+            assert!(deferred.busy);
+            assert_eq!(deferred.rebound, 0);
+            assert_eq!(
+                held.thread.task_meta.as_ref().unwrap().planner_chat_id.as_deref(),
+                Some("planner-test")
+            );
+        }
+        let settled = rebind_task_agents_with_status(app.gcx.clone(), &task)
+            .await
+            .unwrap();
+        assert!(!settled.busy);
+        assert_eq!(settled.rebound, 1);
         let live = session.lock().await;
         assert_eq!(live.runtime.state, SessionState::Generating);
         assert!(live.runtime.interruption.is_none());

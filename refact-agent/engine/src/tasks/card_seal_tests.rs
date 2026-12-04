@@ -79,7 +79,7 @@ async fn finish(fixture: &Fixture, success: bool) {
 }
 
 #[tokio::test]
-async fn failed_card_chat_is_sealed_even_after_agent_chat_id_is_cleared() {
+async fn failed_card_chat_is_sealed_with_or_without_retained_lineage() {
     let fixture = fixture().await;
 
     finish(&fixture, false).await;
@@ -89,8 +89,24 @@ async fn failed_card_chat_is_sealed_even_after_agent_chat_id_is_cleared() {
         .unwrap();
     let card = board.get_card("T-1").unwrap();
     assert_eq!(card.column, "failed");
-    assert!(card.agent_chat_id.is_none());
-    assert!(card.assignee.is_none());
+    assert_eq!(
+        card.agent_chat_id.as_deref(),
+        Some(fixture.agent_chat_id.as_str())
+    );
+    assert_eq!(card.assignee.as_deref(), Some("agent-1"));
+    assert_eq!(
+        seal_reason(&fixture.app, &fixture.agent_chat_id).await,
+        expected(&fixture, "failed")
+    );
+
+    storage::update_board_atomic(fixture.app.gcx.clone(), &fixture.task_id, |board| {
+        let card = board.get_card_mut("T-1").unwrap();
+        card.agent_chat_id = None;
+        card.assignee = None;
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         seal_reason(&fixture.app, &fixture.agent_chat_id).await,
         expected(&fixture, "failed")

@@ -1015,6 +1015,8 @@ impl Tool for ToolCancelAgent {
                 card_id
             )
         })?;
+        let app = ccx.lock().await.app.clone();
+        let attempt = crate::tasks::admission::Attempt::capture_for_app(&app, &agent_chat_id)?;
         let cleanup_target = if retain_worktree {
             CleanupTarget::None
         } else {
@@ -1051,8 +1053,9 @@ impl Tool for ToolCancelAgent {
         .await?;
 
         // Also invalidate queued setup; it has no chat session to receive Abort.
-        crate::tasks::admission::cancel_setup_and_wait(&agent_chat_id, CANCEL_AGENT_STOP_TIMEOUT)
-            .await?;
+        if let Some(attempt) = &attempt {
+            attempt.cancel_setup_and_wait(CANCEL_AGENT_STOP_TIMEOUT).await?;
+        }
         let push_report = push_if_card_current_and_live(
             planner.gcx.clone(),
             &planner.task_id,
@@ -1065,6 +1068,10 @@ impl Tool for ToolCancelAgent {
         .await?;
         let (stopped, stop_text) =
             abort_report_text(&push_report, planner.chat_facade.as_ref(), &agent_chat_id).await;
+        if stopped && attempt.as_ref().is_some_and(|attempt| attempt.is_current()) {
+            // An already-idle worker has no ending turn to synchronize for us.
+            crate::tasks::admission::synchronize(&app, &agent_chat_id).await;
+        }
 
         let mut cleanup_skipped_reason: Option<String> = None;
         let cleanup_result = if retain_worktree {

@@ -521,6 +521,8 @@ fn mark_finished_card(
             message: "Agent completed successfully".to_string(),
         });
     } else {
+        // A failed card is no longer dispatchable, but restart still needs the
+        // exact previous worker and checkout. Keep that lineage on the card.
         card.final_report = Some(format!("FAILED: {}", report.markdown));
         card.final_report_structured = report.structured.clone();
         card.column = "failed".to_string();
@@ -626,23 +628,6 @@ fn outcome_fragments_for_finish(
             Some(source_run.to_string()),
         )],
     }
-}
-
-fn clear_finished_agent_session(card: &mut BoardCard) {
-    card.agent_chat_id = None;
-    card.assignee = None;
-}
-
-fn clear_finished_agent_session_if_current(
-    card: &mut BoardCard,
-    expected_state: &ExpectedCardState,
-    board_rev: u64,
-) -> Result<(), String> {
-    if !expected_state.matches_board_card(board_rev, card) {
-        return Err("stale finish cleanup".to_string());
-    }
-    clear_finished_agent_session(card);
-    Ok(())
 }
 
 fn agents_active(cards: &[BoardCard]) -> usize {
@@ -1097,18 +1082,6 @@ impl Tool for ToolTaskAgentFinish {
             );
         }
 
-        if let Some(expected_state) = verifier_expected_state.filter(|_| !success && finished_ab_variant.is_none()) {
-            let card_id_clear = card_id.clone();
-            let _ = storage::update_board_atomic(gcx.clone(), &task_id, move |board| {
-                let board_rev = board.rev;
-                if let Some(c) = board.get_card_mut(&card_id_clear) {
-                    clear_finished_agent_session_if_current(c, &expected_state, board_rev)?;
-                }
-                Ok(())
-            })
-            .await;
-        }
-
         {
             let ccx_lock = ccx.lock().await;
             ccx_lock.abort_flag.store(true, Ordering::SeqCst);
@@ -1383,34 +1356,13 @@ mod tests {
         };
 
         mark_finished_card(&mut card, false, &report, None);
-        clear_finished_agent_session(&mut card);
 
         assert_eq!(card.column, "failed");
-        assert!(card.assignee.is_none());
-        assert!(card.agent_chat_id.is_none());
+        assert_eq!(card.assignee.as_deref(), Some("agent-1"));
+        assert_eq!(card.agent_chat_id.as_deref(), Some("agent-chat-1"));
         assert_eq!(card.agent_worktree.as_deref(), Some(worktree.as_str()));
         assert_eq!(card.agent_branch, branch);
         assert_eq!(card.agent_worktree_name, name);
-    }
-
-    #[test]
-    fn finish_failure_cleanup_preserves_restarted_owner() {
-        let mut card = test_card(None);
-        let report = ParsedFinishReport {
-            markdown: "agent failed".to_string(),
-            structured: None,
-        };
-        mark_finished_card(&mut card, false, &report, None);
-        let expected = ExpectedCardState::from_card(1, &card);
-        card.column = "doing".to_string();
-        card.assignee = Some("agent-2".to_string());
-        card.agent_chat_id = Some("agent-chat-2".to_string());
-
-        let error = clear_finished_agent_session_if_current(&mut card, &expected, 2).unwrap_err();
-
-        assert_eq!(error, "stale finish cleanup");
-        assert_eq!(card.assignee.as_deref(), Some("agent-2"));
-        assert_eq!(card.agent_chat_id.as_deref(), Some("agent-chat-2"));
     }
 
     #[test]

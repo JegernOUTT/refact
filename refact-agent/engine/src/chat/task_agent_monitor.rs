@@ -1678,6 +1678,11 @@ tokio::task_local! {
     static MONITOR_SWEEP: ();
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_CUSTODY_REBIND: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 pub(crate) fn signal(changed: &tokio::sync::Notify) {
     if MONITOR_SWEEP.try_with(|_| ()).is_err() {
         changed.notify_one();
@@ -1871,7 +1876,17 @@ async fn reconcile_monitor(
                 continue;
             }
         }
-        let _ = crate::tasks::custody::rebind_task_agents(app.gcx.clone(), task_id).await;
+        #[cfg(test)]
+        if let Ok((entered, resume)) = BEFORE_CUSTODY_REBIND.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        if crate::tasks::custody::rebind_task_agents_with_status(app.gcx.clone(), task_id)
+            .await
+            .is_ok_and(|result| result.busy)
+        {
+            next.ready(Instant::now() + Duration::from_secs(1));
+        }
         let sessions = app.chat.sessions.clone();
 
         for card in &board.cards {
@@ -2082,6 +2097,42 @@ fn attention_is(card: &BoardCard, kind: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_monitor_retries_busy_worker_custody_without_another_board_event() {
+        let (_temp, app, task_id, _, agent, planner) =
+            setup_monitor_case("doing", SessionState::WaitingUserInput, Duration::ZERO, vec![]).await;
+        app.chat.sessions.write().await.insert("successor".into(), Arc::new(AMutex::new(ChatSession::new("successor".into()))));
+        assert_eq!(planner.lock().await.chat_id, "planner-test");
+        storage::update_board_atomic(app.gcx.clone(), &task_id, |board| {
+            board.try_transfer_owner("planner-test", 1).unwrap();
+            board.try_transfer_owner("successor", 2).unwrap();
+            board.get_card_mut("T-1").unwrap().paused_at = Some(Utc::now().to_rfc3339());
+            Ok(())
+        }).await.unwrap();
+        tokio::time::pause();
+        let _ = futures::FutureExt::now_or_never(app.gcx.task_monitor_changed.notified());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (tx, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = tokio::spawn(BEFORE_CUSTODY_REBIND.scope((entered.clone(), resume.clone()),
+            run_monitor(app.clone(), move |deadline| { tx.send(deadline).unwrap(); })));
+        entered.notified().await;
+        let held = agent.lock().await;
+        let before = tokio::time::Instant::now();
+        resume.notify_one();
+        let deadline = sweeps.recv().await.unwrap().expect("busy custody must schedule a retry");
+        assert!(deadline >= before + Duration::from_secs(1));
+        assert_eq!(held.thread.task_meta.as_ref().unwrap().planner_chat_id.as_deref(), Some("planner-test"));
+        drop(held);
+        tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        entered.notified().await;
+        resume.notify_one();
+        assert_eq!(sweeps.recv().await.unwrap(), None);
+        assert_eq!(agent.lock().await.thread.task_meta.as_ref().unwrap().planner_chat_id.as_deref(), Some("successor"));
+        app.gcx.shutdown.cancel();
+        monitor.await.unwrap();
+    }
 
     #[tokio::test]
     async fn agent_monitor_sleeps_until_event_then_detects_stall_at_deadline() {

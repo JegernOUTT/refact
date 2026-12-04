@@ -100,14 +100,10 @@ impl RestartRecovery {
                     .into(),
             );
         }
-        if let Some(chat) = old_chat.as_deref().filter(|_| attempt.is_some()) {
-            let expected_scope = crate::tasks::admission::board_scope(source.project(), planner);
-            if !app.work_scheduler.snapshot().tickets.iter().any(|ticket| {
-                ticket.run.work == refact_work_core::WorkKey::trajectory(chat.to_string())
-                    && ticket.scope == expected_scope
-            }) {
-                return Err("Previous admission has no matching planner/project scope; force cannot stop it".into());
-            }
+        if let Some(chat) = old_chat.as_deref() {
+            crate::tasks::admission::Attempt::verify_restart_admission(
+                app, chat, attempt.as_ref(), &crate::tasks::admission::board_scope(source.project(), planner),
+            )?;
         }
         let mut persisted = None;
         let mut pre_session = None;
@@ -158,15 +154,7 @@ impl RestartRecovery {
                         .is_some_and(|interruption| {
                             interruption.condition == "needs_fresh_admission"
                         })),
-                session.turn_depth > 0
-                    || session
-                        .queue_processor_running
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    || matches!(
-                        session.runtime.state,
-                        refact_runtime_api::SessionState::Generating
-                            | refact_runtime_api::SessionState::ExecutingTools
-                    ),
+                Self::session_busy(&session),
             )
         } else if let Some(chat) = old_chat.as_deref() {
             crate::chat::trajectories::validate_trajectory_id(chat)
@@ -427,6 +415,11 @@ impl RestartRecovery {
         } {
             return Err("Previous admission changed before stop; checkout retained".into());
         }
+        if let Some(chat) = self.old_chat.as_deref() {
+            crate::tasks::admission::Attempt::verify_restart_admission(
+                app, chat, self.attempt.as_ref(), &crate::tasks::admission::board_scope(source.project(), planner),
+            )?;
+        }
         if let Some(attempt) = &self.attempt {
             if !attempt.belongs_to(app) {
                 return Err("Previous admission changed before stop; checkout retained".into());
@@ -469,10 +462,8 @@ impl RestartRecovery {
                 changed.as_mut().enable();
                 let session_busy = if let Some(session) = &self.session {
                     let session = session.lock().await;
-                    session.turn_depth > 0
+                    Self::session_busy(&session)
                         || session.queue_processor_running.load(std::sync::atomic::Ordering::SeqCst)
-                        || matches!(session.runtime.state,
-                            refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools)
                 } else {
                     false
                 };
@@ -524,6 +515,19 @@ impl RestartRecovery {
         Ok(())
     }
 
+    // The queue processor also waits on an empty queue between turns. Its
+    // presence is not active work; stop() still joins it after sealing the chat.
+    fn session_busy(session: &crate::chat::types::ChatSession) -> bool {
+        session.turn_depth > 0
+            || session.commands_taken > 0
+            || !session.command_queue.is_empty()
+            || session.native_commands_in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+            || session.has_runner_lease()
+            || session.is_pending_wake_up()
+            || matches!(session.runtime.state,
+                refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools)
+    }
+
     fn session_state(session: &crate::chat::types::ChatSession) -> Result<Value, String> {
         serde_json::to_value((
             &session.thread,
@@ -540,6 +544,7 @@ impl RestartRecovery {
             session.runtime.state,
             &session.approval_wrapper_calls,
             session.pending_browser_message.is_some(),
+            Self::session_busy(session),
         ))
         .map_err(|error| error.to_string())
     }
@@ -587,6 +592,9 @@ impl RestartRecovery {
         }
         if crate::tasks::admission::Attempt::capture_for_app(app, chat)?.is_some()
             || app.agent_executions.get(chat).is_some()
+            || app.work_scheduler.snapshot().tickets.iter().any(|ticket| {
+                ticket.run.work == refact_work_core::WorkKey::trajectory(chat.to_owned())
+            })
         {
             return Err("Previous attempt reacquired ownership while queued".into());
         }
@@ -995,11 +1003,44 @@ async fn get_worktree_meta_for_resume(
         || dunce::canonicalize(wt_path).ok().as_ref() != Some(&view.meta.root)
         || view.meta.kind != "task_agent"
         || view.meta.source_workspace_root != source.root()
-        || view.meta.agent_id.is_none()
+        || card.assignee.is_none()
+        || view.meta.agent_id != card.assignee
+        || !view.references.iter().any(|reference| {
+            reference.kind == "task_agent"
+                && reference.agent_id == card.assignee
+                && reference.chat_id.is_some()
+                && reference.chat_id == card.agent_chat_id
+                && reference.task_id == view.meta.task_id
+                && reference.card_id == view.meta.card_id
+        })
     {
         return Err("Retained worktree identity does not match the restarted card".into());
     }
     service.validate_worktree_meta_strict(&view.meta).await
+}
+
+async fn rollback_resumed_checkout(
+    gcx: Arc<GlobalContext>,
+    source: &AcceptedAgentSource,
+    task_id: &str,
+    planner: &str,
+    original: &BoardCard,
+    service: &WorktreeService,
+    rebound: &WorktreeMeta,
+    new_chat: &str,
+    old_agent: &str,
+    old_chat: &str,
+    error: String,
+) -> Result<String, String> {
+    source.reconcile(gcx.clone(), true, &error).await.map_err(|reason| {
+        format!("{error}; replacement claim changed before rollback: {reason}")
+    })?;
+    let board = storage::load_board(gcx, task_id).await?;
+    board.require_owner(planner)?;
+    ensure_restart_source_current(board.get_card(&original.id).ok_or("Restart card removed")?, original)?;
+    service.rebind_task_agent_attempt(rebound, new_chat, old_agent, old_chat)
+        .await.map_err(|reason| format!("{error}; checkout ownership rollback failed: {reason}"))?;
+    Err(error)
 }
 
 pub struct ToolTaskRestartAgent;
@@ -1684,8 +1725,8 @@ impl ToolTaskRestartAgent {
         recovery: &RestartRecovery,
     ) -> Result<String, String> {
         let gcx = app.gcx.clone();
-        let original_card = card.clone();
-
+        let old_chat = card.agent_chat_id.as_deref().ok_or("Previous worker chat missing")?;
+        let old_agent = card.assignee.as_deref().ok_or("Previous agent identity missing")?;
         let worktree_meta =
             get_worktree_meta_for_resume(gcx.clone(), source, task_id, card).await?;
         let card_id_owned = card_id.to_string();
@@ -1714,6 +1755,35 @@ impl ToolTaskRestartAgent {
         source.record_pre_session(&linked);
 
         let _ = storage::update_task_stats(gcx.clone(), task_id).await;
+        let service = WorktreeService::new_async(gcx.cache_dir.clone(), source.root().to_path_buf()).await?;
+        // The checkout's metadata and reference must identify the same attempt
+        // as the board and new thread, including for the finish-time verifier.
+        let rebound = service
+            .rebind_task_agent_attempt(&worktree_meta, old_chat, agent_id, agent_chat_id)
+            .await;
+        let rebound = match rebound {
+            Ok(meta) => meta,
+            Err(error) => {
+                // A durability error can follow the atomic registry rename. Never
+                // dispatch on an errored write, or restore the old board blindly.
+                let mut replacement = worktree_meta.clone();
+                replacement.agent_id = Some(agent_id.into());
+                match service.get_worktree(&worktree_meta.id).await {
+                    Ok(view) if view.meta == worktree_meta => return Err(error),
+                    Ok(view) if view.meta == replacement => {
+                        return rollback_resumed_checkout(
+                            gcx, source, task_id, planner_chat_id, card, &service,
+                            &replacement, agent_chat_id, old_agent, old_chat, error,
+                        ).await;
+                    }
+                    _ => {
+                        let error = format!("{error}; checkout ownership is uncertain; inspect retained checkout");
+                        source.reconcile(gcx, false, &error).await?;
+                        return Err(error);
+                    }
+                }
+            }
+        };
 
         if let Err(e) = self
             .create_and_dispatch_session(
@@ -1728,23 +1798,17 @@ impl ToolTaskRestartAgent {
                 model,
                 &agent_id,
                 &agent_chat_id,
-                worktree_meta,
+                rebound.clone(),
                 suggested_steps,
                 files_to_open,
                 recovery,
             )
             .await
         {
-            restore_card_after_restart_failure(
-                gcx.clone(),
-                source,
-                task_id,
-                original_card,
-                agent_chat_id.to_string(),
-                None,
-            )
-            .await;
-            return Err(e);
+            return rollback_resumed_checkout(
+                gcx, source, task_id, planner_chat_id, card, &service,
+                &rebound, agent_chat_id, old_agent, old_chat, e,
+            ).await;
         }
 
         Ok(format!(
@@ -2063,6 +2127,18 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn idle_queue_listener_is_not_execution_but_taken_or_native_commands_are() {
+        let mut worker = crate::chat::types::ChatSession::new("worker".into());
+        worker.queue_processor_running.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!RestartRecovery::session_busy(&worker));
+        worker.commands_taken = 1;
+        assert!(RestartRecovery::session_busy(&worker));
+        worker.commands_taken = 0;
+        worker.native_commands_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(RestartRecovery::session_busy(&worker));
     }
 
     async fn restart_response(ccx: Arc<AMutex<AtCommandsContext>>) -> Value {
@@ -2720,10 +2796,15 @@ mod tests {
         assert!(target.check(&pending).is_err());
         assert_ne!(target.generation, pending.run_generation);
         assert_eq!(thread.worktree.as_ref().unwrap().root, old_root);
-        assert_ne!(
-            thread.task_meta.as_ref().unwrap().agent_id,
-            thread.worktree.as_ref().unwrap().agent_id
-        );
+        let replacement = thread.task_meta.as_ref().unwrap().agent_id.as_deref().unwrap();
+        assert_ne!(replacement, "old-agent");
+        assert_eq!(thread.worktree.as_ref().unwrap().agent_id.as_deref(), Some(replacement));
+        let registered = WorktreeService::new_async(gcx.cache_dir.clone(), source.clone())
+            .await.unwrap().get_worktree(&thread.worktree.as_ref().unwrap().id).await.unwrap();
+        assert_eq!(&registered.meta, thread.worktree.as_ref().unwrap());
+        assert_eq!(registered.references.len(), 1);
+        assert_eq!(registered.references[0].chat_id.as_deref(), Some(chat));
+        assert_eq!(registered.references[0].agent_id.as_deref(), Some(replacement));
         assert_eq!(
             crate::chat::worktree_lifecycle::check_managed_attachment(&app, chat, &thread).await,
             Ok(())

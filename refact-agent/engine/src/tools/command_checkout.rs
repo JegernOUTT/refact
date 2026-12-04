@@ -181,6 +181,14 @@ pub(crate) async fn resolve(
     ccx: &Arc<Mutex<AtCommandsContext>>,
     args: &HashMap<String, Value>,
 ) -> Result<Option<ValidatedCommandCheckout>, String> {
+    resolve_with_purpose(ccx, args, false).await
+}
+
+async fn resolve_with_purpose(
+    ccx: &Arc<Mutex<AtCommandsContext>>,
+    args: &HashMap<String, Value>,
+    planner_verifier: bool,
+) -> Result<Option<ValidatedCommandCheckout>, String> {
     let Some(selector) = parse(args)? else {
         return Ok(None);
     };
@@ -214,13 +222,14 @@ pub(crate) async fn resolve(
         scope.as_ref(),
         &selector,
         raw_cwd,
+        planner_verifier,
     )
     .await?;
     ensure_not_cancelled(ccx).await?;
     Ok(Some(candidate))
 }
 
-pub(crate) async fn resolve_task_card(
+async fn resolve_task_card(
     app: &AppState,
     chat_id: &str,
     model: &str,
@@ -228,6 +237,7 @@ pub(crate) async fn resolve_task_card(
     scope: Option<&ExecutionScope>,
     selector: &TaskCardCheckout,
     raw_cwd: Option<&str>,
+    planner_verifier: bool,
 ) -> Result<ValidatedCommandCheckout, String> {
     selector.validate()?;
     let planner = planner_identity(app, chat_id, expected_meta).await?;
@@ -242,6 +252,7 @@ pub(crate) async fn resolve_task_card(
         owner: chat_id.to_string(),
         source: caller.source_root.clone(),
         verifier: None,
+        planner_verifier,
     };
     let mut candidate = resolve_registered_task_card(app, &authority, selector, raw_cwd).await?;
     let live_worktree: Option<WorktreeMeta> =
@@ -264,15 +275,30 @@ pub(crate) async fn resolve_task_card(
     )
     .map_err(|_| REFUSED)?;
     let requested = raw_cwd.map(PathBuf::from).map(|path| {
-        if path.is_absolute() { path } else { candidate.root.join(path) }
+        if path.is_absolute() {
+            path
+        } else {
+            candidate.root.join(path)
+        }
     });
-    let board_path = authority.source.join(".refact/tasks").join(&expected_meta.task_id).join("board.yaml");
+    let board_path = authority
+        .source
+        .join(".refact/tasks")
+        .join(&expected_meta.task_id)
+        .join("board.yaml");
     let destination = crate::privacy::records::provider_destination(&model_record.id);
     crate::privacy::filename_filter::check_paths(
-        &app.gcx, &destination,
-        [candidate.root.as_path(), candidate.cwd.as_path(), board_path.as_path()]
-            .into_iter().chain(requested.as_deref()),
-    ).map_err(|_| REFUSED)?;
+        &app.gcx,
+        &destination,
+        [
+            candidate.root.as_path(),
+            candidate.cwd.as_path(),
+            board_path.as_path(),
+        ]
+        .into_iter()
+        .chain(requested.as_deref()),
+    )
+    .map_err(|_| REFUSED)?;
     if planner_identity(app, chat_id, expected_meta).await? != planner
         || crate::coordination::privacy_guard::policy_key(&app.gcx, model_record)
             .map_err(|_| REFUSED)?
@@ -314,6 +340,7 @@ pub(crate) struct TaskCardAuthority {
     owner: String,
     source: PathBuf,
     verifier: Option<crate::chat::verifier::ExpectedCardState>,
+    planner_verifier: bool,
 }
 
 async fn card_selector(
@@ -365,9 +392,13 @@ pub(crate) async fn resolve_planner_verifier(
         .await
         .map_err(|_| REFUSED)?;
     let selector = card_selector(&app, &caller.source_root, task_id, card_id).await?;
-    resolve(ccx, &HashMap::from([("checkout".into(), json!(selector))]))
-        .await?
-        .ok_or_else(|| REFUSED.into())
+    resolve_with_purpose(
+        ccx,
+        &HashMap::from([("checkout".into(), json!(selector))]),
+        true,
+    )
+    .await?
+    .ok_or_else(|| REFUSED.into())
 }
 
 pub(crate) async fn resolve_finished_verifier(
@@ -384,6 +415,7 @@ pub(crate) async fn resolve_finished_verifier(
         owner: actor.owner().into(),
         source: actor.source().to_path_buf(),
         verifier: Some(actor.expected().clone()),
+        planner_verifier: false,
     };
     let selector = card_selector(app, &authority.source, actor.task_id(), actor.card_id()).await?;
     let candidate = resolve_registered_task_card(app, &authority, &selector, None).await?;
@@ -444,7 +476,8 @@ pub(crate) async fn resolve_registered_task_card(
         || card.column != "done"
         || card.paused_at.is_some()
         || (card.ab_variants.is_some()
-            && (authority.verifier.is_none() || !selected_winner_matches(card)))
+            && ((!authority.planner_verifier && authority.verifier.is_none())
+                || !selected_winner_matches(card)))
         || !card.team_members.is_empty()
         || card.agent_chat_id.as_deref() != Some(selector.expected_agent_chat_id.as_str())
         || card.agent_worktree_name.as_deref() != Some(selector.expected_worktree_id.as_str())

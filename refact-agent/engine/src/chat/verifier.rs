@@ -2771,6 +2771,141 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn planner_verifier_accepts_only_selected_matching_ab_winner() {
+        if run_in_isolated_verifier_process(
+            "chat::verifier::tests::planner_verifier_accepts_only_selected_matching_ab_winner",
+        ) {
+            return;
+        }
+        use crate::tasks::types::{AbVariantFinish, AbVariantInfo, AbVariants};
+        let temp = tempfile::tempdir().unwrap();
+        init_repo(temp.path());
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut initial = card("## Acceptance Criteria\n- Verify: `true`");
+        initial.id = "T-1".into();
+        write_task(temp.path(), gcx.clone(), initial).await;
+        let ccx = register_candidate(gcx.clone(), "task-1", "T-1", "model").await;
+        let mut board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let card = board.get_card_mut("T-1").unwrap();
+        let winner = AbVariantInfo {
+            agent_id: card.assignee.clone().unwrap(),
+            chat_id: card.agent_chat_id.clone().unwrap(),
+            worktree: card.agent_worktree.clone().unwrap(),
+            worktree_name: card.agent_worktree_name.clone(),
+            branch: card.agent_branch.clone(),
+            model: Some("model".into()),
+            finish: Some(AbVariantFinish {
+                success: true,
+                ..Default::default()
+            }),
+        };
+        let mut loser = winner.clone();
+        loser.agent_id = "other-worker".into();
+        loser.chat_id = "other-chat".into();
+        card.ab_variants = Some(AbVariants {
+            a: winner,
+            b: loser,
+            winner: Some("a".into()),
+        });
+        storage::save_board(gcx.clone(), "task-1", &board)
+            .await
+            .unwrap();
+        assert!(
+            command_checkout::resolve_planner_verifier(&ccx, "task-1", "T-1")
+                .await
+                .is_ok()
+        );
+        // An ordinary command checkout is still not granted authority over A/B cards.
+        let worktree_id = board
+            .get_card("T-1")
+            .unwrap()
+            .agent_worktree_name
+            .as_deref()
+            .unwrap();
+        assert!(command_checkout::inspection_receipt(&ccx, worktree_id)
+            .await
+            .is_none());
+
+        let mut unpicked = board.clone();
+        unpicked
+            .get_card_mut("T-1")
+            .unwrap()
+            .ab_variants
+            .as_mut()
+            .unwrap()
+            .winner = None;
+        storage::save_board(gcx.clone(), "task-1", &unpicked)
+            .await
+            .unwrap();
+        assert!(
+            command_checkout::resolve_planner_verifier(&ccx, "task-1", "T-1")
+                .await
+                .is_err()
+        );
+        let mut mismatch = board.clone();
+        mismatch
+            .get_card_mut("T-1")
+            .unwrap()
+            .ab_variants
+            .as_mut()
+            .unwrap()
+            .winner = Some("b".into());
+        storage::save_board(gcx.clone(), "task-1", &mismatch)
+            .await
+            .unwrap();
+        assert!(
+            command_checkout::resolve_planner_verifier(&ccx, "task-1", "T-1")
+                .await
+                .is_err()
+        );
+        let mut failed = board.clone();
+        failed
+            .get_card_mut("T-1")
+            .unwrap()
+            .ab_variants
+            .as_mut()
+            .unwrap()
+            .a
+            .finish
+            .as_mut()
+            .unwrap()
+            .success = false;
+        storage::save_board(gcx.clone(), "task-1", &failed)
+            .await
+            .unwrap();
+        assert!(
+            command_checkout::resolve_planner_verifier(&ccx, "task-1", "T-1")
+                .await
+                .is_err()
+        );
+        storage::save_board(gcx.clone(), "task-1", &board)
+            .await
+            .unwrap();
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let session = app
+            .chat
+            .sessions
+            .read()
+            .await
+            .get("worker-chat")
+            .unwrap()
+            .clone();
+        session
+            .lock()
+            .await
+            .thread
+            .task_meta
+            .as_mut()
+            .unwrap()
+            .planner_chat_id = Some("foreign".into());
+        assert!(
+            command_checkout::resolve_planner_verifier(&ccx, "task-1", "T-1")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn store_verifier_report_lands_when_expected_card_state_matches() {
         if run_in_isolated_verifier_process(
             "chat::verifier::tests::store_verifier_report_lands_when_expected_card_state_matches",

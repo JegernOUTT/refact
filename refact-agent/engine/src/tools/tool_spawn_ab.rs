@@ -1040,16 +1040,18 @@ async fn pick_ab_winner_with_app(
     if !ab_card_state_matches(gcx.clone(), task_id, card_id, &verifier_expected_state).await? {
         return Err(format!("{} for card {}", STALE_PICK_AB_WINNER, card_id));
     }
-    cleanup_ab_variant_with_app(app, &loser_variant).await?;
-    mark_ab_loser_cleaned_if_current(
-        gcx.clone(),
-        task_id,
-        card_id,
-        verifier_expected_state.clone(),
-        winner,
-        &loser_key,
-    )
-    .await;
+    let cleanup = cleanup_ab_variant_with_app(app, &loser_variant).await;
+    if cleanup.is_ok() {
+        mark_ab_loser_cleaned_if_current(
+            gcx.clone(),
+            task_id,
+            card_id,
+            verifier_expected_state.clone(),
+            winner,
+            &loser_key,
+        )
+        .await;
+    }
     if success_for_board {
         schedule_card_verifier_after_finish(
             gcx,
@@ -1059,6 +1061,7 @@ async fn pick_ab_winner_with_app(
         )
         .await;
     }
+    cleanup?;
     Ok((winner_variant.chat_id, loser_key))
 }
 

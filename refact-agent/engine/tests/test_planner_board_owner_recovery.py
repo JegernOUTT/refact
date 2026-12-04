@@ -152,7 +152,7 @@ async def test_deleted_owner_recovery_and_worker_custody(tmp_path):
     provider = WorkerBarrier(workspace)
     try:
         await provider.start()
-        write_fixture(workspace, home, cache, provider.port)
+        write_fixture(workspace, home, cache, provider.port, model_context=262144)
         (workspace / "barrier_tool.py").unlink()
         (workspace / ".refact/integrations.d/cmdline_smoke.yaml").unlink()
         head = init_git(workspace, home)

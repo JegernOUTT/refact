@@ -26,6 +26,7 @@ enum Phase {
 
 struct Entry {
     phase: Phase,
+    ticket_id: refact_work_core::TicketId,
     attempt: Arc<()>,
     scheduler: Arc<refact_work_core::AdmissionScheduler>,
     executions: Arc<crate::agents::execution::ExecutionRegistry>,
@@ -138,6 +139,7 @@ pub async fn reserve(
     holders.insert(
         agent_chat_id.to_string(),
         Entry {
+            ticket_id: ticket.id(),
             phase: Phase::Queued(ticket),
             attempt: Arc::new(()),
             scheduler: app.work_scheduler.clone(),
@@ -193,6 +195,30 @@ impl Attempt {
             chat_id: chat_id.into(),
             token,
         }))
+    }
+
+    pub(crate) fn verify_restart_admission(
+        app: &AppState,
+        chat: &str,
+        expected: Option<&Self>,
+        scope: &WorkScope,
+    ) -> Result<(), String> {
+        let holders = global().holders();
+        let scheduler = app.work_scheduler.snapshot();
+        let work = WorkKey::trajectory(chat.to_owned());
+        let mut tickets = scheduler.tickets.iter().filter(|ticket| ticket.run.work == work);
+        match (expected, holders.get(chat), tickets.next()) {
+            (None, None, None) if app.agent_executions.get(chat).is_none() => Ok(()),
+            (Some(attempt), Some(entry), Some(ticket))
+                if tickets.next().is_none()
+                    && Arc::ptr_eq(&entry.attempt, &attempt.token)
+                    && Arc::ptr_eq(&app.work_scheduler, &entry.scheduler)
+                    && Arc::ptr_eq(&app.agent_executions, &entry.executions)
+                    && ticket.id == entry.ticket_id
+                    && ticket.run == run_key(chat)
+                    && &ticket.scope == scope => Ok(()),
+            _ => Err("Previous admission has no matching planner/project scope; force cannot stop it".into()),
+        }
     }
 
     pub(crate) fn same_attempt(&self, other: &Self) -> bool {
@@ -628,17 +654,22 @@ pub(crate) fn current_execution(
 }
 
 pub async fn synchronize(app: &AppState, agent_chat_id: &str) {
-    let attempt = {
+    let (attempt, execution) = {
         let holders = global().holders();
         let Some(entry) = holders.get(agent_chat_id) else {
             return;
         };
+        let Phase::Active(execution) = &entry.phase else {
+            return;
+        };
         if !Arc::ptr_eq(&entry.executions, &app.agent_executions)
-            || !matches!(entry.phase, Phase::Active(_))
+            || !Arc::ptr_eq(&entry.scheduler, &app.work_scheduler)
+            || !entry.executions.get(agent_chat_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, execution))
         {
             return;
         }
-        entry.attempt.clone()
+        (entry.attempt.clone(), execution.clone())
     };
     if global()
         .tasks()
@@ -676,10 +707,14 @@ pub async fn synchronize(app: &AppState, agent_chat_id: &str) {
             crate::chat::types::SessionState::Generating
                 | crate::chat::types::SessionState::ExecutingTools
         );
-    if busy {
+    if busy || execution.active_operations() > 0 {
         return;
     }
-    if live.closed
+    // Cancelling a parked execution drops its scheduler ticket. An idle,
+    // cancelled execution cannot be parked or readmitted: retire its exact
+    // adapter attempt instead of leaving it looking like live work.
+    if execution.is_cancelled()
+        || live.closed
         || matches!(
             live.runtime.state,
             crate::chat::types::SessionState::Completed | crate::chat::types::SessionState::Error
@@ -906,6 +941,46 @@ mod tests {
 
         assert!(result.is_ready(), "unrelated session map writer blocked synchronization");
         assert!(parked, "idle session was not parked");
+    }
+
+    #[tokio::test]
+    async fn restart_requires_the_exact_live_scheduler_ticket() {
+        let app = app_with_cap(1).await;
+        let chat = unique_id("restart-proof");
+        let scope = board_scope("proj", "planner");
+        reserve(&app, &chat, "proj", "planner", 0).await.unwrap();
+        let attempt = Attempt::capture_for_app(&app, &chat).unwrap().unwrap();
+        Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).unwrap();
+        assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &board_scope("other", "planner")).is_err());
+        assert!(app.work_scheduler.cancel(&run_key(&chat)));
+        assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).is_err());
+        let replacement = app.work_scheduler.reserve(AdmissionRequest::new(run_key(&chat), scope.clone())).unwrap();
+        assert!(Attempt::verify_restart_admission(&app, &chat, Some(&attempt), &scope).is_err());
+        attempt.end();
+        assert!(Attempt::verify_restart_admission(&app, &chat, None, &scope).is_err());
+        replacement.cancel();
+        Attempt::verify_restart_admission(&app, &chat, None, &scope).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_admission_retires_only_after_operations_drain() {
+        let app = app_with_cap(1).await;
+        let child = unique_id("cancel-drain");
+        let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(child.clone())));
+        app.chat.sessions.write().await.insert(child.clone(), session);
+        reserve(&app, &child, "proj", "planner", 0).await.unwrap();
+        wait_for_permit(&child).await.unwrap();
+        let attempt = Attempt::capture_for_app(&app, &child).unwrap().unwrap();
+        let execution = app.agent_executions.get(&child).unwrap();
+        let operation = execution.begin_operation().await.unwrap();
+        attempt.cancel_setup_and_wait(std::time::Duration::from_secs(1)).await.unwrap();
+        synchronize(&app, &child).await;
+        assert!(attempt.is_current());
+        assert!(execution.holds_permit());
+        drop(operation);
+        synchronize(&app, &child).await;
+        assert!(!attempt.is_current());
+        assert!(app.agent_executions.get(&child).is_none());
     }
 
     #[tokio::test]

@@ -1588,6 +1588,69 @@ impl WorktreeService {
         })
     }
 
+    /// Atomically transfer a registered task-agent checkout between attempts.
+    /// The caller must hold the surrounding task admission/custody authority.
+    pub async fn rebind_task_agent_attempt(
+        &self,
+        expected: &WorktreeMeta,
+        from_chat: &str,
+        to_agent: &str,
+        to_chat: &str,
+    ) -> Result<WorktreeMeta, String> {
+        validate_worktree_id(&expected.id)?;
+        if expected.kind != "task_agent"
+            || expected
+                .task_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            || expected
+                .card_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            || expected
+                .agent_id
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            || from_chat.trim().is_empty()
+            || to_agent.trim().is_empty()
+            || to_chat.trim().is_empty()
+        {
+            return Err("Task-agent worktree rebind requires complete identities".into());
+        }
+        let old_reference = WorktreeReference {
+            kind: "task_agent".into(),
+            chat_id: Some(from_chat.into()),
+            task_id: expected.task_id.clone(),
+            card_id: expected.card_id.clone(),
+            agent_id: expected.agent_id.clone(),
+        };
+        let guard = self.registry_write_lock().await?;
+        let mut registry = self.load_registry_unlocked().await?;
+        let record = registry
+            .records
+            .iter_mut()
+            .find(|record| record.meta.id == expected.id)
+            .ok_or_else(|| format!("Worktree '{}' not found", expected.id))?;
+        if record.meta != *expected || record.references.as_slice() != [old_reference] {
+            return Err("Task-agent worktree rebind identity or references changed".into());
+        }
+        // This validates the source workspace and registered checkout while the registry is locked.
+        self.validate_worktree_meta_strict(expected).await?;
+        record.meta.agent_id = Some(to_agent.into());
+        record.references[0].agent_id = Some(to_agent.into());
+        record.references[0].chat_id = Some(to_chat.into());
+        record.updated_at = Utc::now().to_rfc3339();
+        let result = record.meta.clone();
+        self.save_registry_unlocked(&registry, &guard).await?;
+        Ok(result)
+    }
+
     pub async fn add_reference(
         &self,
         id: &str,
@@ -5762,6 +5825,110 @@ mod worktree_registry_tests {
             .unwrap_err();
 
         assert!(error.contains("already exists"));
+    }
+
+    async fn task_agent_rebind_fixture() -> (tempfile::TempDir, WorktreeService, WorktreeMeta) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir_all(&source).unwrap();
+        init_repo(&source);
+        let service = test_service(temp.path().join("cache"), source).unwrap();
+        let meta = service
+            .create_worktree(CreateWorktreeRequest {
+                kind: Some("task_agent".into()),
+                branch: Some("refact/task/rebind-test".into()),
+                chat_id: Some("old-chat".into()),
+                task_id: Some("task".into()),
+                card_id: Some("card".into()),
+                agent_id: Some("old-agent".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .worktree
+            .meta;
+        (temp, service, meta)
+    }
+
+    #[tokio::test]
+    async fn task_agent_rebind_is_exact_and_reversible() {
+        let (_temp, service, old) = task_agent_rebind_fixture().await;
+        let original = service.load_registry().await.unwrap();
+        let new = service
+            .rebind_task_agent_attempt(&old, "old-chat", "new-agent", "new-chat")
+            .await
+            .unwrap();
+        let mut expected_new = old.clone();
+        expected_new.agent_id = Some("new-agent".into());
+        assert_eq!(new, expected_new);
+        let after = service.load_registry().await.unwrap();
+        let mut expected_ref = original.records[0].references[0].clone();
+        expected_ref.agent_id = Some("new-agent".into());
+        expected_ref.chat_id = Some("new-chat".into());
+        assert_eq!(after.records[0].references, vec![expected_ref]);
+        assert!(service
+            .rebind_task_agent_attempt(&old, "old-chat", "loser", "loser-chat")
+            .await
+            .is_err());
+        assert_eq!(service.load_registry().await.unwrap(), after);
+        assert_eq!(
+            service
+                .rebind_task_agent_attempt(&new, "new-chat", "old-agent", "old-chat")
+                .await
+                .unwrap(),
+            old
+        );
+        let restored = service.load_registry().await.unwrap();
+        assert_eq!(restored.records[0].meta, original.records[0].meta);
+        assert_eq!(
+            restored.records[0].references,
+            original.records[0].references
+        );
+    }
+
+    #[tokio::test]
+    async fn task_agent_rebind_rejects_stale_metadata_wrong_references_and_invalid_checkout() {
+        let (_temp, service, old) = task_agent_rebind_fixture().await;
+        let original = service.load_registry().await.unwrap();
+        let mut stale = old.clone();
+        stale.base_commit = Some("stale".into());
+        for (meta, from, agent, chat) in [
+            (&stale, "old-chat", "new-agent", "new-chat"),
+            (&old, "wrong-chat", "new-agent", "new-chat"),
+            (&old, "old-chat", "", "new-chat"),
+            (&old, "old-chat", "new-agent", " "),
+        ] {
+            assert!(service
+                .rebind_task_agent_attempt(meta, from, agent, chat)
+                .await
+                .is_err());
+            assert_eq!(service.load_registry().await.unwrap(), original);
+        }
+        let mut altered = original.clone();
+        altered.records[0].references.push(WorktreeReference {
+            kind: "chat".into(),
+            chat_id: Some("other".into()),
+            ..Default::default()
+        });
+        service
+            .compare_and_save_registry(&original, &altered)
+            .await
+            .unwrap();
+        assert!(service
+            .rebind_task_agent_attempt(&old, "old-chat", "new-agent", "new-chat")
+            .await
+            .is_err());
+        assert_eq!(service.load_registry().await.unwrap(), altered);
+        service
+            .compare_and_save_registry(&altered, &original)
+            .await
+            .unwrap();
+        run_git(&old.root, &["checkout", "--detach"]);
+        assert!(service
+            .rebind_task_agent_attempt(&old, "old-chat", "new-agent", "new-chat")
+            .await
+            .is_err());
+        assert_eq!(service.load_registry().await.unwrap(), original);
     }
 
     #[tokio::test]
