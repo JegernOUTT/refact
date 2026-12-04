@@ -306,7 +306,7 @@ impl Tool for ToolTeamRoleGrant {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Grant a seated team member time-bounded peer authority toward a visible same-project recipient. The role ceiling and the assigner's existing authority both limit the grant; user confirmation is required.".into(),
+            description: "Grant a seated team member time-bounded peer authority toward a visible same-project recipient. The role ceiling and the assigner's existing authority both limit the grant.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

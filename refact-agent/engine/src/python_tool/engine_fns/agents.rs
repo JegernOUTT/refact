@@ -90,7 +90,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.set_task",
-            summary: "Change a task's status, name, base branch or commit, or default agent model, after the user approves. Abandoning a task is destructive; a new base branch does not move existing worktrees.",
+            summary: "Change a task's status, name, base branch or commit, or default agent model. Abandoning a task is destructive; a new base branch does not move existing worktrees.",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["task_id"],"properties":{"task_id":{"type":"string","minLength":1},"status":{"enum":["planning","active","paused","completed","abandoned"]},"task_name":{"type":"string","minLength":1,"maxLength":200,"description":"New task name (engine() takes the function name as `name`)."},"base_branch":{"type":"string","minLength":1},"base_commit":{"type":"string","pattern":"^[0-9a-fA-F]{7,64}$"},"default_agent_model":{"type":"string","minLength":1}}}),
             output: || Some(json!({"type":"object","required":["id","name","status"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"status":{"type":"string"},"base_branch":{"type":"string"},"base_commit":{"type":"string"},"default_agent_model":{"type":"string"}}})),
@@ -100,7 +100,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.message",
-            summary: "Send a message to a running background agent of another chat, after the user approves. The agent will believe the user sent it. For this chat's own agents use agent_message.",
+            summary: "Send a message to a running background agent of another chat. The agent will believe the user sent it. For this chat's own agents use agent_message.",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["agent_id","text"],"properties":{"agent_id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1},"push":{"enum":["preempt","append","when_idle"],"description":"append by default."}}}),
             output: || Some(json!({"type":"object","required":["agent","queued"],"properties":{"agent":{"type":"object"},"queued":{"type":"boolean"},"outcome":{}}})),
@@ -110,7 +110,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.set_planner_instructions",
-            summary: "Replace a task's planner instructions, after the user approves. Running planner turns keep their prompt; the next turn uses the new text.",
+            summary: "Replace a task's planner instructions. Running planner turns keep their prompt; the next turn uses the new text.",
             class: EngineClass::Change,
             input: || json!({"type":"object","additionalProperties":false,"required":["task_id","content"],"properties":{"task_id":{"type":"string","minLength":1},"content":{"type":"string","maxLength":65536}}}),
             output: || Some(json!({"type":"object","required":["task_id","saved","bytes"],"properties":{"task_id":{"type":"string"},"saved":{"type":"boolean"},"bytes":{"type":"integer"}}})),
@@ -120,7 +120,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.cancel",
-            summary: "Cancel a background agent of another chat, with its sub-agents by default, after the user approves. For this chat's own agents use agent_cancel.",
+            summary: "Cancel a background agent of another chat, with its sub-agents by default. For this chat's own agents use agent_cancel.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"required":["agent_id"],"properties":{"agent_id":{"type":"string","minLength":1},"subtree":{"type":"boolean","description":"true by default."},"reason":{"type":"string"}}}),
             output: || Some(json!({"type":"object","required":["cancelled_agent_ids","agents"],"properties":{"cancelled_agent_ids":{"type":"array","items":{"type":"string"}},"agents":{"type":"array","items":{"type":"object"}}}})),
@@ -130,7 +130,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.delete_task",
-            summary: "Delete a task with its board, documents and planner history, after the user approves. Refused for active cards unless force=true, while its agents run, and for this chat's own task.",
+            summary: "Delete a task with its board, documents and planner history. Refused for active cards unless force=true, while its agents run, and for this chat's own task.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"required":["task_id"],"properties":{"task_id":{"type":"string","minLength":1},"force":{"type":"boolean"}}}),
             output: || Some(json!({"type":"object","required":["task_id","deleted"],"properties":{"task_id":{"type":"string"},"deleted":{"type":"boolean"}}})),
@@ -140,7 +140,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.cleanup_worktrees",
-            summary: "Remove worktrees that the cleanup plan marks safe (clean, old enough, unreferenced), optionally with their branches, after the user approves. Exactly the worktrees on the card are removed.",
+            summary: "Remove worktrees that the cleanup plan marks safe (clean, old enough, unreferenced), optionally with their branches. Only the worktrees in the checked cleanup plan are removed.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"properties":{"ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1},"description":"Worktree ids; every cleanup candidate by default."},"clean_only":{"type":"boolean"},"delete_branches":{"type":"boolean"},"allow_shared":{"type":"boolean"},"min_age_hours":{"type":"integer","minimum":0,"maximum":87600},"source_workspace_root":{"type":"string","minLength":1}}}),
             output: || Some(json!({"type":"object","required":["deleted","skipped"],"properties":{"generated_at":{"type":"string"},"deleted":{"type":"array"},"skipped":{"type":"array"},"warnings":{"type":"array"}}})),
@@ -150,7 +150,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "agents.forget_provenance",
-            summary: "Forget recorded file provenance (who wrote which file) for one path or the whole project, after the user approves.",
+            summary: "Forget recorded file provenance (who wrote which file) for one path or the whole project.",
             class: EngineClass::Destructive,
             input: || json!({"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"description":"Every recorded file when absent."}}}),
             output: || Some(json!({"type":"object","required":["removed"],"properties":{"removed":{"type":"integer"}}})),

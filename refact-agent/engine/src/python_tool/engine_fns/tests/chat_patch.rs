@@ -72,12 +72,11 @@ fn spawn_call(app: &AppState, code: &str) -> tokio::task::JoinHandle<ChatMessage
 async fn approve_call(
     app: &AppState,
     code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, Value) {
+) -> (refact_chat_api::PythonEngineRequest, Value) {
+    let (preview, resume) = preview_gate(app);
     let task = spawn_call(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    resume.send(()).unwrap();
     let message = finish(task).await;
     let path = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
 tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -140,7 +139,7 @@ async fn the_patch_is_queued_and_applied_after_the_turn() {
     let (_dir, app, _) = fixture().await;
     running_turn(&app).await;
     let (request, out) = approve_call(&app, &format!("({EDIT_FIRST})['data']")).await;
-    let card = request.engine.unwrap();
+    let card = request;
     assert_eq!(card.title, "rewrite this chat's history");
     assert_eq!(card.scope.as_deref(), Some("this chat, after this turn"));
     assert_eq!(card.class, Class::Destructive);
@@ -295,15 +294,14 @@ async fn messages_of_the_running_turn_and_moving_anchors_are_refused() {
 }
 
 #[tokio::test]
-async fn deny_queues_nothing() {
+async fn cancellation_before_apply_queues_nothing() {
     let (_dir, app, _) = fixture().await;
     running_turn(&app).await;
     let before = texts(&*session(&app).await.lock().await);
+    let (preview, resume) = preview_gate(&app);
     let task = spawn_call(&app, EDIT_FIRST);
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
+    tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    drop(resume);
     finish(task).await;
     let session = session(&app).await;
     let s = session.lock().await;

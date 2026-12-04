@@ -1,4 +1,4 @@
-//! Human-only, ephemeral authority for an exact generic automation definition.
+//! Exact approval of automation revisions. Command automations additionally require a human receipt.
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -134,7 +134,7 @@ impl AutomationApprovalReceipt {
     }
 }
 
-async fn runtime(
+pub(crate) async fn runtime(
     ccx: &Arc<Mutex<AtCommandsContext>>,
 ) -> Result<
     (
@@ -182,7 +182,7 @@ async fn runtime(
 fn check(
     rt: &super::generic_runtime::GenericAutomationRuntime,
     args: &ApprovalArgs,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let doc = rt.list()?;
     let index = super::automation_api::check_revision(
         &doc,
@@ -193,7 +193,12 @@ fn check(
     if doc.definitions[index].security_digest()? != args.security_digest {
         return Err("automation security digest changed".into());
     }
-    Ok(())
+    Ok(is_command_definition(&doc.definitions[index]))
+}
+
+pub(crate) fn is_command_definition(definition: &refact_scheduler_core::automation::Definition) -> bool {
+    use refact_scheduler_core::{automation::AutomationAction, types::Action};
+    matches!(definition.action, AutomationAction::Legacy { action: Action::Command { .. } })
 }
 
 pub(crate) async fn inspect_automation_approval(
@@ -207,7 +212,9 @@ pub(crate) async fn inspect_automation_approval(
     }
     let parsed = parse(&value)?;
     let (app, chat_id, project, rt) = runtime(ccx).await?;
-    check(&rt, &parsed)?;
+    if !check(&rt, &parsed)? {
+        return Ok(false);
+    }
     let session = app
         .chat
         .sessions
@@ -303,14 +310,16 @@ pub(crate) async fn execute_automation_approval(
         if session.closed {
             return Err("caller chat closed".into());
         }
-        session
-            .automation_approval_receipts
-            .remove(call_id)
-            .ok_or(HUMAN_AUTOMATION_APPROVAL)?
+        session.automation_approval_receipts.remove(call_id)
     };
-    receipt.validate(&chat_id, &project, &value, true)?;
+    if let Some(receipt) = &receipt {
+        receipt.validate(&chat_id, &project, &value, true)?;
+    }
     let parsed = parse(&value)?;
-    check(&rt, &parsed)?;
+    let needs_human = check(&rt, &parsed)?;
+    if needs_human && receipt.is_none() {
+        return Err(HUMAN_AUTOMATION_APPROVAL.into());
+    }
     if let Some(grant) = parsed.endpoint_grant {
         rt.approve_endpoint_exact(
             &parsed.id,
@@ -342,7 +351,7 @@ pub(crate) async fn execute_automation_approval(
         .await?;
     }
     let mut result =
-        json!({"id":parsed.id,"approval":"human","security_digest":parsed.security_digest});
+        json!({"id":parsed.id,"approval":if needs_human { "human" } else { "tool" },"security_digest":parsed.security_digest});
     if parsed.operation != "approve" {
         result["operation"] = json!(parsed.operation);
     }
@@ -355,7 +364,7 @@ mod tests {
     fn definition() -> refact_scheduler_core::automation::Definition {
         serde_json::from_value(json!({"schema_version":1,"id":"test","revision":1,"owner":{"kind":"project"},"description":"test","enabled":true,"trigger":{"kind":"continuous"},"action":{"kind":"collect","driver":{"type":"manual"}},"deliveries":[],"lifecycle":{"kind":"on_demand"},"policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}})).unwrap()
     }
-    async fn fixture() -> (
+    async fn fixture(command: bool) -> (
         crate::app_state::AppState,
         Arc<Mutex<AtCommandsContext>>,
         ChatToolCall,
@@ -415,7 +424,16 @@ mod tests {
             )
             .await,
         ));
-        let def = definition();
+        let mut def = definition();
+        if command {
+            def.action = refact_scheduler_core::automation::AutomationAction::Legacy {
+                action: refact_scheduler_core::types::Action::Command {
+                    argv: vec!["echo".into(), "test".into()],
+                    target: refact_scheduler_core::types::AgentTarget::Isolated,
+                    cwd: None, env: None, timeout_secs: None,
+                },
+            };
+        }
         let rt = super::super::generic_runtime::runtime(
             app.gcx.clone(),
             dir.path().canonicalize().unwrap(),
@@ -440,7 +458,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn actual_preflight_never_autoauthorizes_and_human_acceptance_is_one_use() {
-        let (app, ccx, call, args, _dir) = fixture().await;
+        let (app, ccx, call, args, _dir) = fixture(true).await;
         assert!(execute_automation_approval(&ccx, &call.id, &args)
             .await
             .is_err());
@@ -499,7 +517,7 @@ mod tests {
     #[tokio::test]
     async fn changed_arguments_or_catalog_revision_burn_human_receipt() {
         for stale_catalog in [false, true] {
-            let (app, ccx, call, mut args, dir) = fixture().await;
+            let (app, ccx, call, mut args, dir) = fixture(true).await;
             assert!(inspect_automation_approval(&ccx, &call, &args)
                 .await
                 .unwrap());
@@ -529,8 +547,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn endpoint_grant_requires_actual_human_and_binds_every_grant_argument() {
-        let (app, ccx, mut call, mut args, dir) = fixture().await;
+    async fn endpoint_grant_does_not_ask_and_requires_the_exact_definition() {
+        let (app, ccx, mut call, mut args, dir) = fixture(false).await;
         let rt = super::super::generic_runtime::runtime(
             app.gcx.clone(),
             dir.path().canonicalize().unwrap(),
@@ -593,44 +611,14 @@ mod tests {
         )
         .await;
         assert!(denials.is_empty(), "{denials:?}");
-        assert_eq!(asks.len(), 1);
-        assert_eq!(asks[0].rule, HUMAN_AUTOMATION_APPROVAL);
-        // Model/parent auto-approval is never endpoint authority, even with autonomous flags.
-        session
-            .lock()
-            .await
-            .runtime
-            .auto_approved_tool_ids
-            .push(call.id.clone());
-        assert!(execute_automation_approval(&ccx, &call.id, &args)
-            .await
-            .is_err());
-        for changed in [
-            json!({"origin":"http://127.0.0.1:9998","allowed_private_ips":["127.0.0.1"]}),
-            json!({"origin":"http://127.0.0.1:9999","allowed_private_ips":["127.0.0.2"]}),
-        ] {
-            assert!(inspect_automation_approval(&ccx, &call, &args)
-                .await
-                .unwrap());
-            accept_automation_approval(&mut *session.lock().await, &call.id).unwrap();
-            let mut mutated = args.clone();
-            mutated.insert("endpoint_grant".into(), changed);
-            assert!(execute_automation_approval(&ccx, &call.id, &mutated)
-                .await
-                .is_err());
-            assert!(session.lock().await.automation_approval_receipts.is_empty());
-        }
-        assert!(inspect_automation_approval(&ccx, &call, &args)
-            .await
-            .unwrap());
-        accept_automation_approval(&mut *session.lock().await, &call.id).unwrap();
-        let result = execute_automation_approval(&ccx, &call.id, &args)
-            .await
-            .unwrap();
+        assert!(asks.is_empty(), "{asks:?}");
+        let mut stale = args.clone();
+        stale.insert("security_digest".into(), json!("stale"));
+        assert!(execute_automation_approval(&ccx, &call.id, &stale).await.is_err());
+        let result = execute_automation_approval(&ccx, &call.id, &args).await.unwrap();
         assert_eq!(result["operation"], "approve_endpoint");
-        assert!(execute_automation_approval(&ccx, &call.id, &args)
-            .await
-            .is_err());
+        assert_eq!(result["approval"], "tool");
+        assert!(session.lock().await.automation_approval_receipts.is_empty());
         app.gcx.apps.shutdown().await;
     }
 

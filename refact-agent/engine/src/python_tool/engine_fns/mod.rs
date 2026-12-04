@@ -97,7 +97,11 @@ pub fn docs() -> Vec<refact_python_catalog::EngineFunctionDoc> {
         .map(|f| refact_python_catalog::EngineFunctionDoc {
             name: f.name.into(),
             area: f.area().into(),
-            class: f.class.as_str().into(),
+            class: if f.class.is_read() || f.requires_confirmation() {
+                f.class.as_str().into()
+            } else {
+                "automatic_change".into()
+            },
             summary: f.summary.into(),
             input_schema: (f.input)(),
             output_schema: (f.output)(),
@@ -359,6 +363,10 @@ pub struct EngineFn {
 }
 
 impl EngineFn {
+    fn requires_confirmation(&self) -> bool {
+        !matches!(self.area(), "agents" | "chat" | "chats")
+    }
+
     pub fn area(&self) -> &'static str {
         self.name
             .split_once('.')

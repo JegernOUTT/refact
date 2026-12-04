@@ -28,26 +28,16 @@ async fn loaded(app: &AppState, id: &str) -> bool {
 async fn denied_run(
     app: &AppState,
     code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, ChatMessage) {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    (request, finish(task).await)
+) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
+    planned(app, code, false).await
 }
 
 /// Runs a script whose change is allowed and returns the run's message.
 async fn allowed_run(
     app: &AppState,
     code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, ChatMessage) {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    (request, finish(task).await)
+) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
+    planned(app, code, true).await
 }
 
 
@@ -67,7 +57,7 @@ async fn patch_applies_edit_remove_and_insert_as_one_saves_and_emits_one_snapsho
         ),
     )
     .await;
-    let card = request.engine.unwrap();
+    let card = request;
     assert_eq!(card.class, Class::Destructive);
     assert_eq!(card.title, "rewrite another chat's history");
     let warning = card.warning.unwrap();
@@ -187,7 +177,7 @@ async fn patch_inserts_closed_tool_calls_and_removes_calls_with_their_results() 
         &format!("(await engine('chats.patch', chat_id='zone-pt', ops=[{{'op':'remove','message_id':'{head}','with_results':True}}]))['data']"),
     )
     .await;
-    let card = request.engine.unwrap();
+    let card = request;
     assert!(
         card.items
             .iter()
@@ -211,7 +201,7 @@ async fn patch_deny_changes_nothing_leaves_a_saved_chat_unopened() {
         "try:\n    await engine('chats.patch', chat_id='zone-pd', ops=[{'op':'edit','message_id':'zone-pd-m2','text':'zone x'}])\nexcept PermissionError as e:\n    r = str(e)\nr",
     )
     .await;
-    assert!(request.engine.is_some());
+    assert!(!request.title.is_empty());
     assert!(
         !loaded(&app, "zone-pd").await,
         "a preview or a deny opened the chat"
@@ -565,7 +555,7 @@ async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_
         "await engine('chats.patch', chat_id='zone-ps', ops=[{'op':'edit','message_id':'zone-ps-sys','text':'zone new prompt'}])",
     )
     .await;
-    let card = request.engine.unwrap();
+    let card = request;
     assert!(card.warning.unwrap().contains("system prompt"));
     assert!(card
         .items
@@ -655,7 +645,7 @@ async fn patch_keeps_removed_delivery_ids_in_the_duplicate_filter() {
         "await engine('chats.patch', chat_id='zone-pv', ops=[{'op':'remove','message_id':'zone-pv-d'}])",
     )
     .await;
-    assert!(request.engine.is_some());
+    assert!(!request.title.is_empty());
     let s = target.lock().await;
     assert!(s.messages.iter().all(|m| m.message_id != "zone-pv-d"));
     assert!(s.dropped_deliveries.iter().any(|d| d.id == id), "in memory");
@@ -685,7 +675,7 @@ async fn patch_warns_about_goals_and_keeps_text_off_the_call_summary() {
         "try:\n    await engine('chats.patch', chat_id='zone-pw', ops=[{'op':'insert','after':'zone-pw-m2','role':'assistant','text':'zone done','tool_calls':[{'name':'cat','arguments':{},'result':'zone ok'}]}])\nexcept PermissionError:\n    pass",
     )
     .await;
-    let warning = request.engine.unwrap().warning.unwrap();
+    let warning = request.warning.unwrap();
     assert!(warning.contains("active goal"), "{warning}");
     assert!(warning.contains("evidence"), "{warning}");
     let (request, m) = allowed_run(
@@ -695,7 +685,7 @@ async fn patch_warns_about_goals_and_keeps_text_off_the_call_summary() {
     .await;
     assert_eq!(result(&m), true);
     assert_eq!(
-        request.engine.unwrap().items[0].old,
+        request.items[0].old,
         Some(json!("zone second question")),
         "the card shows the old text"
     );
@@ -730,8 +720,7 @@ async fn short_forms_plan_a_saved_chat_without_opening_it() {
         "await engine('chats.retry_from', chat_id='zone-sa', index=2, text='zone again')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert!(card.items.iter().any(|i| i.label == "approval flags"));
     assert!(card.items.iter().any(|i| i.label == "goal"));
     let cut = card
@@ -871,7 +860,7 @@ async fn short_forms_show_what_their_cut_discards_and_keep_its_delivery_ids() {
         "await engine('chats.retry_from', chat_id='zone-sc', index=2, text='zone again')",
     )
     .await;
-    let card = request.engine.unwrap();
+    let card = request;
     let usage = card
         .items
         .iter()
@@ -945,10 +934,6 @@ async fn a_saved_chat_replaced_before_it_is_opened_is_not_opened() {
         &app,
         "r = await engine('chats.patch', chat_id='zone-po2', ops=[{'op':'edit','message_id':'zone-po2-m2','text':'zone x'}])\n[r['ok'], r.get('error')]",
     );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), prepared.notified())
         .await
         .expect("the patch did not reach the open");
@@ -1014,10 +999,6 @@ async fn a_chat_that_moves_before_the_patch_takes_its_lock_is_refused() {
         &app,
         "r = await engine('chats.patch', chat_id='zone-pl', ops=[{'op':'edit','message_id':'zone-pl-m2','text':'zone x'}])\n[r['ok'], r.get('error')]",
     );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), entered.notified())
         .await
         .expect("the patch did not reach its lock");
@@ -1109,10 +1090,6 @@ async fn a_patch_whose_settings_change_before_its_lock_applies_nothing() {
         &app,
         "r = await engine('chats.patch', chat_id='zone-ps6', ops=[{'op':'edit','message_id':'zone-ps6-m2','text':'zone x'}])\n[r['ok'], r.get('error')]",
     );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), entered.notified())
         .await
         .expect("the patch did not reach its lock");

@@ -308,7 +308,7 @@ impl Tool for ToolAgentPeerGrant {
             self.config_path.clone(),
             "agent_peer_grant",
             "Agent Peer Grant",
-            "Grant or revoke time-bounded, directional same-project peer metadata, mail, or control authority. Discovery alone grants none. Control includes mail and metadata; mail includes metadata. User confirmation is required.",
+            "Grant or revoke time-bounded, directional same-project peer metadata, mail, or control authority. Discovery alone grants none. Control includes mail and metadata; mail includes metadata.",
             json!({
                 "type": "object",
                 "additionalProperties": false,

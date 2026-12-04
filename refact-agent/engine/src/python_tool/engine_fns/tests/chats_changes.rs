@@ -82,13 +82,8 @@ async fn until<F: Fn(&ChatSession) -> bool>(
 async fn approve(
     app: &AppState,
     code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, ChatMessage) {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    (request, finish(task).await)
+) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
+    planned(app, code, true).await
 }
 
 fn error_type(m: &ChatMessage) -> Value {
@@ -104,7 +99,7 @@ async fn set_params_applies_to_an_idle_chat_and_refuses_unknown_and_this_chat() 
     })
     .await;
     let (request, m) = approve(&app, "(await engine('chats.set_params', chat_id='zone-idle', model='zone/model-b', mode='agent'))['data']").await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.title, "change another chat's settings");
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);
     assert!(engine.warning.unwrap().starts_with("zone-idle title:"));
@@ -137,18 +132,17 @@ async fn set_title_renames_even_a_busy_chat_and_deny_leaves_it() {
         s.runtime.state = refact_chat_api::SessionState::Generating
     })
     .await;
+    let (preview, resume) = preview_gate(&app);
     let task = spawn(
         &app,
         "await engine('chats.set_title', chat_id='zone-title', title='zone renamed')",
     );
-    let request = next_request(&app, &task).await;
+    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
     assert_eq!(
-        request.engine.as_ref().unwrap().items[0].new,
+        request.items[0].new,
         Some(json!("zone renamed"))
     );
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
+    drop(resume);
     finish(task).await;
     assert!(target.lock().await.command_queue.is_empty());
     approve(
@@ -194,7 +188,7 @@ async fn send_delivers_and_is_risky_for_autonomous_chats() {
         "open('run_secret.txt').read()\n(await engine('chats.send', chat_id='zone-send', text='zone hello'))['data']",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);
     assert!(engine.warning.unwrap().contains("without asking"));
     assert_eq!(result(&m)["outcome"], "delivered", "{}", result(&m));
@@ -243,7 +237,7 @@ async fn abort_stops_a_busy_chat_and_is_nothing_for_an_idle_one() {
     )
     .await;
     assert_eq!(
-        request.engine.unwrap().items[0].old,
+        request.items[0].old,
         Some(json!("generating"))
     );
     assert_eq!(result(&m)["aborted"], true);
@@ -265,7 +259,7 @@ async fn fork_copies_history() {
     .await;
     assert_eq!(error_type(&missing), "TypeError");
     let (request, m) = approve(&app, "(await engine('chats.fork', chat_id='zone-fork', up_to_message_id='zone-fork-m2'))['data']").await;
-    assert_eq!(request.engine.unwrap().items[1].new, Some(json!(2)));
+    assert_eq!(request.items[1].new, Some(json!(2)));
     let out = result(&m);
     assert_eq!(out["messages_copied"], 2, "{out}");
     let new_id = out["new_chat_id"].as_str().unwrap().to_string();

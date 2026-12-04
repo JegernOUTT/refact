@@ -24,7 +24,7 @@ async fn regenerate_queues_a_turn_and_its_card_says_what_that_chat_may_do() {
     .await;
     let request = deny(&app, "await engine('chats.regenerate', chat_id='zone-rg')").await;
     assert!(target.lock().await.command_queue.is_empty(), "deny queued");
-    let card = request.engine.unwrap();
+    let card = request;
     assert_eq!(card.title, "start a new answer in another chat");
     let last = card
         .items
@@ -115,8 +115,7 @@ async fn regenerate_is_risky_for_a_chat_that_runs_tools_without_asking_and_refus
         "await engine('chats.regenerate', chat_id='zone-rg-auto')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(card.class, Class::Risky);
     assert!(card.warning.unwrap().contains("without asking"));
     let target = other(&app, "zone-rg-mv", hold_queue).await;
@@ -174,8 +173,7 @@ async fn send_reports_delivered_or_queued_truthfully_and_describes_a_preempt() {
         "await engine('chats.send', chat_id='zone-sd-busy', text='zone stop', push='preempt')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert!(
         card.items.iter().any(|i| i.label == "running turn"),
         "a preempt card says what it interrupts: {:?}",
@@ -337,8 +335,7 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
         "await engine('chats.cancel_queued', chat_id='zone-cq', id='zone-cq-cmd')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(card.class, Class::Destructive);
     assert_eq!(
         target.lock().await.command_queue.len(),
@@ -373,8 +370,7 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
         &format!("await engine('chats.cancel_queued', chat_id='zone-cq', id='{delivery_id}')"),
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(card.class, Class::Destructive, "a queued user delivery");
 }
 
@@ -475,8 +471,7 @@ async fn goal_control_and_budget_of_another_chat_are_checked_and_queued() {
         "await engine('chats.goal_control', chat_id='zone-gc', action='resume')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(card.class, Class::Risky);
     assert!(card.warning.unwrap().contains("without you"));
     assert!(target.lock().await.command_queue.is_empty(), "deny queued");
@@ -533,7 +528,7 @@ async fn changes_that_open_a_saved_chat_with_an_active_goal_say_so() {
         "await engine('chats.send', chat_id='zone-og', text='zone hi')",
         "await engine('chats.goal_control', chat_id='zone-og', action='pause')",
     ] {
-        let card = deny(&app, code).await.engine.unwrap();
+        let card = deny(&app, code).await;
         let warning = card.warning.unwrap_or_default();
         assert!(
             warning.contains("opening it to apply this lets its active goal continue"),
@@ -627,10 +622,6 @@ async fn send_compares_its_pins_under_the_accepting_lock() {
             &app,
             &format!("r = await engine('chats.send', chat_id='{id}', text='zone pinned')\n[r['ok'], r.get('error')]"),
         );
-        let request = next_request(&app, &task).await;
-        decide(&app, &request.request_id, Decision::AllowOnce)
-            .await
-            .unwrap();
         tokio::time::timeout(Duration::from_secs(20), entered.notified())
             .await
             .expect("the send did not reach its accepting lock");
@@ -747,8 +738,7 @@ async fn a_paused_goal_is_not_pursued_in_saved_and_loaded_chats() {
         "await engine('chats.send', chat_id='zone-pz-loaded', text='zone x')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     let goal = card.items.iter().find(|i| i.label == "goal").unwrap();
     let goal = goal.new.as_ref().unwrap().as_str().unwrap();
     assert!(goal.contains("has a paused goal"), "{goal}");
@@ -821,8 +811,7 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
         "await engine('chats.regenerate', chat_id='zone-rk-explore')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(card.class, Class::Change, "explore cannot change modes on its own");
     other(&app, "zone-rk-flag", |s| {
         hold_queue(s);
@@ -835,8 +824,7 @@ async fn turn_cards_judge_risk_from_the_tools_that_chat_has() {
         "await engine('chats.regenerate', chat_id='zone-rk-flag')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(
         card.class,
         Class::Change,
@@ -862,8 +850,7 @@ async fn a_secret_looking_title_is_masked_on_the_card() {
         "await engine('chats.send', chat_id='zone-st', text='zone hi')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     let chat = card.items.iter().find(|i| i.label == "chat").unwrap();
     let shown = chat.new.as_ref().unwrap().as_str().unwrap();
     assert!(shown.contains("fix DATABASE_URL"), "{shown}");

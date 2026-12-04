@@ -9,6 +9,47 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::ContextEnum;
 use crate::tools::tools_description::{Tool, ToolDesc};
 
+pub(crate) async fn is_shell_schedule(
+    ccx: &Arc<AMutex<AtCommandsContext>>,
+    args: &serde_json::Map<String, Value>,
+) -> Result<bool, String> {
+    use crate::scheduler::automation_approval::{is_command_definition, runtime};
+    use refact_scheduler_core::types::Action;
+
+    let id = || args.get("id").and_then(Value::as_str).ok_or("schedule id required");
+    match args.get("action").and_then(Value::as_str) {
+        Some("create") => Ok(args.contains_key("command") || args.contains_key("command_argv")),
+        Some("list") => Ok(false),
+        Some("update" | "delete") => {
+            let gcx = ccx.lock().await.global_context.clone();
+            let durable = crate::scheduler::active_durable_cron_store(gcx).await?;
+            let (job, _) = super::tool_cron_update::load_job_store(
+                id()?, crate::scheduler::session_cron_store(), durable,
+            ).await?;
+            Ok(matches!(job.action, Action::Command { .. }))
+        }
+        Some("automation") => {
+            let operation = args.get("operation").and_then(Value::as_str);
+            if matches!(operation, Some("list" | "status")) {
+                return Ok(false);
+            }
+            if matches!(operation, Some("create" | "replace")) {
+                let definition = serde_json::from_value(args.get("definition").cloned()
+                    .ok_or("automation definition required")?).map_err(|e| e.to_string())?;
+                if is_command_definition(&definition) || operation == Some("create") {
+                    return Ok(is_command_definition(&definition));
+                }
+            }
+            let (_, _, _, rt) = runtime(ccx).await?;
+            let doc = rt.list()?;
+            let id = id()?;
+            doc.definitions.iter().find(|entry| entry.id == id)
+                .map(is_command_definition).ok_or_else(|| "automation not found".into())
+        }
+        _ => Err("invalid schedule action".into()),
+    }
+}
+
 async fn execute_automation(
     ccx: Arc<AMutex<AtCommandsContext>>,
     call_id: &str,
@@ -204,7 +245,7 @@ impl Tool for ToolSchedule {
         props.insert("file_grant".into(), json!({
             "type":"object","additionalProperties":false,"required":["path","rotation"],
             "properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"rotation":{"type":"string","enum":["stop","follow"]}},
-            "description":"Exact project-relative file and rotation policy; required only for approve_file and bound to actual human confirmation."
+            "description":"Exact project-relative file and rotation policy; required only for approve_file and bound to the exact automation definition."
         }));
         props.insert("endpoint_grant".into(), json!({
             "type":"object", "additionalProperties":false,
@@ -213,7 +254,7 @@ impl Tool for ToolSchedule {
                 "origin":{"type":"string","minLength":1,"maxLength":2048,"description":"Exact canonical collector origin, e.g. http://127.0.0.1:9000. No path, credentials, or wildcard."},
                 "allowed_private_ips":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":2,"maxLength":45},"description":"Exact IP addresses authorized by the human; no CIDR or wildcard."}
             },
-            "description":"Required only for approve_endpoint; always requires separate actual human confirmation of all exact arguments. First approve the definition digest. JSON alone never grants private network access."
+            "description":"Required only for approve_endpoint; requires separate approval of all exact arguments. First approve the definition digest. JSON alone never grants private network access."
         }));
         props.insert(
             "expected_catalog_revision".into(),
@@ -223,9 +264,9 @@ impl Tool for ToolSchedule {
             "expected_revision".into(),
             json!({"type":"integer","minimum":1}),
         );
-        props.insert("security_digest".into(), json!({"type":"string","description":"Exact digest from status; required for operation=approve or approve_endpoint, both always require actual human confirmation."}));
+        props.insert("security_digest".into(), json!({"type":"string","description":"Exact digest from status; required for operation=approve or approve_endpoint, command automations require actual human confirmation."}));
         props.insert("definition".into(), json!({"type":"object","description":"Canonical schema_version=1 project Definition. Never include approved or secrets. App-owned definitions must use app_source."}));
-        desc.description.push_str(" action=automation uses operation=list|status|create|replace|delete|enable|disable|run_now|revoke|approve|approve_endpoint|approve_file against canonical project definitions. Writes require catalog CAS and replacement/delete/control require definition CAS. New security digests require separate trusted human approval; desired enabled is not approval.");
+        desc.description.push_str(" action=automation uses operation=list|status|create|replace|delete|enable|disable|run_now|revoke|approve|approve_endpoint|approve_file against canonical project definitions. Writes require catalog CAS and replacement/delete/control require definition CAS. New security digests still require an explicit approval operation; command automations require human approval.");
         desc.input_schema["required"] = json!(["action"]);
         desc.input_schema["additionalProperties"] = json!(false);
         desc

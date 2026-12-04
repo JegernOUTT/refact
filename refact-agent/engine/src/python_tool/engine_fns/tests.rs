@@ -151,6 +151,33 @@ pub(super) async fn finish(task: tokio::task::JoinHandle<ChatMessage>) -> ChatMe
         .unwrap()
 }
 
+pub(super) fn preview_gate(app: &AppState) -> (
+    tokio::sync::oneshot::Receiver<refact_chat_api::PythonEngineRequest>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (preview_tx, preview_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let replaced = super::dispatch::PREVIEW_GATES.lock().unwrap().insert(
+        Arc::as_ptr(&app.python_tool) as usize, (preview_tx, resume_rx),
+    );
+    assert!(replaced.is_none());
+    (preview_rx, resume_tx)
+}
+
+pub(super) async fn planned(
+    app: &AppState,
+    code: &str,
+    apply: bool,
+) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
+    let (preview, resume) = preview_gate(app);
+    let task = spawn(app, code);
+    let preview = tokio::time::timeout(BUDGET, preview).await.expect("no change preview").unwrap();
+    if apply { resume.send(()).unwrap(); } else { drop(resume); }
+    let result = finish(task).await;
+    assert_eq!(result.extra["python"]["calls"][0]["approval"], if apply { "not_needed" } else { "cancelled" });
+    (preview, result)
+}
+
 mod agents_fns;
 mod chat;
 mod chat_changes;

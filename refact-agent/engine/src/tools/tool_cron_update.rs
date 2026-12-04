@@ -167,7 +167,7 @@ impl CronUpdateInput {
     }
 }
 
-async fn load_job_store(
+pub(crate) async fn load_job_store(
     id: &str,
     session_store: Arc<dyn CronStore>,
     durable_store: Option<Arc<dyn CronStore>>,

@@ -562,7 +562,7 @@ impl Tool for ToolManageMcp {
         ToolDesc {
             name: "manage_mcp".into(), display_name: "Manage MCP".into(), experimental: false,
             allow_parallel: false,
-            description: "Manage configured MCP servers without restarting. list returns status/count/auth/privacy destination; status adds redacted settings and up to 100 tool names; logs returns a redacted tail. reconnect reruns existing configuration without confirmation. save merges settings (*** keeps existing secrets); save/remove require confirmation. Use short names, not transport prefixes.".into(),
+            description: "Manage configured MCP servers without restarting. list returns status/count/auth/privacy destination; status adds redacted settings and up to 100 tool names; logs returns a redacted tail. reconnect reruns existing configuration without confirmation. save merges settings (*** keeps existing secrets); save/remove update the configured server. Use short names, not transport prefixes.".into(),
             input_schema: json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
                 "action":{"type":"string","enum":["list","status","logs","reconnect","save","remove"]},
                 "name":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,62}$","description":"Required except list. Short name without http_/sse_/stdio_ prefix."},

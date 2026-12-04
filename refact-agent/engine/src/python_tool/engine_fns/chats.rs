@@ -1569,7 +1569,7 @@ fn mail_preview<'a>(
             items,
             scope: Some(chat_scope(&view.thread.title, &id)),
             class: EngineClass::Change,
-            warning: (kind != "note").then(|| {
+            warning: recorded.is_some().then(|| {
                 "That chat starts a turn on it when idle; the mail is shown as from this chat.".to_string()
             }),
             plan: Plan::new(json!({"chat":id,"kind":kind}), ()),

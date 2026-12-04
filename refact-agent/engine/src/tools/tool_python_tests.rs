@@ -2327,13 +2327,11 @@ async fn python_recovery_cancels_only_the_active_run_in_its_chat() {
 }
 
 #[tokio::test]
-async fn python_recovery_requires_human_approval_even_in_auto_mode() {
+async fn python_recovery_does_not_require_approval() {
     let (_dir, app, _) = fixture().await;
     let thread = refact_chat_api::ThreadParams {
         id: "python-test".into(),
         mode: "agent".into(),
-        autonomous_no_confirm: true,
-        auto_approve_dangerous_commands: true,
         ..Default::default()
     };
     let calls = ["hard_restart"].map(|action| {
@@ -2346,8 +2344,7 @@ async fn python_recovery_requires_human_approval_even_in_auto_mode() {
         app, &calls, &[], &thread, None, "agent", None, &["python".into()], "",
     ).await;
     assert!(denials.is_empty(), "{denials:?}");
-    assert_eq!(asks.len(), 1);
-    assert!(asks.iter().all(|ask| crate::chat::tools::requires_actual_human_approval(&ask.rule)));
+    assert!(asks.is_empty(), "{asks:?}");
 }
 
 #[tokio::test]

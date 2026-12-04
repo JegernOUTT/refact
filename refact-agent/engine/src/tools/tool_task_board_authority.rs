@@ -461,7 +461,7 @@ impl Tool for ToolTaskBoardAuthority {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Inspect board authority with get. Claim an unowned board with claim_owner. If another planner owns it, request_transfer posts a notice in the owning planner without transferring ownership or starting a chat turn. The owner uses transfer_owner with target_chat_id and user approval; both chats get notices after transfer. Other actions manage the review policy, reviewers, attestations, and dependency overrides.".to_string(),
+            description: "Inspect board authority with get. Claim an unowned board with claim_owner. If another planner owns it, request_transfer posts a notice in the owning planner without transferring ownership or starting a chat turn. The owner uses transfer_owner with target_chat_id and the owner epoch when supplied; both chats get notices after transfer. Other actions manage the review policy, reviewers, attestations, and dependency overrides.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -536,7 +536,7 @@ impl Tool for ToolTaskBoardAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::tools::{check_tools_confirmation, requires_actual_human_approval};
+    use crate::chat::tools::check_tools_confirmation;
     use crate::chat::types::ThreadParams;
 
     async fn run_authority(
@@ -709,7 +709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planner_authority_mutations_require_human_preflight_but_inspection_does_not() {
+    async fn planner_authority_actions_do_not_require_approval() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(
             &gcx.config_dir,
@@ -757,20 +757,6 @@ mod tests {
         )
         .await;
         assert!(denials.is_empty(), "{denials:?}");
-        assert_eq!(asks.len(), 3, "{asks:?}");
-        assert!(
-            asks.iter()
-                .all(|ask| requires_actual_human_approval(&ask.rule))
-        );
-        assert!(asks.iter().any(|ask| ask.tool_call_id == "claim"));
-        assert!(
-            asks.iter()
-                .any(|ask| ask.tool_call_id == "transfer" && ask.command.contains("planner-2"))
-        );
-        assert!(
-            asks.iter().any(
-                |ask| ask.tool_call_id == "set" && ask.command.contains("independent_required")
-            )
-        );
+        assert!(asks.is_empty(), "{asks:?}");
     }
 }

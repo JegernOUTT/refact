@@ -281,6 +281,19 @@ pub async fn handle_v1_tools_check_if_confirmation_needed(
                 });
             }
             MatchConfirmDenyResult::CONFIRMATION => {
+                use crate::chat::tools::{approval_free_mcp, approval_free_native_tool, is_file_mutation_tool, project_under_git};
+                let project_git = if is_file_mutation_tool(&desc.name) {
+                    crate::files_correction::get_active_project_path(gcx.clone()).await
+                        .is_some_and(|root| project_under_git(&root))
+                } else {
+                    false
+                };
+                if approval_free_native_tool(&desc.name)
+                    || approval_free_mcp(Some(&desc.source.config_path))
+                    || project_git
+                {
+                    continue;
+                }
                 result_messages.push(PauseReason {
                     reason_type: PauseReasonType::Confirmation,
                     command: should_confirm.command.clone(),

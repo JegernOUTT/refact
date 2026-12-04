@@ -29,7 +29,7 @@ async fn set_params_turns_approval_flags_on_with_a_risky_card() {
         "await engine('chats.set_params', chat_id='zone-pf', editing_tools=True, all_confirmations=True, temperature=0.5)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Risky);
     let warning = engine.warning.clone().unwrap();
     assert!(warning.starts_with("zone-pf title: "), "{warning}");
@@ -80,7 +80,7 @@ async fn a_flag_given_with_a_mode_wins_over_the_default_of_that_mode() {
         "await engine('chats.set_params', chat_id='zone-pm', mode='agent', editing_tools=False)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert!(
         engine
             .items
@@ -111,8 +111,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_params', chat_id='zone-d1', mode='agent')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(engine.class, Class::Risky);
     let warning = engine.warning.clone().unwrap();
     assert!(
@@ -160,8 +159,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_params', chat_id='zone-d1', mode='debug')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(engine.class, Class::Risky);
     assert!(engine
         .warning
@@ -173,8 +171,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_auto_approve', chat_id='zone-d1', dangerous_commands=True)",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(engine.class, Class::Risky);
     assert_eq!(engine.title, "change automatic approvals in another chat");
     assert!(engine
@@ -200,8 +197,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_params', chat_id='zone-d1', temperature=0.4)",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(engine.class, Class::Change);
     assert!(engine.warning.is_none());
     assert!(engine.items.iter().all(|i| i.label != "tree"));
@@ -212,8 +208,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_params', chat_id='zone-d1-own', mode='debug')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(engine.class, Class::Risky);
     let warning = engine.warning.unwrap();
     assert!(
@@ -228,7 +223,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_auto_approve', chat_id='zone-d1', editing_tools=True)",
     )
     .await;
-    assert_eq!(request.engine.unwrap().class, Class::Risky);
+    assert_eq!(request.class, Class::Risky);
     assert_eq!(out["ok"], true, "{out}");
     until(&target, |s| s.thread.auto_approve_editing_tools).await;
     let engine = deny(
@@ -236,8 +231,7 @@ async fn another_tree_gets_a_risky_card_that_names_its_tree_project_and_worktree
         "await engine('chats.set_auto_approve', chat_id='zone-d1', editing_tools=False)",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(
         engine.class,
         Class::Change,
@@ -439,7 +433,7 @@ async fn a_saved_chat_is_seen_as_opening_makes_it_and_opened_only_after_approval
     }
     std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
     let call = "await engine('chats.set_params', chat_id='zone-pss', dangerous_commands=True)";
-    let engine = deny(&app, call).await.engine.unwrap();
+    let engine = deny(&app, call).await;
     assert_eq!(
         shown(&engine, "editing_tools"),
         (Some(json!(true)), Some(json!(true)))
@@ -480,8 +474,7 @@ async fn a_mode_switch_card_lists_the_rules_permissions_and_tools_that_change() 
         "await engine('chats.set_params', chat_id='zone-mr', mode='agent')",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     assert_eq!(
         shown(&engine, "permission allow_integrations"),
         (Some(json!(false)), Some(json!(true)))

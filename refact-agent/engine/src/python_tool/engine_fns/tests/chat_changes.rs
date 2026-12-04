@@ -75,13 +75,8 @@ async fn thread(app: &AppState) -> crate::chat::types::ThreadParams {
 async fn approve(
     app: &AppState,
     code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, ChatMessage) {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    (request, finish(task).await)
+) -> (refact_chat_api::PythonEngineRequest, ChatMessage) {
+    planned(app, code, true).await
 }
 
 #[tokio::test]
@@ -93,7 +88,7 @@ async fn set_model_queues_and_applies_after_the_turn() {
         "(await engine('chat.set_model', model='zone/model-b'))",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.title, "switch this chat's model");
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Change);
     assert_eq!(
@@ -125,17 +120,16 @@ async fn set_model_queues_and_applies_after_the_turn() {
 async fn set_model_raises_for_another_provider_and_refuses_unknown_models() {
     let (_dir, app, _) = fixture().await;
     busy_chat(&app).await;
+    let (preview, resume) = preview_gate(&app);
     let task = spawn(
         &app,
         "await engine('chat.set_model', model='other/model-c')",
     );
-    let request = next_request(&app, &task).await;
-    let engine = request.engine.unwrap();
+    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let engine = request;
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);
     assert!(engine.warning.unwrap().contains("different provider"));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
+    drop(resume);
     finish(task).await;
     assert!(
         session(&app).await.lock().await.command_queue.is_empty(),
@@ -167,7 +161,7 @@ async fn set_mode_applies_mode_defaults_refuses_bound_and_unknown_modes() {
         "await engine('chat.set_mode', mode='agent', reason='zone switch')",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.title, "switch this chat's mode");
     assert_eq!(
         engine.class,
@@ -230,19 +224,17 @@ async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
         "await engine('chat.set_reasoning', reasoning_effort='high')",
     )
     .await;
-    assert_eq!(request.engine.unwrap().items[0].new, Some(json!("high")));
+    assert_eq!(request.items[0].new, Some(json!("high")));
     let (request, _) = approve(
         &app,
         "await engine('chat.set_flags', include_project_info=False)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Change);
     assert!(engine.warning.is_none());
     let (request, _) = approve(&app, "await engine('chat.set_recovery', max_retries=5)").await;
     assert!(request
-        .engine
-        .unwrap()
         .warning
         .unwrap()
         .contains("retried more"));
@@ -252,8 +244,6 @@ async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
     )
     .await;
     assert!(request
-        .engine
-        .unwrap()
         .items
         .iter()
         .any(|i| i.label == "context_tokens_cap"));
@@ -279,15 +269,14 @@ async fn temperature_is_refused_for_a_model_without_it() {
 async fn a_change_moved_after_the_preview_is_not_applied() {
     let (_dir, app, _) = fixture().await;
     busy_chat(&app).await;
+    let (preview, resume) = preview_gate(&app);
     let task = spawn(
         &app,
         "r = await engine('chat.set_model', model='zone/model-b')\n[r['ok'], r['error']]",
     );
-    let request = next_request(&app, &task).await;
+    tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
     session(&app).await.lock().await.thread.model = "other/model-c".into();
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    resume.send(()).unwrap();
     let out = result(&finish(task).await);
     assert_eq!(out[0], false, "{out}");
     assert!(out[1]
@@ -313,11 +302,11 @@ async fn goal_budget_and_stop_goal() {
         "await engine('chat.set_goal_budget', cooldown_ms=1234)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.title, "change this chat's goal budget");
     assert_eq!(engine.items[0].new, Some(json!(1234)));
     let (request, m) = approve(&app, "await engine('chat.stop_goal')").await;
-    assert_eq!(request.engine.unwrap().items[0].new, Some(json!("stopped")));
+    assert_eq!(request.items[0].new, Some(json!("stopped")));
     assert!(result(&m)["text"]
         .as_str()
         .unwrap()
@@ -364,7 +353,7 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
     )
     .await;
     assert_eq!(
-        request.engine.unwrap().class,
+        request.class,
         refact_chat_api::PythonEngineClass::Change
     );
     assert_eq!(result(&m)["removed"], true);
@@ -377,17 +366,16 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
         .map(|r| r.client_request_id.clone())
         .collect();
     assert_eq!(ids, ["zone-q2", "zone-q3"]);
+    let (preview, resume) = preview_gate(&app);
     let task = spawn(&app, "await engine('chat.cancel_queued', id='zone-q3')");
-    let request = next_request(&app, &task).await;
-    let engine = request.engine.unwrap();
+    let request = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    let engine = request;
     assert_eq!(
         engine.class,
         refact_chat_api::PythonEngineClass::Destructive
     );
     assert!(engine.warning.unwrap().contains("cannot be restored"));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
+    drop(resume);
     finish(task).await;
     assert_eq!(session(&app).await.lock().await.command_queue.len(), 2);
     let unknown = result(&run(&app, "try:\n    await engine('chat.cancel_queued', id='zone-missing')\n    r = 'ok'\nexcept TypeError as e:\n    r = 'TypeError'\nr").await);
@@ -416,7 +404,7 @@ async fn invalid_coordination_after_a_valid_one_keeps_python_and_set_recovery_on
     coordination(&dir, "recovery_max_retries: 101\n");
     assert_eq!(result(&run(&app, "2 + 2").await), json!(4));
     let (request, _) = approve(&app, "await engine('chat.set_recovery', max_retries=5)").await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     let retries = engine
         .items
         .iter()

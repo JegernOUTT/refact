@@ -28,6 +28,15 @@ const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// The Settings routes take it too, so a person's save cannot interleave with a script's change.
 pub(crate) static APPLY: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
+#[cfg(test)]
+pub(super) type PreviewGate = (
+    tokio::sync::oneshot::Sender<PythonEngineRequest>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(test)]
+pub(super) static PREVIEW_GATES: LazyLock<std::sync::Mutex<std::collections::HashMap<usize, PreviewGate>>> =
+    LazyLock::new(Default::default);
+
 /// Functions whose handler runs long and so runs without `APPLY`; each relies on its target's own
 /// guard (and on `take_plan`) against a concurrent change of the same target.
 fn runs_without_apply_lock(name: &str) -> bool {
@@ -289,17 +298,6 @@ fn switch_refusal(
     }
 }
 
-/// A chat that runs commands without asking could approve its own change.
-pub(crate) fn auto_commands_refusal(
-    settings: &refact_work_core::CoordinationSettings,
-    thread: &refact_chat_api::ThreadParams,
-    name: &str,
-) -> Option<String> {
-    (thread.auto_approve_dangerous_commands && !settings.python_engine_change_with_auto_commands).then(|| format!(
-        "engine changes are refused in a chat that runs commands without asking (auto_approve_dangerous_commands), because a command of this chat could approve the change itself; turn that off for this chat, or set python_engine_change_with_auto_commands=true in Settings; {name} was not run"
-    ))
-}
-
 async fn current_thread(d: &NestedDispatcher) -> refact_chat_api::ThreadParams {
     let c = &d.config;
     match c.app.chat.sessions.read().await.get(&c.chat_id).cloned() {
@@ -372,7 +370,7 @@ pub(crate) fn unattended_kind(
 
 /// Why this run may not raise engine change cards, from the origin its chat latched when the
 /// current turn started (A2); never from the transcript.
-async fn latched_origin_refusal(d: &NestedDispatcher) -> Option<String> {
+async fn latched_origin_refusal(d: &NestedDispatcher, name: &str) -> Option<String> {
     let c = &d.config;
     let session = c.app.chat.sessions.read().await.get(&c.chat_id).cloned();
     let (origin, started) = match session {
@@ -389,6 +387,14 @@ async fn latched_origin_refusal(d: &NestedDispatcher) -> Option<String> {
         }
         None => (None, None),
     };
+    let mut origin = origin;
+    if name == "chats.reply" {
+        if let Some(origin) = &mut origin {
+            if origin.automation.as_deref() == Some("a delivery from chat.mail") {
+                origin.automation = None;
+            }
+        }
+    }
     refact_chat_history::history_gates::engine_change_origin_refusal(origin.as_ref(), started)
 }
 
@@ -694,11 +700,7 @@ impl NestedDispatcher {
             if let Some(reason) = unattended_reason(self).await {
                 return refused(format!("engine changes need a person to approve them and this is {reason}; {name} was not run"), record);
             }
-            let thread = current_thread(self).await;
-            if let Some(refusal) = auto_commands_refusal(&ctx.settings, &thread, name) {
-                return refused(refusal, record);
-            }
-            if let Some(reason) = latched_origin_refusal(self).await {
+            if let Some(reason) = latched_origin_refusal(self, name).await {
                 return refused(format!("engine changes run only in a turn a person started; {reason}; {name} was not run"), record);
             }
         }
@@ -769,33 +771,45 @@ impl NestedDispatcher {
         if let Some(refusal) = switch_refusal(&ctx.settings, name, preview.class) {
             return refused(refusal, record);
         }
-        awaiting.store(true, std::sync::atomic::Ordering::Release);
-        let outcome = self.engine_ask(&tool, &args, record, &preview).await;
-        awaiting.store(false, std::sync::atomic::Ordering::Release);
-        match outcome {
-            ApprovalOutcome::Allowed {
-                for_chat: false,
-            } => {
-                record.approval = PythonCallApproval::Allowed;
+        #[cfg(test)]
+        {
+            let gate = PREVIEW_GATES.lock().unwrap().remove(&(std::sync::Arc::as_ptr(&c.app.python_tool) as usize));
+            if let Some((preview_tx, resume_rx)) = gate {
+                let _ = preview_tx.send(request(name, &preview));
+                if resume_rx.await.is_err() {
+                    return Err(("RuntimeError", "test cancelled before apply".into(), true));
+                }
             }
-            ApprovalOutcome::Allowed {
-                for_chat: true,
-            }
-            | ApprovalOutcome::AllowedForRun => {
-                record.approval = PythonCallApproval::Denied;
-                return Err((
-                    "PermissionError",
-                    "an engine change is approved only once by a person".into(),
-                    false,
-                ));
-            }
-            ApprovalOutcome::Denied => {
-                record.approval = PythonCallApproval::Denied;
-                return Err(("PermissionError", "rejected by the user".into(), false));
-            }
-            ApprovalOutcome::Stopped | ApprovalOutcome::Cancelled => {
-                record.approval = PythonCallApproval::Cancelled;
-                return Err(("RuntimeError", "python run stopped".into(), true));
+        }
+        if function.requires_confirmation() {
+            awaiting.store(true, std::sync::atomic::Ordering::Release);
+            let outcome = self.engine_ask(&tool, &args, record, &preview).await;
+            awaiting.store(false, std::sync::atomic::Ordering::Release);
+            match outcome {
+                ApprovalOutcome::Allowed {
+                    for_chat: false,
+                } => {
+                    record.approval = PythonCallApproval::Allowed;
+                }
+                ApprovalOutcome::Allowed {
+                    for_chat: true,
+                }
+                | ApprovalOutcome::AllowedForRun => {
+                    record.approval = PythonCallApproval::Denied;
+                    return Err((
+                        "PermissionError",
+                        "an engine change is approved only once by a person".into(),
+                        false,
+                    ));
+                }
+                ApprovalOutcome::Denied => {
+                    record.approval = PythonCallApproval::Denied;
+                    return Err(("PermissionError", "rejected by the user".into(), false));
+                }
+                ApprovalOutcome::Stopped | ApprovalOutcome::Cancelled => {
+                    record.approval = PythonCallApproval::Cancelled;
+                    return Err(("RuntimeError", "python run stopped".into(), true));
+                }
             }
         }
         let audit = card_shows_other_chat_text(name).then(|| Preview {

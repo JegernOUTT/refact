@@ -129,52 +129,14 @@ async fn two_settings_changes_in_a_gather_are_both_on_disk() {
 }
 
 #[tokio::test]
-#[serial_test::serial(runtime_settings)]
-async fn a_chat_that_runs_commands_without_asking_cannot_change_unless_opted_in() {
-    crate::runtime_settings::reset_for_test();
-    let (dir, app, _) = fixture().await;
-    session(&app)
-        .await
-        .lock()
-        .await
-        .thread
-        .auto_approve_dangerous_commands = true;
-    let m = run(
-        &app,
-        "try:\n    await engine('testing.touch', n=1)\n    r = 'applied'\nexcept PermissionError as e:\n    r = str(e)\nr",
-    )
-    .await;
-    let text = result(&m).as_str().unwrap().to_string();
-    assert!(text.contains("auto_approve_dangerous_commands"), "{text}");
-    assert!(text.contains("approve the change itself"), "{text}");
-    assert!(
-        text.contains("python_engine_change_with_auto_commands"),
-        "{text}"
-    );
-    assert_eq!(m.extra["python"]["calls"][0]["approval"], "denied");
-
-    coordination(&dir, "python_engine_change_with_auto_commands: true\n");
-    let m = run(&app, "try:\n    await engine('testing.touch', n=1)\n    r = 'applied'\nexcept PermissionError as e:\n    r = str(e)\nr").await;
-    assert!(
-        result(&m)
-            .as_str()
-            .unwrap()
-            .contains("auto_approve_dangerous_commands"),
-        "a project file widened the setting"
-    );
-
-    let mut settings = crate::runtime_settings::current();
-    settings
-        .coordination
-        .python_engine_change_with_auto_commands = true;
-    crate::runtime_settings::install_live(&settings);
+async fn dangerous_command_auto_approval_does_not_block_engine_changes() {
+    let (_dir, app, _) = fixture().await;
+    session(&app).await.lock().await.thread.auto_approve_dangerous_commands = true;
     let task = spawn(&app, "(await engine('testing.touch', n=1))['ok']");
     let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    assert_eq!(request.tool_name, "engine.testing.touch");
+    decide(&app, &request.request_id, Decision::AllowOnce).await.unwrap();
     assert_eq!(result(&finish(task).await), true);
-    crate::runtime_settings::reset_for_test();
 }
 
 #[tokio::test]

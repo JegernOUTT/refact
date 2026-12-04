@@ -19,7 +19,7 @@ async fn delete_closes_and_deletes_a_loaded_idle_chat() {
         "(await engine('chats.delete', chat_id='zone-dl'))['data']",
     )
     .await;
-    let line = request.engine.unwrap().items[0]
+    let line = request.items[0]
         .old
         .clone()
         .unwrap()
@@ -112,8 +112,7 @@ async fn cascade_deletes_the_subtree_children_first_and_lists_every_chat() {
         "await engine('chats.delete', chat_id='zone-dc', cascade=True)",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     let labels: Vec<&str> = engine.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -309,10 +308,6 @@ async fn approved_delete_at_gate(
         app,
         &format!("r = await engine('chats.delete', chat_id='{id}')\n[r['ok'], r['data'], r.get('error')]"),
     );
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), entered.notified())
         .await
         .expect("the delete did not reach its last check");
@@ -430,10 +425,6 @@ async fn a_delete_never_unlinks_a_file_that_changed_after_its_check() {
         &app,
         "r = await engine('chats.delete', chat_id='zone-dp')\n[r['ok'], r['data'], r.get('error')]",
     );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(20), deleted.notified())
         .await
         .expect("the delete did not reach its workspace");
@@ -487,10 +478,6 @@ async fn a_stopped_cascade_lists_every_chat_and_records_what_it_deleted() {
         &app,
         "r = await engine('chats.delete', chat_id='zone-dx', cascade=True)\n[r['ok'], r['data'], r.get('error')]",
     );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
     let m = finish(task).await;
     crate::python_tool::engine_fns::chats::TEST_HOOKS
         .lock()

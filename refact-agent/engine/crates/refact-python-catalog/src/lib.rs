@@ -760,8 +760,8 @@ fn run_helper() -> CatalogFunction {
 }
 
 pub const ENGINE_HELPER: &str = "engine";
-const ENGINE_STUB: &str = "async def engine(name: str, **kwargs) -> ToolResult[Any]: ...  # read and change the engine itself; every change asks the user first\n";
-const ENGINE_HELP: &str = "engine(name, **kwargs) calls one engine function: it reads or changes the engine itself (settings, this chat, models, tools, indexes, agents, usage and more). `name` is \"area.function\" and may be positional; arguments are keywords. Returns ToolResult: `data` is the function's output, `text` a short summary.\nReads run freely. Every change asks the user first and is listed on the run card.\nAn unknown name or bad arguments raise TypeError; a refusal (switched off, not allowed in this chat, a hook, a rule or the user) raises PermissionError; an exhausted call budget raises RuntimeError; a function that fails returns ok=False.";
+const ENGINE_STUB: &str = "async def engine(name: str, **kwargs) -> ToolResult[Any]: ...  # read and change the engine itself; some changes ask the user first\n";
+const ENGINE_HELP: &str = "engine(name, **kwargs) calls one engine function: it reads or changes the engine itself (settings, this chat, models, tools, indexes, agents, usage and more). `name` is \"area.function\" and may be positional; arguments are keywords. Returns ToolResult: `data` is the function's output, `text` a short summary.\nReads run freely. Changes are listed on the run card; the help for each function says whether it asks first.\nAn unknown name or bad arguments raise TypeError; a refusal (switched off, not allowed in this chat, a hook, a rule or the user) raises PermissionError; an exhausted call budget raises RuntimeError; a function that fails returns ok=False.";
 
 fn engine_helper() -> CatalogFunction {
     CatalogFunction {
@@ -805,6 +805,7 @@ fn class_note(class: &str) -> &'static str {
     match class {
         "read" => "runs freely",
         "redacted_read" => "runs freely; secret-looking values are masked",
+        "automatic_change" => "changes state without asking; scope and policy checks still apply",
         "change" => "asks the user before it runs",
         "risky" => "weakens a safety boundary; asks the user before it runs",
         "destructive" => "cannot be undone; asks the user before it runs",

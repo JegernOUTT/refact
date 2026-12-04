@@ -42,7 +42,7 @@ async fn create_makes_a_saved_root_chat_with_its_settings_and_messages() {
         "await engine('chats.create', title='zone created', model='zone/model-a', mode='debug', temperature=0.3, messages=[{'role':'user','text':'zone hello @file a.txt'},{'role':'assistant','text':'zone looking','tool_calls':[{'name':'cat','arguments':{'paths':'a.txt'},'result':'zone file text'}]},{'role':'assistant','text':'zone answer'},{'role':'user','text':'zone next'}])",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.title, "create a chat");
     assert_eq!(engine.scope.as_deref(), Some("new chat"));
     let labels: Vec<&str> = engine.items.iter().map(|i| i.label.as_str()).collect();
@@ -186,7 +186,7 @@ async fn create_preserves_reviewed_approval_flags_with_auto_edit_mode_defaults()
         let session = new_session(&app, &out).await;
         let live = session.lock().await;
         assert_eq!(live.thread.mode, "agent");
-        let engine = request.engine.unwrap();
+        let engine = request;
         for (label, live, saved) in [
             (
                 "editing_tools",
@@ -271,7 +271,7 @@ async fn deny_creates_nothing() {
         "await engine('chats.create', title='zone denied', messages=[{'role':'user','text':'zone q'}])",
     )
     .await;
-    assert!(request.engine.is_some());
+    assert!(!request.title.is_empty());
     assert_eq!(sessions, app.chat.sessions.read().await.len());
     assert_eq!(files, trajectory_files(&dir));
 }
@@ -291,7 +291,7 @@ async fn start_needs_a_final_user_message_and_queues_an_answer() {
         "await engine('chats.create', start=True, messages=[{'role':'user','text':'zone q'}])",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert!(engine.items.iter().any(|i| i.label == "start"));
     assert!(engine.items.iter().any(|i| i.label == "goal"));
     assert_eq!(out["ok"], true, "{out}");
@@ -361,7 +361,7 @@ async fn approval_flags_a_system_prompt_and_an_autonomous_start_make_it_risky() 
             Class::Risky,
         ),
     ] {
-        let engine = deny(&app, code).await.engine.unwrap();
+        let engine = deny(&app, code).await;
         assert_eq!(engine.class, class, "{code}");
     }
     let engine = deny(
@@ -369,8 +369,7 @@ async fn approval_flags_a_system_prompt_and_an_autonomous_start_make_it_risky() 
         "await engine('chats.create', system='zone be brief', messages=[{'role':'user','text':'zone q'}])",
     )
     .await
-    .engine
-    .unwrap();
+    ;
     let system = engine
         .items
         .iter()

@@ -163,11 +163,6 @@ async fn a_change_is_refused_in_child_and_autonomous_chats_while_reads_work() {
 #[serial_test::serial(runtime_settings)]
 async fn a_change_always_asks_despite_every_auto_approval_and_records_it() {
     crate::runtime_settings::reset_for_test();
-    let mut settings = crate::runtime_settings::current();
-    settings
-        .coordination
-        .python_engine_change_with_auto_commands = true;
-    crate::runtime_settings::install_live(&settings);
     let (dir, app, _) = fixture().await;
     {
         let session = session(&app).await;

@@ -202,6 +202,23 @@ async fn task(app: &AppState, name: &str) -> String {
         .id
 }
 
+pub(super) async fn automatic_agent_change(
+    app: &AppState,
+    script: &str,
+) -> (Value, refact_chat_api::PythonEngineRequest) {
+    let m = run(app, script).await;
+    let python = &m.extra["python"];
+    let call = &python["calls"][0];
+    assert_eq!(call["approval"], "not_needed", "{python}");
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    let log: Value = serde_json::from_slice(
+        &std::fs::read(run_dir.join(format!("calls/{}_engine.json", call["seq"]))).unwrap(),
+    )
+    .unwrap();
+    let preview = serde_json::from_value(log["preview"].clone()).unwrap();
+    (result(&m), preview)
+}
+
 #[tokio::test]
 async fn agents_tasks_and_set_task() {
     let (dir, app, _) = fixture().await;
@@ -231,50 +248,48 @@ async fn agents_tasks_and_set_task() {
         .is_empty());
 
     let script = format!("(await engine('agents.set_task', task_id='{task_id}', task_name='zone renamed', base_branch='main'))['data']");
-    let t = spawn(&app, &script);
-    let request = next_request(&app, &t).await;
-    let engine = request.engine.clone().unwrap();
+    let (out, engine) = automatic_agent_change(&app, &script).await;
     assert_eq!(engine.title, "change a task");
     assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Change);
     assert_eq!(engine.scope.as_deref(), Some("task zone task"));
     let name = engine.items.iter().find(|i| i.label == "name").unwrap();
     assert_eq!(name.old, Some(json!("zone task")));
     assert_eq!(name.new, Some(json!("zone renamed")));
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    let out = result(&finish(t).await);
     assert_eq!(out["name"], "zone renamed", "{out}");
     let meta = crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
         .await
         .unwrap();
+    assert_eq!(meta.name, "zone renamed");
     assert_eq!(meta.base_branch.as_deref(), Some("main"));
 
-    let t = spawn(
+    let (out, engine) = automatic_agent_change(
         &app,
         &format!("await engine('agents.set_task', task_id='{task_id}', status='abandoned')"),
-    );
-    let request = next_request(&app, &t).await;
-    let engine = request.engine.clone().unwrap();
+    )
+    .await;
+    assert_eq!(out["ok"], true, "{out}");
     assert_eq!(
         engine.class,
         refact_chat_api::PythonEngineClass::Destructive
     );
     assert!(engine.warning.unwrap().contains("Abandoning"));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(t).await;
     let meta = crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
         .await
         .unwrap();
-    assert_eq!(meta.status, crate::tasks::types::TaskStatus::Planning);
+    assert_eq!(meta.status, crate::tasks::types::TaskStatus::Abandoned);
+}
 
-    let t = spawn(
+#[tokio::test]
+async fn agents_set_task_rejects_metadata_changed_after_preview() {
+    let (_dir, app, _) = fixture().await;
+    let task_id = task(&app, "zone task").await;
+    let (preview, resume) = preview_gate(&app);
+    let run = spawn(
         &app,
         &format!("r = await engine('agents.set_task', task_id='{task_id}', task_name='zone again')\n[r['ok'], r['error']]"),
     );
-    let request = next_request(&app, &t).await;
+    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    assert_eq!(preview.function, "agents.set_task");
     let mut meta = crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
         .await
         .unwrap();
@@ -282,10 +297,8 @@ async fn agents_tasks_and_set_task() {
     crate::tasks::storage::save_task_meta(app.gcx.clone(), &task_id, &meta)
         .await
         .unwrap();
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    let out = result(&finish(t).await);
+    resume.send(()).unwrap();
+    let out = result(&finish(run).await);
     assert_eq!(out[0], false, "{out}");
     assert!(
         out[1]

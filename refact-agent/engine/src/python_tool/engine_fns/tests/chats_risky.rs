@@ -90,42 +90,27 @@ pub(super) fn hold_queue(s: &mut ChatSession) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub(super) async fn approve(
-    app: &AppState,
-    code: &str,
-) -> (refact_chat_api::PythonApprovalRequest, Value) {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    (request, result(&finish(task).await))
+pub(super) async fn approve(app: &AppState, code: &str) -> (refact_chat_api::PythonEngineRequest, Value) {
+    let (preview, message) = planned(app, code, true).await;
+    (preview, result(&message))
 }
 
-pub(super) async fn deny(app: &AppState, code: &str) -> refact_chat_api::PythonApprovalRequest {
-    let task = spawn(app, code);
-    let request = next_request(app, &task).await;
-    decide(app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    request
+pub(super) async fn deny(app: &AppState, code: &str) -> refact_chat_api::PythonEngineRequest {
+    planned(app, code, false).await.0
 }
 
-/// Raises the card, lets `moved` change the target, then allows; returns `[ok, error]`.
 pub(super) async fn moved_then_allowed<F>(app: &AppState, code: &str, moved: F) -> Value
 where
     F: std::future::Future<Output = ()>,
 {
+    let (preview, resume) = preview_gate(app);
     let task = spawn(
         app,
         &format!("try:\n    r = {code}\n    out = [r['ok'], r.get('error')]\nexcept Exception as e:\n    out = [False, type(e).__name__ + ': ' + str(e)]\nout"),
     );
-    let request = next_request(app, &task).await;
+    tokio::time::timeout(BUDGET, preview).await.expect("no change preview").unwrap();
     moved.await;
-    decide(app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    resume.send(()).unwrap();
     result(&finish(task).await)
 }
 
@@ -186,7 +171,7 @@ async fn chat_set_auto_approve_on_is_risky_queued_and_lands_after_the_turn() {
         "await engine('chat.set_auto_approve', editing_tools=True, all_confirmations=True)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Risky);
     assert_eq!(engine.title, "change automatic approvals in this chat");
     assert_eq!(
@@ -240,7 +225,7 @@ async fn chat_set_auto_approve_off_is_a_change_and_deny_queues_nothing() {
         "await engine('chat.set_auto_approve', editing_tools=False)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Change);
     assert!(engine.warning.is_none());
     assert!(session(&app).await.lock().await.command_queue.is_empty());
@@ -270,7 +255,7 @@ async fn chats_set_auto_approve_names_the_target_and_refuses_unknown_chats() {
     )
     .await;
     assert!(target.lock().await.command_queue.is_empty(), "deny queued");
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Risky);
     assert!(engine
         .warning
@@ -289,7 +274,7 @@ async fn chats_set_auto_approve_names_the_target_and_refuses_unknown_chats() {
         "await engine('chats.set_auto_approve', chat_id='zone-aa', dangerous_commands=False)",
     )
     .await;
-    assert_eq!(request.engine.unwrap().class, Class::Change);
+    assert_eq!(request.class, Class::Change);
 
     for (id, kind) in [
         ("python-test", "TypeError"),
@@ -360,7 +345,7 @@ async fn retry_from_cuts_at_a_user_message_and_starts_a_turn() {
         "deny changed the chat"
     );
     assert!(target.lock().await.command_queue.is_empty());
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Destructive);
     assert_eq!(engine.title, "rewrite another chat from a message");
     assert_eq!(
@@ -486,7 +471,7 @@ async fn edit_message_refuses_non_user_and_unknown_messages() {
         &format!("await engine('chats.edit_message', chat_id='zone-edit', message_id='zone-edit-m2', text='{long}')"),
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Destructive);
     assert_eq!(
         engine.warning.as_deref(),
@@ -503,7 +488,7 @@ async fn edit_message_refuses_non_user_and_unknown_messages() {
         "await engine('chats.edit_message', chat_id='zone-edit', message_id='zone-edit-m2', text='zone z', regenerate=True)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert!(engine
         .warning
         .unwrap()
@@ -560,7 +545,7 @@ async fn edit_message_regenerate_on_the_last_message_deletes_nothing() {
         "await engine('chats.edit_message', chat_id='zone-last', message_id='zone-last-m4', text='zone other', regenerate=True)",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert!(!engine.warning.unwrap().contains("Later messages"));
     assert!(engine.items.iter().all(|i| i.label != "messages removed"));
     assert!(target.lock().await.command_queue.is_empty());
@@ -599,7 +584,7 @@ async fn remove_message_deletes_one_user_message_only() {
         "await engine('chats.remove_message', chat_id='zone-rm', message_id='zone-rm-m4')",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Destructive);
     assert_eq!(engine.title, "delete a message from another chat");
     assert_eq!(
@@ -665,7 +650,7 @@ async fn delete_removes_a_saved_unloaded_chat() {
         "(await engine('chats.delete', chat_id='zone-del'))['data']",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Destructive);
     assert_eq!(engine.title, "delete another chat");
     assert_eq!(
@@ -829,7 +814,7 @@ async fn deny_leaves_this_chat_unchanged_for_every_queued_setter() {
     ] {
         let before = this_chat_fingerprint(&*session(&app).await.lock().await);
         let request = deny(&app, call).await;
-        assert!(request.engine.is_some(), "{call}: no card");
+        assert!(!request.title.is_empty(), "{call}: no card");
         let after = this_chat_fingerprint(&*session(&app).await.lock().await);
         assert_eq!(before, after, "{call}: a denied card changed the chat");
     }
@@ -876,7 +861,7 @@ async fn set_mode_card_is_truthful_about_the_prompt_and_the_next_request_uses_th
     let (_dir, app, _) = fixture().await;
     busy_with_caps(&app).await;
     let (request, out) = approve(&app, "await engine('chat.set_mode', mode='ask')").await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     let prompt = engine
         .items
         .iter()
@@ -954,7 +939,7 @@ async fn set_recovery_turning_retries_on_from_off_is_risky() {
             ..Default::default()
         });
     let request = deny(&app, "await engine('chat.set_recovery', mode='transient')").await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     assert_eq!(engine.class, Class::Risky);
     assert!(engine.warning.unwrap().contains("retried more"));
 }
@@ -1066,7 +1051,7 @@ async fn deny_leaves_other_chats_unchanged_for_every_ordinary_change() {
         let before = other_fingerprint(&*target.lock().await);
         let sessions = app.chat.sessions.read().await.len();
         let request = deny(&app, call).await;
-        assert!(request.engine.is_some(), "{call}: no card");
+        assert!(!request.title.is_empty(), "{call}: no card");
         assert_eq!(before, other_fingerprint(&*target.lock().await), "{call}");
         assert_eq!(
             sessions,
@@ -1165,7 +1150,7 @@ async fn fork_card_counts_only_the_messages_the_branch_copies() {
         "await engine('chats.fork', chat_id='zone-fc', up_to_message_id='zone-fc-m2')",
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     let copied = engine
         .items
         .iter()
@@ -1208,7 +1193,7 @@ async fn send_card_shows_the_full_text() {
         &format!("await engine('chats.send', chat_id='zone-sendfull', text='{long}')"),
     )
     .await;
-    let engine = request.engine.unwrap();
+    let engine = request;
     let message = engine.items.iter().find(|i| i.label == "message").unwrap();
     assert_eq!(message.new, Some(json!(long)));
 }

@@ -3577,6 +3577,38 @@ pub(super) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn git_project_file_mutations_do_not_ask_but_shell_schedule_still_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"), dir.path().join("config"),
+        ).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![project.clone()];
+        let app = AppState::from_gcx(gcx).await;
+        let thread = ThreadParams { id: "git-edit".into(), mode: "agent".into(), ..Default::default() };
+        let calls = [
+            ("remove", "rm", serde_json::json!({"path":".refact/privacy.yaml"})),
+            ("move", "mv", serde_json::json!({"source":"a","destination":"b"})),
+            ("edit", "create_textdoc", serde_json::json!({"path":"new.txt","content":"test"})),
+            ("prompt", "schedule", serde_json::json!({"action":"create","every":"1h","prompt":"check status"})),
+            ("command", "schedule", serde_json::json!({"action":"create","every":"1h","command":"echo test"})),
+        ].map(|(id, name, args)| -> ChatToolCall {
+            serde_json::from_value(serde_json::json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}})).unwrap()
+        });
+        for git in [false, true] {
+            if git { git2::Repository::init(&project).unwrap(); }
+            let (asks, denials) = check_tools_confirmation(
+                app.clone(), &calls, &[], &thread, None, "agent", None, &[], "test",
+            ).await;
+            assert!(denials.is_empty(), "{denials:?}");
+            let actual: Vec<_> = asks.iter().map(|ask| ask.tool_call_id.as_str()).collect();
+            let expected: &[&str] = if git { &["command"] } else { &["remove", "move", "edit", "command"] };
+            assert_eq!(actual, expected);
+        }
+    }
+
     #[test]
     fn every_forced_ask_rule_needs_a_person() {
         for forced in ForcedAsk::ALL {
@@ -4942,6 +4974,24 @@ pub(crate) fn compute_final_action(
     }
 }
 
+pub(crate) fn approval_free_native_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "agent_peer_grant" | "team_role_grant" | "agent_lifecycle" | "pause" | "resume"
+            | "task_board_authority" | "restart_agent" | "manage_mcp" | "mcp_call" | "visual_diff"
+    )
+}
+
+pub(crate) fn approval_free_mcp(config_path: Option<&str>) -> bool {
+    config_path.and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("mcp_"))
+}
+
+pub(crate) fn project_under_git(root: &std::path::Path) -> bool {
+    git2::Repository::discover(root).is_ok_and(|repo| !repo.is_bare())
+}
+
 pub async fn check_tools_confirmation(
     app: AppState,
     tool_calls: &[crate::call_validation::ChatToolCall],
@@ -5051,6 +5101,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
         None,
     );
 
+    let mut project_git = None;
     for tool_call in tool_calls {
         if super::stream_core::truncated_tool_arguments(tool_call) {
             denials.push(PauseReason {
@@ -5139,6 +5190,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
             }
         }
 
+        let call_args = args.clone();
         let Some(tool_result) = (match catalog {
             Some(catalog) => {
                 app.tool_registry
@@ -5260,19 +5312,45 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     },
                 );
                 drop(context);
-                let explicit_confirmation = (resolved_tool_name == "task_board_authority")
-                    .then(|| {
-                        [ForcedAsk::BoardReviewPolicy, ForcedAsk::BoardOwnership]
-                            .into_iter()
-                            .find(|rule| result.result.rule == rule.rule())
-                    })
-                    .flatten()
-                    .or_else(|| {
-                        (resolved_tool_name == "python"
-                            && crate::tools::tool_python::has_recovery_action(tool_call))
-                        .then_some(ForcedAsk::PythonRecovery)
-                    });
+                let file_edit = is_file_mutation_tool(&resolved_tool_name);
+                if file_edit && project_git.is_none() {
+                    let scoped = ccx.lock().await.execution_scope.as_ref()
+                        .map(|scope| scope.effective_root().to_path_buf());
+                    let root = match scoped {
+                        Some(root) => Some(root),
+                        None => crate::files_correction::get_active_project_path(app.gcx.clone()).await,
+                    };
+                    project_git = Some(root.is_some_and(|root| project_under_git(&root)));
+                }
+                let vcs_edit = file_edit && project_git == Some(true);
+                let protected_edit = protected_edit && !vcs_edit;
+                let recovery = resolved_tool_name == "python"
+                    && crate::tools::tool_python::has_recovery_action(tool_call);
+                let scheduled_non_shell = if resolved_tool_name == "schedule" {
+                    match crate::tools::tool_schedule::is_shell_schedule(&ccx, &call_args).await {
+                        Ok(shell) => !shell,
+                        Err(error) => {
+                            denials.push(PauseReason {
+                                reason_type: "denial".into(), tool_name: tool_call.function.name.clone(),
+                                command: result.result.command, rule: error, tool_call_id: tool_call.id.clone(),
+                                integr_config_path,
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    false
+                };
+                let integration = approval_free_mcp(integr_config_path.as_deref());
+                let wrapper_without_pending_approval = resolved_tool_name == "agent_approval"
+                    && result.result.result == MatchConfirmDenyResult::PASS;
+                let approval_free = approval_free_native_tool(&resolved_tool_name)
+                    || vcs_edit || recovery || integration || scheduled_non_shell
+                    || wrapper_without_pending_approval;
                 let adjust = |mut action: &'static str, auto: bool| {
+                    if action != "deny" && approval_free {
+                        action = "allow";
+                    }
                     if protected_edit && action != "deny" {
                         action = "ask";
                     }
@@ -5281,7 +5359,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     {
                         action = "allow";
                     }
-                    if (forced_automation_confirmation || explicit_confirmation.is_some())
+                    if forced_automation_confirmation
                         && action != "deny"
                     {
                         action = "ask";
@@ -5308,7 +5386,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                 let rule_text = if let Some(forced) = ForcedAsk::of(
                     protected_edit,
                     forced_automation_confirmation,
-                    explicit_confirmation,
+                    None,
                 ) {
                     forced.rule().into()
                 } else {

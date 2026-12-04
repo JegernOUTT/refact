@@ -1,3 +1,4 @@
+use super::agents_fns::automatic_agent_change;
 use super::*;
 use crate::agents::types::{BgAgentKind, CreateAgentRequest};
 
@@ -69,15 +70,11 @@ async fn agents_message_reaches_a_foreign_agent_and_refuses_own_and_ended() {
         result(&m)
     );
 
-    let (task, request) = ask(
+    let (out, engine) = automatic_agent_change(
         &app,
-        &format!(
-            "await engine('agents.message', agent_id={:?}, text='stop now')",
-            foreign.agent_id
-        ),
+        &format!("(await engine('agents.message', agent_id={:?}, text='stop now', push='when_idle'))['data']['queued']", foreign.agent_id),
     )
     .await;
-    let engine = request.engine.clone().unwrap();
     assert_eq!(engine.title, "message another chat's agent");
     assert_eq!(engine.items[1].new, Some(json!("other-root")));
     assert_eq!(engine.items[2].new, Some(json!("stop now")));
@@ -86,48 +83,41 @@ async fn agents_message_reaches_a_foreign_agent_and_refuses_own_and_ended() {
         "{:?}",
         engine.items
     );
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    assert!(app
-        .agents
-        .get_any(&foreign.agent_id)
-        .await
-        .unwrap()
-        .pending_deliveries
-        .is_empty());
-
-    let (task, request) = ask(&app, &format!("(await engine('agents.message', agent_id={:?}, text='stop now', push='when_idle'))['data']['queued']", foreign.agent_id)).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await), true);
+    assert_eq!(out, true);
     let record = app.agents.get_any(&foreign.agent_id).await.unwrap();
     assert_eq!(record.pending_deliveries.len(), 1);
     assert!(record.pending_deliveries[0].messages[0]
         .content
         .content_text_only()
         .contains("stop now"));
+
+    let cancelled = run(
+        &app,
+        &format!("(await engine('agents.cancel', agent_id={:?}))['ok']", foreign.agent_id),
+    )
+    .await;
+    assert_eq!(result(&cancelled), true);
+    let ended = run(
+        &app,
+        &format!("try:\n    await engine('agents.message', agent_id={:?}, text='too late')\n    r = 'ran'\nexcept RuntimeError as e:\n    r = str(e)\nr", foreign.agent_id),
+    )
+    .await;
+    assert!(result(&ended).as_str().unwrap().contains("already ended"));
 }
 
 #[tokio::test]
-async fn agents_cancel_stops_a_foreign_subtree_and_refuses_a_changed_agent() {
+async fn agents_cancel_stops_a_foreign_subtree() {
     let (_dir, app, _) = fixture().await;
     let (foreign, _, _) = app
         .agents
         .create(agent_request("other-root", "other-root", "foreign"))
         .await
         .unwrap();
-    let (task, request) = ask(
+    let (out, engine) = automatic_agent_change(
         &app,
-        &format!(
-            "await engine('agents.cancel', agent_id={:?})",
-            foreign.agent_id
-        ),
+        &format!("(await engine('agents.cancel', agent_id={:?}, reason='done'))['data']['cancelled_agent_ids']", foreign.agent_id),
     )
     .await;
-    let engine = request.engine.clone().unwrap();
     assert_eq!(
         engine.class,
         refact_chat_api::PythonEngineClass::Destructive
@@ -139,23 +129,7 @@ async fn agents_cancel_stops_a_foreign_subtree_and_refuses_a_changed_agent() {
             "The agent's run stops now and its unfinished work cannot be resumed from this point."
         )
     );
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    assert!(!app
-        .agents
-        .get_any(&foreign.agent_id)
-        .await
-        .unwrap()
-        .status
-        .is_terminal());
-
-    let (task, request) = ask(&app, &format!("r = await engine('agents.cancel', agent_id={:?}, reason='done')\nr['data']['cancelled_agent_ids']", foreign.agent_id)).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await), json!([foreign.agent_id]));
+    assert_eq!(out, json!([foreign.agent_id]));
     assert!(app
         .agents
         .get_any(&foreign.agent_id)
@@ -173,14 +147,14 @@ async fn planner_instructions_and_task_deletion() {
         .await
         .unwrap()
         .id;
-    let (task, request) = ask(&app, &format!("await engine('agents.set_planner_instructions', task_id={task_id:?}, content='plan carefully')")).await;
-    let engine = request.engine.clone().unwrap();
+    let (out, engine) = automatic_agent_change(
+        &app,
+        &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content='plan carefully'))['ok']"),
+    )
+    .await;
+    assert_eq!(out, true);
     assert_eq!(engine.title, "replace planner instructions");
     assert_eq!(engine.items[0].new, Some(json!("plan carefully")));
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    finish(task).await;
     assert_eq!(
         crate::tasks::storage::load_planner_instructions(app.gcx.clone(), &task_id)
             .await
@@ -190,28 +164,29 @@ async fn planner_instructions_and_task_deletion() {
     let m = run(&app, &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content='plan carefully'))['text']")).await;
     assert_eq!(result(&m), "nothing to change");
 
-    let (task, request) = ask(&app, &format!("r = await engine('agents.set_planner_instructions', task_id={task_id:?}, content='other')\n[r['ok'], r['error']]")).await;
+    let (preview, resume) = preview_gate(&app);
+    let task = spawn(&app, &format!("r = await engine('agents.set_planner_instructions', task_id={task_id:?}, content='other')\n[r['ok'], r['error']]"));
+    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    assert_eq!(preview.function, "agents.set_planner_instructions");
     crate::tasks::storage::save_planner_instructions(app.gcx.clone(), &task_id, "edited meanwhile")
         .await
         .unwrap();
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    resume.send(()).unwrap();
     let out = result(&finish(task).await);
-    assert!(
-        out[1]
-            .as_str()
-            .unwrap()
-            .contains("changed since the preview"),
-        "{out}"
+    assert_eq!(out[0], false, "{out}");
+    assert!(out[1].as_str().unwrap().contains("changed since the preview"), "{out}");
+    assert_eq!(
+        crate::tasks::storage::load_planner_instructions(app.gcx.clone(), &task_id)
+            .await
+            .unwrap(),
+        "edited meanwhile"
     );
 
-    let (task, request) = ask(
+    let (out, engine) = automatic_agent_change(
         &app,
-        &format!("await engine('agents.delete_task', task_id={task_id:?})"),
+        &format!("(await engine('agents.delete_task', task_id={task_id:?}))['data']"),
     )
     .await;
-    let engine = request.engine.clone().unwrap();
     assert_eq!(
         engine.class,
         refact_chat_api::PythonEngineClass::Destructive
@@ -224,24 +199,7 @@ async fn planner_instructions_and_task_deletion() {
         .unwrap()
         .starts_with("zone task ("));
     assert_eq!(engine.warning.as_deref(), Some("The task folder with its board, documents and planner trajectories is removed and cannot be restored by the engine."));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    assert!(
-        crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
-            .await
-            .is_ok()
-    );
-    let (task, request) = ask(
-        &app,
-        &format!("(await engine('agents.delete_task', task_id={task_id:?}))['data']"),
-    )
-    .await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await)["deleted"], true);
+    assert_eq!(out["deleted"], true);
     assert!(
         crate::tasks::storage::load_task_meta(app.gcx.clone(), &task_id)
             .await
@@ -290,22 +248,18 @@ async fn forget_provenance_counts_and_erases_records() {
             at_ms: 1,
         },
     );
-    let (task, request) = ask(
+    let (out, engine) = automatic_agent_change(
         &app,
         "(await engine('agents.forget_provenance', path='zone.txt'))['data']",
     )
     .await;
-    let engine = request.engine.clone().unwrap();
     assert_eq!(engine.items[0].old, Some(json!("1 records")));
     assert!(engine
         .warning
         .as_deref()
         .unwrap()
         .starts_with("Recorded authorship"));
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await)["removed"], 1);
+    assert_eq!(out["removed"], 1);
     let m = run(
         &app,
         "(await engine('agents.forget_provenance', path='zone.txt'))['text']",
@@ -709,28 +663,28 @@ async fn integrations_stale_errors_do_not_quote_the_config() {
 }
 
 #[tokio::test]
-async fn agents_cancel_survives_steps_but_not_a_new_run() {
+async fn agents_cancel_survives_progress_after_preview() {
     let (_dir, app, _) = fixture().await;
     let (foreign, _, _) = app
         .agents
         .create(agent_request("other-root", "other-root", "foreign"))
         .await
         .unwrap();
-    let (task, request) = ask(
+    let (preview, resume) = preview_gate(&app);
+    let task = spawn(
         &app,
         &format!(
             "(await engine('agents.cancel', agent_id={:?}))['data']['cancelled_agent_ids']",
             foreign.agent_id
         ),
-    )
-    .await;
+    );
+    let preview = tokio::time::timeout(BUDGET, preview).await.unwrap().unwrap();
+    assert_eq!(preview.function, "agents.cancel");
     app.agents
         .update_progress(&foreign.agent_id, "working".into(), 7)
         .await
         .unwrap();
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
+    resume.send(()).unwrap();
     assert_eq!(result(&finish(task).await), json!([foreign.agent_id]));
 }
 
@@ -753,12 +707,11 @@ async fn agents_message_shows_the_full_text_and_delivery() {
         .await
         .unwrap();
     let long = format!("{}zone-hidden-tail", "a".repeat(400));
-    let (task, request) = ask(
+    let (out, engine) = automatic_agent_change(
         &app,
         &format!("open('zone_note.txt').read()\n(await engine('agents.message', agent_id={:?}, text={long:?}, push='preempt'))['ok']", foreign.agent_id),
     )
     .await;
-    let engine = request.engine.clone().unwrap();
     let message = engine.items.iter().find(|i| i.label == "message").unwrap();
     assert_eq!(message.new, Some(json!(long)));
     let delivery = engine.items.iter().find(|i| i.label == "delivery").unwrap();
@@ -772,12 +725,11 @@ async fn agents_message_shows_the_full_text_and_delivery() {
             .starts_with("preempt"),
         "{delivery:?}"
     );
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await), true);
+    assert_eq!(out, true);
     let record = app.agents.get_any(&foreign.agent_id).await.unwrap();
+    assert_eq!(record.pending_deliveries.len(), 1);
     let sent = &record.pending_deliveries[0].messages[0];
+    assert!(sent.content.content_text_only().contains(&long));
 }
 
 #[tokio::test]
@@ -789,20 +741,20 @@ async fn planner_instructions_are_shown_in_full() {
         .unwrap()
         .id;
     let long = format!("{}zone-hidden-tail", "p".repeat(400));
-    let (task, request) = ask(&app, &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?}))['ok']")).await;
-    let engine = request.engine.clone().unwrap();
+    let (out, engine) = automatic_agent_change(
+        &app,
+        &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?}))['ok']"),
+    )
+    .await;
     assert_eq!(engine.items[0].new, Some(json!(long)));
     assert_eq!(engine.items[1].new, Some(json!("the task planner")));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-
-    let (task, request) = ask(&app, &format!("(await engine('agents.set_planner_instructions', task_id={task_id:?}, content={long:?}))['ok']")).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    assert_eq!(result(&finish(task).await), true);
+    assert_eq!(out, true);
+    assert_eq!(
+        crate::tasks::storage::load_planner_instructions(app.gcx.clone(), &task_id)
+            .await
+            .unwrap(),
+        long
+    );
 }
 
 fn init_worktree_repo(root: &std::path::Path) {
@@ -817,7 +769,7 @@ fn init_worktree_repo(root: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn cleanup_worktrees_shows_uncommitted_work_and_deletes_only_on_approval() {
+async fn cleanup_worktrees_shows_uncommitted_work_and_deletes_selected_worktree() {
     let (dir, app, _) = fixture().await;
     let root = project(&dir);
     init_worktree_repo(&root);
@@ -842,36 +794,18 @@ async fn cleanup_worktrees_shows_uncommitted_work_and_deletes_only_on_approval()
         "(await engine('agents.cleanup_worktrees', ids=[{:?}], clean_only=False, min_age_hours=0))['data']",
         created.id
     );
-    let (task, request) = ask(&app, &code).await;
-    let engine = request.engine.clone().unwrap();
+    let (out, engine) = automatic_agent_change(&app, &code).await;
     assert_eq!(
         engine.class,
         refact_chat_api::PythonEngineClass::Destructive
     );
-    let old = engine.items[0]
-        .old
-        .as_ref()
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_string();
+    let old = engine.items[0].old.as_ref().unwrap().as_str().unwrap();
     assert!(old.contains("uncommitted: 2 files"), "{old}");
     let warning = engine.warning.as_deref().unwrap();
     assert!(
         warning.contains("1 of these worktrees hold uncommitted work (2 files"),
         "{warning}"
     );
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    assert!(created.root.exists());
-
-    let (task, request) = ask(&app, &code).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    let out = result(&finish(task).await);
     assert_eq!(out["deleted"].as_array().map(Vec::len), Some(1), "{out}");
     assert!(!created.root.exists());
 }

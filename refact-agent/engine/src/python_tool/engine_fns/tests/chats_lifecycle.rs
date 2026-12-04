@@ -1,5 +1,11 @@
-use super::chats_risky::{approve, hold_queue, install, other};
+use super::chats_risky::{hold_queue, install, other};
 use super::*;
+
+async fn automatic_change(app: &AppState, code: &str) -> Value {
+    let m = run(app, code).await;
+    assert_eq!(m.extra["python"]["calls"][0]["approval"], "not_needed", "{:?}", m.extra);
+    result(&m)
+}
 
 fn turn_origin(at_ms: u64) -> refact_chat_history::history_gates::TurnOrigin {
     refact_chat_history::history_gates::TurnOrigin {
@@ -14,7 +20,7 @@ async fn keyed_regenerate_starts_one_answer_however_often_it_is_repeated() {
     install(&app).await;
     let target = other(&app, "zone-key-rg", hold_queue).await;
     let code = "await engine('chats.regenerate', chat_id='zone-key-rg', request_id='start-1')";
-    let (_, first) = approve(&app, code).await;
+    let first = automatic_change(&app, code).await;
     assert_eq!(first["ok"], true, "{first}");
     let request_id = first["data"]["request_id"].as_str().unwrap().to_string();
     assert!(request_id.starts_with("engine-key-"), "{request_id}");
@@ -58,9 +64,9 @@ async fn keyed_send_lands_once() {
     install(&app).await;
     let target = other(&app, "zone-key-send", hold_queue).await;
     let code = "await engine('chats.send', chat_id='zone-key-send', text='do the thing', request_id='mail-1')";
-    let (_, first) = approve(&app, code).await;
+    let first = automatic_change(&app, code).await;
     assert_eq!(first["ok"], true, "{first}");
-    let (_, again) = approve(&app, code).await;
+    let again = automatic_change(&app, code).await;
     assert_eq!(again["data"]["outcome"], "duplicate", "{again}");
     assert_eq!(again["data"]["request_id"], first["data"]["request_id"]);
     let s = target.lock().await;
@@ -111,7 +117,7 @@ async fn abort_with_a_run_pin_leaves_a_later_run_alone() {
         .cloned()
         .unwrap();
     assert_eq!(row["run"], 222, "{row}");
-    let (_, stale) = approve(
+    let stale = automatic_change(
         &app,
         "await engine('chats.abort', chat_id='zone-run-pin', run=111)",
     )
@@ -124,14 +130,14 @@ async fn abort_with_a_run_pin_leaves_a_later_run_alone() {
     );
     // A replacement run keeps the latched turn origin but gets its own identity.
     target.lock().await.run_serial = 333;
-    let (_, replaced) = approve(
+    let replaced = automatic_change(
         &app,
         "await engine('chats.abort', chat_id='zone-run-pin', run=222)",
     )
     .await;
     assert_eq!(replaced["data"]["aborted"], false, "{replaced}");
     assert_eq!(replaced["data"]["run"], 333, "{replaced}");
-    let (_, current) = approve(
+    let current = automatic_change(
         &app,
         "await engine('chats.abort', chat_id='zone-run-pin', run=333)",
     )
@@ -173,7 +179,7 @@ async fn aliases_name_chats_stably_and_resolve_to_the_same_chat() {
         .unwrap()
         .iter()
         .any(|row| row["id"] == "zone-alias" && row["alias"] == alias.as_str()));
-    let (_, out) = approve(
+    let out = automatic_change(
         &app,
         &format!("await engine('chats.regenerate', chat_id='{alias}')"),
     )
@@ -189,7 +195,7 @@ async fn destructive_edits_keep_a_revision_that_restores_into_a_new_chat() {
     install(&app).await;
     let target = other(&app, "zone-rev", hold_queue).await;
     let before = target.lock().await.messages.clone();
-    let (_, out) = approve(
+    let out = automatic_change(
         &app,
         "await engine('chats.remove_message', chat_id='zone-rev', message_id='zone-rev-m2')",
     )
@@ -201,7 +207,7 @@ async fn destructive_edits_keep_a_revision_that_restores_into_a_new_chat() {
     assert_eq!(rows[0]["id"], revision.as_str(), "{listed}");
     assert_eq!(rows[0]["operation"], "chats.remove_message");
     assert_eq!(rows[0]["messages"], before.len());
-    let (_, restored) = approve(
+    let restored = automatic_change(
         &app,
         &format!(
             "await engine('chats.restore_revision', chat_id='zone-rev', revision='{revision}')"
@@ -293,14 +299,16 @@ async fn run_in(app: &AppState, chat: &str, code: &str) -> crate::call_validatio
 
 #[tokio::test]
 async fn mail_lands_as_mail_and_requests_close_through_replies() {
-    let (dir, app, _) = fixture().await;
+    let (_dir, app, _) = fixture().await;
     install(&app).await;
     let peer = other(&app, "zone-mail", hold_queue).await;
-    let (_, note) = approve(
+    let note_run = run(
         &app,
         "await engine('chats.mail', chat_id='zone-mail', text='fyi')",
     )
     .await;
+    assert_eq!(note_run.extra["python"]["calls"][0]["approval"], "not_needed");
+    let note = result(&note_run);
     assert_eq!(note["ok"], true, "{note}");
     {
         let s = peer.lock().await;
@@ -319,11 +327,13 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
             "a note starts no turn"
         );
     }
-    let (_, request) = approve(
+    let request_run = run(
         &app,
         "await engine('chats.mail', chat_id='zone-mail', text='please review', kind='request')",
     )
     .await;
+    assert_eq!(request_run.extra["python"]["calls"][0]["approval"], "not_needed");
+    let request = result(&request_run);
     let id = request["data"]["request_id"].as_str().unwrap().to_string();
     let pending = result(
         &run(
@@ -343,15 +353,22 @@ async fn mail_lands_as_mail_and_requests_close_through_replies() {
         "TypeError",
         "only the recipient answers"
     );
-    crate::chat::mail::transition(
-        &project_root(&dir),
-        &id,
-        crate::chat::mail::MailStatus::Replied,
-        Some("looks good".into()),
-        |_| Ok(()),
-    )
-    .await
-    .unwrap();
+    {
+        let mut target = peer.lock().await;
+        let request = crate::chat::test_command_request(
+            "delivery-wake-test",
+            json!({"type":"regenerate"}),
+        );
+        if let Some(delivery) = target.pending_deliveries.iter().find(|delivery| delivery.wake) {
+            let stamped = crate::chat::delivery::delivery_tail(delivery);
+            target.messages.extend(stamped);
+        }
+        crate::chat::queue::latch_turn_origin(&mut target, &request);
+        assert_eq!(target.turn_origin.as_ref().unwrap().automation.as_deref(), Some("a delivery from chat.mail"));
+    }
+    let reply = run_in(&app, "zone-mail", &format!("await engine('chats.reply', request_id='{id}', text='looks good')")).await;
+    assert_eq!(reply.extra["python"]["calls"][0]["approval"], "not_needed");
+    assert_eq!(result(&reply)["data"]["status"], "replied");
     let done = result(
         &run(&app, &format!("await engine('chats.wait', any_of=[{{'reply': '{id}'}}], all_of=[{{'at_ms': 0}}], timeout_secs=5)")).await,
     );
@@ -384,7 +401,7 @@ async fn assignments_to_this_chat_are_accepted_and_finished_with_notes() {
     )
     .await
     .unwrap();
-    let (_, accepted) = approve(
+    let accepted = automatic_change(
         &app,
         &format!(
             "await engine('chats.reply', request_id='{}', text='on it', outcome='accepted')",
@@ -393,7 +410,7 @@ async fn assignments_to_this_chat_are_accepted_and_finished_with_notes() {
     )
     .await;
     assert_eq!(accepted["data"]["status"], "accepted", "{accepted}");
-    let (_, done) = approve(
+    let done = automatic_change(
         &app,
         &format!(
             "await engine('chats.reply', request_id='{}', text='finished')",
@@ -453,7 +470,7 @@ async fn another_chats_artifacts_are_listed_read_and_imported_by_link() {
         .await,
     );
     assert_eq!(read["data"]["text"], "hello from zone-art", "{read}");
-    let (_, imported) = approve(
+    let imported = automatic_change(
         &app,
         &format!("await engine('chats.import_artifact', link='{link}', to='copies/report.txt')"),
     )
@@ -572,7 +589,7 @@ async fn work_mail_follows_the_chat_that_directs_the_work_now() {
         outside["data"]["requests"].as_array().unwrap().is_empty(),
         "a chat that does not direct the work sees none of its mail: {outside}"
     );
-    let (_, answered) = approve(
+    let answered = automatic_change(
         &app,
         &format!(
             "await engine('chats.reply', request_id='{}', text='use v2')",
@@ -597,7 +614,7 @@ async fn work_mail_follows_the_chat_that_directs_the_work_now() {
         "TypeError",
         "private mail to the departed chat stays unanswerable by its successor"
     );
-    let (_, withdrawn) = approve(
+    let withdrawn = automatic_change(
         &app,
         &format!(
             "await engine('chats.withdraw', request_id='{}')",
@@ -616,7 +633,7 @@ async fn work_mail_follows_the_chat_that_directs_the_work_now() {
     );
     // New mail for the work records which side the work is on, and answers to it reach
     // whichever chat directs the work.
-    let (_, sent) = approve(
+    let sent = automatic_change(
         &app,
         &format!("await engine('chats.mail', chat_id='zone-worker', kind='request', text='status?', work='{work}')"),
     )
@@ -721,7 +738,7 @@ async fn a_former_controller_no_longer_acts_for_its_work_mail() {
             "the store, not the stale copy, decides who acts for the work: {code}"
         );
     }
-    let (_, answered) = approve(
+    let answered = automatic_change(
         &app,
         &format!(
             "await engine('chats.reply', request_id='{}', text='noted')",
@@ -767,7 +784,7 @@ async fn branch_installs_distinct_paused_work_and_transfer_needs_durable_directe
         refact_chat_api::GoalBudget::default(),
     );
     let target = other(&app, "zone-branch", hold_queue).await;
-    let (_, branched) = approve(
+    let branched = automatic_change(
         &app,
         "await engine('chats.goal_control', chat_id='zone-branch', action='branch')",
     )
@@ -863,11 +880,13 @@ async fn branch_installs_distinct_paused_work_and_transfer_needs_durable_directe
                 state: 1,
             },
         }));
-    let (_, refused_branch) = approve(
-        &app,
-        "try:\n    r = await engine('chats.goal_control', chat_id='zone-custodian', action='branch')\n    out = [r['ok'], r.get('error')]\nexcept Exception as e:\n    out = [False, type(e).__name__ + ': ' + str(e)]\nout",
-    )
-    .await;
+    let refused_branch = result(
+        &run(
+            &app,
+            "try:\n    r = await engine('chats.goal_control', chat_id='zone-custodian', action='branch')\n    out = [r['ok'], r.get('error')]\nexcept Exception as e:\n    out = [False, type(e).__name__ + ': ' + str(e)]\nout",
+        )
+        .await,
+    );
     assert_eq!(refused_branch[0], false, "{refused_branch}");
     assert!(
         custodian.lock().await.command_queue.is_empty(),
@@ -985,7 +1004,7 @@ async fn a_controller_hands_its_durable_work_to_another_chat_through_goal_contro
         .goal_set_status_reason(GoalStatus::Paused, "handing_over");
     goal_retention::settle_finished_adopted_run(&me).await;
     assert!(me.lock().await.project_goal_run.is_none());
-    let (_, moved) = approve(&app, &transfer(stored().await.revision)).await;
+    let moved = automatic_change(&app, &transfer(stored().await.revision)).await;
     assert_eq!(moved[0], true, "{moved}");
     assert_eq!(
         stored().await.controller_chat_id.as_deref(),
@@ -1227,7 +1246,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
     install(&app).await;
     // Create a worker with its own model and parameters; the keyed create is idempotent.
     let create = "await engine('chats.create', title='zone worker', model='zone/model-a', request_id='worker-1', messages=[{'role':'user','text':'zone first'},{'role':'assistant','text':'zone draft'},{'role':'user','text':'zone migrate the callers'}])";
-    let (_, created) = approve(&app, create).await;
+    let created = automatic_change(&app, create).await;
     assert_eq!(created["ok"], true, "{created}");
     let worker = created["data"]["chat_id"].as_str().unwrap().to_string();
     let again = result(&run(&app, create).await);
@@ -1242,7 +1261,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
         "zone/model-a",
         "the worker runs the model chosen for it"
     );
-    let (_, tuned) = approve(
+    let tuned = automatic_change(
         &app,
         &format!("await engine('chats.set_params', chat_id='{worker}', temperature=0.2)"),
     )
@@ -1255,7 +1274,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
     );
     // Recruit an existing chat with an assignment.
     let recruit = other(&app, "zone-recruit", hold_queue).await;
-    let (_, assigned) = approve(
+    let assigned = automatic_change(
         &app,
         "await engine('chats.mail', chat_id='zone-recruit', kind='assignment', text='review the migration')",
     )
@@ -1278,7 +1297,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
         "{:?}",
         written.extra
     );
-    let (_, imported) = approve(
+    let imported = automatic_change(
         &app,
         &format!("await engine('chats.import_artifact', link='refact://artifact/{worker}/plan.md', to='worker/plan.md')"),
     )
@@ -1296,7 +1315,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
         .find(|message| message.content.content_text_only() == "zone first")
         .map(|message| message.message_id.clone())
         .unwrap();
-    let (_, revised) = approve(
+    let revised = automatic_change(
         &app,
         &format!("await engine('chats.remove_message', chat_id='{worker}', message_id='{first}')"),
     )
@@ -1338,7 +1357,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
         live.turn_depth = 1;
         live.run_serial = 7001;
     }
-    let (_, stopped) = approve(
+    let stopped = automatic_change(
         &app,
         &format!("await engine('chats.abort', chat_id='{worker}', run=7001)"),
     )
@@ -1394,7 +1413,7 @@ async fn release_gate_one_chat_orchestrates_workers_through_public_functions() {
     // Start a replacement; a retry of the same start buys no second turn.
     let replace =
         format!("await engine('chats.regenerate', chat_id='{worker}', request_id='replacement-1')");
-    let (_, replaced) = approve(&app, &replace).await;
+    let replaced = automatic_change(&app, &replace).await;
     assert_eq!(replaced["ok"], true, "{replaced}");
     let retried = result(&run(&app, &replace).await);
     assert_eq!(retried["data"]["duplicate"], true, "{retried}");
