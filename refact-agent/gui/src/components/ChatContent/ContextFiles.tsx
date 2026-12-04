@@ -1,5 +1,4 @@
 import React, { useCallback } from "react";
-import ReactMarkDown from "react-markdown";
 import { Archive, FileText, Zap, type LucideIcon } from "lucide-react";
 import { Icon } from "../ui";
 import { ChatContextFile } from "../../services/refact";
@@ -11,21 +10,6 @@ import { push } from "../../features/Pages/pagesSlice";
 import { TranscriptItem } from "./TranscriptItem";
 import { formatTextSize } from "./ContextFiles.utils";
 import styles from "./ContextFiles.module.css";
-
-export const Markdown: React.FC<{
-  children: string;
-}> = (props) => {
-  return (
-    <ReactMarkDown
-      components={{
-        code({ style: _style, color: _color, ...codeProps }) {
-          return <ShikiCodeBlock {...codeProps} showLineNumbers={false} />;
-        },
-      }}
-      {...props}
-    />
-  );
-};
 
 const PREVIEW_LINES = 6;
 function getExtensionFromName(name: string): string {

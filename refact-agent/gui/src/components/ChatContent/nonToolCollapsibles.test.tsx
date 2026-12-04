@@ -11,12 +11,6 @@ import { ContextFileList } from "./ToolCard/ContextFileList";
 import type { ChatContextFile } from "../../services/refact/types";
 import { setUpStore } from "../../app/store";
 
-vi.mock("../Markdown", () => ({
-  Markdown: ({ children }: { children: React.ReactNode }) => (
-    <div>{children}</div>
-  ),
-}));
-
 vi.mock("../Markdown/ShikiCodeBlock", () => ({
   ShikiCodeBlock: ({ children }: { children: React.ReactNode }) => (
     <pre>{children}</pre>
@@ -24,6 +18,9 @@ vi.mock("../Markdown/ShikiCodeBlock", () => ({
 }));
 
 vi.mock("../Markdown", () => ({
+  Markdown: ({ children }: { children: React.ReactNode }) => (
+    <div>{children}</div>
+  ),
   ShikiCodeBlock: ({ children }: { children: React.ReactNode }) => (
     <pre>{children}</pre>
   ),

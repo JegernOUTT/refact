@@ -293,6 +293,8 @@ export const normalizeMessage = (
   const flatExtra: string[] = FLATTENED_EXTRA_KEYS.filter((key) => key in msg);
   if (msg.role === "user" && "history_edit_request_id" in msg)
     flatExtra.push("history_edit_request_id");
+  if (msg.role === "plain_text" && "goal_completion" in msg)
+    flatExtra.push("goal_completion");
   if ("python" in msg) flatExtra.push("python");
   if (flatExtra.length > 0) {
     const keys = new Set<string>(flatExtra);

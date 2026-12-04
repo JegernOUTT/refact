@@ -1,6 +1,6 @@
 import React from "react";
 import { FileText } from "lucide-react";
-import { Markdown } from "./ContextFiles";
+import { Markdown } from "../Markdown";
 import { TranscriptClamp, TranscriptItem } from "./TranscriptItem";
 
 export type PlainTextProps = {
@@ -16,7 +16,6 @@ export const PlainText: React.FC<PlainTextProps> = ({
   id,
   defaultOpen = false,
 }) => {
-  const text = "```text\n" + children + "\n```";
   const flat = children.replace(/\s+/gu, " ").trim();
   const preview =
     flat.length > PREVIEW_CHARS ? `${flat.slice(0, PREVIEW_CHARS)}…` : flat;
@@ -30,7 +29,9 @@ export const PlainText: React.FC<PlainTextProps> = ({
       openKey={id ? `plaintext:${id}` : undefined}
       output={
         <TranscriptClamp lineCount={children.split("\n").length}>
-          <Markdown>{text}</Markdown>
+          <Markdown inert showLineNumbers={false} variant="tool" wrap>
+            {children}
+          </Markdown>
         </TranscriptClamp>
       }
       sectionLabels={{ output: "Text" }}
