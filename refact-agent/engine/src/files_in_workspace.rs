@@ -826,6 +826,9 @@ pub struct DocumentsState {
     watch_registration_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     watch_registration_drops: Arc<AtomicU64>,
     watcher_recovery: Arc<StdMutex<WatcherRecovery>>,
+    last_notified_project_inputs: Arc<AMutex<HashMap<PathBuf, [u8; 32]>>>,
+    #[cfg(test)]
+    between_registry_scans: Arc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>,
 }
 
 #[derive(Default)]
@@ -893,6 +896,9 @@ impl DocumentsState {
             watch_registration_tasks: Arc::new(StdMutex::new(Vec::new())),
             watch_registration_drops: Arc::new(AtomicU64::new(0)),
             watcher_recovery: Default::default(),
+            last_notified_project_inputs: Default::default(),
+            #[cfg(test)]
+            between_registry_scans: Default::default(),
         }
     }
 }
@@ -933,8 +939,12 @@ fn make_watcher_event_callback(
     dropped_events: Arc<AtomicU64>,
 ) -> impl Fn(notify::Result<Event>) + Send + 'static {
     move |res| {
-        if let Ok(event) = res {
-            enqueue_watcher_event(&tx, &dropped_events, event);
+        match res {
+            Ok(event) => enqueue_watcher_event(&tx, &dropped_events, event),
+            Err(error) => {
+                dropped_events.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(%error, "File watcher lost events; scheduling recovery");
+            }
         }
     }
 }
@@ -979,18 +989,110 @@ fn project_config_parent(path: &Path) -> Option<PathBuf> {
     }
 }
 
-async fn invalidate_project_config(gcx: &Arc<GlobalContext>, config_parents: &[PathBuf]) {
-    if config_parents.is_empty() {
+fn registry_input_fingerprint(root: &Path, local: bool) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let exists = match fs::symlink_metadata(root) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    hash.update([u8::from(exists)]);
+    if exists {
+        let dirs: &[&str] = if local {
+            &PROJECT_CONFIG_REGISTRY_DIRS
+        } else {
+            &["modes"]
+        };
+        for dir in dirs {
+            let files = read_config_yaml_inputs(root, dir, local, |_| true)?;
+            hash.update((files.len() as u64).to_le_bytes());
+            for (name, content) in files {
+                let content = content?;
+                hash.update((name.len() as u64).to_le_bytes());
+                hash.update(name.as_encoded_bytes());
+                hash.update((content.len() as u64).to_le_bytes());
+                hash.update(content);
+            }
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+async fn stable_registry_inputs(
+    _gcx: &GlobalContext,
+    root: PathBuf,
+    local: bool,
+) -> Option<[u8; 32]> {
+    #[cfg(test)]
+    let hook = _gcx
+        .documents_state
+        .between_registry_scans
+        .lock()
+        .unwrap()
+        .take();
+    let scan = tokio::task::spawn_blocking(move || {
+        let first = registry_input_fingerprint(&root, local)?;
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        let second = registry_input_fingerprint(&root, local)?;
+        Ok::<_, std::io::Error>((first == second).then_some(first))
+    })
+    .await;
+    match scan {
+        Ok(Ok(stable)) => stable,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Could not compare registry inputs");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Registry input scan failed");
+            None
+        }
+    }
+}
+
+async fn reconcile_project_config(gcx: &Arc<GlobalContext>, config_parents: Option<&[PathBuf]>) {
+    if config_parents.is_some_and(|parents| parents.is_empty()) {
         return;
     }
+    let mut known = gcx
+        .documents_state
+        .last_notified_project_inputs
+        .lock()
+        .await;
     let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
-    let mut changed = roots.iter().map(|root| config_parents.contains(root));
-    let governing_changed = changed.next().unwrap_or(false);
-    if governing_changed || changed.any(|changed| changed) {
+    known.retain(|root, _| roots.contains(root));
+    let mut changed = Vec::new();
+    let mut governing_changed = false;
+    for (index, root) in roots.iter().enumerate() {
+        if config_parents.is_some_and(|parents| !parents.contains(root)) {
+            continue;
+        }
+        let current = stable_registry_inputs(gcx, root.join(".refact"), true).await;
+        if current.is_none() || known.get(root) != current.as_ref() {
+            changed.push((root, current));
+            governing_changed |= index == 0;
+        }
+    }
+    if !changed.is_empty() {
         crate::yaml_configs::customization_registry::invalidate_customization_caches(
             gcx,
             governing_changed,
         );
+        for (root, current) in changed {
+            match current {
+                Some(fingerprint) => {
+                    known.insert(root.clone(), fingerprint);
+                }
+                None => {
+                    known.remove(root);
+                    gcx.documents_state.watcher_recovery.lock().unwrap().pending = true;
+                }
+            }
+        }
     }
 }
 
@@ -1010,10 +1112,19 @@ async fn register_watch_plan(
     watcher_lock: &Arc<ARwLock<RecommendedWatcher>>,
     plan: impl Fn() -> Vec<WatchRegistration> + Send + Sync + 'static,
 ) -> Vec<WatchRegistration> {
-    let plan = Arc::new(plan);
     let mut watcher = watcher_lock.write().await;
+    reconcile_watch_plan(Arc::new(plan), |paths| add_watch_registrations(&mut watcher, paths)).await
+}
+
+async fn reconcile_watch_plan<F>(
+    plan: Arc<F>,
+    mut install: impl FnMut(&[WatchRegistration]),
+) -> Vec<WatchRegistration>
+where
+    F: Fn() -> Vec<WatchRegistration> + Send + Sync + 'static,
+{
     let mut registrations = plan_watch_registrations(plan.clone()).await;
-    add_watch_registrations(&mut watcher, &registrations);
+    install(&registrations);
     let mut added = registrations.clone();
     for _ in 0..MAX_WATCH_PLAN_RECONCILE_PASSES {
         if !added
@@ -1027,7 +1138,7 @@ async fn register_watch_plan(
             .into_iter()
             .filter(|registration| !registrations.contains(registration))
             .collect::<Vec<_>>();
-        add_watch_registrations(&mut watcher, &added);
+        install(&added);
         registrations.extend(added.iter().cloned());
     }
     registrations
@@ -1093,7 +1204,7 @@ async fn reload_project_config_after_watcher_drops(gcx: Arc<GlobalContext>) {
     if gcx.shutdown_flag.load(Ordering::Relaxed) {
         return;
     }
-    crate::yaml_configs::customization_registry::invalidate_customization_caches(&gcx, true);
+    reconcile_project_config(&gcx, None).await;
     gcx.prompt_hook_metadata.changed();
     gcx.preamble_cache.invalidate_files();
     gcx.tool_catalog_generations.advance_integrations();
@@ -1213,15 +1324,41 @@ pub(crate) fn read_config_yaml_dir(
     child: &str,
     accept: impl Fn(&str) -> bool,
 ) -> std::io::Result<std::collections::BTreeMap<String, std::io::Result<String>>> {
+    read_config_yaml_inputs(root, child, false, accept).map(|files| {
+        files
+            .into_iter()
+            .map(|(name, content)| {
+                let content = content.and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error())
+                    })
+                });
+                (
+                    name.into_string().expect("UTF-8 names were filtered"),
+                    content,
+                )
+            })
+            .collect()
+    })
+}
+
+fn read_config_yaml_inputs(
+    root: &Path,
+    child: &str,
+    local: bool,
+    accept: impl Fn(&str) -> bool,
+) -> std::io::Result<std::collections::BTreeMap<std::ffi::OsString, std::io::Result<Vec<u8>>>> {
     use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
     use std::io::{self, Read};
 
     let parent = cap_std::fs::Dir::open_ambient_dir(
-        root.parent().ok_or_else(|| io::Error::other("missing config parent"))?,
+        root.parent()
+            .ok_or_else(|| io::Error::other("missing config parent"))?,
         cap_std::ambient_authority(),
     )?;
     let root = parent.open_dir_nofollow(
-        root.file_name().ok_or_else(|| io::Error::other("missing config name"))?,
+        root.file_name()
+            .ok_or_else(|| io::Error::other("missing config name"))?,
     )?;
     let directory = match root.open_dir_nofollow(child) {
         Ok(directory) => directory,
@@ -1233,8 +1370,15 @@ pub(crate) fn read_config_yaml_dir(
     let mut files = std::collections::BTreeMap::new();
     for entry in directory.entries()? {
         let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else { continue; };
-        if name.starts_with('.') || !Path::new(&name).extension().is_some_and(|ext| ext == "yaml" || ext == "yml") || !accept(&name) {
+        let name = entry.file_name();
+        if !Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext == "yaml" || ext == "yml")
+            || (!local
+                && !name
+                    .to_str()
+                    .is_some_and(|name| !name.starts_with('.') && accept(name)))
+        {
             continue;
         }
         if files.len() >= 1024 {
@@ -1261,7 +1405,7 @@ pub(crate) fn read_config_yaml_dir(
             if content.len() as u64 > MAX_FILE_BYTES {
                 return Err(io::Error::other("config file exceeds size limit"));
             }
-            String::from_utf8(content).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+            Ok(content)
         })();
         if bytes > 16 * 1024 * 1024 {
             return Err(io::Error::other("config directory exceeds size limit"));
@@ -1319,6 +1463,34 @@ fn global_config_event(root: &Path, event: &Event) -> u8 {
     })
 }
 
+fn global_config_flags(root: &Path, result: notify::Result<Event>) -> u8 {
+    match result {
+        Ok(event) if !event.need_rescan() => return global_config_event(root, &event),
+        Err(error) => {
+            tracing::warn!(%error, "Engine config watcher lost events; scheduling recovery")
+        }
+        _ => {}
+    }
+    GLOBAL_PROVIDER_YAML
+        | GLOBAL_MODE_YAML
+        | GLOBAL_PROVIDER_DIR
+        | GLOBAL_MODE_DIR
+        | GLOBAL_BUS_SETTINGS
+        | GLOBAL_HOOK_METADATA
+}
+
+async fn reconcile_global_modes(
+    gcx: &Arc<GlobalContext>,
+    root: &Path,
+    last_notified: &mut Option<[u8; 32]>,
+) {
+    let current = stable_registry_inputs(gcx, root.to_owned(), false).await;
+    if current.is_none() || current != *last_notified {
+        crate::yaml_configs::customization_registry::invalidate_customization_caches(gcx, true);
+        *last_notified = current;
+    }
+}
+
 fn watch_global_config_dir(watcher: &mut RecommendedWatcher, path: &Path) {
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
         if watcher.watch(path, RecursiveMode::NonRecursive).is_err() {
@@ -1336,22 +1508,17 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
         return;
     }
     let Ok(root) = fs::canonicalize(&gcx.config_dir) else { return; };
-    let pending = Arc::new(AtomicU8::new(0));
+    let pending = Arc::new(AtomicU8::new(GLOBAL_MODE_YAML));
     let ready = Arc::new(Notify::new());
+    ready.notify_one();
     let callback_root = root.clone();
     let callback_pending = pending.clone();
     let callback_ready = ready.clone();
     let mut watcher = match RecommendedWatcher::new(
         move |result: notify::Result<Event>| {
-            if let Ok(event) = result {
-                let flags = if event.need_rescan() {
-                    GLOBAL_PROVIDER_YAML | GLOBAL_MODE_YAML | GLOBAL_PROVIDER_DIR | GLOBAL_MODE_DIR | GLOBAL_BUS_SETTINGS | GLOBAL_HOOK_METADATA
-                } else {
-                    global_config_event(&callback_root, &event)
-                };
-                if flags != 0 && callback_pending.fetch_or(flags, Ordering::AcqRel) == 0 {
-                    callback_ready.notify_one();
-                }
+            let flags = global_config_flags(&callback_root, result);
+            if flags != 0 && callback_pending.fetch_or(flags, Ordering::AcqRel) == 0 {
+                callback_ready.notify_one();
             }
         },
         Config::default().with_follow_symlinks(false),
@@ -1370,18 +1537,26 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
     let shutdown = gcx.shutdown_flag.clone();
     let gcx = Arc::downgrade(gcx);
     *task = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut last_notified = None;
+        let mut retry_modes_at = None;
         let shut_down = wait_for_shutdown_flag(shutdown.clone());
         tokio::pin!(shut_down);
         loop {
-            tokio::select! {
+            let retry = tokio::select! {
                 _ = &mut shut_down => return,
-                _ = ready.notified() => {},
-            }
+                _ = ready.notified() => 0,
+                _ = async {
+                    match retry_modes_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => GLOBAL_MODE_YAML,
+            };
             tokio::select! {
                 _ = &mut shut_down => return,
                 _ = tokio::time::sleep(Duration::from_millis(40)) => {},
             }
-            let flags = pending.swap(0, Ordering::AcqRel);
+            let flags = retry | pending.swap(0, Ordering::AcqRel);
             if shutdown.load(Ordering::Acquire) {
                 return;
             }
@@ -1402,7 +1577,8 @@ fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
                 crate::event_bus::metadata::changed(&gcx);
             }
             if flags & GLOBAL_MODE_YAML != 0 {
-                crate::yaml_configs::customization_registry::invalidate_all_registry_caches(gcx).await;
+                reconcile_global_modes(&gcx, &root, &mut last_notified).await;
+                retry_modes_at = last_notified.is_none().then(|| tokio::time::Instant::now() + WATCHER_RECOVERY_INTERVAL);
             }
         }
     })));
@@ -1417,12 +1593,11 @@ pub async fn watcher_init(gcx: Arc<GlobalContext>) {
         gcx.documents_state.file_watcher_dropped_events.clone(),
     );
     let watcher = RecommendedWatcher::new(event_callback, Config::default());
-    // The queue also drives the deferred inventory walk tick, so it runs without a watcher.
-    start_file_watcher_event_queue(&gcx, gcx_weak, event_rx);
     let watcher = match watcher {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!("Failed to create file watcher (file watching disabled): {e}");
+            start_file_watcher_event_queue(&gcx, gcx_weak, event_rx);
             return;
         }
     };
@@ -1456,6 +1631,8 @@ pub async fn watcher_init(gcx: Arc<GlobalContext>) {
         )
     };
     drop(old_watcher);
+    start_file_watcher_event_queue(&gcx, gcx_weak, event_rx);
+    reconcile_project_config(&gcx, None).await;
 }
 
 async fn read_file_from_disk_without_privacy_check(path: &PathBuf) -> Result<Rope, String> {
@@ -3431,7 +3608,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             .iter()
             .filter_map(|registration| project_config_parent(&registration.path))
             .collect::<Vec<_>>();
-        invalidate_project_config(&gcx, &config_parents).await;
+        reconcile_project_config(&gcx, Some(&config_parents)).await;
     }
 
     fn spawn_watch_registration(
@@ -3506,7 +3683,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             })
             .map(crate::files_correction::canonicalize_normalized_path)
             .collect::<Vec<_>>();
-        invalidate_project_config(&gcx, &config_parents).await;
+        reconcile_project_config(&gcx, Some(&config_parents)).await;
         if event
             .paths
             .iter()
@@ -4273,60 +4450,6 @@ mod tests {
                 entries
             );
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn runtime_created_directory_under_non_recursive_root_is_watched_end_to_end() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        let root = normalized(temp.path());
-        write_file(
-            &root.join("src").join("lib.rs"),
-            "pub fn before() {}
-",
-        );
-        write_file(
-            &root.join("node_modules").join("pkg").join("index.js"),
-            "console.log('x');
-",
-        );
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![root.clone()];
-        let service = Arc::new(crate::codegraph::CodeGraphService::open_in_memory().unwrap());
-        *gcx.codegraph.lock().await = Some(service.clone());
-
-        let indexing_everywhere = IndexingEverywhere::default();
-        assert_eq!(
-            classify_watch_subtree(&root, &root, &indexing_everywhere),
-            WatchSubtreeClass::Mixed,
-            "root must be non-recursive so that only the dynamic hook can cover new dirs"
-        );
-
-        watcher_init(gcx.clone()).await;
-
-        let created_dir = root.join("runtime");
-        std::fs::create_dir_all(&created_dir).unwrap();
-        let runtime_file = created_dir.join("new.rs");
-        let expected = normalized(&runtime_file).to_string_lossy().to_string();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut seen = false;
-        while !seen && Instant::now() < deadline {
-            write_file(
-                &runtime_file,
-                "pub fn runtime() {}
-",
-            );
-            tokio::time::sleep(FILE_EVENT_DEBOUNCE_WINDOW + Duration::from_millis(80)).await;
-            seen = service.drain_batch(10).contains(&expected);
-        }
-        assert!(
-            seen,
-            "file inside a runtime-created directory never produced an event: the dynamic \
-             watch registration did not happen, or the notify thread deadlocked"
-        );
-
-        gcx.shutdown_flag.store(true, Ordering::Relaxed);
-        gcx.documents_state.file_event_debounce_notify.notify_one();
     }
 
     #[test]
@@ -5546,66 +5669,198 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn watcher_overflow_and_rescan_reload_customizations() {
+    async fn watcher_fixture() -> (tempfile::TempDir, PathBuf, Arc<GlobalContext>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalized(temp.path());
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        (temp, root, gcx)
+    }
+
+    async fn publish_has_mode(gcx: &Arc<GlobalContext>, id: &str) -> bool {
+        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(gcx).await;
+        gcx.client_state_refresh
+            .fresh_chat_modes()
+            .unwrap()
+            .unwrap()
+            .registry
+            .modes
+            .contains_key(id)
+    }
+
+    fn customization(gcx: &GlobalContext) -> u64 {
+        gcx.tool_catalog_generations
+            .customization
+            .load(Ordering::Acquire)
+    }
+
+    async fn deliver(gcx: &Arc<GlobalContext>, event: Event) {
+        file_watcher_event(event, Arc::downgrade(gcx)).await;
+        finish_watch_tasks(gcx).await;
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_identical_yaml_bytes_are_not_notified_twice() {
+        let (_temp, root, gcx) = watcher_fixture().await;
+        let path = root.join(".refact").join("modes").join("edit.yaml");
+        let event = || Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone());
+        let bytes = "schema_version: 1\nid: unique-watcher-mode\n";
+        write_file(&path, bytes);
+        deliver(&gcx, event()).await;
+        assert!(publish_has_mode(&gcx, "unique-watcher-mode").await);
+        let known = customization(&gcx);
+        write_file(&path, bytes);
+        deliver(&gcx, event()).await;
+        assert_eq!(
+            customization(&gcx),
+            known,
+            "identical bytes invalidated the registry"
+        );
         assert!(!gcx.client_state_refresh.modes_publication_pending());
-        let customization = || {
-            gcx.tool_catalog_generations
-                .customization
-                .load(Ordering::Acquire)
-        };
-        let integrations = || {
+
+        for bytes in [b"bad: [".as_slice(), b"bad: {", &[0xff], &[0xfe]] {
+            let before = customization(&gcx);
+            fs::write(&path, bytes).unwrap();
+            deliver(&gcx, event()).await;
+            assert!(
+                customization(&gcx) > before,
+                "changed invalid YAML was suppressed"
+            );
+            assert!(gcx.client_state_refresh.modes_publication_pending());
+            assert!(!publish_has_mode(&gcx, "unique-watcher-mode").await);
+            let before = customization(&gcx);
+            fs::write(&path, bytes).unwrap();
+            deliver(&gcx, event()).await;
+            assert_eq!(
+                customization(&gcx),
+                before,
+                "identical invalid YAML was notified twice"
+            );
+            assert!(!gcx.client_state_refresh.modes_publication_pending());
+        }
+        fs::remove_file(&path).unwrap();
+        deliver(
+            &gcx,
+            Event::new(EventKind::Remove(RemoveKind::Any)).add_path(path),
+        )
+        .await;
+        assert!(
+            gcx.client_state_refresh.modes_publication_pending(),
+            "missing YAML was suppressed"
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_callback_error_counts_as_event_loss() {
+        let (tx, _rx) = mpsc::channel(1);
+        let dropped = Arc::new(AtomicU64::new(0));
+        make_watcher_event_callback(tx, dropped.clone())(Err(notify::Error::generic(
+            "events lost",
+        )));
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_unstable_loss_reconciles_final_mode_without_another_event() {
+        let (_temp, root, gcx) = watcher_fixture().await;
+        let path = root.join(".refact").join("modes").join("drifting.yaml");
+        write_file(&path, "schema_version: 1\nid: initial-mode\n");
+        deliver(
+            &gcx,
+            Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone()),
+        )
+        .await;
+        assert!(publish_has_mode(&gcx, "initial-mode").await);
+
+        let before = customization(&gcx);
+        let changing = path.clone();
+        *gcx.documents_state.between_registry_scans.lock().unwrap() = Some(Box::new(move || {
+            write_file(&changing, "schema_version: 1\nid: intermediate-mode\n");
+        }));
+        gcx.documents_state
+            .file_watcher_dropped_events
+            .fetch_add(1, Ordering::Relaxed);
+        recover_file_index_watcher_drops(gcx.clone()).await;
+        finish_watch_tasks(&gcx).await;
+        assert_eq!(customization(&gcx), before + 1);
+        assert!(publish_has_mode(&gcx, "intermediate-mode").await);
+
+        write_file(&path, "schema_version: 1\nid: final-mode\n");
+        assert!(!gcx.client_state_refresh.modes_publication_pending());
+        gcx.documents_state.watcher_recovery.lock().unwrap().last = None;
+        recover_file_index_watcher_drops(gcx.clone()).await;
+        finish_watch_tasks(&gcx).await;
+        assert!(gcx.client_state_refresh.modes_publication_pending());
+        assert!(publish_has_mode(&gcx, "final-mode").await);
+        assert!(!gcx.documents_state.watcher_recovery.lock().unwrap().pending);
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_recovery_reloads_changed_mode_but_not_unchanged_bytes() {
+        let (_temp, root, gcx) = watcher_fixture().await;
+        let path = root.join(".refact").join("modes").join("recovered.yaml");
+        write_file(&path, "schema_version: 1\nid: before-loss\n");
+        let event = || Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone());
+        deliver(&gcx, event()).await;
+        assert!(publish_has_mode(&gcx, "before-loss").await);
+        let (tx, _rx) = mpsc::channel(1);
+        let callback = make_watcher_event_callback(
+            tx,
+            gcx.documents_state.file_watcher_dropped_events.clone(),
+        );
+        callback(Ok(event()));
+        for (index, id) in ["queue-overflow", "explicit-rescan", "backend-error"]
+            .into_iter()
+            .enumerate()
+        {
+            write_file(&path, &format!("schema_version: 1\nid: {id}\n"));
+            let before = customization(&gcx);
+            match index {
+                0 => callback(Ok(event())),
+                1 => callback(Ok(
+                    Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+                )),
+                _ => callback(Err(notify::Error::generic("lost native events"))),
+            }
+            recover_file_index_watcher_drops(gcx.clone()).await;
+            finish_watch_tasks(&gcx).await;
+            if index != 0 {
+                assert_eq!(customization(&gcx), before, "recovery must be rate limited");
+                gcx.documents_state.watcher_recovery.lock().unwrap().last = None;
+                recover_file_index_watcher_drops(gcx.clone()).await;
+                finish_watch_tasks(&gcx).await;
+            }
+            assert!(
+                gcx.client_state_refresh.modes_publication_pending(),
+                "{id} was lost"
+            );
+            assert!(publish_has_mode(&gcx, id).await, "{id} was not reloaded");
+        }
+        let before = customization(&gcx);
+        let integrations = gcx
+            .tool_catalog_generations
+            .integrations
+            .load(Ordering::Acquire);
+        let privacy = gcx.tool_catalog_generations.privacy.load(Ordering::Acquire);
+        callback(Ok(
+            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        gcx.documents_state.watcher_recovery.lock().unwrap().last = None;
+        recover_file_index_watcher_drops(gcx.clone()).await;
+        finish_watch_tasks(&gcx).await;
+        assert!(
             gcx.tool_catalog_generations
                 .integrations
                 .load(Ordering::Acquire)
-        };
-        let privacy = || gcx.tool_catalog_generations.privacy.load(Ordering::Acquire);
-        let before = (customization(), integrations(), privacy());
-        gcx.documents_state
-            .file_watcher_dropped_events
-            .fetch_add(1, Ordering::Relaxed);
-        recover_file_index_watcher_drops(gcx.clone()).await;
-        finish_watch_tasks(&gcx).await;
-        assert!(
-            customization() > before.0,
-            "dropped watcher events must reload customizations"
+                > integrations
         );
-        assert!(integrations() > before.1 && privacy() > before.2);
-        assert!(
-            gcx.client_state_refresh.modes_publication_pending(),
-            "dropped watcher events must refresh governing modes"
-        );
-
-        let first = customization();
-        gcx.documents_state
-            .file_watcher_dropped_events
-            .fetch_add(1, Ordering::Relaxed);
-        recover_file_index_watcher_drops(gcx.clone()).await;
-        finish_watch_tasks(&gcx).await;
-        assert_eq!(customization(), first, "recovery is rate limited");
-        gcx.documents_state.watcher_recovery.lock().unwrap().last =
-            Instant::now().checked_sub(WATCHER_RECOVERY_INTERVAL);
-        recover_file_index_watcher_drops(gcx.clone()).await;
-        finish_watch_tasks(&gcx).await;
-        assert!(
-            customization() > first,
-            "a rate-limited drop must be recovered on a later tick"
-        );
-
-        let (tx, _rx) = mpsc::channel::<Event>(1);
-        let dropped = AtomicU64::new(0);
-        enqueue_watcher_event(
-            &tx,
-            &dropped,
-            Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
-        );
+        assert!(gcx.tool_catalog_generations.privacy.load(Ordering::Acquire) > privacy);
         assert_eq!(
-            dropped.load(Ordering::Relaxed),
-            1,
-            "a rescan notice means events were lost"
+            customization(&gcx),
+            before,
+            "unchanged recovery invalidated the registry"
         );
+        assert!(!gcx.client_state_refresh.modes_publication_pending());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5615,9 +5870,9 @@ mod tests {
             RecommendedWatcher::new(|_: notify::Result<Event>| {}, Config::default()).unwrap();
         let watcher_lock = Arc::new(ARwLock::new(watcher));
         *gcx.documents_state.fs_watcher.lock().unwrap() = Some(watcher_lock.clone());
-        let customization = || {
+        let integrations = || {
             gcx.tool_catalog_generations
-                .customization
+                .integrations
                 .load(Ordering::Acquire)
         };
         let due_drop = || async {
@@ -5628,7 +5883,7 @@ mod tests {
                 Instant::now().checked_sub(WATCHER_RECOVERY_INTERVAL);
             recover_file_index_watcher_drops(gcx.clone()).await;
         };
-        let before = customization();
+        let before = integrations();
         let held = watcher_lock.write().await;
         for _ in 0..3 {
             due_drop().await;
@@ -5636,7 +5891,7 @@ mod tests {
         drop(held);
         finish_watch_tasks(&gcx).await;
         assert_eq!(
-            customization(),
+            integrations(),
             before + 1,
             "only one repair may run at a time"
         );
@@ -5645,27 +5900,17 @@ mod tests {
         recover_file_index_watcher_drops(gcx.clone()).await;
         finish_watch_tasks(&gcx).await;
         assert_eq!(
-            customization(),
+            integrations(),
             before + 2,
             "drops seen during a repair are recovered by the next one"
         );
     }
 
     async fn finish_watch_tasks(gcx: &Arc<GlobalContext>) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let busy = gcx
-                .documents_state
-                .watch_registration_tasks
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|task| !task.is_finished());
-            if !busy {
-                return;
-            }
-            assert!(Instant::now() < deadline, "watch tasks did not finish");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let tasks =
+            std::mem::take(&mut *gcx.documents_state.watch_registration_tasks.lock().unwrap());
+        for task in tasks {
+            task.await.unwrap();
         }
     }
 
@@ -5684,7 +5929,8 @@ mod tests {
 
     #[test]
     fn registry_files_named_like_runtime_state_still_reload() {
-        let config = Path::new("/repo/.refact");
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join(".refact");
         assert!(path_triggers_registry_reload(
             &config.join("modes").join("buddy.yaml")
         ));
@@ -5705,7 +5951,8 @@ mod tests {
 
     #[test]
     fn project_config_parent_selects_registry_folders_only() {
-        let root = Path::new("/repo");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let config = root.join(".refact");
         assert_eq!(project_config_parent(&config), Some(root.to_path_buf()));
         assert_eq!(
@@ -5740,347 +5987,255 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn overflow_recovery_rewatches_project_modes() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
+    #[tokio::test]
+    async fn watcher_contract_restore_after_engine_recreates_config_for_native_shapes() {
+        let renamed = |kind| Event::new(EventKind::Modify(ModifyKind::Name(kind)));
+        let shapes = |shape, from: &Path, to: &Path| match shape {
+            0 => vec![renamed(RenameMode::Both)
+                .add_path(from.into())
+                .add_path(to.into())],
+            1 => vec![
+                renamed(RenameMode::From).add_path(from.into()),
+                renamed(RenameMode::To).add_path(to.into()),
+            ],
+            2 => vec![
+                renamed(RenameMode::Any).add_path(from.into()),
+                renamed(RenameMode::Any).add_path(to.into()),
+            ],
+            _ => vec![
+                Event::new(EventKind::Remove(RemoveKind::Any)).add_path(from.into()),
+                Event::new(EventKind::Create(CreateKind::Any)).add_path(to.into()),
+            ],
+        };
+        for shape in 0..4 {
+            let (_temp, root, gcx) = watcher_fixture().await;
+            let config = root.join(".refact");
+            let modes = config.join("modes");
+            let mode = modes.join("restore.yaml");
+            let moved = root.join("aside");
+            write_file(&mode, "schema_version: 1\nid: restored-mode\n");
+            deliver(
+                &gcx,
+                Event::new(EventKind::Create(CreateKind::Folder)).add_path(config.clone()),
+            )
+            .await;
+            assert!(publish_has_mode(&gcx, "restored-mode").await);
+            fs::rename(&config, &moved).unwrap();
+            crate::yaml_configs::project_configs_bootstrap::project_configs_ensure_dirs(&root)
+                .await
+                .unwrap();
+            for event in shapes(shape, &config, &moved) {
+                deliver(&gcx, event).await;
+            }
+            assert!(
+                gcx.client_state_refresh.modes_publication_pending(),
+                "away: {shape}"
+            );
+            assert!(!publish_has_mode(&gcx, "restored-mode").await);
+            if shape == 3 {
+                fs::copy(moved.join("modes").join("restore.yaml"), &mode).unwrap();
+                deliver(
+                    &gcx,
+                    Event::new(EventKind::Create(CreateKind::Any)).add_path(mode),
+                )
+                .await;
+            } else {
+                fs::remove_dir_all(&modes).unwrap();
+                let original = moved.join("modes");
+                fs::rename(&original, &modes).unwrap();
+                for event in shapes(shape, &original, &modes) {
+                    deliver(&gcx, event).await;
+                }
+            }
+            assert!(
+                gcx.client_state_refresh.modes_publication_pending(),
+                "back: {shape}"
+            );
+            assert!(publish_has_mode(&gcx, "restored-mode").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_reconciles_directories_created_during_install() {
         let temp = tempfile::tempdir().unwrap();
         let root = normalized(temp.path());
-        write_file(&root.join("src").join("lib.rs"), "pub fn before() {}\n");
-        write_file(
-            &root.join("node_modules").join("pkg").join("index.js"),
-            "x\n",
+        let config = root.join(".refact");
+        let tasks = config.join("tasks");
+        fs::create_dir_all(config.join("trajectories")).unwrap();
+        let nested = tasks.join("deep");
+        let mut installed = Vec::new();
+        let plan = Arc::new({
+            let root = root.clone();
+            let config = config.clone();
+            move || build_watch_plan_for_subtree(&root, &config, &IndexingEverywhere::default())
+        });
+        reconcile_watch_plan(plan, |paths| {
+            if installed.is_empty() {
+                assert!(plan_covers(paths, &tasks));
+                assert!(!plan_covers(paths, &nested));
+                fs::create_dir_all(tasks.join("task-1").join("trajectories")).unwrap();
+            } else if paths.iter().any(|p| p.path == tasks) {
+                fs::create_dir(&nested).unwrap();
+            }
+            installed.extend_from_slice(paths);
+        })
+        .await;
+        assert!(plan_covers(&installed, &nested.join("edit.yaml")));
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_global_error_and_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = normalized(temp.path());
+        let config = root.join("config");
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            root.join("cache"),
+            config.clone(),
+        )
+        .await;
+        let path = config.join("modes").join("global.yaml");
+        let bytes = "schema_version: 1\nid: global-watch\n";
+        let rewrite = || Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone()));
+        let flags = global_config_flags(&config, Err(notify::Error::generic("backend loss")));
+        assert_eq!(
+            flags,
+            global_config_flags(
+                &config,
+                Ok(Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan))
+            )
         );
-        write_file(
-            &root.join(".refact").join("trajectories").join("keep.json"),
-            "{}\n",
+        assert_eq!(
+            flags & (GLOBAL_MODE_DIR | GLOBAL_MODE_YAML),
+            GLOBAL_MODE_DIR | GLOBAL_MODE_YAML
         );
-        write_file(
-            &root.join(".refact").join("modes").join("existing.yaml"),
-            "schema_version: 1\nid: existing\n",
-        );
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![root.clone()];
-        watcher_init(gcx.clone()).await;
-        let modes = root.join(".refact").join("modes");
-        let watcher_lock = gcx
+        assert_eq!(global_config_flags(&config, rewrite()), GLOBAL_MODE_YAML);
+        let mut known = None;
+        write_file(&path, bytes);
+        reconcile_global_modes(&gcx, &config, &mut known).await;
+        assert!(publish_has_mode(&gcx, "global-watch").await);
+        let before = customization(&gcx);
+        write_file(&path, bytes);
+        reconcile_global_modes(&gcx, &config, &mut known).await;
+        assert_eq!(customization(&gcx), before);
+        assert!(!gcx.client_state_refresh.modes_publication_pending());
+        write_file(&path, "schema_version: 1\nid: replaced-global\n");
+        reconcile_global_modes(&gcx, &config, &mut known).await;
+        assert!(gcx.client_state_refresh.modes_publication_pending());
+        assert!(publish_has_mode(&gcx, "replaced-global").await);
+    }
+
+    #[tokio::test]
+    async fn watcher_contract_native_watches_follow_restoration_new_subfolders_and_loss() {
+        let (_temp, root, gcx) = watcher_fixture().await;
+        let config = root.join(".refact");
+        let modes = config.join("modes");
+        let nested = root.join("runtime").join("deep");
+        let nested_file = nested.join("late.rs");
+        let copied = modes.join("copied-back.yaml");
+        let recovered = modes.join("after-loss.yaml");
+        let service = Arc::new(crate::codegraph::CodeGraphService::open_in_memory().unwrap());
+        *gcx.codegraph.lock().await = Some(service.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let probes = [nested_file.clone(), copied.clone(), recovered.clone()];
+        let watcher = RecommendedWatcher::new(
+            move |event: notify::Result<Event>| match event {
+                Ok(event)
+                    if watcher_event_is_actionable(&event.kind)
+                        && event.paths.iter().any(|p| probes.contains(&normalized(p))) =>
+                {
+                    let _ = tx.send(Ok(event));
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                }
+                _ => {}
+            },
+            Config::default(),
+        )
+        .unwrap();
+        let watcher = Arc::new(ARwLock::new(watcher));
+        *gcx.documents_state.fs_watcher.lock().unwrap() = Some(watcher.clone());
+        fs::create_dir_all(config.join("trajectories")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        let initial = register_watch_plan(&watcher, {
+            let root = root.clone();
+            move || build_watch_plan_for_root(&root, &IndexingEverywhere::default())
+        })
+        .await;
+        assert!(!plan_covers(&initial, &nested_file));
+        assert!(!plan_covers(&initial, &copied));
+        fs::create_dir_all(nested.parent().unwrap().join("node_modules")).unwrap();
+        deliver(
+            &gcx,
+            Event::new(EventKind::Create(CreateKind::Any)).add_path(root.join("runtime")),
+        )
+        .await;
+        fs::create_dir(&nested).unwrap();
+        deliver(
+            &gcx,
+            Event::new(EventKind::Create(CreateKind::Folder)).add_path(nested),
+        )
+        .await;
+        write_file(&nested_file, "pub fn late() {}\n");
+        let change = next_probe_event(&mut rx, &nested_file).await;
+        deliver(&gcx, change).await;
+        let worker = gcx
             .documents_state
-            .fs_watcher
+            .file_event_debounce_task
             .lock()
             .unwrap()
-            .as_ref()
-            .cloned()
+            .take();
+        if let Some(worker) = worker {
+            worker.await.unwrap();
+        }
+        assert!(service
+            .drain_batch(10)
+            .contains(&nested_file.to_string_lossy().into_owned()));
+
+        let moved = root.join("aside");
+        fs::rename(&config, &moved).unwrap();
+        crate::yaml_configs::project_configs_bootstrap::project_configs_ensure_dirs(&root)
+            .await
             .unwrap();
-        unregister_watch_path(&watcher_lock, &modes).await;
+        deliver(
+            &gcx,
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(config.clone()),
+        )
+        .await;
+        write_file(&copied, "schema_version: 1\nid: stale-removal\n");
+        let change = next_probe_event(&mut rx, &copied).await;
+        deliver(&gcx, change).await;
+        assert!(publish_has_mode(&gcx, "stale-removal").await);
+        watcher.write().await.unwatch(&modes).unwrap();
         gcx.documents_state
             .file_watcher_dropped_events
             .fetch_add(1, Ordering::Relaxed);
         recover_file_index_watcher_drops(gcx.clone()).await;
         finish_watch_tasks(&gcx).await;
-        let customization = || {
-            gcx.tool_catalog_generations
-                .customization
-                .load(Ordering::Acquire)
-        };
-        let before = customization();
-        let mode = modes.join("late-rewatch.yaml");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut revision = 0;
-        while customization() == before && Instant::now() < deadline {
-            revision += 1;
-            write_file(
-                &mode,
-                &format!("schema_version: 1\nid: late-rewatch\ntitle: v{revision}\n"),
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert!(
-            customization() > before,
-            "overflow recovery must re-watch .refact/modes"
-        );
-        gcx.shutdown_flag.store(true, Ordering::Relaxed);
-        gcx.documents_state.file_event_debounce_notify.notify_one();
+        write_file(&recovered, "schema_version: 1\nid: rewatched\n");
+        let change = next_probe_event(&mut rx, &recovered).await;
+        deliver(&gcx, change).await;
+        assert!(gcx.client_state_refresh.modes_publication_pending());
+        assert!(publish_has_mode(&gcx, "rewatched").await);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn modes_in_a_moved_in_project_config_are_watched() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        let root = normalized(temp.path());
-        write_file(&root.join("src").join("lib.rs"), "pub fn before() {}\n");
-        write_file(
-            &root.join("node_modules").join("pkg").join("index.js"),
-            "x\n",
-        );
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![root.clone()];
-        watcher_init(gcx.clone()).await;
-
-        let staging = tempfile::tempdir().unwrap();
-        let prepared = staging.path().join(".refact");
-        std::fs::create_dir_all(prepared.join("trajectories")).unwrap();
-        std::fs::create_dir_all(prepared.join("modes")).unwrap();
-        let config = root.join(".refact");
-        std::fs::rename(&prepared, &config).unwrap();
-        let customization = || {
-            gcx.tool_catalog_generations
-                .customization
-                .load(Ordering::Acquire)
-        };
-        let mut settled = customization();
-        let mut stable_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while stable_since.elapsed() < Duration::from_millis(800) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let current = customization();
-            let busy = gcx
-                .documents_state
-                .watch_registration_tasks
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|task| !task.is_finished());
-            if current != settled || busy {
-                settled = current;
-                stable_since = Instant::now();
-            }
-        }
-        let mode = config.join("modes").join("late-unique.yaml");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut revision = 0;
-        while customization() == settled && Instant::now() < deadline {
-            revision += 1;
-            write_file(
-                &mode,
-                &format!("schema_version: 1\nid: late-unique\ntitle: v{revision}\n"),
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert!(
-            customization() > settled,
-            "an edit inside a moved-in .refact/modes was never observed"
-        );
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
-        let modes = gcx
-            .client_state_refresh
-            .fresh_chat_modes()
-            .unwrap()
-            .unwrap();
-        assert!(modes.registry.modes.contains_key("late-unique"));
-        gcx.shutdown_flag.store(true, Ordering::Relaxed);
-        gcx.documents_state.file_event_debounce_notify.notify_one();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_directory_created_while_a_mixed_plan_installs_is_watched() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = normalized(temp.path());
-        let config = root.join(".refact");
-        std::fs::create_dir_all(config.join("trajectories")).unwrap();
-        let modes = config.join("modes");
-        let (events_tx, events_rx) = std::sync::mpsc::channel::<Event>();
-        let watcher = RecommendedWatcher::new(
-            move |event: notify::Result<Event>| {
-                if let Ok(event) = event {
-                    let _ = events_tx.send(event);
+    async fn next_probe_event(
+        rx: &mut mpsc::UnboundedReceiver<notify::Result<Event>>,
+        probe: &Path,
+    ) -> Event {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let event = rx
+                    .recv()
+                    .await
+                    .expect("native watcher closed")
+                    .expect("native watcher error");
+                if event.paths.iter().any(|path| normalized(path) == probe) {
+                    return event;
                 }
-            },
-            Config::default(),
-        )
-        .unwrap();
-        let watcher_lock = Arc::new(ARwLock::new(watcher));
-        let passes = AtomicU64::new(0);
-        let probe = config.join("probe.txt");
-        let (plan_root, plan_config, plan_modes, plan_probe) =
-            (root.clone(), config.clone(), modes.clone(), probe.clone());
-        let registrations = register_watch_plan(&watcher_lock, move || {
-            let plan = build_watch_plan_for_subtree(
-                &plan_root,
-                &plan_config,
-                &IndexingEverywhere::default(),
-            );
-            match passes.fetch_add(1, Ordering::SeqCst) {
-                0 => std::fs::create_dir(&plan_modes).unwrap(),
-                1 => std::fs::write(&plan_probe, "installed before replanning\n").unwrap(),
-                _ => {}
             }
-            plan
         })
-        .await;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut probe_seen = false;
-        while !probe_seen && Instant::now() < deadline {
-            if let Ok(event) = events_rx.recv_timeout(Duration::from_millis(200)) {
-                probe_seen = event.paths.iter().any(|path| normalized(path) == probe);
-            }
-        }
-        assert!(
-            probe_seen,
-            "the first plan must be installed before the follow-up plan runs"
-        );
-        assert!(
-            plan_covers(&registrations, &modes.join("late.yaml")),
-            "a directory created before its parent watch was installed was not registered: {:?}",
-            registration_modes(&registrations, &root)
-        );
-        let mode = modes.join("late.yaml");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut seen = false;
-        while !seen && Instant::now() < deadline {
-            write_file(&mode, "schema_version: 1\nid: late\n");
-            while let Ok(event) = events_rx.recv_timeout(Duration::from_millis(200)) {
-                if event.paths.iter().any(|path| normalized(path) == mode) {
-                    seen = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            seen,
-            "an edit inside a directory created during registration was never observed"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn nested_directories_created_during_reconciliation_are_watched() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = normalized(temp.path());
-        let package = root.join("app");
-        std::fs::create_dir_all(package.join("node_modules")).unwrap();
-        let library = package.join("modules");
-        let nested = library.join("deep");
-        let (events_tx, events_rx) = std::sync::mpsc::channel::<Event>();
-        let watcher = RecommendedWatcher::new(
-            move |event: notify::Result<Event>| {
-                if let Ok(event) = event {
-                    let _ = events_tx.send(event);
-                }
-            },
-            Config::default(),
-        )
-        .unwrap();
-        let watcher_lock = Arc::new(ARwLock::new(watcher));
-        let passes = AtomicU64::new(0);
-        let (plan_root, plan_package, plan_library, plan_nested) = (
-            root.clone(),
-            package.clone(),
-            library.clone(),
-            nested.clone(),
-        );
-        let registrations = register_watch_plan(&watcher_lock, move || {
-            let plan = build_watch_plan_for_subtree(
-                &plan_root,
-                &plan_package,
-                &IndexingEverywhere::default(),
-            );
-            match passes.fetch_add(1, Ordering::SeqCst) {
-                0 => std::fs::create_dir_all(plan_library.join("node_modules")).unwrap(),
-                1 => std::fs::create_dir(&plan_nested).unwrap(),
-                _ => {}
-            }
-            plan
-        })
-        .await;
-        let source = nested.join("late.rs");
-        assert!(
-            plan_covers(&registrations, &source),
-            "a directory created while its mixed parent was being registered was missed: {:?}",
-            registration_modes(&registrations, &root)
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut seen = false;
-        while !seen && Instant::now() < deadline {
-            write_file(&source, "pub fn late() {}\n");
-            while let Ok(event) = events_rx.recv_timeout(Duration::from_millis(200)) {
-                if event.paths.iter().any(|path| normalized(path) == source) {
-                    seen = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            seen,
-            "an edit in a nested directory created during registration was never observed"
-        );
-    }
-
-    async fn settle_watch_registrations(gcx: &Arc<GlobalContext>) -> u64 {
-        let customization = || {
-            gcx.tool_catalog_generations
-                .customization
-                .load(Ordering::Acquire)
-        };
-        let mut settled = customization();
-        let mut stable_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while stable_since.elapsed() < Duration::from_millis(800) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let current = customization();
-            let busy = gcx
-                .documents_state
-                .watch_registration_tasks
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|task| !task.is_finished());
-            if current != settled || busy {
-                settled = current;
-                stable_since = Instant::now();
-            }
-        }
-        settled
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_stale_removal_never_unwatches_a_recreated_project_config() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let temp = tempfile::tempdir().unwrap();
-        let root = normalized(temp.path());
-        write_file(&root.join("src").join("lib.rs"), "pub fn before() {}\n");
-        write_file(
-            &root.join("node_modules").join("pkg").join("index.js"),
-            "x\n",
-        );
-        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![root.clone()];
-        watcher_init(gcx.clone()).await;
-        let config = root.join(".refact");
-        std::fs::create_dir_all(&config).unwrap();
-        settle_watch_registrations(&gcx).await;
-
-        file_watcher_event(
-            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(config.clone()),
-            Arc::downgrade(&gcx),
-        )
-        .await;
-        let settled = settle_watch_registrations(&gcx).await;
-        let customization = || {
-            gcx.tool_catalog_generations
-                .customization
-                .load(Ordering::Acquire)
-        };
-        let mode = config.join("modes").join("copied-back.yaml");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut revision = 0;
-        while customization() == settled && Instant::now() < deadline {
-            revision += 1;
-            write_file(
-                &mode,
-                &format!("schema_version: 1\nid: copied-back\ntitle: v{revision}\n"),
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        assert!(
-            customization() > settled,
-            "a stale removal unwatched the recreated .refact"
-        );
-        crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&gcx).await;
-        let modes = gcx
-            .client_state_refresh
-            .fresh_chat_modes()
-            .unwrap()
-            .unwrap();
-        assert!(modes.registry.modes.contains_key("copied-back"));
-        gcx.shutdown_flag.store(true, Ordering::Relaxed);
-        gcx.documents_state.file_event_debounce_notify.notify_one();
+        .await
+        .unwrap_or_else(|_| panic!("no native event for {}", probe.display()))
     }
 }
