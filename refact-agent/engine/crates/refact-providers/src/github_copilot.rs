@@ -440,7 +440,11 @@ impl GitHubCopilotProvider {
             min_thinking_budget,
             tokenizer: model
                 .get("capabilities")
-                .and_then(|capabilities| Self::live_string_field(capabilities, "tokenizer")),
+                .and_then(|capabilities| Self::live_string_field(capabilities, "tokenizer"))
+                .map(|tokenizer| match tokenizer.as_str() {
+                    "o200k_base" => "hf://Xenova/gpt-4o".to_string(),
+                    _ => tokenizer,
+                }),
             upstream_provider: Self::live_string_field(model, "vendor"),
             wire_format_override,
             endpoint_override,
@@ -824,7 +828,7 @@ mod tests {
             model.reasoning_effort_options.as_ref().unwrap(),
             &vec!["low".to_string(), "medium".to_string(), "high".to_string()]
         );
-        assert_eq!(model.tokenizer.as_deref(), Some("o200k_base"));
+        assert_eq!(model.tokenizer.as_deref(), Some("hf://Xenova/gpt-4o"));
         assert_eq!(model.upstream_provider.as_deref(), Some("OpenAI"));
         assert_eq!(
             model.wire_format_override,

@@ -442,6 +442,47 @@ fn openai_codex_instance_id(model_rec: &BaseModelRecord) -> Option<&str> {
     .then_some(provider_name)
 }
 
+fn apply_opencode_session_headers(
+    model: &BaseModelRecord,
+    chat_id: Option<&str>,
+    parts: &mut HttpParts,
+) {
+    let instance = model.id.split_once('/').map(|(instance, _)| instance);
+    let base_provider = model
+        .extra_headers
+        .get(crate::caps::caps::MODEL_BASE_PROVIDER_HEADER);
+    if base_provider.map(String::as_str).or(instance) != Some("opencode") {
+        return;
+    }
+    let Ok(url) = url::Url::parse(&parts.url) else {
+        return;
+    };
+    if url.scheme() != "https"
+        || url.host_str() != Some("opencode.ai")
+        || url.port_or_known_default() != Some(443)
+        || !url.path().starts_with("/zen/go/")
+    {
+        return;
+    }
+    let Some(chat_id) = chat_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    use sha2::Digest;
+    let session_id = hex::encode(sha2::Sha256::digest(format!(
+        "refact-opencode:{}:{chat_id}",
+        instance.unwrap_or_default()
+    )));
+    parts.headers.insert(
+        "x-opencode-session",
+        reqwest::header::HeaderValue::from_str(&session_id)
+            .expect("hex digest is a valid header value"),
+    );
+    parts.headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(concat!("refact-lsp/", env!("CARGO_PKG_VERSION"))),
+    );
+}
+
 fn is_claude_console_oauth(config: &refact_core::claude_backend::ClaudeTransportConfig) -> bool {
     config.backend == refact_core::claude_backend::ClaudeBackend::Anthropic
         && config.auth_type == refact_core::claude_backend::ClaudeAuthType::Oauth
@@ -3862,6 +3903,7 @@ async fn prepare_owned_llm_stream_request(
     let model_id = request.model_id.clone();
     let request_message_count = request.messages.len();
     let chat_id = params.chat_id.clone();
+    let request_chat_id = chat_id.clone();
     let gcx = app.gcx.clone();
     let model = params.model_rec.clone();
     let append_only = request.append_only_history;
@@ -3891,7 +3933,7 @@ async fn prepare_owned_llm_stream_request(
                 &crate::privacy::records::provider_destination(&model.id),
                 flattened_paths.iter().map(std::path::PathBuf::as_path),
             ).map_err(|error| error.to_string())?;
-            let (http_parts, tool_order) = if append_only && litellm && wire_format == WireFormat::OpenaiChatCompletions {
+            let (mut http_parts, tool_order) = if append_only && litellm && wire_format == WireFormat::OpenaiChatCompletions {
                 filename_filter::check_messages(&gcx, &request.messages, &model.id)?;
                 let (parts, order) = crate::llm::adapters::openai_chat::OpenAiChatAdapter
                     .build_http_before_tool_result_order(&request, &adapter_settings)
@@ -3906,6 +3948,7 @@ async fn prepare_owned_llm_stream_request(
                     .map_err(|error| format!("Failed to build LLM request: {error}"))?;
                 (parts, None)
             };
+            apply_opencode_session_headers(&model, request_chat_id.as_deref(), &mut http_parts);
             check_wire_cancellation(cancellation)?;
             let filename = FilenameDispatch {
                 paths: filename_filter::context_file_paths(&request.messages)
@@ -5223,6 +5266,70 @@ mod tests {
     };
     use refact_privacy::{PolicyLoad, PrivacyPolicy};
     use refact_privacy::{Zone};
+
+    #[tokio::test]
+    async fn opencode_go_headers_bind_to_conversation_and_provider_instance() {
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let mut model = model_record("opencode");
+        model.endpoint = url.to_string();
+        let app = app_with_privacy_policy(privacy_policy("opencode")).await;
+        let params = StreamRunParams {
+            llm_request: LlmRequest::new(
+                model.id.clone(),
+                vec![ChatMessage::new("user".into(), "hello".into())],
+            ),
+            model_rec: model.clone(),
+            chat_id: Some("chat-one".into()),
+            allow_websocket: false,
+            abort_flag: None,
+            abort_token: None,
+            supports_tools: true,
+            supports_reasoning: false,
+            reasoning_type: None,
+            supports_temperature: true,
+            recovery_budget: None,
+            goal_run: None,
+        };
+        let prepared = prepare_llm_stream_request(&app, &params, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let headers = |model: &BaseModelRecord, chat_id, url: &str| {
+            let mut parts = HttpParts {
+                url: url.to_string(),
+                headers: Default::default(),
+                body: serde_json::json!({}),
+            };
+            apply_opencode_session_headers(model, chat_id, &mut parts);
+            parts.headers
+        };
+        let first = &prepared.http_parts.headers;
+        let session = &first["x-opencode-session"];
+        assert_eq!(session.as_bytes().len(), 64);
+        assert!(session.as_bytes().iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(
+            first[reqwest::header::USER_AGENT],
+            concat!("refact-lsp/", env!("CARGO_PKG_VERSION")),
+        );
+        assert_eq!(session, &headers(&model, Some("chat-one"), url)["x-opencode-session"]);
+        assert_ne!(session, &headers(&model, Some("chat-two"), url)["x-opencode-session"]);
+        let mut second = model_record("opencode_work");
+        second.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "opencode".into(),
+        );
+        assert_ne!(session, &headers(&second, Some("chat-one"), url)["x-opencode-session"]);
+        for rejected in [
+            "https://example.com/zen/go/v1/chat/completions",
+            "https://opencode.ai/zen/v1/chat/completions",
+            "http://opencode.ai/zen/go/v1/chat/completions",
+            "https://opencode.ai:8443/zen/go/v1/chat/completions",
+        ] {
+            assert!(headers(&model, Some("chat-one"), rejected).is_empty());
+        }
+        assert!(headers(&model_record("custom"), Some("chat-one"), url).is_empty());
+        assert!(headers(&model, None, url).is_empty());
+    }
 
     async fn tagged_stream_owner(
         app: &AppState,

@@ -495,6 +495,7 @@ fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) ->
 
         let (role, parts) = match message.role.as_str() {
             "user" => ("user", content_parts(&message.content)),
+            "event" if is_agent_launch_prompt(message) => ("user", content_parts(&message.content)),
             "assistant" => {
                 let parts = if let Some(parts) = exact_cloud_code_parts(message) {
                     parts
@@ -591,6 +592,16 @@ fn convert_history(messages: &[ChatMessage], append_only: bool, public: bool) ->
     (systems.join("\n\n"), contents)
 }
 
+fn is_agent_launch_prompt(message: &ChatMessage) -> bool {
+    let Some(event) = message.extra.get("event") else {
+        return false;
+    };
+    event["subkind"] == "system_notice"
+        && event["source"] == "agents.spawn"
+        && event["payload"]["config_name"].is_string()
+        && event["payload"].get("agent_id").is_none()
+}
+
 fn include_tool_call_id(call: &ChatToolCall, public: bool) -> bool {
     !public || call.extra_content.as_ref()
         .and_then(|extra| extra.get("google_cloud_code_had_id"))
@@ -629,7 +640,18 @@ fn exact_cloud_code_parts(message: &ChatMessage) -> Option<Vec<Value>> {
         .get("_google_cloud_code_parts")
         .and_then(Value::as_array)
         .filter(|parts| !parts.is_empty())?;
-    exact_parts_match_message(parts, message).then(|| parts.clone())
+    exact_parts_match_message(parts, message).then(|| {
+        parts
+            .iter()
+            .filter(|part| {
+                // Match tool indices first and preserve signed parts unchanged.
+                !part.as_object().is_some_and(|object| {
+                    object.len() == 1 && object.get("text").and_then(Value::as_str) == Some("")
+                })
+            })
+            .cloned()
+            .collect()
+    })
 }
 
 fn exact_parts_match_message(parts: &[Value], message: &ChatMessage) -> bool {
@@ -1288,6 +1310,30 @@ mod tests {
     }
 
     #[test]
+    fn google_requests_include_the_child_task_but_not_agent_status_events() {
+        let mut launch = ChatMessage::new("event".into(), "Run the assigned task".into());
+        launch.extra.insert("event".into(), json!({
+            "subkind": "system_notice", "source": "agents.spawn",
+            "payload": {"config_name": "subagent"},
+        }));
+        let mut completion = launch.clone();
+        completion.content = ChatContent::SimpleText("Another agent finished".into());
+        completion.extra["event"]["payload"]["agent_id"] = json!("sibling");
+        let mut hidden = launch.clone();
+        hidden.content = ChatContent::SimpleText("Never send this".into());
+        hidden.extra.insert("_ui_only".into(), json!(true));
+        let request = LlmRequest::new("test".into(), vec![
+            ChatMessage::new("system".into(), "Be concise".into()),
+            launch, completion, hidden,
+        ]);
+        let expected = json!([{"role":"user", "parts":[{"text":"Run the assigned task"}]}]);
+        let gemini = GoogleCloudCodeAdapter.build_http(&request, &public_settings()).unwrap();
+        let cloud = GoogleCloudCodeAdapter.build_http(&request, &cloudcode_settings(true, "test")).unwrap();
+        assert_eq!(gemini.body["contents"], expected);
+        assert_eq!(cloud.body["request"]["contents"], expected);
+    }
+
+    #[test]
     fn public_gemini_builds_native_api_key_request() {
         let mut user = ChatMessage::new("user".into(), String::new());
         user.content = ChatContent::Multimodal(vec![
@@ -1907,6 +1953,34 @@ mod tests {
         let (_, contents) = convert_messages(&[message]);
 
         assert_eq!(contents[0]["parts"], parts);
+    }
+
+    #[test]
+    fn cloudcode_replays_a_tool_only_claude_turn_without_empty_text_frames() {
+        let tool_part = json!({
+            "functionCall": {"id":"call-1", "name":"python", "args":{"code":"1+1"}},
+        });
+        let mut assistant = ChatMessage::new("assistant".into(), String::new());
+        assistant.tool_calls = Some(vec![serde_json::from_value(json!({
+            "id":"call-1", "index":1, "type":"function",
+            "function":{"name":"python", "arguments":r#"{"code":"1+1"}"#},
+        })).unwrap()]);
+        assistant.extra.insert("_google_cloud_code_parts".into(), json!([
+            {"text":""}, tool_part, {"text":""},
+        ]));
+        let mut tool = ChatMessage::new("tool".into(), "2".into());
+        tool.tool_call_id = "call-1".into();
+        let request = LlmRequest::new("claude-opus-5-5-high".into(), vec![
+            ChatMessage::new("user".into(), "Use Python".into()), assistant, tool,
+        ]);
+        let mut settings = cloudcode_settings(true, "test");
+        settings.model_name = "claude-opus-5-5-high".into();
+        let http = GoogleCloudCodeAdapter.build_http(&request, &settings).unwrap();
+        let contents = &http.body["request"]["contents"];
+        assert_eq!(contents[1], json!({"role":"model", "parts":[tool_part]}));
+        assert_eq!(contents[2]["parts"][0]["functionResponse"], json!({
+            "name":"python", "id":"call-1", "response":{"result":2},
+        }));
     }
 
     #[test]
