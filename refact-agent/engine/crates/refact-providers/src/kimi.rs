@@ -107,6 +107,17 @@ impl ProviderTrait for KimiProvider {
         "kimi"
     }
 
+    fn model_selected(&self, model_id: &str) -> bool {
+        models_dev_snapshot_catalog().as_ref().is_ok_and(|catalog| {
+            crate::models_dev_provider::models_dev_model_selected(
+                catalog,
+                &self.models_dev_config(),
+                &self.enabled_models,
+                model_id,
+            )
+        }) || crate::traits::default_model_selected(self, model_id)
+    }
+
     fn display_name(&self) -> &str {
         "Moonshot / Kimi"
     }

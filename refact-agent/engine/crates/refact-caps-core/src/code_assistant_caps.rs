@@ -41,6 +41,22 @@ pub struct CodeAssistantCaps {
 
     #[serde(skip)]
     pub provider_base_names: HashMap<String, Vec<String>>,
+
+    /// Per provider instance, the models its discovery listed, so a local projection can
+    /// rebuild them under the committed provider instead of reusing whole records.
+    #[serde(skip)]
+    pub discovered_models: HashMap<String, Arc<DiscoveredModels>>,
+}
+
+/// Model metadata one provider's discovery returned, without runtime or credentials.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveredModels {
+    /// The provider's OAuth auth epoch discovery ran under; `None` without OAuth.
+    pub auth_epoch: Option<u64>,
+    pub models: Vec<refact_core::provider_types::AvailableModel>,
+    /// Dispatch authority under the discovery provider snapshot, by exact listed model id.
+    /// The enclosing `discovered_models` map supplies the provider instance.
+    pub model_authorities: HashMap<String, [u8; 32]>,
 }
 
 impl Default for CodeAssistantCaps {
@@ -56,6 +72,7 @@ impl Default for CodeAssistantCaps {
             model_caps: Arc::new(HashMap::new()),
             user_defaults: ProviderDefaults::default(),
             provider_base_names: HashMap::new(),
+            discovered_models: HashMap::new(),
         }
     }
 }

@@ -345,13 +345,8 @@ fn validate_committed_resume_model(app: &AppState, model: &str) -> Result<(), &'
     let published = published.as_ref().ok_or(unavailable)?;
     let record = crate::caps::resolve_chat_model(published.caps.clone(), model)
         .map_err(|_| unavailable)?;
-    let provider_id = record.base.id.split('/').next().unwrap_or_default();
-    let authority = &app.gcx.provider_dispatch_authority;
-    let provider = authority.snapshot();
-    if authority.is_closed()
-        || provider.instance(provider_id).caps_revision
-            != published.provider_revisions.get(provider_id).copied()
-    {
+    // Provider edits do not change the saved model; dispatch re-resolves its runtime.
+    if !crate::chat::stream_core::committed_model_available(&app.gcx, published, &record.base) {
         return Err(unavailable);
     }
     Ok(())
@@ -2016,6 +2011,24 @@ mod accepted_launch_tests {
         assert!(providers.remove("openai").is_some());
         assert!(validate_committed_resume_model(&app, model).is_err());
         drop(legacy);
+    }
+
+    #[tokio::test]
+    async fn resume_model_validation_survives_provider_edits_before_republish() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        app.gcx.providers.write().await.add(refact_providers::create_provider("openai").unwrap());
+        let model = "openai/gpt-4o";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(model.into(), Arc::new(crate::caps::ChatModelRecord {
+            base: crate::caps::BaseModelRecord { id: model.into(), ..Default::default() },
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
+        assert_eq!(validate_committed_resume_model(&app, model), Ok(()));
+        drop(app.gcx.providers.write().await.get_mut("openai").unwrap());
+        assert_eq!(validate_committed_resume_model(&app, model), Ok(()));
+        assert!(app.gcx.providers.write().await.remove("openai").is_some());
+        assert!(validate_committed_resume_model(&app, model).is_err());
     }
 
     #[tokio::test]

@@ -170,6 +170,280 @@ async fn x1_send_draft_after_republication(selected_provider_changed: bool) {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
+/// What reached the endpoints after a confirmed draft was sent over a provider edit.
+struct DraftSendOutcome {
+    provider_requests: usize,
+    replacement_requests: usize,
+    runtime_error: Option<String>,
+}
+
+/// Resolves a draft against the local test models, applies `edit` to the committed
+/// registry, then sends the confirmed draft. `edit` receives a replacement endpoint.
+async fn x1_send_draft_after_provider_edit(
+    edit: impl FnOnce(&mut crate::providers::ProviderRegistry, &str),
+) -> DraftSendOutcome {
+    use crate::chat::generation_retry_tests::serve_statuses;
+    use crate::global_context::{publish_startup_local_chat_caps, tests::configure_local_test_models};
+
+    let (_workspace, app) = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let replacement = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let replacement_endpoint =
+        format!("http://{}/v1/chat/completions", replacement.local_addr().unwrap());
+    configure_local_test_models(&app.gcx, endpoint).await;
+    publish_startup_local_chat_caps(&app.gcx).await;
+    let id = Uuid::new_v4().to_string();
+    let (status, resolved) = preview(&app, &id, json!({"mode":"ask"})).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["settings"]["model"], "test/first");
+    edit(&mut *app.gcx.providers.write().await, &replacement_endpoint);
+    let reply = || vec![(200, None, "data: [DONE]\n\n")];
+    let (provider_requests, provider) = serve_statuses(listener, reply()).await;
+    let (replacement_requests, replaced) = serve_statuses(replacement, reply()).await;
+    let mut provider = tokio_util::task::AbortOnDropHandle::new(provider);
+    let mut replaced = tokio_util::task::AbortOnDropHandle::new(replaced);
+    let (status, ack) = command(&app, &id, json!({
+        "type":"user_message", "client_request_id":"send", "content":"hello",
+        "draft_settings_token":resolved["draft_settings_token"], "suppress_auto_enrichment":true,
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+    let session = app.chat.sessions.committed_session(&id).expect("the draft opened its chat");
+    let refused = async {
+        while session.lock().await.runtime.error.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            _ = &mut provider => {}
+            _ = &mut replaced => {}
+            _ = refused => {}
+        }
+    })
+    .await
+    .expect("the confirmed draft must reach a provider or be refused");
+    let runtime_error = session.lock().await.runtime.error.clone();
+    DraftSendOutcome {
+        provider_requests: provider_requests.load(Ordering::SeqCst),
+        replacement_requests: replacement_requests.load(Ordering::SeqCst),
+        runtime_error,
+    }
+}
+
+fn assert_draft_refused(outcome: DraftSendOutcome, change: &str) {
+    use crate::chat::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED;
+    assert_eq!(outcome.replacement_requests, 0, "the confirmed draft was redirected after {change}");
+    assert_eq!(outcome.provider_requests, 0, "the confirmed draft was sent after {change}");
+    assert_eq!(outcome.runtime_error.as_deref(), Some(SETTINGS_DISPATCH_REFUSED), "{change}");
+}
+
+#[tokio::test]
+async fn x1_confirmed_draft_is_refused_not_re_resolved_after_its_endpoint_changes() {
+    let outcome = x1_send_draft_after_provider_edit(|registry, replacement| {
+        let mut edit = registry.get_mut("test").unwrap();
+        edit.as_any_mut().downcast_mut::<crate::providers::custom::CustomProvider>().unwrap()
+            .chat_endpoint = replacement.to_owned();
+    })
+    .await;
+    assert_draft_refused(outcome, "an endpoint change");
+}
+
+#[tokio::test]
+async fn x1_confirmed_draft_is_refused_not_re_resolved_after_its_api_key_changes() {
+    let outcome = x1_send_draft_after_provider_edit(|registry, _| {
+        let mut edit = registry.get_mut("test").unwrap();
+        edit.as_any_mut().downcast_mut::<crate::providers::custom::CustomProvider>().unwrap()
+            .api_key = "rotated-key".into();
+    })
+    .await;
+    assert_draft_refused(outcome, "an API key change");
+}
+
+#[tokio::test]
+async fn x1_confirmed_draft_dispatches_after_an_unrelated_model_is_toggled() {
+    let outcome = x1_send_draft_after_provider_edit(|registry, _| {
+        registry.get_mut_for_model_selection("test").unwrap().set_model_enabled("second", false);
+    })
+    .await;
+    assert_eq!(outcome.provider_requests, 1, "{:?}", outcome.runtime_error);
+    assert_eq!(outcome.replacement_requests, 0);
+}
+
+#[tokio::test]
+async fn x1_confirmed_static_key_draft_dispatches_after_a_disk_edit_of_another_model() {
+    use crate::providers::{custom::CustomProvider, instance::ProviderInstance};
+    // A disk reload replaces the provider; only the other model's custom settings changed,
+    // which advances the provider's epoch but not the selected model's authority.
+    let outcome = x1_send_draft_after_provider_edit(|registry, _| {
+        let authority = registry.model_authority("test", "first");
+        let epoch = registry.auth_epoch("test");
+        let mut edited = registry.get("test").unwrap().as_any()
+            .downcast_ref::<CustomProvider>().unwrap().clone();
+        edited.custom_models.get_mut("second").unwrap().n_ctx = Some(4096);
+        registry.add(Box::new(ProviderInstance::from_inner("test", Box::new(edited))));
+        assert_ne!(registry.auth_epoch("test"), epoch);
+        assert_eq!(registry.model_authority("test", "first"), authority);
+    })
+    .await;
+    assert_eq!(outcome.provider_requests, 1, "{:?}", outcome.runtime_error);
+    assert_eq!(outcome.replacement_requests, 0);
+}
+
+/// A published xAI OAuth model whose endpoint is `listener`, with "account-a" committed.
+async fn x1_oauth_draft_fixture(listener: &tokio::net::TcpListener) -> (tempfile::TempDir, AppState) {
+    use crate::providers::xai_oauth::XAIOAuthProvider;
+    let (workspace, app) = fixture().await;
+    let mut provider = XAIOAuthProvider::default();
+    provider.enabled = true;
+    provider.oauth_tokens.access_token = "account-a".into();
+    provider.oauth_tokens.expires_at = i64::MAX;
+    provider.enabled_models.push("model".into());
+    let (epoch, revision) = {
+        let mut registry = app.gcx.providers.write().await;
+        registry.add(Box::new(provider));
+        (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+    };
+    let mut caps = crate::caps::CodeAssistantCaps::default();
+    caps.defaults.chat_default_model = "xai_oauth/model".into();
+    let base = crate::caps::BaseModelRecord {
+        id: "xai_oauth/model".into(),
+        name: "model".into(),
+        enabled: true,
+        n_ctx: 32_768,
+        endpoint: format!("http://{}/v1/chat/completions", listener.local_addr().unwrap()),
+        wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+        tokenizer: "fake".into(),
+        api_key: "account-a".into(),
+        provider_caps_revision: revision,
+        extra_headers: [
+            (crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(), epoch.to_string()),
+            (crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.to_owned(), "xai_oauth".to_owned()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    caps.chat_models.insert("xai_oauth/model".into(), Arc::new(crate::caps::ChatModelRecord {
+        base,
+        max_output_tokens: Some(8192),
+        ..Default::default()
+    }));
+    crate::global_context::tests::install_stamped_caps(
+        &app.gcx,
+        Arc::new(caps),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+    )
+    .await;
+    (workspace, app)
+}
+
+/// Replaces the committed xAI bearer; `same_account` keeps the account's auth epoch.
+async fn x1_switch_xai_bearer(app: &AppState, access_token: &str, same_account: bool) {
+    use crate::providers::xai_oauth::XAIOAuthProvider;
+    let mut registry = app.gcx.providers.write().await;
+    let authority = registry.model_authority("xai_oauth", "model");
+    {
+        let mut edit = registry.get_mut_for_oauth_rotation("xai_oauth", same_account).unwrap();
+        edit.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+            .oauth_tokens.access_token = access_token.into();
+    }
+    // Rotating secrets are outside the model's authority: only the epoch tells the
+    // accounts apart.
+    assert_eq!(registry.model_authority("xai_oauth", "model"), authority);
+}
+
+/// Serves one provider request and returns its authorization header.
+async fn x1_serve_authorization(listener: tokio::net::TcpListener) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0; 4096];
+    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0);
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    let authorization = head
+        .lines()
+        .find_map(|line| line.strip_prefix("authorization: "))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let body = "data: [DONE]\n\n";
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+    authorization
+}
+
+#[tokio::test]
+async fn x1_draft_is_refused_when_its_account_switched_after_the_caps_were_published() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_workspace, app) = x1_oauth_draft_fixture(&listener).await;
+    // The caps were published under account A; account B logs in before the draft is
+    // resolved, with every hashed identity field unchanged.
+    x1_switch_xai_bearer(&app, "account-b", false).await;
+    let (status, body) = preview(&app, &Uuid::new_v4().to_string(), json!({"mode":"ask", "model":"xai_oauth/model"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "draft_settings_stale", "{body}");
+}
+
+#[tokio::test]
+async fn x1_confirmed_oauth_draft_is_refused_after_an_account_switch() {
+    use crate::chat::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_workspace, app) = x1_oauth_draft_fixture(&listener).await;
+    let id = Uuid::new_v4().to_string();
+    let (status, resolved) = preview(&app, &id, json!({"mode":"ask", "model":"xai_oauth/model"})).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    x1_switch_xai_bearer(&app, "account-b", false).await;
+    let mut provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(x1_serve_authorization(listener)));
+    let (status, ack) = command(&app, &id, json!({
+        "type":"user_message", "client_request_id":"send", "content":"hello",
+        "draft_settings_token":resolved["draft_settings_token"], "suppress_auto_enrichment":true,
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+    let session = app.chat.sessions.committed_session(&id).expect("the draft opened its chat");
+    let refused = async {
+        while session.lock().await.runtime.error.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            authorization = &mut provider => panic!("the draft was sent under another account: {authorization:?}"),
+            _ = refused => {}
+        }
+    })
+    .await
+    .expect("the confirmed draft must be refused");
+    assert_eq!(session.lock().await.runtime.error.as_deref(), Some(SETTINGS_DISPATCH_REFUSED));
+}
+
+#[tokio::test]
+async fn x1_confirmed_oauth_draft_sends_a_same_account_rotation_with_the_newest_bearer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_workspace, app) = x1_oauth_draft_fixture(&listener).await;
+    let id = Uuid::new_v4().to_string();
+    let (status, resolved) = preview(&app, &id, json!({"mode":"ask", "model":"xai_oauth/model"})).await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    x1_switch_xai_bearer(&app, "account-a-rotated", true).await;
+    let provider = tokio::spawn(x1_serve_authorization(listener));
+    let (status, ack) = command(&app, &id, json!({
+        "type":"user_message", "client_request_id":"send", "content":"hello",
+        "draft_settings_token":resolved["draft_settings_token"], "suppress_auto_enrichment":true,
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+    let authorization = tokio::time::timeout(std::time::Duration::from_secs(10), provider)
+        .await
+        .expect("a same-account rotation must not refuse a confirmed draft")
+        .unwrap();
+    assert_eq!(authorization, "bearer account-a-rotated");
+}
+
 #[tokio::test]
 async fn x1_draft_uses_current_root_and_refuses_removed_root_receipts() {
     use crate::chat::generation_retry_tests::serve_statuses;

@@ -58,6 +58,12 @@ fn partial_output_stream_error_message(original: &str) -> String {
     )
 }
 
+/// A subchat failure that must not cause an enclosing workflow to send another prompt.
+pub(crate) fn terminal_provider_delivery_failure(message: &str) -> bool {
+    message == crate::chat::stream_core::DELIVERY_UNKNOWN
+        || message.starts_with(PARTIAL_OUTPUT_STREAM_ERROR)
+}
+
 fn should_compact_context_limit_error(
     error: &str,
     attempts: usize,

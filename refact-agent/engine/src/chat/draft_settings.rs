@@ -31,9 +31,33 @@ pub(in crate::chat) struct DraftReceipt {
     pub(super) thread: ThreadParams,
     pub(super) capabilities: Value,
     pub(super) caps: Arc<CodeAssistantCaps>,
-    pub(super) provider_revisions: Arc<HashMap<String, u64>>,
+    /// The publication the settings were resolved from; it carries the selected model's
+    /// dispatch authority.
+    pub(super) published: Arc<crate::global_context::PublishedChatCaps>,
+    /// For an OAuth model, the auth epoch of the account its caps were projected under. The
+    /// model's authority leaves rotating OAuth secrets out, so this is what refuses a send
+    /// after an account switch that keeps the account's identity fields.
+    auth_epoch: Option<u64>,
     pub(super) effective_project_root: Option<std::path::PathBuf>,
     token: Uuid,
+}
+
+impl DraftReceipt {
+    /// The selected model's pin: the authority and the account the draft was resolved
+    /// under. A send never rebinds a confirmed draft to anything else.
+    pub(super) fn provider_pin(&self, model_id: &str) -> super::stream_core::PublishedProvider {
+        super::stream_core::PublishedProvider::published(model_id, &self.published)
+            .with_account(self.auth_epoch)
+    }
+
+    /// Whether the selected model's provider is still on the account the draft was
+    /// resolved under.
+    pub(super) fn account_current(
+        &self,
+        authority: &refact_providers::ProviderDispatchAuthority,
+    ) -> bool {
+        self.provider_pin(&self.thread.model).account_current(authority)
+    }
 }
 
 #[derive(Clone)]
@@ -311,8 +335,10 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
         None => return Err(DraftError::Unavailable(selected.to_owned())),
     };
     let selected = selected.to_owned();
-    let provider_id = selected.split('/').next().unwrap_or_default();
-    let provider_revision = published.provider_revisions.get(provider_id).copied();
+    // The account the selected model's caps were projected under: an OAuth record carries
+    // its auth epoch, while a static credential is part of the model's own authority.
+    let pin = super::stream_core::PublishedProvider::published(&selected, &published)
+        .with_account(crate::providers::oauth_refresh::model_oauth_auth_epoch(&model.base));
     let signature = capabilities(&model);
     let model_changed = thread.model != selected;
     if !model_changed && previous.as_ref().is_some_and(|previous| previous.capabilities != signature) {
@@ -361,8 +387,11 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             return Err(DraftError::Stale);
         }
         let authority = &app.gcx.provider_dispatch_authority;
-        let provider = authority.snapshot();
-        if authority.is_closed() || provider.instance(provider_id).caps_revision != provider_revision {
+        if !pin.account_current(authority) {
+            // The account changed after the selected model's caps were projected.
+            return Err(DraftError::Stale);
+        }
+        if pin.verify_published(authority).is_err() {
             return Err(DraftError::Unavailable(selected.clone()));
         }
         app.gcx.draft_settings.issue(&epoch, DraftReceipt {
@@ -370,7 +399,8 @@ pub(super) async fn resolve(app: &AppState, chat_id: &str, request: ResolveDraft
             thread,
             capabilities: signature,
             caps: caps.clone(),
-            provider_revisions: published.provider_revisions.clone(),
+            published: published.clone(),
+            auth_epoch: pin.account(),
             effective_project_root: modes.effective_project_root.clone(),
             token: Uuid::nil(),
         })

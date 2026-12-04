@@ -5261,6 +5261,7 @@ struct ResultDestination {
     effective_root: Option<std::path::PathBuf>,
     model: crate::caps::BaseModelRecord,
     provider_revision: Option<u64>,
+    pin: super::stream_core::PublishedProvider,
 }
 
 impl ResultDestination {
@@ -5295,6 +5296,7 @@ impl ResultDestination {
             project_root,
             effective_root,
             provider_revision: published.provider_revisions.get(provider).copied(),
+            pin: super::stream_core::PublishedProvider::published(&model.id, &published),
             model,
         })
     }
@@ -5328,7 +5330,7 @@ impl ResultDestination {
         if authority.is_closed() || (self.provider_revision.is_some() && live_revision.is_none()) {
             return Err("result provider authority removed".into());
         }
-        if live_revision != self.provider_revision {
+        if live_revision != self.provider_revision || !self.pin.matches(&providers) {
             return Err(InspectionError::Changed(
                 "result authority changed during audit".into(),
             ));

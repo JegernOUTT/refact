@@ -1360,7 +1360,8 @@ where
         }
         if outcome
             .as_ref()
-            .is_err_and(|err| err.context_rejected)
+            .is_err_and(|err| err.context_rejected
+                && !crate::subchat::terminal_provider_delivery_failure(&err.message))
             && drop_largest_rebuild_artifact(Arc::make_mut(&mut messages))
         {
             continue;

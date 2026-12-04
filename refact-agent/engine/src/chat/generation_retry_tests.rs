@@ -100,6 +100,13 @@ pub(super) async fn serve_statuses(
 async fn run_generation(
     statuses: Vec<(u16, Option<&'static str>, &'static str)>,
 ) -> (usize, String, Vec<ChatMessage>, Option<RecoveryRecord>) {
+    run_generation_with_admission(statuses, false).await
+}
+
+async fn run_generation_with_admission(
+    statuses: Vec<(u16, Option<&'static str>, &'static str)>,
+    admit_send: bool,
+) -> (usize, String, Vec<ChatMessage>, Option<RecoveryRecord>) {
     let mut tasks = TestTasks::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -107,6 +114,17 @@ async fn run_generation(
     let server = tasks.track(server);
 
     let (app, session_arc) = generation_fixture(address).await;
+    if admit_send {
+        // Reproduce the versioned Send handoff immediately after message append, without
+        // introducing queue, enrichment, title or hook requests into the POST oracle.
+        let caps = app.gcx.caps_state.read().await.caps.clone().unwrap();
+        let mut session = session_arc.lock().await;
+        let mut pin = super::handlers::instant_settings::SendPin::admit(&session, "scoped-http-send", [0; 32]);
+        pin.refresh_before_preparation(&session, Ok(caps));
+        assert_eq!(pin.settings.model_id, session.thread.model);
+        session.attach_send_dispatch(pin);
+        assert!(session.settings.get_mut().unwrap().awaiting_dispatch.is_some());
+    }
     let task = tasks.track(tokio::spawn(start_generation(app, session_arc.clone())));
     tokio::time::timeout(SAFETY_TIMEOUT, task)
         .await
@@ -403,6 +421,31 @@ async fn prepared_goal_wake_cannot_start_an_edited_goal() {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial(coordination_metrics, runtime_settings)]
+async fn d10_scoped_http_incomplete_success_is_not_replayed() {
+    for body in ["", "data: {\"choices\": []}\n\n"] {
+        // A second POST would immediately get a valid stream; count it rather than
+        // relying on a delay or a closed listener to detect an automatic retry.
+        let responses = vec![
+            (200, None, body),
+            (200, None, "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        ];
+        let (count, _, messages, recovery) =
+            run_generation_with_admission(responses.clone(), true).await;
+        assert_eq!(count, 1, "recovery repeated an accepted HTTP prompt ({body:?})");
+        assert!(retry_statuses(&messages).is_empty());
+        let recovery = recovery.expect("ambiguous delivery must produce a recovery record");
+        assert_eq!(recovery.state, RecoveryState::NeedsAction);
+        assert_eq!(recovery.latest_error.raw_error, super::stream_core::DELIVERY_UNKNOWN);
+        assert!(!recovery.latest_error.is_retryable);
+        assert_eq!(recovery.retries_used, 0);
+        let (count, error, _, _) = run_generation(responses).await;
+        assert_eq!(count, 2, "the legacy unscoped attempt may retry ({body:?})");
+        assert!(error.is_empty(), "the unscoped retry should complete: {error}");
     }
 }
 

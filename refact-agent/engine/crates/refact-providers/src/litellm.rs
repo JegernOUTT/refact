@@ -1885,6 +1885,15 @@ impl ProviderTrait for LiteLLMProvider {
     fn name(&self) -> &str {
         "litellm"
     }
+    /// The listing enables a proxy model unless it is disabled, even when a custom entry
+    /// overrides its capabilities, and a model only a custom entry defines when it is
+    /// enabled (`merge_custom_models`). Without the proxy's list, every model the listing
+    /// enables is selected under either reading of a custom entry.
+    fn model_selected(&self, model_id: &str) -> bool {
+        let enabled = self.enabled_models.iter().any(|entry| entry == model_id);
+        let disabled = self.disabled_models.iter().any(|entry| entry == model_id);
+        !disabled || (self.custom_models.contains_key(model_id) && enabled)
+    }
     fn display_name(&self) -> &str {
         "LiteLLM"
     }
@@ -2199,6 +2208,71 @@ mod tests {
     use LiteLLMStrictEvidence::{NonChat, Unverified, VerifiedChat};
 
     const STRICT_FIXTURE_KEY: &str = "sk-fixture-proxy-bearer";
+
+    #[test]
+    fn model_selection_agrees_with_the_discovery_listing() {
+        let tuned = CustomModelConfig { n_ctx: Some(4096), ..Default::default() };
+        let provider = LiteLLMProvider {
+            enabled: true,
+            enabled_models: vec!["custom-only".into()],
+            disabled_models: vec!["proxy-off".into()],
+            custom_models: HashMap::from([
+                ("proxy-tuned".into(), tuned.clone()),
+                ("custom-only".into(), tuned),
+            ]),
+            ..Default::default()
+        };
+        let listing = serde_json::json!({
+            "data": [{"id": "proxy-on"}, {"id": "proxy-tuned"}, {"id": "proxy-off"}],
+        });
+        let models = provider.available_from_discovery(&listing, None, &HashMap::new());
+        assert_eq!(models.len(), 4);
+        for model in &models {
+            assert_eq!(provider.model_selected(&model.id), model.enabled, "{}", model.id);
+        }
+    }
+
+    #[test]
+    fn model_selection_never_refuses_what_either_listing_enables() {
+        let tuned = CustomModelConfig { n_ctx: Some(4096), ..Default::default() };
+        let mut provider = LiteLLMProvider {
+            enabled: true,
+            enabled_models: vec!["custom-only".into()],
+            disabled_models: vec!["proxy-off".into()],
+            custom_models: HashMap::from([
+                ("proxy-tuned".into(), tuned.clone()),
+                ("custom-only".into(), tuned.clone()),
+                ("custom-unselected".into(), tuned),
+            ]),
+            ..Default::default()
+        };
+        let proxy = serde_json::json!({
+            "data": [{"id": "proxy-on"}, {"id": "proxy-tuned"}, {"id": "proxy-off"}],
+        });
+        let listings = |provider: &LiteLLMProvider| {
+            // Discovery answers with the proxy's list, or fails and lists custom models alone.
+            let mut listed = provider.available_from_discovery(&proxy, None, &HashMap::new());
+            listed.extend(provider.get_custom_models_only());
+            listed
+        };
+        for model in listings(&provider) {
+            if model.enabled {
+                assert!(provider.model_selected(&model.id), "{} is listed but refused", model.id);
+            }
+        }
+        // A custom entry that no selection entry names is never listed as enabled, so no
+        // turn is resolved for it.
+        assert!(listings(&provider)
+            .iter()
+            .filter(|model| model.id == "custom-unselected")
+            .all(|model| !model.enabled));
+        // Deselecting a listed model always leaves an entry that refuses it.
+        for id in ["proxy-on", "proxy-tuned", "custom-only"] {
+            provider.set_model_enabled(id, false);
+            assert!(!provider.model_selected(id), "{id} stayed selected");
+            assert!(listings(&provider).iter().filter(|model| model.id == id).all(|model| !model.enabled), "{id}");
+        }
+    }
 
     fn strict_fixture_provider(address: std::net::SocketAddr) -> LiteLLMProvider {
         LiteLLMProvider {

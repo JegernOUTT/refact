@@ -74,6 +74,7 @@ async fn install_endpoint(app: &AppState, model: &BaseModelRecord, endpoint: Str
             chat_endpoint: endpoint,
             api_key: model.api_key.clone(),
             credential: model.credential.clone(),
+            extra_headers: model.extra_headers.clone(),
             wire_format: Some(model.wire_format),
             enabled: true,
             enabled_models: vec![model.name.clone()],
@@ -109,11 +110,19 @@ pub(super) async fn http_fixture(
     ProviderScope,
     oneshot::Receiver<()>,
 ) {
-    let app = tests::app_with_privacy_policy(tests::privacy_policy(provider)).await;
     let mut model = tests::model_record(provider);
     model.endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     model.wire_format = WireFormat::OpenaiResponses;
     model.api_key = STATIC_BEARER.into();
+    scoped_http_model(model, restricted).await
+}
+
+pub(super) async fn scoped_http_model(
+    model: BaseModelRecord,
+    restricted: bool,
+) -> (AppState, StreamRunParams, ProviderScope, oneshot::Receiver<()>) {
+    let (provider, _) = model.id.split_once('/').unwrap();
+    let app = tests::app_with_privacy_policy(tests::privacy_policy(provider)).await;
     install_endpoint(&app, &model, model.endpoint.clone()).await;
     let mut params = tests::controlled_params(&model, None, None);
     if restricted {
@@ -957,6 +966,197 @@ async fn exercise_ws_prewarm(change: Option<AuthorityChange>) {
         assert!(!partial_output_emitted);
     }
     assert!(listener.accept().now_or_never().is_none());
+}
+
+/// How the peer of a Codex send ends it after reading the prompt frame, before any
+/// response event.
+#[derive(Clone, Copy, Debug)]
+enum LostAfterFrame {
+    Close,
+    Stall,
+    /// A binary frame that is not UTF-8.
+    NonUtf8Binary,
+    /// A text frame whose JSON is cut short.
+    TruncatedJson,
+}
+
+/// Restores the runtime settings a test changed.
+struct RestoreRuntimeSettings(crate::runtime_settings::TrajectoryRuntimeSettings);
+
+impl Drop for RestoreRuntimeSettings {
+    fn drop(&mut self) {
+        crate::runtime_settings::install_live(&self.0);
+    }
+}
+
+/// A scoped Codex send through its worker, with `peer` playing the provider.
+async fn scoped_codex_send<P: std::future::Future>(
+    peer: impl FnOnce(TcpListener) -> P,
+) -> (Result<Vec<ChoiceFinal>, String>, P::Output) {
+    codex_send(true, peer).await
+}
+
+/// A Codex send through its worker, with `peer` playing the provider. `scoped` sends it
+/// with the provider scope of a dispatched turn; otherwise it has none, as an ordinary
+/// regenerate's send.
+async fn codex_send<P: std::future::Future>(
+    scoped: bool,
+    peer: impl FnOnce(TcpListener) -> P,
+) -> (Result<Vec<ChoiceFinal>, String>, P::Output) {
+    let provider = "versioned-ws-lost";
+    let app = tests::app_with_privacy_policy(tests::privacy_policy(provider)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let mut model = tests::model_record(provider);
+    model.endpoint = endpoint.clone();
+    model.wire_format = WireFormat::OpenaiResponses;
+    let mut params = tests::controlled_params(&model, None, None);
+    install_endpoint(&app, &model, model.endpoint.clone()).await;
+    let (scope, _count) = scoped_chat(&app, &mut params).await;
+    let prepared = with_provider_scope(
+        Some(scope.clone()),
+        prepare_llm_stream_request(&app, &params, None, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut collector = ReplayCollector::default();
+    let mut partial_output_emitted = false;
+    let send = with_provider_scope(
+        scoped.then(|| scope.clone()),
+        REQUEST_FENCE.scope(
+            prepared.fence.clone(),
+            run_codex_websocket_job(
+                &app,
+                &params,
+                &endpoint,
+                HttpParts {
+                    url: endpoint.clone(),
+                    headers: Default::default(),
+                    body: json!({"input":"prompt"}),
+                },
+                DEADLINE,
+                None,
+                &mut collector,
+                &mut partial_output_emitted,
+            ),
+        ),
+    );
+    tokio::time::timeout(DEADLINE * 3, async { tokio::join!(send, peer(listener)) })
+        .await
+        .expect("the Codex send must finish")
+}
+
+/// Ends a Codex send with `end` once the peer has read its prompt frame, checks that
+/// nothing went out again, and returns the error the send failed with.
+async fn codex_send_lost_after_the_frame(scoped: bool, end: LostAfterFrame) -> String {
+    use tokio_tungstenite::tungstenite::Message;
+    let _restore = matches!(end, LostAfterFrame::Stall).then(|| {
+        let current = crate::runtime_settings::current();
+        crate::runtime_settings::install_live(&crate::runtime_settings::TrajectoryRuntimeSettings {
+            stream_idle_timeout_secs: 1,
+            ..current.clone()
+        });
+        RestoreRuntimeSettings(current)
+    });
+    let (result, (listener, mut ws)) = codex_send(scoped, |listener| async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["input"], "prompt");
+        match end {
+            LostAfterFrame::Close => ws.close(None).await.unwrap(),
+            LostAfterFrame::Stall => {}
+            LostAfterFrame::NonUtf8Binary => {
+                ws.send(Message::Binary(vec![0xff, 0xfe, 0xfd].into())).await.unwrap()
+            }
+            LostAfterFrame::TruncatedJson => ws
+                .send(Message::Text(r#"{"type":"response.created","response":{"id":"resp_"#.into()))
+                .await
+                .unwrap(),
+        }
+        (listener, ws)
+    })
+    .await;
+    let error = result.err().unwrap_or_else(|| panic!("{end:?}: the send must fail"));
+    // Check all frames until close, not just the first one (which could be control traffic).
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(Ok(frame)) = ws.next().await {
+            assert!(!frame.is_text() && !frame.is_binary(), "{end:?}: the prompt was resent");
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the socket must end");
+    assert!(listener.accept().now_or_never().is_none(), "{end:?}: a second socket was opened");
+    error
+}
+
+async fn scoped_codex_send_lost_after_the_frame(end: LostAfterFrame) {
+    let error = codex_send_lost_after_the_frame(true, end).await;
+    assert_eq!(error, DELIVERY_UNKNOWN, "{end:?}");
+    assert!(!LlmStreamError::from(error).permits_automatic_retry(), "{end:?}");
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn scoped_codex_send_closed_after_its_frame_is_unknown_delivery() {
+    scoped_codex_send_lost_after_the_frame(LostAfterFrame::Close).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn scoped_codex_send_stalled_after_its_frame_is_unknown_delivery() {
+    scoped_codex_send_lost_after_the_frame(LostAfterFrame::Stall).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn scoped_codex_send_answered_by_a_non_utf8_binary_frame_is_unknown_delivery() {
+    scoped_codex_send_lost_after_the_frame(LostAfterFrame::NonUtf8Binary).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn scoped_codex_send_answered_by_a_truncated_json_frame_is_unknown_delivery() {
+    scoped_codex_send_lost_after_the_frame(LostAfterFrame::TruncatedJson).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn unscoped_codex_send_answered_by_a_truncated_json_frame_keeps_its_message() {
+    // Without a provider scope, as for an ordinary regenerate, the frame's own message
+    // stands and the retry policy classifies it as it reads, as base HTTP does.
+    let error = codex_send_lost_after_the_frame(false, LostAfterFrame::TruncatedJson).await;
+    assert!(error.starts_with("Malformed stream chunk: EOF while parsing"), "{error}");
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn scoped_codex_handshake_refusal_before_the_frame_keeps_its_retry() {
+    let (result, ()) = scoped_codex_send(|listener| async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0; 1024];
+        while !head.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let read = tcp.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            head.extend_from_slice(&chunk[..read]);
+        }
+        tcp.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    })
+    .await;
+    let error = LlmStreamError::from(result.err().expect("the refused handshake must fail"));
+    assert!(error.message.contains("handshake rejected"), "{error}");
+    // No frame was written, so the refusal keeps its retry.
+    assert!(error.permits_automatic_retry(), "{error}");
+    assert!(error.retry_decision().is_retryable_transient(), "{error}");
 }
 
 #[tokio::test]

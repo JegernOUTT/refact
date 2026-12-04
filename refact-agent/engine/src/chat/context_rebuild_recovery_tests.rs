@@ -540,7 +540,21 @@ fn queued_hook_veto_stays_nonfatal_and_redacts_its_notice() {
 enum AnalyzerScenario {
     FallbackRetry,
     PruneAfterUnavailableFallback,
+    LostBeforeAlternate,
+    ContextRejectedThenLost,
     DeniedFallback { launch_source: bool },
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn d10_reconstruction_does_not_try_an_alternate_after_delivery_loss() {
+    check_automatic_compression(AnalyzerScenario::LostBeforeAlternate).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
+async fn d10_reconstruction_does_not_prune_after_context_rejection_then_loss() {
+    check_automatic_compression(AnalyzerScenario::ContextRejectedThenLost).await;
 }
 
 #[tokio::test]
@@ -712,11 +726,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let primary = "test-primary/compaction";
     let fallback = "test-fallback/compaction";
     let prune = matches!(scenario, AnalyzerScenario::PruneAfterUnavailableFallback);
+    let rejected_then_lost = matches!(scenario, AnalyzerScenario::ContextRejectedThenLost);
+    let delivery_lost = matches!(scenario, AnalyzerScenario::LostBeforeAlternate) || rejected_then_lost;
     let denied = matches!(scenario, AnalyzerScenario::DeniedFallback { .. });
-    let primary_window = if prune { 8192 } else { 2048 };
+    let primary_window = if prune || delivery_lost { 8192 } else { 2048 };
     let mut caps = CodeAssistantCaps::default();
     for (model, n_ctx) in [(primary, primary_window), (fallback, 8192)] {
-        if prune && model == fallback {
+        if (prune || rejected_then_lost) && model == fallback {
             continue;
         }
         caps.chat_models.insert(
@@ -794,6 +810,9 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     });
     let last_reply_id = last_reply.message_id.clone();
     s.confirm_provider_usage(&last_reply_id);
+    if rejected_then_lost {
+        s.add_message(msg("prunable", "context_file", "Context artifact eligible for pruning."));
+    }
     if prune || denied {
         let mut file = msg("source-file", "context_file", "");
         let name = if prune {
@@ -855,6 +874,8 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     let (responses, expected_calls) = match scenario {
         AnalyzerScenario::FallbackRetry => (vec![context_rejection, answer], 2),
         AnalyzerScenario::PruneAfterUnavailableFallback => (vec![answer], 1),
+        AnalyzerScenario::LostBeforeAlternate => (vec![(200, None, ""), answer], 1),
+        AnalyzerScenario::ContextRejectedThenLost => (vec![context_rejection, (200, None, ""), answer], 2),
         AnalyzerScenario::DeniedFallback {
             ..
         } => (vec![answer], 0),
@@ -869,8 +890,13 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
         calls.load(std::sync::atomic::Ordering::SeqCst),
         expected_calls
     );
-    if denied {
+    if denied || delivery_lost {
         assert_eq!(applied, CompactionOutcome::LlmUnavailable);
+        if delivery_lost {
+            assert_eq!(session.runtime.error.as_deref(), Some(concat!(
+                "Context rebuild failed: ", "Provider delivery is unknown; generation interrupted",
+            )));
+        }
         assert!(!session
             .messages
             .iter()

@@ -675,6 +675,11 @@ impl ProviderTrait for OpenRouterProvider {
         "openrouter"
     }
 
+    /// Listings enable a model only by an entry with its exact id.
+    fn exact_model_selection(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &str {
         "OpenRouter"
     }

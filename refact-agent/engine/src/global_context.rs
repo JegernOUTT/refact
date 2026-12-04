@@ -390,7 +390,111 @@ pub(crate) struct PublishedChatCaps {
     >,
     project_caps: parking_lot::Mutex<HashMap<Option<PathBuf>, Arc<CodeAssistantCaps>>>,
     pub(crate) provider_revisions: Arc<HashMap<String, u64>>,
+    /// Each published chat model's dispatch authority, digested at publication.
+    pub(crate) model_authorities: Arc<HashMap<String, refact_providers::ModelAuthority>>,
+    /// Per instance, the whole provider settings the caps were projected from.
+    pub(crate) provider_settings: Arc<HashMap<String, [u8; 32]>>,
+    /// The discovery the caps reuse. A publication never replaces one built from newer
+    /// discovery.
+    pub(crate) discovery_sequence: u64,
     pub(crate) custom_pricing: HashMap<String, refact_core::provider_types::ModelPricing>,
+}
+
+impl PublishedChatCaps {
+    /// The dispatch authority `model_id` was published with; `None` when the publication
+    /// does not provide the model.
+    pub(crate) fn model_authority(&self, model_id: &str) -> Option<refact_providers::ModelAuthority> {
+        self.model_authorities.get(model_id).copied()
+    }
+}
+
+fn provider_settings(providers: &ProviderRegistry) -> Arc<HashMap<String, [u8; 32]>> {
+    Arc::new(providers.iter().filter_map(|(id, _)| {
+        Some((id.to_owned(), providers.settings_authority(id)?.whole()))
+    }).collect())
+}
+
+/// The dispatch authority of each public chat model, keyed on its public chat id.
+/// The private discovery inventory carries a separate authority for each exact listed id.
+fn model_authorities(
+    caps: &CodeAssistantCaps,
+    providers: &ProviderRegistry,
+) -> Arc<HashMap<String, refact_providers::ModelAuthority>> {
+    Arc::new(caps.chat_models.iter().filter_map(|(id, record)| {
+        let (instance, _) = id.split_once('/')?;
+        let model = crate::caps::provider_model_id(&record.base);
+        Some((id.clone(), providers.model_authority(instance, model)?))
+    }).collect())
+}
+
+/// Stamps every chat model with the caps revision of its provider and its own dispatch
+/// authority, both under the provider state the caps are published from.
+fn stamp_chat_models(
+    caps: &mut CodeAssistantCaps,
+    revisions: &HashMap<String, u64>,
+    authorities: &HashMap<String, refact_providers::ModelAuthority>,
+) {
+    for (id, record) in caps.chat_models.iter_mut() {
+        let provider_id = id.split('/').next().unwrap_or_default();
+        let record = Arc::make_mut(record);
+        record.base.provider_caps_revision = revisions.get(provider_id).copied();
+        record.base.provider_model_authority =
+            authorities.get(id).map(refact_providers::ModelAuthority::digest);
+    }
+}
+
+/// Providers whose models are pinned to an OAuth auth epoch.
+pub(crate) fn is_oauth_base(base: &str) -> bool {
+    matches!(base, "openai_codex" | "claude_code" | "xai_oauth" | "google_antigravity")
+}
+
+/// The OAuth auth epoch a provider's models are pinned to; `None` without OAuth.
+pub(crate) fn dispatch_auth_epoch(providers: &ProviderRegistry, id: &str) -> Option<u64> {
+    let oauth = is_oauth_base(providers.get(id)?.base_provider_name());
+    oauth.then(|| providers.auth_epoch(id)).flatten()
+}
+
+/// Copies of the committed providers with the auth epoch each one's models are pinned to.
+pub(crate) fn provider_copies(
+    providers: &ProviderRegistry,
+) -> Vec<(Box<dyn crate::providers::traits::ProviderTrait>, Option<u64>)> {
+    providers
+        .iter()
+        .map(|(id, provider)| (provider.clone_box(), dispatch_auth_epoch(providers, id)))
+        .collect()
+}
+
+/// What a full rebuild discovered, for local projections to reuse.
+pub(crate) struct Discovery {
+    pub(crate) caps: Arc<CodeAssistantCaps>,
+    /// Per instance: the discovery identity and OAuth auth epoch discovery ran under.
+    pub(crate) providers: HashMap<String, ([u8; 32], Option<u64>)>,
+    pub(crate) sequence: u64,
+}
+
+impl Discovery {
+    /// The discovered models whose provider identity, account and own authority are
+    /// unchanged. Only metadata is returned.
+    pub(crate) fn reusable_models(
+        &self,
+        provider: &dyn crate::providers::traits::ProviderTrait,
+        auth_epoch: Option<u64>,
+    ) -> Option<Vec<refact_core::provider_types::AvailableModel>> {
+        let (identity, discovered_epoch) = self.providers.get(provider.name())?;
+        let discovered = self.caps.discovered_models.get(provider.name())?;
+        let settings = refact_providers::SettingsAuthority::new(provider)?;
+        if *identity != settings.discovery()
+            || *discovered_epoch != auth_epoch
+            || discovered.auth_epoch != auth_epoch
+        {
+            return None;
+        }
+        Some(discovered.models.iter().filter(|model| {
+            model.enabled
+                && discovered.model_authorities.get(&model.id)
+                    == Some(&settings.model(provider, &model.id).digest())
+        }).cloned().collect())
+    }
 }
 
 pub struct GlobalContext {
@@ -745,10 +849,17 @@ impl PublishedChatCaps {
 }
 
 impl GlobalContext {
-    fn publish_chat_caps(&self, caps: PublishedChatCaps) {
+    /// Publishes `caps` unless the current publication was built from newer discovery.
+    fn publish_chat_caps(&self, caps: PublishedChatCaps) -> bool {
         let _publication = self.chat_caps_publication.write();
+        if self.published_chat_caps.load().as_ref()
+            .is_some_and(|current| current.discovery_sequence > caps.discovery_sequence)
+        {
+            return false;
+        }
         self.published_chat_caps.store(Some(Arc::new(caps)));
         self.tool_catalog_generations.advance_capabilities();
+        true
     }
 
     #[cfg(test)]
@@ -787,18 +898,15 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
     let probe = caps_config_probe(gcx).await;
     #[cfg(test)]
     let _ = AFTER_STARTUP_CAPS_PROBE.try_with(|hook| hook(gcx));
-    let (local_providers, authorities, provider_snapshot) = {
+    // Provider copies, revisions, auth epochs and settings digests from one registry read.
+    let (local_providers, authorities, provider_snapshot, settings) = {
         let providers = gcx.providers.read().await;
-        let revisions = providers.instance_revisions();
-        let local_providers = providers
-            .iter()
-            .filter_map(|(id, provider)| {
-                revisions.get(id).map(|revision| (*revision, provider.clone_box()))
-            })
-            .collect::<Vec<_>>();
         let provider_snapshot = providers.iter().map(|(id, provider)| (id.to_owned(), provider.clone_box()))
             .collect::<HashMap<_, _>>();
-        (local_providers, provider_caps_revisions(&providers), provider_snapshot)
+        let settings = providers.iter()
+            .filter_map(|(id, _)| Some((id.to_owned(), providers.settings_authority(id)?)))
+            .collect::<HashMap<_, _>>();
+        (provider_copies(&providers), provider_caps_revisions(&providers), provider_snapshot, settings)
     };
     let defaults = refact_core::provider_types::ProviderDefaults::load(&gcx.config_dir)
         .await
@@ -812,10 +920,16 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
             return;
         }
     };
-    for record in caps.chat_models.values_mut() {
-        let provider_id = record.base.id.split('/').next().unwrap_or_default();
-        Arc::make_mut(record).base.provider_caps_revision = authorities.get(provider_id).copied();
-    }
+    // Each model's authority under the provider state the caps were projected from, keyed
+    // on the id its provider lists and selects it by.
+    let model_authorities: HashMap<_, _> = caps.chat_models.iter().filter_map(|(id, record)| {
+        let (instance, _) = id.split_once('/')?;
+        let provider = provider_snapshot.get(instance)?;
+        let model = crate::caps::provider_model_id(&record.base);
+        Some((id.clone(), settings.get(instance)?.model(provider.as_ref(), model)))
+    }).collect();
+    stamp_chat_models(&mut caps, &authorities, &model_authorities);
+    let provider_settings = settings.iter().map(|(id, settings)| (id.clone(), settings.whole())).collect();
     let _publication = gcx.chat_caps_publication.write();
     if gcx.published_chat_caps.load().is_some() || gcx.shutdown.is_cancelled() {
         return;
@@ -832,8 +946,65 @@ pub(crate) async fn publish_startup_local_chat_caps(gcx: &Arc<GlobalContext>) {
         other_project_defaults: Default::default(),
         project_caps: Default::default(),
         provider_revisions: authorities,
+        model_authorities: Arc::new(model_authorities),
+        provider_settings: Arc::new(provider_settings),
+        discovery_sequence: 0,
     })));
     gcx.tool_catalog_generations.advance_capabilities();
+}
+
+/// A local projection to publish as dispatchable chat caps.
+pub(crate) struct LocalPublication {
+    pub(crate) caps: CodeAssistantCaps,
+    pub(crate) global_defaults: crate::caps::RootNeutralDefaults,
+    pub(crate) project_defaults: crate::caps::ProjectDefaults,
+    pub(crate) raw_project_root: Option<PathBuf>,
+    /// The discovery the projection reused.
+    pub(crate) discovery_sequence: u64,
+}
+
+impl GlobalContext {
+    /// Whether published chat caps were stamped from another provider state.
+    pub(crate) fn published_chat_caps_stale(&self, providers: &ProviderRegistry) -> bool {
+        self.published_chat_caps.load().as_ref().is_some_and(|published| {
+            *published.provider_revisions != *provider_caps_revisions(providers)
+                || *published.provider_settings != *provider_settings(providers)
+        })
+    }
+
+    /// Publishes a local projection as dispatchable chat caps, stamped with the provider
+    /// revisions of the registry state it was projected from. Its records were built and
+    /// stamped under that state, so nothing is restamped here. Refused when the current
+    /// publication was built from newer discovery.
+    pub(crate) fn publish_local_chat_caps(
+        &self,
+        publication: LocalPublication,
+        providers: &ProviderRegistry,
+    ) -> bool {
+        let LocalPublication {
+            mut caps,
+            global_defaults,
+            project_defaults,
+            raw_project_root,
+            discovery_sequence,
+        } = publication;
+        let authorities = provider_caps_revisions(providers);
+        let model_authorities = model_authorities(&caps, providers);
+        stamp_chat_models(&mut caps, &authorities, &model_authorities);
+        self.publish_chat_caps(PublishedChatCaps {
+            custom_pricing: published_custom_pricing(&caps, providers),
+            model_authorities,
+            caps: Arc::new(caps),
+            raw_project_root,
+            global_defaults,
+            project_defaults: Arc::new(project_defaults),
+            other_project_defaults: Default::default(),
+            project_caps: Default::default(),
+            provider_revisions: authorities,
+            provider_settings: provider_settings(providers),
+            discovery_sequence,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1216,10 +1387,20 @@ async fn rebuild_caps(
     if probe.generation != gcx.client_state_refresh.caps_generation() {
         return Err(stale_caps_load());
     }
-    let revisions = gcx.providers.read().await.instance_revisions().clone();
+    let discovered = discovery_stamps(&*gcx.providers.read().await);
     let reuse = previous.as_deref().zip(reuse_revisions);
     let result = crate::caps::load_caps(gcx.clone(), reuse).await;
-    publish_caps_rebuild(gcx, probe, now, previous, revisions, result).await
+    publish_caps_rebuild(gcx, probe, now, previous, discovered, result).await
+}
+
+pub(crate) type DiscoveryStamps = HashMap<String, ([u8; 32], Option<u64>)>;
+
+/// Per instance: the discovery identity and OAuth auth epoch of the committed providers.
+pub(crate) fn discovery_stamps(providers: &ProviderRegistry) -> DiscoveryStamps {
+    providers.iter().filter_map(|(id, _)| {
+        let identity = providers.settings_authority(id)?.discovery();
+        Some((id.to_owned(), (identity, dispatch_auth_epoch(providers, id))))
+    }).collect()
 }
 
 async fn publish_caps_rebuild(
@@ -1227,7 +1408,7 @@ async fn publish_caps_rebuild(
     probe: CapsConfigProbe,
     now: u64,
     previous: Option<Arc<CodeAssistantCaps>>,
-    revisions: HashMap<String, u64>,
+    discovered: DiscoveryStamps,
     result: Result<(Arc<CodeAssistantCaps>, crate::caps::RootNeutralDefaults, crate::caps::ProjectDefaults), String>,
 ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
     if caps_config_probe(gcx).await != probe {
@@ -1261,18 +1442,20 @@ async fn publish_caps_rebuild(
             outcome = match result {
                 Ok((mut caps, global_defaults, project_defaults)) => {
                     let authorities = provider_caps_revisions(&providers);
-                    for record in Arc::make_mut(&mut caps).chat_models.values_mut() {
-                        let provider_id = record.base.id.split('/').next().unwrap_or_default();
-                        Arc::make_mut(record).base.provider_caps_revision = authorities.get(provider_id).copied();
-                    }
-                    let mut revisions = revisions;
-                    revisions.retain(|id, revision| {
-                        providers.instance_revisions().get(id) == Some(revision)
-                    });
-                    gcx.client_state_refresh
-                        .remember_discovery(caps.clone(), revisions);
+                    let model_authorities = model_authorities(&caps, &providers);
+                    stamp_chat_models(Arc::make_mut(&mut caps), &authorities, &model_authorities);
+                    // Discovery stays reusable only for providers it ran against unchanged.
+                    let current = discovery_stamps(&providers);
+                    let discovered = discovered
+                        .into_iter()
+                        .filter(|(id, stamp)| current.get(id) == Some(stamp))
+                        .collect();
+                    let discovery_sequence = gcx.client_state_refresh.remember_discovery(
+                        caps.clone(), discovered,
+                    );
                     state.caps = Some(caps.clone());
-                    state.provider_revisions = authorities;
+                    // Inventory reuse must notice selection edits; published send pins intentionally need not.
+                    state.provider_revisions = Arc::new(providers.instance_revisions().clone());
                     state.loaded_project_root = Some(probe.project_root.clone());
                     state.last_error.clear();
                     gcx.publish_chat_caps(PublishedChatCaps {
@@ -1282,7 +1465,10 @@ async fn publish_caps_rebuild(
                         project_defaults: Arc::new(project_defaults),
                         other_project_defaults: Default::default(),
                         project_caps: Default::default(),
-                        provider_revisions: state.provider_revisions.clone(),
+                        provider_revisions: authorities,
+                        model_authorities,
+                        provider_settings: provider_settings(&providers),
+                        discovery_sequence,
                         custom_pricing: published_custom_pricing(&caps, &providers),
                     });
                     if let Some(metadata) = metadata {
@@ -1601,7 +1787,7 @@ pub mod tests {
         let providers = gcx.providers.read().await;
         let mut state = gcx.caps_state.write().await;
         state.caps = Some(caps.clone());
-        state.provider_revisions = provider_caps_revisions(&providers);
+        state.provider_revisions = Arc::new(providers.instance_revisions().clone());
         state.loaded_project_root = Some(probe.project_root.clone());
         state.last_attempted_ts = loaded_at;
         *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
@@ -1613,9 +1799,12 @@ pub mod tests {
             project_defaults: Arc::new(crate::caps::ProjectDefaults { root, ..Default::default() }),
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
+            model_authorities: model_authorities(&caps, &providers),
             caps,
             raw_project_root: probe.project_root,
-            provider_revisions: state.provider_revisions.clone(),
+            provider_revisions: provider_caps_revisions(&providers),
+            provider_settings: provider_settings(&providers),
+            discovery_sequence: gcx.client_state_refresh.discovery_sequence(),
         });
     }
 
@@ -1635,6 +1824,9 @@ pub mod tests {
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
             provider_revisions: current.provider_revisions.clone(),
+            model_authorities: current.model_authorities.clone(),
+            provider_settings: current.provider_settings.clone(),
+            discovery_sequence: current.discovery_sequence,
             custom_pricing: current.custom_pricing.clone(),
         });
     }
@@ -1651,6 +1843,9 @@ pub mod tests {
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
             provider_revisions: current.provider_revisions.clone(),
+            model_authorities: current.model_authorities.clone(),
+            provider_settings: current.provider_settings.clone(),
+            discovery_sequence: current.discovery_sequence,
             custom_pricing: current.custom_pricing.clone(),
         });
     }
@@ -1671,6 +1866,9 @@ pub mod tests {
             other_project_defaults: Default::default(),
             project_caps: Default::default(),
             provider_revisions: current.provider_revisions.clone(),
+            model_authorities: current.model_authorities.clone(),
+            provider_settings: current.provider_settings.clone(),
+            discovery_sequence: current.discovery_sequence,
             custom_pricing: current.custom_pricing.clone(),
         });
     }
@@ -1727,6 +1925,32 @@ pub mod tests {
         assert_eq!(model, "test/first");
     }
 
+    /// Runs a full caps rebuild, discovery included, as the background refresh does.
+    pub(crate) async fn rebuild_for_test(
+        gcx: &Arc<GlobalContext>,
+    ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
+        let probe = caps_config_probe(gcx).await;
+        let previous = gcx.caps_state.read().await.caps.clone();
+        rebuild_caps(gcx, probe, caps_clock(), previous, None).await
+    }
+
+    /// Publishes `caps` as a completed full rebuild, through the rebuild's publication path,
+    /// as if discovery had run against the committed providers.
+    pub(crate) async fn publish_test_rebuild(
+        gcx: &Arc<GlobalContext>,
+        caps: CodeAssistantCaps,
+    ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
+        let probe = caps_config_probe(gcx).await;
+        let root = crate::files_correction::get_project_dirs(gcx.clone()).await.into_iter().next();
+        let previous = gcx.caps_state.read().await.caps.clone();
+        let discovered = discovery_stamps(&*gcx.providers.read().await);
+        let global_defaults =
+            crate::caps::RootNeutralDefaults::new(&caps, caps.user_defaults.clone(), false);
+        let project_defaults = crate::caps::ProjectDefaults { root, ..Default::default() };
+        let rebuilt = Ok((Arc::new(caps), global_defaults, project_defaults));
+        publish_caps_rebuild(gcx, probe, caps_clock(), previous, discovered, rebuilt).await
+    }
+
     #[tokio::test]
     async fn x1b_empty_uncontended_legacy_caps_skip_discovery() {
         let gcx = make_test_gcx().await;
@@ -1776,7 +2000,7 @@ pub mod tests {
             probe,
             caps_clock(),
             Some(caps.clone()),
-            HashMap::new(),
+            Default::default(),
             Err("offline fixture".to_owned()),
         )
         .await;

@@ -12,9 +12,26 @@ pub(crate) struct OpenAICodexWebSocketSession {
 #[derive(Default)]
 pub(crate) struct CodexWebSocketConnection {
     pub connection: Option<CodexWebSocket>,
+    /// The OAuth bearer the connection authenticated with.
+    pub bearer: Option<String>,
+    /// When the connection's handshake started; the provider ends a connection after a
+    /// fixed lifetime.
+    pub opened_at: Option<std::time::Instant>,
     pub turn_state: Option<String>,
     pub last_request_body: Option<Value>,
     pub last_response: Option<OpenAICodexWebSocketLastResponse>,
+    /// Closes of replaced connections, which never hold up a send.
+    pub closing: tokio_util::task::TaskTracker,
+}
+
+impl CodexWebSocketConnection {
+    /// Forgets the connection and its incremental state, returning the socket to close.
+    pub fn reset(&mut self) -> Option<CodexWebSocket> {
+        let connection = self.connection.take();
+        let closing = std::mem::take(&mut self.closing);
+        *self = Self { closing, ..Default::default() };
+        connection
+    }
 }
 
 #[derive(Debug, Clone, Default)]

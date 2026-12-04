@@ -535,6 +535,9 @@ async fn analyze_reconstruction(
             Ok((decisions, resolved)) => return Ok((decisions, resolved, budget)),
             Err(error) => {
                 check_cancelled(request)?;
+                if crate::subchat::terminal_provider_delivery_failure(&error.message) {
+                    return Err(error);
+                }
                 context_rejected |= error.context_rejected;
                 tracing::warn!(
                     "reconstruction analysis with '{model}' failed: {}",
@@ -641,11 +644,15 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
         })?;
         check_cancelled(request)?;
         let analysis = ChatMessage::new("user".into(), prompt);
-        match crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
-            .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone()))
+        match crate::chat::stream_core::RECONSTRUCTION_DELIVERY_FENCE
+            .scope((), crate::chat::stream_core::FLATTENED_CONTEXT_PATHS
+                .scope(paths.clone(), run_subchat(gcx.clone(), vec![analysis], config.clone())))
             .await
         {
             Ok(result) => break result,
+            Err(error) if crate::subchat::terminal_provider_delivery_failure(&error) => {
+                return Err(error.into());
+            }
             Err(error) if rejections_left > 0 && is_context_rejection(&error) => {
                 context_rejected = true;
                 rejections_left -= 1;

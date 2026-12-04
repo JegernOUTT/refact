@@ -3,10 +3,32 @@ use std::collections::HashMap;
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
+/// A corrupt or incomplete envelope is not an explicit refusal of the request.
+#[derive(Clone, Debug)]
+pub enum BedrockStreamError {
+    Framing(&'static str),
+    Rejection(String),
+}
+
+impl BedrockStreamError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Framing(message) => message.into(),
+            Self::Rejection(message) => message,
+        }
+    }
+}
+
+impl From<&'static str> for BedrockStreamError {
+    fn from(message: &'static str) -> Self {
+        Self::Framing(message)
+    }
+}
+
 #[derive(Default)]
 pub struct BedrockEventStreamDecoder {
     buffer: Vec<u8>,
-    failure: Option<String>,
+    failure: Option<BedrockStreamError>,
 }
 
 impl BedrockEventStreamDecoder {
@@ -14,7 +36,12 @@ impl BedrockEventStreamDecoder {
         Self::default()
     }
 
-    pub fn push(&mut self, mut bytes: &[u8]) -> Result<Vec<String>, String> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        self.push_checked(bytes)
+            .map_err(BedrockStreamError::into_message)
+    }
+
+    pub fn push_checked(&mut self, mut bytes: &[u8]) -> Result<Vec<String>, BedrockStreamError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -33,7 +60,11 @@ impl BedrockEventStreamDecoder {
         }
     }
 
-    fn decode(&mut self, bytes: &mut &[u8], output: &mut Vec<String>) -> Result<(), String> {
+    fn decode(
+        &mut self,
+        bytes: &mut &[u8],
+        output: &mut Vec<String>,
+    ) -> Result<(), BedrockStreamError> {
         loop {
             if self.buffer.len() < 12 {
                 let take = (12 - self.buffer.len()).min(bytes.len());
@@ -63,7 +94,11 @@ impl BedrockEventStreamDecoder {
             let metadata = parse_headers(&self.buffer[12..12 + headers])?;
             let payload = &self.buffer[12 + headers..total - 4];
             match metadata.get(":message-type").map(String::as_str) {
-                Some("exception" | "error") => return Err(exception_message(&metadata, payload)),
+                Some("exception" | "error") => {
+                    return Err(BedrockStreamError::Rejection(exception_message(
+                        &metadata, payload,
+                    )))
+                }
                 Some("event")
                     if metadata.get(":event-type").map(String::as_str) == Some("chunk") =>
                 {
@@ -97,6 +132,11 @@ impl BedrockEventStreamDecoder {
     }
 
     pub fn check_failure(&self) -> Result<(), String> {
+        self.check_failure_kind()
+            .map_err(BedrockStreamError::into_message)
+    }
+
+    pub fn check_failure_kind(&self) -> Result<(), BedrockStreamError> {
         match &self.failure {
             Some(error) => Err(error.clone()),
             None => Ok(()),
@@ -104,7 +144,12 @@ impl BedrockEventStreamDecoder {
     }
 
     pub fn finish(&mut self) -> Result<(), String> {
-        self.check_failure()?;
+        self.finish_checked()
+            .map_err(BedrockStreamError::into_message)
+    }
+
+    pub fn finish_checked(&mut self) -> Result<(), BedrockStreamError> {
+        self.check_failure_kind()?;
         if !self.buffer.is_empty() {
             self.failure = Some("Truncated Bedrock event stream".into());
             return Err("Truncated Bedrock event stream".into());
@@ -137,7 +182,7 @@ fn exception_message(metadata: &HashMap<String, String>, _payload: &[u8]) -> Str
     format!("Bedrock stream exception: {kind}: {message}")
 }
 
-fn parse_headers(mut bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+fn parse_headers(mut bytes: &[u8]) -> Result<HashMap<String, String>, &'static str> {
     let mut headers = HashMap::new();
     while !bytes.is_empty() {
         let len = bytes[0] as usize;

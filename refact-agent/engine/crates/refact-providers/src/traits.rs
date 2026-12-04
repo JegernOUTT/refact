@@ -139,6 +139,20 @@ pub trait ProviderTrait: Send + Sync {
         None
     }
 
+    /// Whether this provider's own selection enables `model_id`, the id after the
+    /// instance prefix, for catalog, custom and discovered models alike. A model's
+    /// dispatch authority includes it, so removing whichever entry enabled the model
+    /// refuses requests prepared for it.
+    fn model_selected(&self, model_id: &str) -> bool {
+        default_model_selected(self, model_id)
+    }
+
+    /// Whether selection entries name a model only by its exact id, as this provider's
+    /// listings match them; otherwise an entry may also qualify the id with an alias.
+    fn exact_model_selection(&self) -> bool {
+        false
+    }
+
     async fn fetch_available_models(
         &self,
         http_client: &reqwest::Client,
@@ -193,6 +207,9 @@ pub trait ProviderTrait: Send + Sync {
     }
 }
 
+/// The catalog and custom models a provider's caps list. A catalog model is enabled by the
+/// rule of its dispatch authority, [`default_model_selected`], so no entry the authority
+/// does not see enables it; a custom model only by an entry with its exact id.
 pub fn available_models_from_caps_for_provider<P: ProviderTrait + ?Sized>(
     provider: &P,
     model_caps: &HashMap<String, ModelCapabilities>,
@@ -226,15 +243,7 @@ pub fn available_models_from_caps_for_provider<P: ProviderTrait + ?Sized>(
             None => true,
         };
         if matches {
-            let disabled = provider
-                .disabled_models()
-                .iter()
-                .any(|disabled| disabled == name || disabled.as_str() == model_id);
-            let enabled = if disabled {
-                false
-            } else {
-                enabled_set.contains(name.as_str()) || enabled_set.contains(model_id)
-            };
+            let enabled = default_model_selected(provider, model_id);
             let pricing = provider
                 .custom_model_pricing(model_id)
                 .or_else(|| provider.custom_model_pricing(name));
@@ -276,7 +285,28 @@ fn model_caps_key_has_provider_alias(key: &str, provider_aliases: &[String]) -> 
         .any(|provider_alias| key.starts_with(&format!("{provider_alias}/")))
 }
 
-fn model_caps_provider_aliases(provider_name: &str) -> Vec<String> {
+/// Whether a selection entry names `model_id`: exactly, or qualified by one of `aliases`.
+pub(crate) fn selection_entry_names(entry: &str, model_id: &str, aliases: &[String]) -> bool {
+    entry == model_id
+        || aliases.iter().any(|alias| {
+            entry.strip_prefix(alias.as_str()).and_then(|rest| rest.strip_prefix('/'))
+                == Some(model_id)
+        })
+}
+
+/// The selection the catalog and custom model listings apply: a model is enabled by an
+/// entry naming it, bare or qualified by a provider alias, unless an entry disables it.
+pub fn default_model_selected<P: ProviderTrait + ?Sized>(provider: &P, model_id: &str) -> bool {
+    let aliases = if provider.exact_model_selection() {
+        Vec::new()
+    } else {
+        model_caps_provider_aliases(provider.base_provider_name())
+    };
+    let names = |entry: &String| selection_entry_names(entry, model_id, &aliases);
+    !provider.disabled_models().iter().any(names) && provider.enabled_models().iter().any(names)
+}
+
+pub(crate) fn model_caps_provider_aliases(provider_name: &str) -> Vec<String> {
     let mut aliases = vec![provider_name.to_string(), provider_name.replace('_', "-")];
     for suffix in ["_responses", "-responses"] {
         if let Some(stripped) = provider_name.strip_suffix(suffix) {

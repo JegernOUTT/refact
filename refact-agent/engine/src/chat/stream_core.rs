@@ -265,6 +265,11 @@ type XaiQuotaSource<'a> = (&'a tokio::sync::RwLock<ProviderRegistry>, &'a str);
 tokio::task_local! {
     static HTTP_ATTEMPT_HOOK: tests::HttpAttemptHook;
     static CONNECT_EXECUTIONS: Arc<AtomicU64>;
+    /// Holds a send between a connect failure and its one resend.
+    static CONNECT_RETRY_GATE: (
+        tokio::sync::mpsc::UnboundedSender<()>,
+        tokio_util::sync::CancellationToken,
+    );
 }
 
 async fn send_llm_http_request(
@@ -278,12 +283,15 @@ async fn send_llm_http_request(
     quota_source: Option<XaiQuotaSource<'_>>,
     header_deadline: Option<Duration>,
 ) -> Result<LlmHttpAttemptResponse, String> {
-    let request = build_llm_http_request(client, http_parts, body, wire_format)
+    let mut request = build_llm_http_request(client, http_parts, body, wire_format)
         .map_err(|error| format!("LLM request failed: {error}"))?;
-    tokio::select! {
+    let rotated = tokio::select! {
         biased;
         _ = wait_for_abort_signal(abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned()),
         admitted = admit_model_send(progress, abort_flag.as_ref()) => admitted?,
+    };
+    if let Some(bearer) = &rotated {
+        set_bearer_authorization_header(request.headers_mut(), bearer)?;
     }
     let quota_origin = quota_source.and_then(|(registry, instance_id)| {
         // Passive sampling must not delay the send behind a config writer.
@@ -307,9 +315,18 @@ async fn send_llm_http_request(
             let _ = CONNECT_EXECUTIONS.try_with(|counter| counter.fetch_add(1, Ordering::SeqCst));
             let mut response = client.execute(request).await;
             if response.as_ref().is_err_and(reqwest::Error::is_connect) {
-                if let Some(retry) = retry {
+                if let Some(mut retry) = retry {
+                    #[cfg(test)]
+                    if let Ok((entered, release)) = CONNECT_RETRY_GATE.try_with(Clone::clone) {
+                        let _ = entered.send(());
+                        release.cancelled().await;
+                    }
                     invalidate_count_handoff();
-                    AUTH_RETRY.scope((), admit_model_send(None, abort_flag.as_ref())).await?;
+                    let rebound =
+                        admit_model_resend(abort_flag.as_ref(), rotated.as_deref()).await?;
+                    if let Some(bearer) = rebound {
+                        set_bearer_authorization_header(retry.headers_mut(), &bearer)?;
+                    }
                     #[cfg(test)]
                     let _ = CONNECT_EXECUTIONS.try_with(|counter| counter.fetch_add(1, Ordering::SeqCst));
                     response = client.execute(retry).await;
@@ -335,6 +352,10 @@ fn build_llm_http_request(
     headers.entry(reqwest::header::CONTENT_TYPE).or_insert(
         reqwest::header::HeaderValue::from_static("application/json"),
     );
+    // A bearer the adapter wrote is as secret as one the send binds later.
+    if let Some(authorization) = headers.get_mut(reqwest::header::AUTHORIZATION) {
+        authorization.set_sensitive(true);
+    }
     client
         .post(&http_parts.url)
         .headers(headers)
@@ -343,7 +364,7 @@ fn build_llm_http_request(
         .build()
 }
 
-pub(super) const DELIVERY_UNKNOWN: &str = "Provider delivery is unknown; generation interrupted";
+pub(crate) const DELIVERY_UNKNOWN: &str = "Provider delivery is unknown; generation interrupted";
 
 fn durable_prompt_handoff() -> bool {
     REQUEST_FENCE
@@ -357,11 +378,34 @@ fn lost_prompt_response(durable: bool, error: impl Into<String>) -> String {
     } else {
         error.into()
     }
+}
+
+tokio::task_local! {
+    /// Reconstruction may try smaller inputs or other models after a refusal, but not
+    /// after an accepted or possibly accepted prompt loses its reply.
+    pub(crate) static RECONSTRUCTION_DELIVERY_FENCE: ();
+}
+
+fn reconstruction_delivery_fenced() -> bool {
+    RECONSTRUCTION_DELIVERY_FENCE.try_with(|_| ()).is_ok()
+}
+
+/// A Codex failure after the prompt frame was written: a transport loss, or a frame that
+/// cannot be read. Once the provider answered the frame delivery is unknown for every
+/// send; before that it is unknown for scoped and durable sends, as
+/// [`after_prompt_handoff`] treats HTTP sends. Failures before the frame is written never
+/// come here and keep their retry handling, and so does a provider's explicit refusal.
+fn codex_frame_lost(response_started: bool, error: impl Into<String>) -> String {
+    if response_started {
+        DELIVERY_UNKNOWN.into()
+    } else {
+        after_prompt_handoff(error)
     }
+}
 
 fn after_prompt_handoff(error: impl Into<String>) -> String {
     lost_prompt_response(
-        capture_provider_scope().is_some() || durable_prompt_handoff(),
+        capture_provider_scope().is_some() || durable_prompt_handoff() || reconstruction_delivery_fenced(),
         error,
     )
 }
@@ -725,9 +769,7 @@ fn set_bearer_authorization_header(
     headers: &mut reqwest::header::HeaderMap,
     access_token: &str,
 ) -> Result<(), String> {
-    let auth_value = reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
-        .map_err(|e| format!("Bearer credential cannot be used: {e}"))?;
-    headers.insert(reqwest::header::AUTHORIZATION, auth_value);
+    headers.insert(reqwest::header::AUTHORIZATION, bearer_header(access_token)?);
     Ok(())
 }
 
@@ -1247,6 +1289,29 @@ fn handle_append_content_delta(
     }
 }
 
+#[derive(Debug)]
+enum StreamEventFailure {
+    Framing(String),
+    Event(String),
+}
+
+impl StreamEventFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Framing(message) | Self::Event(message) => message,
+        }
+    }
+
+    fn native_message(self, delivery_ambiguous: bool) -> String {
+        match self {
+            Self::Framing(message) => {
+                lost_prompt_response(delivery_ambiguous, safe_provider_error_diagnostic(&message))
+            }
+            Self::Event(message) => message,
+        }
+    }
+}
+
 fn process_stream_event_data<C: StreamCollector>(
     adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     auth_token: &str,
@@ -1255,11 +1320,32 @@ fn process_stream_event_data<C: StreamCollector>(
     collector: &mut C,
     malformed_is_fatal: bool,
 ) -> Result<bool, String> {
+    process_stream_event_data_classified(
+        adapter,
+        auth_token,
+        data,
+        accumulators,
+        collector,
+        malformed_is_fatal,
+    )
+    .map_err(StreamEventFailure::into_message)
+}
+
+fn process_stream_event_data_classified<C: StreamCollector>(
+    adapter: &dyn crate::llm::adapter::LlmWireAdapter,
+    auth_token: &str,
+    data: &str,
+    accumulators: &mut [ChoiceAccumulator],
+    collector: &mut C,
+    malformed_is_fatal: bool,
+) -> Result<bool, StreamEventFailure> {
     let deltas = match adapter.parse_stream_chunk(data) {
         Ok(d) => d,
         Err(StreamParseError::Skip) => return Ok(false),
         Err(StreamParseError::MalformedChunk(e)) if malformed_is_fatal => {
-            return Err(format!("Malformed stream chunk: {}", e));
+            return Err(StreamEventFailure::Framing(format!(
+                "Malformed stream chunk: {e}"
+            )));
         }
         Err(StreamParseError::MalformedChunk(e)) => {
             tracing::warn!("Malformed stream chunk: {}", e);
@@ -1268,14 +1354,17 @@ fn process_stream_event_data<C: StreamCollector>(
         Err(StreamParseError::FatalError(e)) => {
             if let Ok(event) = serde_json::from_str::<Value>(data) {
                 if stream_error_has_rate_limit_status(&event) {
-                    return Err(format!("LLM error (429 Too Many Requests): {e}"));
+                    return Err(StreamEventFailure::Event(format!(
+                        "LLM error (429 Too Many Requests): {e}"
+                    )));
                 }
             }
-            return Err(format!("LLM error: {e}"));
+            return Err(StreamEventFailure::Event(format!("LLM error: {e}")));
         }
     };
 
     apply_stream_event_deltas(deltas, auth_token, accumulators, collector)
+        .map_err(StreamEventFailure::Event)
 }
 
 fn apply_stream_event_deltas<C: StreamCollector>(
@@ -1512,8 +1601,14 @@ pub(crate) fn process_activity_fixture<C: StreamCollector>(data: &str, collector
 
 const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-fn ndjson_line_size_error(size: usize) -> String {
-    format!("Ollama NDJSON line exceeds {MAX_NDJSON_LINE_BYTES} bytes ({size} bytes)")
+fn invalid_ndjson_utf8(error: std::str::Utf8Error) -> StreamEventFailure {
+    StreamEventFailure::Framing(format!("Malformed stream chunk: utf8: {error}"))
+}
+
+fn ndjson_line_size_error(size: usize) -> StreamEventFailure {
+    StreamEventFailure::Framing(format!(
+        "Ollama NDJSON line exceeds {MAX_NDJSON_LINE_BYTES} bytes ({size} bytes)"
+    ))
 }
 
 fn process_ndjson_bytes<C: StreamCollector>(
@@ -1523,7 +1618,7 @@ fn process_ndjson_bytes<C: StreamCollector>(
     bytes: &[u8],
     accumulators: &mut [ChoiceAccumulator],
     collector: &mut C,
-) -> Result<bool, String> {
+) -> Result<bool, StreamEventFailure> {
     for segment in bytes.split_inclusive(|b| *b == b'\n') {
         let segment_line_len = segment
             .iter()
@@ -1551,7 +1646,7 @@ fn process_complete_ndjson_lines<C: StreamCollector>(
     pending: &mut Vec<u8>,
     accumulators: &mut [ChoiceAccumulator],
     collector: &mut C,
-) -> Result<bool, String> {
+) -> Result<bool, StreamEventFailure> {
     loop {
         let Some(pos) = pending.iter().position(|b| *b == b'\n') else {
             if pending.len() > MAX_NDJSON_LINE_BYTES {
@@ -1572,9 +1667,15 @@ fn process_complete_ndjson_lines<C: StreamCollector>(
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let data = std::str::from_utf8(&line)
-            .map_err(|e| format!("Malformed stream chunk: utf8: {}", e))?;
-        if process_stream_event_data(adapter, auth_token, data, accumulators, collector, true)? {
+        let data = std::str::from_utf8(&line).map_err(invalid_ndjson_utf8)?;
+        if process_stream_event_data_classified(
+            adapter,
+            auth_token,
+            data,
+            accumulators,
+            collector,
+            true,
+        )? {
             return Ok(true);
         }
     }
@@ -1586,8 +1687,7 @@ fn process_ndjson_eof<C: StreamCollector>(
     pending: &mut Vec<u8>,
     accumulators: &mut [ChoiceAccumulator],
     collector: &mut C,
-    durable: bool,
-) -> Result<bool, String> {
+) -> Result<bool, StreamEventFailure> {
     if pending.len() > MAX_NDJSON_LINE_BYTES {
         return Err(ndjson_line_size_error(pending.len()));
     }
@@ -1602,21 +1702,8 @@ fn process_ndjson_eof<C: StreamCollector>(
     if line.len() > MAX_NDJSON_LINE_BYTES {
         return Err(ndjson_line_size_error(line.len()));
     }
-    let data = std::str::from_utf8(&line).map_err(|error| {
-        if durable && error.error_len().is_none() {
-            DELIVERY_UNKNOWN.to_owned()
-        } else {
-            format!("Malformed stream chunk: utf8: {error}")
-        }
-    })?;
-    let trimmed = data.trim();
-    if durable
-        && !trimmed.is_empty()
-        && serde_json::from_str::<Value>(trimmed).is_err_and(|error| error.is_eof())
-    {
-        return Err(DELIVERY_UNKNOWN.into());
-    }
-    process_stream_event_data(adapter, auth_token, data, accumulators, collector, true)
+    let data = std::str::from_utf8(&line).map_err(invalid_ndjson_utf8)?;
+    process_stream_event_data_classified(adapter, auth_token, data, accumulators, collector, true)
 }
 
 fn finalize_accumulators<C: StreamCollector>(
@@ -1997,10 +2084,22 @@ async fn ensure_openai_codex_websocket_connected(
     abort_flag: Option<Arc<AtomicBool>>,
     abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
+    max_age: Duration,
     session: &mut CodexWebSocketConnection,
 ) -> Result<(), String> {
     if session.connection.is_some() {
-        return Ok(());
+        // A socket authenticated with a superseded bearer, or one too close to the
+        // provider's connection lifetime, never carries a new request.
+        let bearer = committed_request_bearer()?;
+        let superseded = bearer.is_some() && session.bearer != bearer;
+        let aged = session.opened_at.is_none_or(|opened| opened.elapsed() >= max_age);
+        if !superseded && !aged {
+            return Ok(());
+        }
+        detach_codex_connection(
+            session,
+            if superseded { "OAuth bearer rotated" } else { "connection lifetime" },
+        );
     }
 
     let connect_started_at = Instant::now();
@@ -2032,6 +2131,19 @@ async fn ensure_openai_codex_websocket_connected(
     if abort_requested(abort_flag.as_ref()) {
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
+    // Sampled after the last await before the handshake: the socket opens with the newest
+    // committed bearer, never an expired one.
+    let bearer = committed_request_bearer()?;
+    if let Some(bearer) = &bearer {
+        let mut value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+            "Bearer {bearer}"
+        ))
+        .map_err(|e| format!("Bearer credential cannot be used: {e}"))?;
+        value.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert(tokio_tungstenite::tungstenite::http::header::AUTHORIZATION, value);
+    }
     let connect = tokio::time::timeout(
         connect_timeout,
         connect_async_tls_with_config(
@@ -2060,6 +2172,8 @@ async fn ensure_openai_codex_websocket_connected(
         session.turn_state = Some(turn_state.to_string());
     }
     session.connection = Some(websocket);
+    session.bearer = bearer;
+    session.opened_at = Some(connect_started_at);
     tracing::info!(
         elapsed_ms = connect_started_at.elapsed().as_millis() as u64,
         has_turn_state = session.turn_state.is_some(),
@@ -2122,32 +2236,54 @@ async fn run_openai_codex_websocket_exchange(
     abort_flag: Option<Arc<AtomicBool>>,
     abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
+    max_age: Duration,
     session: &mut CodexWebSocketConnection,
     progress: Option<&StreamProgress>,
     collector: &mut CodexWebSocketCollector,
     auth_watch: Option<&CodexAuthWatch>,
 ) -> Result<Vec<ChoiceFinal>, String> {
-    ensure_openai_codex_websocket_connected(
-        websocket_endpoint,
-        http_parts,
-        abort_flag.clone(),
-        abort_token.clone(),
-        connect_timeout,
-        session,
-    )
-    .await?;
-
-    let request_body = prepare_openai_codex_websocket_body(&http_parts.body, session);
-    let incremental = request_body.get("previous_response_id").is_some();
-    let message = tokio_tungstenite::tungstenite::Message::Text(request_body.to_string().into());
+    let mut reopened = false;
+    let (message, incremental, previous_response_id) = loop {
+        ensure_openai_codex_websocket_connected(
+            websocket_endpoint,
+            http_parts,
+            abort_flag.clone(),
+            abort_token.clone(),
+            connect_timeout,
+            max_age,
+            session,
+        )
+        .await?;
+        let request_body = prepare_openai_codex_websocket_body(&http_parts.body, session);
+        let previous_response_id = request_body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let incremental = request_body.get("previous_response_id").is_some();
+        let message =
+            tokio_tungstenite::tungstenite::Message::Text(request_body.to_string().into());
+        if let Some(watch) = auth_watch {
+            watch.ensure_current()?;
+        }
+        match admit_model_send_bound(progress, abort_flag.as_ref(), session.bearer.as_deref(), None)
+            .await
+        {
+            // A rotation replaced the bearer this socket opened with while nothing was
+            // sent on it: reopen once with the newest bearer, never more.
+            Err(error) if error == BEARER_SUPERSEDED && !reopened => {
+                reopened = true;
+                detach_codex_connection(session, "OAuth bearer rotated");
+            }
+            admitted => {
+                admitted?;
+                break (message, incremental, previous_response_id);
+            }
+        }
+    };
     let websocket = session
         .connection
         .as_mut()
         .ok_or("OpenAI Codex WebSocket connection is unavailable")?;
-    if let Some(watch) = auth_watch {
-        watch.ensure_current()?;
-    }
-    admit_model_send(progress, abort_flag.as_ref()).await?;
     if let Some(progress) = progress {
         progress.mark_timing(super::request_timing::Stage::ProviderSend);
     }
@@ -2160,6 +2296,11 @@ async fn run_openai_codex_websocket_exchange(
     let mut accumulators: Vec<ChoiceAccumulator> = vec![ChoiceAccumulator::default()];
     let mut response_tracker = OpenAICodexWebSocketResponseTracker::default();
     let mut stream_done = false;
+    // Whether the provider answered this frame with a response event. From then on the
+    // prompt may have been taken, so every failure of this frame leaves delivery unknown
+    // and none is replayed. The worker runs one frame at a time on its socket and drops
+    // the socket on any frame between requests, so every event read here answers ours.
+    let mut response_started = false;
     let mut deadlines = StreamDeadlines::new(crate::runtime_settings::subscribe_stream_timeouts());
     let aborted = wait_for_abort_signal(abort_token);
     tokio::pin!(aborted);
@@ -2171,19 +2312,19 @@ async fn run_openai_codex_websocket_exchange(
         let message = tokio::select! {
             biased;
             _ = &mut aborted => return Err(ABORT_ERROR_MESSAGE.to_owned()),
-            total = deadlines.expired() => return Err(lost_prompt_response(
-                durable_prompt_handoff(),
+            total = deadlines.expired() => return Err(codex_frame_lost(
+                response_started,
                 if total { "OpenAI Codex WebSocket stream timeout" } else { "OpenAI Codex WebSocket stream stalled" },
             )),
             maybe_message = websocket.next() => {
                 match maybe_message {
                     Some(Ok(message)) => message,
                     Some(Err(e)) => {
-                        return Err(lost_prompt_response(durable_prompt_handoff(), format!("OpenAI Codex WebSocket stream error: {e}")));
+                        return Err(codex_frame_lost(response_started, format!("OpenAI Codex WebSocket stream error: {e}")));
                     }
                     None => {
                         if !stream_done {
-                            return Err(lost_prompt_response(durable_prompt_handoff(), "OpenAI Codex WebSocket ended before completion"));
+                            return Err(codex_frame_lost(response_started, "OpenAI Codex WebSocket ended before completion"));
                         }
                         break;
                     }
@@ -2195,7 +2336,10 @@ async fn run_openai_codex_websocket_exchange(
             tokio_tungstenite::tungstenite::Message::Text(text) => text.to_string(),
             tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
                 String::from_utf8(bytes.to_vec()).map_err(|e| {
-                    format!("OpenAI Codex WebSocket binary message was not UTF-8: {}", e)
+                    codex_frame_lost(
+                        response_started,
+                        format!("OpenAI Codex WebSocket binary message was not UTF-8: {}", e),
+                    )
                 })?
             }
             tokio_tungstenite::tungstenite::Message::Ping(_)
@@ -2204,8 +2348,8 @@ async fn run_openai_codex_websocket_exchange(
                 if stream_done {
                     break;
                 }
-                return Err(lost_prompt_response(
-                    durable_prompt_handoff(),
+                return Err(codex_frame_lost(
+                    response_started,
                     "OpenAI Codex WebSocket closed before completion",
                 ));
             }
@@ -2215,9 +2359,28 @@ async fn run_openai_codex_websocket_exchange(
         if let Some(progress) = progress {
             progress.mark_timing(super::request_timing::Stage::FirstWireByte);
         }
-        let event: Value = serde_json::from_str(&data)
-            .map_err(|error| format!("Malformed stream chunk: {error}"))?;
+        let event: Value = serde_json::from_str(&data).map_err(|error| {
+            codex_frame_lost(response_started, format!("Malformed stream chunk: {error}"))
+        })?;
         if let Some(error) = openai_codex_websocket_error_message(&event) {
+            if response_started {
+                // The provider took the frame: no error, not even a missing previous
+                // response, proves the prompt was not processed.
+                tracing::warn!(%error, "OpenAI Codex WebSocket request failed after the provider accepted it");
+                return Err(DELIVERY_UNKNOWN.into());
+            }
+            if codex_websocket_error_is_foreign(&event, previous_response_id.as_deref()) {
+                tracing::warn!(%error, "OpenAI Codex WebSocket error names another request");
+                return Err(DELIVERY_UNKNOWN.into());
+            }
+            if codex_websocket_connection_limit(&event) {
+                // The frame was written and nothing ties the error to it, so delivery is
+                // unknown whatever status the error carries: never replay. Retire the
+                // socket so the next turn opens a new one.
+                detach_codex_connection(session, "connection lifetime reached");
+                tracing::warn!(%error, "OpenAI Codex WebSocket connection limit reached after the prompt was sent");
+                return Err(DELIVERY_UNKNOWN.into());
+            }
             if incremental && !collector.delta_enqueued && codex_websocket_missing_response(&event)
             {
                 session.last_request_body = None;
@@ -2226,8 +2389,13 @@ async fn run_openai_codex_websocket_exchange(
                     "OpenAI Codex WebSocket incremental request rejected: {error}"
                 ));
             }
+            // The provider's refusal of this frame: classified as it reads.
             return Err(error);
         }
+        response_started |= event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("response."));
         response_tracker.observe_event(&event);
         match crate::llm::adapters::openai_responses::OpenAiResponsesAdapter::parse_stream_event(
             &event,
@@ -2240,9 +2408,14 @@ async fn run_openai_codex_websocket_exchange(
                 }
             }
             Err(StreamParseError::Skip) => {}
-            Err(StreamParseError::FatalError(error)) => return Err(format!("LLM error: {error}")),
+            Err(StreamParseError::FatalError(error)) => {
+                return Err(codex_frame_lost(response_started, format!("LLM error: {error}")))
+            }
             Err(StreamParseError::MalformedChunk(error)) => {
-                return Err(format!("Malformed stream chunk: {error}"))
+                return Err(codex_frame_lost(
+                    response_started,
+                    format!("Malformed stream chunk: {error}"),
+                ))
             }
         }
         collector.flush().await?;
@@ -2279,10 +2452,22 @@ async fn close_openai_codex_websocket_connection(
 
 const CODEX_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CODEX_WS_EVENT_CAPACITY: usize = 32;
+/// The provider ends a Responses WebSocket connection 60 minutes after it opens. A
+/// request never starts on a connection older than this, leaving room for its response.
+const CODEX_WS_MAX_AGE: Duration = Duration::from_secs(45 * 60);
+/// The provider refused a request because its connection reached the lifetime limit.
+fn codex_websocket_connection_limit(event: &Value) -> bool {
+    [event.get("code"), event.pointer("/error/code")]
+        .into_iter()
+        .flatten()
+        .any(|code| code.as_str() == Some("websocket_connection_limit_reached"))
+}
 
 tokio::task_local! {
     #[cfg(test)]
     static CODEX_WS_IDLE_OVERRIDE: Duration;
+    #[cfg(test)]
+    static CODEX_WS_MAX_AGE_OVERRIDE: Duration;
     #[cfg(test)]
     static CODEX_WS_CLOSE_BARRIER: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
@@ -2341,9 +2526,12 @@ struct CodexWebSocketJob {
     abort_flag: Option<Arc<AtomicBool>>,
     abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
+    /// The oldest connection a request may start on.
+    max_age: Duration,
     recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
     progress: Option<StreamProgress>,
     provider_scope: Option<super::handlers::instant_settings::ProviderScope>,
+    reconstruction_delivery_fenced: bool,
     collector: CodexWebSocketCollector,
     fence: Option<RequestFence>,
     count_handoff: Option<CountHandoff>,
@@ -2451,10 +2639,16 @@ impl Drop for CodexWebSocketWorker {
 }
 
 async fn close_codex_worker_connection(session: &mut CodexWebSocketConnection, reason: &str) {
-    let websocket = session.connection.take();
-    *session = CodexWebSocketConnection::default();
-    if let Some(websocket) = websocket {
+    if let Some(websocket) = session.reset() {
         close_openai_codex_websocket_connection(websocket, reason).await;
+    }
+}
+
+/// Replaces the connection without waiting for its close: a send never waits on the
+/// socket it is leaving. The worker waits for tracked closes before it exits.
+fn detach_codex_connection(session: &mut CodexWebSocketConnection, reason: &'static str) {
+    if let Some(websocket) = session.reset() {
+        session.closing.spawn(close_openai_codex_websocket_connection(websocket, reason));
     }
 }
 
@@ -2506,9 +2700,11 @@ async fn codex_websocket_worker_loop(
             abort_flag,
             abort_token,
             connect_timeout,
+            max_age,
             recovery_budget,
             progress,
             provider_scope,
+            reconstruction_delivery_fenced,
             mut collector,
             mut result,
             fence,
@@ -2526,6 +2722,7 @@ async fn codex_websocket_worker_loop(
                         abort_flag.clone(),
                         abort_token.clone(),
                         connect_timeout,
+                        max_age,
                         &mut session,
                         progress.as_ref(),
                         &mut collector,
@@ -2572,6 +2769,13 @@ async fn codex_websocket_worker_loop(
                     }),
                 ),
             );
+            let exchange = async {
+                if reconstruction_delivery_fenced {
+                    RECONSTRUCTION_DELIVERY_FENCE.scope((), exchange).await
+                } else {
+                    exchange.await
+                }
+            };
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(ABORT_ERROR_MESSAGE.to_owned()),
@@ -2593,6 +2797,8 @@ async fn codex_websocket_worker_loop(
     }
     jobs.close();
     close_codex_worker_connection(&mut session, "worker shutdown").await;
+    session.closing.close();
+    session.closing.wait().await;
 }
 
 fn copy_http_parts(parts: &HttpParts) -> HttpParts {
@@ -2673,7 +2879,7 @@ async fn refresh_oauth_after_rejection(
     tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => Err(ABORT_ERROR_MESSAGE.to_owned()),
-        receipt = crate::providers::oauth_refresh::refresh_oauth_model_for_retry(&app.gcx, &params.model_rec, status) => receipt,
+        receipt = crate::providers::oauth_refresh::refresh_pinned_oauth_model_for_retry(&app.gcx, &params.model_rec, status) => receipt,
     }
 }
 
@@ -2681,29 +2887,37 @@ async fn run_codex_websocket_job<C: StreamCollector>(
     app: &AppState,
     params: &StreamRunParams,
     websocket_endpoint: &str,
-    http_parts: HttpParts,
+    mut http_parts: HttpParts,
     connect_timeout: Duration,
     progress: Option<&StreamProgress>,
     collector: &mut C,
     partial_output_emitted: &mut bool,
 ) -> Result<Vec<ChoiceFinal>, String> {
-    let fence = match REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
+    let mut fence = match REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
         Some(fence) if fence.matches_goal_run(params) => fence,
         Some(_) => return Err(GOAL_RUN_SEND_REFUSED.into()),
         None if params.goal_run.is_some() => return Err(GOAL_RUN_SEND_REFUSED.into()),
         None => {
-            let provider_instance = params.model_rec.id.split('/').next().unwrap_or_default();
+            let model_id = params.model_rec.id.as_str();
+            let provider_instance = model_id.split('/').next().unwrap_or_default();
             let authority = app.gcx.provider_dispatch_authority.clone();
-            let provider_revision = authority.snapshot().instance(provider_instance).revision;
+            let (provider_revision, pin) = {
+                let snapshot = authority.snapshot();
+                let pin = published_provider()
+                    .filter(|provider| provider.is_model(model_id))
+                    .unwrap_or_else(|| PublishedProvider::current(&snapshot, &params.model_rec));
+                (snapshot.instance(provider_instance).caps_revision, pin)
+            };
             RequestFence {
                 app: app.clone(),
                 authority,
                 provider_instance: provider_instance.to_owned(),
                 provider_revision,
-                published_provider: published_provider(),
+                published_provider: Some(pin),
                 oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(
                     &params.model_rec,
                 ),
+                oauth: None,
                 filename: None,
                 isolated_secondary: false,
                 history_session: None,
@@ -2716,14 +2930,32 @@ async fn run_codex_websocket_job<C: StreamCollector>(
             }
         }
     };
+    let auth_scope = openai_codex_instance_id(&params.model_rec).and_then(|id| {
+        crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec)
+            .map(|epoch| (id.to_owned(), epoch))
+    });
+    // Key the socket to the newest committed credential of the same account.
+    let rotated = {
+        let snapshot = fence.authority.snapshot();
+        if let Some((provider_id, epoch)) = &auth_scope {
+            if snapshot.instance(provider_id).auth_epoch != Some(*epoch) {
+                return Err("Codex OAuth credentials changed before dispatch".into());
+            }
+        }
+        fence.verify_snapshot(&snapshot)?;
+        fence.rotated_bearer(&snapshot, None, None)?
+    };
+    if let Some(bearer) = rotated {
+        set_bearer_authorization_header(&mut http_parts.headers, &bearer)?;
+        if let Some(binding) = &mut fence.oauth {
+            binding.bearer = bearer;
+        }
+    }
     let key = CodexWorkerKey {
         endpoint: websocket_endpoint.to_owned(),
         model: params.model_rec.id.clone(),
         headers: http_parts.headers.clone(),
-        auth_scope: openai_codex_instance_id(&params.model_rec).and_then(|id| {
-            crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec)
-                .map(|epoch| (id.to_owned(), epoch))
-        }),
+        auth_scope,
         incarnation: None,
     };
     let owner = if let Some(pin) = &fence.goal_run {
@@ -2755,9 +2987,17 @@ async fn run_codex_websocket_job<C: StreamCollector>(
         abort_flag: params.abort_flag.clone(),
         abort_token: params.abort_token.clone(),
         connect_timeout,
+        max_age: {
+            #[cfg(test)]
+            let max_age = CODEX_WS_MAX_AGE_OVERRIDE.try_with(|value| *value).unwrap_or(CODEX_WS_MAX_AGE);
+            #[cfg(not(test))]
+            let max_age = CODEX_WS_MAX_AGE;
+            max_age
+        },
         recovery_budget: params.recovery_budget.clone(),
         progress: progress.cloned(),
         provider_scope: capture_provider_scope(),
+        reconstruction_delivery_fenced: reconstruction_delivery_fenced(),
         collector: CodexWebSocketCollector {
             events: Some(events),
             activity: Some(activity.clone()),
@@ -2893,6 +3133,27 @@ fn openai_codex_websocket_error_message(event: &Value) -> Option<String> {
     })
 }
 
+/// Whether a Codex WebSocket error event names another request. Before any response event
+/// the frame has no response id, and its frames carry no request or event id, so any such
+/// id belongs to another request; a previous response id must be the one the frame
+/// continued from. A server's own event id is not checked.
+fn codex_websocket_error_is_foreign(event: &Value, previous_response_id: Option<&str>) -> bool {
+    [Some(event), event.get("error")]
+        .into_iter()
+        .flatten()
+        .any(|location| {
+            ["response_id", "request_id", "client_request_id", "client_event_id"]
+                .into_iter()
+                .any(|name| location.get(name).is_some_and(|id| !id.is_null()))
+                || location.pointer("/response/id").is_some_and(|id| !id.is_null())
+                || location.get("previous_response_id").is_some_and(|id| {
+                    !id.is_null()
+                        && id.as_str().is_none_or(|id| id.is_empty() || Some(id) != previous_response_id)
+                })
+        })
+        || event.pointer("/error/event_id").is_some_and(|id| !id.is_null())
+}
+
 fn codex_websocket_missing_response(event: &Value) -> bool {
     !stream_error_has_rate_limit_status(event)
         && event
@@ -2926,7 +3187,7 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
     request_sent_at: Option<Instant>,
     chat_id: Option<&str>,
     bedrock: bool,
-    durable: bool,
+    delivery_fenced: bool,
 ) -> Result<Vec<ChoiceFinal>, String> {
     consume_llm_ndjson_frames(
         response_stream_with_timing(response),
@@ -2938,7 +3199,7 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
         request_sent_at,
         chat_id,
         bedrock,
-        durable,
+        delivery_fenced,
         crate::runtime_settings::subscribe_stream_timeouts(),
     )
     .await
@@ -2954,7 +3215,7 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
     request_sent_at: Option<Instant>,
     chat_id: Option<&str>,
     bedrock: bool,
-    durable: bool,
+    delivery_fenced: bool,
     timeouts: tokio::sync::watch::Receiver<(Duration, Duration)>,
 ) -> Result<Vec<ChoiceFinal>, String> {
     if abort_requested(abort_flag.as_ref()) {
@@ -2970,41 +3231,57 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
     let aborted = wait_for_abort_signal(abort_token);
     tokio::pin!(aborted);
 
+    let bedrock_error = |error: refact_claude_cloud::BedrockStreamError, ambiguous| match error {
+        refact_claude_cloud::BedrockStreamError::Framing(message) => {
+            lost_prompt_response(ambiguous, message)
+        }
+        refact_claude_cloud::BedrockStreamError::Rejection(message) => message,
+    };
+    let mut partial_output_emitted = false;
+    let mut tracked = PartialOutputCollector {
+        collector,
+        partial_output_emitted: &mut partial_output_emitted,
+        made_progress: false,
+    };
+
     loop {
         if stream_done {
             break;
         }
+        // After visible output the partial flag blocks replay; retain the transport cause.
+        let delivery_ambiguous = delivery_fenced && !*tracked.partial_output_emitted;
         let bytes = tokio::select! {
             biased;
             _ = &mut aborted => return Err(ABORT_ERROR_MESSAGE.to_owned()),
             total = deadlines.expired() => return Err(lost_prompt_response(
-                durable, if total { "LLM stream timeout" } else { "LLM stream stalled" },
+                delivery_ambiguous, if total { "LLM stream timeout" } else { "LLM stream stalled" },
             )),
             maybe_bytes = stream.next() => {
                 match maybe_bytes {
                     Some(Ok(bytes)) => bytes,
                     Some(Err(e)) => {
-                        return Err(lost_prompt_response(durable, format!("Stream error: {e}")));
+                        return Err(lost_prompt_response(
+                            delivery_ambiguous,
+                            safe_provider_error_diagnostic(&format!("Stream error: {}", e.without_url())),
+                        ));
                     }
                     None => {
                         if bedrock {
-                            if durable && decoder.has_unfinished_frame() {
-                                return Err(DELIVERY_UNKNOWN.into());
-                            }
-                            decoder.finish()?;
-                            return Err(lost_prompt_response(durable, "LLM stream ended unexpectedly without completion signal"));
-                        }
-                        if process_ndjson_eof(
+                            decoder.finish_checked().map_err(|e| bedrock_error(e, delivery_ambiguous))?;
+                        } else if process_ndjson_eof(
                             adapter,
                             auth_token,
                             &mut pending,
                             &mut accumulators,
-                            collector,
-                            durable,
-                        )? {
+                            &mut tracked,
+                        ).map_err(|e| e.native_message(delivery_fenced && !*tracked.partial_output_emitted))? {
                             break;
                         }
-                        return Err(lost_prompt_response(durable, "LLM stream ended unexpectedly without completion signal"));
+                        // A final NDJSON record without a newline can emit the first delta here.
+                        return Err(lost_prompt_response(
+                            delivery_fenced && !*tracked.partial_output_emitted,
+                            "LLM stream ended unexpectedly without completion signal",
+                        ));
                     }
                 }
             }
@@ -3022,28 +3299,29 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
                 }
             })
         };
-        let mut partial = false;
-        let mut tracked = PartialOutputCollector {
-            collector,
-            partial_output_emitted: &mut partial,
-            made_progress: false,
-        };
         stream_done = if bedrock {
             let mut done = false;
-            let events = decoder.push(&bytes)?;
+            let events = decoder
+                .push_checked(&bytes)
+                .map_err(|e| bedrock_error(e, delivery_ambiguous))?;
             has_complete_event = !events.is_empty();
             for data in events {
-                done |= process_stream_event_data(
+                done |= process_stream_event_data_classified(
                     adapter,
                     auth_token,
                     &data,
                     &mut accumulators,
                     &mut tracked,
                     true,
-                )?;
+                )
+                .map_err(|e| {
+                    e.native_message(delivery_fenced && !*tracked.partial_output_emitted)
+                })?;
             }
-            if durable {
-                decoder.check_failure()?;
+            if delivery_fenced {
+                decoder.check_failure_kind().map_err(|e| {
+                    bedrock_error(e, delivery_fenced && !*tracked.partial_output_emitted)
+                })?;
             }
             done
         } else {
@@ -3054,9 +3332,10 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
                 &bytes,
                 &mut accumulators,
                 &mut tracked,
-            )?
+            )
+            .map_err(|e| e.native_message(delivery_fenced && !*tracked.partial_output_emitted))?
         };
-        if tracked.made_progress {
+        if std::mem::take(&mut tracked.made_progress) {
             deadlines.progress();
         }
         if !provider_ttft_recorded && has_complete_event {
@@ -3080,7 +3359,9 @@ async fn consume_llm_ndjson_frames<C: StreamCollector>(
     }
 
     if bedrock {
-        decoder.finish()?;
+        decoder
+            .finish_checked()
+            .map_err(|e| bedrock_error(e, delivery_fenced && !*tracked.partial_output_emitted))?;
     }
     Ok(finalize_accumulators(accumulators, collector))
 }
@@ -3147,35 +3428,184 @@ pub enum LlmStreamOutcome {
     PausedForCacheGuard,
 }
 
+const PROVIDER_CHANGED: &str =
+    "Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.";
+const MODEL_GONE: &str =
+    "The selected model is no longer available from its provider. Choose another model to retry.";
+/// A connection authenticated with a bearer that a same-account rotation replaced.
+const BEARER_SUPERSEDED: &str =
+    "Provider OAuth credentials rotated before dispatch on an authenticated connection. Retry the reply.";
+
+/// What a pin compares with the committed provider state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PinnedAuthority {
+    /// The model's own dispatch authority.
+    Model(refact_providers::ModelAuthority),
+    /// The instance caps revision of a record whose authority is not known yet.
+    Revision(Option<u64>),
+    /// The publication the request was prepared from does not provide the model.
+    Missing,
+}
+
+/// The selected model's dispatch authority: its provider-wide settings, with the account
+/// they belong to but without rotating OAuth secrets, its own selection and configuration
+/// entries, and whether its provider's own selection enables it. Edits elsewhere on the
+/// provider, including other models' selection, leave it unchanged; disabling or
+/// reconfiguring this model, removing its provider, or any transport, credential or
+/// account change changes it.
 #[derive(Clone)]
 pub(super) struct PublishedProvider {
+    /// The chat model id.
+    model_id: String,
     instance: String,
-    revision: Option<u64>,
+    /// The id the provider lists and selects the model by.
+    model: String,
+    authority: PinnedAuthority,
+    /// The auth epoch of the account a confirmed draft was resolved under. A model's
+    /// authority leaves the account's rotating secrets out, so an account switch with the
+    /// same identity fields keeps it; this refuses that switch. Unpinned without a draft.
+    account: Option<u64>,
+    refusal: &'static str,
 }
 
 impl PublishedProvider {
-    pub(super) fn new(model: &str, revisions: &HashMap<String, u64>) -> Self {
-        let instance = model.split('/').next().unwrap_or_default().to_owned();
-        let revision = revisions.get(&instance).copied();
+    /// `provider_model` is the id the provider lists and selects the model by, see
+    /// [`crate::caps::provider_model_id`].
+    fn new(model_id: &str, provider_model: &str, authority: PinnedAuthority) -> Self {
+        let instance = model_id.split_once('/').map_or(model_id, |(instance, _)| instance);
         Self {
-            instance,
-            revision,
+            model_id: model_id.to_owned(),
+            instance: instance.to_owned(),
+            model: provider_model.to_owned(),
+            authority,
+            account: None,
+            refusal: PROVIDER_CHANGED,
         }
     }
 
-    pub(super) fn is_instance(&self, instance: &str) -> bool {
-        self.instance == instance
+    /// Pins the account a confirmed draft was resolved under.
+    pub(super) fn with_account(mut self, auth_epoch: Option<u64>) -> Self {
+        self.account = auth_epoch;
+        self
     }
 
-    pub(super) fn from_model(model: &BaseModelRecord) -> Option<Self> {
-        Some(Self {
-            instance: model.id.split_once('/')?.0.to_owned(),
-            revision: Some(model.provider_caps_revision?),
+    /// The account this pin holds a confirmed draft to, if any.
+    pub(super) fn account(&self) -> Option<u64> {
+        self.account
+    }
+
+    /// Whether the registry is open and its provider still on the pinned account; any
+    /// account passes for a pin without one.
+    pub(super) fn account_current(&self, authority: &ProviderDispatchAuthority) -> bool {
+        let snapshot = authority.snapshot();
+        !authority.is_closed() && self.account_matches(snapshot.instance(&self.instance).auth_epoch)
+    }
+
+    fn account_matches(&self, auth_epoch: Option<u64>) -> bool {
+        self.account.is_none_or(|account| auth_epoch == Some(account))
+    }
+
+    /// Pins a model to the authority its published caps were projected from. A model the
+    /// publication does not provide is refused; one whose provider has no dispatch
+    /// authority keeps the instance caps revision it was published with.
+    pub(super) fn published(
+        model_id: &str,
+        published: &crate::global_context::PublishedChatCaps,
+    ) -> Self {
+        let record = published.caps.chat_models.get(model_id);
+        let provider_model = record.map_or_else(
+            || model_id.split_once('/').map_or("", |(_, model)| model),
+            |record| crate::caps::provider_model_id(&record.base),
+        );
+        let authority = match published.model_authority(model_id) {
+            Some(authority) => PinnedAuthority::Model(authority),
+            None if record.is_some() => {
+                let instance = model_id.split_once('/').map_or(model_id, |(instance, _)| instance);
+                PinnedAuthority::Revision(published.provider_revisions.get(instance).copied())
+            }
+            None => PinnedAuthority::Missing,
+        };
+        Self::new(model_id, provider_model, authority)
+    }
+
+    /// Pins a record prepared without an inherited pin. A record carries the authority it
+    /// was published with, so a selection edit refuses it even without a caps revision
+    /// change, while a later listing that omits the model withdraws nothing. A record
+    /// without one adopts what the current publication of its caps revision gives its
+    /// model, or else keeps its revision until [`Self::establish`].
+    pub(super) fn for_record(
+        record: &BaseModelRecord,
+        published: Option<&crate::global_context::PublishedChatCaps>,
+    ) -> Option<Self> {
+        let (instance, _) = record.id.split_once('/')?;
+        let provider_model = crate::caps::provider_model_id(record);
+        if let Some(digest) = record.provider_model_authority {
+            let authority = refact_providers::ModelAuthority::from_digest(digest);
+            return Some(Self::new(&record.id, provider_model, PinnedAuthority::Model(authority)));
+        }
+        let revision = record.provider_caps_revision?;
+        // Two listed ids can project to one chat id, so the publication's record has to be
+        // this very model before its pin is adopted.
+        Some(match published.filter(|published| {
+            published.provider_revisions.get(instance) == Some(&revision)
+                && published.caps.chat_models.get(&record.id).is_some_and(|listed| {
+                    crate::caps::provider_model_id(&listed.base) == provider_model
+                })
+        }) {
+            Some(published) => Self::published(&record.id, published),
+            None => Self::new(&record.id, provider_model, PinnedAuthority::Revision(Some(revision))),
         })
     }
 
+    /// A pin for advisory checks of a model record: the authority it carries, or its
+    /// caps revision.
+    pub(super) fn from_model(model: &BaseModelRecord) -> Option<Self> {
+        let authority = match model.provider_model_authority {
+            Some(digest) => {
+                PinnedAuthority::Model(refact_providers::ModelAuthority::from_digest(digest))
+            }
+            None => PinnedAuthority::Revision(Some(model.provider_caps_revision?)),
+        };
+        Some(Self::new(&model.id, crate::caps::provider_model_id(model), authority))
+    }
+
+    /// The committed authority of a request prepared without a published pin. A provider
+    /// without dispatch authority keeps its instance caps revision.
+    fn current(snapshot: &ProviderDispatchSnapshot, model: &BaseModelRecord) -> Self {
+        let instance = model.id.split_once('/').map_or(model.id.as_str(), |(instance, _)| instance);
+        let provider_model = crate::caps::provider_model_id(model);
+        let authority = match snapshot.model_authority(instance, provider_model) {
+            Some(authority) => PinnedAuthority::Model(authority),
+            None => PinnedAuthority::Revision(snapshot.instance(instance).caps_revision),
+        };
+        Self {
+            refusal: super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED,
+            ..Self::new(&model.id, provider_model, authority)
+        }
+    }
+
+    /// The model's own dispatch authority, when the pin has one.
+    pub(super) fn model_authority(&self) -> Option<refact_providers::ModelAuthority> {
+        match self.authority {
+            PinnedAuthority::Model(authority) => Some(authority),
+            PinnedAuthority::Revision(_) | PinnedAuthority::Missing => None,
+        }
+    }
+
+    pub(super) fn is_model(&self, model_id: &str) -> bool {
+        self.model_id == model_id
+    }
+
     pub(super) fn verify(&self, registry: &ProviderRegistry) -> Result<(), String> {
-        self.verify_revision(registry.instance_caps_revision(&self.instance))
+        self.verify_current(
+            registry.instance_caps_revision(&self.instance),
+            registry.auth_epoch(&self.instance),
+            || registry.model_authority(&self.instance, &self.model),
+        )
+    }
+
+    pub(super) fn matches(&self, snapshot: &ProviderDispatchSnapshot) -> bool {
+        self.verify_snapshot(snapshot).is_ok()
     }
 
     pub(super) fn verify_published(&self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
@@ -3183,15 +3613,138 @@ impl PublishedProvider {
         if authority.is_closed() {
             return Err("Provider registry closed".into());
         }
-        self.verify_revision(snapshot.instance(&self.instance).caps_revision)
+        self.verify_snapshot(&snapshot)
     }
 
-    fn verify_revision(&self, current: Option<u64>) -> Result<(), String> {
-        if current != self.revision {
-            return Err("Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.".into());
+    /// Verifies a lagging record. A revision cannot see selection edits, and a provider's
+    /// selection never admits a model on its own, so a record its provider can authorize
+    /// is refused here and re-resolved from the committed provider instead
+    /// ([`committed_chat_model`]); only a provider without dispatch authority keeps the
+    /// revision pin.
+    pub(super) fn establish(&mut self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
+        let snapshot = authority.snapshot();
+        if authority.is_closed() {
+            return Err("Provider registry closed".into());
+        }
+        self.verify_snapshot(&snapshot)?;
+        if matches!(self.authority, PinnedAuthority::Revision(_))
+            && snapshot.model_authority(&self.instance, &self.model).is_some()
+        {
+            return Err(MODEL_GONE.into());
         }
         Ok(())
     }
+
+    fn verify_snapshot(&self, snapshot: &ProviderDispatchSnapshot) -> Result<(), String> {
+        let current = snapshot.instance(&self.instance);
+        self.verify_current(current.caps_revision, current.auth_epoch, || {
+            snapshot.model_authority(&self.instance, &self.model)
+        })
+    }
+
+    fn verify_current(
+        &self,
+        revision: Option<u64>,
+        auth_epoch: Option<u64>,
+        authority: impl FnOnce() -> Option<refact_providers::ModelAuthority>,
+    ) -> Result<(), String> {
+        let unchanged = match self.authority {
+            PinnedAuthority::Model(pinned) => authority() == Some(pinned),
+            PinnedAuthority::Revision(pinned) => revision == pinned,
+            PinnedAuthority::Missing => return Err(MODEL_GONE.into()),
+        };
+        if !unchanged || !self.account_matches(auth_epoch) {
+            return Err(self.refusal.into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether a published model can still dispatch: its own authority is unchanged, or the
+/// committed provider still provides it. Never waits and never reads configuration.
+pub(crate) fn committed_model_available(
+    gcx: &crate::global_context::GlobalContext,
+    published: &crate::global_context::PublishedChatCaps,
+    model: &BaseModelRecord,
+) -> bool {
+    !gcx.provider_dispatch_authority.is_closed()
+        && (PublishedProvider::published(&model.id, published)
+            .verify_published(&gcx.provider_dispatch_authority)
+            .is_ok()
+            || committed_chat_model(gcx, model, published).is_ok())
+}
+
+/// Re-resolves a model whose published record lags a provider edit, from the committed
+/// provider alone and without reading configuration: its own listing, or discovery
+/// metadata whose account and model authority are unchanged. The provider's selection
+/// may refuse the model but never admits one these do not provide. The record is built
+/// and stamped under one committed provider state; nothing published is restamped.
+pub(super) fn committed_chat_model(
+    gcx: &crate::global_context::GlobalContext,
+    model: &BaseModelRecord,
+    published: &crate::global_context::PublishedChatCaps,
+) -> Result<(Arc<crate::caps::ChatModelRecord>, PublishedProvider), String> {
+    let gone = || MODEL_GONE.to_owned();
+    let model_id = model.id.as_str();
+    let (instance, _) = model_id.split_once('/').ok_or_else(gone)?;
+    let provider_model = crate::caps::provider_model_id(model);
+    let authority = &gcx.provider_dispatch_authority;
+    let (provider, pin, revision, epoch) = {
+        let snapshot = authority.snapshot();
+        if authority.is_closed() {
+            return Err(gone());
+        }
+        let provider = snapshot.provider(instance).ok_or_else(gone)?;
+        let pin = PublishedProvider {
+            refusal: PROVIDER_CHANGED,
+            ..PublishedProvider::current(&snapshot, model)
+        };
+        let current = snapshot.instance(instance);
+        let epoch = current
+            .auth_epoch
+            .filter(|_| crate::global_context::is_oauth_base(provider.base_provider_name()));
+        (provider, pin, current.caps_revision, epoch)
+    };
+    if !provider.model_selected(provider_model) {
+        return Err(gone());
+    }
+    // A discovery-only model is rebuilt from its discovered metadata under the committed
+    // provider while its own authority, and the account discovery ran under, are unchanged.
+    let discovered = published
+        .caps
+        .discovered_models
+        .get(instance)
+        .filter(|discovered| discovered.auth_epoch == epoch)
+        .filter(|discovered| {
+            pin.model_authority().is_some_and(|authority| {
+                discovered.model_authorities.get(provider_model) == Some(&authority.digest())
+            })
+        })
+        .and_then(|discovered| {
+            discovered
+                .models
+                .iter()
+                .find(|candidate| candidate.enabled && candidate.id == provider_model)
+        });
+    let mut record = crate::caps::project_committed_model(
+        provider.as_ref(),
+        epoch,
+        &published.caps.model_caps,
+        model_id,
+        provider_model,
+        discovered,
+    )
+    .ok_or_else(gone)?;
+    // Another listed id can project to the same chat id. Only this model's own listing is
+    // projected, so a selected sibling never displaces it; the check stays as a defense.
+    if crate::caps::provider_model_id(&record.base) != provider_model {
+        return Err(gone());
+    }
+    let stamped = Arc::make_mut(&mut record);
+    stamped.base.provider_caps_revision = revision;
+    stamped.base.provider_model_authority =
+        pin.model_authority().map(|authority| authority.digest());
+    Ok((record, pin))
 }
 
 tokio::task_local! {
@@ -3209,6 +3762,9 @@ pub(super) async fn with_published_provider<F: std::future::Future>(
     PUBLISHED_PROVIDER.scope(provider, future).await
 }
 
+/// The selected model's pin decides provider authority; `provider_revision` is the
+/// structural revision recorded with sent-history confirmations. Same-identity OAuth
+/// rotations and other models' selection changes do not refuse a prepared request.
 #[derive(Clone)]
 struct RequestFence {
     app: AppState,
@@ -3217,6 +3773,7 @@ struct RequestFence {
     provider_revision: Option<u64>,
     published_provider: Option<PublishedProvider>,
     oauth_epoch: Option<u64>,
+    oauth: Option<OAuthBinding>,
     filename: Option<Arc<FilenameDispatch>>,
     isolated_secondary: bool,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
@@ -3241,6 +3798,19 @@ pub(crate) struct RunnerHistory {
 struct FilenameDispatch {
     paths: Vec<std::path::PathBuf>,
     model: String,
+}
+
+/// The OAuth bearer a prepared request carries and the model it was resolved for.
+#[derive(Clone)]
+struct OAuthBinding {
+    model: Arc<BaseModelRecord>,
+    bearer: String,
+}
+
+impl OAuthBinding {
+    fn from_receipt(receipt: &crate::providers::oauth_refresh::RefreshReceipt) -> Self {
+        Self { model: Arc::new(receipt.model.clone()), bearer: receipt.bearer().to_owned() }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -3273,7 +3843,7 @@ impl CountHandoff {
 tokio::task_local! {
     static REQUEST_FENCE: Option<RequestFence>;
     static AUTH_RETRY: ();
-    static OAUTH_PROVIDER_REVISION: Option<u64>;
+    static OAUTH_DISPATCH: Option<(u64, OAuthBinding)>;
     static COUNT_HANDOFF: Option<CountHandoff>;
 }
 
@@ -3300,27 +3870,48 @@ impl RequestFence {
         if self.authority.is_closed() {
             return Err("Provider registry closed".into());
         }
-        if let Some(provider) = &self.published_provider {
-            provider.verify_revision(snapshot.instance(&provider.instance).caps_revision)?;
-        }
         let current = snapshot.instance(&self.provider_instance);
-        self.verify_revisions(current.revision, current.auth_epoch)
+        match &self.published_provider {
+            Some(provider) => provider.verify_snapshot(snapshot)?,
+            None => self.verify_revision(current.caps_revision)?,
+        }
+        self.verify_auth_epoch(current.auth_epoch)
     }
 
     fn verify_locked(&self, providers: &ProviderRegistry) -> Result<(), String> {
-        if let Some(provider) = &self.published_provider {
-            provider.verify(providers)?;
+        match &self.published_provider {
+            Some(provider) => provider.verify(providers)?,
+            None => {
+                self.verify_revision(providers.instance_caps_revision(&self.provider_instance))?
+            }
         }
-        self.verify_revisions(
-            providers.instance_revisions().get(&self.provider_instance).copied(),
-            providers.auth_epoch(&self.provider_instance),
-        )
+        self.verify_auth_epoch(providers.auth_epoch(&self.provider_instance))
     }
 
-    fn verify_revisions(&self, revision: Option<u64>, auth_epoch: Option<u64>) -> Result<(), String> {
+    /// Whether an approved sent-history confirmation still binds this request: the selected
+    /// model's own authority, or the provider revision without a pin, and the OAuth account
+    /// are those it was approved under. Edits elsewhere on the provider keep it.
+    fn binds_confirmation(&self, confirmation: &super::cache_guard::SentHistoryConfirmation) -> bool {
+        self.dispatch_stamp() == confirmation.dispatch && self.oauth_epoch == confirmation.oauth_epoch
+    }
+
+    /// What a sent-history approval for this request is bound to.
+    fn dispatch_stamp(&self) -> super::cache_guard::DispatchStamp {
+        use super::cache_guard::DispatchStamp;
+        match self.published_provider.as_ref().and_then(PublishedProvider::model_authority) {
+            Some(authority) => DispatchStamp::Model(authority),
+            None => DispatchStamp::Revision(self.provider_revision),
+        }
+    }
+
+    fn verify_revision(&self, revision: Option<u64>) -> Result<(), String> {
         if revision != self.provider_revision {
             return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
         }
+        Ok(())
+    }
+
+    fn verify_auth_epoch(&self, auth_epoch: Option<u64>) -> Result<(), String> {
         if self
             .oauth_epoch
             .is_some_and(|epoch| auth_epoch != Some(epoch))
@@ -3329,6 +3920,76 @@ impl RequestFence {
         }
         Ok(())
     }
+
+    fn rebind_oauth(&mut self, receipt: &crate::providers::oauth_refresh::RefreshReceipt) {
+        self.provider_revision = Some(receipt.structural_revision());
+        self.oauth_epoch = Some(receipt.auth_epoch);
+        self.oauth = Some(OAuthBinding::from_receipt(receipt));
+    }
+
+    /// The newest committed OAuth bearer, never an expired one.
+    fn committed_bearer(&self, snapshot: &ProviderDispatchSnapshot) -> Result<Option<String>, String> {
+        let Some(binding) = &self.oauth else {
+            return Ok(None);
+        };
+        let changed = || "Provider OAuth credentials changed before dispatch".to_owned();
+        let (bearer, expires_at) =
+            crate::providers::oauth_refresh::committed_oauth_bearer(snapshot, &binding.model)?
+                .ok_or_else(changed)?;
+        if bearer.is_empty() || expires_at <= chrono::Utc::now().timestamp_millis() {
+            return Err(format!(
+                "OAuth credentials for provider '{}' changed or are unavailable",
+                self.provider_instance
+            ));
+        }
+        bearer_header(&bearer)?;
+        Ok(Some(bearer))
+    }
+
+    /// The newest committed bearer when a same-identity rotation replaced the one the
+    /// request carries. A request sent on `fixed` credentials cannot take a replacement,
+    /// so a rotation refuses it instead.
+    fn rotated_bearer(
+        &self,
+        snapshot: &ProviderDispatchSnapshot,
+        fixed: Option<&str>,
+        sent: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(bearer) = self.committed_bearer(snapshot)? else {
+            return Ok(None);
+        };
+        // Compared with the bearer the request carries now, which an earlier admission may
+        // have rebound, not with the one it was prepared with.
+        let sent = fixed.or(sent).or(self.oauth.as_ref().map(|binding| binding.bearer.as_str()));
+        if sent == Some(bearer.as_str()) {
+            return Ok(None);
+        }
+        if fixed.is_some() {
+            return Err(BEARER_SUPERSEDED.into());
+        }
+        Ok(Some(bearer))
+    }
+}
+
+/// The newest committed bearer the current request must carry, verified with its pin.
+fn committed_request_bearer() -> Result<Option<String>, String> {
+    REQUEST_FENCE
+        .try_with(|fence| match fence {
+            Some(fence) => {
+                let snapshot = fence.authority.snapshot();
+                fence.verify_snapshot(&snapshot)?;
+                fence.committed_bearer(&snapshot)
+            }
+            None => Ok(None),
+        })
+        .unwrap_or(Ok(None))
+}
+
+fn bearer_header(token: &str) -> Result<reqwest::header::HeaderValue, String> {
+    let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|e| format!("Bearer credential cannot be used: {e}"))?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn verify_request_fence() -> Result<(), String> {
@@ -3398,8 +4059,7 @@ impl ConfirmedHistoryDispatch {
                                 == Some(&confirmation.previous)
                         && history.candidate() == &confirmation.candidate
                         && fence.approval_request_digest == Some(confirmation.request_digest)
-                        && fence.provider_revision == confirmation.provider_revision
-                        && fence.oauth_epoch == confirmation.oauth_epoch
+                        && fence.binds_confirmation(confirmation)
                 })
             })
     }
@@ -3483,8 +4143,7 @@ async fn preflight_sent_history(
                 && confirmation.previous == previous
                 && &confirmation.candidate == history.candidate()
                 && confirmation.request_digest == request_digest
-                && confirmation.provider_revision == fence.provider_revision
-                && confirmation.oauth_epoch == fence.oauth_epoch
+                && fence.binds_confirmation(confirmation)
         }) {
             fence.confirmed_history = Some(ConfirmedHistoryDispatch {
                 id: confirmation.id.clone(), draft_id, cancellation: cancellation.clone(),
@@ -3492,7 +4151,7 @@ async fn preflight_sent_history(
             });
             return Ok(false);
         }
-        pause_for_sent_history(&mut live, previous, history.candidate().clone(), request_digest, fence.provider_revision, fence.oauth_epoch);
+        pause_for_sent_history(&mut live, previous, history.candidate().clone(), request_digest, fence.dispatch_stamp(), fence.oauth_epoch);
         return Ok(true);
     }
 }
@@ -3502,10 +4161,33 @@ pub(super) const GOAL_RUN_SEND_REFUSED: &str =
 const GOAL_RUN_PRIVACY_REFUSED: &str =
     "Reply not sent: privacy clearance for the durable goal could not be verified.";
 
+/// Admits the final unsent write. Returns the newest committed OAuth bearer when a
+/// same-identity rotation replaced the prepared one; the caller must send with it.
 async fn admit_model_send(
     progress: Option<&StreamProgress>,
     abort_flag: Option<&Arc<AtomicBool>>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    admit_model_send_bound(progress, abort_flag, None, None).await
+}
+
+/// Admits the resend of a request that never connected. `sent_bearer` is the bearer an
+/// earlier admission bound on it, if any; the newest committed one is returned when it
+/// differs from the bearer the request carries.
+async fn admit_model_resend(
+    abort_flag: Option<&Arc<AtomicBool>>,
+    sent_bearer: Option<&str>,
+) -> Result<Option<String>, String> {
+    AUTH_RETRY.scope((), admit_model_send_bound(None, abort_flag, None, sent_bearer)).await
+}
+
+/// `fixed_bearer`: the credential an already authenticated transport carries.
+/// `sent_bearer`: the bearer a request carries after an earlier admission rebound it.
+async fn admit_model_send_bound(
+    progress: Option<&StreamProgress>,
+    abort_flag: Option<&Arc<AtomicBool>>,
+    fixed_bearer: Option<&str>,
+    sent_bearer: Option<&str>,
+) -> Result<Option<String>, String> {
     advance_stream_progress(progress, TurnProgressStage::Provider).await;
     let retry = AUTH_RETRY.try_with(|_| ()).is_ok();
     let scope = capture_provider_scope();
@@ -3609,8 +4291,10 @@ async fn admit_model_send(
         // Keep the published tuple stable through the local admission commit,
         // but never wait on the lock protecting provider objects.
         let authority = fence.as_ref().map(|fence| fence.authority.snapshot());
+        let mut rotated = None;
         if let (Some(fence), Some(authority)) = (&fence, &authority) {
             fence.verify_snapshot(authority)?;
+            rotated = fence.rotated_bearer(authority, fixed_bearer, sent_bearer)?;
         }
         if let Some((fence, history)) = fence.as_ref().and_then(|fence| {
             fence.sent_history.as_ref().map(|history| (fence, history))
@@ -3673,7 +4357,7 @@ async fn admit_model_send(
             }
             scope.commit_admission_locked(session);
         }
-        return Ok(());
+        return Ok(rotated);
     }
 }
 
@@ -3834,11 +4518,14 @@ async fn prepare_owned_llm_stream_request(
         .unwrap_or_default()
         .to_owned();
     let authority = app.gcx.provider_dispatch_authority.clone();
-    let provider_revision = OAUTH_PROVIDER_REVISION
-        .try_with(|revision| *revision)
-        .ok()
-        .flatten()
-        .or_else(|| authority.snapshot().instance(&provider_instance).revision);
+    let oauth_dispatch = OAUTH_DISPATCH.try_with(Clone::clone).ok().flatten();
+    let provider_revision = oauth_dispatch
+        .as_ref()
+        .map(|(revision, _)| *revision)
+        .or_else(|| authority.snapshot().instance(&provider_instance).caps_revision);
+    let pin = published_provider()
+        .filter(|provider| provider.is_model(&params.model_rec.id))
+        .unwrap_or_else(|| PublishedProvider::current(&authority.snapshot(), &params.model_rec));
 
     let wire_format = params.model_rec.wire_format;
     let adapter = get_adapter(wire_format);
@@ -3963,12 +4650,11 @@ async fn prepare_owned_llm_stream_request(
     let mut fence = RequestFence {
         app: app.clone(),
         authority,
-        published_provider: published_provider()
-            .filter(|provider| provider.instance == provider_instance)
-            .or_else(|| PublishedProvider::from_model(&params.model_rec)),
+        published_provider: Some(pin),
         provider_instance,
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
+        oauth: oauth_dispatch.map(|(_, binding)| binding),
         filename: Some(Arc::new(filename)),
         isolated_secondary: audit_secondary_request && runner_history.is_none(),
         history_session,
@@ -4220,8 +4906,7 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
                     receipt.ensure_current(&app.gcx).await?;
                     let mut retry_fence = prepared.fence.clone();
                     if let Some(fence) = &mut retry_fence {
-                        fence.provider_revision = Some(receipt.instance_revision);
-                        fence.oauth_epoch = Some(receipt.auth_epoch);
+                        fence.rebind_oauth(&receipt);
                     }
                     let mut retry_parts = copy_http_parts(http_parts);
                     set_oauth_retry_headers(&mut retry_parts.headers, &receipt.model)?;
@@ -4323,26 +5008,29 @@ async fn send_claude_cloud_request_with_progress(
         .await?;
         reserve_model_send(params.recovery_budget.as_ref())?;
         #[cfg(test)]
-        let captured = (
-            request.url.clone(),
-            request.headers.clone(),
-            request.body_bytes.clone(),
-        );
+        let captured = (request.url.clone(), request.body_bytes.clone());
         let aws = matches!(
             request.framing,
             refact_claude_cloud::ResponseFraming::AwsEventStream
         );
-        let request = prepared
+        let mut request = prepared
             .client
             .post(request.url)
             .headers(request.headers)
             .body(request.body_bytes)
             .build()
             .map_err(|error| format!("LLM request failed: {error}"))?;
-        admit_model_send(progress, params.abort_flag.as_ref()).await?;
+        // Console OAuth sends the bearer unchanged in `Authorization`; bind the newest.
+        let bound = admit_model_send(progress, params.abort_flag.as_ref()).await?;
+        if let Some(bearer) = &bound {
+            set_bearer_authorization_header(request.headers_mut(), bearer)?;
+        }
         if let Some(progress) = progress {
             progress.mark_timing(super::request_timing::Stage::ProviderSend);
         }
+        // The hook observes the headers as sent, after the bearer is bound.
+        #[cfg(test)]
+        let captured = (captured.0, request.headers().clone(), captured.1);
         #[cfg(test)]
         if let Ok(response) = claude_cloud_tests::REQUEST_HOOK.try_with(|hook| {
             let mut hook = hook.borrow_mut();
@@ -4358,11 +5046,13 @@ async fn send_claude_cloud_request_with_progress(
             let retry = request.try_clone();
             let mut result = prepared.client.execute(request).await;
             if result.as_ref().is_err_and(reqwest::Error::is_connect) {
-                if let Some(retry) = retry {
+                if let Some(mut retry) = retry {
                     invalidate_count_handoff();
-                    AUTH_RETRY
-                        .scope((), admit_model_send(None, params.abort_flag.as_ref()))
-                        .await?;
+                    let rebound =
+                        admit_model_resend(params.abort_flag.as_ref(), bound.as_deref()).await?;
+                    if let Some(bearer) = rebound {
+                        set_bearer_authorization_header(retry.headers_mut(), &bearer)?;
+                    }
                     result = prepared.client.execute(retry).await;
                 }
             }
@@ -4394,6 +5084,8 @@ async fn send_http_stream_request(
 struct HttpStreamResponse {
     response: reqwest::Response,
     request_sent_at: Option<Instant>,
+    /// Losing this accepted response is not evidence that its prompt can be sent again.
+    delivery_fenced: bool,
 }
 
 fn claude_transport_config(
@@ -4568,8 +5260,7 @@ async fn send_http_stream_request_with_progress(
             if let Some(receipt) = refresh_oauth_after_rejection(app, params, status).await? {
                 let mut retry_fence = prepared.fence.clone();
                 if let Some(fence) = &mut retry_fence {
-                    fence.provider_revision = Some(receipt.instance_revision);
-                    fence.oauth_epoch = Some(receipt.auth_epoch);
+                    fence.rebind_oauth(&receipt);
                 }
                 let retry = async {
                     receipt.ensure_current(&app.gcx).await?;
@@ -4674,6 +5365,7 @@ async fn send_http_stream_request_with_progress(
     Ok(HttpStreamResponse {
         response,
         request_sent_at: provider_ttft_started_at,
+        delivery_fenced: scoped_send || params.goal_run.is_some() || reconstruction_delivery_fenced(),
     })
 }
 
@@ -4685,7 +5377,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
     collector: &mut C,
     partial_output_emitted: &mut bool,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    let durable = params.goal_run.is_some();
+    let delivery_fenced = response.delivery_fenced;
     let provider_ttft_started_at = response.request_sent_at;
     let response = response.response;
     let wire_format = params.model_rec.wire_format;
@@ -4707,7 +5399,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
             provider_ttft_started_at,
             params.chat_id.as_deref(),
             bedrock,
-            durable,
+            delivery_fenced,
         )
         .await
         .map_err(|e| LlmStreamError::new(e, *tracking_collector.partial_output_emitted))
@@ -4726,6 +5418,9 @@ async fn consume_llm_stream_response<C: StreamCollector>(
         if stream_done {
             break;
         }
+        // Once output was emitted the partial flag already blocks retries. Keep the
+        // sanitized cause rather than replacing it with the unknown-delivery diagnostic.
+        let delivery_ambiguous = delivery_fenced && !*tracking_collector.partial_output_emitted;
         let event = tokio::select! {
             biased;
             _ = &mut aborted => {
@@ -4736,7 +5431,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
             }
             total = deadlines.expired() => {
                 return Err(LlmStreamError::new(
-                    lost_prompt_response(durable, if total { "LLM stream timeout" } else { "LLM stream stalled" }),
+                    lost_prompt_response(delivery_ambiguous, if total { "LLM stream timeout" } else { "LLM stream stalled" }),
                     *tracking_collector.partial_output_emitted,
                 ));
             }
@@ -4745,7 +5440,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
                     Some(Ok(ev)) => ev,
                     Some(Err(e)) => {
                         return Err(LlmStreamError::new(
-                            lost_prompt_response(durable, format!("Stream error: {e}")),
+                            lost_prompt_response(delivery_ambiguous, crate::chat::diagnostics::safe_provider_error_diagnostic(&format!("Stream error: {e}"))),
                             *tracking_collector.partial_output_emitted,
                         ));
                     }
@@ -4753,7 +5448,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
                         if !stream_done && !adapter_settings.eof_is_done {
                             if !should_finish_on_anthropic_stop_reason_eof(wire_format, &accumulators) {
                                 return Err(LlmStreamError::new(
-                                    lost_prompt_response(durable, "LLM stream ended unexpectedly without completion signal"),
+                                    lost_prompt_response(delivery_ambiguous, "LLM stream ended unexpectedly without completion signal"),
                                     *tracking_collector.partial_output_emitted,
                                 ));
                             }
@@ -4911,39 +5606,58 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         LlmRequest::new(String::new(), Vec::new()),
     );
     advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
-    if let Some(provider) = published_provider()
-        .filter(|provider| {
-            params.model_rec.id.split('/').next() == Some(provider.instance.as_str())
-        })
-        .or_else(|| PublishedProvider::from_model(&params.model_rec))
-    {
-        provider.verify_published(&app.gcx.provider_dispatch_authority)?;
+    let authority = &app.gcx.provider_dispatch_authority;
+    let mut pin = published_provider().filter(|provider| provider.is_model(&params.model_rec.id));
+    if let Some(provider) = &pin {
+        // The turn was prepared under this pin: a changed authority refuses, never rebinds.
+        provider.verify_published(authority)?;
+    } else {
+        let published = app.gcx.published_chat_caps.load_full();
+        if let Some(mut provider) =
+            PublishedProvider::for_record(&params.model_rec, published.as_deref())
+        {
+            if provider.establish(authority).is_err() {
+                let published = published.ok_or_else(|| PROVIDER_CHANGED.to_owned())?;
+                let (committed, current) =
+                    committed_chat_model(&app.gcx, &params.model_rec, &published)?;
+                params.model_rec = committed.base.clone();
+                provider = current;
+            }
+            pin = Some(provider);
+        }
     }
+    let model_pinned = pin.is_some();
     let receipt = tokio::select! {
         biased;
         _ = wait_for_abort_signal(params.abort_token.clone()) => {
             return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
-        result = crate::providers::oauth_refresh::prepare_oauth_dispatch_receipt(&app.gcx, &params.model_rec) => result?,
+        result = async {
+            if model_pinned {
+                crate::providers::oauth_refresh::prepare_pinned_oauth_dispatch_receipt(&app.gcx, &params.model_rec).await
+            } else {
+                crate::providers::oauth_refresh::prepare_oauth_dispatch_receipt(&app.gcx, &params.model_rec).await
+            }
+        } => result?,
     };
-    let pinned_revision = receipt.as_ref().map(|receipt| receipt.instance_revision);
+    let pinned = receipt
+        .as_ref()
+        .map(|receipt| (receipt.structural_revision(), OAuthBinding::from_receipt(receipt)));
     if let Some(receipt) = receipt {
         receipt.ensure_current(&app.gcx).await?;
         params.model_rec = receipt.model;
     }
-    let Some(mut prepared) = OAUTH_PROVIDER_REVISION
-        .scope(
-            pinned_revision,
-            prepare_owned_llm_stream_request(
-                &app,
-                &params,
-                request,
-                audit_secondary_request,
-                prepare_started_at,
-                history_session,
-                runner_history,
-            ),
-        )
+    let prepare = prepare_owned_llm_stream_request(
+        &app,
+        &params,
+        request,
+        audit_secondary_request,
+        prepare_started_at,
+        history_session,
+        runner_history,
+    );
+    let Some(mut prepared) = PUBLISHED_PROVIDER
+        .scope(pin, OAUTH_DISPATCH.scope(pinned, prepare))
         .await?
     else {
         return Ok(LlmStreamOutcome::PausedForCacheGuard);
@@ -6405,6 +7119,1631 @@ mod tests {
         assert!(entry.try_recv().is_err());
     }
 
+    type HeldSend = (
+        tokio::task::JoinHandle<Result<LlmStreamOutcome, LlmStreamError>>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio_util::sync::CancellationToken,
+        tokio::sync::mpsc::UnboundedReceiver<HeldHttpAttempt>,
+    );
+
+    /// Starts a send that stops inside wire preparation until `release` is cancelled.
+    fn held_send(app: &AppState, model: &BaseModelRecord, pin: Option<PublishedProvider>) -> HeldSend {
+        let (entered, entry) = tokio::sync::mpsc::unbounded_channel();
+        let release = tokio_util::sync::CancellationToken::new();
+        let (hook, attempts) = tokio::sync::mpsc::unbounded_channel();
+        let app = app.clone();
+        let params = controlled_params(model, None, None);
+        let gate = (entered, release.clone());
+        let send = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(
+            gate,
+            with_published_provider(pin, async move {
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            }),
+        )));
+        (send, entry, release, attempts)
+    }
+
+    /// Waits for a held send that must be refused before it reaches the provider.
+    async fn assert_refused(
+        send: tokio::task::JoinHandle<Result<LlmStreamOutcome, LlmStreamError>>,
+        attempts: &mut tokio::sync::mpsc::UnboundedReceiver<HeldHttpAttempt>,
+    ) -> LlmStreamError {
+        tokio::select! {
+            biased;
+            outcome = send => outcome.unwrap().err().expect("the send must be refused"),
+            Some((_, respond)) = attempts.recv() => {
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+                panic!("a refused send reached the provider");
+            }
+        }
+    }
+
+    fn custom_provider_yaml(enabled: &str, models: &[(&str, u32)]) -> String {
+        let models = models
+            .iter()
+            .map(|(model, n_ctx)| format!("  {model}: {{n_ctx: {n_ctx}}}\n"))
+            .collect::<String>();
+        format!(
+            "enabled: true\nchat_endpoint: https://provider.invalid/v1/chat/completions\n\
+             api_key: fixture-key\nenabled_models: [{enabled}]\ncustom_models:\n{models}"
+        )
+    }
+
+    async fn custom_provider_app(yaml: &str) -> AppState {
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let providers = app.gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("custom.yaml"), yaml).unwrap();
+        crate::providers::http::ensure_provider_for_model_management(app.gcx.clone(), "custom")
+            .await
+            .unwrap();
+        crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        app
+    }
+
+    #[tokio::test]
+    async fn a_deselected_model_stays_refused_after_later_provider_edits() {
+        for single_disk_edit in [false, true] {
+            let models = [("model", 8192), ("other", 8192)];
+            let app = custom_provider_app(&custom_provider_yaml("model, other", &models)).await;
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            let model = published.caps.chat_models["custom/model"].base.clone();
+            let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
+            let _release_on_failure = release.clone().drop_guard();
+            entry.recv().await.expect("the send must reach wire preparation");
+            if single_disk_edit {
+                // One edit deselects the model and reconfigures another one.
+                let mut edited = crate::providers::create_provider("custom").unwrap();
+                let yaml = custom_provider_yaml("other", &[("model", 8192), ("other", 4096)]);
+                edited.provider_settings_apply(serde_yaml::from_str(&yaml).unwrap()).unwrap();
+                app.gcx.providers.write().await.add(edited);
+            } else {
+                crate::providers::http::set_provider_model_enabled(
+                    app.gcx.clone(), "custom", "model", false,
+                )
+                .await
+                .unwrap();
+                let mut registry = app.gcx.providers.write().await;
+                let mut edit = registry.get_mut("custom").unwrap();
+                edit.add_custom_model("unrelated".into(), Default::default());
+            }
+            release.cancel();
+            assert_refused(send, &mut attempts).await;
+            assert!(attempts.recv().await.is_none(), "a deselected model reached the provider");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_record_is_refused_once_its_model_leaves_the_publication() {
+        use crate::http::routers::v1::client_state::refresh::tests::republish_local_caps;
+        let models = [("model", 8192), ("other", 8192)];
+        let app = custom_provider_app(&custom_provider_yaml("model, other", &models)).await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        // A subchat prepared its request from this publication.
+        let model = published.caps.chat_models["custom/model"].base.clone();
+        crate::providers::http::set_provider_model_enabled(
+            app.gcx.clone(), "custom", "model", false,
+        )
+        .await
+        .unwrap();
+        assert!(republish_local_caps(&app.gcx).await);
+        let republished = app.gcx.published_chat_caps.load_full().unwrap();
+        assert!(!republished.caps.chat_models.contains_key("custom/model"));
+        assert_eq!(
+            republished.provider_revisions.get("custom"),
+            published.provider_revisions.get("custom"),
+            "a selection edit keeps the instance caps revision",
+        );
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let params = controlled_params(&model, None, None);
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        assert_eq!(assert_refused(send, &mut attempts).await.message, MODEL_GONE);
+        assert!(attempts.recv().await.is_none(), "a deselected model reached the provider");
+    }
+
+    #[tokio::test]
+    async fn removing_a_provider_specific_alias_refuses_its_prepared_send_and_new_selection() {
+        use crate::providers::traits::ProviderTrait;
+        let catalog = refact_core::models_dev::models_dev_snapshot_catalog().as_ref().unwrap();
+        let (key, listed) =
+            refact_providers::models_dev_provider::resolve_models_dev_provider(catalog, "moonshotai")
+                .expect("models.dev lists Moonshot");
+        let (model_key, kimi) = listed.models.iter().next().expect("Moonshot lists a model");
+        let families: Vec<(Box<dyn ProviderTrait>, String, String)> = vec![
+            (
+                Box::new(crate::providers::xai_oauth::XAIOAuthProvider::default()),
+                "grok-4".into(),
+                "xai/grok-4".into(),
+            ),
+            (
+                Box::new(crate::providers::google_gemini::GoogleGeminiProvider::default()),
+                "gemini-2.5-pro".into(),
+                "google/gemini-2.5-pro".into(),
+            ),
+            (
+                Box::new(crate::providers::claude_code::ClaudeCodeProvider::default()),
+                "claude-opus-4-5-20251101".into(),
+                "claude-opus-4-5".into(),
+            ),
+            (
+                Box::new(crate::providers::kimi::KimiProvider::default()),
+                kimi.id.trim().to_owned(),
+                format!("{key}/{model_key}"),
+            ),
+        ];
+        for (mut provider, model, alias) in families {
+            let instance = provider.name().to_owned();
+            let model_id = format!("{instance}/{model}");
+            let app = app_with_privacy_policy(privacy_policy(&instance)).await;
+            provider.set_model_enabled(&alias, true);
+            app.gcx.providers.write().await.add(provider);
+            let mut record = model_record(&instance);
+            record.id = model_id.clone();
+            record.name = model.clone();
+            record.provider_caps_revision =
+                app.gcx.providers.read().await.instance_caps_revision(&instance);
+            let mut caps = crate::caps::CodeAssistantCaps::default();
+            let published_record = crate::caps::ChatModelRecord { base: record.clone(), ..Default::default() };
+            caps.chat_models.insert(model_id.clone(), Arc::new(published_record));
+            crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), 0).await;
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            let pin = PublishedProvider::published(&model_id, &published);
+            pin.verify_published(&app.gcx.provider_dispatch_authority).unwrap();
+
+            let (send, mut entry, release, mut attempts) = held_send(&app, &record, Some(pin.clone()));
+            let _release_on_failure = release.clone().drop_guard();
+            entry.recv().await.expect("the send must reach wire preparation");
+            app.gcx.providers.write().await
+                .get_mut_for_model_selection(&instance).unwrap()
+                .set_model_enabled(&alias, false);
+            release.cancel();
+            let refused = assert_refused(send, &mut attempts).await;
+            assert_eq!(refused.message, PROVIDER_CHANGED, "{alias}");
+            assert!(attempts.recv().await.is_none(), "{alias}: the model reached the provider");
+            // A new chat pins the selected model the same way, so it cannot select it.
+            let snapshot = app.gcx.provider_dispatch_authority.snapshot();
+            assert!(!PublishedProvider::published(&model_id, &published).matches(&snapshot), "{alias}");
+            drop(snapshot);
+            assert!(!committed_model_available(&app.gcx, &published, &record), "{alias}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_switch_never_sends_the_previous_accounts_discovered_model() {
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::providers::google_antigravity::GoogleAntigravityProvider;
+        use crate::providers::openai_codex::OpenAICodexProvider;
+        for codex in [true, false] {
+            let instance = if codex { "openai_codex" } else { "google_antigravity" };
+            let account = |name: &str| -> Box<dyn crate::providers::traits::ProviderTrait> {
+                if codex {
+                    let mut provider = OpenAICodexProvider::default();
+                    // Settings other than the login stay as saved.
+                    provider.session_id = "codex-session".into();
+                    provider.enabled_models.push("discovered".into());
+                    provider.oauth_tokens.access_token = format!("access-{name}");
+                    provider.oauth_tokens.refresh_token = format!("refresh-{name}");
+                    provider.oauth_tokens.expires_at = i64::MAX;
+                    provider.oauth_tokens.chatgpt_account_id = format!("account-{name}");
+                    Box::new(provider)
+                } else {
+                    let mut provider = GoogleAntigravityProvider::default();
+                    provider.enabled = true;
+                    provider.enabled_models.push("discovered".into());
+                    provider.oauth_tokens.access_token = format!("access-{name}");
+                    provider.oauth_tokens.refresh_token = format!("refresh-{name}");
+                    provider.oauth_tokens.expires_at = i64::MAX;
+                    provider.oauth_tokens.project_id = format!("project-{name}");
+                    Box::new(provider)
+                }
+            };
+            let app = app_with_privacy_policy(privacy_policy(instance)).await;
+            app.gcx.providers.write().await.add(account("a"));
+            // Account A's discovery lists a model the provider's local listing does not.
+            let model = refresh::discovered_model("discovered");
+            let discovered = refresh::discovered_caps(&app.gcx, instance, vec![model]).await;
+            refresh::remember_test_discovery(&app.gcx, discovered).await;
+            assert!(refresh::republish_local_caps(&app.gcx).await);
+            let model_id = format!("{instance}/discovered");
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            assert!(published.caps.chat_models.contains_key(&model_id), "{instance}: reused");
+            let account_a_record = published.caps.chat_models[&model_id].base.clone();
+
+            // The login switches to account B; local caps republish; a new turn starts.
+            app.gcx.providers.write().await.add(account("b"));
+            assert!(refresh::republish_local_caps(&app.gcx).await);
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            let Some(record) = published.caps.chat_models.get(&model_id) else {
+                assert!(!committed_model_available(&app.gcx, &published, &account_a_record), "{instance}");
+                continue;
+            };
+            let model = record.base.clone();
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                })
+            });
+            if let Some((request, respond)) = attempts.recv().await {
+                let body = request.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
+                let sent = format!("{:?} {}", request.headers(), String::from_utf8_lossy(body));
+                assert!(
+                    !sent.contains("account-a") && !sent.contains("project-a"),
+                    "{instance}: account A's selector went out with account B's bearer: {sent}",
+                );
+                assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer access-b");
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+            }
+            let _ = send.await;
+        }
+    }
+
+    /// A request fence as dispatch builds it for `model_id` under the committed state.
+    pub(super) fn committed_fence(app: &AppState, model_id: &str, pin: Option<PublishedProvider>) -> RequestFence {
+        let instance = model_id.split('/').next().unwrap_or_default();
+        let authority = app.gcx.provider_dispatch_authority.clone();
+        let provider_revision = authority.snapshot().instance(instance).caps_revision;
+        RequestFence {
+            app: app.clone(),
+            authority,
+            provider_instance: instance.to_owned(),
+            provider_revision,
+            published_provider: pin,
+            oauth_epoch: None,
+            oauth: None,
+            filename: None,
+            isolated_secondary: false,
+            history_session: None,
+            runner_history: None,
+            sent_history: None,
+            confirmed_history: None,
+            approval_request_digest: None,
+            codex_developer_instructions: None,
+            goal_run: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sent_history_approval_survives_other_models_edits_but_not_its_own() {
+        use super::super::cache_guard::{DispatchStamp, SentHistoryConfirmation};
+        let models = [("model", 8192), ("other", 8192)];
+        let app = custom_provider_app(&custom_provider_yaml("model, other", &models)).await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let pin = || Some(PublishedProvider::published("custom/model", &published));
+        let history = refact_chat_api::SentProviderHistory {
+            route: "custom/model".into(),
+            len: 1,
+            digest: "history".into(),
+            conversation_digest: None,
+            terminal_without_tools: false,
+            image_projection_start: None,
+        };
+        // The approval records the authority of the request it approved.
+        let approving = committed_fence(&app, "custom/model", pin());
+        let confirmation = SentHistoryConfirmation {
+            id: "approval".into(),
+            previous: history.clone(),
+            candidate: history,
+            request_digest: [0; 32],
+            dispatch: approving.dispatch_stamp(),
+            oauth_epoch: approving.oauth_epoch,
+            approved: true,
+            draft_id: None,
+        };
+        assert!(matches!(confirmation.dispatch, DispatchStamp::Model(_)));
+        assert!(approving.binds_confirmation(&confirmation));
+
+        // A provider-wide bump that leaves the model's own authority unchanged keeps it.
+        app.gcx.providers.write().await
+            .get_mut("custom").unwrap()
+            .add_custom_model("unrelated".into(), Default::default());
+        let resent = committed_fence(&app, "custom/model", pin());
+        assert_ne!(resent.provider_revision, approving.provider_revision, "a structural edit");
+        assert!(resent.binds_confirmation(&confirmation), "an edit to another model voided it");
+
+        // A change to the model's own authority voids it.
+        let reconfigured = refact_core::provider_types::CustomModelConfig {
+            n_ctx: Some(1024),
+            ..Default::default()
+        };
+        app.gcx.providers.write().await
+            .get_mut("custom").unwrap()
+            .add_custom_model("model".into(), reconfigured);
+        let current = PublishedProvider::current(&app.gcx.provider_dispatch_authority.snapshot(), &model_record("custom"));
+        let changed = committed_fence(&app, "custom/model", Some(current));
+        assert!(!changed.binds_confirmation(&confirmation), "a changed model authority kept it");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_oauth_receipt_survives_other_models_edits_but_not_its_own() {
+        use crate::providers::xai_oauth::XAIOAuthProvider;
+        let app = app_with_privacy_policy(privacy_policy("xai_oauth")).await;
+        let mut provider = XAIOAuthProvider::default();
+        provider.enabled = true;
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models = vec!["model".into(), "other".into()];
+        let (epoch, caps_revision) = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+        };
+        let mut model = model_record("xai_oauth");
+        model.provider_caps_revision = caps_revision;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "xai_oauth".into(),
+        );
+        let receipt = crate::providers::oauth_refresh::prepare_pinned_oauth_dispatch_receipt(&app.gcx, &model)
+            .await
+            .unwrap()
+            .expect("an OAuth model resolves a receipt");
+        {
+            let mut registry = app.gcx.providers.write().await;
+            registry.get_mut("xai_oauth").unwrap().add_custom_model("unrelated".into(), Default::default());
+            registry.get_mut_for_model_selection("xai_oauth").unwrap().set_model_enabled("other", false);
+            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
+            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+                .oauth_tokens.access_token = "rotated-access".into();
+        }
+        receipt.ensure_current(&app.gcx).await
+            .expect("edits to other models and a same-account rotation keep the receipt");
+        app.gcx.providers.write().await
+            .get_mut_for_model_selection("xai_oauth").unwrap()
+            .set_model_enabled("model", false);
+        assert!(receipt.ensure_current(&app.gcx).await.is_err(), "its own model changed");
+    }
+
+    #[tokio::test]
+    async fn a_connect_error_resend_binds_the_newest_bearer() {
+        use crate::providers::xai_oauth::XAIOAuthProvider;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = app_with_privacy_policy(privacy_policy("xai_oauth")).await;
+        let mut provider = XAIOAuthProvider::default();
+        provider.enabled = true;
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let (epoch, caps_revision) = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+        };
+        // Nothing listens yet, so the first connection is refused.
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut model = model_record("xai_oauth");
+        model.endpoint = format!("http://{address}/v1/chat/completions");
+        model.provider_caps_revision = caps_revision;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "xai_oauth".into(),
+        );
+        stamp_published(&app, &mut model).await;
+        let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+        let release = tokio_util::sync::CancellationToken::new();
+        let _release_on_failure = release.clone().drop_guard();
+        let send = tokio::spawn({
+            let app = app.clone();
+            CONNECT_RETRY_GATE.scope((entered, release.clone()), async move {
+                let params = controlled_params(&model, None, None);
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        entry.recv().await.expect("the first connection must be refused");
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
+            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+                .oauth_tokens.access_token = "rotated-access".into();
+        }
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        release.cancel();
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the resend must connect")
+            .unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0; 4096];
+        while !head.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer rotated-access"), "{head}");
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(send.await.unwrap().is_err());
+    }
+
+    async fn rotate_xai_bearer(app: &AppState, token: &str) {
+        use crate::providers::xai_oauth::XAIOAuthProvider;
+        let mut registry = app.gcx.providers.write().await;
+        let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
+        rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+            .oauth_tokens.access_token = token.into();
+    }
+
+    #[tokio::test]
+    async fn a_resend_after_rotations_back_and_forth_carries_the_newest_bearer() {
+        use crate::providers::xai_oauth::XAIOAuthProvider;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = app_with_privacy_policy(privacy_policy("xai_oauth")).await;
+        let mut provider = XAIOAuthProvider::default();
+        provider.enabled = true;
+        provider.oauth_tokens.access_token = "access-a".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let (epoch, caps_revision) = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            (registry.auth_epoch("xai_oauth").unwrap(), registry.instance_caps_revision("xai_oauth"))
+        };
+        // Nothing listens yet, so the first connection is refused.
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut model = model_record("xai_oauth");
+        model.endpoint = format!("http://{address}/v1/chat/completions");
+        model.provider_caps_revision = caps_revision;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "xai_oauth".into(),
+        );
+        stamp_published(&app, &mut model).await;
+        let (prepared, mut preparing) = tokio::sync::mpsc::unbounded_channel();
+        let prepare_release = tokio_util::sync::CancellationToken::new();
+        let _prepare_on_failure = prepare_release.clone().drop_guard();
+        let (refused, mut refusing) = tokio::sync::mpsc::unbounded_channel();
+        let retry_release = tokio_util::sync::CancellationToken::new();
+        let _retry_on_failure = retry_release.clone().drop_guard();
+        let send = tokio::spawn({
+            let app = app.clone();
+            let prepare_gate = (prepared, prepare_release.clone());
+            let retry_gate = (refused, retry_release.clone());
+            WIRE_PREPARATION_GATE.scope(prepare_gate, CONNECT_RETRY_GATE.scope(retry_gate, async move {
+                let params = controlled_params(&model, None, None);
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            }))
+        });
+        preparing.recv().await.expect("the request must be prepared with bearer A");
+        rotate_xai_bearer(&app, "access-b").await;
+        prepare_release.cancel();
+        refusing.recv().await.expect("the send bound to bearer B must be refused at connect");
+        rotate_xai_bearer(&app, "access-a").await;
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        retry_release.cancel();
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the resend must connect")
+            .unwrap();
+        let mut head = Vec::new();
+        let mut chunk = [0; 4096];
+        while !head.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let read = socket.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0);
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head.contains("authorization: bearer access-a"), "the resend kept bearer B: {head}");
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(send.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_discovery_timeout_never_withdraws_a_discovered_model() {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        for withdrawal in ["timed out", "deselected"] {
+            let app = app_with_privacy_policy(privacy_policy("openai")).await;
+            let mut provider = crate::providers::create_provider("openai").unwrap();
+            let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
+            provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+            app.gcx.providers.write().await.add(provider);
+            // A full rebuild publishes a model only discovery lists.
+            let model = refresh::discovered_model("discovered");
+            let discovered = refresh::discovered_caps(&app.gcx, "openai", vec![model]).await;
+            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered).await.unwrap();
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            // An unpinned request, such as a subchat, prepared its record from it.
+            let model = published.caps.chat_models["openai/discovered"].base.clone();
+            if withdrawal == "deselected" {
+                app.gcx.providers.write().await
+                    .get_mut_for_model_selection("openai").unwrap()
+                    .set_model_enabled("discovered", false);
+            }
+            // The next full rebuild's discovery never answers.
+            let fixture = (HashMap::from([("openai".to_owned(), None)]), Duration::ZERO);
+            DISCOVERY_FIXTURE
+                .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+                .await
+                .unwrap();
+            let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
+            assert!(!Arc::ptr_eq(&rebuilt.caps, &published.caps), "{withdrawal}: not rebuilt");
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                })
+            });
+            if withdrawal == "timed out" {
+                let (_, respond) = attempts.recv().await.expect("a discovery timeout withdrew the model");
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+                assert!(send.await.unwrap().is_err());
+            } else {
+                let refused = assert_refused(send, &mut attempts).await;
+                assert_eq!(refused.message, MODEL_GONE, "{withdrawal}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_listing_never_withdraws_a_model_its_provider_still_selects() {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        for deselected in [false, true] {
+            let app = app_with_privacy_policy(privacy_policy("openai")).await;
+            let mut provider = crate::providers::create_provider("openai").unwrap();
+            let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
+            provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+            app.gcx.providers.write().await.add(provider);
+            let model = refresh::discovered_model("discovered");
+            let discovered = refresh::discovered_caps(&app.gcx, "openai", vec![model]).await;
+            crate::global_context::tests::publish_test_rebuild(&app.gcx, discovered).await.unwrap();
+            let published = app.gcx.published_chat_caps.load_full().unwrap();
+            // An unpinned request, such as a subchat, prepared its record from it.
+            let model = published.caps.chat_models["openai/discovered"].base.clone();
+            if deselected {
+                app.gcx.providers.write().await
+                    .get_mut_for_model_selection("openai").unwrap()
+                    .set_model_enabled("discovered", false);
+            }
+            // Discovery fails without timing out and the provider answers with its fallback
+            // list, the custom models alone, so the next publication omits the model.
+            let fallback = app.gcx.providers.read().await.get("openai").unwrap().get_custom_models_only();
+            assert!(fallback.iter().all(|listed| listed.id != "discovered"));
+            let fixture = (HashMap::from([("openai".to_owned(), Some(fallback))]), Duration::ZERO);
+            DISCOVERY_FIXTURE
+                .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+                .await
+                .unwrap();
+            let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
+            assert!(!rebuilt.caps.chat_models.contains_key("openai/discovered"));
+            assert_eq!(
+                rebuilt.provider_revisions.get("openai"),
+                model.provider_caps_revision.as_ref(),
+                "the omitting publication is current for the record's provider revision",
+            );
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                })
+            });
+            if deselected {
+                // The committed selection, not the listing, withdraws the model.
+                let refused = assert_refused(send, &mut attempts).await;
+                assert_eq!(refused.message, MODEL_GONE);
+            } else {
+                let (_, respond) = attempts
+                    .recv()
+                    .await
+                    .expect("a fallback listing withdrew a model its provider still selects");
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+                assert!(send.await.unwrap().is_err());
+            }
+            assert!(attempts.recv().await.is_none());
+        }
+    }
+
+    /// Sends `model` as an unpinned request, such as a subchat's, retained from an earlier
+    /// publication.
+    fn retained_send(
+        app: &AppState,
+        model: &BaseModelRecord,
+    ) -> (
+        tokio::task::JoinHandle<Result<LlmStreamOutcome, LlmStreamError>>,
+        tokio::sync::mpsc::UnboundedReceiver<HeldHttpAttempt>,
+    ) {
+        let (hook, attempts) = tokio::sync::mpsc::unbounded_channel();
+        let app = app.clone();
+        let params = controlled_params(model, None, None);
+        let send = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(hook, async move {
+            run_llm_stream(app, params, &mut ReplayCollector::default()).await
+        }));
+        (send, attempts)
+    }
+
+    const LITELLM_SELECTED_YAML: &str = "endpoint: https://proxy.invalid\napi_key: proxy-key\nenabled: true\nenabled_models: [custom-only]\ncustom_models:\n  custom-only: {n_ctx: 8192}\n";
+    const LITELLM_UNSELECTED_YAML: &str = "endpoint: https://proxy.invalid\napi_key: proxy-key\nenabled: true\nenabled_models: []\ncustom_models:\n  custom-only: {n_ctx: 8192}\n";
+
+    /// A LiteLLM proxy whose full discovery published the proxy alias `proxy-alias` and the
+    /// custom-only `custom-only`.
+    async fn litellm_published_app() -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        let app = app_with_privacy_policy(privacy_policy("litellm")).await;
+        let providers = app.gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("litellm.yaml"), LITELLM_SELECTED_YAML).unwrap();
+        crate::providers::http::ensure_provider_for_model_management(app.gcx.clone(), "litellm")
+            .await
+            .unwrap();
+        let listed = vec![refresh::discovered_model("proxy-alias"), refresh::discovered_model("custom-only")];
+        let fixture = (HashMap::from([("litellm".to_owned(), Some(listed))]), Duration::ZERO);
+        DISCOVERY_FIXTURE
+            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .await
+            .unwrap();
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        (app, published)
+    }
+
+    #[tokio::test]
+    async fn a_retained_record_of_a_custom_only_model_dropped_from_its_selection_is_refused() {
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        for settings_api in [false, true] {
+            let (app, published) = litellm_published_app().await;
+            // A subchat holds the record of the custom-only model.
+            let model = published.caps.chat_models["litellm/custom-only"].base.clone();
+            let revision = app.gcx.providers.read().await.instance_caps_revision("litellm");
+            // Its only selection entry is removed without a disabled entry, which the
+            // provider's selection alone still reads as selected.
+            if settings_api {
+                let settings = serde_yaml::from_str(LITELLM_UNSELECTED_YAML).unwrap();
+                crate::providers::http::update_provider_settings(app.gcx.clone(), "litellm", settings)
+                    .await
+                    .unwrap();
+            } else {
+                let mut replacement = crate::providers::create_provider("litellm").unwrap();
+                replacement
+                    .provider_settings_apply(serde_yaml::from_str(LITELLM_UNSELECTED_YAML).unwrap())
+                    .unwrap();
+                app.gcx.providers.write().await.add(replacement);
+            }
+            {
+                let registry = app.gcx.providers.read().await;
+                assert_eq!(registry.instance_caps_revision("litellm"), revision, "a selection-only edit");
+                assert!(registry.get("litellm").unwrap().model_selected("custom-only"));
+            }
+            assert!(refresh::republish_local_caps(&app.gcx).await);
+            let republished = app.gcx.published_chat_caps.load_full().unwrap();
+            assert!(!republished.caps.chat_models.contains_key("litellm/custom-only"));
+            let (send, mut attempts) = retained_send(&app, &model);
+            let refused = assert_refused(send, &mut attempts).await;
+            assert_eq!(refused.message, MODEL_GONE, "settings API: {settings_api}");
+            assert!(attempts.recv().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discovered_proxy_alias_omitted_by_a_fallback_listing_still_dispatches() {
+        use crate::caps::DISCOVERY_FIXTURE;
+        let (app, published) = litellm_published_app().await;
+        let model = published.caps.chat_models["litellm/proxy-alias"].base.clone();
+        // Discovery fails without timing out and the proxy reports its fallback list, the
+        // custom models alone, so the next publication omits the alias.
+        let fallback = app.gcx.providers.read().await.get("litellm").unwrap().get_custom_models_only();
+        assert!(fallback.iter().all(|listed| listed.id != "proxy-alias"));
+        let fixture = (HashMap::from([("litellm".to_owned(), Some(fallback))]), Duration::ZERO);
+        DISCOVERY_FIXTURE
+            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .await
+            .unwrap();
+        let rebuilt = app.gcx.published_chat_caps.load_full().unwrap();
+        assert!(!rebuilt.caps.chat_models.contains_key("litellm/proxy-alias"));
+        let (send, mut attempts) = retained_send(&app, &model);
+        let (_, respond) = attempts
+            .recv()
+            .await
+            .expect("a fallback listing withdrew a discovered alias");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_leftover_alias_entry_never_keeps_a_deselected_custom_model_dispatchable() {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::providers::google_gemini::GoogleGeminiProvider;
+        let app = app_with_privacy_policy(privacy_policy("google_gemini")).await;
+        app.gcx.providers.write().await.add(Box::new(GoogleGeminiProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            // The exact entry and a leftover alias-qualified one both name the model.
+            enabled_models: vec!["my-model".into(), "google/my-model".into()],
+            custom_models: HashMap::from([(
+                "my-model".into(),
+                refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() },
+            )]),
+        }));
+        let fixture = (
+            HashMap::from([("google_gemini".to_owned(), Some(vec![refresh::discovered_model("my-model")]))]),
+            Duration::ZERO,
+        );
+        DISCOVERY_FIXTURE
+            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .await
+            .unwrap();
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let model = published.caps.chat_models["google_gemini/my-model"].base.clone();
+        // The UI deselects the model by its id; the leftover alias entry stays.
+        {
+            let mut registry = app.gcx.providers.write().await;
+            registry.get_mut_for_model_selection("google_gemini").unwrap().set_model_enabled("my-model", false);
+            assert!(registry.get("google_gemini").unwrap().model_selected("my-model"), "the union still selects it");
+        }
+        assert!(refresh::republish_local_caps(&app.gcx).await);
+        assert!(!app.gcx.published_chat_caps.load_full().unwrap().caps.chat_models.contains_key("google_gemini/my-model"));
+        let (send, mut attempts) = retained_send(&app, &model);
+        let refused = assert_refused(send, &mut attempts).await;
+        assert_eq!(refused.message, MODEL_GONE);
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_instance_prefixed_model_is_authorized_by_the_id_its_provider_lists() {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests as refresh;
+        use crate::providers::{instance::ProviderInstance, openrouter::OpenRouterProvider};
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        let router = || OpenRouterProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            enabled_models: vec!["openrouter/auto".into(), "vendor/model".into()],
+            ..Default::default()
+        };
+        {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(router()));
+            registry.add(Box::new(ProviderInstance::from_inner("openrouter_2", Box::new(router()))));
+        }
+        let listed = || Some(vec![refresh::discovered_model("openrouter/auto"), refresh::discovered_model("vendor/model")]);
+        let fixture = (
+            HashMap::from([("openrouter".to_owned(), listed()), ("openrouter_2".to_owned(), listed())]),
+            Duration::ZERO,
+        );
+        DISCOVERY_FIXTURE
+            .scope(fixture, crate::global_context::tests::rebuild_for_test(&app.gcx))
+            .await
+            .unwrap();
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        // On its default instance the listed id keeps the instance name as the chat id.
+        for id in ["openrouter/auto", "openrouter/vendor/model", "openrouter_2/openrouter/auto"] {
+            assert!(published.caps.chat_models.contains_key(id), "{id}");
+        }
+        let auto = published.caps.chat_models["openrouter/auto"].base.clone();
+        let pin = PublishedProvider::published(&auto.id, &published);
+        let (send, mut entry, release, mut attempts) = held_send(&app, &auto, Some(pin));
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        // The UI disables the model by the id the provider lists.
+        app.gcx.providers.write().await
+            .get_mut_for_model_selection("openrouter").unwrap()
+            .set_model_enabled("openrouter/auto", false);
+        release.cancel();
+        assert_refused(send, &mut attempts).await;
+        assert!(attempts.recv().await.is_none(), "a disabled model reached the provider");
+        // A local refresh does not republish it, so no new turn resolves it.
+        assert!(refresh::republish_local_caps(&app.gcx).await);
+        let republished = app.gcx.published_chat_caps.load_full().unwrap();
+        assert!(crate::caps::resolve_chat_model(republished.caps.clone(), "openrouter/auto").is_err());
+        // The ordinary id, and the second instance's own `openrouter/auto`, are unaffected.
+        for id in ["openrouter/vendor/model", "openrouter_2/openrouter/auto"] {
+            let model = republished.caps.chat_models[id].base.clone();
+            let pin = PublishedProvider::published(id, &republished);
+            let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin));
+            let _release_on_failure = release.clone().drop_guard();
+            entry.recv().await.expect("the send must reach wire preparation");
+            release.cancel();
+            let (_, respond) = attempts.recv().await.expect(id);
+            let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+            assert!(send.await.unwrap().is_err(), "{id}");
+        }
+    }
+
+    /// `auto` and `openrouter/auto` are distinct models of instance `openrouter` that its
+    /// listings project to one chat id, `openrouter/auto`.
+    fn colliding_router_record(listed: &str) -> BaseModelRecord {
+        let mut model = model_record("openrouter");
+        model.id = "openrouter/auto".into();
+        model.name = listed.into();
+        model.api_key = "fixture-key".into();
+        model
+    }
+
+    async fn discover_colliding_api_models() -> (AppState, Arc<crate::global_context::PublishedChatCaps>) {
+        use crate::caps::DISCOVERY_FIXTURE;
+        use crate::http::routers::v1::client_state::refresh::tests::discovered_model;
+        use crate::providers::openrouter::OpenRouterProvider;
+        const LISTED: [&str; 2] = ["d10-unlisted-fixture", "openrouter/d10-unlisted-fixture"];
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            enabled_models: LISTED.map(str::to_owned).into(),
+            ..Default::default()
+        }));
+        let models = LISTED.into_iter().map(discovered_model).collect();
+        DISCOVERY_FIXTURE
+            .scope(
+                (HashMap::from([("openrouter".into(), Some(models))]), Duration::ZERO),
+                crate::global_context::tests::rebuild_for_test(&app.gcx),
+            )
+            .await
+            .unwrap();
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let winner = &published.caps.chat_models[LISTED[1]].base;
+        assert_eq!(crate::caps::provider_model_id(winner), LISTED[1]);
+        let mut registry = app.gcx.providers.write().await;
+        let provider = registry.get("openrouter").unwrap();
+        let catalog = provider.get_available_models_from_caps(&published.caps.model_caps);
+        assert!(catalog.iter().all(|model| !LISTED.contains(&model.id.as_str())));
+        registry.get_mut_for_model_selection("openrouter").unwrap()
+            .set_model_enabled(LISTED[1], false);
+        drop(registry);
+        (app, published)
+    }
+
+    #[tokio::test]
+    async fn d10_api_only_collision_survivor_is_locally_published() {
+        use crate::http::routers::v1::client_state::refresh::tests::republish_local_caps;
+        let (app, full) = discover_colliding_api_models().await;
+        assert!(republish_local_caps(&app.gcx).await);
+        let local = app.gcx.published_chat_caps.load_full().unwrap();
+        assert_eq!(local.discovery_sequence, full.discovery_sequence);
+        let model = &local.caps.chat_models["openrouter/d10-unlisted-fixture"].base;
+        assert_eq!(crate::caps::provider_model_id(model), "d10-unlisted-fixture");
+    }
+
+    #[tokio::test]
+    async fn d10_api_only_collision_survivor_is_re_resolved_by_exact_listing() {
+        let (app, published) = discover_colliding_api_models().await;
+        let mut retained = colliding_router_record("d10-unlisted-fixture");
+        retained.id = "openrouter/d10-unlisted-fixture".into();
+        let (resolved, _) = committed_chat_model(&app.gcx, &retained, &published).unwrap();
+        assert_eq!(crate::caps::provider_model_id(&resolved.base), "d10-unlisted-fixture");
+    }
+
+
+    #[tokio::test]
+    async fn a_retained_record_never_adopts_the_pin_of_a_sibling_with_its_chat_id() {
+        use crate::providers::openrouter::OpenRouterProvider;
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+            ..Default::default()
+        }));
+        // A subchat retained the record of `auto`, with a caps revision but no authority.
+        let mut old = colliding_router_record("auto");
+        old.provider_caps_revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        // A selection-only edit deselects `auto`; the current publication lists the sibling.
+        app.gcx.providers.write().await
+            .get_mut_for_model_selection("openrouter").unwrap()
+            .set_model_enabled("auto", false);
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert("openrouter/auto".into(), Arc::new(crate::caps::ChatModelRecord {
+            base: colliding_router_record("openrouter/auto"),
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        assert_eq!(
+            published.provider_revisions.get("openrouter"),
+            old.provider_caps_revision.as_ref(),
+            "a selection-only edit keeps the caps revision",
+        );
+        let (send, mut attempts) = retained_send(&app, &old);
+        let refused = assert_refused(send, &mut attempts).await;
+        assert_eq!(refused.message, MODEL_GONE);
+        assert!(attempts.recv().await.is_none(), "the deselected model went out under its sibling's pin");
+    }
+
+    #[tokio::test]
+    async fn committed_re_resolution_never_returns_a_sibling_with_its_chat_id() {
+        use crate::providers::openrouter::OpenRouterProvider;
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        // Only the sibling is in the provider's own listing, as a custom model.
+        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+            custom_models: HashMap::from([(
+                "openrouter/auto".into(),
+                refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() },
+            )]),
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(crate::caps::CodeAssistantCaps::default()),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        // A request retained `auto`'s record under an authority that no longer holds.
+        let mut old = colliding_router_record("auto");
+        old.provider_caps_revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        old.provider_model_authority = Some([7; 32]);
+        let resolved = committed_chat_model(&app.gcx, &old, &published);
+        assert_eq!(resolved.err().as_deref(), Some(MODEL_GONE), "the sibling was re-resolved for `auto`");
+        let (send, mut attempts) = retained_send(&app, &old);
+        let refused = assert_refused(send, &mut attempts).await;
+        assert_eq!(refused.message, MODEL_GONE);
+        assert!(attempts.recv().await.is_none(), "the sibling went out for `auto`");
+    }
+
+    #[tokio::test]
+    async fn committed_re_resolution_finds_a_selected_model_beside_a_sibling_with_its_chat_id() {
+        use crate::providers::openrouter::OpenRouterProvider;
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        // Both models are selected and listed. `openrouter/auto` sorts after `auto`, so a
+        // map keyed by chat id keeps only the sibling.
+        let custom = || refact_core::provider_types::CustomModelConfig { n_ctx: Some(8192), ..Default::default() };
+        app.gcx.providers.write().await.add(Box::new(OpenRouterProvider {
+            api_key: "fixture-key".into(),
+            enabled: true,
+            enabled_models: vec!["auto".into(), "openrouter/auto".into()],
+            custom_models: HashMap::from([("auto".into(), custom()), ("openrouter/auto".into(), custom())]),
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(crate::caps::CodeAssistantCaps::default()),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        // Each request retained its own record under an authority that no longer holds, as
+        // after an endpoint or key edit.
+        let retained = |listed: &str, revision| {
+            let mut old = colliding_router_record(listed);
+            old.provider_caps_revision = revision;
+            old.provider_model_authority = Some([7; 32]);
+            old
+        };
+        let revision = app.gcx.providers.read().await.instance_caps_revision("openrouter");
+        for listed in ["auto", "openrouter/auto"] {
+            let (record, _) = committed_chat_model(&app.gcx, &retained(listed, revision), &published)
+                .unwrap_or_else(|error| panic!("{listed} is still selected: {error}"));
+            assert_eq!(record.base.id, "openrouter/auto");
+            assert_eq!(crate::caps::provider_model_id(&record.base), listed, "re-resolved to the sibling");
+        }
+        // Each retained record sends its own listed id, exactly once.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for listed in ["auto", "openrouter/auto"] {
+                let (send, mut attempts) = retained_send(&app, &retained(listed, revision));
+                let (request, respond) = attempts.recv().await
+                    .unwrap_or_else(|| panic!("the selected `{listed}` must reach the provider"));
+                let body: Value = serde_json::from_slice(
+                    request.body().and_then(reqwest::Body::as_bytes).unwrap(),
+                ).unwrap();
+                assert_eq!(body["model"], listed);
+                assert!(respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST)).is_ok());
+                assert!(attempts.recv().await.is_none(), "`{listed}` was replayed");
+                assert!(send.await.unwrap().is_err(), "the mock refused the request");
+            }
+        }).await.expect("both exact models must dispatch without replay");
+    }
+
+    #[tokio::test]
+    async fn an_alias_qualified_entry_never_makes_an_exact_provider_model_dispatchable() {
+        use crate::providers::openrouter::OpenRouterProvider;
+        let app = app_with_privacy_policy(privacy_policy("openrouter")).await;
+        let revision = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(OpenRouterProvider {
+                api_key: "fixture-key".into(),
+                enabled: true,
+                // The only entry naming the model qualifies it with the provider's name.
+                enabled_models: vec!["openrouter/vendor/model".into()],
+                ..Default::default()
+            }));
+            registry.instance_caps_revision("openrouter")
+        };
+        let mut model = model_record("openrouter");
+        model.id = "openrouter/vendor/model".into();
+        model.name = "vendor/model".into();
+        model.api_key = "fixture-key".into();
+        model.provider_caps_revision = revision;
+        // The request lags an unrelated edit, so it is rebuilt from the committed provider
+        // under the capabilities the current publication lists.
+        app.gcx.providers.write().await
+            .get_mut("openrouter").unwrap()
+            .add_custom_model("unrelated".into(), Default::default());
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.model_caps = Arc::new(HashMap::from([(
+            "openrouter/vendor/model".to_owned(),
+            refact_core::model_caps::ModelCapabilities { n_ctx: 8192, ..Default::default() },
+        )]));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let params = controlled_params(&model, None, None);
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        let refused = assert_refused(send, &mut attempts).await;
+        assert_eq!(refused.message, MODEL_GONE);
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn disabling_a_model_never_refuses_a_sibling_with_the_same_name() {
+        let models = [("openai/gpt-4o", 8192), ("azure/gpt-4o", 8192)];
+        let app =
+            custom_provider_app(&custom_provider_yaml("openai/gpt-4o, azure/gpt-4o", &models))
+                .await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let openai = published.caps.chat_models["custom/openai/gpt-4o"].base.clone();
+        let azure = published.caps.chat_models["custom/azure/gpt-4o"].base.clone();
+        let (send, mut entry, release, mut attempts) = held_send(&app, &openai, None);
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        crate::providers::http::set_provider_model_enabled(
+            app.gcx.clone(), "custom", "azure/gpt-4o", false,
+        )
+        .await
+        .unwrap();
+        release.cancel();
+        let (_, respond) = attempts.recv().await.expect("the sibling must stay dispatchable");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+        let azure_pin = PublishedProvider::published(&azure.id, &published);
+        assert!(azure_pin.verify_published(&app.gcx.provider_dispatch_authority).is_err());
+
+        crate::providers::http::set_provider_model_enabled(
+            app.gcx.clone(), "custom", "azure/gpt-4o", true,
+        )
+        .await
+        .unwrap();
+        assert!(azure_pin.verify_published(&app.gcx.provider_dispatch_authority).is_ok());
+        assert!(committed_model_available(&app.gcx, &published, &azure));
+    }
+
+    #[tokio::test]
+    async fn an_established_pin_refuses_a_changed_route_instead_of_rebinding() {
+        let server = counting_server(Some("400 Bad Request")).await;
+        let moved = counting_server(Some("400 Bad Request")).await;
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let provider = |endpoint: &str| crate::providers::custom::CustomProvider {
+            enabled: true,
+            chat_endpoint: endpoint.to_owned(),
+            enabled_models: vec!["fixture-model".into()],
+            custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
+            ..Default::default()
+        };
+        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        let model = caps.chat_models["custom/fixture-model"].base.clone();
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        // The turn was prepared under this pin before the endpoint changed.
+        let pin = PublishedProvider::published(&model.id, &published);
+        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
+        let mut collector = ReplayCollector::default();
+        let params = controlled_params(&model, None, None);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            with_published_provider(Some(pin), run_llm_stream(app.clone(), params, &mut collector)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.err().unwrap().message, PROVIDER_CHANGED);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(moved.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn lagging_caps_recovery_never_reads_configuration() {
+        let server = counting_server(Some("400 Bad Request")).await;
+        let moved = counting_server(Some("400 Bad Request")).await;
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let provider = |endpoint: &str| crate::providers::custom::CustomProvider {
+            enabled: true,
+            chat_endpoint: endpoint.to_owned(),
+            enabled_models: vec!["fixture-model".into()],
+            custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
+            ..Default::default()
+        };
+        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        let model = caps.chat_models["custom/fixture-model"].base.clone();
+        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
+        let run = || async {
+            let mut collector = ReplayCollector::default();
+            run_llm_stream(app.clone(), controlled_params(&model, None, None), &mut collector).await
+        };
+        let defaults = refact_core::provider_types::DEFAULTS_WRITE_LOCK.lock().await;
+        let result = tokio::time::timeout(Duration::from_secs(5), run())
+            .await
+            .expect("recovery must not wait for configuration locks");
+        assert!(result.is_err());
+        assert_eq!(moved.hits.load(Ordering::SeqCst), 1);
+        app.model.providers.write().await.remove("custom");
+        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        assert_eq!(result.err().unwrap().message, MODEL_GONE);
+        drop(defaults);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 0);
+        assert_eq!(moved.hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// Stamps `model` with the caps revision and the authority a publication under the
+    /// committed provider gives it.
+    async fn stamp_published(app: &AppState, model: &mut BaseModelRecord) {
+        let registry = app.gcx.providers.read().await;
+        let (instance, _) = model.id.split_once('/').unwrap();
+        model.provider_caps_revision = registry.instance_caps_revision(instance);
+        model.provider_model_authority = registry
+            .model_authority(instance, crate::caps::provider_model_id(model))
+            .map(|authority| authority.digest());
+    }
+
+    fn xai_oauth_app_model(epoch: u64, caps_revision: Option<u64>) -> BaseModelRecord {
+        let mut model = model_record("xai_oauth");
+        model.provider_caps_revision = caps_revision;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "xai_oauth".into(),
+        );
+        model
+    }
+
+    async fn xai_oauth_app() -> (AppState, BaseModelRecord) {
+        let app = app_with_privacy_policy(privacy_policy("xai_oauth")).await;
+        let mut provider = XAIOAuthProvider::default();
+        provider.enabled = true;
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let mut registry = app.gcx.providers.write().await;
+        registry.add(Box::new(provider));
+        let mut model = xai_oauth_app_model(
+            registry.auth_epoch("xai_oauth").unwrap(),
+            registry.instance_caps_revision("xai_oauth"),
+        );
+        // Stamped as a publication under the committed provider would stamp it.
+        model.provider_model_authority =
+            registry.model_authority("xai_oauth", "model").map(|authority| authority.digest());
+        drop(registry);
+        (app, model)
+    }
+
+    #[tokio::test]
+    async fn a_draft_pin_keeps_a_same_account_rotation_and_sends_the_newest_bearer() {
+        let (app, model) = xai_oauth_app().await;
+        let authority = &app.gcx.provider_dispatch_authority;
+        // A confirmed draft pins its model's authority and the account its record was
+        // projected under.
+        let account = crate::providers::oauth_refresh::model_oauth_auth_epoch(&model);
+        let pin = PublishedProvider::current(&authority.snapshot(), &model).with_account(account);
+        assert!(pin.account().is_some());
+        let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin.clone()));
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        rotate_xai_bearer(&app, "rotated-access").await;
+        assert!(pin.account_current(authority), "a same-account rotation keeps the account");
+        release.cancel();
+        let (request, respond) = attempts
+            .recv()
+            .await
+            .expect("a same-account rotation must not refuse a confirmed draft");
+        assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer rotated-access");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_static_key_draft_pin_survives_a_provider_wide_epoch_advance() {
+        let app = custom_provider_app(&custom_provider_yaml("model", &[("model", 8192)])).await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let model = published.caps.chat_models["custom/model"].base.clone();
+        // A static-key record carries no account: its credential is in its authority.
+        let account = crate::providers::oauth_refresh::model_oauth_auth_epoch(&model);
+        assert_eq!(account, None);
+        let pin = PublishedProvider::published(&model.id, &published).with_account(account);
+        let (send, mut entry, release, mut attempts) = held_send(&app, &model, Some(pin));
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        // The provider-wide epoch advances without touching the model's authority.
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let unchanged = registry.model_authority("custom", "model");
+            registry.advance_auth_epoch("custom");
+            assert_eq!(registry.model_authority("custom", "model"), unchanged);
+        }
+        release.cancel();
+        let (_, respond) = attempts
+            .recv()
+            .await
+            .expect("an unrelated epoch advance refused a static-key draft");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_expired_oauth_bearer_is_never_sent_even_unchanged() {
+        let (app, model) = xai_oauth_app().await;
+        let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let mut rotation = registry.get_mut_for_oauth_rotation("xai_oauth", true).unwrap();
+            rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+                .oauth_tokens.expires_at = 1;
+        }
+        release.cancel();
+        let error = assert_refused(send, &mut attempts).await;
+        assert!(error.message.contains("OAuth credentials"), "{}", error.message);
+        assert!(attempts.recv().await.is_none(), "an expired bearer reached the provider");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_api_key_bearer_is_sent_as_a_sensitive_header() {
+        let app = custom_provider_app(&custom_provider_yaml("model", &[("model", 8192)])).await;
+        let published = app.gcx.published_chat_caps.load_full().unwrap();
+        let model = published.caps.chat_models["custom/model"].base.clone();
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let params = controlled_params(&model, None, None);
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        let (request, respond) = attempts.recv().await.expect("the send must reach the provider");
+        let authorization = &request.headers()[reqwest::header::AUTHORIZATION];
+        assert_eq!(authorization, "Bearer fixture-key");
+        assert!(authorization.is_sensitive(), "the adapter's bearer went out as an ordinary header");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_edit_of_an_oauth_provider_keeps_its_prepared_send() {
+        let (app, model) = xai_oauth_app().await;
+        let (send, mut entry, release, mut attempts) = held_send(&app, &model, None);
+        let _release_on_failure = release.clone().drop_guard();
+        entry.recv().await.expect("the send must reach wire preparation");
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let mut edit = registry.get_mut("xai_oauth").unwrap();
+            edit.add_custom_model("unrelated".into(), Default::default());
+        }
+        release.cancel();
+        let (request, respond) = attempts
+            .recv()
+            .await
+            .expect("an unrelated provider edit must not refuse the prepared send");
+        assert_eq!(request.headers()[reqwest::header::AUTHORIZATION], "Bearer prepared-access");
+        let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+        assert!(send.await.unwrap().is_err());
+        assert!(attempts.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_never_opens_a_socket_when_the_committed_bearer_is_unusable() {
+        use crate::providers::openai_codex::{OpenAICodexProvider, CODEX_WEBSOCKET_ENDPOINT_HEADER};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let epoch = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            registry.auth_epoch("openai_codex").unwrap()
+        };
+        let mut model = model_record("openai_codex");
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            CODEX_WEBSOCKET_ENDPOINT_HEADER.into(),
+            format!("ws://{}/codex/responses", listener.local_addr().unwrap()),
+        );
+        let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+        let release = tokio_util::sync::CancellationToken::new();
+        let _release_on_failure = release.clone().drop_guard();
+        let send = tokio::spawn({
+            let app = app.clone();
+            let gate = (entered, release.clone());
+            WIRE_PREPARATION_GATE.scope(gate, async move {
+                let mut params = controlled_params(&model, None, None);
+                params.allow_websocket = true;
+                let mut collector = ReplayCollector::default();
+                run_llm_stream_with_prepare_started(app, params, &mut collector, None, None, None)
+                    .await
+            })
+        });
+        entry.recv().await.expect("the send must reach wire preparation");
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
+            let tokens = &mut rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+                .oauth_tokens;
+            tokens.access_token = "rotated-access".into();
+            tokens.expires_at = 1;
+        }
+        release.cancel();
+        assert!(send.await.unwrap().is_err());
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "a handshake went out");
+    }
+
+    fn provider_attempt_response(status: reqwest::StatusCode) -> reqwest::Response {
+        use reqwest::ResponseBuilderExt;
+        tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(status)
+            .url(reqwest::Url::parse("https://provider.invalid/").unwrap())
+            .body("provider fixture")
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn toggling_another_model_keeps_a_prepared_send_but_disabling_its_model_refuses_it() {
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let providers = app.gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(
+            providers.join("custom.yaml"),
+            "enabled: true\nchat_endpoint: https://provider.invalid/v1/chat/completions\n\
+             api_key: fixture-key\nenabled_models: [model, other]\n\
+             custom_models:\n  model: {n_ctx: 8192}\n  other: {n_ctx: 8192}\n",
+        )
+        .unwrap();
+        crate::providers::http::ensure_provider_for_model_management(app.gcx.clone(), "custom")
+            .await
+            .unwrap();
+        for (toggled, delivered) in [("other", true), ("model", false)] {
+            let mut model = model_record("custom");
+            model.endpoint = "https://provider.invalid/v1/chat/completions".into();
+            // A subchat's record of the current publication.
+            stamp_published(&app, &mut model).await;
+            let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+            let release = tokio_util::sync::CancellationToken::new();
+            let _release_on_failure = release.clone().drop_guard();
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                let gate = (entered, release.clone());
+                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                }))
+            });
+            entry.recv().await.expect("the send must reach wire preparation");
+            crate::providers::http::set_provider_model_enabled(
+                app.gcx.clone(), "custom", toggled, false,
+            )
+            .await
+            .unwrap();
+            release.cancel();
+            if delivered {
+                let (request, respond) = attempts
+                    .recv()
+                    .await
+                    .expect("disabling another model must not refuse the prepared send");
+                assert_eq!(request.url().host_str(), Some("provider.invalid"));
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+                assert!(send.await.unwrap().is_err());
+            } else {
+                assert_refused(send, &mut attempts).await;
+            }
+            assert!(attempts.recv().await.is_none(), "{toggled}: unexpected provider send");
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_rotation_after_preparation_sends_once_with_the_current_credential() {
+        for same_identity in [true, false] {
+            let app = app_with_privacy_policy(privacy_policy("xai_oauth")).await;
+            let mut provider = XAIOAuthProvider::default();
+            provider.enabled = true;
+            provider.oauth_tokens.access_token = "prepared-access".into();
+            provider.oauth_tokens.expires_at = i64::MAX;
+            provider.enabled_models.push("model".into());
+            let (epoch, caps_revision) = {
+                let mut registry = app.gcx.providers.write().await;
+                registry.add(Box::new(provider));
+                (
+                    registry.auth_epoch("xai_oauth").unwrap(),
+                    registry.instance_caps_revision("xai_oauth"),
+                )
+            };
+            let mut model = model_record("xai_oauth");
+            model.provider_caps_revision = caps_revision;
+            model.extra_headers.insert(
+                crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+                epoch.to_string(),
+            );
+            model.extra_headers.insert(
+                crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+                "xai_oauth".into(),
+            );
+            stamp_published(&app, &mut model).await;
+            let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+            let release = tokio_util::sync::CancellationToken::new();
+            let _release_on_failure = release.clone().drop_guard();
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                let gate = (entered, release.clone());
+                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
+                    let params = controlled_params(&model, None, None);
+                    run_llm_stream(app, params, &mut ReplayCollector::default()).await
+                }))
+            });
+            entry.recv().await.expect("the send must reach wire preparation");
+            {
+                let mut registry = app.gcx.providers.write().await;
+                let mut rotation =
+                    registry.get_mut_for_oauth_rotation("xai_oauth", same_identity).unwrap();
+                rotation.as_any_mut().downcast_mut::<XAIOAuthProvider>().unwrap()
+                    .oauth_tokens.access_token = "rotated-access".into();
+            }
+            release.cancel();
+            if same_identity {
+                let (request, respond) = attempts
+                    .recv()
+                    .await
+                    .expect("a same-identity rotation must not refuse the prepared send");
+                assert_eq!(
+                    request.headers()[reqwest::header::AUTHORIZATION],
+                    "Bearer rotated-access"
+                );
+                assert!(request.headers()[reqwest::header::AUTHORIZATION].is_sensitive());
+                let _ = respond.send(provider_attempt_response(reqwest::StatusCode::BAD_REQUEST));
+                assert!(send.await.unwrap().is_err());
+            } else {
+                assert_refused(send, &mut attempts).await;
+            }
+            assert!(attempts.recv().await.is_none(), "same identity {same_identity}: extra send");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_rotation_before_websocket_handoff_uses_a_socket_for_the_current_credential() {
+        use crate::providers::openai_codex::{OpenAICodexProvider, CODEX_WEBSOCKET_ENDPOINT_HEADER};
+        for same_identity in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+            let mut provider = OpenAICodexProvider::default();
+            provider.oauth_tokens.access_token = "prepared-access".into();
+            provider.oauth_tokens.expires_at = i64::MAX;
+            provider.enabled_models.push("model".into());
+            let epoch = {
+                let mut registry = app.gcx.providers.write().await;
+                registry.add(Box::new(provider));
+                registry.auth_epoch("openai_codex").unwrap()
+            };
+            let mut model = model_record("openai_codex");
+            model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+            model.wire_format = WireFormat::OpenaiResponses;
+            model.extra_headers.insert(
+                crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+                epoch.to_string(),
+            );
+            model.extra_headers.insert(
+                CODEX_WEBSOCKET_ENDPOINT_HEADER.into(),
+                format!("ws://{}/codex/responses", listener.local_addr().unwrap()),
+            );
+            let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+            let release = tokio_util::sync::CancellationToken::new();
+            let _release_on_failure = release.clone().drop_guard();
+            let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+            let send = tokio::spawn({
+                let app = app.clone();
+                let gate = (entered, release.clone());
+                HTTP_ATTEMPT_HOOK.scope(hook, WIRE_PREPARATION_GATE.scope(gate, async move {
+                    let mut params = controlled_params(&model, None, None);
+                    params.allow_websocket = true;
+                    let mut collector = ReplayCollector::default();
+                    run_llm_stream_with_prepare_started(
+                        app, params, &mut collector, None, None, None,
+                    )
+                    .await
+                }))
+            });
+            entry.recv().await.expect("the send must reach wire preparation");
+            {
+                let mut registry = app.gcx.providers.write().await;
+                let mut rotation =
+                    registry.get_mut_for_oauth_rotation("openai_codex", same_identity).unwrap();
+                rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+                    .oauth_tokens.access_token = "rotated-access".into();
+            }
+            release.cancel();
+            if same_identity {
+                let authorization = Arc::new(std::sync::Mutex::new(None));
+                let (socket, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
+                    .await
+                    .expect("a same-identity rotation must not refuse the WebSocket handoff")
+                    .unwrap();
+                let captured = authorization.clone();
+                let mut websocket = tokio_tungstenite::accept_hdr_async(
+                    socket,
+                    move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                          response| {
+                        *captured.lock().unwrap() = request
+                            .headers()
+                            .get("authorization")
+                            .map(|value| value.to_str().unwrap().to_owned());
+                        Ok(response)
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    authorization.lock().unwrap().as_deref(),
+                    Some("Bearer rotated-access")
+                );
+                codex_ws_test_begin(&mut websocket).await;
+                codex_ws_test_complete(&mut websocket, "main", 1).await;
+                assert!(send.await.unwrap().is_ok());
+            } else {
+                assert!(send.await.unwrap().is_err());
+            }
+            assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+            assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelling_public_sends_releases_all_saturated_wire_slots() {
         let app = app_with_privacy_policy(privacy_policy("wire-fixture")).await;
@@ -7805,7 +10144,8 @@ mod tests {
             .try_with(|value| *value)
             .unwrap_or(CODEX_WS_IDLE_TIMEOUT);
         let barrier = CODEX_WS_CLOSE_BARRIER.try_with(Clone::clone).ok();
-        let task = tokio::spawn(CODEX_WS_IDLE_OVERRIDE.scope(idle, async move {
+        let max_age = CODEX_WS_MAX_AGE_OVERRIDE.try_with(|value| *value).unwrap_or(CODEX_WS_MAX_AGE);
+        let task = tokio::spawn(CODEX_WS_IDLE_OVERRIDE.scope(idle, CODEX_WS_MAX_AGE_OVERRIDE.scope(max_age, async move {
             let run = async {
                 let result = tokio::time::timeout(
                     CODEX_WS_TEST_TIMEOUT,
@@ -7827,7 +10167,7 @@ mod tests {
             } else {
                 run.await
             }
-        }));
+        })));
         (task, received, activity)
     }
 
@@ -8028,13 +10368,13 @@ mod tests {
     #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn codex_websocket_disconnect_after_output_does_not_retry_or_fallback() {
         let error = assert_codex_websocket_partial_failure(None, true).await;
-        assert!(error.message.contains("WebSocket stream error"), "{error}");
-        assert!(classify_llm_error_for_retry(&error.message).is_retryable_transient());
+        assert_eq!(error.message, DELIVERY_UNKNOWN);
+        assert!(!error.permits_automatic_retry());
     }
 
     #[tokio::test]
     #[serial_test::serial(coordination_metrics, runtime_settings)]
-    async fn codex_websocket_response_created_allows_incremental_retry() {
+    async fn codex_websocket_missing_response_before_any_response_event_retries_without_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = counting_server(Some("500 Internal Server Error")).await;
         let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
@@ -8052,10 +10392,9 @@ mod tests {
             codex_ws_test_recv(&mut socket).await["previous_response_id"],
             "first"
         );
-        // The definitive rejection permits replay, but the replay still has to
-        // re-admit against live authority without waiting for this writer.
+        // A rejection before any response event is definitive and permits replay, but the
+        // replay still has to re-admit against live authority without waiting for this writer.
         let _writer = app.model.providers.write().await;
-        codex_ws_test_created(&mut socket).await;
         codex_ws_test_send(&mut socket, json!({"type":"error", "error":{"code":"previous_response_not_found", "message":"missing state"}})).await;
         assert!(codex_ws_test_recv(&mut socket)
             .await
@@ -8063,6 +10402,71 @@ mod tests {
             .is_none());
         codex_ws_test_complete(&mut socket, "second", 2).await;
         assert!(second.await.unwrap().0.is_ok());
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_missing_response_after_response_created_is_never_replayed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let id = "codex-incremental-accepted".to_owned();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), session);
+        let (first, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
+        let mut socket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut socket).await;
+        codex_ws_test_complete(&mut socket, "first", 1).await;
+        assert!(first.await.unwrap().0.is_ok());
+        let (second, _, _) = codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
+        assert_eq!(codex_ws_test_recv(&mut socket).await["previous_response_id"], "first");
+        // The provider took the frame before it reported the missing state.
+        codex_ws_test_created(&mut socket).await;
+        codex_ws_test_send(&mut socket, json!({"type":"error", "error":{"code":"previous_response_not_found", "message":"missing state"}})).await;
+        let replay = async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(frame)) if frame.is_text() => return frame,
+                    Some(Ok(_)) => continue,
+                    _ => std::future::pending::<()>().await,
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            outcome = second => outcome.unwrap().0,
+            frame = replay => panic!("the accepted request was replayed: {frame}"),
+            _ = listener.accept() => panic!("the accepted request was replayed on a new socket"),
+        };
+        let error = outcome.err().expect("the request must fail");
+        assert_eq!(error.message, DELIVERY_UNKNOWN);
+        assert!(!error.permits_automatic_retry());
+        assert!(codex_ws_test_closed(&mut socket).await, "the accepted request was replayed");
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_eof_after_response_created_without_output_is_unknown_delivery() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let (task, _, _) = codex_ws_test_request(&listener, &http, None, None).await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        drop(websocket);
+        let (result, collector) = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("the accepted request was replayed on a new socket"),
+            result = task => result.unwrap(),
+        };
+        let error = result.err().expect("the interrupted request must fail");
+        assert!(!error.partial_output_emitted);
+        assert!(collector.content_deltas().is_empty());
+        assert_eq!(error.message, DELIVERY_UNKNOWN);
+        assert!(!error.permits_automatic_retry());
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
         assert_eq!(http.hits.load(Ordering::SeqCst), 0);
     }
 
@@ -8079,10 +10483,7 @@ mod tests {
                 true,
             )
             .await;
-            assert!(
-                error.message.contains(&format!("status={status}")),
-                "{error}"
-            );
+            assert_eq!(error.message, DELIVERY_UNKNOWN, "{status}");
         }
     }
 
@@ -8120,7 +10521,8 @@ mod tests {
             )
             .await;
         let mut websocket = codex_ws_test_accept(&listener).await;
-        codex_ws_test_begin(&mut websocket).await;
+        // The provider refuses the frame before any response event.
+        codex_ws_test_recv(&mut websocket).await;
         codex_ws_test_send(
             &mut websocket,
             json!({"type":"error", "status":429, "message":"bounded"}),
@@ -8251,6 +10653,374 @@ mod tests {
             .unwrap()
             .is_close());
         drop(writer);
+    }
+
+    /// Whether a superseded socket ended without carrying another frame.
+    async fn codex_ws_test_closed(websocket: &mut CodexTestSocket) -> bool {
+        match tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next()).await {
+            Ok(None | Some(Err(_))) => true,
+            Ok(Some(Ok(message))) => message.is_close(),
+            Err(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_opens_a_new_socket_before_a_request_would_outlive_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let id = "codex-aged".to_owned();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), session.clone());
+        let (first, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
+        let mut aged = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut aged).await;
+        codex_ws_test_complete(&mut aged, "first", 1).await;
+        assert!(first.await.unwrap().0.is_ok());
+
+        // The open socket is now past the age at which a request may start on it.
+        let (second, _, _) = CODEX_WS_MAX_AGE_OVERRIDE.sync_scope(Duration::ZERO, || {
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None)
+        });
+        let mut fresh = codex_ws_test_accept(&listener).await;
+        let request = codex_ws_test_recv(&mut fresh).await;
+        assert!(request.get("previous_response_id").is_none(), "no state crosses connections");
+        codex_ws_test_created(&mut fresh).await;
+        codex_ws_test_complete(&mut fresh, "second", 1).await;
+        assert!(second.await.unwrap().0.is_ok());
+        assert!(codex_ws_test_closed(&mut aged).await, "the aged socket carried another frame");
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_connection_limit_retires_the_socket_without_resending() {
+        let limit = json!({
+            "type": "error",
+            "status": 400,
+            "error": {
+                "code": "websocket_connection_limit_reached",
+                "message": "Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue",
+            },
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let id = "codex-connection-limit".to_owned();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), session.clone());
+        let (first, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
+        let mut limited = codex_ws_test_accept(&listener).await;
+        codex_ws_test_recv(&mut limited).await;
+        codex_ws_test_send(&mut limited, limit).await;
+        // The frame was written, so delivery is unknown: the turn fails and nothing is resent.
+        let outcome = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("the request was resent on a new socket"),
+            outcome = first => outcome.unwrap().0,
+        };
+        assert_eq!(outcome.err().unwrap().message, DELIVERY_UNKNOWN);
+        assert!(codex_ws_test_closed(&mut limited).await, "the limited socket carried another frame");
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "the request was resent");
+
+        // The next turn goes out once, on a new socket.
+        let (second, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
+        let mut fresh = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut fresh).await;
+        codex_ws_test_complete(&mut fresh, "second", 1).await;
+        assert!(second.await.unwrap().0.is_ok());
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending());
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Codex OAuth model whose WebSocket endpoint is `listener`, with "prepared-access"
+    /// committed for its account.
+    async fn codex_oauth_ws_app(listener: &tokio::net::TcpListener) -> (AppState, BaseModelRecord) {
+        use crate::providers::openai_codex::{OpenAICodexProvider, CODEX_WEBSOCKET_ENDPOINT_HEADER};
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let epoch = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            registry.auth_epoch("openai_codex").unwrap()
+        };
+        let mut model = model_record("openai_codex");
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            CODEX_WEBSOCKET_ENDPOINT_HEADER.into(),
+            format!("ws://{}/codex/responses", listener.local_addr().unwrap()),
+        );
+        (app, model)
+    }
+
+    /// Accepts a Codex socket and reads the bearer it opened with and its first frame.
+    async fn codex_oauth_ws_accept(listener: &tokio::net::TcpListener) -> (CodexTestSocket, String) {
+        let authorization = Arc::new(std::sync::Mutex::new(None));
+        let observed = authorization.clone();
+        let (tcp, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
+            .await
+            .expect("the Codex handshake must arrive")
+            .unwrap();
+        let socket = tokio_tungstenite::accept_hdr_async(
+            tcp,
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                *observed.lock().unwrap() = request
+                    .headers()
+                    .get("authorization")
+                    .map(|value| value.to_str().unwrap().to_owned());
+                Ok(response)
+            },
+        )
+        .await
+        .unwrap();
+        let bearer = authorization.lock().unwrap().clone().unwrap_or_default();
+        (socket, bearer)
+    }
+
+    /// Sends a Codex request, lets the provider answer its first frame with `answer` after
+    /// a same-account rotation committed "rotated-access", so that a refresh would succeed,
+    /// and returns the outcome when no second socket was opened.
+    async fn codex_oauth_refusal_is_not_replayed(answer: Vec<Value>) -> LlmStreamError {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, model) = codex_oauth_ws_app(&listener).await;
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let mut params = controlled_params(&model, None, None);
+                params.allow_websocket = true;
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        let (mut socket, bearer) = codex_oauth_ws_accept(&listener).await;
+        assert_eq!(bearer, "Bearer prepared-access");
+        codex_ws_test_recv(&mut socket).await;
+        rotate_codex_bearer(&app, "rotated-access").await;
+        for event in answer {
+            codex_ws_test_send(&mut socket, event).await;
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("the refused request was replayed on a new socket"),
+            outcome = send => outcome.unwrap(),
+        };
+        assert!(codex_ws_test_closed(&mut socket).await, "the refused socket carried another frame");
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "the request was replayed");
+        assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
+        outcome.err().expect("the refusal must fail the request")
+    }
+
+    async fn rotate_codex_bearer(app: &AppState, token: &str) {
+        use crate::providers::openai_codex::OpenAICodexProvider;
+        let mut registry = app.gcx.providers.write().await;
+        let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
+        rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+            .oauth_tokens.access_token = token.into();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_connection_limit_with_an_auth_status_is_never_replayed() {
+        let limit = json!({
+            "type": "error",
+            "status": 401,
+            "error": {"code": "websocket_connection_limit_reached", "message": "connection limit"},
+        });
+        let error = codex_oauth_refusal_is_not_replayed(vec![limit]).await;
+        assert_eq!(error.message, DELIVERY_UNKNOWN);
+        assert!(!error.permits_automatic_retry());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn d10_codex_connection_limit_is_not_masked_by_nested_code() {
+        for code in [Value::Null, json!("invalid_api_key"), json!("previous_response_not_found")] {
+            let error = codex_oauth_refusal_is_not_replayed(vec![json!({
+                "type": "error", "status": 401, "code": "websocket_connection_limit_reached",
+                "error": {"code": code, "message": "fixture rejection"},
+            })]).await;
+            assert_eq!(error.message, DELIVERY_UNKNOWN);
+            assert!(!error.permits_automatic_retry());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_auth_refusal_after_response_created_is_never_replayed() {
+        for status in [401, 403] {
+            let created = json!({"type": "response.created", "response": {"id": "main"}});
+            let refusal = json!({"type": "error", "status": status, "message": "fixture rejection"});
+            let error = codex_oauth_refusal_is_not_replayed(vec![created, refusal]).await;
+            assert_eq!(error.message, DELIVERY_UNKNOWN, "{status}");
+            assert!(!error.permits_automatic_retry());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_refusal_naming_another_request_is_unknown_delivery() {
+        for foreign in [
+            json!({"type": "error", "status": 401, "response_id": "resp_other", "message": "fixture rejection"}),
+            json!({"type": "error", "status": 401, "error": {"request_id": "req_other", "message": "fixture rejection"}}),
+        ] {
+            let error = codex_oauth_refusal_is_not_replayed(vec![foreign.clone()]).await;
+            assert_eq!(error.message, DELIVERY_UNKNOWN, "{foreign}");
+            assert!(!error.permits_automatic_retry());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn d10_codex_refusal_checks_both_id_locations() {
+        for event in [
+            json!({"type": "error", "status": 401, "request_id": null, "error": {"request_id": "foreign", "message": "fixture rejection"}}),
+            json!({"type": "error", "status": 401, "previous_response_id": null, "error": {"previous_response_id": "foreign", "message": "fixture rejection"}}),
+            json!({"type": "error", "status": 401, "previous_response_id": 42, "message": "fixture rejection"}),
+            json!({"type": "error", "status": 401, "error": {"response_id": true, "message": "fixture rejection"}}),
+        ] {
+            let error = codex_oauth_refusal_is_not_replayed(vec![event.clone()]).await;
+            assert_eq!(error.message, DELIVERY_UNKNOWN, "{event}");
+            assert!(!error.permits_automatic_retry());
+        }
+        assert!(codex_websocket_error_is_foreign(
+            &json!({"previous_response_id": "expected", "error": {"previous_response_id": "foreign"}}),
+            Some("expected"),
+        ));
+        assert!(!codex_websocket_error_is_foreign(
+            &json!({"previous_response_id": null, "error": {"previous_response_id": "expected"}}),
+            Some("expected"),
+        ));
+    }
+
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_auth_refusal_before_any_response_event_replays_once_with_the_new_bearer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (app, model) = codex_oauth_ws_app(&listener).await;
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let mut params = controlled_params(&model, None, None);
+                params.allow_websocket = true;
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            })
+        });
+        let (mut refused, bearer) = codex_oauth_ws_accept(&listener).await;
+        assert_eq!(bearer, "Bearer prepared-access");
+        codex_ws_test_recv(&mut refused).await;
+        rotate_codex_bearer(&app, "rotated-access").await;
+        codex_ws_test_send(
+            &mut refused,
+            json!({"type": "error", "status": 401, "message": "token expired"}),
+        )
+        .await;
+        // A definitive refusal: the request goes out once more, with the refreshed bearer.
+        let (mut current, bearer) = codex_oauth_ws_accept(&listener).await;
+        assert_eq!(bearer, "Bearer rotated-access");
+        codex_ws_test_begin(&mut current).await;
+        codex_ws_test_complete(&mut current, "main", 1).await;
+        assert!(send.await.unwrap().is_ok());
+        assert!(codex_ws_test_closed(&mut refused).await, "the refused socket carried another frame");
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "more than one replay");
+        assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_rotation_during_a_held_handshake_reopens_once_with_the_newest_bearer() {
+        use crate::providers::openai_codex::{OpenAICodexProvider, CODEX_WEBSOCKET_ENDPOINT_HEADER};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "prepared-access".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        provider.enabled_models.push("model".into());
+        let epoch = {
+            let mut registry = app.gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            registry.auth_epoch("openai_codex").unwrap()
+        };
+        let mut model = model_record("openai_codex");
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        );
+        model.extra_headers.insert(
+            CODEX_WEBSOCKET_ENDPOINT_HEADER.into(),
+            format!("ws://{}/codex/responses", listener.local_addr().unwrap()),
+        );
+        let (hook, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let send = tokio::spawn({
+            let app = app.clone();
+            HTTP_ATTEMPT_HOOK.scope(hook, async move {
+                let mut params = controlled_params(&model, None, None);
+                params.allow_websocket = true;
+                let mut collector = ReplayCollector::default();
+                run_llm_stream_with_prepare_started(app, params, &mut collector, None, None, None)
+                    .await
+            })
+        });
+        let accept = |authorization: Arc<std::sync::Mutex<Option<String>>>| {
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                *authorization.lock().unwrap() = request
+                    .headers()
+                    .get("authorization")
+                    .map(|value| value.to_str().unwrap().to_owned());
+                Ok(response)
+            }
+        };
+        // The handshake is held, its request already sent, while a rotation lands.
+        let (held, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
+            .await
+            .expect("the first handshake must arrive")
+            .unwrap();
+        {
+            let mut registry = app.gcx.providers.write().await;
+            let mut rotation = registry.get_mut_for_oauth_rotation("openai_codex", true).unwrap();
+            rotation.as_any_mut().downcast_mut::<OpenAICodexProvider>().unwrap()
+                .oauth_tokens.access_token = "rotated-access".into();
+        }
+        let first_authorization = Arc::new(std::sync::Mutex::new(None));
+        let mut superseded =
+            tokio_tungstenite::accept_hdr_async(held, accept(first_authorization.clone()))
+                .await
+                .unwrap();
+        assert_eq!(first_authorization.lock().unwrap().as_deref(), Some("Bearer prepared-access"));
+
+        // Nothing goes out on the superseded socket; one new socket carries the request.
+        let (socket, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
+            .await
+            .expect("a superseded socket must reopen with the newest bearer")
+            .unwrap();
+        let second_authorization = Arc::new(std::sync::Mutex::new(None));
+        let mut current =
+            tokio_tungstenite::accept_hdr_async(socket, accept(second_authorization.clone()))
+                .await
+                .unwrap();
+        assert_eq!(second_authorization.lock().unwrap().as_deref(), Some("Bearer rotated-access"));
+        codex_ws_test_begin(&mut current).await;
+        codex_ws_test_complete(&mut current, "main", 1).await;
+        assert!(send.await.unwrap().is_ok());
+        assert!(codex_ws_test_closed(&mut superseded).await, "the superseded socket carried a frame");
+        assert!(futures::poll!(Box::pin(listener.accept())).is_pending(), "more than one reopen");
+        assert!(attempts.recv().await.is_none(), "no HTTP fallback send");
     }
 
     #[tokio::test]
@@ -8481,7 +11251,7 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err();
+        .unwrap_err().into_message();
 
         assert!(err.contains("Malformed stream chunk"));
         assert!(collector.events.is_empty());
@@ -8504,7 +11274,7 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err();
+        .unwrap_err().into_message();
 
         assert!(err.contains("exceeds"));
         assert!(collector.events.is_empty());
@@ -8526,7 +11296,7 @@ mod tests {
             &mut accumulators,
             &mut collector,
         )
-        .unwrap_err();
+        .unwrap_err().into_message();
 
         assert!(err.contains("exceeds"));
         assert!(collector.events.is_empty());
@@ -8556,9 +11326,8 @@ mod tests {
             &mut pending,
             &mut accumulators,
             &mut collector,
-            false,
         )
-            .unwrap();
+        .unwrap();
 
         assert!(!done);
         assert_eq!(accumulators[0].content, "done");
@@ -9679,15 +12448,45 @@ mod tests {
 
         app.model.providers.write().await.remove("custom");
         crate::providers::http::invalidate_caps(app.gcx.clone()).await;
-        let result = tokio::time::timeout(Duration::from_secs(5), run())
-            .await
-            .unwrap();
-        assert!(result
-            .err()
-            .unwrap()
-            .message
-            .starts_with("Provider configuration changed before dispatch"));
+        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        // A removed provider is the one case a lagging model is refused for.
+        assert_eq!(result.err().unwrap().message, MODEL_GONE);
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_caps_model_dispatches_with_the_committed_provider_after_an_edit() {
+        let server = counting_server(Some("400 Bad Request")).await;
+        let moved = counting_server(Some("400 Bad Request")).await;
+        let app = app_with_privacy_policy(privacy_policy("custom")).await;
+        let provider = |endpoint: &str| crate::providers::custom::CustomProvider {
+            enabled: true,
+            chat_endpoint: endpoint.to_owned(),
+            enabled_models: vec!["fixture-model".into()],
+            custom_models: HashMap::from([("fixture-model".into(), Default::default())]),
+            ..Default::default()
+        };
+        app.model.providers.write().await.add(Box::new(provider(&server.endpoint)));
+        let caps = crate::global_context::refresh_caps_if_needed(&app.gcx, 0).await.unwrap();
+        let model = caps.chat_models["custom/fixture-model"].base.clone();
+        let run = || async {
+            let mut collector = ReplayCollector::default();
+            run_llm_stream(app.clone(), controlled_params(&model, None, None), &mut collector).await
+        };
+        {
+            let mut registry = app.model.providers.write().await;
+            let mut edit = registry.get_mut("custom").unwrap();
+            edit.add_custom_model("other-model".into(), Default::default());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1, "an unrelated edit must not refuse");
+
+        app.model.providers.write().await.add(Box::new(provider(&moved.endpoint)));
+        let result = tokio::time::timeout(Duration::from_secs(5), run()).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(moved.hits.load(Ordering::SeqCst), 1, "dispatch uses the committed endpoint");
     }
 
     #[tokio::test]

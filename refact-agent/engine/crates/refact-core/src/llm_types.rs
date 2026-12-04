@@ -56,6 +56,10 @@ pub struct BaseModelRecord {
     pub credential: Option<CredentialSpec>,
     #[serde(skip)]
     pub provider_caps_revision: Option<u64>,
+    /// The digest of the model's own dispatch authority under the provider state it was
+    /// published from. A request built from the record is held to it.
+    #[serde(skip)]
+    pub provider_model_authority: Option<[u8; 32]>,
     #[serde(default, skip_serializing)]
     pub auth_token: String,
     #[serde(default, skip_serializing)]

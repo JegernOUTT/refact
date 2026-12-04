@@ -167,6 +167,12 @@ impl ProviderTrait for GoogleGeminiProvider {
         "google_gemini"
     }
 
+    fn model_selected(&self, model_id: &str) -> bool {
+        let enabled_set = self.enabled_models.iter().map(String::as_str).collect();
+        Self::live_model_enabled(&enabled_set, model_id)
+            || crate::traits::default_model_selected(self, model_id)
+    }
+
     fn display_name(&self) -> &str {
         "Google Gemini"
     }

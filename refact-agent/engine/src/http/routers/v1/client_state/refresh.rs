@@ -39,7 +39,7 @@ pub(crate) struct MetadataRefresh {
     pub(crate) project_projections: tokio::sync::Notify,
     pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
     pub(crate) quota_refresh: crate::event_bus::providers::RefreshQueue,
-    discovered: Mutex<Option<(Arc<CodeAssistantCaps>, HashMap<String, u64>)>>,
+    discovered: Mutex<(u64, Option<Arc<crate::global_context::Discovery>>)>,
     #[cfg(test)]
     observed_provider_files: RefreshSection,
 }
@@ -240,12 +240,29 @@ impl MetadataRefresh {
         self.caps.with_current(generation, publish)
     }
 
+    /// Remembers what a full rebuild discovered and returns its publication sequence.
     pub(crate) fn remember_discovery(
         &self,
         caps: Arc<CodeAssistantCaps>,
-        revisions: HashMap<String, u64>,
-    ) {
-        *self.discovered.lock() = Some((caps, revisions));
+        providers: HashMap<String, ([u8; 32], Option<u64>)>,
+    ) -> u64 {
+        let mut discovered = self.discovered.lock();
+        let sequence = discovered.0 + 1;
+        let discovery = crate::global_context::Discovery {
+            caps,
+            providers,
+            sequence,
+        };
+        *discovered = (sequence, Some(Arc::new(discovery)));
+        sequence
+    }
+
+    pub(crate) fn discovery(&self) -> Option<Arc<crate::global_context::Discovery>> {
+        self.discovered.lock().1.clone()
+    }
+
+    pub(crate) fn discovery_sequence(&self) -> u64 {
+        self.discovered.lock().0
     }
 }
 
@@ -260,34 +277,47 @@ async fn refresh_caps(gcx: &Arc<GlobalContext>) {
     let mut defaults = Some(ProviderDefaults::default());
     let mut projection_dirty = false;
     let _ = refresh_local_caps(gcx, seen_files, &mut defaults, &mut projection_dirty).await;
-    let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
-    let interval = Duration::from_secs(CAPS_RELOAD_BACKOFF);
-    let mut retry = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = gcx.shutdown.cancelled() => return,
-            generation = refresh.provider_files.next(Some(seen_files)) => {
-                seen_files = generation;
-                for _ in 0..3 {
-                    if matches!(refresh_local_caps(gcx, generation, &mut defaults, &mut projection_dirty).await, LocalRefresh::Applied) || refresh.provider_files.current() != generation {
-                        break;
+    // Full rebuilds wait on network discovery; local publication must never wait behind them.
+    let local = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = gcx.shutdown.cancelled() => return,
+                generation = refresh.provider_files.next(Some(seen_files)) => {
+                    seen_files = generation;
+                    for _ in 0..3 {
+                        if matches!(refresh_local_caps(gcx, generation, &mut defaults, &mut projection_dirty).await, LocalRefresh::Applied) || refresh.provider_files.current() != generation {
+                            break;
+                        }
                     }
+                    #[cfg(test)]
+                    refresh.observed_provider_files.update();
                 }
-                #[cfg(test)]
-                refresh.observed_provider_files.update();
-            }
-            generation = refresh.legacy_caps.next(Some(seen_legacy)) => {
-                seen_legacy = generation;
-                let age = refresh.requested_caps_age.lock().take().unwrap_or(0);
-                let _ = crate::global_context::refresh_caps_if_needed(gcx, age).await;
-            }
-            _ = retry.tick() => {
-                let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
             }
         }
-    }
+    };
+    let full = async {
+        let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
+        let interval = Duration::from_secs(CAPS_RELOAD_BACKOFF);
+        let mut retry =
+            tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = gcx.shutdown.cancelled() => return,
+                generation = refresh.legacy_caps.next(Some(seen_legacy)) => {
+                    seen_legacy = generation;
+                    let age = refresh.requested_caps_age.lock().take().unwrap_or(0);
+                    let _ = crate::global_context::refresh_caps_if_needed(gcx, age).await;
+                }
+                _ = retry.tick() => {
+                    let _ = crate::global_context::refresh_caps_if_needed(gcx, 0).await;
+                }
+            }
+        }
+    };
+    tokio::join!(local, full);
 }
 
 async fn read_provider_config(
@@ -358,8 +388,6 @@ async fn refresh_local_caps(
     projection_dirty: &mut bool,
 ) -> LocalRefresh {
     let refresh = &gcx.client_state_refresh;
-    let reader = gcx.caps_state.read().await.reading_lock.clone();
-    let _reading = reader.lock().await;
     let generation = refresh.caps_generation();
     let (observed_revision, revisions, ids) = {
         let registry = gcx.providers.read().await;
@@ -408,25 +436,22 @@ async fn refresh_local_caps(
     let Some((committed_generation, changed)) = committed else {
         return LocalRefresh::Retry;
     };
-    *projection_dirty |= changed;
+    *projection_dirty |= changed || gcx.published_chat_caps_stale(&registry);
     if !*projection_dirty {
         return LocalRefresh::Applied;
     }
     let registry_revision = registry.revision();
-    let providers = registry
-        .iter()
-        .filter_map(|(id, provider)| {
-            registry
-                .instance_revisions()
-                .get(id)
-                .map(|revision| (*revision, provider.clone_box()))
-        })
-        .collect::<Vec<_>>();
+    let providers = crate::global_context::provider_copies(&registry);
     drop(registry);
     if let (true, Ok(defaults)) = (changed, &defaults) {
         *previous_defaults = Some(defaults.clone());
     }
-    let discovery = refresh.discovered.lock().clone();
+    let discovery = refresh.discovery();
+    let discovery_sequence = discovery.as_ref().map_or(0, |discovery| discovery.sequence);
+    let raw_project_root = crate::files_correction::get_raw_project_dirs(gcx.clone())
+        .await
+        .into_iter()
+        .next();
     let result = crate::caps::project_local_caps(
         gcx.clone(),
         providers,
@@ -434,21 +459,44 @@ async fn refresh_local_caps(
         previous_defaults.clone().unwrap_or_default(),
     )
     .await;
-    let update = result.map(|(caps, pending, _, _)| {
-        SectionUpdate::Caps(CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending))
+    let projected = result.map(|(caps, pending, global_defaults, project_defaults)| {
+        let metadata = CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending);
+        (caps, global_defaults, project_defaults, SectionUpdate::Caps(metadata))
     });
+    #[cfg(test)]
+    if let Ok((entered, release)) = tests::LOCAL_PROJECTION_GATE.try_with(Clone::clone) {
+        let _ = entered.send(());
+        release.cancelled().await;
+    }
     let registry = gcx.providers.read().await;
     if registry.revision() != registry_revision {
         return LocalRefresh::Retry;
     }
     let mut published = false;
+    let mut superseded = false;
     refresh.provider_files.with_current(file_generation, || {
-        published = refresh.with_current_caps(committed_generation, || match update {
-            Ok(update) => gcx.client_state.publish(update),
+        published = refresh.with_current_caps(committed_generation, || match projected {
+            Ok((caps, global_defaults, project_defaults, update)) => {
+                // Dispatch must not wait for the next full rebuild to see committed
+                // providers, but a projection from older discovery never replaces a
+                // publication built from newer discovery.
+                let publication = crate::global_context::LocalPublication {
+                    caps,
+                    global_defaults,
+                    project_defaults,
+                    raw_project_root,
+                    discovery_sequence,
+                };
+                if gcx.publish_local_chat_caps(publication, &registry) {
+                    gcx.client_state.publish(update)
+                } else {
+                    superseded = true;
+                }
+            }
             Err(_) => gcx.client_state.publish_caps_unavailable_if_absent(),
         });
     });
-    if published {
+    if published && !superseded {
         *projection_dirty = false;
         LocalRefresh::Applied
     } else {
@@ -623,6 +671,63 @@ pub(crate) mod tests {
     use crate::yaml_configs::customization_registry::{
         get_project_registry_for_root, invalidate_all_registry_caches,
     };
+
+    tokio::task_local! {
+        /// Holds a local caps refresh after it projected and before it publishes.
+        pub(crate) static LOCAL_PROJECTION_GATE: (
+            tokio::sync::mpsc::UnboundedSender<()>,
+            tokio_util::sync::CancellationToken,
+        );
+    }
+
+    /// Runs one local caps refresh that republishes the projection.
+    pub(crate) async fn republish_local_caps(gcx: &Arc<GlobalContext>) -> bool {
+        let mut defaults = Some(ProviderDefaults::default());
+        let mut dirty = true;
+        let generation = gcx.client_state_refresh.provider_files.current();
+        matches!(
+            refresh_local_caps(gcx, generation, &mut defaults, &mut dirty).await,
+            LocalRefresh::Applied
+        )
+    }
+
+    /// Caps as a full rebuild would discover `models` for `provider_id` under the committed
+    /// provider.
+    pub(crate) async fn discovered_caps(
+        gcx: &Arc<GlobalContext>,
+        provider_id: &str,
+        models: Vec<refact_core::provider_types::AvailableModel>,
+    ) -> CodeAssistantCaps {
+        let registry = gcx.providers.read().await;
+        let provider = registry.get(provider_id).expect("discovered provider is registered");
+        let epoch = crate::global_context::dispatch_auth_epoch(&registry, provider_id);
+        let mut caps = CodeAssistantCaps::default();
+        for model in &models {
+            let id = format!("{provider_id}/{}", model.id);
+            let record =
+                crate::caps::project_committed_model(provider, epoch, &caps.model_caps, &id, &model.id, Some(model))
+                    .expect("a discovered model projects under its provider");
+            caps.chat_models.insert(id, record);
+        }
+        let discovered = crate::caps::discovered_model_metadata(provider, epoch, models);
+        caps.discovered_models.insert(provider_id.to_owned(), Arc::new(discovered));
+        caps
+    }
+
+    /// Remembers `caps` as discovered by a full rebuild against the committed providers.
+    pub(crate) async fn remember_test_discovery(gcx: &Arc<GlobalContext>, caps: CodeAssistantCaps) -> u64 {
+        let registry = gcx.providers.read().await;
+        let stamps = crate::global_context::discovery_stamps(&registry);
+        gcx.client_state_refresh.remember_discovery(Arc::new(caps), stamps)
+    }
+
+    pub(crate) fn discovered_model(id: &str) -> refact_core::provider_types::AvailableModel {
+        let config = refact_core::provider_types::CustomModelConfig {
+            n_ctx: Some(8192),
+            ..Default::default()
+        };
+        refact_core::provider_types::AvailableModel::from_custom(id, &config, true)
+    }
 
     #[tokio::test]
     async fn x1d_scope_accepts_same_root_modes_during_folder_aba() {
@@ -953,6 +1058,177 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn local_refresh_republishes_chat_caps_for_a_rewritten_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let provider_dir = gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&provider_dir).unwrap();
+        let provider = |key: &str| {
+            format!(
+                "enabled: true\nchat_endpoint: https://provider.invalid/v1/chat/completions\n\
+                 api_key: {key}\nenabled_models: [model]\n\
+                 custom_models:\n  model: {{n_ctx: 8192}}\n"
+            )
+        };
+        replace_yaml(&provider_dir.join("custom.yaml"), &provider("first-key"));
+        let refresh = &gcx.client_state_refresh;
+        let mut defaults = Some(ProviderDefaults::default());
+        let mut dirty = false;
+        async fn local(
+            gcx: &Arc<GlobalContext>,
+            defaults: &mut Option<ProviderDefaults>,
+            dirty: &mut bool,
+        ) -> LocalRefresh {
+            let generation = gcx.client_state_refresh.provider_files.current();
+            refresh_local_caps(gcx, generation, defaults, dirty).await
+        }
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        crate::global_context::publish_startup_local_chat_caps(&gcx).await;
+        let published = || gcx.published_chat_caps.load_full().expect("published chat caps");
+        let committed = || {
+            gcx.provider_dispatch_authority.snapshot().instance("custom").caps_revision
+        };
+        assert!(committed().is_some());
+        assert_eq!(published().provider_revisions.get("custom").copied(), committed());
+
+        // No full caps rebuild runs here, as when discovery is blocked or failing.
+        replace_yaml(&provider_dir.join("custom.yaml"), &provider("second-key"));
+        refresh.provider_files_changed();
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        let current = published();
+        assert_eq!(
+            current.provider_revisions.get("custom").copied(),
+            committed(),
+            "a committed local refresh must republish dispatchable chat caps"
+        );
+        let record = &current.caps.chat_models["custom/model"].base;
+        assert_eq!(record.provider_caps_revision, committed());
+        assert_eq!(record.api_key, "second-key");
+
+        // Settings edits through the API commit the registry before any file event.
+        drop(gcx.providers.write().await.get_mut("custom").unwrap());
+        assert_ne!(current.provider_revisions.get("custom").copied(), committed());
+        refresh.provider_files_changed();
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert_eq!(published().provider_revisions.get("custom").copied(), committed());
+    }
+
+    #[tokio::test]
+    async fn local_publication_does_not_wait_for_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let provider_dir = gcx.config_dir.join("providers.d");
+        std::fs::create_dir_all(&provider_dir).unwrap();
+        replace_yaml(
+            &provider_dir.join("custom.yaml"),
+            "enabled: true\nchat_endpoint: https://provider.invalid/v1/chat/completions\n\
+             api_key: fixture-key\nenabled_models: [model]\ncustom_models:\n  model: {n_ctx: 8192}\n",
+        );
+        // A full rebuild holds this lock through network discovery.
+        let reader = gcx.caps_state.read().await.reading_lock.clone();
+        let _discovery = reader.lock().await;
+        let mut defaults = Some(ProviderDefaults::default());
+        let mut dirty = false;
+        let generation = gcx.client_state_refresh.provider_files.current();
+        let local = refresh_local_caps(&gcx, generation, &mut defaults, &mut dirty);
+        let applied = tokio::time::timeout(Duration::from_secs(5), local)
+            .await
+            .expect("local publication must not wait for discovery");
+        assert!(matches!(applied, LocalRefresh::Applied));
+        let published = gcx.published_chat_caps.load_full().expect("published chat caps");
+        assert!(published.caps.chat_models.contains_key("custom/model"));
+    }
+
+    #[tokio::test]
+    async fn an_older_local_projection_never_replaces_a_newer_full_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let mut provider = refact_providers::create_provider("openai").unwrap();
+        let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered]\n";
+        provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        gcx.providers.write().await.add(provider);
+        // The local projection is taken before discovery found the model, then held.
+        let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+        let release = tokio_util::sync::CancellationToken::new();
+        let _release_on_failure = release.clone().drop_guard();
+        let local = tokio::spawn({
+            let gcx = gcx.clone();
+            LOCAL_PROJECTION_GATE.scope((entered, release.clone()), async move {
+                republish_local_caps(&gcx).await
+            })
+        });
+        entry.recv().await.expect("the local projection must be held");
+        // A full rebuild for the same generation completes meanwhile.
+        let discovered = discovered_caps(&gcx, "openai", vec![discovered_model("discovered")]).await;
+        crate::global_context::tests::publish_test_rebuild(&gcx, discovered).await.unwrap();
+        let rebuilt = gcx.published_chat_caps.load_full().unwrap();
+        assert!(rebuilt.caps.chat_models.contains_key("openai/discovered"));
+        release.cancel();
+        local.await.unwrap();
+        let published = gcx.published_chat_caps.load_full().unwrap();
+        assert!(
+            published.caps.chat_models.contains_key("openai/discovered"),
+            "an older local projection replaced the full rebuild",
+        );
+        assert!(Arc::ptr_eq(&published.caps, gcx.caps_state.read().await.caps.as_ref().unwrap()));
+        // The next local projection starts from the newer discovery and keeps its models.
+        assert!(republish_local_caps(&gcx).await);
+        let published = gcx.published_chat_caps.load_full().unwrap();
+        assert!(published.caps.chat_models.contains_key("openai/discovered"));
+    }
+
+    #[tokio::test]
+    async fn unrelated_selection_keeps_discovery_only_models_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let mut provider = refact_providers::create_provider("openai").unwrap();
+        let yaml = "api_key: fixture-key\nenabled: true\nenabled_models: [discovered, other]\n";
+        provider.provider_settings_apply(serde_yaml::from_str(yaml).unwrap()).unwrap();
+        gcx.providers.write().await.add(provider);
+        let models = ["discovered", "other"].map(discovered_model).to_vec();
+        let discovered = discovered_caps(&gcx, "openai", models).await;
+        remember_test_discovery(&gcx, discovered).await;
+        let mut defaults = Some(ProviderDefaults::default());
+        let mut dirty = true;
+        async fn local(
+            gcx: &Arc<GlobalContext>,
+            defaults: &mut Option<ProviderDefaults>,
+            dirty: &mut bool,
+        ) -> LocalRefresh {
+            let generation = gcx.client_state_refresh.provider_files.current();
+            refresh_local_caps(gcx, generation, defaults, dirty).await
+        }
+        let published = || gcx.published_chat_caps.load_full().expect("published chat caps");
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert!(published().caps.chat_models.contains_key("openai/discovered"));
+
+        let select = |model: &'static str, enabled: bool| {
+            let gcx = gcx.clone();
+            async move {
+                let mut registry = gcx.providers.write().await;
+                let mut edit = registry.get_mut_for_model_selection("openai").unwrap();
+                edit.set_model_enabled(model, enabled);
+            }
+        };
+        select("other", false).await;
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        let current = published();
+        assert!(current.caps.chat_models.contains_key("openai/discovered"));
+        assert!(!current.caps.chat_models.contains_key("openai/other"));
+        assert!(crate::chat::stream_core::committed_model_available(
+            &gcx, &current, &current.caps.chat_models["openai/discovered"].base,
+        ));
+
+        select("discovered", false).await;
+        assert!(matches!(local(&gcx, &mut defaults, &mut dirty).await, LocalRefresh::Applied));
+        assert!(!published().caps.chat_models.contains_key("openai/discovered"));
+    }
+
+    #[tokio::test]
     async fn global_watcher_pushes_external_edits_and_deletes_without_caps_requests() {
         let dir = tempfile::tempdir().unwrap();
         let gcx =
@@ -1044,8 +1320,8 @@ pub(crate) mod tests {
         let runtime = caps_guard.caps.as_ref().unwrap();
         assert!(
             !runtime.chat_models.contains_key("local-custom/edited")
-                || gcx.client_state_refresh.discovered.lock().as_ref()
-                    .is_some_and(|(discovered, _)| Arc::ptr_eq(discovered, runtime)),
+                || gcx.client_state_refresh.discovery()
+                    .is_some_and(|discovery| Arc::ptr_eq(&discovery.caps, runtime)),
             "display caps must not become runtime authority"
         );
         drop(caps_guard);

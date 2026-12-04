@@ -194,6 +194,14 @@ impl ProviderTrait for ProviderInstance {
         self.inner.custom_model_pricing(model_id)
     }
 
+    fn model_selected(&self, model_id: &str) -> bool {
+        self.inner.model_selected(model_id)
+    }
+
+    fn exact_model_selection(&self) -> bool {
+        self.inner.exact_model_selection()
+    }
+
     async fn fetch_available_models(
         &self,
         http_client: &reqwest::Client,

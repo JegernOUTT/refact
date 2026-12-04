@@ -1544,6 +1544,52 @@ async fn fresh_chat_first_send_before_mode_worker_starts() {
 }
 
 #[tokio::test]
+async fn fresh_chat_survives_other_model_edits_but_not_disabling_its_model() {
+    let (_workspace, app) = app_with_workspace().await;
+    let provider_id = "fresh-chat-provider";
+    let model_id = "fresh-chat-provider/selected";
+    app.gcx.providers.write().await.add(Box::new(
+        crate::providers::instance::ProviderInstance::from_inner(
+            provider_id,
+            Box::new(crate::providers::custom::CustomProvider {
+                enabled: true,
+                chat_endpoint: "https://provider.invalid/v1/chat/completions".into(),
+                enabled_models: vec!["selected".into(), "other".into()],
+                custom_models: std::collections::HashMap::from([
+                    ("selected".into(), Default::default()),
+                    ("other".into(), Default::default()),
+                ]),
+                ..Default::default()
+            }),
+        ),
+    ));
+    crate::global_context::publish_startup_local_chat_caps(&app.gcx).await;
+    crate::http::routers::v1::client_state::refresh::publish_current_modes_for_test(&app.gcx).await;
+    let request = |request_id: &str| json!({
+        "client_request_id": request_id,
+        "seed": {"model": model_id, "mode": "ask"},
+    });
+    // Published caps were captured before these edits to another model of the provider.
+    {
+        let mut registry = app.gcx.providers.write().await;
+        registry.get_mut_for_model_selection(provider_id).unwrap().set_model_enabled("other", false);
+        registry.get_mut(provider_id).unwrap().add_custom_model("unrelated".into(), Default::default());
+    }
+    let (status, body) = create(&app, request("after-other-model-edits")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sessions = app.chat.sessions.read().await.len();
+
+    app.gcx.providers.write().await
+        .get_mut_for_model_selection(provider_id).unwrap()
+        .set_model_enabled("selected", false);
+    let (status, body) = create(&app, request("after-disabling-the-model")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "draft_model_unavailable", "{body}");
+    assert!(body.to_string().contains(model_id), "{body}");
+    assert_eq!(app.chat.sessions.read().await.len(), sessions, "a refused chat was inserted");
+}
+
+#[tokio::test]
 async fn fresh_chat_first_send_uses_committed_caps_during_legacy_refresh() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

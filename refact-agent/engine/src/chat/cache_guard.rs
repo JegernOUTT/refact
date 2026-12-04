@@ -168,10 +168,19 @@ pub(super) struct SentHistoryConfirmation {
     pub(super) previous: refact_chat_api::SentProviderHistory,
     pub(super) candidate: refact_chat_api::SentProviderHistory,
     pub(super) request_digest: [u8; 32],
-    pub(super) provider_revision: Option<u64>,
+    pub(super) dispatch: DispatchStamp,
     pub(super) oauth_epoch: Option<u64>,
     pub(super) approved: bool,
     pub(super) draft_id: Option<String>,
+}
+
+/// The provider authority a sent-history approval is bound to: the selected model's own
+/// authority when the request has one, otherwise the provider's structural revision.
+/// Edits elsewhere on the provider keep a pinned approval valid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum DispatchStamp {
+    Model(refact_providers::ModelAuthority),
+    Revision(Option<u64>),
 }
 
 pub(super) fn is_sent_history_pause_id(id: &str) -> bool {
@@ -191,7 +200,7 @@ pub(super) fn pause_for_sent_history(
     previous: refact_chat_api::SentProviderHistory,
     candidate: refact_chat_api::SentProviderHistory,
     request_digest: [u8; 32],
-    provider_revision: Option<u64>,
+    dispatch: DispatchStamp,
     oauth_epoch: Option<u64>,
 ) {
     let id = format!("{SENT_HISTORY_PAUSE_PREFIX}{}", uuid::Uuid::new_v4());
@@ -204,7 +213,7 @@ pub(super) fn pause_for_sent_history(
         previous,
         candidate,
         request_digest,
-        provider_revision,
+        dispatch,
         oauth_epoch,
         approved: false,
         draft_id: None,

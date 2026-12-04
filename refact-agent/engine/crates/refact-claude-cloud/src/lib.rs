@@ -1,6 +1,6 @@
 pub mod bedrock_setup;
 mod eventstream;
-pub use eventstream::BedrockEventStreamDecoder;
+pub use eventstream::{BedrockEventStreamDecoder, BedrockStreamError};
 
 use aws_credential_types::{provider::ProvideCredentials, Credentials};
 use aws_sigv4::{

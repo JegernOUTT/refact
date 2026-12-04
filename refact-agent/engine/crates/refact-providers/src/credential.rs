@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::{ready, Future, Ready};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use process_wrap::tokio::{KillOnDrop, TokioCommandWrap};
 #[cfg(windows)]
@@ -13,6 +14,7 @@ use process_wrap::tokio::ProcessGroup;
 use refact_core::provider_types::CredentialSpec;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const SAFE_ENV: &[&str] = &[
@@ -51,22 +53,54 @@ fn allow_legacy() -> Ready<Result<(), Infallible>> {
     ready(Ok(()))
 }
 
+/// The committed value is read without the flight lock, so a refresh command in
+/// flight never holds back a credential that is still reusable.
 #[derive(Default)]
 struct CacheEntry {
-    value: Option<(String, Instant)>,
-    refresh_task: Option<tokio::task::AbortHandle>,
+    committed: StdMutex<Option<(String, Instant)>>,
+    flight: Mutex<Option<tokio::task::AbortHandle>>,
+    scheduled_refresh: AtomicUsize,
+}
+
+impl CacheEntry {
+    /// The committed value when `can_reuse` accepts it, or, for ordinary resolution,
+    /// while the scheduled refresh is replacing it: command credentials carry no expiry
+    /// and the refresh interval is only a cadence.
+    fn reusable(
+        &self,
+        can_reuse: impl Fn(&str, Instant) -> bool,
+        while_refreshing: bool,
+    ) -> Option<String> {
+        let refreshing =
+            while_refreshing && self.scheduled_refresh.load(Ordering::Acquire) > 0;
+        let committed = self.committed.lock().unwrap_or_else(|poison| poison.into_inner());
+        committed
+            .as_ref()
+            .filter(|(value, created)| refreshing || can_reuse(value, *created))
+            .map(|(value, _)| value.clone())
+    }
+
+    fn committed_at(&self) -> Option<Instant> {
+        let committed = self.committed.lock().unwrap_or_else(|poison| poison.into_inner());
+        committed.as_ref().map(|(_, created)| *created)
+    }
+
+    fn commit(&self, value: String, created: Instant) {
+        *self.committed.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            Some((value, created));
+    }
 }
 
 impl Drop for CacheEntry {
     fn drop(&mut self) {
-        if let Some(task) = self.refresh_task.take() {
+        if let Some(task) = self.flight.get_mut().take() {
             task.abort();
         }
     }
 }
 
 type CacheKey = (String, CredentialSpec);
-type SharedEntry = Arc<Mutex<CacheEntry>>;
+type SharedEntry = Arc<CacheEntry>;
 
 fn cache() -> &'static StdMutex<HashMap<CacheKey, SharedEntry>> {
     static CACHE: OnceLock<StdMutex<HashMap<CacheKey, SharedEntry>>> = OnceLock::new();
@@ -81,8 +115,16 @@ fn cache_entry(provider_id: &str, spec: &CredentialSpec) -> Result<SharedEntry, 
     entries.retain(|(id, cached_spec), _| id != provider_id || cached_spec == spec);
     Ok(entries
         .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(CacheEntry::default())))
+        .or_insert_with(|| Arc::new(CacheEntry::default()))
         .clone())
+}
+
+fn owns_entry(provider_id: &str, spec: &CredentialSpec, shared: &SharedEntry) -> bool {
+    cache().lock().is_ok_and(|entries| {
+        entries
+            .get(&(provider_id.to_string(), spec.clone()))
+            .is_some_and(|current| Arc::ptr_eq(current, shared))
+    })
 }
 
 pub async fn resolve(
@@ -117,6 +159,7 @@ where
                 created.elapsed() < Duration::from_millis(spec.refresh_interval_ms())
             }
         },
+        !force_refresh,
         check,
     )
     .await
@@ -143,25 +186,45 @@ where
 {
     spec.validate()
         .map_err(CheckedCredentialError::Credential)?;
-    resolve_with_checks(provider_id, spec, |value, _| value != rejected_value, check).await
+    resolve_with_checks(provider_id, spec, |value, _| value != rejected_value, false, check)
+        .await
+}
+
+/// Marks a scheduled refresh as pending or in flight for as long as it lives.
+struct ScheduledRefresh<'a>(&'a CacheEntry);
+
+impl<'a> ScheduledRefresh<'a> {
+    fn announce(entry: &'a CacheEntry) -> Self {
+        entry.scheduled_refresh.fetch_add(1, Ordering::AcqRel);
+        Self(entry)
+    }
+}
+
+impl Drop for ScheduledRefresh<'_> {
+    fn drop(&mut self) {
+        self.0.scheduled_refresh.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 async fn resolve_with_checks<E, F>(
     provider_id: &str,
     spec: &CredentialSpec,
-    can_reuse: impl FnOnce(&str, Instant) -> bool,
+    can_reuse: impl Fn(&str, Instant) -> bool,
+    while_refreshing: bool,
     mut check: impl FnMut() -> F,
 ) -> Result<String, CheckedCredentialError<E>>
 where
     F: Future<Output = Result<(), E>>,
 {
     let shared = cache_entry(provider_id, spec).map_err(CheckedCredentialError::Credential)?;
-    let mut entry = shared.lock().await;
+    if let Some(value) = shared.reusable(&can_reuse, while_refreshing) {
+        check().await.map_err(CheckedCredentialError::Admission)?;
+        return Ok(value);
+    }
+    let mut flight = shared.flight.lock().await;
     check().await.map_err(CheckedCredentialError::Admission)?;
-    if let Some((value, created)) = &entry.value {
-        if can_reuse(value, *created) {
-            return Ok(value.clone());
-        }
+    if let Some(value) = shared.reusable(&can_reuse, false) {
+        return Ok(value);
     }
     let process = prepare_command(spec);
     check().await.map_err(CheckedCredentialError::Admission)?;
@@ -169,30 +232,38 @@ where
         .await
         .map_err(CheckedCredentialError::Credential)?;
     let created = Instant::now();
-    entry.value = Some((value.clone(), created));
-    if let Some(task) = entry.refresh_task.take() {
+    shared.commit(value.clone(), created);
+    if let Some(task) = flight.take() {
         task.abort();
     }
+    let provider_id = provider_id.to_string();
     let spec = spec.clone();
     let refresh_interval = Duration::from_millis(spec.refresh_interval_ms());
     let margin = (refresh_interval / 10).min(Duration::from_secs(30));
     if !margin.is_zero() {
         let deadline = tokio::time::Instant::now() + refresh_interval - margin;
         let weak = Arc::downgrade(&shared);
-        entry.refresh_task = Some(
+        *flight = Some(
             tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 let Some(shared) = weak.upgrade() else {
                     return;
                 };
-                let mut entry = shared.lock().await;
-                if entry.value.as_ref().is_none_or(|(_, at)| *at != created) {
+                // Announced before the flight is taken: a caller that finds the flight
+                // held by this refresh always sees it and reuses the committed value.
+                let _scheduled = ScheduledRefresh::announce(&shared);
+                let _flight = shared.flight.lock().await;
+                #[cfg(all(test, unix))]
+                tests::park_scheduled_refresh(&provider_id).await;
+                if shared.committed_at() != Some(created) {
                     return;
                 }
                 let Ok(value) = execute(prepare_command(&spec), spec.timeout_ms()).await else {
                     return;
                 };
-                entry.value = Some((value, Instant::now()));
+                if owns_entry(&provider_id, &spec, &shared) {
+                    shared.commit(value, Instant::now());
+                }
             })
             .abort_handle(),
         );
@@ -443,7 +514,7 @@ mod tests {
             }
 
             let entry = cache_entry(provider_id, &spec).unwrap();
-            let holder = entry.lock().await;
+            let holder = entry.flight.lock().await;
             let authority = Cell::new(Ok(()));
             let checks = Cell::new(0);
             let run_checked = || async {
@@ -590,6 +661,165 @@ mod tests {
         env_passthrough.push("REFACT_CREDENTIAL_TEST_*".to_string());
         assert_eq!(resolve("env-b", &passed, false).await.unwrap(), "visible");
         std::env::remove_var("REFACT_CREDENTIAL_TEST_SECRET");
+    }
+
+    fn fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_refresh_does_not_hold_back_a_reusable_credential() {
+        // A live blocking task keeps the paused clock from auto-advancing while
+        // the real credential commands run.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let inhibitor = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (started, gate) = (dir.path().join("started"), dir.path().join("gate"));
+        fifo(&started);
+        fifo(&gate);
+        let mut spec = shell_spec(
+            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; \
+             if [ $n -gt 1 ]; then echo > started; read _ < gate; fi; printf token-$n",
+        );
+        let CredentialSpec::Command {
+            cwd, ..
+        } = &mut spec;
+        *cwd = Some(dir.path().to_str().unwrap().to_owned());
+        let provider_id = "scheduled-refresh";
+        assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token-1");
+
+        tokio::time::advance(Duration::from_millis(spec.refresh_interval_ms())).await;
+        tokio::task::spawn_blocking(move || std::fs::read(started))
+            .await
+            .unwrap()
+            .unwrap();
+        // The committed value is past its reuse interval on the paused clock; it stays
+        // usable while the scheduled refresh replaces it.
+        let reuse = resolve(provider_id, &spec, false);
+        tokio::pin!(reuse);
+        let reused = poll_fn(|cx| Poll::Ready(reuse.as_mut().poll(cx))).await;
+        assert!(
+            matches!(&reused, Poll::Ready(Ok(value)) if value == "token-1"),
+            "a reusable credential must not wait for the scheduled refresh command"
+        );
+
+        tokio::task::spawn_blocking(move || std::fs::write(gate, b"\n"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refresh_after_rejection(provider_id, &spec, "token-1").await.unwrap(),
+            "token-2"
+        );
+        let count = std::fs::read_to_string(dir.path().join("count")).unwrap();
+        assert_eq!(count.trim(), "2");
+        drop(hold);
+        inhibitor.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_refresh_publishes_only_while_its_spec_owns_the_entry() {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let inhibitor = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (started, gate) = (dir.path().join("started"), dir.path().join("gate"));
+        fifo(&started);
+        fifo(&gate);
+        let mut spec = shell_spec(
+            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; \
+             if [ $n -gt 1 ]; then echo > started; read _ < gate; fi; printf token-$n",
+        );
+        let CredentialSpec::Command {
+            cwd, ..
+        } = &mut spec;
+        *cwd = Some(dir.path().to_str().unwrap().to_owned());
+        let provider_id = "scheduled-owner";
+        assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token-1");
+        let replaced = cache_entry(provider_id, &spec).unwrap();
+
+        tokio::time::advance(Duration::from_millis(spec.refresh_interval_ms())).await;
+        tokio::task::spawn_blocking(move || std::fs::read(started))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve(provider_id, &shell_spec("printf replacement"), false).await.unwrap(),
+            "replacement"
+        );
+        tokio::task::spawn_blocking(move || std::fs::write(gate, b"\n"))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(replaced.flight.lock().await);
+        let count = std::fs::read_to_string(dir.path().join("count")).unwrap();
+        assert_eq!(count.trim(), "2");
+        assert_eq!(replaced.reusable(|_, _| true, false).as_deref(), Some("token-1"));
+        drop(hold);
+        inhibitor.await.unwrap();
+    }
+
+    type ParkedRefresh = (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+    static PARKED_REFRESH: StdMutex<Option<ParkedRefresh>> = StdMutex::new(None);
+
+    /// Parks the scheduled refresh of `provider_id` once it holds the flight lock.
+    pub(super) async fn park_scheduled_refresh(provider_id: &str) {
+        let hook = PARKED_REFRESH
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(id, ..)| id == provider_id)
+            .map(|(_, parked, release)| (parked.clone(), release.clone()));
+        if let Some((parked, release)) = hook {
+            parked.notify_one();
+            release.notified().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduled_refresh_holding_its_flight_never_holds_back_a_reusable_credential() {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let inhibitor = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = shell_spec(
+            "n=$(cat count 2>/dev/null || echo 0); n=$((n+1)); echo $n > count; printf token-$n",
+        );
+        let CredentialSpec::Command {
+            cwd, ..
+        } = &mut spec;
+        *cwd = Some(dir.path().to_str().unwrap().to_owned());
+        let provider_id = "scheduled-flight-parked";
+        let (parked, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        *PARKED_REFRESH.lock().unwrap() = Some((provider_id.to_owned(), parked.clone(), release.clone()));
+        assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token-1");
+
+        tokio::time::advance(Duration::from_millis(spec.refresh_interval_ms())).await;
+        // The scheduled refresh now holds the flight lock and has not run its command.
+        parked.notified().await;
+        let reuse = resolve(provider_id, &spec, false);
+        tokio::pin!(reuse);
+        let reused = poll_fn(|cx| Poll::Ready(reuse.as_mut().poll(cx))).await;
+        assert!(
+            matches!(&reused, Poll::Ready(Ok(value)) if value == "token-1"),
+            "a caller must not queue behind a scheduled refresh that holds the flight"
+        );
+
+        release.notify_one();
+        assert_eq!(
+            refresh_after_rejection(provider_id, &spec, "token-1").await.unwrap(),
+            "token-2"
+        );
+        PARKED_REFRESH.lock().unwrap().take();
+        drop(hold);
+        inhibitor.await.unwrap();
     }
 
     #[test]

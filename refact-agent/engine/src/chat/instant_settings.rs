@@ -911,16 +911,27 @@ pub(crate) async fn published_caps(
 
 pub(crate) async fn published_caps_with_authority(
     gcx: &crate::global_context::GlobalContext,
-) -> Result<(Arc<crate::caps::CodeAssistantCaps>, Arc<HashMap<String, u64>>), crate::custom_error::ScratchError> {
+) -> Result<
+    (Arc<crate::caps::CodeAssistantCaps>, Arc<crate::global_context::PublishedChatCaps>),
+    crate::custom_error::ScratchError,
+> {
     if let Some(scope) = capture_provider_scope().filter(|scope| std::ptr::eq(gcx, &*scope.app.gcx)) {
         if let Some(receipt) = &scope.pin.draft_receipt {
-            return Ok((receipt.caps.clone(), receipt.provider_revisions.clone()));
+            // The selected model's authority is the one the receipt was resolved under, and
+            // only for the account it was resolved under.
+            if !receipt.account_current(&gcx.provider_dispatch_authority) {
+                return Err(crate::custom_error::ScratchError::new(
+                    hyper::StatusCode::CONFLICT,
+                    SETTINGS_DISPATCH_REFUSED.into(),
+                ));
+            }
+            return Ok((receipt.caps.clone(), receipt.published.clone()));
         }
     }
     let published = gcx.published_chat_caps.load();
     published
         .as_ref()
-        .map(|published| (published.caps.clone(), published.provider_revisions.clone()))
+        .map(|published| (published.caps.clone(), published.clone()))
         .ok_or_else(|| {
             crate::custom_error::ScratchError::new(
                 hyper::StatusCode::SERVICE_UNAVAILABLE,

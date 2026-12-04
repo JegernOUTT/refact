@@ -134,7 +134,7 @@ fn crc(bytes: &[u8]) -> u32 {
     !value
 }
 
-fn frame(event: &str) -> Vec<u8> {
+pub(super) fn frame(event: &str) -> Vec<u8> {
     use base64::Engine;
     let payload = serde_json::to_vec(
         &json!({"bytes": base64::engine::general_purpose::STANDARD.encode(event)}),
@@ -377,6 +377,83 @@ async fn durable_stream_eof_distinguishes_truncation_from_provider_refusal() {
             None => assert_eq!(result.unwrap()[0].content, "done"),
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoped_native_deadline_after_visible_frame_retains_timeout_cause() {
+    let visible = br#"{"message":{"content":"visible"},"done":false}"#;
+    for bedrock in [false, true] {
+        let (format, bytes) = if bedrock {
+            (
+                WireFormat::AnthropicMessages,
+                frame(
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"visible"}}"#,
+                ),
+            )
+        } else {
+            (
+                WireFormat::OllamaNative,
+                [visible.as_slice(), b"\n"].concat(),
+            )
+        };
+        for (total, idle, expected) in
+            [(10, 1, "LLM stream stalled"), (1, 10, "LLM stream timeout")]
+        {
+            let (_settings, deadlines) = tokio::sync::watch::channel((
+                Duration::from_secs(total),
+                Duration::from_secs(idle),
+            ));
+            let stream = futures::stream::iter([Ok(hyper::body::Bytes::from(bytes.clone()))])
+                .chain(futures::stream::pending());
+            let error = consume_llm_ndjson_frames(
+                stream,
+                get_adapter(format),
+                "",
+                None,
+                None,
+                &mut ReplayCollector::default(),
+                None,
+                None,
+                bedrock,
+                true,
+                deadlines,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn scoped_native_eof_can_emit_first_visible_ollama_record() {
+    // The only visible record has no trailing newline, so it is emitted by EOF itself.
+    let stream = futures::stream::iter([Ok(hyper::body::Bytes::from_static(
+        br#"{"message":{"content":"visible"},"done":false}"#,
+    ))]);
+    let (_settings, deadlines) =
+        tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(10)));
+    let error = consume_llm_ndjson_frames(
+        stream,
+        get_adapter(WireFormat::OllamaNative),
+        "",
+        None,
+        None,
+        &mut ReplayCollector::default(),
+        None,
+        None,
+        false,
+        true,
+        deadlines,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(
+        error,
+        "LLM stream ended unexpectedly without completion signal"
+    );
 }
 
 #[tokio::test]
@@ -861,6 +938,165 @@ async fn console_oauth_retry_rejects_provider_mode_switch() {
                         },
                     )
                     .await;
+            },
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn an_expired_receipt_sends_the_newest_committed_bearer_of_its_account() {
+    use crate::providers::claude_code::ClaudeCodeProvider;
+    use crate::providers::traits::ProviderTrait;
+    let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
+    let mut provider = ClaudeCodeProvider::default();
+    provider
+        .provider_settings_apply(serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap())
+        .unwrap();
+    // The bearer the receipt samples expires before the send.
+    let sampled_expiry = chrono::Utc::now().timestamp_millis() + 200;
+    provider.console_oauth_tokens.access_token = "console-prepared".into();
+    provider.console_oauth_tokens.expires_at = sampled_expiry;
+    provider.console_oauth_tokens.workspace_id = Some("workspace".into());
+    let epoch = {
+        let mut registry = app.gcx.providers.write().await;
+        registry.add(Box::new(provider));
+        registry.auth_epoch("claude_code").unwrap()
+    };
+    let config = ClaudeTransportConfig {
+        auth_token: Some("console-prepared".into()),
+        oauth_workspace_id: Some("workspace".into()),
+        ..console_config()
+    };
+    let mut params = retry_params(Some(config));
+    params.model_rec.extra_headers.insert(
+        crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+        epoch.to_string(),
+    );
+    params.model_rec.extra_headers.insert(
+        crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+        "claude_code".into(),
+    );
+    let receipt = crate::providers::oauth_refresh::prepare_pinned_oauth_dispatch_receipt(
+        &app.gcx,
+        &params.model_rec,
+    )
+    .await
+    .unwrap()
+    .expect("a console OAuth model resolves a receipt");
+    let rotate = |access_token: &'static str, expires_at: i64| {
+        let app = app.clone();
+        async move {
+            let mut registry = app.gcx.providers.write().await;
+            let mut rotation = registry.get_mut_for_oauth_rotation("claude_code", true).unwrap();
+            let tokens = &mut rotation
+                .as_any_mut()
+                .downcast_mut::<ClaudeCodeProvider>()
+                .unwrap()
+                .console_oauth_tokens;
+            tokens.access_token = access_token.into();
+            tokens.expires_at = expires_at;
+        }
+    };
+    // A same-account rotation commits a fresh bearer, then the sampled one expires.
+    rotate("console-rotated", i64::MAX).await;
+    while chrono::Utc::now().timestamp_millis() <= sampled_expiry {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    receipt
+        .ensure_current(&app.gcx)
+        .await
+        .expect("the newest committed bearer of the same account is usable");
+    // The send binds that bearer.
+    params.model_rec = receipt.model.clone();
+    let mut prepared = retry_prepared(&params);
+    let mut fence = tests::committed_fence(&app, &params.model_rec.id, None);
+    fence.rebind_oauth(&receipt);
+    prepared.fence = Some(fence);
+    let responses = [status_response(reqwest::StatusCode::OK).await].into();
+    REQUEST_HOOK
+        .scope(
+            std::cell::RefCell::new(RequestHook { requests: vec![], responses }),
+            async {
+                let (response, _) =
+                    send_http_stream_request(&app, &params, &mut prepared).await.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                REQUEST_HOOK.with(|hook| {
+                    let hook = hook.borrow();
+                    assert_eq!(hook.requests.len(), 1);
+                    assert_eq!(hook.requests[0].1["authorization"], "Bearer console-rotated");
+                });
+            },
+        )
+        .await;
+    // With the committed bearer expired as well, nothing is usable.
+    rotate("console-rotated", 1).await;
+    assert!(receipt.ensure_current(&app.gcx).await.is_err());
+}
+
+#[tokio::test]
+async fn console_oauth_send_carries_the_newest_bearer_it_binds() {
+    use crate::providers::traits::ProviderTrait;
+    let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
+    let mut provider = crate::providers::claude_code::ClaudeCodeProvider::default();
+    provider
+        .provider_settings_apply(serde_yaml::from_str("backend: anthropic\nauth_type: oauth").unwrap())
+        .unwrap();
+    provider.console_oauth_tokens.access_token = "console-prepared".into();
+    provider.console_oauth_tokens.expires_at = i64::MAX;
+    provider.console_oauth_tokens.workspace_id = Some("workspace".into());
+    let epoch = {
+        let mut registry = app.gcx.providers.write().await;
+        registry.add(Box::new(provider));
+        registry.auth_epoch("claude_code").unwrap()
+    };
+    let config = ClaudeTransportConfig {
+        auth_token: Some("console-prepared".into()),
+        oauth_workspace_id: Some("workspace".into()),
+        ..console_config()
+    };
+    let mut params = retry_params(Some(config));
+    params.model_rec.extra_headers.insert(
+        crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(),
+        epoch.to_string(),
+    );
+    params.model_rec.extra_headers.insert(
+        crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+        "claude_code".into(),
+    );
+    let mut prepared = retry_prepared(&params);
+    let mut fence = tests::committed_fence(&app, &params.model_rec.id, None);
+    fence.oauth_epoch = Some(epoch);
+    fence.oauth = Some(OAuthBinding {
+        model: Arc::new(params.model_rec.clone()),
+        bearer: "console-prepared".into(),
+    });
+    prepared.fence = Some(fence);
+    // A same-account rotation lands after the request was prepared.
+    {
+        let mut registry = app.gcx.providers.write().await;
+        let mut rotation = registry.get_mut_for_oauth_rotation("claude_code", true).unwrap();
+        rotation
+            .as_any_mut()
+            .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
+            .unwrap()
+            .console_oauth_tokens
+            .access_token = "console-rotated".into();
+    }
+    let responses = [status_response(reqwest::StatusCode::OK).await].into();
+    REQUEST_HOOK
+        .scope(
+            std::cell::RefCell::new(RequestHook { requests: vec![], responses }),
+            async {
+                let (response, _) =
+                    send_http_stream_request(&app, &params, &mut prepared).await.unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                REQUEST_HOOK.with(|hook| {
+                    let hook = hook.borrow();
+                    assert_eq!(hook.requests.len(), 1);
+                    // The headers observed are the ones sent, after the bearer is bound.
+                    assert_eq!(hook.requests[0].1["authorization"], "Bearer console-rotated");
+                    assert!(hook.requests[0].1["authorization"].is_sensitive());
+                });
             },
         )
         .await;

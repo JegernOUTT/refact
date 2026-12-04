@@ -1981,7 +1981,7 @@ pub(crate) async fn set_provider_model_enabled(
     let (config_dir, previous_enabled_models, previous_disabled_models) = {
         let mut registry = gcx.providers.write().await;
 
-        let mut provider = registry.get_mut(provider_name).ok_or_else(|| {
+        let mut provider = registry.get_mut_for_model_selection(provider_name).ok_or_else(|| {
             ScratchError::new(
                 StatusCode::NOT_FOUND,
                 format!("Provider '{}' not found or not configured", provider_name),
@@ -2007,7 +2007,7 @@ pub(crate) async fn set_provider_model_enabled(
     if let Err(e) = patch_provider_model_config(gcx.clone(), &config_dir, provider_name).await {
         // Rollback in-memory state on persistence failure
         let mut registry = gcx.providers.write().await;
-        if let Some(mut provider) = registry.get_mut(provider_name) {
+        if let Some(mut provider) = registry.get_mut_for_model_selection(provider_name) {
             for model in provider.enabled_models().to_vec() {
                 provider.set_model_enabled(&model, false);
             }

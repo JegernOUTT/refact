@@ -357,6 +357,11 @@ impl ProviderTrait for OpenCodeProvider {
         "opencode"
     }
 
+    // parse_catalog matches the complete live id, even when it contains a provider prefix.
+    fn exact_model_selection(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &str {
         "OpenCode Go"
     }
@@ -734,6 +739,33 @@ fn collect_raw_extra(data: &Value, known_keys: &[&str]) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_catalog_exact_listing_keeps_only_the_selected_sibling_authorized() {
+        let mut provider = OpenCodeProvider {
+            enabled_models: vec!["model".into(), "opencode/model".into()],
+            ..Default::default()
+        };
+        let base = provider.inference_base().unwrap();
+        let entries = ["model", "opencode/model"].map(|id| json!({
+            "id": id, "type": "chat", "limit": {"context": 8192},
+            "api": {"chat-completions": {"base_url": format!("{base}/openai/v1")}},
+        }));
+        let listing = json!({"data": entries});
+        let before = crate::SettingsAuthority::new(&provider).unwrap();
+        let bare = before.model(&provider, "model");
+        let qualified = before.model(&provider, "opencode/model");
+        provider.set_model_enabled("model", false);
+        let after = crate::SettingsAuthority::new(&provider).unwrap();
+        let catalog = provider.parse_catalog(&listing, base).unwrap();
+        assert_eq!(catalog.models.len(), 2);
+        for model in catalog.models {
+            assert_eq!(model.enabled, model.id == "opencode/model");
+            assert_eq!(provider.model_selected(&model.id), model.enabled);
+        }
+        assert_ne!(after.model(&provider, "model"), bare);
+        assert_eq!(after.model(&provider, "opencode/model"), qualified);
+    }
 
     #[test]
     fn opencode_catalog_uses_live_ids_routes_and_limits_without_enabling_new_models() {

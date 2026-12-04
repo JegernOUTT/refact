@@ -131,6 +131,8 @@ impl OAuthDispatchCredential {
 struct ProviderDispatchEntry {
     authority: ProviderInstanceAuthority,
     oauth: Option<OAuthDispatchCredential>,
+    provider: std::sync::Arc<dyn ProviderTrait>,
+    settings: Option<std::sync::Arc<SettingsAuthority>>,
 }
 
 #[derive(Default)]
@@ -144,8 +146,223 @@ impl ProviderDispatchSnapshot {
     pub fn oauth_credential(&self, id: &str) -> Option<&OAuthDispatchCredential> {
         self.0.get(id)?.oauth.as_ref()
     }
+
+    /// The committed provider without refresh credentials, readable without the registry lock.
+    pub fn provider(&self, id: &str) -> Option<std::sync::Arc<dyn ProviderTrait>> {
+        self.0.get(id).map(|entry| entry.provider.clone())
+    }
+
+    /// The committed provider's settings, digested when it was published.
+    pub fn settings(&self, id: &str) -> Option<std::sync::Arc<SettingsAuthority>> {
+        self.0.get(id)?.settings.clone()
+    }
+
+    pub fn model_authority(&self, id: &str, model: &str) -> Option<ModelAuthority> {
+        let entry = self.0.get(id)?;
+        Some(entry.settings.as_ref()?.model(entry.provider.as_ref(), model))
+    }
 }
 
+const OAUTH_BASES: [&str; 4] = ["openai_codex", "xai_oauth", "google_antigravity", "claude_code"];
+const SELECTION_KEYS: [&str; 4] =
+    ["enabled_models", "disabled_models", "custom_models", "selected_providers"];
+/// OAuth token fields that rotate within one login. Account identity fields, such as the
+/// ChatGPT account, the Cloud Code project or the Claude workspace, are kept.
+const ROTATING_OAUTH_SECRETS: [&str; 3] = ["access_token", "refresh_token", "expires_at"];
+
+/// A provider's settings as dispatch authority. Rotating OAuth secrets are left out, since
+/// requests carry the newest committed bearer; the account they belong to stays in, and an
+/// account change also advances the auth epoch, which dispatch checks separately.
+pub fn provider_settings(provider: &dyn ProviderTrait) -> Option<serde_yaml::Value> {
+    let mut value = settings_value(provider)?;
+    let mapping = value.as_mapping_mut()?;
+    if OAUTH_BASES.contains(&provider.base_provider_name()) {
+        for (key, tokens) in mapping.iter_mut() {
+            let Some(key) = key.as_str().filter(|key| key.ends_with("oauth_tokens")) else {
+                continue;
+            };
+            if let Some(tokens) = tokens.as_mapping_mut() {
+                for secret in ROTATING_OAUTH_SECRETS {
+                    tokens.remove(secret);
+                }
+                // Claude records the OAuth mode a token set belongs to on its first engine
+                // refresh; a token saved without it has the mode its field implies.
+                if provider.base_provider_name() == "claude_code"
+                    && tokens.get("oauth_mode").is_none_or(serde_yaml::Value::is_null)
+                {
+                    let mode = if key == "console_oauth_tokens" {
+                        crate::claude_code_oauth::OAuthMode::Console
+                    } else {
+                        crate::claude_code_oauth::OAuthMode::Max
+                    };
+                    tokens.insert("oauth_mode".into(), serde_yaml::to_value(mode).ok()?);
+                }
+            }
+        }
+    }
+    let identity = [provider.name(), provider.display_name(), provider.base_provider_name()];
+    mapping.insert("dispatch_identity".into(), serde_yaml::to_value(identity).ok()?);
+    Some(value)
+}
+
+/// One model's dispatch authority, as a digest.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ModelAuthority([u8; 32]);
+
+impl ModelAuthority {
+    /// The digest, for a model record to carry the authority it was published under.
+    pub fn digest(&self) -> [u8; 32] {
+        self.0
+    }
+
+    /// The authority a model record carries, as [`Self::digest`] returned it.
+    pub fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+}
+
+/// A provider's dispatch settings, digested once per committed provider state.
+///
+/// A model's authority covers the provider-wide settings, the selection and configuration
+/// entries naming the model, and whether the provider's own selection enables it. Edits
+/// elsewhere on the provider, including other models' selection and configuration, leave
+/// it unchanged.
+pub struct SettingsAuthority {
+    /// The settings without model selection and per-model configuration.
+    base: [u8; 32],
+    /// The whole settings, including every model's selection and configuration.
+    whole: [u8; 32],
+    selection: Vec<(&'static str, String, [u8; 32])>,
+    aliases: Vec<String>,
+}
+
+impl SettingsAuthority {
+    pub fn new(provider: &dyn ProviderTrait) -> Option<Self> {
+        let mut settings = provider_settings(provider)?;
+        let whole = settings_digest(&settings);
+        let mapping = settings.as_mapping_mut()?;
+        let mut selection = Vec::new();
+        for key in SELECTION_KEYS {
+            let entries = match mapping.remove(key) {
+                Some(serde_yaml::Value::Sequence(entries)) => entries
+                    .into_iter()
+                    .map(|entry| (entry.as_str().map(str::to_owned), entry))
+                    .collect::<Vec<_>>(),
+                Some(serde_yaml::Value::Mapping(entries)) => entries
+                    .into_iter()
+                    .map(|(name, value)| (name.as_str().map(str::to_owned), value))
+                    .collect(),
+                Some(other) => {
+                    // Not a list of entries: it stays part of every model's authority.
+                    mapping.insert(key.into(), other);
+                    continue;
+                }
+                None => continue,
+            };
+            for (name, value) in entries {
+                // An entry that is not a model name names no model.
+                let name = name.unwrap_or_else(|| "\u{0}".to_owned());
+                selection.push((key, name, settings_digest(&value)));
+            }
+        }
+        selection.sort();
+        let mut aliases = Vec::new();
+        if !provider.exact_model_selection() {
+            aliases = crate::traits::model_caps_provider_aliases(provider.base_provider_name());
+            aliases.push(provider.name().to_owned());
+        }
+        Some(Self { base: settings_digest(&settings), whole, selection, aliases })
+    }
+
+    /// The settings that decide which models discovery finds: everything except model
+    /// selection and per-model configuration, which each model's own authority covers.
+    pub fn discovery(&self) -> [u8; 32] {
+        self.base
+    }
+
+    /// The whole settings, so any edit, including model selection, changes it.
+    pub fn whole(&self) -> [u8; 32] {
+        self.whole
+    }
+
+    /// `provider` must be the provider these settings were digested from.
+    pub fn model(&self, provider: &dyn ProviderTrait, model: &str) -> ModelAuthority {
+        let mut hasher = Sha256::new();
+        hasher.update(self.base);
+        for (key, name, value) in &self.selection {
+            if crate::traits::selection_entry_names(name, model, &self.aliases) {
+                hasher.update(key.as_bytes());
+                hasher.update((name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(value);
+            }
+        }
+        hasher.update([u8::from(provider.model_selected(model))]);
+        ModelAuthority(hasher.finalize().into())
+    }
+}
+
+/// A canonical digest: mapping order never changes it.
+fn settings_digest(value: &serde_yaml::Value) -> [u8; 32] {
+    fn feed(hasher: &mut Sha256, value: &serde_yaml::Value) {
+        use serde_yaml::Value;
+        let text = |hasher: &mut Sha256, tag: u8, text: &str| {
+            hasher.update([tag]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        };
+        match value {
+            Value::Null => hasher.update([0]),
+            Value::Bool(value) => hasher.update([1, u8::from(*value)]),
+            Value::Number(number) => text(hasher, 2, &number.to_string()),
+            Value::String(string) => text(hasher, 3, string),
+            Value::Sequence(items) => {
+                hasher.update([4]);
+                hasher.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    feed(hasher, item);
+                }
+            }
+            Value::Mapping(entries) => {
+                let mut entries = entries
+                    .iter()
+                    .map(|(key, value)| (settings_digest(key), settings_digest(value)))
+                    .collect::<Vec<_>>();
+                entries.sort();
+                hasher.update([5]);
+                hasher.update((entries.len() as u64).to_le_bytes());
+                for (key, value) in entries {
+                    hasher.update(key);
+                    hasher.update(value);
+                }
+            }
+            Value::Tagged(tagged) => {
+                text(hasher, 6, &tagged.tag.to_string());
+                feed(hasher, &tagged.value);
+            }
+        }
+    }
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, value);
+    hasher.finalize().into()
+}
+
+/// A copy for the lock-free dispatch snapshot, which must never hold refresh tokens.
+fn dispatch_copy(provider: &dyn ProviderTrait) -> Box<dyn ProviderTrait> {
+    let mut copy = provider.clone_box();
+    let any = copy.as_any_mut();
+    if let Some(provider) = any.downcast_mut::<OpenAICodexProvider>() {
+        provider.oauth_tokens.refresh_token.clear();
+    } else if let Some(provider) = any.downcast_mut::<XAIOAuthProvider>() {
+        provider.oauth_tokens.refresh_token.clear();
+    } else if let Some(provider) = any.downcast_mut::<GoogleAntigravityProvider>() {
+        provider.oauth_tokens.refresh_token.clear();
+    } else if let Some(provider) = any.downcast_mut::<ClaudeCodeProvider>() {
+        provider.oauth_tokens.refresh_token.clear();
+        provider.console_oauth_tokens.refresh_token.clear();
+    }
+    copy
+}
 /// Live dispatch authority, independent of the lock protecting provider objects.
 /// Revisions and OAuth access credentials are published together; observers
 /// never acquire the provider registry lock.
@@ -185,6 +402,8 @@ enum ProviderMutationKind {
     Structural,
     OAuthRotation,
     AuthRevocation,
+    /// Only which models are enabled changed; the other models keep their caps revision.
+    Selection,
 }
 
 /// Publishes the updated provider and its revision together when the edit ends.
@@ -193,6 +412,7 @@ pub struct ProviderMutation<'a> {
     index: usize,
     id: String,
     kind: ProviderMutationKind,
+    before: Option<Box<dyn ProviderTrait>>,
 }
 
 impl Deref for ProviderMutation<'_> {
@@ -217,8 +437,52 @@ impl Drop for ProviderMutation<'_> {
         } else {
             self.kind
         };
+        let kind = match (kind, self.before.take()) {
+            (ProviderMutationKind::Selection, Some(before))
+                if selection_only(before.as_ref(), self.registry.providers[self.index].as_ref()) =>
+            {
+                ProviderMutationKind::Selection
+            }
+            (ProviderMutationKind::Selection, _) => ProviderMutationKind::Structural,
+            (kind, _) => kind,
+        };
         self.registry.finish_mutation(&self.id, kind);
     }
+}
+
+fn settings_value(provider: &dyn ProviderTrait) -> Option<serde_yaml::Value> {
+    let any = provider.as_any();
+    macro_rules! settings {
+        ($($ty:ty),* $(,)?) => {$(
+            if let Some(provider) = any.downcast_ref::<$ty>() {
+                return serde_yaml::to_value(provider).ok();
+            }
+        )*};
+    }
+    settings!(
+        AnthropicProvider, OpenAIProvider, OpenAIResponsesProvider, OpenAICodexProvider,
+        OpenRouterProvider, OllamaProvider, LMStudioProvider, VLLMProvider, GroqProvider,
+        DeepseekProvider, DoubaoProvider, XAIProvider, XAIResponsesProvider, XAIOAuthProvider,
+        GoogleGeminiProvider, GoogleAntigravityProvider, QwenProvider, KimiProvider,
+        ZhipuProvider, MiniMaxProvider, GitHubCopilotProvider, CustomProvider,
+        ClaudeCodeProvider, OpenCodeProvider, LiteLLMProvider,
+    );
+    None
+}
+
+/// Whether a replacement changes only which models are enabled.
+fn selection_only(current: &dyn ProviderTrait, next: &dyn ProviderTrait) -> bool {
+    let settings = |provider: &dyn ProviderTrait| {
+        let mut value = settings_value(provider)?;
+        let mapping = value.as_mapping_mut()?;
+        mapping.remove("enabled_models");
+        mapping.remove("disabled_models");
+        Some(value)
+    };
+    current.name() == next.name()
+        && current.display_name() == next.display_name()
+        && current.base_provider_name() == next.base_provider_name()
+        && settings(current).is_some_and(|current| settings(next) == Some(current))
 }
 
 fn same_oauth_settings(current: &dyn ProviderTrait, next: &dyn ProviderTrait) -> bool {
@@ -280,8 +544,10 @@ pub fn same_claude_oauth_identity(current: &ClaudeCodeProvider, next: &ClaudeCod
         && !old.access_token.is_empty()
         && !new.access_token.is_empty()
         && old.workspace_id == new.workspace_id
-        && (old.workspace_id.as_ref().is_some_and(|id| !id.is_empty())
-            || (!old.refresh_token.is_empty() && old.refresh_token == new.refresh_token))
+        // Tokens observed on disk carry no account id, and a workspace can hold several
+        // accounts: only an unchanged refresh token proves the same login.
+        && !old.refresh_token.is_empty()
+        && old.refresh_token == new.refresh_token
 }
 
 pub fn same_claude_settings_except_active_oauth(
@@ -327,9 +593,12 @@ impl ProviderRegistry {
             auth_epoch: self.auth_epoch(id),
         };
         let oauth = self.get(id).and_then(OAuthDispatchCredential::from_provider);
+        let settings = self.get(id).and_then(SettingsAuthority::new).map(std::sync::Arc::new);
+        let provider = self.get(id).map(|provider| std::sync::Arc::from(dispatch_copy(provider)));
         self.dispatch.send_modify(|snapshot| {
-            if revision.is_some() {
-                snapshot.0.insert(id.to_owned(), ProviderDispatchEntry { authority, oauth });
+            if let (Some(_), Some(provider)) = (revision, provider) {
+                let entry = ProviderDispatchEntry { authority, oauth, provider, settings };
+                snapshot.0.insert(id.to_owned(), entry);
             } else {
                 snapshot.0.remove(id);
             }
@@ -343,16 +612,21 @@ impl ProviderRegistry {
             .providers
             .iter()
             .position(|current| current.name() == name);
-        let same_auth = index.is_some_and(|index| {
-            same_oauth_settings(self.providers[index].as_ref(), provider.as_ref())
-        });
+        let selection = index
+            .is_some_and(|index| selection_only(self.providers[index].as_ref(), provider.as_ref()));
+        let same_auth = selection
+            || index.is_some_and(|index| {
+                same_oauth_settings(self.providers[index].as_ref(), provider.as_ref())
+            });
         self.revision = self.revision.wrapping_add(1);
         self.caps_revision = self.revision;
         if !same_auth {
             self.auth_epochs.insert(name.clone(), self.revision);
         }
-        self.instance_caps_revisions
-            .insert(name.clone(), self.revision);
+        if !selection {
+            self.instance_caps_revisions
+                .insert(name.clone(), self.revision);
+        }
         self.instance_revisions.insert(name.clone(), self.revision);
         if let Some(provider) = provider.as_any_mut().downcast_mut::<XAIOAuthProvider>() {
             provider.notify_quota_observed(self.quota_observed.clone());
@@ -406,6 +680,11 @@ impl ProviderRegistry {
         self.revision = self.revision.wrapping_add(1);
         if !matches!(kind, ProviderMutationKind::OAuthRotation) {
             self.caps_revision = self.revision;
+        }
+        if matches!(
+            kind,
+            ProviderMutationKind::Structural | ProviderMutationKind::AuthRevocation
+        ) {
             self.instance_caps_revisions.insert(id.to_owned(), self.revision);
         }
         if matches!(kind, ProviderMutationKind::AuthRevocation) {
@@ -417,11 +696,28 @@ impl ProviderRegistry {
 
     fn mutation(&mut self, name: &str, kind: ProviderMutationKind) -> Option<ProviderMutation<'_>> {
         let index = self.providers.iter().position(|p| p.name() == name)?;
-        Some(ProviderMutation { registry: self, index, id: name.to_owned(), kind })
+        Some(ProviderMutation { registry: self, index, id: name.to_owned(), kind, before: None })
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<ProviderMutation<'_>> {
         self.mutation(name, ProviderMutationKind::Structural)
+    }
+
+    /// Edits which models are enabled. Any other change is published as structural.
+    pub fn get_mut_for_model_selection(&mut self, name: &str) -> Option<ProviderMutation<'_>> {
+        let mut mutation = self.mutation(name, ProviderMutationKind::Selection)?;
+        mutation.before = Some(mutation.registry.providers[mutation.index].clone_box());
+        Some(mutation)
+    }
+
+    /// The committed dispatch authority of one model, as [`SettingsAuthority`] defines it.
+    pub fn model_authority(&self, id: &str, model: &str) -> Option<ModelAuthority> {
+        self.dispatch.borrow().model_authority(id, model)
+    }
+
+    /// The committed settings of a provider, digested when it was published.
+    pub fn settings_authority(&self, id: &str) -> Option<std::sync::Arc<SettingsAuthority>> {
+        self.dispatch.borrow().settings(id)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &dyn ProviderTrait)> {
@@ -838,6 +1134,349 @@ mod tests {
         load_providers_from_config(temp.path(), &reqwest::Client::new())
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn model_selection_keeps_other_models_on_their_caps_revision() {
+        let mut registry = ProviderRegistry::new();
+        let mut provider = CustomProvider {
+            enabled: true,
+            chat_endpoint: "https://example.invalid/chat".into(),
+            enabled_models: vec!["kept".into(), "dropped".into()],
+            ..Default::default()
+        };
+        registry.add(Box::new(provider.clone()));
+        let caps = registry.instance_caps_revision("custom");
+        let dispatch = registry.dispatch_authority();
+        let kept = dispatch.snapshot().model_authority("custom", "kept");
+        let dropped = dispatch.snapshot().model_authority("custom", "dropped");
+        let revision = registry.instance_revisions()["custom"];
+        registry
+            .get_mut_for_model_selection("custom")
+            .unwrap()
+            .set_model_enabled("dropped", false);
+        assert_eq!(registry.instance_caps_revision("custom"), caps);
+        assert_ne!(registry.instance_revisions()["custom"], revision);
+        assert_eq!(dispatch.snapshot().model_authority("custom", "kept"), kept);
+        assert_ne!(dispatch.snapshot().model_authority("custom", "dropped"), dropped);
+
+        provider.enabled_models.retain(|model| model != "dropped");
+        registry.add(Box::new(provider.clone()));
+        assert_eq!(registry.instance_caps_revision("custom"), caps);
+
+        // A structural edit elsewhere must not make the deselected model current again.
+        registry.get_mut("custom").unwrap().add_custom_model("other".into(), Default::default());
+        assert_ne!(registry.instance_caps_revision("custom"), caps);
+        assert_eq!(dispatch.snapshot().model_authority("custom", "kept"), kept);
+        assert_ne!(dispatch.snapshot().model_authority("custom", "dropped"), dropped);
+
+        registry
+            .get_mut_for_model_selection("custom")
+            .unwrap()
+            .set_model_enabled("dropped", true);
+        let restored = dispatch.snapshot().model_authority("custom", "dropped");
+        assert_eq!(registry.model_authority("custom", "dropped"), restored);
+        let caps = registry.instance_caps_revision("custom");
+        {
+            let mut edit = registry.get_mut_for_model_selection("custom").unwrap();
+            edit.set_model_enabled("kept", false);
+            edit.as_any_mut().downcast_mut::<CustomProvider>().unwrap().api_key = "changed".into();
+        }
+        assert_ne!(registry.instance_caps_revision("custom"), caps);
+        let caps = registry.instance_caps_revision("custom");
+        provider.api_key = "replaced".into();
+        registry.add(Box::new(provider));
+        assert_ne!(registry.instance_caps_revision("custom"), caps);
+    }
+
+    #[test]
+    fn model_authority_ignores_only_other_models() {
+        use crate::traits::CustomModelConfig;
+        let mut provider = CustomProvider {
+            enabled: true,
+            chat_endpoint: "https://example.invalid/chat".into(),
+            enabled_models: vec!["kept".into(), "other".into()],
+            custom_models: HashMap::from([("kept".into(), CustomModelConfig::default())]),
+            ..Default::default()
+        };
+        let authority = |provider: &CustomProvider| {
+            SettingsAuthority::new(provider).unwrap().model(provider, "kept")
+        };
+        let pinned = authority(&provider);
+        provider.enabled_models.retain(|model| model != "other");
+        let other = CustomModelConfig { n_ctx: Some(1), ..Default::default() };
+        provider.custom_models.insert("other".into(), other);
+        assert_eq!(authority(&provider), pinned);
+        provider.custom_models.get_mut("kept").unwrap().n_ctx = Some(1);
+        assert_ne!(authority(&provider), pinned);
+        provider.custom_models.get_mut("kept").unwrap().n_ctx = None;
+        provider.enabled_models.retain(|model| model != "kept");
+        assert_ne!(authority(&provider), pinned, "deselecting the model changes it");
+        provider.enabled_models.push("kept".into());
+        assert_eq!(authority(&provider), pinned);
+        provider.api_key = "changed".into();
+        assert_ne!(authority(&provider), pinned);
+    }
+
+    #[test]
+    fn model_authority_matches_entries_exactly_or_by_provider_alias() {
+        let mut provider = CustomProvider {
+            enabled: true,
+            chat_endpoint: "https://example.invalid/chat".into(),
+            enabled_models: vec!["openai/gpt-4o".into(), "azure/gpt-4o".into()],
+            ..Default::default()
+        };
+        let authority = |provider: &dyn ProviderTrait, model: &str| {
+            SettingsAuthority::new(provider).unwrap().model(provider, model)
+        };
+        let openai = authority(&provider, "openai/gpt-4o");
+        let azure = authority(&provider, "azure/gpt-4o");
+        provider.enabled_models.retain(|model| model != "azure/gpt-4o");
+        assert_eq!(authority(&provider, "openai/gpt-4o"), openai);
+        assert_ne!(authority(&provider, "azure/gpt-4o"), azure);
+        provider.enabled_models.push("azure/gpt-4o".into());
+        assert_eq!(authority(&provider, "azure/gpt-4o"), azure);
+
+        // A provider whose listings accept alias-qualified entries.
+        let mut provider = OpenAIProvider::default();
+        let plain = authority(&provider, "gpt-4o");
+        provider.set_model_enabled("openai/gpt-4o", true);
+        assert_ne!(authority(&provider, "gpt-4o"), plain, "a provider-qualified entry names it");
+        provider.set_model_enabled("other/gpt-4o", true);
+        let qualified = authority(&provider, "gpt-4o");
+        provider.set_model_enabled("other/gpt-4o", false);
+        assert_eq!(authority(&provider, "gpt-4o"), qualified);
+    }
+
+    #[test]
+    fn an_alias_qualified_entry_enables_neither_an_exact_listing_nor_its_authority() {
+        use crate::traits::ModelCapabilities;
+        let router = || OpenRouterProvider { api_key: "key".into(), enabled: true, ..Default::default() };
+        let providers: Vec<Box<dyn ProviderTrait>> = vec![
+            Box::new(router()),
+            Box::new(CustomProvider {
+                enabled: true,
+                chat_endpoint: "https://example.invalid/chat".into(),
+                ..Default::default()
+            }),
+            Box::new(OllamaProvider { enabled: true, ..Default::default() }),
+            Box::new(ProviderInstance::from_inner("router_2", Box::new(router()))),
+        ];
+        for mut provider in providers {
+            let base = provider.base_provider_name().to_owned();
+            assert!(provider.exact_model_selection(), "{base}");
+            let qualified = format!("{base}/vendor/model");
+            let caps = HashMap::from([(
+                qualified.clone(),
+                ModelCapabilities { n_ctx: 8192, ..Default::default() },
+            )]);
+            let listed = |provider: &dyn ProviderTrait| {
+                provider
+                    .get_available_models_from_caps(&caps)
+                    .into_iter()
+                    .find(|model| model.id == "vendor/model")
+                    .expect("the catalog lists the model")
+                    .enabled
+            };
+            let authority = |provider: &dyn ProviderTrait| {
+                SettingsAuthority::new(provider).unwrap().model(provider, "vendor/model")
+            };
+            // The only enabling entry qualifies the id with the provider's name, which an
+            // exact provider never reads as this model, so neither the listing nor the
+            // authority enables it and no turn can be prepared for it.
+            provider.set_model_enabled(&qualified, true);
+            assert!(!listed(provider.as_ref()), "{base}: the listing enabled the model");
+            assert!(!provider.model_selected("vendor/model"), "{base}");
+            // The exact id enables both; removing it changes the model's authority, which
+            // refuses a turn prepared under it.
+            provider.set_model_enabled("vendor/model", true);
+            assert!(listed(provider.as_ref()) && provider.model_selected("vendor/model"), "{base}");
+            let selected = authority(provider.as_ref());
+            provider.set_model_enabled("vendor/model", false);
+            assert!(!listed(provider.as_ref()) && !provider.model_selected("vendor/model"), "{base}");
+            assert_ne!(authority(provider.as_ref()), selected, "{base}");
+        }
+    }
+
+    #[test]
+    fn oauth_account_identity_is_model_authority_but_rotating_secrets_are_not() {
+        let authority = |provider: &dyn ProviderTrait| {
+            let settings = SettingsAuthority::new(provider).unwrap();
+            (settings.model(provider, "model"), settings.discovery())
+        };
+        let mut codex = OpenAICodexProvider::default();
+        codex.enabled_models.push("model".into());
+        codex.oauth_tokens.access_token = "access-a".into();
+        codex.oauth_tokens.refresh_token = "refresh-a".into();
+        codex.oauth_tokens.expires_at = 1;
+        codex.oauth_tokens.chatgpt_account_id = "account-a".into();
+        let pinned = authority(&codex);
+        codex.oauth_tokens.access_token = "access-rotated".into();
+        codex.oauth_tokens.refresh_token = "refresh-rotated".into();
+        codex.oauth_tokens.expires_at = 2;
+        assert_eq!(authority(&codex), pinned, "a rotation keeps the ChatGPT account");
+        codex.oauth_tokens.chatgpt_account_id = "account-b".into();
+        let switched = authority(&codex);
+        assert_ne!(switched.0, pinned.0, "another ChatGPT account changes the model authority");
+        assert_ne!(switched.1, pinned.1, "and what discovery found no longer applies");
+
+        let mut antigravity = GoogleAntigravityProvider::default();
+        antigravity.enabled = true;
+        antigravity.enabled_models.push("model".into());
+        antigravity.oauth_tokens.access_token = "access-a".into();
+        antigravity.oauth_tokens.project_id = "project-a".into();
+        let pinned = authority(&antigravity);
+        antigravity.oauth_tokens.access_token = "access-rotated".into();
+        antigravity.oauth_tokens.expires_at = 2;
+        assert_eq!(authority(&antigravity), pinned, "a rotation keeps the Cloud Code project");
+        antigravity.oauth_tokens.project_id = "project-b".into();
+        let switched = authority(&antigravity);
+        assert_ne!(switched.0, pinned.0, "another Cloud Code project changes the model authority");
+        assert_ne!(switched.1, pinned.1);
+    }
+
+    #[test]
+    fn removing_a_provider_specific_selection_alias_changes_the_model_authority() {
+        fn check(mut provider: Box<dyn ProviderTrait>, model: &str, alias: &str) {
+            let authority = |provider: &dyn ProviderTrait| {
+                SettingsAuthority::new(provider).unwrap().model(provider, model)
+            };
+            provider.set_model_enabled(alias, true);
+            assert!(provider.model_selected(model), "{alias} selects {model}");
+            let pinned = authority(provider.as_ref());
+            provider.set_model_enabled(alias, false);
+            assert!(!provider.model_selected(model), "{alias} no longer selects {model}");
+            assert_ne!(authority(provider.as_ref()), pinned, "removing {alias} keeps {model} current");
+        }
+        check(Box::new(XAIOAuthProvider::default()), "grok-4", "xai/grok-4");
+        check(Box::new(GoogleGeminiProvider::default()), "gemini-2.5-pro", "google/gemini-2.5-pro");
+        check(Box::new(ClaudeCodeProvider::default()), "claude-opus-4-5-20251101", "claude-opus-4-5");
+        check(
+            Box::new(ClaudeCodeProvider::default()),
+            "claude-opus-4-5-20251101",
+            "anthropic/claude-opus-4-5-20251101",
+        );
+        let catalog = refact_core::models_dev::models_dev_snapshot_catalog().as_ref().unwrap();
+        let (key, listed) =
+            crate::models_dev_provider::resolve_models_dev_provider(catalog, "moonshotai")
+                .expect("models.dev lists Moonshot");
+        let (model_key, model) = listed.models.iter().next().expect("Moonshot lists a model");
+        check(Box::new(KimiProvider::default()), model.id.trim(), &format!("{key}/{model_key}"));
+    }
+
+    #[test]
+    fn a_claude_token_saved_without_its_oauth_mode_keeps_its_authority_on_first_refresh() {
+        use crate::claude_code_oauth::{OAuthMode, OAuthTokens};
+        fn tokens(provider: &mut ClaudeCodeProvider, console: bool) -> &mut OAuthTokens {
+            if console {
+                &mut provider.console_oauth_tokens
+            } else {
+                &mut provider.oauth_tokens
+            }
+        }
+        let authority = |provider: &ClaudeCodeProvider| {
+            SettingsAuthority::new(provider).unwrap().model(provider, "model")
+        };
+        for console in [false, true] {
+            let mut claude = ClaudeCodeProvider::default();
+            claude.enabled_models.push("model".into());
+            *tokens(&mut claude, console) = OAuthTokens {
+                access_token: "access-saved".into(),
+                refresh_token: "refresh-saved".into(),
+                expires_at: 1,
+                workspace_id: Some("workspace".into()),
+                oauth_mode: None,
+            };
+            let saved = authority(&claude);
+            // The first engine refresh records the mode the token set belongs to.
+            let refreshed = tokens(&mut claude, console);
+            refreshed.access_token = "access-refreshed".into();
+            refreshed.refresh_token = "refresh-refreshed".into();
+            refreshed.expires_at = 2;
+            refreshed.oauth_mode = Some(if console { OAuthMode::Console } else { OAuthMode::Max });
+            assert_eq!(authority(&claude), saved, "console {console}: the first refresh changed it");
+            tokens(&mut claude, console).workspace_id = Some("another-workspace".into());
+            assert_ne!(authority(&claude), saved, "console {console}: another workspace must differ");
+        }
+    }
+
+    #[test]
+    fn exact_key_providers_never_confuse_a_qualified_model_with_a_bare_one() {
+        let authority = |provider: &dyn ProviderTrait, model: &str| {
+            SettingsAuthority::new(provider).unwrap().model(provider, model)
+        };
+        for base in ["custom", "ollama", "openrouter"] {
+            let mut provider: Box<dyn ProviderTrait> = Box::new(ProviderInstance::from_inner(
+                format!("{base}_2"),
+                create_provider(base).unwrap(),
+            ));
+            let qualified_id = format!("{base}/m");
+            provider.set_model_enabled("m", true);
+            provider.set_model_enabled(&qualified_id, true);
+            let bare = authority(provider.as_ref(), "m");
+            let qualified = authority(provider.as_ref(), &qualified_id);
+            provider.set_model_enabled(&qualified_id, false);
+            assert_eq!(authority(provider.as_ref(), "m"), bare, "{base}: toggling {qualified_id} changed m");
+            provider.set_model_enabled(&qualified_id, true);
+            provider.set_model_enabled("m", false);
+            assert_eq!(
+                authority(provider.as_ref(), &qualified_id),
+                qualified,
+                "{base}: toggling m changed {qualified_id}",
+            );
+            assert_ne!(authority(provider.as_ref(), "m"), bare, "{base}: its own entry changes m");
+        }
+    }
+
+    #[test]
+    fn dispatch_snapshot_never_holds_refresh_tokens() {
+        let mut registry = ProviderRegistry::new();
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "access-fixture".into();
+        provider.oauth_tokens.refresh_token = "refresh-secret".into();
+        registry.add(Box::new(provider));
+        let dispatch = registry.dispatch_authority();
+        let snapshot = dispatch.snapshot();
+        let copy = snapshot.provider("openai_codex").unwrap();
+        let copy = copy.as_any().downcast_ref::<OpenAICodexProvider>().unwrap();
+        assert_eq!(copy.oauth_tokens.access_token, "access-fixture");
+        assert!(copy.oauth_tokens.refresh_token.is_empty());
+        // The snapshot holds settings only as a digest, computed without rotating secrets.
+        assert!(snapshot.settings("openai_codex").is_some());
+        let settings = provider_settings(registry.get("openai_codex").unwrap()).unwrap();
+        let settings = serde_yaml::to_string(&settings).unwrap();
+        assert!(!settings.contains("refresh-secret") && !settings.contains("access-fixture"));
+        assert_eq!(
+            registry.get("openai_codex").unwrap().as_any().downcast_ref::<OpenAICodexProvider>()
+                .unwrap().oauth_tokens.refresh_token,
+            "refresh-secret"
+        );
+    }
+
+    #[test]
+    fn claude_disk_login_change_in_the_same_workspace_advances_the_auth_epoch() {
+        let observe = |access: &str, refresh: &str| {
+            let yaml = format!(
+                "enabled: true\noauth_tokens:\n  access_token: {access}\n  refresh_token: {refresh}\n  expires_at: {}\n  workspace_id: shared-workspace\n",
+                i64::MAX
+            );
+            local_provider_config(
+                BTreeMap::from([("claude_code.yaml".to_owned(), Ok(yaml))]),
+                &["claude_code".to_owned()],
+            )
+        };
+        let mut registry = ProviderRegistry::new();
+        let initial = observe("first-access", "first-refresh");
+        assert_eq!(registry.reconcile_disk(initial, 0, &HashMap::new()), Some(true));
+        let epoch = registry.auth_epoch("claude_code");
+        let revisions = registry.instance_revisions().clone();
+        let rotated = observe("rotated-access", "first-refresh");
+        registry.reconcile_disk(rotated, registry.revision(), &revisions).unwrap();
+        assert_eq!(registry.auth_epoch("claude_code"), epoch, "the same login keeps its epoch");
+        let revisions = registry.instance_revisions().clone();
+        let other = observe("other-access", "other-refresh");
+        registry.reconcile_disk(other, registry.revision(), &revisions).unwrap();
+        assert_ne!(registry.auth_epoch("claude_code"), epoch, "a new login is another account");
     }
 
     #[test]

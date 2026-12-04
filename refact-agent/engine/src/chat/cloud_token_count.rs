@@ -86,12 +86,7 @@ pub(super) fn spawn_input_token_count_task(
     let req = req.clone();
     let model_rec = model_rec.clone();
     let published = published_provider()
-        .filter(|provider| {
-            model_rec
-                .id
-                .split_once('/')
-                .is_some_and(|(id, _)| provider.is_instance(id))
-        })
+        .filter(|provider| provider.is_model(&model_rec.id))
         .or_else(|| PublishedProvider::from_model(&model_rec));
     #[cfg(test)]
     let _ = INPUT_COUNT_LAUNCHES.try_with(|launches| launches.set(launches.get() + 1));
@@ -268,6 +263,27 @@ fn header_names(headers: &HeaderMap) -> Vec<String> {
     headers.keys().map(|key| key.as_str().to_string()).collect()
 }
 
+fn build_cloud_count_request(
+    client: &reqwest::Client,
+    http_parts: &HttpParts,
+) -> Result<reqwest::Request, String> {
+    let mut headers = http_parts.headers.clone();
+    // The bearer the adapter wrote is as secret as one a send binds.
+    if let Some(authorization) = headers.get_mut(reqwest::header::AUTHORIZATION) {
+        authorization.set_sensitive(true);
+    }
+    let mut request = client
+        .post(&http_parts.url)
+        .headers(headers)
+        .header(ACCEPT, "application/json")
+        .json(&http_parts.body)
+        .timeout(CLOUD_TOKEN_COUNT_TIMEOUT);
+    if !http_parts.headers.contains_key(CONTENT_TYPE) {
+        request = request.header(CONTENT_TYPE, "application/json");
+    }
+    request.build().map_err(|err| err.without_url().to_string())
+}
+
 async fn send_cloud_count_request(
     client: &reqwest::Client,
     http_parts: &HttpParts,
@@ -275,19 +291,7 @@ async fn send_cloud_count_request(
     scope: Option<&ProviderScope>,
     check: impl FnOnce(Option<&mut ChatSession>, &ProviderRegistry) -> Result<(), LlmStreamError>,
 ) -> Result<usize, String> {
-    let mut request = client
-        .post(&http_parts.url)
-        .headers(http_parts.headers.clone())
-        .header(ACCEPT, "application/json")
-        .json(&http_parts.body)
-        .timeout(CLOUD_TOKEN_COUNT_TIMEOUT);
-
-    if !http_parts.headers.contains_key(CONTENT_TYPE) {
-        request = request.header(CONTENT_TYPE, "application/json");
-    }
-    let request = request
-        .build()
-        .map_err(|err| err.without_url().to_string())?;
+    let request = build_cloud_count_request(client, http_parts)?;
     check_count_handoff(gcx, scope, check).await?;
     let response = client
         .execute(request)
@@ -498,6 +502,24 @@ mod tests {
                 assert_eq!(usage.output_token_reserve, 8);
             }
         }
+    }
+
+    #[test]
+    fn the_count_request_sends_its_bearer_as_a_sensitive_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Bearer count-secret"),
+        );
+        let parts = HttpParts {
+            url: "https://provider.invalid/v1/messages/count_tokens".into(),
+            headers,
+            body: serde_json::json!({}),
+        };
+        let request = build_cloud_count_request(&reqwest::Client::new(), &parts).unwrap();
+        let authorization = &request.headers()[reqwest::header::AUTHORIZATION];
+        assert_eq!(authorization, "Bearer count-secret");
+        assert!(authorization.is_sensitive(), "the adapter's bearer went out as an ordinary header");
     }
 
     #[tokio::test]

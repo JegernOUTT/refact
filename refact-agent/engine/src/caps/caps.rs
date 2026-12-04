@@ -41,7 +41,7 @@ pub use refact_caps_core::model_records::{
     default_hf_tokenizer_template, normalize_string,
 };
 
-pub use refact_caps_core::code_assistant_caps::CodeAssistantCaps;
+pub use refact_caps_core::code_assistant_caps::{CodeAssistantCaps, DiscoveredModels};
 
 fn resolve_model_caps_for_provider_model(
     model_caps: &HashMap<String, ModelCapabilities>,
@@ -94,6 +94,18 @@ fn model_caps_provider_aliases(provider_name: &str) -> Vec<String> {
     aliases.sort();
     aliases.dedup();
     aliases
+}
+
+/// The id a model's provider lists, selects and authorizes it by: the listed id, kept as
+/// the record's name. The chat id adds the instance only when the listed id does not
+/// already start with it, so for `openrouter/auto` on instance `openrouter` the id after
+/// the instance (`auto`) is not the model's own id.
+pub(crate) fn provider_model_id(model: &BaseModelRecord) -> &str {
+    if model.name.is_empty() {
+        model.id.split_once('/').map_or("", |(_, model)| model)
+    } else {
+        &model.name
+    }
 }
 
 /// Build ChatModelRecord from an AvailableModel and provider runtime info
@@ -325,6 +337,7 @@ fn build_chat_model_record(
             api_key: runtime_api_key.to_string(),
             credential: runtime_credential.cloned(),
             provider_caps_revision: None,
+            provider_model_authority: None,
             auth_token: runtime_auth_token.to_string(),
             tokenizer_api_key: runtime_tokenizer_api_key.to_string(),
             extra_headers,
@@ -424,6 +437,15 @@ struct DiscoveredProvider {
     runtime: crate::providers::traits::ProviderRuntime,
     base_provider_names: Vec<String>,
     models: Vec<AvailableModel>,
+    /// Discovery did not answer in time; `models` is the catalog fallback.
+    timed_out: bool,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test-only discovery outcomes by provider, with the discovery timeout to apply:
+    /// `None` never answers, `Some` answers at once.
+    pub(crate) static DISCOVERY_FIXTURE: (HashMap<String, Option<Vec<AvailableModel>>>, Duration);
 }
 
 fn discover_provider(
@@ -435,19 +457,31 @@ fn discover_provider(
     model_caps: Arc<HashMap<String, ModelCapabilities>>,
 ) -> futures::future::BoxFuture<'static, DiscoveredProvider> {
     Box::pin(async move {
-        let models = match tokio::time::timeout(
-            PROVIDER_MODEL_DISCOVERY_TIMEOUT,
-            provider.fetch_available_models(&http_client, &model_caps),
-        )
-        .await
-        {
-            Ok(models) => models,
+        #[cfg(test)]
+        let fixture = DISCOVERY_FIXTURE
+            .try_with(|(fixture, timeout)| {
+                fixture.get(provider.name()).cloned().map(|answer| (answer, *timeout))
+            })
+            .ok()
+            .flatten();
+        #[cfg(not(test))]
+        let fixture: Option<(Option<Vec<AvailableModel>>, Duration)> = None;
+        let limit = fixture.as_ref().map_or(PROVIDER_MODEL_DISCOVERY_TIMEOUT, |(_, limit)| *limit);
+        let fetch = async {
+            match fixture {
+                Some((Some(models), _)) => models,
+                Some((None, _)) => std::future::pending().await,
+                None => provider.fetch_available_models(&http_client, &model_caps).await,
+            }
+        };
+        let (models, timed_out) = match tokio::time::timeout(limit, fetch).await {
+            Ok(models) => (models, false),
             Err(_) => {
                 warn!(
                     "Timed out fetching available models for provider '{}'; using model_caps fallback",
                     provider.name()
                 );
-                provider.get_available_models_from_caps(&model_caps)
+                (provider.get_available_models_from_caps(&model_caps), true)
             }
         };
         DiscoveredProvider {
@@ -456,8 +490,22 @@ fn discover_provider(
             runtime,
             base_provider_names,
             models,
+            timed_out,
         }
     })
+}
+
+fn discovery_base_provider_names(
+    provider: &dyn crate::providers::traits::ProviderTrait,
+    runtime: &crate::providers::traits::ProviderRuntime,
+) -> Vec<String> {
+    let mut base_provider_names = vec![provider.base_provider_name().to_string()];
+    if runtime.name != provider.name() {
+        base_provider_names.push(provider.name().to_string());
+    }
+    base_provider_names.sort();
+    base_provider_names.dedup();
+    base_provider_names
 }
 
 fn discover_provider_models(
@@ -484,13 +532,7 @@ fn discover_provider_models(
                 continue;
             }
 
-            let mut base_provider_names = vec![provider.base_provider_name().to_string()];
-            if runtime.name != provider.name() {
-                base_provider_names.push(provider.name().to_string());
-            }
-            base_provider_names.sort();
-            base_provider_names.dedup();
-
+            let base_provider_names = discovery_base_provider_names(provider.as_ref(), &runtime);
             enabled_providers.push((provider, runtime, base_provider_names));
         }
 
@@ -530,9 +572,8 @@ async fn populate_chat_models_from_providers(
         let mut auth_epochs = HashMap::new();
         for (id, provider) in registry.iter() {
             let unchanged = reuse.is_some_and(|(_, revisions)| {
-                registry
-                    .instance_caps_revision(id)
-                    .is_some_and(|revision| revisions.get(id) == Some(&revision))
+                // A model-selection edit changes the inventory but not every model's send pin.
+                revisions.get(id).is_some_and(|revision| registry.instance_revisions().get(id) == Some(revision))
             });
             providers.push((id.to_owned(), unchanged));
             if unchanged {
@@ -550,25 +591,10 @@ async fn populate_chat_models_from_providers(
         }
         (providers, snapshot, auth_epochs)
     };
-    let discovered = discover_provider_models(
-        providers_snapshot,
-        gcx.http_client.clone(),
-        caps.model_caps.clone(),
-    )
-    .await;
-    let mut discovered: HashMap<_, _> = discovered
-        .into_iter()
-        .map(|mut provider| {
-            if let Some(epoch) = auth_epochs.get(provider.provider.name()) {
-                provider.runtime.extra_headers.insert(
-                    crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
-                    epoch.to_string(),
-                );
-            }
-            (provider.provider.name().to_owned(), provider)
-        })
-        .collect();
-
+    let mut discovered: HashMap<_, _> = discover_provider_models(
+        providers_snapshot, gcx.http_client.clone(), caps.model_caps.clone(),
+    ).await.into_iter().map(|provider| (provider.provider.name().to_owned(), provider)).collect();
+    let previous = gcx.client_state_refresh.discovery();
     let mut previous_models: HashMap<&str, Vec<_>> = HashMap::new();
     if let Some((previous, _)) = reuse {
         for (id, record) in &previous.chat_models {
@@ -583,6 +609,10 @@ async fn populate_chat_models_from_providers(
     for (id, unchanged) in providers {
         if unchanged {
             if let Some((previous, _)) = reuse {
+                // Keep the exact listed ids and their discovery authorities alongside the public records.
+                if let Some(metadata) = previous.discovered_models.get(&id) {
+                    caps.discovered_models.insert(id.clone(), metadata.clone());
+                }
                 if let Some(names) = previous.provider_base_names.get(&id) {
                     caps.provider_base_names.insert(id.clone(), names.clone());
                 }
@@ -594,10 +624,48 @@ async fn populate_chat_models_from_providers(
                         .map(|(id, record)| (id.clone(), record.clone())),
                 );
             }
-        } else if let Some(provider) = discovered.remove(&id) {
+        } else if let Some(mut provider) = discovered.remove(&id) {
+            let auth_epoch = auth_epochs.get(provider.provider.name()).copied();
+            // Discovery that did not answer withdraws nothing: what the last discovery found
+            // stays while the provider's identity, account and each model's authority are
+            // unchanged, as for local projections.
+            let reused = previous.as_ref().filter(|_| provider.timed_out).and_then(|previous| {
+                previous.reusable_models(provider.provider.as_ref(), auth_epoch)
+            });
+            if let Some(reused) = reused {
+                provider.models.retain(|model| reused.iter().all(|kept| kept.id != model.id));
+                provider.models.splice(0..0, reused);
+            }
+            if let Some(epoch) = auth_epoch {
+                provider.runtime.extra_headers.insert(
+                    crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+                    epoch.to_string(),
+                );
+            }
+            let models = discovered_model_metadata(
+                provider.provider.as_ref(),
+                auth_epoch,
+                provider.models.clone(),
+            );
+            caps.discovered_models.insert(provider.provider.name().to_owned(), Arc::new(models));
             add_discovered_chat_models(caps, std::iter::once(provider));
         }
     }
+}
+
+pub(crate) fn discovered_model_metadata(
+    provider: &dyn crate::providers::traits::ProviderTrait,
+    auth_epoch: Option<u64>,
+    models: Vec<AvailableModel>,
+) -> DiscoveredModels {
+    let model_authorities = refact_providers::SettingsAuthority::new(provider)
+        .map(|settings| {
+            models.iter().filter(|model| model.enabled).map(|model| {
+                (model.id.clone(), settings.model(provider, &model.id).digest())
+            }).collect()
+        })
+        .unwrap_or_default();
+    DiscoveredModels { auth_epoch, models, model_authorities }
 }
 
 fn add_discovered_chat_models(
@@ -1007,55 +1075,66 @@ fn apply_model_defaults(caps: &mut CodeAssistantCaps, user_defaults: ProviderDef
 
 pub(crate) async fn project_local_caps(
     gcx: Arc<GlobalContext>,
-    providers: Vec<(u64, Box<dyn crate::providers::traits::ProviderTrait>)>,
-    previous: Option<(Arc<CodeAssistantCaps>, HashMap<String, u64>)>,
+    providers: Vec<(Box<dyn crate::providers::traits::ProviderTrait>, Option<u64>)>,
+    discovery: Option<Arc<crate::global_context::Discovery>>,
     defaults: ProviderDefaults,
 ) -> Result<(CodeAssistantCaps, Vec<String>, RootNeutralDefaults, ProjectDefaults), String> {
     use refact_core::provider_types::ModelSource;
 
     let mut caps = CodeAssistantCaps::default();
     let mut pending = Vec::new();
-    if let Some((previous, _)) = &previous {
-        caps.model_caps = previous.model_caps.clone();
-        caps.metadata = previous.metadata.clone();
-        caps.caps_version = previous.caps_version;
+    if let Some(discovery) = &discovery {
+        caps.model_caps = discovery.caps.model_caps.clone();
+        caps.metadata = discovery.caps.metadata.clone();
+        caps.caps_version = discovery.caps.caps_version;
     } else {
         caps.model_caps = Arc::new(get_model_caps(gcx.clone(), false).await?);
     }
     let mut local = Vec::new();
-    for (revision, provider) in providers {
-        let Ok(runtime) = provider.build_runtime() else {
+    // `auth_epoch` belongs to the provider state each provider was copied from, so every
+    // record below is built and stamped under one account.
+    for (provider, auth_epoch) in providers {
+        let Ok(mut runtime) = provider.build_runtime() else {
             continue;
         };
         if !runtime.enabled {
             continue;
         }
-        if let Some((previous, revisions)) = &previous {
-            if revisions.get(provider.name()) == Some(&revision) {
-                if let Some(names) = previous.provider_base_names.get(&runtime.name) {
-                    caps.provider_base_names
-                        .insert(runtime.name.clone(), names.clone());
-                }
-                caps.chat_models.extend(
-                    previous
-                        .chat_models
-                        .iter()
-                        .filter(|(id, _)| {
-                            id.split_once('/')
-                                .is_some_and(|(prefix, _)| prefix == runtime.name)
-                        })
-                        .map(|(id, model)| (id.clone(), model.clone())),
-                );
-                continue;
-            }
+        if let Some(epoch) = auth_epoch {
+            runtime.extra_headers.insert(
+                crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+                epoch.to_string(),
+            );
         }
-        if matches!(
-            provider.model_source(),
-            ModelSource::Api | ModelSource::Local
-        ) {
+        let reused = discovery.as_ref().and_then(|discovery| {
+            discovery.reusable_models(provider.as_ref(), auth_epoch)
+        });
+        if reused.is_none()
+            && matches!(provider.model_source(), ModelSource::Api | ModelSource::Local)
+        {
             pending.push(provider.name().to_owned());
         }
-        let models = provider.get_available_models_from_caps(&caps.model_caps);
+        let models = provider
+            .get_available_models_from_caps(&caps.model_caps)
+            .into_iter()
+            .filter(|model| {
+                reused.as_ref().is_none_or(|reused| reused.iter().all(|kept| kept.id != model.id))
+            })
+            .collect();
+        if let Some(reused) = reused {
+            // Only discovered metadata is reused: runtime, endpoint and headers come from
+            // the committed provider.
+            let metadata = discovered_model_metadata(provider.as_ref(), auth_epoch, reused.clone());
+            caps.discovered_models.insert(provider.name().to_owned(), Arc::new(metadata));
+            local.push(DiscoveredProvider {
+                index: local.len(),
+                provider: provider.clone_box(),
+                runtime: runtime.clone(),
+                base_provider_names: discovery_base_provider_names(provider.as_ref(), &runtime),
+                models: reused,
+                timed_out: false,
+            });
+        }
         let base_provider_names = vec![provider.base_provider_name().to_owned()];
         local.push(DiscoveredProvider {
             index: local.len(),
@@ -1063,6 +1142,7 @@ pub(crate) async fn project_local_caps(
             runtime,
             base_provider_names,
             models,
+            timed_out: false,
         });
     }
     add_discovered_chat_models(&mut caps, local);
@@ -1076,6 +1156,55 @@ pub(crate) async fn project_local_caps(
     let project = ProjectDefaults::load(project_root).await;
     global_defaults.apply(&mut caps, &project.overrides);
     Ok((caps, pending, global_defaults, project))
+}
+
+/// Projects one model from a committed provider without reading configuration from disk.
+/// `discovered` is metadata of a discovery-only model, rebuilt under `provider`; the
+/// provider's own catalog and custom models take precedence. `auth_epoch` must belong to
+/// the same provider state. Only listings of `provider_model`, the id the provider lists
+/// the model by, are projected: another listed id with the same chat id never takes its
+/// place.
+pub(crate) fn project_committed_model(
+    provider: &dyn crate::providers::traits::ProviderTrait,
+    auth_epoch: Option<u64>,
+    model_caps: &Arc<HashMap<String, ModelCapabilities>>,
+    model_id: &str,
+    provider_model: &str,
+    discovered: Option<&AvailableModel>,
+) -> Option<Arc<ChatModelRecord>> {
+    let mut runtime = provider.build_runtime().ok().filter(|runtime| runtime.enabled)?;
+    if let Some(epoch) = auth_epoch {
+        runtime.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+            epoch.to_string(),
+        );
+    }
+    let mut caps = CodeAssistantCaps { model_caps: model_caps.clone(), ..Default::default() };
+    let mut projected = Vec::new();
+    if let Some(model) = discovered.filter(|model| model.id == provider_model) {
+        projected.push(DiscoveredProvider {
+            index: 0,
+            provider: provider.clone_box(),
+            runtime: runtime.clone(),
+            base_provider_names: discovery_base_provider_names(provider, &runtime),
+            models: vec![model.clone()],
+            timed_out: false,
+        });
+    }
+    let mut models = provider.get_available_models_from_caps(model_caps);
+    models.retain(|model| model.id == provider_model);
+    projected.push(DiscoveredProvider {
+        index: projected.len(),
+        provider: provider.clone_box(),
+        runtime,
+        base_provider_names: vec![provider.base_provider_name().to_owned()],
+        models,
+        timed_out: false,
+    });
+    add_discovered_chat_models(&mut caps, projected);
+    apply_model_caps_to_all_chat_models(&mut caps);
+    remove_legacy_refact_models_from_caps(&mut caps);
+    caps.chat_models.get(model_id).cloned()
 }
 
 fn validate_default_models(caps: &CodeAssistantCaps) -> Result<(), String> {
@@ -1503,6 +1632,8 @@ mod tests {
         };
         let initial = full_refresh.await;
         assert!(initial.chat_models.contains_key("unrelated/first"));
+        let unrelated_inventory = &initial.discovered_models["unrelated"];
+        assert!(unrelated_inventory.models.iter().any(|m| m.id == "first" && m.enabled));
         assert!(initial.chat_models.contains_key("custom/test-model"));
 
         for (settings, expected_endpoint) in [
@@ -1523,6 +1654,7 @@ mod tests {
             };
             assert!(starts.try_recv().is_err());
             assert!(caps.chat_models.contains_key("unrelated/first"));
+            assert!(Arc::ptr_eq(&caps.discovered_models["unrelated"], unrelated_inventory));
             assert_eq!(
                 caps.chat_models
                     .get("custom/test-model")

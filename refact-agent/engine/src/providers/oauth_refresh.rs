@@ -167,6 +167,12 @@ pub(crate) struct RefreshReceipt {
     expires_at: i64,
     structural_revision: u64,
     base: String,
+    /// The caller enforces the selected model's own authority, so unrelated structural
+    /// edits of the provider do not invalidate this credential.
+    model_pinned: bool,
+    /// The selected model's own authority when the receipt was resolved, for pinned
+    /// receipts: edits elsewhere on the provider and same-account rotations keep it.
+    model_authority: Option<refact_providers::ModelAuthority>,
 }
 
 impl RefreshReceipt {
@@ -190,19 +196,46 @@ impl RefreshReceipt {
             model,
             expires_at: i64::MAX,
             base,
+            model_pinned: false,
+            model_authority: None,
         }
     }
 
     pub(crate) async fn ensure_current(&self, gcx: &GlobalContext) -> Result<(), String> {
         let authority = &gcx.provider_dispatch_authority;
-        if authority.is_closed() || self.expires_at <= chrono::Utc::now().timestamp_millis() {
+        let snapshot = authority.snapshot();
+        if authority.is_closed() {
             return Err(self.unavailable());
         }
-        let current = authority.snapshot().instance(&self.provider_id);
-        if current.auth_epoch != Some(self.auth_epoch)
-            || current.revision != Some(self.instance_revision)
-            || current.caps_revision != Some(self.structural_revision)
-        {
+        let current = snapshot.instance(&self.provider_id);
+        let unchanged = current.auth_epoch == Some(self.auth_epoch)
+            && match self.model_authority {
+                // The account is unchanged and so is the model's own authority; the send
+                // binds the newest committed bearer.
+                Some(pinned) => {
+                    let model = crate::caps::provider_model_id(&self.model);
+                    snapshot.model_authority(&self.provider_id, model) == Some(pinned)
+                }
+                None => {
+                    current.revision == Some(self.instance_revision)
+                        && current.caps_revision == Some(self.structural_revision)
+                }
+            };
+        let now = chrono::Utc::now().timestamp_millis();
+        let usable = unchanged
+            && match self.model_authority {
+                // The send binds the newest committed bearer of this account, so that
+                // bearer, not the one this receipt sampled, has to be usable.
+                Some(_) => match resolve_oauth_model_in(&self.model, || Some(&*snapshot), true) {
+                    Ok(Some(committed)) => committed.usable(),
+                    Ok(None) => self.expires_at > now,
+                    Err(_) => false,
+                },
+                // Any rotation refuses an unpinned receipt, so its own credential is the
+                // committed one.
+                None => self.expires_at > now,
+            };
+        if !usable {
             return Err(self.unavailable());
         }
         Ok(())
@@ -216,20 +249,38 @@ impl RefreshReceipt {
     }
 
     fn usable(&self) -> bool {
-        let bearer = if matches!(self.base.as_str(), "openai_codex" | "xai_oauth") {
+        !self.bearer().is_empty() && self.expires_at > chrono::Utc::now().timestamp_millis()
+    }
+
+    pub(crate) fn bearer(&self) -> &str {
+        if matches!(self.base.as_str(), "openai_codex" | "xai_oauth") {
             &self.model.api_key
         } else {
             &self.model.auth_token
-        };
-        !bearer.is_empty() && self.expires_at > chrono::Utc::now().timestamp_millis()
+        }
     }
+
+    pub(crate) fn structural_revision(&self) -> u64 {
+        self.structural_revision
+    }
+}
+
+/// The newest committed bearer and its expiry for a prepared OAuth model, checked in
+/// `snapshot` against the model's auth epoch. The caller verifies the model's own
+/// dispatch authority in the same snapshot.
+pub(crate) fn committed_oauth_bearer(
+    snapshot: &refact_providers::ProviderDispatchSnapshot,
+    model: &BaseModelRecord,
+) -> Result<Option<(String, i64)>, String> {
+    Ok(resolve_oauth_model_in(model, || Some(snapshot), true)?
+        .map(|receipt| (receipt.bearer().to_owned(), receipt.expires_at)))
 }
 
 pub(crate) async fn resolve_live_oauth_model(
     gcx: &GlobalContext,
     model: &BaseModelRecord,
 ) -> Result<Option<BaseModelRecord>, String> {
-    let receipt = resolve_oauth_model(gcx, model)?;
+    let receipt = resolve_oauth_model(gcx, model, false)?;
     if let Some(receipt) = &receipt {
         if !receipt.usable() {
             return Err(receipt.unavailable());
@@ -242,6 +293,17 @@ pub(crate) async fn resolve_live_oauth_model(
 fn resolve_oauth_model(
     gcx: &GlobalContext,
     model: &BaseModelRecord,
+    model_pinned: bool,
+) -> Result<Option<RefreshReceipt>, String> {
+    let authority = &gcx.provider_dispatch_authority;
+    let snapshot = || (!authority.is_closed()).then(|| authority.snapshot());
+    resolve_oauth_model_in(model, snapshot, model_pinned)
+}
+
+fn resolve_oauth_model_in<S: std::ops::Deref<Target = refact_providers::ProviderDispatchSnapshot>>(
+    model: &BaseModelRecord,
+    snapshot: impl FnOnce() -> Option<S>,
+    model_pinned: bool,
 ) -> Result<Option<RefreshReceipt>, String> {
     use crate::providers::claude_code::CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER;
     use refact_core::claude_backend::{
@@ -289,11 +351,7 @@ fn resolve_oauth_model(
     }
 
     let missing = || format!("OAuth credentials for provider '{id}' changed or are unavailable");
-    let authority = &gcx.provider_dispatch_authority;
-    if authority.is_closed() {
-        return Err(missing());
-    }
-    let snapshot = authority.snapshot();
+    let snapshot = snapshot().ok_or_else(missing)?;
     let current = snapshot.instance(id);
     let auth_epoch = model_oauth_auth_epoch(model).ok_or_else(missing)?;
     if current.auth_epoch != Some(auth_epoch) {
@@ -301,12 +359,20 @@ fn resolve_oauth_model(
     }
     let instance_revision = current.revision.ok_or_else(missing)?;
     let structural_revision = current.caps_revision.ok_or_else(missing)?;
-    if model.provider_caps_revision.is_some_and(|pinned| pinned != structural_revision)
+    let model_authority = if model_pinned {
+        let model = crate::caps::provider_model_id(model);
+        Some(snapshot.model_authority(id, model).ok_or_else(missing)?)
+    } else {
+        None
+    };
+    let provider_pinned = model
+        .provider_caps_revision
+        .is_some_and(|pinned| pinned != structural_revision)
         || model
             .extra_headers
             .get(OAUTH_CAPS_REVISION_HEADER)
-            .is_some_and(|pinned| pinned.parse::<u64>().ok() != Some(structural_revision))
-    {
+            .is_some_and(|pinned| pinned.parse::<u64>().ok() != Some(structural_revision));
+    if provider_pinned && !model_pinned {
         return Err(missing());
     }
     let credential = snapshot
@@ -352,6 +418,8 @@ fn resolve_oauth_model(
         expires_at,
         structural_revision,
         base: base.to_owned(),
+        model_pinned,
+        model_authority,
     }))
 }
 
@@ -374,7 +442,7 @@ impl RefreshReceipt {
     fn stamp(&self) -> RefreshStamp {
         RefreshStamp {
             epoch: self.auth_epoch,
-            structural_revision: Some(self.structural_revision),
+            structural_revision: (!self.model_pinned).then_some(self.structural_revision),
         }
     }
 }
@@ -402,7 +470,23 @@ pub(crate) async fn prepare_oauth_dispatch_receipt(
     gcx: &Arc<GlobalContext>,
     model: &BaseModelRecord,
 ) -> Result<Option<RefreshReceipt>, String> {
-    let Some(receipt) = resolve_oauth_model(gcx, model)? else {
+    prepare_oauth_receipt(gcx, model, false).await
+}
+
+/// For a caller that enforces the selected model's own dispatch authority.
+pub(crate) async fn prepare_pinned_oauth_dispatch_receipt(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+) -> Result<Option<RefreshReceipt>, String> {
+    prepare_oauth_receipt(gcx, model, true).await
+}
+
+async fn prepare_oauth_receipt(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+    model_pinned: bool,
+) -> Result<Option<RefreshReceipt>, String> {
+    let Some(receipt) = resolve_oauth_model(gcx, model, model_pinned)? else {
         return Ok(None);
     };
     if receipt.usable() {
@@ -420,13 +504,31 @@ pub(crate) async fn refresh_oauth_model_for_retry(
     model: &BaseModelRecord,
     status: reqwest::StatusCode,
 ) -> Result<Option<RefreshReceipt>, String> {
+    refresh_model_for_retry(gcx, model, status, false).await
+}
+
+/// For a caller that enforces the selected model's own dispatch authority.
+pub(crate) async fn refresh_pinned_oauth_model_for_retry(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+    status: reqwest::StatusCode,
+) -> Result<Option<RefreshReceipt>, String> {
+    refresh_model_for_retry(gcx, model, status, true).await
+}
+
+async fn refresh_model_for_retry(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+    status: reqwest::StatusCode,
+    model_pinned: bool,
+) -> Result<Option<RefreshReceipt>, String> {
     if !matches!(
         status,
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
     ) {
         return Ok(None);
     }
-    let Some(receipt) = resolve_oauth_model(gcx, model)? else {
+    let Some(receipt) = resolve_oauth_model(gcx, model, model_pinned)? else {
         return Ok(None);
     };
     refresh_oauth_for_dispatch(gcx, receipt, model, Some(status)).await
@@ -481,9 +583,11 @@ async fn refresh_oauth_for_dispatch(
     if !refreshed {
         return Ok(None);
     }
-    let renewed = resolve_oauth_model(gcx, &receipt.model)?
+    let renewed = resolve_oauth_model(gcx, &receipt.model, receipt.model_pinned)?
         .ok_or_else(|| receipt.unavailable())?;
-    if !renewed.usable() || renewed.structural_revision != receipt.structural_revision {
+    if !renewed.usable()
+        || (!receipt.model_pinned && renewed.structural_revision != receipt.structural_revision)
+    {
         return Err(renewed.unavailable());
     }
     Ok(Some(renewed))
@@ -2932,7 +3036,7 @@ mod tests {
         .await;
         let generation = gcx.client_state_refresh.caps_generation();
 
-        let rotated = yaml("rotated", "rotated-refresh", "workspace-a");
+        let rotated = yaml("rotated", "old-refresh", "workspace-a");
         config_store::write_provider_config(
             &gcx.config_dir,
             id,

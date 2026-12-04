@@ -3454,14 +3454,29 @@ async fn run_llm_generation_with_progress(
         None
     };
     let scope = instant_settings::capture_provider_scope();
+    let draft = scope.as_ref().and_then(|scope| scope.pin.draft_receipt.clone());
     let (caps, authorities) = instant_settings::published_caps_with_authority(&gcx)
         .await
         .map_err(|e| e.message)?;
-    let model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
-    let published_provider = (admitted_send || scope.is_some())
-        .then(|| super::stream_core::PublishedProvider::new(&model_rec.base.id, &authorities));
-    if let Some(provider) = &published_provider {
-        provider.verify_published(&gcx.provider_dispatch_authority)?;
+    let mut model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
+    let mut published_provider = (admitted_send || scope.is_some()).then(|| match &draft {
+        Some(receipt) => receipt.provider_pin(&model_rec.base.id),
+        None => super::stream_core::PublishedProvider::published(&model_rec.base.id, &authorities),
+    });
+    if let Some(provider) = &mut published_provider {
+        if provider.verify_published(&gcx.provider_dispatch_authority).is_err() {
+            if draft.is_some() {
+                // A confirmed draft dispatches only under the authority and the account it
+                // was resolved under; it is never re-resolved.
+                return Err(SETTINGS_DISPATCH_REFUSED.to_owned().into());
+            }
+            // Published caps lag a provider edit: prepare with the committed runtime.
+            let (committed, current) = super::stream_core::committed_chat_model(
+                &gcx, &model_rec.base, &authorities,
+            )?;
+            model_rec = committed;
+            *provider = current;
+        }
     }
     let execution_current = |session: &ChatSession| {
         goal_execution.as_ref().map_or(true, |pin| pin.matches(session))

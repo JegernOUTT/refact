@@ -125,6 +125,26 @@ pub fn build_models_dev_available_models(
     Ok(models)
 }
 
+/// The selection [`build_models_dev_available_models`] applies to the catalog model
+/// listed as `model_id`.
+pub fn models_dev_model_selected(
+    catalog: &ModelsDevCatalog,
+    config: &ModelsDevProviderConfig,
+    enabled_models: &[String],
+    model_id: &str,
+) -> bool {
+    let enabled_set: HashSet<&str> = enabled_models.iter().map(|s| s.as_str()).collect();
+    let Some((provider_key, provider)) = resolve_models_dev_provider(catalog, &config.provider_id)
+    else {
+        return false;
+    };
+    let provider_aliases = provider_aliases(provider_key, provider);
+    provider.models.iter().any(|(model_key, model)| {
+        model.id.trim() == model_id
+            && is_model_enabled(&enabled_set, &provider_aliases, &model_aliases(model_key, model))
+    })
+}
+
 pub fn models_dev_runtime_endpoint(
     catalog: &ModelsDevCatalog,
     config: &ModelsDevProviderConfig,

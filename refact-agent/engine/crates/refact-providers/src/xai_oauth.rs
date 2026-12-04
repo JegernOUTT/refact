@@ -292,9 +292,7 @@ impl XAIOAuthProvider {
                 .or_else(|| resolve_model_caps(model_caps, &format!("xai_oauth/{id}")))
                 .or_else(|| resolve_model_caps(model_caps, id))
                 .map(|resolved| resolved.caps);
-            let enabled = enabled_set.contains(id)
-                || enabled_set.contains(format!("xai/{id}").as_str())
-                || enabled_set.contains(format!("xai_oauth/{id}").as_str());
+            let enabled = live_model_enabled(&enabled_set, id);
             // UNKNOWN_N_CTX is 0: this provider never fabricates a context size.
             let available = available_model_from_catalog_and_live(
                 id,
@@ -496,10 +494,24 @@ impl XAIOAuthProvider {
     }
 }
 
+/// The selection the live `/v1/models` listing applies: an entry naming the model bare,
+/// as `xai/{id}` or as `xai_oauth/{id}`.
+fn live_model_enabled(enabled_set: &std::collections::HashSet<&str>, id: &str) -> bool {
+    enabled_set.contains(id)
+        || enabled_set.contains(format!("xai/{id}").as_str())
+        || enabled_set.contains(format!("xai_oauth/{id}").as_str())
+}
+
 #[async_trait]
 impl ProviderTrait for XAIOAuthProvider {
     fn name(&self) -> &str {
         "xai_oauth"
+    }
+
+    fn model_selected(&self, model_id: &str) -> bool {
+        let enabled_set = self.enabled_models.iter().map(String::as_str).collect();
+        live_model_enabled(&enabled_set, model_id)
+            || crate::traits::default_model_selected(self, model_id)
     }
 
     fn display_name(&self) -> &str {

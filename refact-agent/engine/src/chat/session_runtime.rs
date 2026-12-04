@@ -954,10 +954,9 @@ pub(super) async fn create_fresh_ordinary_chat(
         let authority = &app.gcx.provider_dispatch_authority;
         let provider = authority.snapshot();
         let model = &unpublished.thread.model;
-        let provider_id = model.split('/').next().unwrap_or_default();
-        if authority.is_closed()
-            || provider.instance(provider_id).caps_revision != published.provider_revisions.get(provider_id).copied()
-        {
+        // The selected model's own authority decides; edits to other models do not.
+        let pin = super::stream_core::PublishedProvider::published(model, &published);
+        if authority.is_closed() || !pin.matches(&provider) {
             break 'commit Err(FreshChatError::Invalid(super::draft_settings::DraftError::Unavailable(model.clone())));
         }
         let result = super::trajectories::bind_fresh_writer(

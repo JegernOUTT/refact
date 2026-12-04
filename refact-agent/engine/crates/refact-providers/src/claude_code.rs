@@ -1054,6 +1054,12 @@ impl ProviderTrait for ClaudeCodeProvider {
         "claude_code"
     }
 
+    fn model_selected(&self, model_id: &str) -> bool {
+        let enabled_set = self.enabled_models.iter().map(String::as_str).collect();
+        claude_live_model_is_enabled(&enabled_set, model_id, claude_api_id_without_date(model_id))
+            || crate::traits::default_model_selected(self, model_id)
+    }
+
     fn display_name(&self) -> &str {
         "Claude Code"
     }
@@ -1447,18 +1453,13 @@ fn claude_available_models_from_live(
     model_caps: &HashMap<String, ModelCapabilities>,
 ) -> Vec<AvailableModel> {
     let enabled_set: HashSet<_> = provider.enabled_models.iter().map(String::as_str).collect();
-    let date_regex = regex::Regex::new(r"^(.+?)-\d{8}$").expect("valid static regex");
     let mut models = Vec::new();
 
     for api_model in api_models {
         let Some(api_id) = claude_live_string(api_model, &["id"]) else {
             continue;
         };
-        let api_id_without_date = date_regex
-            .captures(&api_id)
-            .and_then(|caps| caps.get(1))
-            .map(|matched| matched.as_str())
-            .unwrap_or(&api_id);
+        let api_id_without_date = claude_api_id_without_date(&api_id);
         let resolved = resolve_claude_code_api_model_caps(model_caps, api_id_without_date);
         if resolved.is_none() {
             tracing::warn!(
@@ -1533,6 +1534,14 @@ fn claude_available_models_from_live(
     merge_custom_models(&mut models, &provider.custom_models, &enabled_set);
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models
+}
+
+fn claude_api_id_without_date(api_id: &str) -> &str {
+    static DATE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    DATE.get_or_init(|| regex::Regex::new(r"^(.+?)-\d{8}$").expect("valid static regex"))
+        .captures(api_id)
+        .and_then(|caps| caps.get(1))
+        .map_or(api_id, |matched| matched.as_str())
 }
 
 fn claude_live_model_is_enabled(
