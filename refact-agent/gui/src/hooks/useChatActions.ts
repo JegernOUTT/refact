@@ -194,7 +194,10 @@ export function useHistoryEdit(chatId: string) {
   };
 }
 
-export function useChatActions(explicitChatId?: string) {
+export function useChatActions(
+  explicitChatId?: string,
+  { composerOwnsDraftImages = false } = {},
+) {
   const dispatch = useAppDispatch();
   const store = useAppStore();
   const config = useAppSelector(selectConfig);
@@ -303,6 +306,10 @@ export function useChatActions(explicitChatId?: string) {
           dispatch(clearManualPreviewItems({ chatId: sentChatId }));
         }
         if (
+          !(
+            composerOwnsDraftImages &&
+            selectRuntimeById(stateAtSend, chatId)?.draft_settings
+          ) &&
           selectThreadImagesById(stateAfterSend, sentChatId) === attachedImages
         )
           dispatch(resetThreadImages({ id: sentChatId }));
@@ -320,6 +327,7 @@ export function useChatActions(explicitChatId?: string) {
       chatId,
       buildMessageContent,
       attachedImages,
+      composerOwnsDraftImages,
       dispatch,
       store,
       sendImmediately,

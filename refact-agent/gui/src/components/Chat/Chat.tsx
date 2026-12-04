@@ -96,7 +96,9 @@ const ChatSurface: React.FC<ChatProps> = ({
   );
   const showTerminalWorkbench = !isBuddyChat && workspaceAvailability.terminal;
 
-  const { submit, abort, regenerate } = useChatActions(chatId);
+  const { submit, abort, regenerate } = useChatActions(chatId, {
+    composerOwnsDraftImages: !isCompanionChat,
+  });
   const historyEdit = useHistoryEditDraft(chatId);
 
   useEffect(() => {

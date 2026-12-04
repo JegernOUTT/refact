@@ -102,6 +102,7 @@ import {
   selectTurnProgressById,
   selectManualPreviewItemsById,
   removeManualPreviewItem,
+  resetThreadImages,
   setThreadMode,
   DEFAULT_MODE,
   selectIsBuddyChat,
@@ -487,20 +488,44 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     !isMultimodalitySupportedForCurrentModel;
 
   const argumentPlaceholdersRef = React.useRef<string[]>([]);
-  const latestComposer = React.useRef({
+  const checkboxEdits = React.useRef(0);
+  const handleToggleCheckbox = useCallback(
+    (name: string) => {
+      checkboxEdits.current += 1;
+      onToggleCheckbox(name);
+    },
+    [onToggleCheckbox],
+  );
+  const clearInput = useCallback(() => {
+    setLineSelectionInteracted(false);
+    if (outcomeKey) setSupersededOutcome(outcomeKey);
+    argumentPlaceholdersRef.current = [];
+    setValue("");
+    setInputResetKey((k) => k + 1);
+    unCheckAll();
+    attachedFiles.removeAll();
+    resetAllTextFiles();
+  }, [
+    setLineSelectionInteracted,
+    outcomeKey,
+    setValue,
+    unCheckAll,
+    attachedFiles,
+    resetAllTextFiles,
+  ]);
+  const selectedLines = checkboxes.selected_lines;
+  const composer = {
     chatId,
     value,
     textFiles,
-    attachedFiles,
-    checkboxes,
-  });
-  latestComposer.current = {
-    chatId,
-    value,
-    textFiles,
-    attachedFiles,
-    checkboxes,
+    images: attachedImages,
+    files: attachedFiles.files,
+    selectedSnippet: selectedLines.hide ? undefined : selectedLines.value,
+    includesSelectedSnippet: selectedLines.checked && !selectedLines.hide,
+    clearInput,
   };
+  const latestComposer = React.useRef(composer);
+  latestComposer.current = composer;
 
   const onClearInformation = useCallback(
     () => dispatch(clearInformation()),
@@ -575,17 +600,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           valueWithTextFiles,
           checkboxes,
         );
-        const clearInput = () => {
-          setLineSelectionInteracted(false);
-          if (outcomeKey) setSupersededOutcome(outcomeKey);
-          argumentPlaceholdersRef.current = [];
-          setValue("");
-          setInputResetKey((k) => k + 1);
-          unCheckAll();
-          attachedFiles.removeAll();
-          resetAllTextFiles();
-        };
         const capture = latestComposer.current;
+        const capturedCheckboxEdits = checkboxEdits.current;
         const result = runWithArmedAppContexts(
           chatId,
           appContextPlan.included,
@@ -598,14 +614,21 @@ export const ChatForm: React.FC<ChatFormProps> = ({
               if (
                 accepted === true &&
                 (now.chatId === capture.chatId ||
-                  store.getState().chat.threads[now.chatId]?.client_draft_id ===
-                    capture.chatId) &&
+                  selectRuntimeById(store.getState(), now.chatId)
+                    ?.client_draft_id === capture.chatId) &&
                 now.value === capture.value &&
                 now.textFiles === capture.textFiles &&
-                now.checkboxes === capture.checkboxes &&
-                now.attachedFiles.files === capture.attachedFiles.files
-              )
-                clearInput();
+                now.images === capture.images &&
+                checkboxEdits.current === capturedCheckboxEdits &&
+                ((!capture.includesSelectedSnippet &&
+                  !now.includesSelectedSnippet) ||
+                  now.selectedSnippet === capture.selectedSnippet) &&
+                now.files === capture.files
+              ) {
+                if (now.images.length)
+                  dispatch(resetThreadImages({ id: now.chatId }));
+                now.clearInput();
+              }
             },
             () => undefined,
           );
@@ -614,6 +637,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     },
     [
       historyEdit,
+      dispatch,
       draftImagesNotSupported,
       store,
       isMultimodalitySupportedForCurrentModel,
@@ -625,12 +649,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
       textFiles,
       attachedFiles,
       checkboxes,
-      setLineSelectionInteracted,
-      resetAllTextFiles,
-      outcomeKey,
       onSubmit,
-      setValue,
-      unCheckAll,
+      clearInput,
     ],
   );
 
@@ -1096,7 +1116,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           )}
           <ChatInputTopControls
             checkboxes={checkboxes}
-            onCheckedChange={onToggleCheckbox}
+            onCheckedChange={handleToggleCheckbox}
             attachedFiles={attachedFiles}
             disabled={isBuddyChat}
             onDialogOpenChange={handleComposerMenuOpenChange}

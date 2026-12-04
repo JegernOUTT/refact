@@ -8,7 +8,9 @@ import { SYSTEM_PROMPTS } from "../../__fixtures__/prompts";
 import type { AppStore } from "../../app/store";
 import { setUpStore } from "../../app/store";
 import {
+  addThreadImage,
   addThreadTextFile,
+  removeThreadImageByIndex,
   applyChatEvent,
   newOrdinaryChat,
   setChatModel,
@@ -16,6 +18,7 @@ import {
   observeChatSettingsHeader,
   submitChatMessage,
 } from "../../features/Chat/Thread/actions";
+import { setSelectedSnippet } from "../../features/Chat/selectedSnippet";
 import { readCapsSnapshot } from "../../services/refact/caps";
 import {
   startEventBus,
@@ -35,6 +38,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "../../utils/test-utils";
 import { ChatForm } from "./ChatForm";
 import { Chat } from "../Chat/Chat";
@@ -405,6 +409,172 @@ test("an unavailable ordinary seed is rejected before Send, preserving input unt
   expect(posts[2]?.body.content).toContain(textFile.content);
   expect(posts[2]?.body.content).toContain(draft);
 });
+
+test.each(["none", "text", "checkbox", "snippet", "image"] as const)(
+  "accepts the first Send after its transcript event (edited while pending: %s)",
+  async (edit) => {
+    const snippet = {
+      language: "ts",
+      code: "let sample = 1;",
+      path: "sample.ts",
+      basename: "sample.ts",
+    };
+    const addsSnippet = edit === "checkbox" || edit === "snippet";
+    const host = addsSnippet ? "vscode" : "web";
+    const canonicalId = "1c9935e7-53d2-4ad2-99a1-568ad0180df3";
+    let acceptSend!: () => void;
+    const responseReady = new Promise<void>((resolve) => {
+      acceptSend = resolve;
+    });
+    catalogEventBus({
+      "catalog.caps": capsSectionSnapshot(caps({ pending: [] })),
+      "catalog.modes": { schema_version: 1, sections: { modes } },
+      "catalog.customization": { system_prompts: SYSTEM_PROMPTS },
+    });
+    let submitted: Record<string, unknown> | undefined;
+    server.use(
+      goodUser,
+      noTools,
+      noCommandPreview,
+      noCompletions,
+      trajectorySave,
+      emptyWorktrees,
+      http.post("*/v1/chats", async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          status: "created",
+          chat_id: canonicalId,
+          settings_revision: "revision.1",
+          client_request_id: body.client_request_id,
+        });
+      }),
+      http.post(`*/v1/chats/${canonicalId}/commands`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        if (body.type !== "user_message")
+          return new HttpResponse(null, { status: 400 });
+        submitted = body;
+        await responseReady;
+        return HttpResponse.json(
+          { status: "queued", client_request_id: body.client_request_id },
+          { status: 202 },
+        );
+      }),
+    );
+    const store = setUpStore({
+      config: {
+        host,
+        themeProps: {},
+        lspPort: 8187,
+        lspUrl: "http://127.0.0.1:8187",
+      },
+    });
+    stores.push(store);
+    store.dispatch(startEventBus());
+    store.dispatch(newOrdinaryChat());
+    const draftId = store.getState().chat.current_thread_id;
+    store.dispatch(addThreadTextFile({ id: draftId, file: textFile }));
+    if (addsSnippet) store.dispatch(setSelectedSnippet(snippet));
+    if (edit === "image" || edit === "none") {
+      store.dispatch(addThreadImage({ id: draftId, image }));
+    }
+    const { user } = render(
+      <Chat
+        host={host}
+        tabbed={false}
+        backFromChat={vi.fn()}
+        unCalledTools={false}
+        maybeSendToSidebar={undefined}
+      />,
+      { store },
+    );
+    const textarea = screen.getByTestId("chat-form-textarea");
+    const send = screen.getByRole("button", { name: "Send message" });
+    await user.type(textarea, draft);
+    await waitFor(() => expect(send).toBeEnabled());
+    try {
+      await user.click(send);
+      await waitFor(() =>
+        expect(submitted).toMatchObject({ type: "user_message" }),
+      );
+      expect(store.getState().chat.current_thread_id).toBe(canonicalId);
+      const content = submitted?.content;
+      const text =
+        typeof content === "string"
+          ? content
+          : (content as { type: string; text?: string }[] | undefined)?.find(
+              (part) => part.type === "text",
+            )?.text;
+      if (text === undefined)
+        throw new Error("Expected text in the sent message");
+      expect(text).toContain(draft);
+      expect(text).toContain(textFile.content);
+      if (addsSnippet) expect(text).toContain(snippet.code);
+      if (edit === "image" || edit === "none")
+        expect(content).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: "image_url" }),
+          ]),
+        );
+      act(() => {
+        store.dispatch(
+          applyChatEvent({
+            chat_id: canonicalId,
+            seq: "1",
+            type: "message_added",
+            index: 0,
+            message: { role: "user", content: text },
+          }),
+        );
+      });
+      const message = await screen.findByTestId("chat-virtuoso-item");
+      expect(within(message).getByText(draft)).toBeVisible();
+      expect(textarea).toHaveValue(draft);
+      if (edit === "text") await user.type(textarea, " with new edits");
+      if (edit === "checkbox") {
+        await user.click(
+          screen.getByRole("checkbox", { name: "Selected 1 lines" }),
+        );
+      }
+      if (edit === "snippet") {
+        act(() => {
+          store.dispatch(
+            setSelectedSnippet({ ...snippet, code: "let sample = 2;" }),
+          );
+        });
+      }
+      if (edit === "image") {
+        act(() => {
+          store.dispatch(
+            removeThreadImageByIndex({ id: canonicalId, index: 0 }),
+          );
+        });
+      }
+    } finally {
+      acceptSend();
+    }
+    await waitFor(() =>
+      expect(
+        store.getState().chat.threads[canonicalId]?.fresh_send_pending,
+      ).toBeUndefined(),
+    );
+    expect(screen.getByTestId("chat-form-textarea")).toHaveValue(
+      edit === "none"
+        ? ""
+        : edit === "text"
+          ? `${draft} with new edits`
+          : draft,
+    );
+    expect(
+      store.getState().chat.threads[canonicalId]?.attached_text_files,
+    ).toEqual(edit === "none" ? [] : [textFile]);
+    expect(store.getState().chat.threads[canonicalId]?.attached_images).toEqual(
+      [],
+    );
+    expect(
+      within(screen.getByTestId("chat-virtuoso-item")).getByText(draft),
+    ).toBeVisible();
+  },
+);
 
 test.each(["worker", "daemon"] as const)(
   "explicitly retries the exact dropped first Send without replacing an edited composer (%s)",
