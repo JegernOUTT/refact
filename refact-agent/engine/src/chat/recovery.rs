@@ -818,10 +818,30 @@ mod tests {
     }
 
     fn stream_error(message: &str) -> super::super::stream_core::LlmStreamError {
-        super::super::stream_core::LlmStreamError {
-            message: message.into(),
-            partial_output_emitted: true,
-        }
+        super::super::stream_core::LlmStreamError::new(message, true)
+    }
+
+    #[tokio::test]
+    async fn generation_scope_refusal_stops_manual_recovery() {
+        use crate::privacy::filename_filter::{PathCheckError, UNVERIFIED_CHECKOUT_REFUSAL};
+        let app = failure_test_app().await;
+        let mut session = ChatSession::new("scope-refusal".into());
+        session.runtime.recovery = Some(record(RecoveryPolicy::default()));
+        // A manual budget starts with the original send already counted.
+        let budget = Arc::new(RecoveryBudget::new_manual(RecoveryPolicy::default()));
+        session.recovery_budget = Some(budget.clone());
+        let session = Arc::new(Mutex::new(session));
+        let error = super::super::generation::stream_privacy_error(PathCheckError::Refused(
+            format!("{UNVERIFIED_CHECKOUT_REFUSAL} (fixture)"),
+        ));
+        assert!(!error.permits_automatic_retry(), "generation lost the scoped refusal: {error}");
+        assert!(!handle_failure(&app, &session, &error).await);
+        let session = session.lock().await;
+        let record = session.runtime.recovery.as_ref().unwrap();
+        assert!(record.manual);
+        assert_eq!(record.state, RecoveryState::NeedsAction);
+        assert!(record.next_retry_at_ms.is_none());
+        assert_eq!(budget.sends_used(), 1);
     }
 
     #[tokio::test]

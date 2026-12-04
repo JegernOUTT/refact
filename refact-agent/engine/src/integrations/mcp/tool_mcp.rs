@@ -20,7 +20,7 @@ use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType
 use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
 use crate::integrations::integr_abstract::{IntegrationCommon, IntegrationConfirmation};
 use crate::privacy::destinations::mcp_destination;
-use crate::privacy::filename_filter::check_paths;
+use crate::privacy::filename_filter::committed;
 use super::session_mcp::{
     McpClientSlot, MCP_MRTR_MAX_ROUNDS, MCPConnectionStatus, add_log_entry, mcp_session_wait_startup_bounded,
     redact_sensitive_json,
@@ -234,11 +234,12 @@ impl Tool for ToolMCP {
         args: &HashMap<String, serde_json::Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let session_key = format!("{}", self.config_path);
-        let (gcx, current_model) = {
+        let (gcx, current_model, bypass) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.global_context.clone(),
                 cgcx.current_model.clone(),
+                cgcx.tool_access_bypass,
             )
         };
         // Fail closed (no replay) before any peer send if a managed LiteLLM
@@ -378,7 +379,17 @@ impl Tool for ToolMCP {
         let mut explicit_paths = Vec::new();
         explicit_argument_paths(&input_schema, &json_args, &mut explicit_paths);
         let server_name = super::mcp_interactions::server_name_from_config_path(&self.config_path);
-        check_paths(&gcx, &mcp_destination(&server_name), explicit_paths)
+        let privacy = committed(&gcx).map_err(|error| format!("Request not sent: {error}"))?;
+        // The same rules the catalog uses: unknown project rules refuse every MCP call.
+        let access = privacy.access_policy().map_err(|error| format!("Request not sent: {error}"))?;
+        if !bypass && !access.tool_access.providers.is_empty()
+            && (current_model.is_empty() || !access.tool_access.mcp_allowed(
+                crate::tools::tools_list::provider_of_model(&current_model), &server_name,
+            ))
+        {
+            return Err("Request not sent: MCP access is restricted by the committed privacy policy".into());
+        }
+        privacy.audit(&gcx, &mcp_destination(&server_name), explicit_paths)
             .map_err(|error| format!("Request not sent: {error}"))?;
         let mut call_params = CallToolRequestParams::new(self.mcp_tool.name.clone());
         if let serde_json::Value::Object(arguments) = json_args {
@@ -757,8 +768,12 @@ mod tests {
         use crate::integrations::sessions::IntegrationSession;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        for (fail_closed, expected_cause) in
-            [(true, "Transport closed"), (false, "MCP protocol error")]
+        for (fail_closed, expected_cause, revoke_policy) in [
+            (true, "Transport closed", 0),
+            (false, "MCP protocol error", 0),
+            (false, "Filename privacy rules could not be loaded", 1),
+            (false, "Project privacy rules in", 2),
+        ]
         {
             let gcx = crate::global_context::tests::make_test_gcx().await;
 
@@ -823,6 +838,22 @@ mod tests {
             .unwrap()
             .unwrap();
             *tool.mcp_client.lock().await = Some(Arc::new(client));
+            if revoke_policy == 1 {
+                tokio::fs::write(gcx.config_dir.join("privacy.yaml"), "privacy_rules: [")
+                    .await.unwrap();
+                crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
+            }
+            if revoke_policy == 2 {
+                // A root with a cold broken policy, added after the tool was resolved.
+                let broken = gcx.cache_dir.join("broken-project");
+                tokio::fs::create_dir_all(broken.join(".refact")).await.unwrap();
+                tokio::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [")
+                    .await.unwrap();
+                assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+                    roots.push(broken.clone());
+                    true
+                }).await.unwrap());
+            }
             let ccx = AtCommandsContext::new_with_abort(
                 crate::app_state::AppState::from_gcx(gcx.clone()).await,
                 4096,
@@ -847,6 +878,12 @@ mod tests {
                 Err(error) => error,
                 Ok(_) => panic!("MCP failure must not be accepted as success"),
             };
+            if revoke_policy != 0 {
+                assert!(error.contains(expected_cause), "{error}");
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                fixture.abort();
+                continue;
+            }
             assert!(error.contains("server 'local_fixture', tool 'test_tool'"));
             assert!(error.contains(expected_cause));
             assert!(error.contains("External outcome is unknown"));

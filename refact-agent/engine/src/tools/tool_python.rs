@@ -486,10 +486,16 @@ impl Tool for ToolPython {
         let write_policy = script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await;
         let read_only = script_read_only(&write_policy);
         let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace, policy).await;
-        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-        let filename_policy = python_filename_policy(&app.gcx)?;
+        #[cfg(test)]
+        crate::python_tool::workspace::pause_point(&root, "before_run_privacy").await;
+        let privacy = crate::privacy::filename_filter::committed(&app.gcx)?;
+        let filename_policy = &privacy.policy;
+        #[cfg(test)]
+        crate::python_tool::workspace::pause_point(&root, "after_run_privacy").await;
+        let managed_worktrees = Some(privacy.registry_roots());
         let filename_filter =
-            python_filename_filter(&app.gcx, &filename_policy, &model, scope.as_ref());
+            python_filename_filter(&privacy, &model, scope.as_ref(), managed_worktrees);
+        let grep_model = model.clone();
         let grep_filter = filename_filter
             .as_ref()
             .map(refact_python_kernel::hostfs::FilenameFilter::new)
@@ -502,7 +508,7 @@ impl Tool for ToolPython {
             ScriptWriteScope {
                 workspace_folders: workspace_folders.clone(),
                 worktree: scope.as_ref().map(|scope| scope.worktree().clone()),
-                privacy: Some((*filename_policy).clone()),
+                privacy: Some((**filename_policy).clone()),
             },
         );
         deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
@@ -1049,24 +1055,25 @@ impl Tool for ToolPython {
                 ClientEvent::Kernel(KernelEvent::GrepRevalidate {
                     run_id,
                     call_id,
+                    files,
                 }) => {
                     #[cfg(test)]
                     crate::python_tool::workspace::pause_point(&root, "grep_scanned").await;
-                    let allowed = grep_admission.take() == Some(call_id)
-                        && run_id == run
-                        && python_filename_policy(&app.gcx).is_ok_and(|current| {
-                            current.filename_filter_enabled() == filename_policy.filename_filter_enabled()
-                                && (!current.filename_filter_enabled()
-                                    || (current.blocked == filename_policy.blocked
-                                        && current.zones == filename_policy.zones))
-                        });
+                    let denied = (grep_admission.take() == Some(call_id) && run_id == run)
+                        .then(|| {
+                            let scope = scope.as_ref();
+                            grep_denied_files(&privacy, &app.gcx, &grep_model, scope, &files)
+                        })
+                        .flatten();
                     if stop() {
                         suspended = Some(vec![]);
                         continue;
                     }
+                    let allowed = denied.is_some();
+                    let denied = denied.unwrap_or_default();
                     lease
                         .client()
-                        .send(KernelCommand::GrepRevalidated { run_id, call_id, allowed })
+                        .send(KernelCommand::GrepRevalidated { run_id, call_id, allowed, denied })
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -1662,30 +1669,19 @@ fn sync_helper(
             message: format!("Invalid arguments or unknown function: {function}"),
         })
 }
-fn python_filename_policy(
-    gcx: &crate::global_context::GlobalContext,
-) -> Result<Arc<refact_privacy::PrivacyPolicy>, String> {
-    let load = gcx
-        .privacy_policy_load
-        .read()
-        .map_err(|_| "privacy policy unavailable")?;
-    if load.error.is_some() {
-        return Err("privacy policy unavailable".into());
-    }
-    Ok(load.policy.clone())
-}
-
 fn python_filename_filter(
-    gcx: &crate::global_context::SharedGlobalContext,
-    policy: &refact_privacy::PrivacyPolicy,
+    privacy: &crate::privacy::filename_filter::FilenameSnapshot,
     model_id: &str,
     scope: Option<&refact_worktrees::scope::ExecutionScope>,
+    managed_worktrees: Option<&[std::path::PathBuf]>,
 ) -> Option<FilenameFilterSnapshot> {
-    if !policy.filename_filter_enabled() {
+    let enabled = privacy.policy.filename_filter_enabled();
+    // The same refusals as the provider audit, each evaluated on its own.
+    let refused = privacy.active_refusals();
+    if !enabled && managed_worktrees.is_none() && refused.is_empty() {
         return None;
     }
-    let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
-    let mut roots = crate::privacy::records::privacy_roots_with_workspaces(&gcx.documents_state.workspace_folders.lock().unwrap(), &mappings);
+    let mut roots = privacy.roots().to_vec();
     let worktree = scope.map(|scope| {
         let effective = scope.effective_root().to_path_buf();
         let source = scope.source_workspace_root().to_path_buf();
@@ -1694,12 +1690,48 @@ fn python_filename_filter(
     });
     roots.sort();
     roots.dedup();
+    // Ship the same verified roots the provider maps from. Other spellings of the cache
+    // identify managed paths but do not establish a registered checkout.
+    let aliases = privacy.mappings().iter()
+        .map(|m| (m.root.clone(), m.source_root.clone()))
+        .collect();
     Some(FilenameFilterSnapshot {
-        policy: policy.clone(),
+        policy: if enabled { (*privacy.policy).clone() } else { Default::default() },
         destination: crate::privacy::records::provider_destination(model_id),
         roots,
         worktree,
+        aliases,
+        unavailable_projects: Vec::new(),
+        refused,
+        managed_worktrees: managed_worktrees.map(|roots| roots.to_vec()).unwrap_or_default(),
     })
+}
+
+/// The scanned grep files that the current committed rules no longer allow, or `None` when
+/// the current rules are unavailable. Unchanged rules and inputs need no second look.
+fn grep_denied_files(
+    captured: &crate::privacy::filename_filter::FilenameSnapshot,
+    gcx: &crate::global_context::GlobalContext,
+    model_id: &str,
+    scope: Option<&refact_worktrees::scope::ExecutionScope>,
+    files: &[std::path::PathBuf],
+) -> Option<Vec<std::path::PathBuf>> {
+    let live = crate::privacy::filename_filter::committed(gcx).ok()?;
+    let (current, previous) = (&live.policy, &captured.policy);
+    if live.same_matching_inputs(captured)
+        && current.filename_filter_enabled() == previous.filename_filter_enabled()
+        && (!current.filename_filter_enabled()
+            || (current.blocked == previous.blocked && current.zones == previous.zones))
+    {
+        return Some(Vec::new());
+    }
+    let Some(snapshot) =
+        python_filename_filter(&live, model_id, scope, Some(live.registry_roots()))
+    else {
+        return Some(Vec::new());
+    };
+    let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).ok()?;
+    Some(files.iter().filter(|file| !filter.allows(file)).cloned().collect())
 }
 
 /// Answers `grep.files`: the files under a directory with `search_pattern`'s ignore rules, or a

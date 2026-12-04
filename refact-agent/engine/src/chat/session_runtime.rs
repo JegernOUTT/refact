@@ -4555,6 +4555,7 @@ mod tests {
                 }],
                 ..Default::default()
             });
+        crate::privacy::publish_test_filename_inputs(&restarted.gcx);
         let (status, withheld) = call(restarted.clone(), id, read).await;
         assert_eq!(status, StatusCode::CONFLICT, "{withheld}");
         assert!(withheld.get("goal").is_none());

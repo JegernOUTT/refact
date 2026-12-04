@@ -58,11 +58,22 @@ fn list_cache_generation() -> u64 {
     LIST_CACHE_GENERATION.load(Ordering::SeqCst)
 }
 
+pub trait RegistryPublicationObserver: std::fmt::Debug + Send + Sync {
+    fn needs_publication(&self, _project: &Path, _registry: &WorktreeRegistry) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Publish before the rename; return a rollback to run on rename failure under the same fence.
+    fn before_publish(&self, project: &Path, registry: &WorktreeRegistry)
+        -> Result<Option<Box<dyn FnOnce()>>, String>;
+}
+
 #[derive(Debug, Default)]
 struct RegistryGeneration {
     value: AtomicU64,
     publication: tokio::sync::RwLock<()>,
     changes: tokio::sync::watch::Sender<u64>,
+    privacy_observer: Mutex<Option<Weak<dyn RegistryPublicationObserver>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +133,15 @@ fn registry_generation(cache_dir: &Path) -> Arc<RegistryGeneration> {
     generation
 }
 
+pub fn observe_registry_publications(
+    cache_dir: &Path,
+    observer: &Arc<dyn RegistryPublicationObserver>,
+) -> RegistryRevision {
+    let revision = registry_revision(cache_dir);
+    *revision.generation.privacy_observer.lock().unwrap() = Some(Arc::downgrade(observer));
+    revision
+}
+
 pub fn registry_revision(cache_dir: &Path) -> RegistryRevision {
     let generation = registry_generation(cache_dir);
     let value = generation.value.load(Ordering::SeqCst);
@@ -172,6 +192,7 @@ tokio::task_local! {
     static REGISTRY_PREPARATION_PAUSE: Arc<RegistryPublicationPause>;
     static REGISTRY_PUBLICATION_PAUSE: Arc<RegistryPublicationPause>;
     static REGISTRY_DURABILITY_PAUSE: Arc<RegistryPublicationPause>;
+    static REGISTRY_BEFORE_RENAME_PAUSE: Arc<RegistryPublicationPause>;
 }
 
 fn list_cache_slot(registry_path: &Path) -> ListCacheSlot {
@@ -3723,6 +3744,39 @@ impl WorktreeService {
     }
 
     async fn load_registry_unlocked(&self) -> Result<WorktreeRegistry, String> {
+        let generation = registry_generation(&self.cache_dir);
+        let observer = generation.privacy_observer.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        let Some(observer) = observer else { return self.read_registry().await };
+        loop {
+            let revision = generation.value.load(Ordering::SeqCst);
+            let registry = self.read_registry().await?;
+            if registry.records.is_empty() {
+                return Ok(registry);
+            }
+            let project = self.registry_dir();
+            {
+                let _publication = generation.publication.read().await;
+                if generation.value.load(Ordering::SeqCst) != revision {
+                    continue;
+                }
+                if !observer.needs_publication(&project, &registry)? {
+                    return Ok(registry);
+                }
+            }
+            let _publication = generation.publication.write().await;
+            if generation.value.load(Ordering::SeqCst) != revision {
+                continue;
+            }
+            // A registry may have been renamed by another process. Make its aliases visible
+            // before returning any paths, and fence any policy capture from before discovery.
+            if observer.before_publish(&project, &registry)?.is_some() {
+                let _invalidation = RegistryPublicationInvalidation(&generation);
+            }
+            return Ok(registry);
+        }
+    }
+
+    async fn read_registry(&self) -> Result<WorktreeRegistry, String> {
         let path = self.registry_path();
         if !tokio::fs::try_exists(&path)
             .await
@@ -3774,7 +3828,9 @@ impl WorktreeService {
         let publication_pause = REGISTRY_PUBLICATION_PAUSE.try_with(Arc::clone).ok();
         #[cfg(test)]
         let durability_pause = REGISTRY_DURABILITY_PAUSE.try_with(Arc::clone).ok();
-        let published = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let before_rename = REGISTRY_BEFORE_RENAME_PAUSE.try_with(Arc::clone).ok();
+        let published = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let _guard = guard;
             use std::io::Write;
             let prepared = (|| -> Result<_, String> {
@@ -3806,7 +3862,21 @@ impl WorktreeService {
                 if let Some(pause) = publication_pause {
                     pause.wait();
                 }
-                temporary.persist(&path).map_err(|e| format!("Failed to publish registry without removing previous index: {e}"))?;
+                let observer = generation.privacy_observer.lock().unwrap().as_ref().and_then(Weak::upgrade);
+                let rollback = match observer {
+                    Some(observer) => observer.before_publish(dir, &registry)?,
+                    None => None,
+                };
+                #[cfg(test)]
+                if let Some(pause) = before_rename {
+                    pause.wait();
+                }
+                if let Err(error) = temporary.persist(&path) {
+                    if let Some(rollback) = rollback {
+                        rollback();
+                    }
+                    return Err(format!("Failed to publish registry without removing previous index: {error}"));
+                }
                 dir
             };
             #[cfg(test)]
@@ -4879,6 +4949,103 @@ mod worktree_registry_tests {
         assert!(before.try_read_current().is_none());
         assert_eq!(std::fs::read(&index).unwrap(), published_bytes);
         assert_eq!(std::fs::read(index.with_extension("json.bak")).unwrap(), committed);
+    }
+
+    #[tokio::test]
+    async fn registry_reader_never_sees_checkout_before_privacy_mapping() {
+        #[derive(Debug, Default)]
+        struct Mappings(Mutex<HashMap<PathBuf, PathBuf>>);
+        impl RegistryPublicationObserver for Mappings {
+            fn before_publish(&self, _: &Path, registry: &WorktreeRegistry) -> Result<Option<Box<dyn FnOnce()>>, String> {
+                let mut mappings = self.0.lock().unwrap();
+                for record in &registry.records {
+                    mappings.insert(record.meta.root.clone(), record.meta.source_workspace_root.clone());
+                }
+                Ok(None)
+            }
+        }
+
+        fn barrier() -> (Arc<RegistryPublicationPause>, tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            (Arc::new(RegistryPublicationPause {
+                entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx),
+            }), entered, release)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir(&source).unwrap();
+        init_repo(&source);
+        let service = test_service(temp.path().join("cache"), source).unwrap();
+        let mappings = Arc::new(Mappings::default());
+        let observer: Arc<dyn RegistryPublicationObserver> = mappings.clone();
+        let _subscription = observe_registry_publications(&service.cache_dir, &observer);
+        let (before_pause, before, rename) = barrier();
+        let (after_pause, after, finish) = barrier();
+        let publisher = service.clone();
+        let publication = tokio::spawn(REGISTRY_BEFORE_RENAME_PAUSE.scope(before_pause,
+            REGISTRY_DURABILITY_PAUSE.scope(after_pause, async move {
+                publisher.create_worktree(CreateWorktreeRequest::default()).await
+            }),
+        ));
+        tokio::time::timeout(Duration::from_secs(10), before).await.unwrap().unwrap();
+        let before_rename = service.load_registry().await.unwrap();
+        let protected_before_rename = mappings.0.lock().unwrap().clone();
+        rename.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), after).await.unwrap().unwrap();
+        let observed = service.load_registry().await.unwrap();
+        let protected_when_visible = mappings.0.lock().unwrap().clone();
+        finish.send(()).unwrap();
+        let created = publication.await.unwrap().unwrap();
+
+        assert!(before_rename.records.is_empty());
+        assert_eq!(observed.records.len(), 1);
+        let meta = &observed.records[0].meta;
+        assert_eq!(meta.root, created.worktree.meta.root);
+        assert_eq!(protected_when_visible.get(&meta.root), Some(&meta.source_workspace_root),
+            "registry reader observed a checkout without its protecting privacy mapping");
+        assert_eq!(protected_before_rename.get(&meta.root), Some(&meta.source_workspace_root));
+    }
+
+    #[tokio::test]
+    async fn failed_registry_rename_rolls_back_privacy_publication() {
+        #[derive(Debug, Default)]
+        struct Mappings(Arc<Mutex<Vec<PathBuf>>>);
+        impl RegistryPublicationObserver for Mappings {
+            fn before_publish(&self, _: &Path, registry: &WorktreeRegistry) -> Result<Option<Box<dyn FnOnce()>>, String> {
+                let mappings = self.0.clone();
+                let next = registry.records.iter().map(|record| record.meta.root.clone()).collect();
+                let prior = std::mem::replace(&mut *mappings.lock().unwrap(), next);
+                Ok(Some(Box::new(move || *mappings.lock().unwrap() = prior)))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("repo");
+        std::fs::create_dir(&source).unwrap();
+        init_repo(&source);
+        let service = test_service(temp.path().join("cache"), source).unwrap();
+        let mappings = Arc::new(Mappings::default());
+        let observer: Arc<dyn RegistryPublicationObserver> = mappings.clone();
+        let _subscription = observe_registry_publications(&service.cache_dir, &observer);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let pause = Arc::new(RegistryPublicationPause {
+            entered: Mutex::new(Some(entered_tx)), release: Mutex::new(release_rx),
+        });
+        let publisher = service.clone();
+        let publication = tokio::spawn(REGISTRY_BEFORE_RENAME_PAUSE.scope(pause, async move {
+            publisher.create_worktree(CreateWorktreeRequest::default()).await
+        }));
+        tokio::time::timeout(Duration::from_secs(10), entered).await.unwrap().unwrap();
+        assert_eq!(mappings.0.lock().unwrap().len(), 1);
+        // A file cannot be renamed onto a directory; preparation and the observer already ran.
+        std::fs::create_dir(service.registry_path()).unwrap();
+        release.send(()).unwrap();
+        let error = publication.await.unwrap().unwrap_err();
+        assert!(error.contains("Failed to publish registry without removing previous index"), "{error}");
+        assert!(mappings.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

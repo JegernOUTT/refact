@@ -107,6 +107,7 @@ async fn current_policy_blocks_referenced_rich_sources_in_all_snapshot_locations
                     }],
                     ..Default::default()
                 });
+            crate::privacy::publish_test_filename_inputs(&app.gcx);
             check_current_source_privacy(&app, &case).unwrap();
             assert!(format_snapshot(&case)
                 .unwrap()
@@ -115,6 +116,7 @@ async fn current_policy_blocks_referenced_rich_sources_in_all_snapshot_locations
             let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
             policy.blocked.push("source.rs".into());
             app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(policy);
+            crate::privacy::publish_test_filename_inputs(&app.gcx);
             let error = check_current_source_privacy(&app, &case).unwrap_err();
             assert!(
                 error.contains("blocked by current privacy policy"),
@@ -123,6 +125,89 @@ async fn current_policy_blocks_referenced_rich_sources_in_all_snapshot_locations
             assert!(error.contains("nothing was exported"));
             assert!(!error.contains("RICH_SOURCE_PAYLOAD"));
             assert!(!error.contains("source.rs"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn sources_of_a_project_with_unknown_rules_are_not_exported() {
+    let temp = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        temp.path().join("cache"),
+        temp.path().join("config"),
+    )
+    .await;
+    let broken = temp.path().join("broken");
+    let healthy = temp.path().join("healthy");
+    std::fs::create_dir_all(broken.join(".refact")).unwrap();
+    std::fs::create_dir_all(&healthy).unwrap();
+    std::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [").unwrap();
+    assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+        roots.extend([broken.clone(), healthy.clone()]);
+        true
+    })
+    .await
+    .unwrap());
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    for (repository, refused) in [(&healthy, false), (&broken, true)] {
+        let mut case = snapshot();
+        case.review.candidates = serde_json::from_value(json!([{
+            "id":"c", "base_oid":"base", "head_oid":"head", "content_digest":"digest",
+            "created_at_ms":1, "repository":repository, "origin":"local",
+            "policy":{"staged":false,"working":false,"untracked":false},
+            "files":[{"path":"source.rs"}]
+        }])).unwrap();
+        let anchor = json!({"position":{"candidate_id":"c","path":"source.rs","side":"head","start_line":1,"end_line":1,"content_hash":"digest","context_before":[],"context_after":[]},"status":"current","history":[]});
+        let step: TourStep = serde_json::from_value(json!({"id":"step","current":{"version":1,"candidate_id":"c","title":"topic","body":"SOURCE_PAYLOAD","anchors":[],"blocks":[{"id":"code","revision":1,"content":{"kind":"code","anchor":anchor}}]},"history":[]})).unwrap();
+        case.review.tour.push(step);
+        let result = check_current_source_privacy(&app, &case);
+        if refused {
+            let error = result.unwrap_err();
+            assert!(error.contains("nothing was exported"), "{error}");
+            assert!(!error.contains("source.rs") && !error.contains("SOURCE_PAYLOAD"));
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidate_manifests_of_a_project_with_unknown_rules_are_not_exported() {
+    let temp = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        temp.path().join("cache"),
+        temp.path().join("config"),
+    )
+    .await;
+    let broken = temp.path().join("broken");
+    let healthy = temp.path().join("healthy");
+    std::fs::create_dir_all(broken.join(".refact")).unwrap();
+    std::fs::create_dir_all(&healthy).unwrap();
+    std::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [").unwrap();
+    assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+        roots.extend([broken.clone(), healthy.clone()]);
+        true
+    })
+    .await
+    .unwrap());
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    for (repository, refused) in [(&healthy, false), (&broken, true)] {
+        // No anchors, tour or evidence: only the candidate manifest names the files.
+        let mut case = snapshot();
+        case.review.candidates = serde_json::from_value(json!([{
+            "id":"c", "base_oid":"base", "head_oid":"head", "content_digest":"digest",
+            "created_at_ms":1, "repository":repository, "origin":"local",
+            "policy":{"staged":false,"working":false,"untracked":false},
+            "files":[{"path":"manifest-only.rs"}]
+        }])).unwrap();
+        let result = check_current_source_privacy(&app, &case);
+        if refused {
+            let error = result.unwrap_err();
+            assert!(error.contains("nothing was exported"), "{error}");
+            assert!(!error.contains("manifest-only.rs"));
+        } else {
+            result.unwrap();
+            assert!(format_snapshot(&case).unwrap().markdown.contains("manifest-only.rs"));
         }
     }
 }

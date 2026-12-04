@@ -1234,13 +1234,7 @@ mod tests {
             .await;
             assert_eq!(response.status(), expected);
         }
-        *gcx.privacy_settings.write().unwrap() = Arc::new(crate::privacy::PrivacySettings {
-            privacy_rules: crate::privacy::FilePrivacySettings {
-                only_send_to_servers_I_control: Vec::new(),
-                blocked: vec!["**/bus-note.md".into()],
-            },
-            loaded_ts: u64::MAX / 2,
-        });
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked: vec!["**/bus-note.md".into()], ..Default::default() }).await.unwrap();
         let response = request(
             &router,
             "POST",

@@ -34,7 +34,12 @@ pub(crate) async fn browse(Json(request): Json<BrowseRequest>) -> Response {
     let requested = request.path.map(PathBuf::from);
     let result = tokio::task::spawn_blocking(move || {
         let home = requested.is_none().then(resolve_home_dir).flatten();
-        browse_requested(requested.as_deref(), home.as_deref(), MAX_DIR_ENTRIES)
+        browse_requested(
+            &super::paths::cache_root(),
+            requested.as_deref(),
+            home.as_deref(),
+            MAX_DIR_ENTRIES,
+        )
     })
     .await;
 
@@ -58,6 +63,7 @@ fn resolve_home_dir() -> Option<PathBuf> {
 }
 
 fn browse_requested(
+    cache_dir: &Path,
     requested: Option<&Path>,
     home_dir: Option<&Path>,
     limit: usize,
@@ -65,13 +71,16 @@ fn browse_requested(
     let path = requested
         .or(home_dir)
         .ok_or_else(|| "home directory is unavailable".to_string())?;
-    browse_at(path, limit)
+    browse_at(cache_dir, path, limit)
 }
 
-fn browse_at(path: &Path, limit: usize) -> Result<BrowseResponse, String> {
+fn browse_at(cache_dir: &Path, path: &Path, limit: usize) -> Result<BrowseResponse, String> {
     let canonical = fs::canonicalize(path)
         .map(|path| dunce::simplified(&path).to_path_buf())
         .map_err(|error| format!("failed to open '{}': {error}", path.display()))?;
+    // The picker submits the path we return as a new project. Do not return the ordinary
+    // destination of a managed alias as an enrollable root.
+    crate::privacy::check_submitted_workspace_root(cache_dir, path, &canonical)?;
     if !canonical.is_dir() {
         return Err(format!("path is not a directory: {}", canonical.display()));
     }
@@ -131,6 +140,20 @@ mod tests {
             .into_owned()
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn browse_does_not_return_the_ordinary_destination_of_a_managed_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let ordinary = temp.path().join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        let alias = cache.join("worktrees/0123456789abcdef/linked");
+        crate::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
+
+        let error = browse_requested(&cache, Some(&alias), None, MAX_DIR_ENTRIES).unwrap_err();
+        assert!(error.contains("resolves outside the managed worktrees directory"), "{error}");
+    }
+
     #[tokio::test]
     async fn lists_immediate_visible_directories_sorted_with_git_markers() {
         let temp = tempfile::tempdir().unwrap();
@@ -142,7 +165,7 @@ mod tests {
         fs::create_dir(temp.path().join("node_modules")).unwrap();
         fs::write(temp.path().join("file.txt"), b"not a directory").unwrap();
 
-        let response = browse_at(temp.path(), MAX_DIR_ENTRIES).unwrap();
+        let response = browse_at(&temp.path().join("cache"), temp.path(), MAX_DIR_ENTRIES).unwrap();
 
         assert_eq!(
             response.dirs,
@@ -175,7 +198,7 @@ mod tests {
             fs::create_dir(temp.path().join(name)).unwrap();
         }
 
-        let response = browse_at(temp.path(), 2).unwrap();
+        let response = browse_at(&temp.path().join("cache"), temp.path(), 2).unwrap();
 
         assert_eq!(
             response
@@ -199,7 +222,7 @@ mod tests {
         symlink(outside.path(), temp.path().join("linked-project")).unwrap();
         symlink(outside.path(), temp.path().join("project").join(".git")).unwrap();
 
-        let response = browse_at(temp.path(), MAX_DIR_ENTRIES).unwrap();
+        let response = browse_at(&temp.path().join("cache"), temp.path(), MAX_DIR_ENTRIES).unwrap();
 
         assert_eq!(
             response.dirs,

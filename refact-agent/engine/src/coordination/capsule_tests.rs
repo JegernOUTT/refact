@@ -389,14 +389,14 @@ async fn model_policy_changes_force_recheck_inside_debounce_and_never_disclose_d
     let (app, dir, caller) = fixture().await;
     let path = dir.path().join("guarded.rs");
     std::fs::write(&path, "source").unwrap();
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "guarded".into(),
-            patterns: vec![path.to_string_lossy().into()],
-            send_to: vec!["trusted".into()],
-        }],
-        ..Default::default()
-    });
+    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+    zones: vec![refact_privacy::Zone {
+        name: "guarded".into(),
+        patterns: vec![path.to_string_lossy().into()],
+        send_to: vec!["trusted".into()],
+    }],
+    ..Default::default()
+    }).await.unwrap();
     crate::file_activity::record_read(Some("capsule-peer"), &path, "source", 1, 1, 1, None);
     let mut state = CapsuleState::default();
     let first = prepare_work_context(&app, &mut state, "capsule-caller", "trusted/model")
@@ -439,14 +439,14 @@ async fn policy_revocation_after_blocking_projection_prevents_returned_metadata(
         .expect("projection did not reach gate")
         .expect("gate dropped");
     let path = dir.path().join("guarded.rs");
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "guarded".into(),
-            patterns: vec![path.to_string_lossy().into()],
-            send_to: vec!["other".into()],
-        }],
-        ..Default::default()
-    });
+    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+    zones: vec![refact_privacy::Zone {
+        name: "guarded".into(),
+        patterns: vec![path.to_string_lossy().into()],
+        send_to: vec!["other".into()],
+    }],
+    ..Default::default()
+    }).await.unwrap();
     release_tx.send(()).unwrap();
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), task)
         .await

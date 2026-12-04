@@ -129,13 +129,182 @@ std::thread_local! {
 pub(crate) fn registered_worktree_path_mappings_uncached(
     cache_dir: &Path,
 ) -> Vec<RegisteredWorktreePathMapping> {
+    read_worktree_path_mappings(cache_dir)
+}
+
+/// Verified checkout mappings, plus those withheld because their source root is missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrivacyMappingScan {
+    pub mappings: WorktreePathMappings,
+    pub orphaned: WorktreePathMappings,
+}
+
+pub(crate) fn privacy_worktree_path_mappings(
+    cache_dir: &Path,
+    previous: &[RegisteredWorktreePathMapping],
+    report: impl Fn(&Path, &str),
+) -> PrivacyMappingScan {
+    let retained = || PrivacyMappingScan {
+        mappings: Arc::new(previous.to_vec()),
+        orphaned: Arc::default(),
+    };
+    let root = canonicalize_normalized_path(cache_dir.join("worktrees"));
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if is_missing_path(&error) => return PrivacyMappingScan::default(),
+        Err(error) => {
+            report(&root, &error.to_string());
+            return retained();
+        }
+    };
+    let entries = match entries.collect::<Result<Vec<_>, _>>() {
+        Ok(entries) => entries,
+        Err(error) => {
+            report(&root, &error.to_string());
+            return retained();
+        }
+    };
+    let mut mappings = Vec::new();
+    let mut orphaned = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        let hash = entry.file_name();
+        let Some(hash) = hash.to_str().filter(|hash| hash.len() == 16
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())) else { continue };
+        let result = (|| {
+            if !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+                return Ok((Vec::new(), false));
+            }
+            read_privacy_project_mappings(&path, hash)
+        })();
+        match result {
+            Ok((project, false)) => mappings.extend(project),
+            Ok((project, true)) => orphaned.extend(project),
+            Err(error) => {
+                report(&path, &error);
+                mappings.extend(previous.iter().filter(|mapping| mapping.root.starts_with(&path)).cloned());
+            }
+        }
+    }
+    sort_worktree_path_mappings(&mut mappings);
+    sort_worktree_path_mappings(&mut orphaned);
+    PrivacyMappingScan { mappings: Arc::new(mappings), orphaned: Arc::new(orphaned) }
+}
+
+pub(crate) type PrivacyMappingStamp = Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>;
+
+/// Metadata that changes whenever a scan could: every registry file and every known source.
+/// `None` when it cannot be taken, so the caller scans.
+pub(crate) fn privacy_mapping_stamp(
+    cache_dir: &Path,
+    sources: &[PathBuf],
+) -> Option<PrivacyMappingStamp> {
+    let stamp = |path: PathBuf| -> Option<_> {
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => Some((metadata.modified().ok()?, metadata.len())),
+            Err(error) if is_missing_path(&error) => None,
+            Err(_) => return None,
+        };
+        Some((path, metadata))
+    };
+    let root = canonicalize_normalized_path(cache_dir.join("worktrees"));
+    let mut stamps = vec![stamp(root.clone())?];
+    match std::fs::read_dir(&root) {
+        Ok(entries) => for entry in entries {
+            stamps.push(stamp(entry.ok()?.path().join("index.json"))?);
+        },
+        Err(error) if is_missing_path(&error) => {}
+        Err(_) => return None,
+    }
+    for source in sources {
+        stamps.push(stamp(source.clone())?);
+    }
+    stamps.sort();
+    Some(stamps)
+}
+
+/// A project's verified mappings; `true` when they are withheld because the source is missing.
+pub(crate) fn read_privacy_project_mappings(
+    project: &Path,
+    hash: &str,
+) -> Result<(Vec<RegisteredWorktreePathMapping>, bool), String> {
+    let bytes = match std::fs::read(project.join("index.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if is_missing_path(&error) => return Ok((Vec::new(), false)),
+        Err(error) => return Err(error.to_string()),
+    };
+    let registry: refact_worktrees::types::WorktreeRegistry =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let mappings = privacy_mappings_from_registry(project, hash, &registry)?;
+    if !mappings.is_empty() {
+        match std::fs::metadata(&registry.source_workspace_root) {
+            Ok(metadata) if metadata.is_dir() => {},
+            Ok(_) => return Err("Registry source is not a directory".into()),
+            Err(error) if is_missing_path(&error) => return Ok((mappings, true)),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok((mappings, false))
+}
+
+pub(crate) fn privacy_mappings_from_registry(
+    project: &Path,
+    hash: &str,
+    registry: &refact_worktrees::types::WorktreeRegistry,
+) -> Result<Vec<RegisteredWorktreePathMapping>, String> {
+    let (mappings, rejected) = accepted_privacy_mappings(project, hash, registry);
+    match rejected {
+        Some(error) => Err(error),
+        None => Ok(mappings),
+    }
+}
+
+/// The mappings of the records that pass the privacy identity checks, and the first rejection.
+pub(crate) fn accepted_privacy_mappings(
+    project: &Path,
+    hash: &str,
+    registry: &refact_worktrees::types::WorktreeRegistry,
+) -> (Vec<RegisteredWorktreePathMapping>, Option<String>) {
+    use refact_worktrees::service::{project_hash_for_path, validate_worktree_id};
+    let source = &registry.source_workspace_root;
+    if registry.schema_version != 1 || registry.project_hash != hash
+        || !source.is_absolute() || project_hash_for_path(source) != hash
+    {
+        return (Vec::new(), Some("Registry project identity does not match its directory".into()));
+    }
+    let mut seen = HashSet::new();
+    let mut rejected = None;
+    let mut mappings = Vec::new();
+    for record in &registry.records {
+        let meta = &record.meta;
+        if let Err(error) = validate_worktree_id(&meta.id) {
+            rejected.get_or_insert(error);
+            continue;
+        }
+        if meta.root != project.join(&meta.id) || meta.source_workspace_root != *source
+            || !seen.insert(&meta.id)
+        {
+            let error = "Registry record identity does not match its project";
+            rejected.get_or_insert_with(|| error.into());
+            continue;
+        }
+        mappings.push(RegisteredWorktreePathMapping {
+            root: meta.root.clone(),
+            source_root: source.clone(),
+        });
+    }
+    (mappings, rejected)
+}
+
+fn read_worktree_path_mappings(cache_dir: &Path) -> Vec<RegisteredWorktreePathMapping> {
     #[cfg(test)]
     if let Some(before_read) = BEFORE_COLD_MAPPING_READ.with(|slot| slot.borrow_mut().take()) {
         before_read();
     }
     let worktrees_root = canonicalize_normalized_path(cache_dir.join("worktrees"));
-    let Ok(project_dirs) = std::fs::read_dir(&worktrees_root) else {
-        return Vec::new();
+    let project_dirs = match std::fs::read_dir(&worktrees_root) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
     };
 
     let mut mappings = Vec::new();
@@ -152,6 +321,11 @@ pub(crate) fn registered_worktree_path_mappings_uncached(
             }
         }
     }
+    sort_worktree_path_mappings(&mut mappings);
+    mappings
+}
+
+pub(crate) fn sort_worktree_path_mappings(mappings: &mut [RegisteredWorktreePathMapping]) {
     mappings.sort_by(|a, b| {
         b.root
             .components()
@@ -160,7 +334,6 @@ pub(crate) fn registered_worktree_path_mappings_uncached(
             .then_with(|| a.root.cmp(&b.root))
             .then_with(|| a.source_root.cmp(&b.source_root))
     });
-    mappings
 }
 
 /// One project's registry, as read from its directory.
@@ -292,10 +465,17 @@ fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 
 pub fn project_dirs_for_unscoped_paths(cache_dir: &Path, project_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mappings = registered_worktree_path_mappings(cache_dir);
+    project_dirs_with_mappings(project_dirs, &mappings)
+}
+
+pub(crate) fn project_dirs_with_mappings(
+    project_dirs: &[PathBuf],
+    mappings: &[RegisteredWorktreePathMapping],
+) -> Vec<PathBuf> {
     dedupe_paths(
         project_dirs
             .iter()
-            .filter_map(|path| normalize_path_for_unscoped_paths(path, &mappings))
+            .filter_map(|path| normalize_path_for_unscoped_paths(path, mappings))
             .filter(|path| path.is_dir()),
     )
 }
@@ -593,24 +773,57 @@ pub async fn check_if_its_inside_a_workspace_or_config(
 ) -> Result<(), String> {
     let workspace_folders = get_unscoped_project_dirs(gcx.clone()).await;
     let config_dir = gcx.config_dir.clone();
+    let lexical = lexically_normalized(path);
     let path = canonicalize_normalized_path(path.to_path_buf());
     let workspace_folders_normalized = workspace_folders
         .iter()
         .map(|path| canonicalize_normalized_path(path.clone()))
         .collect::<Vec<_>>();
     let config_dir = canonicalize_normalized_path(config_dir);
-
-    if workspace_folders_normalized
+    let managed = [
+        gcx.cache_dir.join("worktrees"),
+        canonicalize_normalized_path(gcx.cache_dir.clone()).join("worktrees"),
+        canonicalize_normalized_path(gcx.cache_dir.join("worktrees")),
+    ];
+    // A path spelled or resolved under the managed worktrees directory gets nothing from a
+    // workspace root: only a verified checkout grants access.
+    let managed_path = [&lexical, &path]
         .iter()
-        .any(|dir| path.starts_with(dir))
-        || path.starts_with(&config_dir)
-    {
+        .any(|spelling| managed.iter().any(|root| spelling.starts_with(root)));
+    let in_workspace = workspace_folders_normalized.iter().any(|dir| path.starts_with(dir))
+        && (!managed_path
+            || registered_worktree_roots(gcx.cache_dir.as_path())
+                .into_iter()
+                .map(canonicalize_normalized_path)
+                .any(|root| path.starts_with(&root)));
+
+    if in_workspace || path.starts_with(&config_dir) {
         Ok(())
     } else {
         Err(format!(
             "Path '{path:?}' is outside of project directories:\n{workspace_folders_normalized:?}"
         ))
     }
+}
+
+/// Absolute, with `.` and `..` removed, without resolving symlinks.
+fn lexically_normalized(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component),
+        }
+    }
+    normalized
 }
 
 pub fn registered_worktree_roots(cache_dir: &Path) -> Vec<PathBuf> {

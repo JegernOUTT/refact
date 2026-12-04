@@ -27,9 +27,8 @@ use types::{Competitor, ImportIssue, ImportPrivacyFilter, ImportReport, ImportSt
 
 pub async fn run_global_import(app: AppState) -> ImportSummary {
     let refact_config_dir = app.paths.config_dir.clone();
-    let privacy_settings = app.workspace.privacy_settings.clone();
     let home_dir = home::home_dir();
-    let filter = privacy_filter_from_settings(privacy_settings);
+    let filter = committed_privacy_filter(&app.gcx);
     let summary =
         run_global_import_with_paths_and_filter(&refact_config_dir, home_dir.as_deref(), &filter)
             .await;
@@ -44,9 +43,8 @@ pub async fn run_global_import_for_source(
     source: Option<Competitor>,
 ) -> ImportSummary {
     let refact_config_dir = app.paths.config_dir.clone();
-    let privacy_settings = app.workspace.privacy_settings.clone();
     let home_dir = home::home_dir();
-    let filter = privacy_filter_from_settings(privacy_settings);
+    let filter = committed_privacy_filter(&app.gcx);
     let summary = run_global_import_with_paths_and_filter_for_source(
         &refact_config_dir,
         home_dir.as_deref(),
@@ -65,7 +63,6 @@ pub async fn run_project_import_for_source(
     source: Option<Competitor>,
 ) -> ImportSummary {
     let workspace_folders = app.workspace.documents_state.workspace_folders.clone();
-    let privacy_settings = app.workspace.privacy_settings.clone();
     let workspace_roots_result = workspace_folders
         .lock()
         .map(|workspace_folders| workspace_folders.clone())
@@ -87,7 +84,7 @@ pub async fn run_project_import_for_source(
             return summary;
         }
     };
-    let filter = privacy_filter_from_settings(privacy_settings);
+    let filter = committed_privacy_filter(&app.gcx);
     let summary =
         run_project_import_with_paths_and_filter_for_source(&workspace_roots, &filter, source)
             .await;
@@ -99,7 +96,6 @@ pub async fn run_project_import_for_source(
 
 pub async fn run_project_import(app: AppState) -> ImportSummary {
     let workspace_folders = app.workspace.documents_state.workspace_folders.clone();
-    let privacy_settings = app.workspace.privacy_settings.clone();
     let workspace_roots_result = workspace_folders
         .lock()
         .map(|workspace_folders| workspace_folders.clone())
@@ -121,7 +117,7 @@ pub async fn run_project_import(app: AppState) -> ImportSummary {
             return summary;
         }
     };
-    let filter = privacy_filter_from_settings(privacy_settings);
+    let filter = committed_privacy_filter(&app.gcx);
     let summary = run_project_import_with_paths_and_filter(&workspace_roots, &filter).await;
     apply_cache_invalidation(app.clone(), &summary).await;
     log_import_summary("project", &summary);
@@ -129,12 +125,11 @@ pub async fn run_project_import(app: AppState) -> ImportSummary {
     summary
 }
 
-fn privacy_filter_from_settings(
-    settings: Arc<crate::privacy::PrivacySettings>,
-) -> ImportPrivacyFilter {
+fn committed_privacy_filter(gcx: &crate::global_context::GlobalContext) -> ImportPrivacyFilter {
+    let settings = crate::privacy::committed_legacy_settings(gcx);
     ImportPrivacyFilter::with_check(Arc::new(move |path| {
         crate::privacy::check_file_privacy(
-            settings.clone(),
+            settings.as_ref().map_err(Clone::clone)?.clone(),
             path,
             &crate::privacy::FilePrivacyLevel::AllowToSendAnywhere,
         )
@@ -370,7 +365,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         AppState::from_gcx(gcx).await
     }
 

@@ -41,6 +41,23 @@ pub struct FilenameFilterSnapshot {
     pub destination: refact_privacy::Destination,
     pub roots: Vec<std::path::PathBuf>,
     pub worktree: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    #[serde(default)]
+    pub aliases: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    #[serde(default)]
+    pub unavailable_projects: Vec<std::path::PathBuf>,
+    /// Each refusal on its own: its roots are refused except inside its own exceptions.
+    #[serde(default)]
+    pub refused: Vec<RefusedRoots>,
+    /// The managed worktrees directory as configured and as resolved.
+    #[serde(default)]
+    pub managed_worktrees: Vec<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedRoots {
+    pub roots: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub exceptions: Vec<std::path::PathBuf>,
 }
 
 pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
@@ -78,6 +95,9 @@ pub enum KernelCommand {
         run_id: String,
         call_id: u32,
         allowed: bool,
+        /// Matched files the current rules deny; they are dropped from the results.
+        #[serde(default)]
+        denied: Vec<std::path::PathBuf>,
     },
     Abort {
         run_id: String,
@@ -315,6 +335,9 @@ pub enum KernelEvent {
     GrepRevalidate {
         run_id: String,
         call_id: u32,
+        /// The files with matches.
+        #[serde(default)]
+        files: Vec<std::path::PathBuf>,
     },
     NeedResults {
         run_id: String,

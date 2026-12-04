@@ -18,7 +18,7 @@ use tracing_subscriber::Layer;
 
 use crate::background_tasks::start_background_tasks;
 use crate::lsp::spawn_lsp_task;
-use crate::yaml_configs::create_configs::yaml_configs_try_create_all;
+use crate::yaml_configs::create_configs::yaml_configs_for_startup;
 use crate::yaml_configs::customization_registry::get_project_registry;
 
 #[global_allocator]
@@ -235,13 +235,6 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     })
     .await
     .expect("startup workspace lease acquisition task panicked");
-    let (gcx, ask_shutdown_receiver) = global_context::create_global_context(
-        cache_dir.clone(),
-        config_dir.clone(),
-        cmdline.clone(),
-    )
-    .await;
-    *gcx.workspace_leases.lock().unwrap() = workspace_leases;
     let mut writer_is_stderr = false;
     let (logs_writer, _guard) = if cmdline.logs_stderr {
         writer_is_stderr = true;
@@ -303,7 +296,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
         }
     }
 
-    let byok_config_path = match yaml_configs_try_create_all(gcx.clone()).await {
+    let byok_config_path = match yaml_configs_for_startup(&config_dir, &cache_dir, &cmdline).await {
         Ok(path) => path,
         Err(error) => {
             eprintln!("Refusing to start: {error}");
@@ -316,7 +309,25 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
         std::process::exit(0);
     }
 
-    let _ = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+    let (gcx, ask_shutdown_receiver) = match global_context::create_global_context(
+        cache_dir.clone(),
+        config_dir.clone(),
+        cmdline.clone(),
+    ).await {
+        Ok(context) => context,
+        Err(error) => {
+            tracing::error!(%error, "Refusing to start");
+            eprintln!("Refusing to start: {error}");
+            drop(workspace_leases);
+            std::process::exit(1);
+        }
+    };
+    *gcx.workspace_leases.lock().unwrap() = workspace_leases;
+
+    if let Err(error) = crate::privacy::initialize_privacy(gcx.clone()).await {
+        eprintln!("Refusing to start: {error}");
+        std::process::exit(1);
+    }
 
     if cmdline.print_customization {
         if let Some(registry) = get_project_registry(gcx.clone()).await {

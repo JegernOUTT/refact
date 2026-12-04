@@ -46,21 +46,37 @@ fn check_current_source_privacy(app: &AppState, snapshot: &HandoffSnapshot) -> R
     for member in &snapshot.stack_member_reviews {
         collect_review_sources(&member.review, &member.object_history, &mut paths)?;
     }
+    let gcx = &app.gcx;
+    let privacy = crate::privacy::filename_filter::committed(gcx)?;
+    // The candidate manifests are exported whole: none may name a path whose rules are unknown.
+    let reviews = std::iter::once(&snapshot.review)
+        .chain(snapshot.stack_member_reviews.iter().map(|member| &member.review));
+    for candidate in reviews.flat_map(|review| &review.candidates) {
+        let repository = std::path::Path::new(&candidate.repository);
+        let manifest = std::iter::once(repository.to_path_buf())
+            .chain(candidate.files.iter().map(|file| repository.join(&file.path)));
+        if manifest.into_iter().any(|path| privacy.check_refusals(&path).is_err()) {
+            return Err("Review handoff refused: a candidate is withheld under current privacy \
+                rules; nothing was exported"
+                .into());
+        }
+    }
     if paths.is_empty() {
         return Ok(());
     }
-    let gcx = &app.gcx;
-    let policy = crate::privacy::filename_filter::policy(gcx)?;
-    let workspaces = gcx.documents_state.workspace_folders.lock()
-        .map_err(|_| "Filename privacy rules could not be loaded")?.clone();
-    let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
-    let roots = crate::privacy::records::privacy_roots_with_workspaces(&workspaces, &mappings);
-    let compiled = policy.compile().map_err(|error| error.to_string())?;
+    let compiled = privacy.policy.compile().map_err(|error| error.to_string())?;
     for path in paths {
         crate::privacy::check_builtin_read_privacy(gcx, &path)?;
-        if policy.filename_filter_enabled() {
-            let aliases = crate::privacy::records::record_path_candidates_with_workspaces(gcx, &path, &mappings, &workspaces);
-            if compiled.strictest_zone_for_paths_with_roots(&aliases, &roots).name == "blocked" {
+        if privacy.check_refusals(&path).is_err() {
+            return Err("Review handoff refused: a stored source is unavailable under current \
+                privacy rules; nothing was exported"
+                .into());
+        }
+        if privacy.policy.filename_filter_enabled() {
+            let aliases = crate::privacy::records::record_path_candidates_with_workspaces(
+                gcx, &path, privacy.mappings(), privacy.workspaces(),
+            );
+            if compiled.strictest_zone_for_paths_with_roots(&aliases, privacy.roots()).name == "blocked" {
                 return Err("Review handoff refused: a stored source is blocked by current privacy policy; nothing was exported".into());
             }
         }

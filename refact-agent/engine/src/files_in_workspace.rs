@@ -399,6 +399,7 @@ pub async fn get_file_text_from_memory_or_disk_for_model_context(
 }
 
 pub(crate) struct FileReadContext {
+    filename_snapshot: Result<Option<Arc<crate::privacy::filename_filter::FilenameSnapshot>>, String>,
     privacy_matcher: LegacyPrivacyMatcher,
     privacy_settings: Arc<PrivacySettings>,
     worktree_mappings: crate::files_correction::WorktreePathMappings,
@@ -406,9 +407,27 @@ pub(crate) struct FileReadContext {
 }
 
 impl FileReadContext {
+    /// Editor and explicit browse paths retain their legacy configured denials (even if
+    /// model filtering is disabled). Check the spelling as well as the registry aliases.
+    pub(crate) fn check_legacy_read(&self, path: &Path) -> Result<(), String> {
+        if let Some(snapshot) = self.filename_snapshot.as_ref().map_err(Clone::clone)? {
+            snapshot.check_refusals(path)?;
+        }
+        self.privacy_matcher.check(path, &FilePrivacyLevel::AllowToSendAnywhere)?;
+        for alias in registered_alias_paths(path, &self.worktree_mappings) {
+            self.privacy_matcher.check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_filename(&self, gcx: &Arc<GlobalContext>, path: &Path) -> Result<(), String> {
-        if let Some(model) = &self.filename_filter_model {
-            crate::privacy::filename_filter::check_path(gcx, model, path)?;
+        let snapshot = self.filename_snapshot.as_ref().map_err(Clone::clone)?;
+        if let Some(snapshot) = snapshot {
+            if let Some(model) = &self.filename_filter_model {
+                snapshot.audit(gcx, &crate::privacy::records::provider_destination(model), [path])?;
+            } else {
+                snapshot.check_refusals(path)?;
+            }
         }
         Ok(())
     }
@@ -421,7 +440,14 @@ impl FileReadContext {
 
     /// Configuration identity only: never memoizes a path decision or filesystem fact.
     pub(crate) fn same_inputs(&self, other: &Self) -> bool {
-        self.privacy_settings.privacy_rules.blocked == other.privacy_settings.privacy_rules.blocked
+        let same_snapshot = match (&self.filename_snapshot, &other.filename_snapshot) {
+            (Ok(Some(a)), Ok(Some(b))) => Arc::ptr_eq(a, b),
+            (Ok(None), Ok(None)) => true,
+            (Err(a), Err(b)) => a == b,
+            _ => false,
+        };
+        same_snapshot
+            && self.privacy_settings.privacy_rules.blocked == other.privacy_settings.privacy_rules.blocked
             && self
                 .privacy_settings
                 .privacy_rules
@@ -443,23 +469,11 @@ pub(crate) fn registered_alias_paths(
     path: &Path,
     mappings: &[crate::files_correction::RegisteredWorktreePathMapping],
 ) -> Vec<PathBuf> {
-    let path = crate::files_correction::canonicalize_normalized_path(path.to_path_buf());
-    let mut aliases = vec![path.clone()];
-    for mapping in mappings {
-        if let Ok(suffix) = path.strip_prefix(&mapping.root) {
-            aliases.push(crate::files_correction::canonicalize_normalized_path(
-                mapping.source_root.join(suffix),
-            ));
-        }
-        if let Ok(suffix) = path.strip_prefix(&mapping.source_root) {
-            aliases.push(crate::files_correction::canonicalize_normalized_path(
-                mapping.root.join(suffix),
-            ));
-        }
-    }
-    aliases.sort();
-    aliases.dedup();
-    aliases
+    let canonical = crate::files_correction::canonicalize_normalized_path(path.to_path_buf());
+    refact_files::path_utils::registered_alias_paths(
+        &canonical,
+        mappings.iter().map(|m| (m.root.as_path(), m.source_root.as_path())),
+    )
 }
 
 pub fn strictest_zone_for_path(
@@ -481,6 +495,9 @@ pub(crate) fn check_file_privacy_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
+    if let Some(snapshot) = read_context.filename_snapshot.as_ref().map_err(Clone::clone)? {
+        snapshot.check_refusals(path)?;
+    }
     read_context.privacy_matcher.check_read_builtins(path)?;
     for alias in registered_alias_paths(path, &read_context.worktree_mappings) {
         read_context
@@ -494,6 +511,9 @@ pub(crate) fn check_file_privacy_for_read_preparation_with_context(
     read_context: &FileReadContext,
     path: &Path,
 ) -> Result<(), String> {
+    if let Some(snapshot) = read_context.filename_snapshot.as_ref().map_err(Clone::clone)? {
+        snapshot.check_refusals(path)?;
+    }
     read_context.privacy_matcher.check_read_builtins(path)?;
     for alias in registered_alias_paths(path, &read_context.worktree_mappings) {
         read_context
@@ -506,12 +526,20 @@ pub(crate) fn check_file_privacy_for_read_preparation_with_context(
 pub(crate) async fn prepare_file_read_context(
     global_context: Arc<GlobalContext>,
 ) -> FileReadContext {
-    load_privacy_if_needed(global_context.clone()).await;
-    let (privacy_settings, user_read_rules_disabled) = {
-        let installed = global_context.privacy_policy_load.read().unwrap();
-        let settings = global_context.privacy_settings.read().unwrap().clone();
-        (settings, installed.policy.enabled == Some(false))
-    };
+    let filename_snapshot = crate::privacy::filename_filter::committed(&global_context);
+    let privacy_settings = filename_snapshot.as_ref().map_or_else(
+        |_| Arc::default(),
+        // Compatibility-only callers still receive refusal roots as unconditional blocks.
+        // This context always checks the structured refusals, including before editor reads.
+        |snapshot| Arc::new(crate::privacy::legacy_settings(&snapshot.policy, 0)),
+    );
+    let user_read_rules_disabled = filename_snapshot.as_ref().is_ok_and(|snapshot| {
+        snapshot.policy.enabled == Some(false)
+    });
+    let worktree_mappings = filename_snapshot.as_ref().map_or_else(
+        |_| Arc::default(),
+        |snapshot| snapshot.mappings().clone(),
+    );
     FileReadContext {
         privacy_matcher: LegacyPrivacyMatcher::for_read_context(
             &privacy_settings,
@@ -519,9 +547,8 @@ pub(crate) async fn prepare_file_read_context(
             user_read_rules_disabled,
         ),
         privacy_settings,
-        worktree_mappings: crate::files_correction::registered_worktree_path_mappings(
-            global_context.cache_dir.as_path(),
-        ),
+        worktree_mappings,
+        filename_snapshot: filename_snapshot.map(Some),
         filename_filter_model: None,
     }
 }
@@ -586,11 +613,9 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
     } else if read_context.filename_filter_model.is_some() {
         check_file_privacy_with_context(read_context, &requested_path)?;
     } else {
-        // This read is also used by editor transactions; retain their legacy policy.
-        for alias in registered_alias_paths(&requested_path, &read_context.worktree_mappings) {
-            read_context
-                .privacy_matcher
-                .check(&alias, &FilePrivacyLevel::AllowToSendAnywhere)?;
+        read_context.check_legacy_read(&requested_path)?;
+        if file_path != &requested_path {
+            read_context.check_legacy_read(file_path)?;
         }
     }
     read_context.check_filename(&global_context, file_path)?;
@@ -604,7 +629,14 @@ async fn get_file_text_from_memory_or_disk_with_context_impl(
         doc_map.get(&requested_path).cloned().or_else(|| {
             if mapped_path != requested_path {
                 doc_map.get(&mapped_path).cloned().filter(|_| {
-                    read_context.check_filename(&global_context, &mapped_path).is_ok()
+                    let governed = if for_model_context {
+                        check_file_privacy_for_read_preparation_with_context(read_context, &mapped_path)
+                    } else if read_context.filename_filter_model.is_some() {
+                        check_file_privacy_with_context(read_context, &mapped_path)
+                    } else {
+                        read_context.check_legacy_read(&mapped_path)
+                    };
+                    governed.is_ok() && read_context.check_filename(&global_context, &mapped_path).is_ok()
                 })
             } else {
                 None
@@ -2655,18 +2687,17 @@ pub async fn on_did_delete(gcx: Arc<GlobalContext>, path: &PathBuf) {
 }
 
 pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
-    let canonical_path =
-        crate::files_correction::canonical_path(fpath.to_string_lossy().to_string());
-    let was_added = {
-        let documents_state = &gcx.documents_state;
-        let mut folders = documents_state.workspace_folders.lock().unwrap();
-        if folders.iter().any(|p| *p == canonical_path) {
-            false
-        } else {
-            folders.push(canonical_path.clone());
-            gcx.client_state_refresh.workspace_changed(&gcx);
-            true
-        }
+    let canonical_path = match crate::privacy::resolve_submitted_workspace_root(&gcx.cache_dir, fpath) {
+        Ok(path) => path,
+        Err(error) => { tracing::warn!(%error, "Workspace folder was not added"); return; }
+    };
+    let was_added = match crate::privacy::change_workspace_roots(&gcx, |folders| {
+        if folders.contains(&canonical_path) { return false; }
+        folders.push(canonical_path.clone());
+        true
+    }).await {
+        Ok(changed) => changed,
+        Err(error) => { tracing::warn!(%error, "Workspace folder was not added"); return; }
     };
     if was_added {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
@@ -2685,16 +2716,16 @@ pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
 pub async fn remove_folder(gcx: Arc<GlobalContext>, path: &PathBuf) {
     let canonical_path =
         crate::files_correction::canonical_path(path.to_string_lossy().to_string());
-    let was_removed = {
-        let documents_state = &gcx.documents_state;
-        let mut folders = documents_state.workspace_folders.lock().unwrap();
+    let was_removed = match crate::privacy::change_workspace_roots(&gcx, |folders| {
         let before = folders.len();
         folders.retain(|p| *p != canonical_path && *p != *path);
-        let changed = folders.len() < before;
-        if changed {
-            gcx.client_state_refresh.workspace_changed(&gcx);
+        folders.len() < before
+    }).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            tracing::warn!(%error, "Workspace folders unchanged");
+            return;
         }
-        changed
     };
     if was_removed {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
@@ -3864,6 +3895,8 @@ mod tests {
     }
 
     fn allow_all_privacy(gcx: &Arc<GlobalContext>) {
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::default();
+        crate::privacy::publish_test_filename_inputs(gcx);
         let loaded_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3879,6 +3912,11 @@ mod tests {
     }
 
     fn set_blocked_privacy(gcx: &Arc<GlobalContext>, blocked: Vec<String>) {
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(crate::privacy::PrivacyPolicy {
+            blocked: blocked.clone(),
+            ..Default::default()
+        });
+        crate::privacy::publish_test_filename_inputs(gcx);
         *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
             privacy_rules: crate::privacy::FilePrivacySettings {
                 only_send_to_servers_I_control: Vec::new(),
@@ -3938,7 +3976,19 @@ mod tests {
                 },
                 loaded_ts: u64::MAX / 2,
             });
-            *gcx.privacy_settings.write().unwrap() = settings.clone();
+            let mut policy = crate::privacy::PrivacyPolicy {
+                blocked: settings.privacy_rules.blocked.clone(),
+                ..Default::default()
+            };
+            if !settings.privacy_rules.only_send_to_servers_I_control.is_empty() {
+                policy.zones.push(refact_privacy::Zone {
+                    name: "controlled".into(),
+                    patterns: settings.privacy_rules.only_send_to_servers_I_control.clone(),
+                    send_to: vec!["trusted".into()],
+                });
+            }
+            gcx.privacy_policy_load.write().unwrap().policy = Arc::new(policy);
+            crate::privacy::publish_test_filename_inputs(&gcx);
             let before = crate::privacy::LEGACY_PRIVACY_COMPILE_COUNT.with(|count| count.get());
             let mut context = prepare_file_read_context(gcx.clone()).await;
             context.worktree_mappings = Arc::new(mappings.clone());
@@ -4005,7 +4055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_context_new_request_reloads_changed_policy_file() {
+    async fn read_context_new_request_uses_newly_committed_policy() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("lib.rs");
@@ -4026,6 +4076,9 @@ mod tests {
             },
             loaded_ts: 0,
         });
+        let before_publish = prepare_file_read_context(gcx.clone()).await;
+        assert_eq!(check_file_privacy_with_context(&before_publish, &file), Ok(()));
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         let blocked = prepare_file_read_context(gcx).await;
         assert_eq!(
             check_file_privacy_with_context(&blocked, &file),
@@ -4451,6 +4504,7 @@ mod tests {
             loaded_ts: 0,
         });
         let controlled_context = FileReadContext {
+            filename_snapshot: Ok(None),
             privacy_matcher: LegacyPrivacyMatcher::new(&controlled_settings),
             privacy_settings: controlled_settings,
             worktree_mappings: mappings.clone(),
@@ -4465,6 +4519,7 @@ mod tests {
         assert!(check_file_privacy_with_context(&controlled_context, &source_file).is_err());
 
         let blocked_alias_context = FileReadContext {
+            filename_snapshot: Ok(None),
             privacy_settings: Arc::new(PrivacySettings {
                 privacy_rules: crate::privacy::FilePrivacySettings {
                     only_send_to_servers_I_control: vec![source_file.to_string_lossy().to_string()],

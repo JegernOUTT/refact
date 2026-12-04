@@ -371,7 +371,6 @@ mod privacy_and_bounds_tests {
     use super::*;
     use crate::at_commands::at_commands::AtCommandsContext;
     use crate::call_validation::{ChatContent, ContextEnum};
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
     use crate::worktrees::types::WorktreeMeta;
     use std::fs;
     use std::path::PathBuf;
@@ -433,17 +432,9 @@ mod privacy_and_bounds_tests {
         blocked: Vec<String>,
     ) -> Arc<crate::global_context::GlobalContext> {
         let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
         {
-            let privacy_settings = gcx.privacy_settings.clone();
-            let workspace_folders = gcx.documents_state.workspace_folders.clone();
-            *privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-                privacy_rules: FilePrivacySettings {
-                    only_send_to_servers_I_control: vec![],
-                    blocked,
-                },
-                loaded_ts: u64::MAX / 2,
-            });
-            *workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
+            crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
         }
         gcx
     }

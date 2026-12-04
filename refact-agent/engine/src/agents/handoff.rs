@@ -272,10 +272,10 @@ mod tests {
         let blocked = workspace.path().join("secret.env");
         std::fs::write(&allowed, "fn retry() {}\n").unwrap();
         std::fs::write(&blocked, "SECRET=1\n").unwrap();
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
             blocked: vec!["*.env".into()],
             ..Default::default()
-        });
+        }).await.unwrap();
         let model = BaseModelRecord {
             id: "allowed/model".to_string(),
             ..Default::default()

@@ -790,6 +790,7 @@ pub(crate) mod tests {
             .workspace_folders
             .lock()
             .expect("workspace folders") = vec![source.clone()];
+        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut live = ChatSession::new("review-context-root".into());
         live.work_project_root = Some(source.clone());
@@ -869,6 +870,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
+        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut live = ChatSession::new("review-context-root".into());
         live.work_project_root = Some(source.clone());

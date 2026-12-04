@@ -594,15 +594,15 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         model: Some("test/model".into()),
     };
     preflight_tool_records(&app, &tool).await.unwrap();
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-        zones: vec![refact_privacy::Zone {
-            name: "private-app".into(),
-            patterns: vec![format!("{}/**", source.join(".refact/apps").display())],
-            send_to: vec!["other".into()],
-            ..Default::default()
-        }],
+    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+    zones: vec![refact_privacy::Zone {
+        name: "private-app".into(),
+        patterns: vec![format!("{}/**", source.join(".refact/apps").display())],
+        send_to: vec!["other".into()],
         ..Default::default()
-    });
+    }],
+    ..Default::default()
+    }).await.unwrap();
     assert!(
         execute(&app, tool, Command::List {}).await.is_err(),
         "private source project catalog reached model"

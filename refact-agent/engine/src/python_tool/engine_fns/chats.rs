@@ -2203,6 +2203,27 @@ fn artifacts<'a>(
     Box::pin(async move {
         let chat = chat_id_arg(args);
         let root = artifact_root(ctx, &chat).await?;
+        // A listing names paths, so it gets the same privacy check as a read.
+        let model = ctx.ccx.lock().await.current_model.clone();
+        if model.trim().is_empty() {
+            return Err(EngineError::Permission(
+                "this chat has no model to check the artifacts' privacy policy against".into(),
+            ));
+        }
+        let destination = crate::privacy::records::provider_destination(&model);
+        let gcx = &ctx.app.gcx;
+        // Denied and refused names are left out; unavailable rules fail the listing, as reads do.
+        let visible = |path: &std::path::Path| -> Result<bool, EngineError> {
+            use crate::privacy::filename_filter::{check_paths, PathCheckError};
+            if crate::privacy::check_builtin_read_privacy(gcx, path).is_err() {
+                return Ok(false);
+            }
+            match check_paths(gcx, &destination, [path]) {
+                Ok(()) => Ok(true),
+                Err(PathCheckError::Unavailable(message)) => Err(EngineError::Failed(message)),
+                Err(PathCheckError::Denied(_) | PathCheckError::Refused(_)) => Ok(false),
+            }
+        };
         // Breadth first in name order, bounded in rows, folders and entries per folder, so a
         // truncated listing is still the same listing every time.
         let mut rows = Vec::new();
@@ -2252,6 +2273,9 @@ fn artifacts<'a>(
                     if rows.len() >= MAX_ARTIFACT_ROWS {
                         truncated = true;
                         break 'walk;
+                    }
+                    if !visible(&path)? {
+                        continue;
                     }
                     if let Ok(relative) = path.strip_prefix(&root) {
                         let relative = relative.to_string_lossy().replace('\\', "/");

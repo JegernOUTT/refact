@@ -135,18 +135,17 @@ impl Fixture {
         session
     }
 
-    fn guard(&self, filename: &str) -> std::path::PathBuf {
+    async fn guard(&self, filename: &str) -> std::path::PathBuf {
         let path = self.dir.path().join(filename);
         std::fs::write(&path, "guarded source").unwrap();
-        self.app.gcx.privacy_policy_load.write().unwrap().policy =
-            Arc::new(refact_privacy::PrivacyPolicy {
+        crate::privacy::save_privacy_policy(self.app.gcx.clone(), refact_privacy::PrivacyPolicy {
                 zones: vec![refact_privacy::Zone {
                     name: "guarded".into(),
                     patterns: vec![path.to_string_lossy().into_owned()],
                     send_to: vec!["trusted".into()],
                 }],
                 ..Default::default()
-            });
+            }).await.unwrap();
         path
     }
 
@@ -349,7 +348,7 @@ async fn retired_passive_work_routes_return_404() {
 async fn work_changes_on_session_publication_and_model_switch_without_polling() {
     let f = Fixture::new(Some(TOKEN)).await;
     f.install_models().await;
-    let guarded = f.guard("denied-peer-secret.rs");
+    let guarded = f.guard("denied-peer-secret.rs").await;
     let reader = f.session("work-reader", "reader title").await;
     let visible = f.session("work-open", "open title").await;
     let _denied = f.session("work-guarded", "denied peer title").await;
@@ -427,7 +426,7 @@ async fn causal_updates_on_recording_and_redacts_guarded_path() {
     use crate::coordination::causal::{self, CausalEvent};
     let f = Fixture::new(Some(TOKEN)).await;
     f.install_models().await;
-    let path = f.guard("causal-secret.rs").to_string_lossy().into_owned();
+    let path = f.guard("causal-secret.rs").await.to_string_lossy().into_owned();
     f.session("causal-reader", "reader").await;
     let id = uuid::Uuid::new_v4();
     let root = format!("decision:{id}");
@@ -791,7 +790,7 @@ async fn k9_model_topic_only_reports_generic_pending_health() {
     let root = f.dir.path().to_path_buf();
     let task = root.join(".refact/tasks/k9-hidden-task");
     std::fs::create_dir_all(&task).unwrap();
-    let denied = f.guard("k10-private-file.rs");
+    let denied = f.guard("k10-private-file.rs").await;
     let board = serde_json::json!({"rev": 1, "cards": [{
         "id": "k10-private-card", "title": "k10 private board title", "column": "todo",
         "created_at": "2026-01-01T00:00:00Z", "target_files": [denied]

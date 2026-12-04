@@ -603,14 +603,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let guarded = dir.path().join("guarded.rs");
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
-            zones: vec![Zone {
-                name: "guarded".into(),
-                patterns: vec![guarded.to_string_lossy().into_owned()],
-                send_to: vec!["trusted".into()],
-            }],
-            ..Default::default()
-        });
+        crate::privacy::save_privacy_policy(gcx.clone(), PrivacyPolicy {
+        zones: vec![Zone {
+            name: "guarded".into(),
+            patterns: vec![guarded.to_string_lossy().into_owned()],
+            send_to: vec!["trusted".into()],
+        }],
+        ..Default::default()
+        }).await.unwrap();
         let mut secret = event("evidence:secret", CausalKind::Evidence, "child", vec![], 1);
         secret.paths = vec![guarded.to_string_lossy().into_owned()];
         let open = event(

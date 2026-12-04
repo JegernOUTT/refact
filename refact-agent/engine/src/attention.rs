@@ -942,10 +942,10 @@ fn scope_for_project(app: &AppState, project: Option<PathBuf>) -> AttentionScope
     let Some(project) = project else {
         return AttentionScope::unresolved();
     };
-    let privacy = crate::privacy::get_file_privacy_level(
-        app.workspace.privacy_settings.clone(),
-        project.as_path(),
-    );
+    let Ok(settings) = crate::privacy::committed_legacy_settings(&app.gcx) else {
+        return AttentionScope::unresolved();
+    };
+    let privacy = crate::privacy::get_file_privacy_level(settings, &project);
     AttentionScope::new(project.to_string_lossy(), format!("{privacy:?}"))
 }
 

@@ -493,17 +493,16 @@ mod tests {
     #[tokio::test]
     async fn actual_pipeline_denial_leaks_no_title_and_assign_is_atomic() {
         let (dir, app, caller) = fixture(1).await;
-        app.gcx.privacy_policy_load.write().unwrap().policy =
-            std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-                blocked: vec!["**/meta.yaml".into()],
-                ..Default::default()
-            });
+        crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+            blocked: vec!["**/meta.yaml".into()],
+            ..Default::default()
+        }).await.unwrap();
         let denied = list_candidates(&app, &caller, 12).await.unwrap();
         assert!(denied.candidates.is_empty());
         assert!(!serde_json::to_string(&denied)
             .unwrap()
             .contains("Synthetic"));
-        app.gcx.privacy_policy_load.write().unwrap().policy = Default::default();
+        crate::privacy::save_privacy_policy(app.gcx.clone(), Default::default()).await.unwrap();
         let page = list_candidates(&app, &caller, 12).await.unwrap();
         let mut assign = request(&page, ReviewDecision::Assign, "assign");
         assign.outcomes[0].topic_name = Some("Synthetic topic".into());

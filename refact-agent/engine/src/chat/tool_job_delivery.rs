@@ -690,7 +690,7 @@ pub(crate) mod tests {
             "tool_access:\n  providers:\n    default: {{mcp: [{servers}]}}\n    explicit: {{mcp: [fixture]}}\n    receipt: {{mcp: [other]}}\n"
         );
         std::fs::write(&privacy_path, policy("fixture")).unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         let mut live = super::super::types::ChatSession::new(chat.into());
         live.thread.mode = "agent".into();
         live.thread.model = "explicit/model".into();
@@ -718,7 +718,7 @@ pub(crate) mod tests {
         session.lock().await.thread.model.clear();
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
         std::fs::write(&privacy_path, policy("other")).unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.is_err());
         session.lock().await.thread.model = "explicit/model".into();
         assert!(checked_snapshot(&app, chat, &receipt.job_id).await.unwrap().result.is_some());
@@ -1003,6 +1003,7 @@ pub(crate) mod tests {
         denying.enabled = Some(true);
         denying.blocked.push("**/readme.txt".into());
         app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(denying);
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
         let destination = crate::privacy::records::provider_destination("model");
         assert!(matches!(check_paths(&app.gcx, &destination, [path.as_path()]), Err(PathCheckError::Denied(_))));
         let gcx = app.gcx.clone();
@@ -1012,11 +1013,13 @@ pub(crate) mod tests {
         BEFORE_INSPECTION_COMMIT.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || {
                 *gcx.privacy_policy_load.write().unwrap() = saved;
+                crate::privacy::publish_test_filename_inputs(&gcx);
                 published.store(true, std::sync::atomic::Ordering::Relaxed);
             }));
         });
         let snapshot = checked_snapshot(&app, chat, &receipt.job_id).await.unwrap();
         assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        check_paths(&app.gcx, &destination, [path.as_path()]).unwrap();
         assert_eq!(snapshot.snapshot.result.unwrap().context_files.len(), 1);
         app.runtime.tool_jobs.shutdown().await;
     }
@@ -1123,7 +1126,7 @@ pub(crate) mod tests {
         }
         let policy = app.gcx.config_dir.join("privacy.yaml");
         std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [beta]}\n").unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         let alpha = checked_snapshot(&app, chat, &receipts[0].job_id).await;
         assert!(alpha.map_or(true, |observation| observation.result.is_none()),
             "revoked proxy target must not be returned");
@@ -1149,7 +1152,7 @@ pub(crate) mod tests {
         assert!(runtime.background_terminal_ref(chat, &receipts[0].job_id).is_some());
         assert!(runtime.background_terminal_ref(chat, &receipts[1].job_id).is_none());
         std::fs::write(&policy, "tool_access:\n  providers:\n    model: {mcp: [alpha, beta]}\n").unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         runtime.wait_background_ack_for_test(chat, &receipts[0].job_id).await;
         runtime.shutdown().await;
     }
@@ -2311,7 +2314,7 @@ pub(crate) mod tests {
         ),
         )
         .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         session.lock().await.thread.model = "a/model".into();
         (temp, app, session, receipt)
     }
@@ -4377,6 +4380,7 @@ pub(crate) mod tests {
                     "policy" => {
                         app.gcx.privacy_policy_load.try_write().unwrap().policy =
                             Arc::new(refact_privacy::PrivacyPolicy::default());
+                        crate::privacy::publish_test_filename_inputs(&app.gcx);
                     }
                     "attachment" => locked.work_project_root = None,
                     "receipt" => {
@@ -4789,6 +4793,89 @@ pub(crate) mod tests {
             "native race result"
         );
         app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refusal_only_publication_before_final_guard_retains_reference() {
+        let (temp, app, session, receipt) = policy_race_fixture("refusal-before-guard").await;
+        let history = serde_json::to_value(&session.lock().await.messages).unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 2, "the original call and receipt");
+        let root = temp.path().join("workspace");
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+        let policy = app.gcx.privacy_policy_load.read().unwrap().policy.clone();
+        let gcx = app.gcx.clone();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_guard = reached.clone();
+        let _reset = HookReset;
+        LANDING_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |stage, _| {
+                if stage == "before_guard" {
+                    // The project acquires an unreadable policy file: same policy, new refusal.
+                    let (gcx, root) = (gcx.clone(), root.clone());
+                    std::thread::spawn(move || {
+                        std::fs::create_dir_all(root.join(".refact")).unwrap();
+                        std::fs::write(root.join(".refact/privacy.yaml"), "privacy_rules: [")
+                            .unwrap();
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap()
+                            .block_on(crate::privacy::reload_privacy(gcx))
+                            .unwrap();
+                    })
+                    .join()
+                    .unwrap();
+                    saw_guard.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    panic!("a refusal change must fail the final comparison before {stage}");
+                }
+            }))
+        });
+        land_deferred_jobs(&app, &session).await;
+        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(Arc::ptr_eq(&app.gcx.privacy_policy_load.read().unwrap().policy, &policy));
+        assert!(matches!(
+            crate::privacy::filename_filter::check_paths(
+                &app.gcx,
+                &crate::privacy::records::provider_destination("model"),
+                [temp.path().join("workspace/notes.txt").as_path()],
+            ),
+            Err(PathCheckError::Refused(_))
+        ));
+        {
+            let session = session.lock().await;
+            assert_eq!(serde_json::to_value(&session.messages).unwrap(), history);
+            assert_eq!(session.pending_deliveries.len(), 1);
+            assert!(session.pending_deliveries[0].deferred_job.is_some());
+        }
+        let retained = app
+            .runtime
+            .tool_jobs
+            .get_result("refusal-before-guard", &receipt.job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retained.result.unwrap().messages[0]
+                .content
+                .content_text_only(),
+            "native race result"
+        );
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[test]
+    fn refusal_notices_state_their_cause() {
+        use crate::privacy::filename_filter::{
+            UNREADABLE_RULES_REFUSAL, UNVERIFIED_CHECKOUT_REFUSAL,
+        };
+        let cause = |error| super::privacy_refusal_cause(&error);
+        let denied = cause(PathCheckError::Denied("rule".into()));
+        assert!(denied.contains("blocked by filename privacy"));
+        assert!(cause(PathCheckError::Refused(format!("{UNREADABLE_RULES_REFUSAL} (p: e)")))
+            .contains("privacy rules could not be read"));
+        assert!(cause(PathCheckError::Refused(format!("{UNVERIFIED_CHECKOUT_REFUSAL} (p)")))
+            .contains("not verified"));
     }
 
     #[tokio::test]
@@ -5240,7 +5327,7 @@ async fn audit_checked_snapshot(
             }
         }
         path_check.map_err(|error| match error {
-            PathCheckError::Denied(message) => message.into(),
+            PathCheckError::Denied(message) | PathCheckError::Refused(message) => message.into(),
             PathCheckError::Unavailable(_) => InspectionError::Changed("filename clearance unavailable".into()),
         })?;
         current_job_metadata(app, chat_id, &snapshot).ok_or_else(|| "tool job not found".into())
@@ -6533,7 +6620,9 @@ async fn land_deferred_job(
         } else {
             match audit_native_result(&gcx, &result, &model) {
                 Ok(()) => result,
-                Err(PathCheckError::Denied(_)) => privacy_refusal_notice(&reference_for_audit),
+                Err(error @ (PathCheckError::Denied(_) | PathCheckError::Refused(_))) => {
+                    privacy_refusal_notice(&reference_for_audit, &error)
+                }
                 Err(PathCheckError::Unavailable(_)) => return Err(clearance_refusal(&stamp, &gcx)),
             }
         };
@@ -6821,12 +6910,33 @@ fn no_output_notice(
     }
 }
 
+/// Why a result was settled without its payload, without naming the withheld path.
+fn privacy_refusal_cause(error: &PathCheckError) -> &'static str {
+    use crate::privacy::filename_filter::{UNREADABLE_RULES_REFUSAL, UNVERIFIED_CHECKOUT_REFUSAL};
+    match error {
+        PathCheckError::Refused(message) if message.starts_with(UNREADABLE_RULES_REFUSAL) => {
+            "a filename in it belongs to a project whose privacy rules could not be read"
+        }
+        PathCheckError::Refused(message) if message.starts_with(UNVERIFIED_CHECKOUT_REFUSAL) => {
+            "a filename in it is in a worktree checkout that is not verified"
+        }
+        PathCheckError::Refused(_) => "a filename in it is withheld by the privacy settings",
+        _ => "an explicit filename is blocked by filename privacy rules",
+    }
+}
+
 fn privacy_refusal_notice(
     reference: &refact_core::chat_types::DeferredJobRef,
+    error: &PathCheckError,
 ) -> crate::tool_jobs::JobResult {
     let mut message = ChatMessage::new(
         "tool".into(),
-        format!("Background tool `{}` finished, but its result was not delivered because an explicit filename is blocked by filename privacy rules. The call was not retried.", reference.tool_name),
+        format!(
+            "Background tool `{}` finished, but its result was not delivered because {}. The \
+             call was not retried.",
+            reference.tool_name,
+            privacy_refusal_cause(error),
+        ),
     );
     message.tool_call_id = reference.tool_call_id.clone();
     crate::tool_jobs::JobResult {

@@ -2329,6 +2329,7 @@ fn call_helper(
         marks: vec![],
         max_result_bytes: 16 * 1024 * 1024,
         list_files,
+        revalidate: &mut |_: &[std::path::PathBuf]| Ok(Vec::new()),
     });
     match result {
         Ok(value) => Ok(value),
@@ -2625,6 +2626,7 @@ fn read_refuses_a_result_over_the_limit_before_building_it() {
             marks: vec![],
             max_result_bytes: 1024,
             list_files: &mut no_listing,
+            revalidate: &mut |_: &[std::path::PathBuf]| Ok(Vec::new()),
         })
         .err()
         .unwrap();
@@ -4177,6 +4179,7 @@ async fn helpers_run_in_the_worker_and_ignore_chdir() {
             ClientEvent::Kernel(KernelEvent::GrepRevalidate {
                 run_id,
                 call_id,
+                ..
             }) => {
                 assert_eq!(run_id, "helpers");
                 assert_eq!(pending_grep.take(), Some(call_id));
@@ -4185,6 +4188,7 @@ async fn helpers_run_in_the_worker_and_ignore_chdir() {
                         run_id,
                         call_id,
                         allowed: true,
+                        denied: Vec::new(),
                     })
                     .await
                     .unwrap();
@@ -4220,6 +4224,74 @@ async fn helpers_run_in_the_worker_and_ignore_chdir() {
     assert_eq!(ops.iter().filter(|op| *op == "grep").count(), 1, "{ops:?}");
     assert!(ops.contains(&"replace.write".to_string()), "{ops:?}");
     client.send(KernelCommand::Shutdown).await.unwrap();
+}
+
+#[tokio::test]
+async fn grep_drops_matches_the_engine_denies_after_the_scan() {
+    use refact_python_kernel::client::ClientEvent;
+    // A revoked file counts the same whether or not it matched.
+    for (revoked, name) in [("apple denied\n", "a.txt"), ("pear denied\n", "a.txt"),
+                             ("apple denied\n", "c.txt"), ("pear denied\n", "c.txt")] {
+        let t = Temp::new();
+        std::fs::write(t.0.join("b.txt"), "apple kept\n").unwrap();
+        std::fs::write(t.0.join(name), revoked).unwrap();
+        let mut client = helper_client(Box::new(t.fs())).await;
+        feed_helpers(&client, "refilter", "grep('apple', '.', data=True, limit=1)").await;
+        let ClientEvent::Kernel(KernelEvent::SyncCall { call_id, .. }) =
+            next_event(&mut client).await
+        else {
+            panic!("expected listing request")
+        };
+        let mut files = vec![t.0.join(name), t.0.join("b.txt")];
+        files.sort();
+        client
+            .send(KernelCommand::SyncResult {
+                call_id,
+                result: HostResult::Ok(json!(FileList {
+                    files: files.clone(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let ClientEvent::Kernel(KernelEvent::GrepRevalidate { run_id, call_id, files: read }) =
+            next_event(&mut client).await
+        else {
+            panic!("expected revalidation")
+        };
+        assert_eq!(read, files, "every file read is revalidated");
+        client
+            .send(KernelCommand::GrepRevalidated {
+                run_id,
+                call_id,
+                allowed: true,
+                denied: vec![t.0.join(name)],
+            })
+            .await
+            .unwrap();
+        let value = loop {
+            match next_event(&mut client).await {
+                ClientEvent::Kernel(KernelEvent::Completed { value, .. }) => break value,
+                event @ ClientEvent::Kernel(KernelEvent::Fs { .. }) => {
+                    assert!(!format!("{event:?}").contains(name), "{event:?}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        let matches = value["matches"].as_array().unwrap();
+        if name == "a.txt" {
+            assert!(matches.is_empty(), "no disclosure of whether a revoked match displaced the preview");
+            assert_eq!(value["truncated"], true);
+        } else {
+            assert_eq!(matches.len(), 1, "{value}");
+            assert_eq!(matches[0]["text"], "apple kept", "{value}");
+        }
+        assert!(value["notice"].as_str().unwrap().contains("withheld"));
+        assert_eq!(value["total"], 1, "{value}");
+        assert_eq!(value["files_searched"], 1, "{value}");
+        assert_eq!(value["files_skipped"], 1, "{value}");
+        client.send(KernelCommand::Shutdown).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4260,7 +4332,7 @@ async fn grep_completion_without_confirmation_never_releases_scan_results_or_aud
         let event = next_event(&mut client).await;
         assert!(
             matches!(event, ClientEvent::Kernel(KernelEvent::GrepRevalidate {
-            run_id: ref echoed, call_id: id,
+            run_id: ref echoed, call_id: id, ..
         }) if echoed == run && id == call_id),
             "{event:?}"
         );
@@ -4284,6 +4356,7 @@ async fn grep_completion_without_confirmation_never_releases_scan_results_or_aud
                     call_id
                 },
                 allowed: run != "denied",
+                denied: Vec::new(),
             },
         };
         client.send(reply).await.unwrap();

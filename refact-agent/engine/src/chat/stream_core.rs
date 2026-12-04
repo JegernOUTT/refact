@@ -153,14 +153,20 @@ pub struct StreamRunParams {
 pub struct LlmStreamError {
     pub message: String,
     pub partial_output_emitted: bool,
+    scoped_refusal: bool,
 }
 
 impl LlmStreamError {
-    fn new(message: impl Into<String>, partial_output_emitted: bool) -> Self {
+    pub(crate) fn new(message: impl Into<String>, partial_output_emitted: bool) -> Self {
         Self {
             message: message.into(),
             partial_output_emitted,
+            scoped_refusal: false,
         }
+    }
+
+    pub(crate) fn scoped_refusal(message: String) -> Self {
+        Self { scoped_refusal: true, ..Self::new(message, false) }
     }
 
     pub(crate) fn retry_after_ms(&self) -> u64 {
@@ -177,10 +183,12 @@ impl LlmStreamError {
 
     pub(crate) fn permits_automatic_retry(&self) -> bool {
         !self.partial_output_emitted
+            && !self.scoped_refusal
             && !matches!(
                 self.message.as_str(),
                 DELIVERY_UNKNOWN | GOAL_RUN_SEND_REFUSED | GOAL_RUN_PRIVACY_REFUSED
             )
+            && !filename_filter::is_refusal(&self.message)
             && !self.retry_decision().is_user_cancelled()
     }
 
@@ -6255,6 +6263,7 @@ mod tests {
 
         app.gcx.privacy_policy_load.write().unwrap().policy =
             Arc::new(privacy_policy("different-provider"));
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
         authority.validate().await.unwrap();
         let refused = send_http_stream_request(&app, &params, &mut restricted).await;
         assert_eq!(
@@ -6269,6 +6278,7 @@ mod tests {
         assert!(!error.permits_automatic_retry());
         app.gcx.privacy_policy_load.write().unwrap().policy =
             Arc::new(privacy_policy("goal-send-fixture"));
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
 
         let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws_endpoint = format!("ws://{}/codex/responses", ws_listener.local_addr().unwrap());
@@ -6281,6 +6291,7 @@ mod tests {
         );
         app.gcx.privacy_policy_load.write().unwrap().policy =
             Arc::new(privacy_policy("openai_codex"));
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
         let mut ws_params = controlled_params(&ws_model, None, None);
         ws_params.chat_id = params.chat_id.clone();
         ws_params.goal_run = params.goal_run.clone();
@@ -9053,7 +9064,9 @@ mod tests {
             policy: Arc::new(policy),
             error: None,
             source_paths: Vec::new(),
+            ..Default::default()
         };
+        crate::privacy::publish_test_filename_inputs(&gcx);
         AppState::from_gcx(gcx).await
     }
 
@@ -9733,10 +9746,7 @@ mod tests {
     #[test]
     fn stream_error_with_partial_output_does_not_retry_transient_error() {
         let abort = AtomicBool::new(false);
-        let error = LlmStreamError {
-            message: "LLM error (503 Service Unavailable): overloaded".to_string(),
-            partial_output_emitted: true,
-        };
+        let error = LlmStreamError::new("LLM error (503 Service Unavailable): overloaded", true);
 
         assert!(matches!(
             error.retry_decision(),
@@ -9748,10 +9758,7 @@ mod tests {
     #[test]
     fn stream_error_without_partial_output_retries_transient_error() {
         let abort = AtomicBool::new(false);
-        let error = LlmStreamError {
-            message: "LLM error (503 Service Unavailable): overloaded".to_string(),
-            partial_output_emitted: false,
-        };
+        let error = LlmStreamError::new("LLM error (503 Service Unavailable): overloaded", false);
 
         assert!(matches!(
             error.retry_decision(),
@@ -9763,10 +9770,7 @@ mod tests {
     #[test]
     fn user_cancelled_with_partial_output_does_not_retry() {
         let abort = AtomicBool::new(false);
-        let error = LlmStreamError {
-            message: ABORT_ERROR_MESSAGE.to_string(),
-            partial_output_emitted: true,
-        };
+        let error = LlmStreamError::new(ABORT_ERROR_MESSAGE, true);
 
         assert!(error.retry_decision().is_user_cancelled());
         assert!(!error.should_retry(0, &abort));
@@ -9775,10 +9779,7 @@ mod tests {
     #[test]
     fn mid_stream_disconnect_with_partial_output_does_not_retry() {
         let abort = AtomicBool::new(false);
-        let error = LlmStreamError {
-            message: "LLM stream ended unexpectedly without completion signal".to_string(),
-            partial_output_emitted: true,
-        };
+        let error = LlmStreamError::new("LLM stream ended unexpectedly without completion signal", true);
 
         assert!(matches!(
             error.retry_decision(),
@@ -10500,6 +10501,7 @@ mod tests {
             .unwrap();
         app.gcx.privacy_policy_load.write().unwrap().policy =
             Arc::new(privacy_policy("different-provider"));
+        crate::privacy::publish_test_filename_inputs(&app.gcx);
         let mut websocket = tokio_tungstenite::accept_async(tcp).await.unwrap();
         codex_ws_test_begin(&mut websocket).await;
         codex_ws_test_complete(&mut websocket, "main", 1).await;

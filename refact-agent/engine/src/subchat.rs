@@ -5302,10 +5302,7 @@ async fn subchat_stream_for_thread(
             result.and_then(|o| match o {
                 crate::chat::stream_core::LlmStreamOutcome::Choices(c) => Ok(c),
                 crate::chat::stream_core::LlmStreamOutcome::PausedForCacheGuard => {
-                    Err(crate::chat::stream_core::LlmStreamError {
-                        message: "subchat generation paused by cache guard; retry".to_string(),
-                        partial_output_emitted: false,
-                    })
+                    Err(crate::chat::stream_core::LlmStreamError::new("subchat generation paused by cache guard; retry", false))
                 }
             })
         };
@@ -5705,11 +5702,13 @@ async fn subchat_single_internal(
         };
         let has_parent = crate::tools::tools_list::chat_has_parent_agent(&app, &chat_id).await;
         crate::tools::tools_list::filter_chat_tools(&mut tools_turned_on_by_cmdline, has_parent);
-        let policy = crate::tools::tools_list::tool_access_policy(gcx.clone()).await;
-        if !policy.tool_access.providers.is_empty() {
+        if let Ok(policy) = crate::tools::tools_list::tool_access_policy(gcx.clone()).await {
             let provider = crate::tools::tools_list::provider_of_model(model_id);
             tools_turned_on_by_cmdline
-                .retain(|desc| crate::tools::tools_list::mcp_tool_allowed(&policy, provider, desc));
+                .retain(|desc| policy.tool_access.providers.is_empty()
+                    || crate::tools::tools_list::mcp_tool_allowed(&policy, provider, desc));
+        } else {
+            tools_turned_on_by_cmdline.retain(|desc| !crate::tools::tools_list::is_mcp_tool(desc));
         }
 
         match tools_subset.as_ref() {

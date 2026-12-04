@@ -102,11 +102,11 @@ impl Engine {
         cmd.http_port = listener.local_addr().unwrap().port();
         cmd.mcp_oauth_callback_url = callback.map(std::ffi::OsString::from);
         let app = timeout(WAIT, async {
-            let (gcx, _) = create_global_context(dirs.path().join("cache"), config, cmd).await;
-            refact_lsp::yaml_configs::create_configs::yaml_configs_try_create_all(gcx.clone())
-                .await
-                .expect("bootstrap worker configuration");
-            refact_lsp::privacy::load_privacy_if_needed(gcx.clone()).await;
+            let cache = dirs.path().join("cache");
+            refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd)
+                .await.expect("bootstrap worker configuration before publishing CLI roots");
+            let (gcx, _) = create_global_context(cache, config, cmd).await.unwrap();
+            refact_lsp::privacy::initialize_privacy(gcx.clone()).await.unwrap();
             assert!(gcx.privacy_policy_load.read().unwrap().error.is_none());
             gcx.caps_state
                 .write()

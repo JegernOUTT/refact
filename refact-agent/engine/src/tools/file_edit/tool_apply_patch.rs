@@ -4,7 +4,7 @@ use crate::files_correction::{check_if_its_inside_a_workspace_or_config, get_uns
 use crate::files_in_workspace::get_file_text_from_memory_or_disk;
 use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::IntegrationConfirmation;
-use crate::privacy::{check_file_privacy, load_privacy_if_needed, FilePrivacyLevel};
+use crate::privacy::{check_file_privacy, FilePrivacyLevel};
 use crate::tools::file_edit::auxiliary::{
     check_scope_guard, convert_edit_to_diffchunks, normalize_line_endings, resolve_path_with_scope,
     restore_line_endings, ResolvedToolPath,
@@ -78,7 +78,7 @@ async fn resolve_patch_path(
     execution_scope: Option<&ExecutionScope>,
 ) -> Result<ResolvedToolPath, String> {
     let requested_path = rel_path.trim();
-    let privacy_settings = load_privacy_if_needed(gcx.clone()).await;
+    let privacy_settings = crate::privacy::committed_legacy_settings(&gcx)?;
     if let Some(resolved) = resolve_path_with_scope(
         Path::new(requested_path),
         privacy_settings.clone(),
@@ -155,7 +155,6 @@ async fn resolve_patch_path(
 
     check_if_its_inside_a_workspace_or_config(gcx.clone(), &canonical).await?;
 
-    let privacy_settings = gcx.privacy_settings.read().unwrap().clone();
     if check_file_privacy(
         privacy_settings,
         &canonical,

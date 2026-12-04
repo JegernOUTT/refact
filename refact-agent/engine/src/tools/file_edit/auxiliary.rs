@@ -1345,6 +1345,11 @@ mod tests {
         }
 
         async fn set_privacy(gcx: Arc<GlobalContext>, blocked: Vec<String>) {
+            gcx.privacy_policy_load.write().unwrap().policy = Arc::new(crate::privacy::PrivacyPolicy {
+                blocked: blocked.clone(),
+                ..Default::default()
+            });
+            crate::privacy::publish_test_filename_inputs(&gcx);
             *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
                 privacy_rules: FilePrivacySettings {
                     only_send_to_servers_I_control: Vec::new(),

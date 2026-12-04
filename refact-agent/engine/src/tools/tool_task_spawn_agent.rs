@@ -1962,7 +1962,6 @@ impl Tool for ToolTaskSpawnAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
     use crate::tasks::storage;
     use crate::tasks::types::{BoardCard, TaskBoard, TaskMeta, TaskStatus};
     use std::path::Path;
@@ -2009,13 +2008,7 @@ mod tests {
 
     async fn test_gcx_with_privacy(blocked: Vec<String>) -> Arc<GlobalContext> {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-            privacy_rules: FilePrivacySettings {
-                only_send_to_servers_I_control: vec![],
-                blocked,
-            },
-            loaded_ts: u64::MAX / 2,
-        });
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
         gcx
     }
 

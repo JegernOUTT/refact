@@ -1,6 +1,6 @@
 //! Test-only production AppState/router worker and HTTP acceptance controller.
 //! Both run inside the shell launcher's default-deny OS network namespace.
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use refact_buddy_core::operator_types::{ProjectIdentity, WorkerIdentity};
 use refact_lsp::{
@@ -93,9 +93,11 @@ async fn serve() -> TestResult {
         "--logs-stderr",
     ])?;
     cmd.daemon_auth_token = Some(TOKEN.into());
-    let (gcx, _shutdown_receiver) =
-        create_global_context("/scratch/cache".into(), "/scratch/config".into(), cmd).await;
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.into()];
+    let cache = PathBuf::from("/scratch/cache");
+    let config = PathBuf::from("/scratch/config");
+    refact_lsp::yaml_configs::create_configs::yaml_configs_for_startup(&config, &cache, &cmd).await?;
+    let (gcx, _shutdown_receiver) = create_global_context(cache, config, cmd).await?;
+    refact_lsp::privacy::initialize_privacy(gcx.clone()).await?;
     let app = AppState::from_gcx(gcx.clone()).await;
     let runtime = OutcomeRuntime::open(
         root,

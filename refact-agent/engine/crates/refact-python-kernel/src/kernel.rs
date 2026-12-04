@@ -55,6 +55,9 @@ pub struct HelperCall<'a> {
     pub max_result_bytes: u64,
     /// Asks the engine for the files under a path (`GREP_FILES`).
     pub list_files: &'a mut dyn FnMut(&FileListRequest) -> Result<FileList, HelperError>,
+    /// After a listed scan: the matched files the engine's current rules deny.
+    pub revalidate:
+        &'a mut dyn FnMut(&[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, HelperError>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -1247,7 +1250,9 @@ impl Kernel {
             ));
         }
         let id = call.call_id;
-        let mut admitted = false;
+        let admitted = std::cell::Cell::new(false);
+        let revalidated = std::cell::Cell::new(false);
+        let shared_io = std::cell::RefCell::new(&mut *io);
         let mut list_files = |request: &FileListRequest| -> Result<FileList, HelperError> {
             let request = serde_json::to_value(request).map_err(|e| {
                 HelperError::Raise(
@@ -1255,6 +1260,7 @@ impl Kernel {
                     format!("{name}(): the engine cannot list files under a path that is not UTF-8 ({e})"),
                 )
             })?;
+            let mut io = shared_io.borrow_mut();
             io.emit(KernelEvent::SyncCall {
                 truncated: false,
                 run_id: run_id.into(),
@@ -1265,7 +1271,7 @@ impl Kernel {
                 exceeded: None,
             })
             .map_err(HelperError::Io)?;
-            match recv_active(&mut *io, run_id).map_err(HelperError::Io)? {
+            match recv_active(&mut **io, run_id).map_err(HelperError::Io)? {
                 KernelCommand::Shutdown => Err(HelperError::Shutdown),
                 KernelCommand::SyncResult {
                     call_id,
@@ -1278,7 +1284,7 @@ impl Kernel {
                                 format!("{name}(): the engine sent a malformed file list: {e}"),
                             )
                         })?;
-                        admitted = true;
+                        admitted.set(true);
                         Ok(files)
                     }
                     HostResult::Err {
@@ -1289,6 +1295,36 @@ impl Kernel {
                 _ => Err(HelperError::Cancelled),
             }
         };
+        // After the scan and before any result or file event: the engine names the matched
+        // files its current rules no longer allow.
+        let unavailable = || {
+            HelperError::Raise("RuntimeError".into(), "grep(): results unavailable".into())
+        };
+        let mut revalidate = |files: &[std::path::PathBuf]| {
+            if !admitted.get() || revalidated.replace(true) {
+                return Err(unavailable());
+            }
+            let mut io = shared_io.borrow_mut();
+            io.emit(KernelEvent::GrepRevalidate {
+                run_id: run_id.into(),
+                call_id: id,
+                files: files.to_vec(),
+            })
+            .map_err(HelperError::Io)?;
+            match recv_active(&mut **io, run_id) {
+                Ok(KernelCommand::GrepRevalidated {
+                    run_id: echoed_run,
+                    call_id,
+                    allowed: true,
+                    denied,
+                }) if echoed_run == run_id && call_id == id => Ok(denied),
+                Ok(KernelCommand::Shutdown) => Err(HelperError::Shutdown),
+                Ok(KernelCommand::Abort {
+                    ..
+                }) => Err(HelperError::Cancelled),
+                _ => Err(unavailable()),
+            }
+        };
         let result = self.os.helper(HelperCall {
             name,
             args,
@@ -1296,32 +1332,13 @@ impl Kernel {
             marks,
             max_result_bytes: result_byte_limit(limits.max_result_bytes),
             list_files: &mut list_files,
+            revalidate: &mut revalidate,
         });
-        let events = self.os.take_events();
-        if admitted {
-            io.emit(KernelEvent::GrepRevalidate {
-                run_id: run_id.into(),
-                call_id: id,
-            })
-            .map_err(HelperError::Io)?;
-            match recv_active(io, run_id) {
-                Ok(KernelCommand::GrepRevalidated {
-                    run_id: echoed_run,
-                    call_id,
-                    allowed: true,
-                }) if echoed_run == run_id && call_id == id => {}
-                Ok(KernelCommand::Shutdown) => return Err(HelperError::Shutdown),
-                Ok(KernelCommand::Abort {
-                    ..
-                }) => return Err(HelperError::Cancelled),
-                _ => {
-                    return Err(HelperError::Raise(
-                        "RuntimeError".into(),
-                        "grep(): results unavailable".into(),
-                    ));
-                }
-            }
+        if admitted.get() && !revalidated.get() {
+            revalidate(&[])?;
         }
+        drop(shared_io);
+        let events = self.os.take_events();
         if matches!(result, Ok(_) | Err(HelperError::Raise(..))) {
             for mut event in events {
                 match &mut event {

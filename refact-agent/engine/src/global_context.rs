@@ -607,6 +607,7 @@ pub struct GlobalContext {
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
     /// closes the lock descriptors and lets another engine take over the workspace.
     pub workspace_leases: Arc<StdMutex<crate::daemon::lock::WorkspaceLeaseSet>>,
+    pub(crate) lsp_workspace_lease_changes: AMutex<()>,
 }
 
 pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type alias, confusing
@@ -659,7 +660,6 @@ impl GlobalContext {
             },
             workspace: WorkspaceServices {
                 documents_state: self.documents_state.clone(),
-                privacy_settings: self.privacy_settings.read().unwrap().clone(),
                 indexing_everywhere: self.indexing_everywhere.clone(),
                 knowledge_index: self.knowledge_index.clone(),
                 at_commands_preview_cache: self.at_commands_preview_cache.clone(),
@@ -1591,7 +1591,15 @@ pub async fn create_global_context(
     cache_dir: PathBuf,
     config_dir: PathBuf,
     cmdline: CommandLine,
-) -> (Arc<GlobalContext>, std::sync::mpsc::Receiver<String>) {
+) -> Result<(Arc<GlobalContext>, std::sync::mpsc::Receiver<String>), String> {
+    let workspace_dirs = if cmdline.workspace_folder.is_empty() {
+        Vec::new()
+    } else {
+        vec![crate::privacy::resolve_submitted_workspace_root(
+            &cache_dir,
+            std::path::Path::new(&cmdline.workspace_folder),
+        )?]
+    };
     let (ask_shutdown_sender, ask_shutdown_receiver) = std::sync::mpsc::channel::<String>();
     let cmdline = cmdline.with_daemon_auth_token_from_env();
     let http_client = build_shared_http_client_builder(cmdline.insecure)
@@ -1608,11 +1616,6 @@ pub async fn create_global_context(
         });
     crate::runtime_settings::install_startup(trajectory_settings);
 
-    let mut workspace_dirs: Vec<PathBuf> = vec![];
-    if !cmdline.workspace_folder.is_empty() {
-        let path = crate::files_correction::canonical_path(&cmdline.workspace_folder);
-        workspace_dirs = vec![path];
-    }
     let user_activity_project_root = workspace_dirs
         .first()
         .cloned()
@@ -1690,10 +1693,13 @@ pub async fn create_global_context(
         codegraph: Arc::new(AMutex::new(None)),
         codegraph_error: Arc::new(StdMutex::new(String::new())),
         ask_shutdown_sender: Arc::new(StdMutex::new(ask_shutdown_sender)),
-        documents_state: DocumentsState::new(workspace_dirs.clone()).await,
+        documents_state: DocumentsState::new(Vec::new()).await,
         at_commands_preview_cache: Arc::new(AMutex::new(AtCommandsPreviewCache::new())),
         privacy_settings: Arc::new(StdRwLock::new(Arc::new(PrivacySettings::default()))),
-        privacy_policy_load: Arc::new(StdRwLock::new(refact_privacy::PolicyLoad::default())),
+        privacy_policy_load: Arc::new(StdRwLock::new(refact_privacy::PolicyLoad {
+            error: Some("privacy policy has not been loaded".into()),
+            ..Default::default()
+        })),
         privacy_policy_io: AMutex::new(0),
         privacy_commit: Default::default(),
         privacy_classification: Default::default(),
@@ -1757,8 +1763,15 @@ pub async fn create_global_context(
         prompt_hook_metadata: Default::default(),
         terminal_security_config,
         workspace_leases: Arc::new(StdMutex::new(Default::default())),
+        lsp_workspace_lease_changes: AMutex::new(()),
     };
     let gcx = Arc::new(cx);
+    if !workspace_dirs.is_empty() {
+        crate::privacy::change_workspace_roots(&gcx, |roots| {
+            *roots = workspace_dirs.clone();
+            true
+        }).await.map_err(|error| format!("CLI workspace roots remain unavailable: {error}"))?;
+    }
     publish_startup_local_chat_caps(&gcx).await;
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
     crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
@@ -1767,7 +1780,7 @@ pub async fn create_global_context(
     let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     crate::chat::start_session_cleanup_task(app_state);
     crate::chat::start_trajectory_watcher(gcx.clone());
-    (gcx, ask_shutdown_receiver)
+    Ok((gcx, ask_shutdown_receiver))
 }
 
 #[cfg(any(test, feature = "bench"))]
@@ -2098,6 +2111,32 @@ pub mod tests {
 
     #[tokio::test]
     #[serial_test::serial(runtime_settings)]
+    async fn cli_workspace_returns_with_its_privacy_already_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let config = temp.path().join("config");
+        let root = temp.path().join("workspace");
+        tokio::fs::create_dir_all(&cache).await.unwrap();
+        tokio::fs::create_dir_all(&config).await.unwrap();
+        tokio::fs::create_dir_all(root.join(".refact")).await.unwrap();
+        tokio::fs::write(config.join("privacy.yaml"), "{}\n").await.unwrap();
+        tokio::fs::write(root.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n")
+            .await.unwrap();
+        let cmdline = CommandLine::from_iter_safe([
+            "cli-privacy-test", "--no-scheduler", "--workspace-folder", root.to_str().unwrap(),
+        ]).unwrap();
+        let (gcx, _) = create_global_context(cache, config, cmdline).await.unwrap();
+        assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![root.clone()]);
+        let result = crate::privacy::filename_filter::check_paths(
+            &gcx, &crate::privacy::records::provider_destination("test/model"),
+            [root.join("secret.txt").as_path()],
+        );
+        assert!(matches!(result, Err(crate::privacy::filename_filter::PathCheckError::Denied(_))),
+            "CLI root was visible without its privacy policy: {result:?}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(runtime_settings)]
     async fn two_engines_share_one_cache_dir() {
         let cache = tempfile::tempdir().unwrap();
         let mut contexts = Vec::new();
@@ -2117,7 +2156,7 @@ pub mod tests {
                 config.path().to_path_buf(),
                 cmdline,
             )
-            .await;
+            .await.unwrap();
             contexts.push((gcx, config));
         }
         for (gcx, _) in &contexts {
@@ -2343,7 +2382,7 @@ pub mod tests {
             tokio::fs::read(config.join("privacy.yaml")).await.unwrap(),
             invalid
         );
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         assert!(gcx.privacy_policy_load.read().unwrap().error.is_some());
     }
 
@@ -2524,6 +2563,7 @@ pub mod tests {
             prompt_hook_metadata: Default::default(),
             terminal_security_config: TerminalSecurityConfig::default(),
             workspace_leases: Arc::new(StdMutex::new(Default::default())),
+            lsp_workspace_lease_changes: AMutex::new(()),
         };
         let gcx = Arc::new(cx);
         let policy_path = gcx.config_dir.join("privacy.yaml");
@@ -2535,6 +2575,7 @@ pub mod tests {
                 .await
                 .expect("initialize isolated test privacy policy");
         }
+        crate::privacy::publish_test_filename_inputs(&gcx);
         gcx
     }
 }

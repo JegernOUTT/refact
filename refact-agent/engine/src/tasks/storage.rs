@@ -3392,7 +3392,10 @@ pub(crate) async fn discover_model_cards(
         let path = caller.source_root.join(".refact/tasks").join(task_id).join("board.yaml");
         match crate::privacy::filename_filter::check_paths(gcx, &destination, [path.as_path()]) {
             Ok(()) => {}
-            Err(crate::privacy::filename_filter::PathCheckError::Denied(_)) => continue,
+            Err(
+                crate::privacy::filename_filter::PathCheckError::Denied(_)
+                | crate::privacy::filename_filter::PathCheckError::Refused(_),
+            ) => continue,
             Err(crate::privacy::filename_filter::PathCheckError::Unavailable(_)) => {
                 return Err(WorkError::policy_unavailable());
             }

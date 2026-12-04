@@ -567,7 +567,6 @@ mod tests {
     use crate::app_state::AppState;
     use crate::http::routers::v1::client_state;
     use crate::http::routers::v1::client_state::refresh::tests::next_axum_sse_frame;
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
 
     const STREAM_TOKEN: &str = "codegraph-test-token";
 
@@ -579,7 +578,7 @@ mod tests {
         )
         .await;
         Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some(STREAM_TOKEN.into());
-        set_privacy(&gcx, Vec::new());
+        set_privacy(&gcx, Vec::new()).await;
         (gcx, dir)
     }
 
@@ -917,19 +916,16 @@ mod tests {
         assert!(!status.codegraph_error.is_empty());
     }
 
-    fn set_privacy(gcx: &Arc<GlobalContext>, blocked: Vec<String>) {
-        let loaded_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 60;
-        *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-            privacy_rules: FilePrivacySettings {
-                only_send_to_servers_I_control: Vec::new(),
+    async fn set_privacy(gcx: &Arc<GlobalContext>, blocked: Vec<String>) {
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            crate::privacy::PrivacyPolicy {
                 blocked,
+                ..Default::default()
             },
-            loaded_ts,
-        });
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -970,7 +966,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_set_during_drained_batch_still_indexes_paths() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_privacy(&gcx, Vec::new());
+        set_privacy(&gcx, Vec::new()).await;
         gcx.shutdown_flag.store(true, Ordering::Relaxed);
         let service = Arc::new(CodeGraphService::open_in_memory().unwrap());
         let temp = tempfile::tempdir().unwrap();
@@ -1008,7 +1004,7 @@ mod tests {
             .index_file(&file, "fn indexed() {}\n", "rust")
             .await
             .unwrap();
-        set_privacy(&gcx, vec![file.clone()]);
+        set_privacy(&gcx, vec![file.clone()]).await;
 
         prepare_index_entry_or_remove_path(
             gcx,
@@ -1028,7 +1024,7 @@ mod tests {
     #[tokio::test]
     async fn missing_read_path_preserves_live_store_path_index() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_privacy(&gcx, Vec::new());
+        set_privacy(&gcx, Vec::new()).await;
         let service = Arc::new(CodeGraphService::open_in_memory().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let store_path = temp.path().join("source").join("src").join("lib.rs");
@@ -1061,7 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn worktree_read_path_indexes_under_store_path_key() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_privacy(&gcx, Vec::new());
+        set_privacy(&gcx, Vec::new()).await;
         let service = Arc::new(CodeGraphService::open_in_memory().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let store_path = temp.path().join("source").join("src").join("lib.rs");
@@ -1092,7 +1088,7 @@ mod tests {
     #[tokio::test]
     async fn missing_store_path_removes_existing_index() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        set_privacy(&gcx, Vec::new());
+        set_privacy(&gcx, Vec::new()).await;
         let service = Arc::new(CodeGraphService::open_in_memory().unwrap());
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("src").join("gone.rs");

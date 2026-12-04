@@ -111,6 +111,8 @@ pub(crate) enum WorkspaceRootRejection {
     Busy { holder: String },
     /// The lease itself could not be taken (permissions, full disk, ...).
     LeaseUnavailable { error: String },
+    /// A managed checkout spelling cannot enroll an ordinary project.
+    InvalidPrivacyRoot { error: String },
 }
 
 /// A workspace root the engine refused to serve, kept so the caller can tell the LSP client
@@ -146,6 +148,7 @@ impl RejectedWorkspaceRoot {
                  unavailable.",
                 self.root.display()
             ),
+            WorkspaceRootRejection::InvalidPrivacyRoot { error } => format!("Refact: {error}"),
         }
     }
 }
@@ -158,6 +161,7 @@ impl RejectedWorkspaceRoot {
 pub(crate) struct WorkspaceLeaseOutcome {
     pub accepted: Vec<PathBuf>,
     pub rejected: Vec<RejectedWorkspaceRoot>,
+    newly_acquired: Vec<PathBuf>,
 }
 
 pub(crate) async fn acquire_workspace_leases(
@@ -187,6 +191,7 @@ fn acquire_workspace_leases_blocking(
         match crate::daemon::lock::try_acquire_workspace_lease(&key, &info) {
             Ok(lease) => {
                 leases.insert(lease);
+                outcome.newly_acquired.push(key);
                 outcome.accepted.push(root.clone());
             }
             Err(error) if gcx.cmdline.allow_shared_workspace => {
@@ -219,6 +224,15 @@ fn acquire_workspace_leases_blocking(
     outcome
 }
 
+fn release_added_workspace_leases(gcx: &GlobalContext, keys: &[PathBuf]) {
+    let mut leases = gcx.workspace_leases.lock().unwrap();
+    for key in keys {
+        if leases.release(key) {
+            info!("released workspace lease for {}", key.display());
+        }
+    }
+}
+
 pub(crate) fn release_workspace_leases(gcx: &Arc<GlobalContext>, roots: &[PathBuf]) {
     let mut leases = gcx.workspace_leases.lock().unwrap();
     for root in roots {
@@ -248,12 +262,10 @@ fn canonical_path_from_file_uri_for_notification(handler: &str, uri: &Url) -> Op
     path
 }
 
-pub(crate) fn add_workspace_root_to_set(folders: &mut Vec<PathBuf>, path: PathBuf) -> bool {
+pub(crate) fn add_workspace_root_to_set(folders: &mut Vec<PathBuf>, resolved: PathBuf) -> bool {
     let before = canonical_workspace_roots(folders);
-    let canonical_path =
-        crate::files_correction::canonical_path(path.to_string_lossy().into_owned());
     let mut next = before.clone();
-    next.push(canonical_path);
+    next.push(resolved);
     let next = canonical_workspace_roots(&next);
     *folders = next.clone();
     before != next
@@ -279,11 +291,7 @@ pub(crate) fn apply_workspace_root_changes(
 ) -> bool {
     let before = canonical_workspace_roots(folders);
     let mut next = before.clone();
-    next.extend(
-        added.iter().map(|path| {
-            crate::files_correction::canonical_path(path.to_string_lossy().into_owned())
-        }),
-    );
+    next.extend_from_slice(added);
     next = canonical_workspace_roots(&next);
     for path in removed {
         let canonical_path =
@@ -301,6 +309,24 @@ pub struct SuccessRes {
 }
 
 impl LspBackend {
+    fn admit_workspace_roots(
+        &self,
+        submitted: Vec<PathBuf>,
+    ) -> (Vec<PathBuf>, Vec<RejectedWorkspaceRoot>) {
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
+        for root in submitted {
+            match crate::privacy::resolve_submitted_workspace_root(&self.gcx.cache_dir, &root) {
+                Ok(path) => accepted.push(path),
+                Err(error) => rejected.push(RejectedWorkspaceRoot {
+                    root,
+                    reason: WorkspaceRootRejection::InvalidPrivacyRoot { error },
+                }),
+            }
+        }
+        (accepted, rejected)
+    }
+
     pub async fn set_active_document(&self, params: ChangeActiveFile) -> Result<SuccessRes> {
         let path = canonical_path_from_file_uri_required(&params.uri, "uri")?;
         info!(
@@ -350,22 +376,25 @@ impl LanguageServer for LspBackend {
         if let Some(workspace_folders) = &params.workspace_folders {
             folders = workspace_folders
                 .iter()
-                .filter_map(|x| canonical_path_from_file_uri(&x.uri))
+                .filter_map(|x| x.uri.to_file_path().ok())
                 .collect();
         }
 
         if folders.is_empty() {
             if let Some(root_uri) = &params.root_uri {
-                if let Some(root_path) = canonical_path_from_file_uri(root_uri) {
+                if let Ok(root_path) = root_uri.to_file_path() {
                     folders.push(root_path);
                 }
             } else {
                 #[allow(deprecated)]
                 if let Some(root_path) = &params.root_path {
-                    folders.push(crate::files_correction::canonical_path(root_path.clone()));
+                    folders.push(PathBuf::from(root_path));
                 }
             }
         }
+        let (folders, rejected) = self.admit_workspace_roots(folders);
+        self.report_rejected_workspace_roots(&rejected).await;
+        let lease_change = self.gcx.lsp_workspace_lease_changes.lock().await;
         let lease_outcome =
             acquire_workspace_leases(&self.gcx, &canonical_workspace_roots(&folders)).await;
         let folders = canonical_workspace_roots(&lease_outcome.accepted);
@@ -374,23 +403,22 @@ impl LanguageServer for LspBackend {
         // The user still learns about it, which is the part that was missing.
         self.report_rejected_workspace_roots(&lease_outcome.rejected)
             .await;
-        let (changed, dropped) = {
-            let mut workspace_folders = self.gcx.documents_state.workspace_folders.lock().unwrap();
-            let dropped = workspace_folders
-                .iter()
-                .filter(|root| !folders.contains(root))
-                .cloned()
-                .collect::<Vec<_>>();
-            if workspace_roots_changed(&workspace_folders, &folders) {
-                *workspace_folders = folders.clone();
-                self.gcx.client_state_refresh.workspace_changed(&self.gcx);
-                info!("LSP workspace_folders {:?}", folders);
-                (true, dropped)
-            } else {
-                (false, Vec::new())
+        // The roots the committed change replaced, not a copy taken before it.
+        let replaced = std::sync::Mutex::new(Vec::new());
+        let changed = crate::privacy::change_workspace_roots(&self.gcx, |current| {
+            if !workspace_roots_changed(current, &folders) {
+                return false;
             }
-        };
+            *replaced.lock().unwrap() = std::mem::replace(current, folders.clone());
+            true
+        }).await.map_err(|error| {
+            release_added_workspace_leases(&self.gcx, &lease_outcome.newly_acquired);
+            tower_lsp::jsonrpc::Error::invalid_params(error)
+        })?;
+        let dropped = if changed { replaced.into_inner().unwrap() } else { Vec::new() }
+            .into_iter().filter(|root| !folders.contains(root)).collect::<Vec<_>>();
         release_workspace_leases(&self.gcx, &dropped);
+        drop(lease_change);
 
         if changed {
             let gcx_clone = self.gcx.clone();
@@ -528,7 +556,7 @@ impl LanguageServer for LspBackend {
         let mut removed = Vec::new();
         for folder in params.event.added {
             info!("did_change_workspace_folders/add {}", folder.name);
-            let Some(path) = canonical_path_from_file_uri(&folder.uri) else {
+            let Ok(path) = folder.uri.to_file_path() else {
                 info!(
                     "did_change_workspace_folders/add ignored non-file URI {}",
                     folder.uri
@@ -548,21 +576,29 @@ impl LanguageServer for LspBackend {
             };
             removed.push(path);
         }
+        let (added, rejected) = self.admit_workspace_roots(added);
+        self.report_rejected_workspace_roots(&rejected).await;
+        let lease_change = self.gcx.lsp_workspace_lease_changes.lock().await;
         let lease_outcome = acquire_workspace_leases(&self.gcx, &added).await;
         // Same silent-drop pattern as initialize(): a folder added later must not disappear
         // without a word either.
         self.report_rejected_workspace_roots(&lease_outcome.rejected)
             .await;
         let added = lease_outcome.accepted;
-        let changed = {
-            let mut workspace_folders = self.gcx.documents_state.workspace_folders.lock().unwrap();
-            let changed = apply_workspace_root_changes(&mut workspace_folders, &added, &removed);
-            if changed {
-                self.gcx.client_state_refresh.workspace_changed(&self.gcx);
+        let changed = match crate::privacy::change_workspace_roots(&self.gcx, |folders| {
+            apply_workspace_root_changes(folders, &added, &removed)
+        }).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                release_added_workspace_leases(&self.gcx, &lease_outcome.newly_acquired);
+                drop(lease_change);
+                tracing::warn!(%error, "Workspace folders unchanged");
+                self.client.show_message(MessageType::WARNING, format!("Workspace folders unchanged: {error}")).await;
+                return;
             }
-            changed
         };
         release_workspace_leases(&self.gcx, &removed);
+        drop(lease_change);
         if changed {
             files_in_workspace::on_workspaces_init(self.gcx.clone()).await;
             notify_workspace_changed(&self.gcx).await;
@@ -953,6 +989,48 @@ mod tests {
             .cmdline
             .allow_shared_workspace = allow_shared_workspace;
         gcx
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    #[serial_test::serial(daemon)]
+    async fn lsp_workspace_admission_rejects_managed_alias_for_every_root_field() {
+        use futures::StreamExt;
+
+        let _locks = LspLocksDirGuard::set();
+        let gcx = make_lease_test_gcx(false).await;
+        let ordinary = gcx.cache_dir.join("ordinary-project");
+        std::fs::create_dir_all(ordinary.join(".refact")).unwrap();
+        std::fs::write(ordinary.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n").unwrap();
+        let alias = gcx.cache_dir.join("worktrees/0123456789abcdef/linked");
+        crate::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
+        let alias_uri = Url::from_directory_path(&alias).unwrap();
+        let folder = WorkspaceFolder { uri: alias_uri.clone(), name: "linked".into() };
+        let (service, mut socket) = LspService::new(|client| LspBackend {
+            gcx: gcx.clone(), client, transport: LspTransport::Stdio,
+        });
+        let notifications = tokio::spawn(async move {
+            while socket.next().await.is_some() {}
+        });
+        let backend = service.inner();
+
+        #[allow(deprecated)]
+        let variants = [
+            InitializeParams { workspace_folders: Some(vec![folder.clone()]), ..Default::default() },
+            InitializeParams { root_uri: Some(alias_uri), ..Default::default() },
+            InitializeParams { root_path: Some(alias.to_string_lossy().into_owned()), ..Default::default() },
+        ];
+        for params in variants {
+            backend.initialize(params).await.unwrap();
+            assert!(gcx.documents_state.workspace_folders.lock().unwrap().is_empty());
+            assert!(gcx.privacy_policy_load.read().unwrap().project_paths.is_empty());
+        }
+        backend.did_change_workspace_folders(DidChangeWorkspaceFoldersParams {
+            event: WorkspaceFoldersChangeEvent { added: vec![folder], removed: vec![] },
+        }).await;
+        assert!(gcx.documents_state.workspace_folders.lock().unwrap().is_empty());
+        assert!(gcx.privacy_policy_load.read().unwrap().project_paths.is_empty());
+        notifications.abort();
     }
 
     /// The whole point of the fix: a busy root must come back as `rejected`, not vanish.

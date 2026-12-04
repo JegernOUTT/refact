@@ -233,11 +233,14 @@ impl AuthorityChange {
             Self::PrivacyIdentity => {
                 let mut load = app.gcx.privacy_policy_load.write().unwrap();
                 load.policy = Arc::new((*load.policy).clone());
+                drop(load);
+                crate::privacy::publish_test_filename_inputs(&app.gcx);
             }
             Self::PrivacyEpoch => crate::privacy::classification_cache::invalidate(&app.gcx),
             Self::AllowedDestinationRemoved => {
                 app.gcx.privacy_policy_load.write().unwrap().policy =
                     Arc::new(tests::privacy_policy("different-destination"));
+                crate::privacy::publish_test_filename_inputs(&app.gcx);
                 crate::privacy::classification_cache::invalidate(&app.gcx);
             }
             Self::ProviderEndpoint => {

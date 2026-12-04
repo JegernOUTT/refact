@@ -119,6 +119,10 @@ pub struct FilenameFilter {
     destination: refact_privacy::Destination,
     roots: Vec<PathBuf>,
     worktree: Option<(PathBuf, PathBuf)>,
+    aliases: Vec<(PathBuf, PathBuf)>,
+    unavailable_projects: Vec<PathBuf>,
+    refused: Vec<crate::protocol::RefusedRoots>,
+    managed_worktrees: Vec<PathBuf>,
 }
 
 impl FilenameFilter {
@@ -128,28 +132,45 @@ impl FilenameFilter {
             destination: snapshot.destination.clone(),
             roots: snapshot.roots.clone(),
             worktree: snapshot.worktree.clone(),
+            aliases: snapshot.aliases.clone(),
+            unavailable_projects: snapshot.unavailable_projects.clone(),
+            refused: snapshot.refused.clone(),
+            managed_worktrees: snapshot.managed_worktrees.clone(),
         })
     }
 
     pub fn allows(&self, path: &Path) -> bool {
-        let mut paths = vec![path.to_path_buf()];
-        if let Ok(canonical) = resolved_path(path) {
-            if canonical != path {
-                paths.push(canonical);
+        use refact_files::path_utils::{canonicalize_normalized_path, registered_projections, RefusalPath};
+
+        let actual = RefusalPath::new(path);
+        let managed = |p: &Path| self.managed_worktrees.iter().any(|root| p.starts_with(root));
+        let registered = |p: &Path| self.aliases.iter().any(|(root, _)| p.starts_with(root));
+        if (managed(&actual.lexical) || managed(&actual.location)) && !registered(&actual.location) {
+            return false;
+        }
+        let mut aliases = registered_projections(&actual.location, self.aliases.iter()
+            .map(|(checkout, source)| (checkout.as_path(), source.as_path())));
+        if let Some((effective, source)) = &self.worktree {
+            let root = canonicalize_normalized_path(effective.clone());
+            for suffix in [path.strip_prefix(effective), actual.location.strip_prefix(&root)]
+                .into_iter().flatten()
+            {
+                aliases.push(source.join(suffix));
             }
         }
-        if let Some((effective, source)) = &self.worktree {
-            let effective_canonical = fs::canonicalize(effective).ok();
-            let mapped = paths
-                .iter()
-                .filter_map(|path| {
-                    path.strip_prefix(effective)
-                        .ok()
-                        .or_else(|| path.strip_prefix(effective_canonical.as_deref()?).ok())
-                        .map(|relative| source.join(relative))
-                })
-                .collect::<Vec<_>>();
-            paths.extend(mapped);
+        aliases.sort();
+        aliases.dedup();
+        let projections: Vec<_> = aliases.iter().map(|alias| RefusalPath::new(alias)).collect();
+        if self.refused.iter().any(|r| actual.refused(&projections, &r.roots, &r.exceptions)) {
+            return false;
+        }
+        let mut paths = vec![path.to_owned(), actual.lexical, actual.location];
+        for alias in projections {
+            if managed(&alias.location) && !registered(&alias.location) { return false; }
+            paths.extend([alias.lexical, alias.location]);
+        }
+        if paths.iter().any(|p| self.unavailable_projects.iter().any(|root| p.starts_with(root))) {
+            return false;
         }
         let zone = self.policy.strictest_zone_for_paths_with_roots(paths, &self.roots);
         zone.name != "blocked" && self.destination.matches_send_to(&zone.send_to)
@@ -1581,7 +1602,8 @@ impl HostFs {
                 "grep(): glob filters directory searches; path is a file".into(),
             ));
         }
-        let listing = if single && !self.filename_allows(&raw).map_err(failed)? {
+        let listed = !single || self.filename_allows(&raw).map_err(failed)?;
+        let listing = if !listed {
             FileList {
                 blocked: 1,
                 ..Default::default()
@@ -1611,10 +1633,12 @@ impl HostFs {
             unlisted: listing.unlisted as u64,
             ..Default::default()
         };
-        let (mut searched, mut total, mut returned, mut scanned) = (0u64, 0u64, 0u64, 0u64);
+        let (mut searched, mut total, mut scanned) = (0u64, 0u64, 0u64);
         let mut over_budget = false;
-        let mut matches = vec![];
-        let mut out = Text::default();
+        let mut single_read = None;
+        let mut preview = GrepPreview::default();
+        // Every file whose content was read, with the count it added to.
+        let mut read = vec![];
         for file in &files {
             if !self.filename_allows(file).map_err(failed)? {
                 skipped.blocked += 1;
@@ -1656,59 +1680,80 @@ impl HostFs {
             }
             scanned += bytes.len() as u64;
             if single {
-                self.record("grep", file, bytes.len() as u64);
+                single_read = Some((file.clone(), bytes.len() as u64));
             }
             if bytes.len() as u64 > GREP_MAX_FILE_BYTES {
                 skipped.large += 1;
+                read.push((file.clone(), Counted::Large));
                 continue;
             }
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 skipped.binary += 1;
+                read.push((file.clone(), Counted::Binary));
                 continue;
             }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
+            let size = bytes.len() as u64;
+            let Ok(text) = String::from_utf8(bytes) else {
                 skipped.binary += 1;
+                read.push((file.clone(), Counted::Binary));
                 continue;
             };
             searched += 1;
-            let lines: Vec<&str> = text
-                .strip_prefix('\u{feff}')
-                .unwrap_or(text)
-                .lines()
-                .collect();
-            let hits: Vec<usize> = (0..lines.len())
-                .filter(|i| regex.is_match(lines[*i]))
-                .collect();
-            if hits.is_empty() {
-                continue;
-            }
-            if !single {
-                self.record("grep", file, bytes.len() as u64);
-            }
-            let name = self.shown(file);
-            let visible = &hits[..hits.len().min(limit.saturating_sub(total) as usize)];
-            total += hits.len() as u64;
-            returned += visible.len() as u64;
-            if data {
-                for &i in visible {
-                    matches.push(json!({"path": name, "line": i + 1, "text": cut_line(lines[i])}));
+            let hits = preview.scan(&self.shown(file), &text, &regex, limit, context, data);
+            read.push((file.clone(), Counted::Searched { hits, size, end: preview.end() }));
+        }
+        // Results and counts leave only after the engine confirms every file read under its
+        // current rules; a revoked file counts as blocked whatever it contained.
+        let denied: HashSet<PathBuf> = if listed {
+            let mut checked: Vec<PathBuf> = read.iter().map(|(file, _)| file.clone()).collect();
+            checked.extend(single_read.as_ref().map(|(file, _)| file.clone()));
+            checked.sort();
+            checked.dedup();
+            (call.revalidate)(&checked)?.into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        if let Some((file, size)) = single_read.filter(|(file, _)| !denied.contains(file)) {
+            self.record("grep", &file, size);
+        }
+        // A now-refused file may have occupied preview slots. Never expose whether it did:
+        // keep only the prefix before the first revocation, without refilling from disk.
+        let first_denied = denied.iter().min();
+        let mut safe_end = PreviewEnd::default();
+        for (file, counted) in read {
+            if denied.contains(&file) {
+                match counted {
+                    Counted::Searched { .. } => searched -= 1,
+                    Counted::Large => skipped.large -= 1,
+                    Counted::Binary => skipped.binary -= 1,
                 }
-            } else {
-                context_groups(&mut out, &name, &lines, visible, context);
+                skipped.blocked += 1;
+            } else if let Counted::Searched { hits, size, end } = counted {
+                total += hits;
+                if first_denied.is_none_or(|revoked| &file < revoked) { safe_end = end; }
+                if !single && hits != 0 { self.record("grep", &file, size); }
             }
         }
+        preview.matches.truncate(safe_end.hits as usize);
+        preview.text.lines.truncate(safe_end.rows);
+        let matches = preview.matches;
+        let returned = safe_end.hits;
+        let notice = "Privacy rules changed during grep; previews stop before the first withheld file.";
         let stopped = listing.truncated || over_budget;
         if data {
-            return Ok(json!({
+            let mut result = json!({
                 "matches": matches,
                 "total": total,
                 "truncated": total > returned || stopped,
                 "files_searched": searched,
                 "files_skipped": skipped.total(),
-            }));
+            });
+            if first_denied.is_some() { result["notice"] = json!(notice); }
+            return Ok(result);
         }
-        let mut text = out.lines;
-        if out.cut {
+        let mut text = preview.text.lines;
+        if first_denied.is_some() { text.push(notice.into()); }
+        if safe_end.cut {
             text.push(format!(
                 "… output cut at {} characters; narrow the search",
                 thousands(GREP_MAX_TEXT_CHARS as u64)
@@ -1720,7 +1765,7 @@ impl HostFs {
                 counted(searched, "file")
             ));
         }
-        if total > returned {
+        if total > returned && first_denied.is_none() {
             text.push(format!(
                 "… {} more matches not shown (limit {limit}); narrow the pattern or raise limit",
                 thousands(total - returned)
@@ -2539,6 +2584,72 @@ fn cut_line(line: &str) -> String {
     }
 }
 
+/// The only per-hit state retained after scanning a file is bounded display output.
+/// Per-file counts and prefix offsets let the final policy fence remove revoked input.
+#[derive(Default, Clone, Copy)]
+struct PreviewEnd {
+    hits: u64,
+    rows: usize,
+    cut: bool,
+}
+
+#[derive(Default)]
+struct GrepPreview {
+    matches: Vec<Value>,
+    text: Text,
+    hits: u64,
+}
+
+impl GrepPreview {
+    fn end(&self) -> PreviewEnd {
+        PreviewEnd { hits: self.hits, rows: self.text.lines.len(), cut: self.text.cut }
+    }
+
+    fn scan(&mut self, name: &str, text: &str, regex: &regex::Regex, limit: u64, context: usize, data: bool) -> u64 {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut count = 0;
+        let mut visible = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            if !regex.is_match(line) { continue; }
+            count += 1;
+            if self.hits < limit {
+                self.hits += 1;
+                if data {
+                    self.matches.push(json!({"path": name, "line": i + 1, "text": cut_line(line)}));
+                } else if !self.text.cut {
+                    visible.push(i);
+                }
+            }
+        }
+        if !visible.is_empty() {
+            context_groups(&mut self.text, name, text, &visible, context);
+        }
+        count
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn grep_many_matching_files_retain_only_the_requested_preview() {
+    let fixture = tempfile::tempdir().unwrap();
+    let regex = regex::Regex::new("fixture").unwrap();
+    for data in [false, true] {
+        let mut preview = GrepPreview::default();
+        let mut total = 0;
+        for index in 0..24 {
+            let name = format!("{index}.txt");
+            let path = fixture.path().join(&name);
+            std::fs::write(&path, "fixture data\n".repeat(4096)).unwrap();
+            total += preview.scan(&name, &std::fs::read_to_string(path).unwrap(), &regex, 1, 0, data);
+            assert_eq!(preview.hits, 1);
+            assert!(preview.matches.len() + preview.text.lines.len() <= 1);
+            assert!(preview.matches.iter().map(|row| row.to_string().len()).sum::<usize>()
+                + preview.text.lines.iter().map(String::len).sum::<usize>() < 128);
+        }
+        assert_eq!(total, 24 * 4096);
+    }
+}
+
 /// Text output rows, kept until the next one would pass `GREP_MAX_TEXT_CHARS`.
 #[derive(Default)]
 struct Text {
@@ -2558,21 +2669,22 @@ impl Text {
     }
 }
 
-fn context_groups(out: &mut Text, name: &str, lines: &[&str], hits: &[usize], context: usize) {
-    let last = lines.len().saturating_sub(1);
+fn context_groups(out: &mut Text, name: &str, text: &str, hits: &[usize], context: usize) {
+    let mut lines = text.lines().enumerate().peekable();
     let mut i = 0;
     while i < hits.len() && !out.cut {
         let start = hits[i].saturating_sub(context);
-        let mut end = (hits[i] + context).min(last);
+        let mut end = hits[i] + context;
         let mut j = i + 1;
         while j < hits.len() && hits[j].saturating_sub(context) <= end + 1 {
-            end = (hits[j] + context).min(last);
+            end = hits[j] + context;
             j += 1;
         }
         if context > 0 && !out.lines.is_empty() {
             out.push("--".into());
         }
-        for k in start..=end {
+        while let Some((k, line)) = lines.next_if(|(k, _)| *k <= end) {
+            if k < start { continue; }
             if out.cut {
                 return;
             }
@@ -2584,7 +2696,7 @@ fn context_groups(out: &mut Text, name: &str, lines: &[&str], hits: &[usize], co
             out.push(format!(
                 "{name}{mark}{}{mark} {}",
                 k + 1,
-                cut_line(lines[k])
+                cut_line(line)
             ));
         }
         i = j;
@@ -2726,6 +2838,12 @@ fn discard(prepared: &Option<Prepared>) {
     }
 }
 
+/// The grep count a content-read file added to.
+enum Counted {
+    Searched { hits: u64, size: u64, end: PreviewEnd },
+    Large,
+    Binary,
+}
 #[derive(Default)]
 struct Skipped {
     large: u64,

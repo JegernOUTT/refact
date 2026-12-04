@@ -604,7 +604,6 @@ impl Tool for ToolAstDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
     use refact_core::worktree_meta::WorktreeMeta;
     use std::fs;
     use std::path::PathBuf;
@@ -754,14 +753,7 @@ mod tests {
     async fn scope_gcx(blocked: Vec<String>) -> Arc<crate::global_context::GlobalContext> {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         {
-            let privacy_settings = gcx.privacy_settings.clone();
-            *privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-                privacy_rules: FilePrivacySettings {
-                    only_send_to_servers_I_control: vec![],
-                    blocked,
-                },
-                loaded_ts: u64::MAX / 2,
-            });
+            crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
         }
         gcx
     }
@@ -933,7 +925,9 @@ mod tests {
     #[tokio::test]
     async fn symbol_def_blocked_context_file_is_suppressed() {
         let fixture = make_scope_fixture();
-        let gcx = scope_gcx(vec!["*.rs".to_string()]).await;
+        // Exercise the legacy read gate, not the model-facing filename prefilter.
+        // Legacy literal rules also match suffixes; modern literal rules do not.
+        let gcx = scope_gcx(vec![".rs".to_string()]).await;
         let scope = ExecutionScope::from_worktree(&fixture.worktree);
         let service = Arc::new(refact_codegraph::CodeGraphService::open_in_memory().unwrap());
         let worktree_lib = fixture.root.join("src").join("lib.rs");

@@ -56,11 +56,11 @@ impl Tool for ToolAddWorkspaceFolder {
             return Err(format!("Path is not a directory: {}", path_str));
         }
 
-        let abs_path = path
-            .canonicalize()
+        let abs_path = dunce::canonicalize(&path)
             .map_err(|e| format!("Failed to resolve path '{}': {}", path_str, e))?;
 
         let gcx = ccx.lock().await.app.gcx.clone();
+        crate::privacy::check_submitted_workspace_root(&gcx.cache_dir, &path, &abs_path)?;
 
         let already_exists = {
             let workspace_folders = gcx.documents_state.workspace_folders.lock().unwrap();
@@ -81,15 +81,9 @@ impl Tool for ToolAddWorkspaceFolder {
             ));
         }
 
-        {
-            let mut workspace_folders = gcx.documents_state.workspace_folders.lock().unwrap();
-            workspace_folders.push(abs_path.clone());
-            gcx.client_state_refresh.workspace_changed(&gcx);
-            tracing::info!(
-                "add_workspace_folder: added {} to workspace folders",
-                abs_path.display()
-            );
-        }
+        crate::privacy::change_workspace_roots(&gcx, |folders| {
+            crate::lsp::add_workspace_root_to_set(folders, abs_path.clone())
+        }).await?;
 
         let file_count = enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;
         let msg = format!(

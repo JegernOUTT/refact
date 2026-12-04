@@ -192,9 +192,12 @@ pub fn provider_of_model(model_id: &str) -> &str {
         .map_or(model_id, |(provider, _)| provider)
 }
 
-pub async fn tool_access_policy(gcx: Arc<GlobalContext>) -> Arc<refact_privacy::PrivacyPolicy> {
-    crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-    gcx.privacy_policy_load.read().unwrap().policy.clone()
+pub async fn tool_access_policy(gcx: Arc<GlobalContext>) -> Result<Arc<refact_privacy::PrivacyPolicy>, String> {
+    crate::privacy::filename_filter::policy(&gcx)
+}
+
+pub(crate) fn is_mcp_tool(desc: &ToolDesc) -> bool {
+    desc.name.starts_with("mcp") && matches!(desc.source.source_type, ToolSourceType::Integration)
 }
 
 pub fn mcp_tool_allowed(
@@ -202,9 +205,7 @@ pub fn mcp_tool_allowed(
     provider: &str,
     desc: &ToolDesc,
 ) -> bool {
-    if !(desc.name.starts_with("mcp")
-        && matches!(desc.source.source_type, ToolSourceType::Integration))
-    {
+    if !is_mcp_tool(desc) {
         return true;
     }
     if provider.is_empty() {
@@ -221,7 +222,7 @@ pub async fn mcp_config_allowed_for_model(
     model_id: &str,
     config_path: &str,
 ) -> bool {
-    let policy = tool_access_policy(gcx).await;
+    let Ok(policy) = tool_access_policy(gcx).await else { return false };
     if policy.tool_access.providers.is_empty() {
         return true;
     }
@@ -3605,10 +3606,15 @@ pub(crate) async fn get_tools_for_mode_with_intent(
             let span = perf_diagnostics::span(PerfComponent::ToolAccessPolicy, None, None);
             let policy = tool_access_policy(gcx.clone()).await;
             span.finish_tool(PerfOutcome::Success, 1, 1, None);
-            if policy.tool_access.providers.is_empty() {
-                None
-            } else {
-                Some((policy, provider_of_model(mid).to_string()))
+            match policy {
+                Ok(policy) if !policy.tool_access.providers.is_empty() => {
+                    Some((policy, provider_of_model(mid).to_string()))
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    described_tools.retain(|(_, desc, _)| !is_mcp_tool(desc));
+                    None
+                }
             }
         }
         None => None,

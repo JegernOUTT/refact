@@ -13,9 +13,17 @@ const DEFAULT_CHECKSUM_FILE: &str = "default-checksums.yaml";
 const PRIVACY_CONFIG: &str = "privacy.yaml";
 
 pub async fn yaml_configs_try_create_all(gcx: Arc<GlobalContext>) -> Result<String, String> {
-    let explicit = (!gcx.cmdline.privacy_yaml.is_empty())
-        .then(|| crate::files_correction::canonical_path(gcx.cmdline.privacy_yaml.clone()));
-    yaml_configs_in_dir(&gcx.config_dir, &gcx.cache_dir, explicit.as_deref()).await
+    yaml_configs_for_startup(&gcx.config_dir, &gcx.cache_dir, &gcx.cmdline).await
+}
+
+pub async fn yaml_configs_for_startup(
+    config_dir: &Path,
+    cache_dir: &Path,
+    cmdline: &crate::global_context::CommandLine,
+) -> Result<String, String> {
+    let explicit = (!cmdline.privacy_yaml.is_empty())
+        .then(|| crate::files_correction::canonical_path(cmdline.privacy_yaml.clone()));
+    yaml_configs_in_dir(config_dir, cache_dir, explicit.as_deref()).await
 }
 
 async fn yaml_configs_in_dir(

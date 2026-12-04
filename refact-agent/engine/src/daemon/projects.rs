@@ -305,8 +305,8 @@ fn make_slug<'a>(root: &Path, existing: impl Iterator<Item = &'a str>) -> String
     }
 }
 
-fn canonicalize_root(root_str: &str) -> Result<PathBuf, String> {
-    let path = crate::files_correction::canonical_path(root_str.to_string());
+fn canonicalize_root(cache_dir: &Path, root_str: &str) -> Result<PathBuf, String> {
+    let path = crate::privacy::resolve_submitted_workspace_root(cache_dir, Path::new(root_str))?;
     if !path.exists() {
         return Err(format!("path does not exist: {root_str}"));
     }
@@ -346,7 +346,7 @@ pub async fn open_project(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     Json(request): Json<OpenRequest>,
 ) -> impl IntoResponse {
-    let root = match canonicalize_root(&request.root) {
+    let root = match canonicalize_root(&super::paths::cache_root(), &request.root) {
         Ok(p) => p,
         Err(message) => {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response();
@@ -684,6 +684,22 @@ mod tests {
         assert!(error.contains("collision"));
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn daemon_open_does_not_canonicalize_a_managed_alias_into_an_ordinary_project() {
+        let temp = tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let ordinary = temp.path().join("ordinary");
+        std::fs::create_dir(&ordinary).unwrap();
+        let alias = cache.join("worktrees/0123456789abcdef/linked");
+        crate::privacy::scope_refusal_tests::link_workspace_dir(&ordinary, &alias);
+
+        let error = canonicalize_root(&cache, alias.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("resolves outside the managed worktrees directory"), "{error}");
+        assert_eq!(canonicalize_root(&cache, ordinary.to_str().unwrap()).unwrap(),
+            dunce::canonicalize(&ordinary).unwrap());
+    }
+
     #[tokio::test]
     async fn persistence_roundtrip() {
         let dir = tempdir().unwrap();
@@ -900,7 +916,7 @@ mod tests {
         std::env::set_var(cache_key, dir.path().join("cache"));
         let proj = dir.path().join("myproject");
         std::fs::create_dir(&proj).unwrap();
-        let canonical_root = canonicalize_root(proj.to_str().unwrap()).unwrap();
+        let canonical_root = canonicalize_root(&super::super::paths::cache_root(), proj.to_str().unwrap()).unwrap();
         let token = crate::daemon::auth::generate_token();
         let mut config = DaemonConfig {
             bind: "127.0.0.1".into(),

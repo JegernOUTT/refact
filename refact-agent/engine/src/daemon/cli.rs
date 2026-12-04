@@ -1194,7 +1194,11 @@ async fn run_ui(
 }
 
 async fn open_project(daemon: &DaemonInfo, path: &Path) -> Result<Value, CliError> {
-    let root = canonicalize_existing_dir(path)?;
+    // This path is relative to the CLI process, not the daemon. Validate its spelling before
+    // passing the canonical path across that process boundary.
+    let root = crate::privacy::resolve_submitted_workspace_root(&super::paths::cache_root(), path)
+        .map_err(CliError::runtime)?;
+    let root = require_existing_dir(path, root)?;
     client::post_json(daemon, "/daemon/v1/projects/open", &json!({"root": root}))
         .await
         .map_err(client_error)
@@ -1361,11 +1365,7 @@ async fn resolve_or_open_project(
     match project {
         Some(target) => resolve_target(&list_projects(daemon).await?, target),
         None => {
-            let root = canonicalize_existing_dir(Path::new("."))?;
-            let value: Value =
-                client::post_json(daemon, "/daemon/v1/projects/open", &json!({"root": root}))
-                    .await
-                    .map_err(client_error)?;
+            let value = open_project(daemon, Path::new(".")).await?;
             value
                 .get("project_id")
                 .and_then(Value::as_str)
@@ -2064,6 +2064,10 @@ fn resolve_target(projects: &[ProjectEntry], target: &str) -> Result<String, Cli
 
 fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, CliError> {
     let root = crate::files_correction::canonical_path(path.to_string_lossy().to_string());
+    require_existing_dir(path, root)
+}
+
+fn require_existing_dir(path: &Path, root: PathBuf) -> Result<PathBuf, CliError> {
     if !root.exists() {
         return Err(CliError::runtime(format!(
             "path does not exist: {}",

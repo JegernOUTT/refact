@@ -1451,6 +1451,7 @@ async fn fresh_chat_first_send_before_mode_worker_starts() {
     let provider_dir = config.join("providers.d");
     std::fs::create_dir_all(&mode_dir).unwrap();
     std::fs::create_dir_all(&provider_dir).unwrap();
+    std::fs::write(config.join("privacy.yaml"), "{}\n").unwrap();
     std::fs::create_dir(&cache).unwrap();
     std::fs::write(
         mode_dir.join("cold-mode.yaml"),
@@ -1475,9 +1476,9 @@ async fn fresh_chat_first_send_before_mode_worker_starts() {
         workspace.to_str().unwrap(),
     ])
     .unwrap();
-    let (gcx, _shutdown) = crate::global_context::create_global_context(cache, config, cmdline).await;
+    let (gcx, _shutdown) = crate::global_context::create_global_context(cache, config, cmdline).await.unwrap();
     let app = AppState::from_gcx(gcx.clone()).await;
-    let _ = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
+    crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
     assert!(gcx.caps_state.read().await.caps.is_none());
 
     let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {

@@ -96,6 +96,7 @@ fn call(
         marks: vec![],
         max_result_bytes,
         list_files,
+        revalidate: &mut |_: &[std::path::PathBuf]| Ok(Vec::new()),
     }) {
         Ok(value) => Ok(value),
         Err(HelperError::Raise(kind, message)) => Err((kind, message)),

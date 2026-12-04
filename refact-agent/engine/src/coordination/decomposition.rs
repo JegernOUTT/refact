@@ -582,14 +582,14 @@ mod tests {
         let guarded = dir.path().join("guarded.rs");
         std::fs::write(&guarded, "secret").unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
-            zones: vec![refact_privacy::Zone {
-                name: "guarded".into(),
-                patterns: vec![guarded.to_string_lossy().into_owned()],
-                send_to: vec!["trusted".into()],
-            }],
-            ..Default::default()
-        });
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
+        zones: vec![refact_privacy::Zone {
+            name: "guarded".into(),
+            patterns: vec![guarded.to_string_lossy().into_owned()],
+            send_to: vec!["trusted".into()],
+        }],
+        ..Default::default()
+        }).await.unwrap();
         let ledger = ledger().await;
         let mut guarded_run = outcome("guarded-run", 3, 10_000, 9_000);
         guarded_run.paths = vec![guarded.to_string_lossy().into_owned()];

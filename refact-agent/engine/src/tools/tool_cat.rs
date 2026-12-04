@@ -1130,7 +1130,6 @@ async fn paths_and_symbols_to_cat_with_path_ranges(
 mod tests {
     use super::*;
     use crate::app_state::AppState;
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
 
     async fn ccx_for_root(root: &std::path::Path) -> Arc<AMutex<AtCommandsContext>> {
         ccx_for_root_with_blocked(root, vec![]).await
@@ -1143,13 +1142,7 @@ mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![canonical_path(root.to_string_lossy())];
-        *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-            privacy_rules: FilePrivacySettings {
-                only_send_to_servers_I_control: vec![],
-                blocked,
-            },
-            loaded_ts: u64::MAX / 2,
-        });
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy { blocked, ..Default::default() }).await.unwrap();
         Arc::new(AMutex::new(
             AtCommandsContext::new_from_app(
                 AppState::from_gcx(gcx).await,

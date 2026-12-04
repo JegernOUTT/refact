@@ -55,11 +55,10 @@ async fn service_rejects_foreign_children_and_checks_taxonomy_database_filename(
         .await
         .is_err());
     let path = Store::path(dir.path());
-    app.gcx.privacy_policy_load.write().unwrap().policy =
-        std::sync::Arc::new(refact_privacy::PrivacyPolicy {
-            blocked: vec![path.to_string_lossy().to_string()],
-            ..Default::default()
-        });
+    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+        blocked: vec![path.to_string_lossy().to_string()],
+        ..Default::default()
+    }).await.unwrap();
     assert!(
         super::service::taxonomy(&app, &caller, TaxonomyKind::Topics, 200, None)
             .await

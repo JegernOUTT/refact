@@ -66,7 +66,7 @@ impl ScopedClearance<'_> {
         }
         match check_paths(self.gcx, &provider_destination(&model.id), paths.iter().map(AsRef::as_ref)) {
             Ok(()) => Ok(true),
-            Err(PathCheckError::Denied(_)) => Ok(false),
+            Err(PathCheckError::Denied(_) | PathCheckError::Refused(_)) => Ok(false),
             Err(PathCheckError::Unavailable(_)) => Err(WorkError::policy_unavailable()),
         }
     }

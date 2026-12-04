@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use refact_core::chat_types::{ChatContent, ChatMessage};
 use refact_privacy::{CompiledPolicy, Destination, DestinationId, PolicyLoad, PrivacyPolicy};
@@ -10,13 +10,25 @@ use crate::chat::types::ChatSession;
 use crate::files_correction::WorktreePathMappings;
 use crate::global_context::{GlobalContext, SharedGlobalContext};
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static DURING_FILENAME_AUDIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const MAX_DECISIONS: usize = 8192;
 const MAX_CACHED_PATH_BYTES: usize = 4096;
 const POLICY_UNAVAILABLE: &str =
     "Filename privacy rules could not be loaded. Check Privacy settings.";
 
 #[derive(Default)]
-pub(crate) struct FilenameCache(Mutex<Option<Decisions>>);
+pub(crate) struct FilenameCache {
+    published: arc_swap::ArcSwapOption<FilenameSnapshot>,
+    decisions: Mutex<Option<Decisions>>,
+    pub(super) registry_errors: Mutex<std::collections::HashSet<PathBuf>>,
+    pub(super) registry_scan: Mutex<Option<super::RegistryScan>>,
+    pub(super) registry_observer: std::sync::OnceLock<super::PrivacyRegistrySubscription>,
+}
 
 struct Decisions {
     policy: Arc<PrivacyPolicy>,
@@ -27,9 +39,9 @@ struct Decisions {
 
 impl FilenameCache {
     fn try_access(&self) -> Result<Option<MutexGuard<'_, Option<Decisions>>>, PathCheckError> {
-        match self.0.try_lock() {
+        match self.decisions.try_lock() {
             Ok(cache) => Ok(Some(cache)),
-            Err(TryLockError::WouldBlock) if !self.0.is_poisoned() => Ok(None),
+            Err(TryLockError::WouldBlock) if !self.decisions.is_poisoned() => Ok(None),
             Err(_) => {
                 Err(PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()))
             }
@@ -43,56 +55,124 @@ struct DecisionKey {
     candidates: Vec<OsString>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// The start of a refusal for a project whose privacy rules could not be read.
+pub(crate) const UNREADABLE_RULES_REFUSAL: &str =
+    "Withheld: its project's privacy rules could not be read";
+/// The start of a refusal for a managed checkout that is not verified.
+pub(crate) const UNVERIFIED_CHECKOUT_REFUSAL: &str =
+    "Withheld: it is in a worktree checkout that is not verified";
+
+/// A scoped refusal message: a privacy decision, never a transient failure to retry.
+pub(crate) fn is_refusal(message: &str) -> bool {
+    [UNREADABLE_RULES_REFUSAL, UNVERIFIED_CHECKOUT_REFUSAL]
+        .iter()
+        .any(|refusal| message.starts_with(refusal))
+}
+
+/// Paths refused instead of being judged by the committed rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) reason: String,
+    /// The governing rules are unknown, so refuse even while filename rules are disabled.
+    pub(crate) always: bool,
+    /// A managed checkout root without a verified mapping; verified checkouts below it are not
+    /// refused, and publishing a mapping for it withdraws the refusal.
+    pub(crate) unverified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MatchingInputs {
     mappings: WorktreePathMappings,
     workspaces: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    projects_by_hash: std::collections::BTreeMap<String, Vec<PathBuf>>,
+    registry_roots: [PathBuf; 3],
+    refusals: Vec<Refusal>,
 }
 
 impl MatchingInputs {
-    fn new(mappings: WorktreePathMappings, workspaces: &[PathBuf]) -> Self {
+    fn new(
+        mappings: WorktreePathMappings,
+        workspaces: &[PathBuf],
+        registry_roots: [PathBuf; 3],
+        mut refusals: Vec<Refusal>,
+        considered: &[PathBuf],
+    ) -> Self {
+        // A mapping verifies a checkout only once its source project's rules are committed.
+        refusals.retain(|refusal| {
+            !refusal.unverified
+                || !refusal.roots.iter().any(|root| {
+                    mappings.iter().any(|mapping| {
+                        root.strip_prefix(&mapping.root).is_ok_and(|suffix| {
+                            let project = mapping.source_root.join(suffix);
+                            considered.contains(&project.join(".refact").join("privacy.yaml"))
+                        })
+                    })
+                })
+        });
         let mut workspaces = workspaces.to_vec();
         workspaces.sort();
         workspaces.dedup();
         let roots = super::records::privacy_roots_with_workspaces(&workspaces, &mappings);
-        Self {
-            mappings,
-            workspaces,
-            roots,
+        let mut projects_by_hash = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for root in &roots {
+            if !mappings.iter().any(|mapping| root.starts_with(&mapping.root)) {
+                projects_by_hash.entry(refact_worktrees::service::project_hash_for_path(root))
+                    .or_default().push(root.clone());
+            }
         }
+        Self { mappings, workspaces, roots, projects_by_hash, registry_roots, refusals }
     }
 }
 
-fn installed_policy(gcx: &GlobalContext) -> Result<RwLockReadGuard<'_, PolicyLoad>, String> {
-    let load = gcx
-        .privacy_policy_load
-        .read()
-        .map_err(|_| POLICY_UNAVAILABLE)?;
-    if load.error.is_some() {
-        return Err(POLICY_UNAVAILABLE.into());
-    }
-    Ok(load)
-}
-
+/// The committed rules for decisions that are not about one path, such as MCP access. A project
+/// whose rules could not be loaded leaves them unknown, so they are refused.
 pub(crate) fn policy(gcx: &GlobalContext) -> Result<Arc<PrivacyPolicy>, String> {
-    Ok(installed_policy(gcx)?.policy.clone())
+    committed(gcx)?.access_policy().cloned()
 }
 
 pub(crate) fn is_enabled(gcx: &GlobalContext) -> bool {
-    policy(gcx).map_or(true, |policy| policy.filename_filter_enabled())
+    committed(gcx).map_or(true, |snapshot| {
+        snapshot.policy.filename_filter_enabled()
+            || snapshot.inputs.refusals.iter().any(|refusal| refusal.always)
+    })
 }
 
 #[derive(Debug)]
 pub(crate) enum PathCheckError {
     Denied(String),
     Unavailable(String),
+    /// Under a root whose governing rules are unknown or unverified: withheld like a denial,
+    /// while every other path keeps its decision.
+    Refused(String),
 }
 
 impl std::fmt::Display for PathCheckError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied(message) | Self::Unavailable(message) => formatter.write_str(message),
+            Self::Denied(message) | Self::Unavailable(message) | Self::Refused(message) => {
+                formatter.write_str(message)
+            }
+        }
+    }
+}
+
+impl From<PathCheckError> for String {
+    fn from(error: PathCheckError) -> Self {
+        match error {
+            PathCheckError::Denied(message)
+            | PathCheckError::Unavailable(message)
+            | PathCheckError::Refused(message) => message,
+        }
+    }
+}
+
+impl From<PathCheckError> for crate::chat::stream_core::LlmStreamError {
+    fn from(error: PathCheckError) -> Self {
+        match error {
+            PathCheckError::Refused(reason) => Self::scoped_refusal(reason),
+            other => String::from(other).into(),
         }
     }
 }
@@ -115,33 +195,290 @@ pub(crate) fn check_paths_with_provenance<'a>(
     if known_provenance && paths.peek().is_none() {
         return Ok(());
     }
-    {
-        let installed = installed_policy(gcx).map_err(PathCheckError::Unavailable)?;
-        if !installed.policy.filename_filter_enabled() {
-            return paths.try_for_each(|path| check_builtin_path(gcx, path));
-        }
+    let snapshot = snapshot(gcx)?;
+    if snapshot.error {
+        return Err(PathCheckError::Unavailable(POLICY_UNAVAILABLE.into()));
     }
-    let stamp = super::classification_cache::ClearanceStamp::capture_filename(gcx)
-        .map_err(PathCheckError::Unavailable)?;
-    let policy = stamp.policy();
-    if !known_provenance && policy.filename_filter_enabled() {
+    // Unknown source paths are judged by the rules only; the caller's owning item (such as a
+    // retained goal's store) is among `paths`, so its project's refusal still applies.
+    if !known_provenance && snapshot.policy.filename_filter_enabled() {
         return Err(PathCheckError::Denied("Source-path provenance is unavailable".into()));
     }
-    let inputs = policy
-        .filename_filter_enabled()
-        .then(|| MatchingInputs::new(stamp.mappings().clone(), stamp.workspaces()));
-    let mut compiled = None;
-    let result = paths.try_for_each(|path| {
-        check_builtin_path(gcx, path)?;
-        if let Some(inputs) = &inputs {
-            check(gcx, policy, inputs, &mut compiled, destination, path)?;
+    #[cfg(test)]
+    if let Some(hook) = DURING_FILENAME_AUDIT.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    snapshot.audit(gcx, destination, paths)
+}
+
+fn snapshot(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, PathCheckError> {
+    gcx.filename_privacy.published.load_full().ok_or_else(policy_unavailable)
+}
+
+pub(super) fn published(gcx: &GlobalContext) -> Option<Arc<FilenameSnapshot>> {
+    gcx.filename_privacy.published.load_full()
+}
+
+pub(super) fn committed_mappings(gcx: &GlobalContext) -> WorktreePathMappings {
+    gcx.filename_privacy.published.load().as_ref()
+        .map_or_else(Arc::default, |snapshot| snapshot.mappings().clone())
+}
+
+pub(crate) fn catalog_revision(gcx: &GlobalContext) -> u64 {
+    gcx.filename_privacy.published.load().as_ref().map_or(0, |snapshot| snapshot.catalog_revision)
+}
+
+pub(crate) fn committed(gcx: &GlobalContext) -> Result<Arc<FilenameSnapshot>, String> {
+    let snapshot = snapshot(gcx).map_err(String::from)?;
+    if snapshot.error {
+        return Err(POLICY_UNAVAILABLE.into());
+    }
+    Ok(snapshot)
+}
+
+fn policy_unavailable() -> PathCheckError {
+    PathCheckError::Unavailable(POLICY_UNAVAILABLE.into())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FilenameSnapshot {
+    pub(crate) policy: Arc<PrivacyPolicy>,
+    legacy: Arc<super::PrivacySettings>,
+    error: bool,
+    pathless_error: Option<String>,
+    catalog_revision: u64,
+    inputs: MatchingInputs,
+    orphaned: WorktreePathMappings,
+    /// The project policy files the committed rules were loaded from, present or not.
+    considered: Arc<Vec<PathBuf>>,
+}
+
+/// Legacy rules with the active refusals as blocked literal roots.
+fn legacy_with_refusals(policy: &PrivacyPolicy, refusals: &[Refusal]) -> super::PrivacySettings {
+    let mut legacy = super::legacy_settings(policy, 0);
+    let enabled = policy.filename_filter_enabled();
+    let roots = refusals.iter().filter(|refusal| refusal.always || enabled)
+        .flat_map(|refusal| &refusal.roots);
+    for root in roots {
+        let text = root.to_string_lossy();
+        legacy.privacy_rules.blocked.push(if text.contains(['*', '?', '[', ']']) {
+            format!("{}/**", glob::Pattern::escape(&text))
+        } else {
+            text.into_owned()
+        });
+    }
+    legacy
+}
+
+impl FilenameSnapshot {
+    fn new(load: &PolicyLoad, scope: &super::PolicyWorkspace) -> Self {
+        let refusals = scope.refusals(load);
+        let pathless_error = load.unavailable_projects().next().map(|(path, _)| {
+            format!("Project privacy rules in {} could not be loaded. Check Privacy settings.",
+                path.display())
+        });
+        Self {
+            policy: load.policy.clone(),
+            legacy: Arc::new(legacy_with_refusals(&load.policy, &refusals)),
+            error: load.error.is_some(),
+            pathless_error,
+            catalog_revision: 1,
+            inputs: MatchingInputs::new(
+                scope.mappings.clone(),
+                &scope.roots,
+                scope.registry_roots.clone(),
+                refusals,
+                &load.project_paths,
+            ),
+            considered: Arc::new(load.project_paths.clone()),
+            orphaned: scope.orphaned.clone(),
+        }
+    }
+
+    pub(super) fn publish(gcx: &GlobalContext, load: &PolicyLoad, scope: &super::PolicyWorkspace) {
+        let mut next = Self::new(load, scope);
+        let live = gcx.filename_privacy.published.load();
+        if live.as_ref().is_none_or(|live| {
+            !Arc::ptr_eq(&live.policy, &next.policy)
+                || live.error != next.error
+                || live.pathless_error != next.pathless_error
+                || live.inputs != next.inputs
+                || live.orphaned != next.orphaned
+                || live.considered != next.considered
+        }) {
+            if let Some(live) = live.as_ref() {
+                let same_authority = live.policy == next.policy
+                    && live.error == next.error
+                    && live.pathless_error == next.pathless_error;
+                next.catalog_revision = live.catalog_revision.wrapping_add(u64::from(!same_authority));
+            }
+            gcx.filename_privacy.published.store(Some(Arc::new(next)));
+        }
+    }
+
+    pub(super) fn add_mappings(
+        gcx: &GlobalContext,
+        mappings: Vec<crate::files_correction::RegisteredWorktreePathMapping>,
+    ) -> Option<Arc<Self>> {
+        let live = gcx.filename_privacy.published.load_full()?;
+        let mut merged = live.inputs.mappings.as_ref().clone();
+        for mapping in mappings {
+            if !merged.contains(&mapping) {
+                merged.push(mapping);
+            }
+        }
+        crate::files_correction::sort_worktree_path_mappings(&mut merged);
+        let mut next = (*live).clone();
+        next.inputs = MatchingInputs::new(
+            Arc::new(merged),
+            &live.inputs.workspaces,
+            live.inputs.registry_roots.clone(),
+            live.inputs.refusals.clone(),
+            &live.considered,
+        );
+        if next.inputs == live.inputs {
+            return None;
+        }
+        if next.inputs.refusals != live.inputs.refusals {
+            next.legacy = Arc::new(legacy_with_refusals(&next.policy, &next.inputs.refusals));
+        }
+        gcx.filename_privacy.published.store(Some(Arc::new(next)));
+        Some(live)
+    }
+
+    pub(super) fn restore(gcx: &GlobalContext, previous: Arc<Self>) {
+        gcx.filename_privacy.published.store(Some(previous));
+    }
+
+    pub(crate) fn same_matching_inputs(&self, other: &Self) -> bool {
+        self.inputs == other.inputs && self.considered == other.considered
+    }
+
+    pub(crate) fn legacy_settings(&self) -> &Arc<super::PrivacySettings> {
+        &self.legacy
+    }
+
+    pub(crate) fn roots(&self) -> &[PathBuf] {
+        &self.inputs.roots
+    }
+
+    pub(crate) fn workspaces(&self) -> &[PathBuf] {
+        &self.inputs.workspaces
+    }
+
+    pub(crate) fn mappings(&self) -> &WorktreePathMappings {
+        &self.inputs.mappings
+    }
+
+    /// The rules for decisions that are not about one path; see [`policy`].
+    pub(crate) fn access_policy(&self) -> Result<&Arc<PrivacyPolicy>, String> {
+        match &self.pathless_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(&self.policy),
+        }
+    }
+
+    pub(crate) fn refusals(&self) -> &[Refusal] {
+        &self.inputs.refusals
+    }
+
+    /// Mappings withheld because their source root is missing.
+    pub(super) fn orphaned(&self) -> &WorktreePathMappings {
+        &self.orphaned
+    }
+
+    /// The lexical and canonical managed worktree directories.
+    pub(crate) fn registry_roots(&self) -> &[PathBuf] {
+        &self.inputs.registry_roots
+    }
+
+    /// Whether the committed rules include the source project of a mapped checkout.
+    fn governed(&self, mapping: &crate::files_correction::RegisteredWorktreePathMapping) -> bool {
+        let policy = mapping.source_root.join(".refact").join("privacy.yaml");
+        self.considered.contains(&policy)
+    }
+
+    /// Verified checkouts strictly inside an unverified root, with their source rules committed.
+    fn verified_within<'a>(
+        &'a self,
+        refusal: &'a Refusal,
+    ) -> impl Iterator<Item = &'a crate::files_correction::RegisteredWorktreePathMapping> {
+        self.inputs.mappings.iter().filter(move |mapping| {
+            refusal.unverified
+                && refusal.roots.iter().any(|root| mapping.root.starts_with(root))
+                && !refusal.roots.iter().any(|root| root.starts_with(&mapping.root))
+                && self.governed(mapping)
+        })
+    }
+
+    /// The active refusals, each with the verified checkouts inside it that keep their own
+    /// decision, as the audit evaluates them.
+    pub(crate) fn active_refusals(&self) -> Vec<refact_python_kernel::protocol::RefusedRoots> {
+        let enabled = self.policy.filename_filter_enabled();
+        self.inputs.refusals.iter()
+            .filter(|refusal| refusal.always || enabled)
+            .map(|refusal| refact_python_kernel::protocol::RefusedRoots {
+                roots: refusal.roots.clone(),
+                exceptions: self.verified_within(refusal).map(|m| m.root.clone()).collect(),
+            })
+            .collect()
+    }
+
+    /// Refuse a path whose governing rules are unknown or whose checkout is unverified.
+    pub(crate) fn check_refusals(&self, path: &Path) -> Result<(), PathCheckError> {
+        let enabled = self.policy.filename_filter_enabled();
+        let mut active = self.inputs.refusals.iter()
+            .filter(|refusal| refusal.always || enabled)
+            .peekable();
+        if active.peek().is_none() {
+            return Ok(());
+        }
+        use refact_files::path_utils::{registered_projections, RefusalPath};
+        let actual = RefusalPath::new(path);
+        let projections: Vec<_> = registered_projections(&actual.location, self.inputs.mappings.iter()
+            .map(|m| (m.root.as_path(), m.source_root.as_path())))
+            .iter().map(|alias| RefusalPath::new(alias)).collect();
+        for refusal in active {
+            let exceptions = self.verified_within(refusal).map(|m| m.root.clone()).collect::<Vec<_>>();
+            if actual.refused(&projections, &refusal.roots, &exceptions) {
+                return Err(PathCheckError::Refused(refusal.reason.clone()));
+            }
         }
         Ok(())
-    });
-    stamp
-        .finish_filename_audit(gcx)
-        .map_err(PathCheckError::Unavailable)?;
-    result
+    }
+
+    pub(crate) fn audit<'a>(
+        &self,
+        gcx: &SharedGlobalContext,
+        destination: &Destination,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(), PathCheckError> {
+        let mut compiled = None;
+        for path in paths {
+            check_builtin_path(gcx, path)?;
+            self.check_refusals(path)?;
+            if self.policy.filename_filter_enabled() {
+                check(gcx, &self.policy, &self.inputs, &mut compiled, destination, path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Infer additional privacy candidates from the registry layout, never authority to open a checkout.
+/// Unknown projects and deleted checkouts still get the ordinary filename checks.
+fn inferred_source_candidates(inputs: &MatchingInputs, path: &Path) -> Vec<PathBuf> {
+    let Some((hash, suffix)) = super::managed_checkout_suffix(path, &inputs.registry_roots) else {
+        return Vec::new();
+    };
+    if inputs.mappings.iter().any(|mapping| path.starts_with(&mapping.root)) {
+        return Vec::new();
+    }
+    inputs.projects_by_hash.get(hash).into_iter().flatten().flat_map(|source| {
+        let lexical = source.join(suffix);
+        let canonical = crate::files_correction::canonicalize_normalized_path(lexical.clone());
+        [lexical, canonical]
+    }).collect()
 }
 
 fn check_builtin_path(gcx: &GlobalContext, path: &Path) -> Result<(), PathCheckError> {
@@ -181,12 +518,19 @@ fn check(
     destination: &Destination,
     path: &Path,
 ) -> Result<(), PathCheckError> {
-    let candidates = super::records::record_path_candidates_with_workspaces(
+    let mut candidates = super::records::record_path_candidates_with_workspaces(
         gcx,
         path,
         &inputs.mappings,
         &inputs.workspaces,
     );
+    let inferred: Vec<_> = candidates.iter()
+        .flat_map(|candidate| inferred_source_candidates(inputs, candidate)).collect();
+    if !inferred.is_empty() {
+        candidates.extend(inferred);
+        candidates.sort();
+        candidates.dedup();
+    }
     let key = DecisionKey {
         destination: destination.id.clone(),
         candidates: candidates
@@ -251,13 +595,12 @@ pub(crate) fn check_messages(
     gcx: &SharedGlobalContext,
     messages: &[ChatMessage],
     model: &str,
-) -> Result<(), String> {
+) -> Result<(), PathCheckError> {
     check_paths(
         gcx,
         &super::records::provider_destination(model),
         context_file_paths(messages),
     )
-    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -265,16 +608,45 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cold_filename_mapping_read_does_not_block_policy_publication() {
-        use crate::files_correction::BEFORE_COLD_MAPPING_READ;
+    async fn committed_filename_audit_ignores_same_root_workspace_publication() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let root = gcx.cache_dir.join("workspace");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            blocked: vec!["**/blocked.txt".into()],
+            ..Default::default()
+        });
+        let before = gcx.client_state.workspace_generation();
+        super::super::publish_test_filename_inputs(&gcx);
+        DURING_FILENAME_AUDIT.with(|slot| {
+            let gcx = gcx.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                gcx.client_state_refresh.workspace_changed(&gcx);
+            }));
+        });
+        let destination = super::super::records::provider_destination("test/model");
+        let ordinary = root.join("ordinary.txt");
+        let result = check_paths(&gcx, &destination, [ordinary.as_path()]);
+        assert_ne!(gcx.client_state.workspace_generation(), before);
+        assert!(result.is_ok(), "same roots must not invalidate the audit: {result:?}");
+        let blocked = root.join("blocked.txt");
+        assert!(matches!(
+            check_paths(&gcx, &destination, [blocked.as_path()]),
+            Err(PathCheckError::Denied(reason)) if reason.contains("blocked.txt")
+        ));
+    }
 
+    #[tokio::test]
+    async fn cold_filename_mapping_read_does_not_block_policy_publication() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
             enabled: Some(true),
             ..Default::default()
         });
         let visited = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        BEFORE_COLD_MAPPING_READ.with(|slot| {
+        super::super::publish_test_filename_inputs(&gcx);
+        DURING_FILENAME_AUDIT.with(|slot| {
             let gcx = gcx.clone();
             let visited = visited.clone();
             *slot.borrow_mut() = Some(Box::new(move || {
@@ -285,23 +657,22 @@ mod tests {
                     blocked: vec!["**/tightened.txt".into()],
                     ..Default::default()
                 });
+                drop(installed);
+                super::super::publish_test_filename_inputs(&gcx);
                 visited.store(true, std::sync::atomic::Ordering::Relaxed);
             }));
         });
         let path = gcx.cache_dir.join("tightened.txt");
         let destination = super::super::records::provider_destination("test/model");
         let result = check_paths(&gcx, &destination, [path.as_path()]);
-        assert!(visited.load(std::sync::atomic::Ordering::Relaxed), "expected a cold mapping read");
-        assert!(matches!(result, Err(PathCheckError::Unavailable(reason))
-            if reason == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED));
+        assert!(visited.load(std::sync::atomic::Ordering::Relaxed), "expected an audit publication");
+        assert!(result.is_ok(), "the current audit uses its previously committed policy");
         assert!(matches!(check_paths(&gcx, &destination, [path.as_path()]),
             Err(PathCheckError::Denied(reason)) if reason.contains("tightened.txt")));
     }
 
     #[tokio::test]
-    async fn cold_filename_audit_rejects_workspace_change_even_after_returning() {
-        use crate::files_correction::BEFORE_COLD_MAPPING_READ;
-
+    async fn cold_filename_audit_accepts_workspace_that_returns_to_same_roots() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let first = gcx.cache_dir.join("first");
         let second = gcx.cache_dir.join("second");
@@ -310,7 +681,8 @@ mod tests {
             enabled: Some(true),
             ..Default::default()
         });
-        BEFORE_COLD_MAPPING_READ.with(|slot| {
+        super::super::publish_test_filename_inputs(&gcx);
+        DURING_FILENAME_AUDIT.with(|slot| {
             let gcx = gcx.clone();
             let first = first.clone();
             *slot.borrow_mut() = Some(Box::new(move || {
@@ -323,11 +695,82 @@ mod tests {
         });
         let path = first.join("ordinary.txt");
         let destination = super::super::records::provider_destination("test/model");
-        assert!(matches!(check_paths(&gcx, &destination, [path.as_path()]),
-            Err(PathCheckError::Unavailable(reason))
-                if reason == refact_privacy::gate::PRIVACY_CONTEXT_CHANGED));
+        check_paths(&gcx, &destination, [path.as_path()]).unwrap();
         assert_eq!(*gcx.documents_state.workspace_folders.lock().unwrap(), vec![first]);
         check_paths(&gcx, &destination, [path.as_path()]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_filename_audit_does_not_wait_for_policy_or_workspace_writers() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            blocked: vec!["**/blocked.txt".into()],
+            ..Default::default()
+        });
+        super::super::publish_test_filename_inputs(&gcx);
+        let policy = gcx.privacy_policy_load.write().unwrap();
+        let workspaces = gcx.documents_state.workspace_folders.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let audit_gcx = gcx.clone();
+        let audit = std::thread::spawn(move || {
+            let gcx = audit_gcx;
+            let destination = super::super::records::provider_destination("test/model");
+            let ordinary = gcx.cache_dir.join("ordinary.txt");
+            let blocked = gcx.cache_dir.join("blocked.txt");
+            let result = (
+                check_paths(&gcx, &destination, [ordinary.as_path()]),
+                check_paths(&gcx, &destination, [blocked.as_path()]),
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(workspaces);
+        drop(policy);
+        audit.join().unwrap();
+        let (ordinary, blocked) = result.expect("audit waited for policy or workspace publication");
+        ordinary.unwrap();
+        assert!(matches!(blocked, Err(PathCheckError::Denied(_))));
+    }
+
+    #[tokio::test]
+    async fn committed_filename_audit_does_not_mix_old_policy_with_new_mappings() {
+        use crate::files_correction::RegisteredWorktreePathMapping;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let source = gcx.cache_dir.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let source = dunce::canonicalize(source).unwrap();
+        let alias = source.with_file_name("worktree");
+        let source_path = source.join("private.txt");
+        let alias_path = alias.join("private.txt");
+        let old_policy = Arc::new(PrivacyPolicy {
+            enabled: Some(true),
+            blocked: vec![alias_path.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        let mut scope = super::super::PolicyWorkspace::capture(&gcx).unwrap();
+        scope.mappings = Arc::new(vec![RegisteredWorktreePathMapping {
+            root: alias,
+            source_root: source,
+        }]);
+        let old = PolicyLoad { policy: old_policy.clone(), ..Default::default() };
+        FilenameSnapshot::publish(&gcx, &old, &scope);
+        let destination = super::super::records::provider_destination("test/model");
+        let denied = || matches!(
+            check_paths(&gcx, &destination, [source_path.as_path()]),
+            Err(PathCheckError::Denied(_))
+        );
+        assert!(denied());
+
+        // The mapping removal and tightened rules are not committed separately.
+        scope.mappings = Arc::default();
+        let mut policy = (*old_policy).clone();
+        policy.blocked.push(source_path.to_string_lossy().into_owned());
+        let new = PolicyLoad { policy: Arc::new(policy), ..Default::default() };
+        assert!(denied(), "audit must retain the committed alias before publication");
+        FilenameSnapshot::publish(&gcx, &new, &scope);
+        assert!(denied(), "audit must enforce the new policy after publication");
     }
 
     #[tokio::test]
@@ -337,12 +780,13 @@ mod tests {
             enabled: Some(true),
             ..Default::default()
         });
+        super::super::publish_test_filename_inputs(&gcx);
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _held = gcx.filename_privacy.0.lock().unwrap();
+            let _held = gcx.filename_privacy.decisions.lock().unwrap();
             panic!("fixture poisons the filename memo");
         }));
         assert!(poisoned.is_err());
-        let _held = match gcx.filename_privacy.0.lock() {
+        let _held = match gcx.filename_privacy.decisions.lock() {
             Err(poisoned) => poisoned.into_inner(),
             Ok(_) => panic!("filename memo should be poisoned"),
         };
@@ -370,8 +814,9 @@ mod tests {
         install(vec![]);
         check_paths(&gcx, &destination, [blocked.as_path()]).unwrap();
         install(vec!["**/blocked.txt".into()]);
+        super::super::publish_test_filename_inputs(&gcx);
 
-        let held = gcx.filename_privacy.0.lock().unwrap();
+        let held = gcx.filename_privacy.decisions.lock().unwrap();
         let (started, start) = tokio::sync::oneshot::channel();
         let mut audit = tokio::task::spawn_blocking({
             let gcx = gcx.clone();

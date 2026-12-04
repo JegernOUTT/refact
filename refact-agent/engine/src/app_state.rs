@@ -35,7 +35,6 @@ use crate::http::routers::v1::sidebar::NotificationEvent;
 use crate::integrations::browser_runtime::BrowserRuntime;
 use crate::integrations::sessions::IntegrationSession;
 use crate::knowledge_index::KnowledgeIndex;
-use crate::privacy::PrivacySettings;
 use crate::providers::ProviderRegistry;
 use crate::stats::event::LlmCallEvent;
 use crate::tasks::events::TaskEventEnvelope;
@@ -77,7 +76,6 @@ pub struct ModelServices {
 #[derive(Clone)]
 pub struct WorkspaceServices {
     pub documents_state: DocumentsState,
-    pub privacy_settings: Arc<PrivacySettings>,
     pub indexing_everywhere: Arc<StdRwLock<Arc<IndexingEverywhere>>>,
     pub knowledge_index: Arc<AMutex<KnowledgeIndex>>,
     pub at_commands_preview_cache: Arc<AMutex<AtCommandsPreviewCache>>,
@@ -723,6 +721,7 @@ pub struct ToolCatalogKey {
     integration_generation: u64,
     mcp_generation: u64,
     privacy_generation: u64,
+    privacy_catalog_revision: u64,
     capability_generation: u64,
     extension_generation: u64,
 }
@@ -861,6 +860,7 @@ impl AppToolRegistry {
             integration_generation: generations.integrations.load(Ordering::Acquire),
             mcp_generation: generations.mcp.load(Ordering::Acquire),
             privacy_generation: generations.privacy.load(Ordering::Acquire),
+            privacy_catalog_revision: crate::privacy::filename_filter::catalog_revision(&gcx),
             capability_generation: generations.capabilities.load(Ordering::Acquire),
             extension_generation: gcx.ext_cache_generation.load(Ordering::Acquire),
         }

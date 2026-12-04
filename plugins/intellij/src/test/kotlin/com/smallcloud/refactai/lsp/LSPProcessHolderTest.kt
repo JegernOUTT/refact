@@ -41,6 +41,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.mock
+import java.io.File
 import java.net.URI
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
@@ -61,6 +62,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
         val ensureDaemonRequiredVersions = Collections.synchronizedList(mutableListOf<String?>())
         val detachedProjects = Collections.synchronizedList(mutableListOf<DaemonProject>())
         val openedSettings = Collections.synchronizedList(mutableListOf<LSPConfig>())
+        val openedRoots = Collections.synchronizedList(mutableListOf<String>())
         val openedDaemons = Collections.synchronizedList(mutableListOf<DaemonStatus>())
         val openProjectEntered = CountDownLatch(1)
         val releaseOpenProject = CountDownLatch(1)
@@ -114,6 +116,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             openGate?.await(5, TimeUnit.SECONDS)
             openProjectError?.let { throw it }
             openedSettings.add(settings)
+            openedRoots.add(root)
             openedDaemons.add(daemon)
             openProjectEntered.countDown()
             if (blockOpenProject) {
@@ -444,6 +447,19 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(statusCalls, fake.statusCalls.get())
             assertEquals(0, server.requestCount)
             assertNull(holder.runtimeVersions().worker)
+        } finally { holder.dispose() }
+    }
+
+    @Test
+    fun testProjectOpenAndWakeSubmitTheOriginalWorkspaceSpelling() {
+        val original = File(createTempDir(), ".").path
+        assertTrue(original != File(original).canonicalPath)
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(original), fake)
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("initial-open") }
+            assertTrue(runOffEdt { holder.wakeWorkerForRetry("wake") })
+            assertEquals(listOf(original, original), fake.openedRoots)
         } finally { holder.dispose() }
     }
 

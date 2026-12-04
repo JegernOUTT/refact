@@ -983,7 +983,6 @@ mod worktree_scope_read_tools {
 
     use crate::at_commands::execute_at::AtCommandMember;
     use crate::call_validation::{ChatContent, ContextEnum};
-    use crate::privacy::{FilePrivacySettings, PrivacySettings};
     use crate::tools::tool_cat::ToolCat;
 
     use crate::tools::tools_description::Tool;
@@ -1100,20 +1099,13 @@ mod worktree_scope_read_tools {
             fixture.source.join("src").join("deleted_stale.rs"),
             fixture.source.join("src").join("old_name.rs"),
         ];
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
         {
             let locked = gcx.clone();
-            let privacy_settings = locked.privacy_settings.clone();
-            let workspace_folders = locked.documents_state.workspace_folders.clone();
             let workspace_files_lock = locked.documents_state.workspace_files.clone();
             drop(locked);
-            *privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-                privacy_rules: FilePrivacySettings {
-                    only_send_to_servers_I_control: controlled,
-                    blocked,
-                },
-                loaded_ts: u64::MAX / 2,
-            });
-            *workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
+            let settings = crate::privacy::PrivacySettings { privacy_rules: crate::privacy::FilePrivacySettings { only_send_to_servers_I_control: controlled, blocked }, loaded_ts: 0 };
+            crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::legacy_path_policy(&settings)).await.unwrap();
             *workspace_files_lock.lock().unwrap() = workspace_files;
         }
         gcx

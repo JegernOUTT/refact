@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-use crate::files_correction::{registered_worktree_path_mappings, WorktreePathMappings};
+use crate::files_correction::WorktreePathMappings;
 use crate::global_context::GlobalContext;
 
 #[derive(Clone, Debug)]
@@ -12,7 +12,7 @@ pub struct PrivacyKey {
     base: PathBuf,
     epoch: u64,
     mappings: WorktreePathMappings,
-    filename_workspace_generation: Option<u64>,
+    filename: Arc<super::filename_filter::FilenameSnapshot>,
 }
 
 impl PartialEq for PrivacyKey {
@@ -28,7 +28,7 @@ impl PrivacyKey {
             && self.workspaces == other.workspaces
             && self.base == other.base
             && Arc::ptr_eq(&self.mappings, &other.mappings)
-            && self.filename_workspace_generation == other.filename_workspace_generation
+            && Arc::ptr_eq(&self.filename, &other.filename)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -37,14 +37,11 @@ impl PrivacyKey {
 }
 
 pub fn privacy_key(gcx: &GlobalContext) -> Result<PrivacyKey, String> {
-    capture_key(gcx, false)
-}
-
-fn capture_key(gcx: &GlobalContext, filename_only: bool) -> Result<PrivacyKey, String> {
     let load = gcx
         .privacy_policy_load
         .read()
         .map_err(|_| "privacy policy unavailable")?;
+    // A project whose rules could not be loaded is refused by path, not engine-wide.
     if load.error.is_some() {
         return Err("privacy policy unavailable".into());
     }
@@ -55,20 +52,16 @@ fn capture_key(gcx: &GlobalContext, filename_only: bool) -> Result<PrivacyKey, S
         .lock()
         .map_err(|_| "privacy workspace unavailable")?;
     let workspaces = roots.clone();
-    let filename_workspace_generation = filename_only.then(|| gcx.client_state.workspace_generation());
     let base = std::env::current_dir().map_err(|_| "privacy base unavailable")?;
     let epoch = gcx.privacy_classification.epoch.load(Ordering::SeqCst);
-    if filename_only {
-        drop(roots);
-        drop(load);
-    }
+    let filename = super::filename_filter::committed(gcx)?;
     Ok(PrivacyKey {
         policy,
         workspaces,
         base,
         epoch,
-        mappings: registered_worktree_path_mappings(&gcx.cache_dir),
-        filename_workspace_generation,
+        mappings: filename.mappings().clone(),
+        filename,
     })
 }
 
@@ -123,16 +116,8 @@ struct FilenameInputsGuard<'a> {
 
 impl ClearanceStamp {
     pub(crate) fn capture(gcx: &GlobalContext) -> Result<Self, String> {
-        Self::capture_for(gcx, false)
-    }
-
-    pub(crate) fn capture_filename(gcx: &GlobalContext) -> Result<Self, String> {
-        Self::capture_for(gcx, true)
-    }
-
-    fn capture_for(gcx: &GlobalContext, filename_only: bool) -> Result<Self, String> {
         let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
-        let key = capture_key(gcx, filename_only)?;
+        let key = privacy_key(gcx)?;
         if registry.try_read_current().is_none() {
             return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
         }
@@ -161,15 +146,6 @@ impl ClearanceStamp {
         Ok(())
     }
 
-    pub(crate) fn finish_filename_audit(&self, gcx: &GlobalContext) -> Result<(), String> {
-        if !self.key.same_filename_inputs(&capture_key(gcx, true)?)
-            || self.try_lock_filename_inputs(gcx).is_none()
-        {
-            return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
-        }
-        Ok(())
-    }
-
     fn try_lock_filename_inputs<'a>(
         &'a self,
         gcx: &'a GlobalContext,
@@ -177,11 +153,12 @@ impl ClearanceStamp {
         let policy = gcx.privacy_policy_load.try_read().ok()?;
         let workspaces = gcx.documents_state.workspace_folders.try_lock().ok()?;
         let registry = self.registry.try_read_current()?;
+        // Effective exceptions can change even when policy, registry and raw refusals do not.
+        let published = super::filename_filter::published(gcx);
         if policy.error.is_some()
             || !Arc::ptr_eq(&policy.policy, &self.key.policy)
             || *workspaces != self.key.workspaces
-            || self.key.filename_workspace_generation
-                .is_some_and(|generation| gcx.client_state.workspace_generation() != generation)
+            || !published.as_ref().is_some_and(|live| Arc::ptr_eq(live, &self.key.filename))
         {
             return None;
         }
@@ -256,6 +233,12 @@ pub(crate) fn snapshot(gcx: &GlobalContext) -> Result<Snapshot, String> {
             (compiled, fingerprint)
         }
     };
+    let refusals = key.filename.active_refusals();
+    let fingerprint = if refusals.is_empty() {
+        fingerprint
+    } else {
+        crate::file_activity::digest_of(&format!("{fingerprint}:{refusals:?}"))
+    };
     let snapshot = Snapshot {
         mappings: key.mappings.clone(),
         key,
@@ -283,6 +266,13 @@ impl Snapshot {
         gcx: &GlobalContext,
         path: &Path,
     ) -> refact_privacy::Zone {
+        if self.key.filename.check_refusals(path).is_err() {
+            return refact_privacy::Zone {
+                name: "blocked".into(),
+                patterns: Vec::new(),
+                send_to: Vec::new(),
+            };
+        }
         let workspaces = &self.key.workspaces;
         let candidates = super::records::record_path_candidates_with_workspaces(
             gcx,
@@ -315,6 +305,7 @@ mod tests {
                     blocked: vec!["**/not-for-provider.txt".into()],
                     ..Default::default()
                 });
+            crate::privacy::publish_test_filename_inputs(&gcx);
         };
         set_enabled(false);
         {
@@ -330,6 +321,7 @@ mod tests {
             ));
         }
         gcx.privacy_policy_load.write().unwrap().error = Some("invalid policy".into());
+        crate::privacy::publish_test_filename_inputs(&gcx);
         assert!(matches!(
             check_paths(&gcx, &destination, [path.as_path()]),
             Err(PathCheckError::Unavailable(_)),

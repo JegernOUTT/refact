@@ -33,7 +33,6 @@ import com.smallcloud.refactai.getThisPlugin
 import com.smallcloud.refactai.io.InferenceGlobalContextChangedNotifier
 import com.smallcloud.refactai.notifications.emitError
 import com.smallcloud.refactai.notifications.emitWarning
-import java.io.File
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -624,10 +623,6 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         )
     }
 
-    private fun projectRootPath(): String? {
-        return project.basePath?.let { path -> runCatching { File(path).canonicalPath }.getOrElse { path } }
-    }
-
     open fun startProcess() {
         runStartProcess(explicit = false)
     }
@@ -663,7 +658,8 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             }
             lastConfig = newConfig
             terminate(LSPBackendConnectionStatus.STARTING, preserveConfig = true, preserveBusy = !explicit)
-            val root = projectRootPath()
+            // The daemon validates the submitted spelling before resolving its operational root.
+            val root = project.basePath
             if (root == null) {
                 logger.warn("LSP daemon attach project root is null")
                 recordStartupFailure(LSPConnectionIssue(LSPConnectionIssueCode.WORKSPACE_REQUIRED))
@@ -871,7 +867,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
 
     fun wakeWorkerForRetry(reason: String): Boolean {
         if (startupRetryHeld()) return false
-        val root = projectRootPath() ?: run {
+        val root = project.basePath ?: run {
             clearAttachedProjectState(preserveConfig = true, detach = false)
             recordStartupFailure(LSPConnectionIssue(LSPConnectionIssueCode.WORKSPACE_REQUIRED))
             return false

@@ -15,6 +15,11 @@ use crate::lsp::{
     workspace_roots_changed,
 };
 
+fn resolve_workspace_root(app: &AppState, path: &std::path::Path) -> Result<PathBuf, ScratchError> {
+    crate::privacy::resolve_submitted_workspace_root(&app.gcx.cache_dir, path)
+        .map_err(|error| ScratchError::new(StatusCode::BAD_REQUEST, error))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LspLikeInit {
     pub project_roots: Vec<Url>,
@@ -49,22 +54,17 @@ pub async fn handle_v1_lsp_initialize(
         let file_path = x.to_file_path().map_err(|_| {
             ScratchError::new(StatusCode::BAD_REQUEST, format!("not a file:// URI: {}", x))
         })?;
-        workspace_dirs.push(crate::files_correction::canonical_path(
-            file_path.to_string_lossy().into_owned(),
-        ));
+        workspace_dirs.push(resolve_workspace_root(&app, &file_path)?);
     }
 
     let workspace_dirs = canonical_workspace_roots(&workspace_dirs);
-    let changed = {
-        let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        if workspace_roots_changed(&folders, &workspace_dirs) {
-            *folders = workspace_dirs;
-            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
-            true
-        } else {
-            false
+    let changed = crate::privacy::change_workspace_roots(&app.gcx, |folders| {
+        if !workspace_roots_changed(folders, &workspace_dirs) {
+            return false;
         }
-    };
+        *folders = workspace_dirs.clone();
+        true
+    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
 
     let files_count = if changed {
         let n = files_in_workspace::on_workspaces_init(global_context.clone()).await;
@@ -148,15 +148,10 @@ pub async fn handle_v1_lsp_add_folder(
             format!("not a file:// URI: {}", post.uri),
         )
     })?;
-    let cpath = crate::files_correction::canonical_path(file_path.to_string_lossy().into_owned());
-    let changed = {
-        let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        let changed = add_workspace_root_to_set(&mut folders, cpath);
-        if changed {
-            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
-        }
-        changed
-    };
+    let root = resolve_workspace_root(&app, &file_path)?;
+    let changed = crate::privacy::change_workspace_roots(&app.gcx, |folders| {
+        add_workspace_root_to_set(folders, root.clone())
+    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;
         if let Some(tx) = global_context.workspace_changed_tx.as_ref() {
@@ -209,14 +204,9 @@ pub async fn handle_v1_lsp_remove_folder(
         )
     })?;
     let cpath = crate::files_correction::canonical_path(file_path.to_string_lossy().into_owned());
-    let changed = {
-        let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        let changed = remove_workspace_root_from_set(&mut folders, &cpath);
-        if changed {
-            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
-        }
-        changed
-    };
+    let changed = crate::privacy::change_workspace_roots(&app.gcx, |folders| {
+        remove_workspace_root_from_set(folders, &cpath)
+    }).await.map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;
         if let Some(tx) = global_context.workspace_changed_tx.as_ref() {

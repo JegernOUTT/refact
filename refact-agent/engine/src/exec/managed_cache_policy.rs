@@ -366,11 +366,8 @@ fn input_binding(
     paths.dedup();
     let mut remaining = MAX_INPUT_BYTES;
     let mut inputs = BTreeMap::new();
-    let privacy = gcx
-        .privacy_settings
-        .read()
-        .map_err(|_| CacheReason::InputMismatch)?
-        .clone();
+    let privacy = crate::privacy::committed_legacy_settings(gcx)
+        .map_err(|_| CacheReason::InputMismatch)?;
     for path in paths {
         crate::privacy::check_file_privacy(
             privacy.clone(),
@@ -577,11 +574,8 @@ async fn prepare_with_purpose(
                     return Err(CacheReason::UnverifiedIsolation);
                 }
                 target_policy(&check_request)?;
-                let privacy = gcx
-                    .privacy_settings
-                    .read()
-                    .map_err(|_| CacheReason::InputMismatch)?
-                    .clone();
+                let privacy = crate::privacy::committed_legacy_settings(&gcx)
+                    .map_err(|_| CacheReason::InputMismatch)?;
                 crate::privacy::check_file_privacy(
                     privacy,
                     &target,

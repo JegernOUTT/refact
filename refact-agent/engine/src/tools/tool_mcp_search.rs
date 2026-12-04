@@ -56,6 +56,7 @@ mod status_tests {
             .unwrap();
             loaded.policy = Arc::new(policy);
         }
+        crate::privacy::publish_test_filename_inputs(&gcx);
         assert_eq!(unavailable_mcp_status_summary(&context).await, "");
         context.lock().await.tool_access_bypass = true;
         assert_eq!(unavailable_mcp_status_summary(&context).await, text);
@@ -304,7 +305,7 @@ impl Tool for ToolMcpSearch {
             }
         }
         let mut mcp_tools = allowed_mcp_tools;
-        let policy = crate::tools::tools_list::tool_access_policy(gcx.clone()).await;
+        let policy = crate::tools::tools_list::tool_access_policy(gcx.clone()).await?;
         if !bypass && !policy.tool_access.providers.is_empty() {
             let provider = crate::tools::tools_list::provider_of_model(&model_id);
             mcp_tools.retain(|tool| {

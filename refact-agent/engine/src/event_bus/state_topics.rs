@@ -9,8 +9,18 @@ use super::{apps_topics, insight_topics, review_topics, work_topics, workspace_t
 
 pub(crate) static PRIVACY_CHANGED: ChangeSignal = ChangeSignal::new();
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static ON_PRIVACY_CHANGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn privacy_changed() {
     PRIVACY_CHANGED.bump();
+    #[cfg(test)]
+    if let Some(observer) = ON_PRIVACY_CHANGED.with(|slot| slot.borrow_mut().take()) {
+        observer();
+    }
 }
 
 pub(crate) fn paths_changed(event: &notify::Event) {

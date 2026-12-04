@@ -761,8 +761,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
     .await;
 
     if denied {
-        let mut policy = gcx.privacy_policy_load.write().unwrap();
-        policy.policy = Arc::new(refact_privacy::PrivacyPolicy {
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
             zones: vec![
                 refact_privacy::Zone {
                     name: "restricted".into(),
@@ -776,7 +775,7 @@ async fn check_automatic_compression(scenario: AnalyzerScenario) {
                 },
             ],
             ..Default::default()
-        });
+        }).await.unwrap();
     }
     let mut s = ChatSession::new("auto-compaction-analyzer-fallback".into());
     s.thread.model = primary.into();

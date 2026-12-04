@@ -4066,8 +4066,18 @@ struct StreamAttemptResult {
     call_ts_end: String,
 }
 
+pub(super) fn stream_privacy_error(error: crate::privacy::filename_filter::PathCheckError) -> LlmStreamError {
+    let message = format!("Output withheld by user privacy policy — {error}");
+    if matches!(error, crate::privacy::filename_filter::PathCheckError::Refused(_)) {
+        LlmStreamError::scoped_refusal(message)
+    } else {
+        message.into()
+    }
+}
+
 enum StreamAttemptOutcome {
     Paused,
+    PrivacyUnavailable(crate::privacy::filename_filter::PathCheckError),
     Completed(StreamAttemptResult),
 }
 
@@ -4168,11 +4178,18 @@ async fn run_stream_attempt(
             &model_rec.base.id,
         );
         super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
-        if let Err(message) = clearance {
-            session.discard_draft_for_pause();
-            session.append_error_message(make_ui_only_error_message(&message));
-            session.set_runtime_state(SessionState::Paused, Some(message));
-            return StreamAttemptOutcome::Paused;
+        use crate::privacy::filename_filter::PathCheckError;
+        match clearance {
+            Ok(()) => {}
+            Err(PathCheckError::Denied(message)) => {
+                session.discard_draft_for_pause();
+                session.append_error_message(make_ui_only_error_message(&message));
+                session.set_runtime_state(SessionState::Paused, Some(message));
+                return StreamAttemptOutcome::Paused;
+            }
+            Err(error @ (PathCheckError::Unavailable(_) | PathCheckError::Refused(_))) => {
+                return StreamAttemptOutcome::PrivacyUnavailable(error);
+            }
         }
         (
             session.recovery_budget.clone(),
@@ -4837,10 +4854,7 @@ async fn finish_stream_attempt(
         }
 
         if partial_output_emitted {
-            return Err(LlmStreamError {
-                message: "Generation ended without a usable response. Retry manually or send a message to continue.".into(),
-                partial_output_emitted,
-            });
+            return Err(LlmStreamError::new("Generation ended without a usable response. Retry manually or send a message to continue.", partial_output_emitted));
         }
 
         if attempt < max_attempts && can_retry_with_temp_bump {
@@ -4885,11 +4899,7 @@ async fn finish_stream_attempt(
     if !result.tool_calls_raw.is_empty()
         && crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
     {
-        return Err(LlmStreamError {
-            message: "Buddy companion returned tool calls; no action was authorized or dispatched"
-                .into(),
-            partial_output_emitted,
-        });
+        return Err(LlmStreamError::new("Buddy companion returned tool calls; no action was authorized or dispatched", partial_output_emitted));
     }
 
     let draft_usage_for_success = {
@@ -5016,8 +5026,12 @@ async fn run_streaming_generation(
             goal_stream.clone(),
         )
         .await;
-        let StreamAttemptOutcome::Completed(attempt_result) = attempt_result else {
-            return Ok(GenerationResult::PausedForUserDecision);
+        let attempt_result = match attempt_result {
+            StreamAttemptOutcome::Paused => return Ok(GenerationResult::PausedForUserDecision),
+            StreamAttemptOutcome::Completed(result) => result,
+            StreamAttemptOutcome::PrivacyUnavailable(error) => {
+                return Err(stream_privacy_error(error));
+            }
         };
         let StreamAttemptResult {
             draft_id,
@@ -5101,10 +5115,7 @@ async fn run_streaming_generation(
     .await
     {
         if needs_manual_length_stop {
-            return Err(LlmStreamError {
-                message: "Generation stopped at the model's length limit after partial output. Send a message to continue.".into(),
-                partial_output_emitted,
-            });
+            return Err(LlmStreamError::new("Generation stopped at the model's length limit after partial output. Send a message to continue.", partial_output_emitted));
         }
         Ok(GenerationResult::Completed)
     } else {
@@ -6851,6 +6862,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleted_worktree_history_keeps_a_second_message_dequeueable() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
+            enabled: Some(true),
+            ..Default::default()
+        });
+        crate::privacy::publish_test_filename_inputs(&gcx);
+        let chat_id = "filename-audit-fifo";
+        let mut session = ChatSession::new(chat_id.into());
+        session.command_queue.push_back(crate::chat::queued_user_message(
+            "second",
+            json!({"content": "second user message"}),
+        ));
+        let abort = session.abort_flag.clone();
+        let cancellation = session.execution_cancellation.clone();
+        let session = Arc::new(AMutex::new(session));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},",
+            "\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (_calls, server) = super::super::generation_retry_tests::serve_statuses(
+            listener,
+            vec![(200, None, response)],
+        )
+        .await;
+        let server = tokio_util::task::AbortOnDropHandle::new(server);
+        let model = crate::caps::ChatModelRecord {
+            base: crate::caps::BaseModelRecord {
+                id: "test/filename-audit".into(),
+                name: "filename-audit".into(),
+                endpoint: format!("http://{address}/v1/chat/completions"),
+                tokenizer: "fake".into(),
+                n_ctx: 8192,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let deleted_checkout = gcx.cache_dir.join("worktrees/0123456789abcdef/deleted/ordinary.txt");
+        let context = serde_json::from_value(json!({
+            "role": "context_file",
+            "content": [{"file_name": deleted_checkout, "file_content": "context",
+                         "line1": 1, "line2": 1}]
+        }))
+        .unwrap();
+        let request = LlmRequest::new(model.base.id.clone(), vec![context, make_user_msg("first")]);
+        let before = gcx.client_state.workspace_generation();
+        crate::privacy::filename_filter::DURING_FILENAME_AUDIT.with(|slot| {
+            let gcx = gcx.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                gcx.client_state_refresh.workspace_changed(&gcx);
+            }));
+        });
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_stream_attempt(
+                &app, &session, &request, &model, &abort, &cancellation, None, chat_id, None, None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_ne!(gcx.client_state.workspace_generation(), before);
+        assert_ne!(session.lock().await.runtime.state, SessionState::Paused);
+        let StreamAttemptOutcome::Completed(result) = outcome else {
+            panic!("ordinary context file paused the first turn");
+        };
+        assert!(result.results.is_ok(), "first stream failed: {:?}", result.results.err());
+        let next = super::super::queue::take_test_command(&session).await.unwrap();
+        assert_eq!(next.client_request_id, "second");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_invalidates_pending_without_starting_generation() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let mut session = ChatSession::new("readiness-shutdown".into());
@@ -6997,6 +7086,7 @@ mod tests {
         intent.acknowledged(now_ms()).await.unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        crate::privacy::publish_test_filename_inputs(&gcx);
         let app = AppState::from_gcx(gcx).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = crate::caps::ChatModelRecord {
@@ -7163,6 +7253,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        crate::privacy::publish_test_filename_inputs(&gcx);
         let app = AppState::from_gcx(gcx).await;
         let model = crate::caps::ChatModelRecord {
             base: BaseModelRecord {
@@ -7928,10 +8019,7 @@ mod tests {
     }
 
     fn context_limit_error(message: &str, partial_output_emitted: bool) -> LlmStreamError {
-        LlmStreamError {
-            message: message.to_string(),
-            partial_output_emitted,
-        }
+        LlmStreamError::new(message, partial_output_emitted)
     }
 
     fn claude_code_model() -> BaseModelRecord {
@@ -8412,7 +8500,7 @@ mod tests {
 
     async fn automatic_enrichment_fixture(warm: bool) -> (AppState, Arc<AMutex<ChatSession>>) {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         let mut live = ChatSession::new(Uuid::new_v4().to_string());
         live.thread.mode = "agent".into();
         live.thread.model = instant_settings::install_test_send_caps(&app).await;
@@ -8940,7 +9028,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+                crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
             }
             finish.send("found").unwrap();
             delivered.await.unwrap();

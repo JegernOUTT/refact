@@ -101,14 +101,14 @@ async fn withdrawn_board_rows_stay_visible_to_a_cleared_model() {
     let (board, provenance) = persisted(&f).await;
     let roots = crate::files_correction::get_project_dirs(f.app.gcx.clone()).await;
     let root = &roots[0];
-    f.app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
-        zones: vec![Zone {
-            name: "project".into(),
-            patterns: vec![format!("{}/**", root.display()), root.display().to_string()],
-            send_to: vec!["trusted".into()],
-        }],
-        ..Default::default()
-    });
+    crate::privacy::save_privacy_policy(f.app.gcx.clone(), PrivacyPolicy {
+    zones: vec![Zone {
+        name: "project".into(),
+        patterns: vec![format!("{}/**", root.display()), root.display().to_string()],
+        send_to: vec!["trusted".into()],
+    }],
+    ..Default::default()
+    }).await.unwrap();
     let rows = rows_from_board(
         root,
         &f.task_id,

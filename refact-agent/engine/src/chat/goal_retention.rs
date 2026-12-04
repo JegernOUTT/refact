@@ -136,6 +136,7 @@ impl<'a> GoalDestination<'a> {
             filename_filter::PathCheckError::Unavailable(_) => {
                 "Destination privacy policy unavailable; retry with the current settings".into()
             }
+            filename_filter::PathCheckError::Refused(message) => message,
         })
     }
 }
@@ -1639,6 +1640,45 @@ mod adoption_tests {
     }
 
     #[tokio::test]
+    async fn a_source_less_goal_is_judged_by_its_owning_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
+        let gcx = privacy_context(&root).await;
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (healthy, broken) = (root.join("healthy"), root.join("broken"));
+        std::fs::create_dir_all(&healthy).unwrap();
+        std::fs::create_dir_all(broken.join(".refact")).unwrap();
+        std::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [").unwrap();
+        assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+            roots.extend([healthy.clone(), broken.clone()]);
+            true
+        })
+        .await
+        .unwrap());
+        let mut state = retained_goal(GoalStatus::Active);
+        state.source_paths = None;
+        let destination = GoalDestination::test(&gcx, "other/model");
+        let (healthy_store, broken_store) =
+            (store_path(&healthy).unwrap(), store_path(&broken).unwrap());
+        destination.check(&healthy_store, Some(&state)).expect("a healthy project's goal");
+        assert!(destination.check(&broken_store, Some(&state)).is_err());
+        // The dispatch fence judges a source-less goal run the same way.
+        let provider = crate::privacy::records::provider_destination("other/model");
+        let dispatch = |store: &Path| {
+            crate::privacy::filename_filter::check_paths_with_provenance(
+                &gcx, &provider, [store], false,
+            )
+        };
+        dispatch(&healthy_store).expect("a healthy goal run dispatches");
+        assert!(dispatch(&broken_store).is_err());
+    }
+
+    #[tokio::test]
     async fn one_adopter_can_recover_the_paused_work_after_store_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let root = tokio::fs::canonicalize(dir.path()).await.unwrap();
@@ -1779,6 +1819,7 @@ mod adoption_tests {
                 }],
                 ..Default::default()
             });
+        crate::privacy::publish_test_filename_inputs(&gcx);
         let refusal = adopt(
             &store,
             &access,
@@ -1847,6 +1888,7 @@ mod adoption_tests {
                         }],
                         ..Default::default()
                     });
+                crate::privacy::publish_test_filename_inputs(&self.0);
             }
         }
 

@@ -338,6 +338,22 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio::time::advance;
 
+    #[tokio::test]
+    async fn committed_privacy_enrichment_does_not_wait_for_policy_io() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        *gcx.privacy_settings.write().unwrap() =
+            Arc::new(crate::privacy::PrivacySettings::default());
+        let _held = gcx.privacy_policy_io.lock().await;
+        let enriched = tokio::time::timeout(
+            Duration::from_millis(100),
+            with_fresh_privacy(&app, async { Some("enriched") }),
+        )
+        .await
+        .expect("enrichment must not wait for privacy policy I/O");
+        assert_eq!(enriched, Some("enriched"));
+    }
+
     /// A fresh budget the size of one engine's, owned by the calling test.
     fn engine_lookup_budget() -> Arc<Semaphore> {
         crate::knowledge::enrichment::EnrichmentCache::default().lookups
@@ -677,7 +693,7 @@ mod tests {
         tokio::fs::write(app.gcx.config_dir.join("privacy.yaml"), yaml)
             .await
             .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
     }
 
     /// A thread contending for the committed policy's lock for `hold`: a writer holding it, or a
@@ -774,8 +790,8 @@ mod tests {
         .await
         .unwrap();
         crate::privacy::POLICY_COMMITTED
-            .scope(hook, crate::privacy::reload_privacy(app.gcx.clone(), true))
-            .await;
+            .scope(hook, crate::privacy::reload_privacy(app.gcx.clone()))
+            .await.unwrap();
         assert_eq!(
             *seen.lock().unwrap(),
             Some(false),

@@ -75,14 +75,13 @@ pub async fn handle_v1_privacy_policy_post(
 }
 
 pub(crate) fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse {
-    let config_error = app
-        .gcx
-        .privacy_policy_load
-        .read()
-        .unwrap()
-        .error
-        .as_ref()
-        .map(|_| "Privacy policy is invalid or unreadable".to_owned());
+    let config_error = {
+        let load = app.gcx.privacy_policy_load.read().unwrap();
+        match &load.error {
+            Some(_) => Some("Privacy policy is invalid or unreadable".to_owned()),
+            None => crate::privacy::project_error_summary(&load),
+        }
+    };
     PrivacyStatusResponse {
         platform: std::env::consts::OS.to_string(),
         config_error,
@@ -91,7 +90,10 @@ pub(crate) fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse
 
 pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> Option<PrivacyPolicyResponse> {
     if reload {
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        if let Err(error) = crate::privacy::reload_privacy(app.gcx.clone()).await {
+            tracing::warn!(%error, "Could not reload privacy settings");
+            return None;
+        }
     }
     let load = app.gcx.privacy_policy_load.read().unwrap().clone();
     let effective = load.policy.as_ref().clone();
@@ -152,7 +154,7 @@ fn policy_response(
         destinations,
         match_counts,
         discovery_deferred,
-        error: load.error,
+        error: load.error.clone().or_else(|| crate::privacy::project_error_summary(&load)),
         source_paths: load
             .source_paths
             .into_iter()
@@ -547,7 +549,7 @@ mod tests {
         tokio::fs::write(config.path().join("privacy.yaml"), "privacy_rules: [")
             .await
             .unwrap();
-        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+        crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
         assert!(app
             .gcx
             .privacy_policy_load

@@ -12,8 +12,7 @@ use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
 use crate::files_blocklist::{is_blocklisted, IndexingEverywhere};
 use crate::files_correction::{
-    check_if_its_inside_a_workspace_worktree_or_config, get_unscoped_project_dirs,
-    registered_worktree_path_mappings, WorktreePathMappings,
+    check_if_its_inside_a_workspace_worktree_or_config, project_dirs_with_mappings,
 };
 use crate::files_in_workspace::{check_file_privacy_for_send, strictest_zone_for_path};
 use crate::global_context::GlobalContext;
@@ -204,83 +203,43 @@ fn sort_entries(entries: &mut [TreeEntry]) {
 pub(super) struct TreePrivacyResolver {
     policy: refact_privacy::CompiledPolicy,
     workspace_roots: Vec<PathBuf>,
-    worktree_mappings: WorktreePathMappings,
+    /// Scoped refusals: such paths are labelled blocked, as direct reads refuse them.
+    refusals: Arc<crate::privacy::filename_filter::FilenameSnapshot>,
 }
 
 impl TreePrivacyResolver {
     pub(super) async fn new(gcx: Arc<GlobalContext>) -> Result<Self, ScratchError> {
-        crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-        let policy = {
-            let loaded = gcx.privacy_policy_load.read().unwrap();
-            if loaded.error.is_some() {
-                return Err(ScratchError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Privacy policy unavailable".into(),
-                ));
-            }
-            loaded.policy.clone()
-        };
-        let compiled = policy.compile().map_err(|error| {
-            ScratchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to compile privacy policy: {error}"),
-            )
-        })?;
-        Ok(Self {
-            policy: compiled,
-            workspace_roots: get_unscoped_project_dirs(gcx.clone()).await,
-            worktree_mappings: registered_worktree_path_mappings(gcx.cache_dir.as_path()),
-        })
+        Self::fresh(gcx).await
     }
 
+    /// Rules, mappings and refusals from one committed snapshot, without reloading; the roots are
+    /// the current project directories (worktrees as their sources, missing ones skipped).
     pub(super) async fn fresh(gcx: Arc<GlobalContext>) -> Result<Self, ScratchError> {
-        let workspace_roots = get_unscoped_project_dirs(gcx.clone()).await;
-        let global = if gcx.cmdline.privacy_yaml.is_empty() {
-            gcx.config_dir.join("privacy.yaml")
-        } else {
-            crate::files_correction::canonical_path(gcx.cmdline.privacy_yaml.clone())
+        let unavailable = || {
+            let message = "Privacy policy unavailable".to_string();
+            ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, message)
         };
-        let project = workspace_roots
-            .iter()
-            .map(|root| root.join(".refact/privacy.yaml"))
-            .collect::<Vec<_>>();
-        let load = refact_privacy::load_policy(&global, &project, None).await;
-        if load.error.is_some() {
-            return Err(ScratchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Privacy policy unavailable".into(),
-            ));
-        }
-        let policy = load.policy.compile().map_err(|_| {
-            ScratchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Privacy policy unavailable".into(),
-            )
-        })?;
-        let cache = gcx.cache_dir.clone();
-        let worktree_mappings = tokio::task::spawn_blocking(move || {
-            Arc::new(crate::files_correction::registered_worktree_path_mappings_uncached(&cache))
-        })
-        .await
-        .map_err(|_| {
-            ScratchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Worktree registry unavailable".into(),
-            )
-        })?;
+        let snapshot = crate::privacy::filename_filter::committed(&gcx).map_err(|_| unavailable())?;
+        let policy = snapshot.policy.compile().map_err(|_| unavailable())?;
         Ok(Self {
             policy,
-            workspace_roots,
-            worktree_mappings,
+            workspace_roots: project_dirs_with_mappings(snapshot.workspaces(), snapshot.mappings()),
+            refusals: snapshot,
         })
     }
 
     pub(super) fn zone_for_path(&self, path: &Path) -> ResolvedPrivacyZone {
+        if self.refusals.check_refusals(path).is_err() {
+            return ResolvedPrivacyZone {
+                name: "blocked".into(),
+                send_to: Vec::new(),
+            };
+        }
         strictest_zone_for_path(
             &self.policy,
             path,
-            &self.workspace_roots,
-            &self.worktree_mappings,
+            self.refusals.roots(),
+            self.refusals.mappings(),
         )
         .into()
     }
@@ -805,20 +764,12 @@ async fn explicit_browse_path(
         .await
         .map(|path| dunce::simplified(&path).to_path_buf())
         .map_err(|error| io_error(StatusCode::NOT_FOUND, "resolve path", requested, error))?;
-    let privacy = crate::privacy::load_privacy_if_needed(gcx.clone()).await;
-    crate::privacy::check_file_privacy(
-        privacy,
-        requested,
-        &crate::privacy::FilePrivacyLevel::AllowToSendAnywhere,
-    )
-    .map_err(|error| {
-        ScratchError::new(
-            StatusCode::FORBIDDEN,
-            format!("{PRIVACY_BLOCKED_PREFIX} {error}"),
-        )
-    })?;
-    privacy_checked_path(gcx.clone(), requested).await?;
-    privacy_checked_path(gcx.clone(), &canonical).await?;
+    let context = crate::files_in_workspace::prepare_file_read_context(gcx).await;
+    for path in [requested, &canonical] {
+        context.check_legacy_read(path).map_err(|error| ScratchError::new(
+            StatusCode::FORBIDDEN, format!("{PRIVACY_BLOCKED_PREFIX} {error}"),
+        ))?;
+    }
     Ok(canonical)
 }
 
@@ -983,33 +934,54 @@ mod tests {
     use crate::global_context::{GlobalContext, SharedGlobalContext};
     use crate::privacy::{FilePrivacySettings, PrivacySettings};
 
+    #[tokio::test]
+    async fn tree_lists_only_roots_from_its_policy_publication() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let committed = gcx.cache_dir.join("committed");
+        let pending = gcx.cache_dir.join("pending");
+        for dir in [&committed, &pending] { std::fs::create_dir(dir).unwrap(); }
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![committed.clone()];
+        crate::privacy::publish_test_filename_inputs(&gcx);
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![pending];
+        let resolver = super::TreePrivacyResolver::fresh(gcx).await.unwrap();
+        assert_eq!(resolver.workspace_roots, vec![committed]);
+    }
+
+    #[tokio::test]
+    async fn tree_labels_paths_of_a_project_with_unknown_rules_as_blocked() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let broken = gcx.cache_dir.join("broken-project");
+        let healthy = gcx.cache_dir.join("healthy-project");
+        std::fs::create_dir_all(broken.join(".refact")).unwrap();
+        std::fs::create_dir_all(&healthy).unwrap();
+        std::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [").unwrap();
+        assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+            roots.extend([broken.clone(), healthy.clone()]);
+            true
+        }).await.unwrap());
+        for resolver in [
+            super::TreePrivacyResolver::new(gcx.clone()).await.unwrap(),
+            super::TreePrivacyResolver::fresh(gcx.clone()).await.unwrap(),
+        ] {
+            assert_eq!(resolver.zone_for_path(&broken.join("notes.txt")).name, "blocked");
+            assert_ne!(resolver.zone_for_path(&healthy.join("notes.txt")).name, "blocked");
+        }
+    }
+
     async fn test_router(workspace_roots: &[&Path]) -> (SharedGlobalContext, Router) {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = workspace_roots
             .iter()
             .map(|path| path.to_path_buf())
             .collect();
-        set_privacy(gcx.clone(), Vec::new());
+        set_privacy(gcx.clone(), Vec::new()).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         (gcx, crate::http::routers::make_refact_http_server(app))
     }
 
-    fn set_privacy(gcx: Arc<GlobalContext>, blocked: Vec<String>) {
-        *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
-            privacy_rules: FilePrivacySettings {
-                only_send_to_servers_I_control: Vec::new(),
-                blocked,
-            },
-            loaded_ts: u64::MAX / 2,
-        });
-    }
-
-    fn set_privacy_policy(gcx: &Arc<GlobalContext>, policy: PrivacyPolicy) {
-        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad {
-            policy: Arc::new(policy),
-            error: None,
-            source_paths: Vec::new(),
-        };
+    async fn set_privacy(gcx: Arc<GlobalContext>, blocked: Vec<String>) {
+        crate::privacy::save_privacy_policy(gcx, PrivacyPolicy { blocked, ..Default::default() })
+            .await.unwrap();
     }
 
     fn query_uri(route: &str, pairs: &[(&str, String)]) -> String {
@@ -1159,13 +1131,32 @@ mod tests {
         let gcx =
             crate::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.to_path_buf()];
-        set_privacy(gcx.clone(), Vec::new());
+        set_privacy(gcx.clone(), Vec::new()).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         (
             worktree_root,
             gcx,
             crate::http::routers::make_refact_http_server(app),
         )
+    }
+
+    #[tokio::test]
+    async fn root_listing_skips_missing_roots_and_lists_worktrees_as_their_source() {
+        let source = tempfile::tempdir().unwrap();
+        let source_path = dunce::canonicalize(source.path()).unwrap();
+        let (worktree_root, gcx, _router) = worktree_router(&source_path, "listing-root").await;
+        let missing = gcx.cache_dir.join("removed-project");
+        assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+            *roots = vec![worktree_root.clone(), missing.clone()];
+            true
+        })
+        .await
+        .unwrap());
+        let tree = super::project_files_tree(gcx.clone(), super::TreeQuery::default())
+            .await
+            .expect("a missing root must not fail the root listing");
+        let listed: Vec<_> = tree.entries.iter().map(|entry| PathBuf::from(&entry.path)).collect();
+        assert_eq!(listed, vec![source_path]);
     }
 
     async fn post_json(router: Router, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -1270,7 +1261,7 @@ mod tests {
         let path = workspace.path().join("blocked.secret");
         tokio::fs::write(&path, "nope\n").await.unwrap();
         let (gcx, router) = test_router(&[workspace.path()]).await;
-        set_privacy(gcx, vec!["*.secret".to_string()]);
+        set_privacy(gcx, vec!["*.secret".to_string()]).await;
 
         let (status, _) = post_json(
             router,
@@ -1438,7 +1429,7 @@ mod tests {
         let gcx =
             crate::global_context::tests::make_test_gcx_with_dirs(cache_dir, config_dir).await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.path().to_path_buf()];
-        set_privacy(gcx.clone(), Vec::new());
+        set_privacy(gcx.clone(), Vec::new()).await;
         let app = AppState::from_gcx(gcx.clone()).await;
         let router = crate::http::routers::make_refact_http_server(app);
 
@@ -1460,7 +1451,7 @@ mod tests {
         let path = workspace.path().join("blocked.secret");
         tokio::fs::write(&path, "nope").await.unwrap();
         let (gcx, router) = test_router(&[workspace.path()]).await;
-        set_privacy(gcx, vec!["*.secret".to_string()]);
+        set_privacy(gcx, vec!["*.secret".to_string()]).await;
 
         let (status, response) = get_json(
             router,
@@ -1665,7 +1656,7 @@ mod tests {
         symlink(&secret, &canonical_alias).unwrap();
         symlink(&plain, &requested_alias).unwrap();
         let (gcx, router) = test_router(&[]).await;
-        set_privacy(gcx, vec!["*.secret".to_string()]);
+        set_privacy(gcx, vec!["*.secret".to_string()]).await;
         let (status, listed) = post_json(
             router.clone(),
             "/v1/files/browse",
@@ -1871,7 +1862,7 @@ mod tests {
         let workspace_alias = workspace.path().join("linked.txt");
         symlink(&plain, &workspace_alias).unwrap();
         let (gcx, router) = test_router(&[workspace.path()]).await;
-        set_privacy(gcx, vec!["*.secret".to_string()]);
+        set_privacy(gcx, vec!["*.secret".to_string()]).await;
 
         let (status, blocked) = post_json(
             router.clone(),

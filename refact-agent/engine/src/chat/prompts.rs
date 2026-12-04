@@ -1307,6 +1307,7 @@ mod tests {
             }),
             error: None,
             source_paths: Vec::new(),
+            ..Default::default()
         };
     }
 

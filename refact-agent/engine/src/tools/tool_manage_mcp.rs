@@ -826,11 +826,10 @@ mod manage_mcp_tests {
         .unwrap_err();
         assert_eq!(error, "MCP server is already connecting or reconnecting");
         {
-            let mut loaded = gcx.privacy_policy_load.write().unwrap();
-            let mut policy = loaded.policy.as_ref().clone();
+            let mut policy = crate::privacy::filename_filter::policy(&gcx).unwrap().as_ref().clone();
             policy.tool_access =
                 serde_json::from_value(json!({"providers":{"provider":{"mcp":[]}}})).unwrap();
-            loaded.policy = Arc::new(policy);
+            crate::privacy::save_privacy_policy(gcx.clone(), policy).await.unwrap();
         }
         assert_eq!(
             execute(ccx.clone(), Request::List).await.unwrap(),
@@ -855,10 +854,9 @@ mod manage_mcp_tests {
         .is_err());
         assert!(allowed(gcx.clone(), "provider/model", &key).await.is_err());
         {
-            let mut loaded = gcx.privacy_policy_load.write().unwrap();
-            let mut policy = loaded.policy.as_ref().clone();
+            let mut policy = crate::privacy::filename_filter::policy(&gcx).unwrap().as_ref().clone();
             policy.tool_access = Default::default();
-            loaded.policy = Arc::new(policy);
+            crate::privacy::save_privacy_policy(gcx.clone(), policy).await.unwrap();
         }
         let outside = dir.path().join("mcp_http_outside.yaml");
         std::fs::write(&outside, "{}").unwrap();

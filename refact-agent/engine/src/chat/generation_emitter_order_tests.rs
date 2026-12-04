@@ -798,10 +798,7 @@ fn responses_critical_pressure_synthesis_keeps_original_error_after_output() {
     let messages = [ChatMessage::new("user".into(), "token ".repeat(1000))];
     for partial_output_emitted in [false, true] {
         let error = synthesize_responses_context_cutoff_error_if_needed(
-            LlmStreamError {
-                message: RESPONSES_INCOMPLETE_STREAM_ERROR.into(),
-                partial_output_emitted,
-            },
+            LlmStreamError::new(RESPONSES_INCOMPLETE_STREAM_ERROR, partial_output_emitted),
             &base,
             &messages,
             100,

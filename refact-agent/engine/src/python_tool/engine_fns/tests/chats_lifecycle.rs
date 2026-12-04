@@ -492,6 +492,67 @@ async fn another_chats_artifacts_are_listed_read_and_imported_by_link() {
     );
 }
 
+#[tokio::test]
+async fn another_chats_artifact_listing_omits_names_its_reads_would_refuse() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    other(&app, "zone-hidden", hold_queue).await;
+    let written = run_in(
+        &app,
+        "zone-hidden",
+        "open(ARTIFACTS_DIR + '/report.txt', 'w').write('shown')\n\
+         open(ARTIFACTS_DIR + '/withheld-report.txt', 'w').write('hidden')",
+    )
+    .await;
+    assert!(written.extra["python"]["error"].is_null(), "{:?}", written.extra);
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec!["withheld-report.txt".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let listed = result(&run(&app, "await engine('chats.artifacts', chat_id='zone-hidden')").await);
+    let paths = listed["data"]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["path"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["report.txt"], "{listed}");
+}
+
+#[tokio::test]
+async fn another_chats_artifact_listing_reports_unavailable_privacy_rules() {
+    let (_dir, app, _) = fixture().await;
+    install(&app).await;
+    other(&app, "zone-unknown", hold_queue).await;
+    let written = run_in(
+        &app,
+        "zone-unknown",
+        "open(ARTIFACTS_DIR + '/report.txt', 'w').write('kept')",
+    )
+    .await;
+    assert!(written.extra["python"]["error"].is_null(), "{:?}", written.extra);
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    let pause = crate::python_tool::workspace::arm_pause(&root, "after_run_privacy");
+    let (listed, ()) = tokio::join!(
+        run(&app, "await engine('chats.artifacts', chat_id='zone-unknown')"),
+        async {
+            pause.reached().await;
+            let global = app.gcx.config_dir.join("privacy.yaml");
+            tokio::fs::write(global, "privacy_rules: [").await.unwrap();
+            crate::privacy::reload_privacy(app.gcx.clone()).await.unwrap();
+            pause.release();
+        }
+    );
+    let call = &listed.extra["python"]["calls"][0];
+    assert_eq!(call["status"], "failed", "an unavailable policy listed as empty: {call}");
+    assert!(call["summary"].as_str().is_some_and(|summary| summary.contains("could not be loaded")));
+}
+
 #[test]
 fn a_truncated_artifact_folder_keeps_the_first_names_whatever_the_read_order() {
     use super::super::chats::FirstByName;

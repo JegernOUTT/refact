@@ -76,6 +76,7 @@ async fn retained_goal_inspection_is_scoped_and_omits_state() {
         zones: vec![Zone { name: "retained goals".into(), patterns: vec![path.to_string_lossy().into()], send_to: vec!["other".into()] }],
         ..Default::default()
     });
+    crate::privacy::publish_test_filename_inputs(&app.gcx);
     assert_eq!(inspect(&app, &caller, request.clone()).await.unwrap_err().code, WorkError::not_visible().code);
 
     let (foreign_app, foreign, mut foreign_caller) = fixture().await;
@@ -306,14 +307,14 @@ async fn denied_titles_paths_counts_and_changes_do_not_affect_visible_pages() {
     let (app, dir, caller) = fixture().await;
     let secret = dir.path().join("secret");
     std::fs::write(&secret, "private").unwrap();
-    app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(PrivacyPolicy {
-        zones: vec![Zone {
-            name: "secret".into(),
-            patterns: vec![secret.to_string_lossy().into()],
-            send_to: vec!["other".into()],
-        }],
-        ..Default::default()
-    });
+    crate::privacy::save_privacy_policy(app.gcx.clone(), PrivacyPolicy {
+    zones: vec![Zone {
+        name: "secret".into(),
+        patterns: vec![secret.to_string_lossy().into()],
+        send_to: vec!["other".into()],
+    }],
+    ..Default::default()
+    }).await.unwrap();
     let private = app.chat.sessions.read().await.get("b").cloned().unwrap();
     crate::file_activity::record_read(Some("b"), &secret, "private", 1, 1, 1, None);
     let first = overview(

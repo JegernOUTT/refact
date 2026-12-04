@@ -89,6 +89,12 @@ pub struct PolicyLoad {
     pub policy: Arc<PrivacyPolicy>,
     pub error: Option<String>,
     pub source_paths: Vec<PathBuf>,
+    pub project_policies: BTreeMap<PathBuf, Arc<PrivacyPolicy>>,
+    /// Project files that failed to load. A project absent from `project_policies` contributes
+    /// nothing and its paths must be refused; otherwise its last valid contribution is retained.
+    pub project_errors: BTreeMap<PathBuf, String>,
+    /// The project policy files this load considered, present or not.
+    pub project_paths: Vec<PathBuf>,
 }
 
 impl Default for PolicyLoad {
@@ -97,6 +103,9 @@ impl Default for PolicyLoad {
             policy: Arc::new(PrivacyPolicy::default()),
             error: None,
             source_paths: Vec::new(),
+            project_policies: BTreeMap::new(),
+            project_errors: BTreeMap::new(),
+            project_paths: Vec::new(),
         }
     }
 }
@@ -109,7 +118,17 @@ impl PolicyLoad {
                 .unwrap_or_else(|| Arc::new(PrivacyPolicy::default())),
             error: Some(error),
             source_paths,
+            project_policies: previous.map(|load| load.project_policies.clone()).unwrap_or_default(),
+            project_errors: previous.map(|load| load.project_errors.clone()).unwrap_or_default(),
+            project_paths: previous.map(|load| load.project_paths.clone()).unwrap_or_default(),
         }
+    }
+
+    /// Project files that failed with no valid contribution to retain.
+    pub fn unavailable_projects(&self) -> impl Iterator<Item = (&PathBuf, &String)> {
+        self.project_errors
+            .iter()
+            .filter(|(path, _)| !self.project_policies.contains_key(*path))
     }
 }
 
@@ -291,33 +310,33 @@ pub async fn load_policy(
         }
     };
 
+    let mut project_policies = BTreeMap::new();
+    let mut project_errors = BTreeMap::new();
     for project_path in project_paths {
-        let content = match tokio::fs::read_to_string(project_path).await {
-            Ok(content) => {
-                source_paths.push(project_path.clone());
-                content
-            }
+        let candidate = match tokio::fs::read_to_string(project_path).await {
+            Ok(content) => parse_policy_yaml(&content).map_err(|error| format!("failed to parse: {error}")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(format!("failed to read: {error}")),
+        };
+        source_paths.push(project_path.clone());
+        let candidate = candidate.and_then(|project| {
+            let merged = merge_project(&policy, &project);
+            merged.compile().map_err(|error| format!("failed to compile: {error}"))?;
+            Ok((Arc::new(project), merged))
+        });
+        let (project, merged) = match candidate {
+            Ok(candidate) => candidate,
             Err(error) => {
-                source_paths.push(project_path.clone());
-                return PolicyLoad::failed(
-                    previous,
-                    format!("failed to read {}: {error}", project_path.display()),
-                    source_paths,
-                );
+                let message = format!("{}: {error}", project_path.display());
+                project_errors.insert(project_path.clone(), message);
+                let Some(known) = previous.and_then(|load| load.project_policies.get(project_path)) else {
+                    continue;
+                };
+                (known.clone(), merge_project(&policy, known))
             }
         };
-        let project = match parse_policy_yaml(&content) {
-            Ok(project) => project,
-            Err(error) => {
-                return PolicyLoad::failed(
-                    previous,
-                    format!("failed to parse {}: {error}", project_path.display()),
-                    source_paths,
-                );
-            }
-        };
-        policy = merge_project(&policy, &project);
+        project_policies.insert(project_path.clone(), project);
+        policy = merged;
     }
 
     if let Err(error) = policy.compile() {
@@ -332,6 +351,9 @@ pub async fn load_policy(
         policy: Arc::new(policy),
         error: None,
         source_paths,
+        project_policies,
+        project_errors,
+        project_paths: project_paths.to_vec(),
     }
 }
 
@@ -592,5 +614,34 @@ mod tests {
         assert!(Arc::ptr_eq(&failed.policy, &loaded.policy));
         assert!(failed.error.is_some());
         assert_eq!(failed.source_paths, vec![global]);
+    }
+
+    #[tokio::test]
+    async fn broken_project_is_reported_without_failing_the_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let global = temp.path().join("privacy.yaml");
+        let good = temp.path().join("good.yaml");
+        let bad = temp.path().join("bad.yaml");
+        tokio::fs::write(&global, "blocked: [global.txt]\n").await.unwrap();
+        tokio::fs::write(&good, "blocked: [good.txt]\n").await.unwrap();
+        tokio::fs::write(&bad, "blocked: [bad.txt]\n").await.unwrap();
+        let projects = [good.clone(), bad.clone()];
+        let loaded = load_policy(&global, &projects, None).await;
+        assert!(loaded.error.is_none() && loaded.project_errors.is_empty());
+
+        tokio::fs::write(&bad, "privacy_rules: [").await.unwrap();
+        let retained = load_policy(&global, &projects, Some(&loaded)).await;
+        assert!(retained.error.is_none());
+        assert!(retained.project_errors.contains_key(&bad));
+        assert_eq!(retained.unavailable_projects().count(), 0);
+        assert!(retained.policy.blocked.contains(&"bad.txt".to_string()));
+
+        let cold = load_policy(&global, &projects, None).await;
+        assert!(cold.error.is_none());
+        let unavailable =
+            cold.unavailable_projects().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        assert_eq!(unavailable, vec![bad]);
+        assert!(cold.policy.blocked.contains(&"good.txt".to_string()));
+        assert!(!cold.policy.blocked.contains(&"bad.txt".to_string()));
     }
 }

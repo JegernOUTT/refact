@@ -546,10 +546,19 @@ async fn fixture_with_secrets_file(
     secrets_file: Option<&str>,
 ) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
     let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    fixture_in(dir, cache, secrets_file).await
+}
+
+async fn fixture_in(
+    dir: tempfile::TempDir,
+    cache: std::path::PathBuf,
+    secrets_file: Option<&str>,
+) -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
     let root = dir.path().join("project");
     std::fs::create_dir_all(root.join(".refact")).unwrap();
     let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-        dir.path().join("cache"),
+        cache,
         dir.path().join("config"),
     )
     .await;
@@ -650,6 +659,42 @@ async fn runs_code_and_returns_result_text_and_extra() {
     assert!(m.content.content_text_only().contains("hello"));
     assert_eq!(m.extra["python"]["status"], "completed");
 }
+#[tokio::test]
+async fn committed_privacy_python_run_does_not_wait_for_policy_io() {
+    let (_dir, app, ccx) = fixture().await;
+    *app.gcx.privacy_settings.write().unwrap() =
+        Arc::new(crate::privacy::PrivacySettings::default());
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    let before = crate::python_tool::workspace::arm_pause(&root, "before_run_privacy");
+    let after = crate::python_tool::workspace::arm_pause(&root, "after_run_privacy");
+    let held = app.gcx.privacy_policy_io.lock().await;
+    let run = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run(ccx, "1 + 2", false)));
+    before.reached().await;
+    before.release();
+    tokio::time::timeout(std::time::Duration::from_millis(100), after.reached())
+        .await
+        .expect("Python run privacy setup must not wait for privacy policy I/O");
+    after.release();
+    drop(held);
+    let message = run.await.unwrap();
+    assert_eq!(message.tool_failed, Some(false));
+    assert!(message.content.content_text_only().contains("Result:\n3"));
+}
+
+#[tokio::test]
+async fn python_filename_rules_use_the_published_workspace_roots() {
+    let (_dir, app, _) = fixture().await;
+    let root = app.gcx.documents_state.workspace_folders.lock().unwrap()[0].clone();
+    let policy = refact_privacy::parse_policy_yaml("blocked: [config/secret.txt]\n").unwrap();
+    crate::privacy::save_privacy_policy(app.gcx.clone(), policy).await.unwrap();
+    app.gcx.documents_state.workspace_folders.lock().unwrap().clear();
+    let privacy = crate::privacy::filename_filter::committed(&app.gcx).unwrap();
+    let snapshot = python_filename_filter(&privacy, "test/model", None, None).unwrap();
+    let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap();
+    assert!(!filter.allows(&root.join("config/secret.txt")));
+    assert!(filter.allows(&root.join("config/ordinary.txt")));
+}
+
 #[tokio::test]
 async fn exception_marks_tool_failed_with_traceback() {
     let (_dir, _app, ccx) = fixture().await;
@@ -4629,22 +4674,101 @@ async fn grep_discards_results_when_the_admission_snapshot_changes() {
     })
     .await
     .unwrap();
+    // The newly denied match is dropped under the current rules instead of failing the call.
     let python = &message.extra["python"];
-    assert_eq!(message.tool_failed, Some(true), "{python}");
-    assert_eq!(python["status"], "failed", "{python}");
-    assert_eq!(python["error"]["type"], "RuntimeError", "{python}");
-    assert_eq!(
-        python["error"]["message"], "grep(): results unavailable",
-        "{python}"
-    );
-    assert_eq!(python["stdout_bytes"], 0, "{python}");
-    assert_eq!(saved_result(python), Value::Null, "{python}");
+    assert_eq!(message.tool_failed, Some(false), "{python}");
+    assert_eq!(python["status"], "completed", "{python}");
+    let text = message.content.content_text_only();
+    assert!(!text.contains("apple sample"), "{text}");
+    assert!(text.contains("matches"), "{text}");
     assert_eq!(python["files_read"], json!([]), "{python}");
     assert!(
         !message.extra.contains_key("privacy"),
         "{:?}",
         message.extra
     );
+}
+
+#[tokio::test]
+async fn grep_refilters_matches_under_the_current_rules_after_a_policy_change() {
+    let (dir, app, ccx) = fixture().await;
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+        .await
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("project/src")).unwrap();
+    std::fs::write(dir.path().join("project/src/kept.txt"), "apple kept\n").unwrap();
+    std::fs::write(dir.path().join("project/src/denied.txt"), "apple denied\n").unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec!["unrelated.txt".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pause = crate::python_tool::workspace::arm_pause(&root, "grep_scanned");
+    let (message, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(
+            run(ccx, "print(grep('apple', 'src', data=True))", false),
+            async {
+                pause.reached().await;
+                crate::privacy::save_privacy_policy(
+                    app.gcx.clone(),
+                    refact_privacy::PrivacyPolicy {
+                        blocked: vec!["denied.txt".into()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                pause.release();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let python = &message.extra["python"];
+    assert_eq!(message.tool_failed, Some(false), "{python}");
+    let text = message.content.content_text_only();
+    // The denied file sorts first. Never disclose whether it displaced a later preview;
+    // the aggregate and audit still cover the allowed file.
+    assert!(text.contains("'matches': []") && text.contains("'total': 1"), "{text}");
+    assert!(text.contains("withheld") && !text.contains("apple denied"), "{text}");
+    let read = python["files_read"].to_string();
+    assert!(read.contains("kept.txt") && !read.contains("denied.txt"), "{python}");
+}
+
+#[tokio::test]
+async fn grep_survives_workspace_changes_when_filename_rules_are_disabled() {
+    let (dir, app, ccx) = fixture().await;
+    let root = crate::files_correction::get_active_project_path(app.gcx.clone()).await.unwrap();
+    crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+        enabled: Some(false),
+        ..Default::default()
+    }).await.unwrap();
+    std::fs::write(dir.path().join("project/fixture.txt"), "apple sample\n").unwrap();
+    let pause = crate::python_tool::workspace::arm_pause(&root, "grep_scanned");
+    let (message, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            run(ccx, "print(grep('apple', 'fixture.txt', data=True))", false),
+            async {
+                pause.reached().await;
+                let another_root = dir.path().join("another-root");
+                std::fs::create_dir(&another_root).unwrap();
+                assert!(crate::privacy::change_workspace_roots(&app.gcx, |roots| {
+                    roots.push(another_root.clone());
+                    true
+                }).await.unwrap());
+                assert!(!crate::privacy::filename_filter::is_enabled(&app.gcx));
+                pause.release();
+            },
+        )
+    }).await.unwrap();
+    let python = &message.extra["python"];
+    assert_eq!(message.tool_failed, Some(false), "{python}");
+    assert_eq!(python["status"], "completed", "{python}");
+    assert!(message.content.content_text_only().contains("apple sample"), "{python}");
 }
 
 #[tokio::test]
@@ -4740,8 +4864,8 @@ async fn the_grep_listing_walks_only_the_requested_folder_and_globs_before_the_p
         .await
         .unwrap();
     let abort = std::sync::atomic::AtomicBool::new(false);
-    let policy = super::python_filename_policy(&app.gcx).unwrap();
-    let snapshot = super::python_filename_filter(&app.gcx, &policy, "model", None).unwrap();
+    let privacy = crate::privacy::filename_filter::committed(&app.gcx).unwrap();
+    let snapshot = super::python_filename_filter(&privacy, "model", None, None).unwrap();
     let filter = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap();
     let request = |glob: Option<&str>| json!([{"path": src, "max_entries": 4, "glob": glob}]);
     let all = super::grep_files(app.gcx.clone(), &request(None), &abort, Some(&filter))
@@ -4807,4 +4931,442 @@ async fn the_grep_listing_returns_at_most_twenty_thousand_files_whatever_is_aske
     .unwrap();
     assert_eq!(list["files"].as_array().unwrap().len(), 20_000);
     assert_eq!(list["truncated"], true);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_worktree_guard_accepts_both_spellings_of_a_symlinked_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let physical = dunce::canonicalize(dir.path()).unwrap().join("physical-cache");
+    let lexical = dir.path().join("linked-cache");
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, &lexical).unwrap();
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty",
+            "-m", "initial"],
+    ] {
+        assert!(std::process::Command::new("git").args(args).current_dir(&source).status()
+            .unwrap().success());
+    }
+    let (_dir, app, ccx) = fixture_in(dir, lexical.clone(), None).await;
+    crate::privacy::initialize_privacy(app.gcx.clone()).await.unwrap();
+    let source = dunce::canonicalize(&source).unwrap();
+    crate::privacy::save_privacy_policy(
+        app.gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec![source.join("secret.txt").to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let service =
+        refact_worktrees::service::WorktreeService::new_async(lexical.clone(), source.clone())
+            .await
+            .unwrap();
+    let checkout = service
+        .create_worktree(refact_worktrees::types::CreateWorktreeRequest {
+            kind: Some("chat".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .worktree
+        .meta
+        .root;
+    std::fs::write(checkout.join("ordinary.txt"), "ordinary checkout text").unwrap();
+    std::fs::write(checkout.join("secret.txt"), "secret checkout text").unwrap();
+    let through_link = lexical.join(checkout.strip_prefix(&physical).unwrap());
+    let unmapped = checkout.parent().unwrap().join("unmapped-checkout");
+    std::fs::create_dir(&unmapped).unwrap();
+    std::fs::write(unmapped.join("ordinary.txt"), "unmapped checkout text").unwrap();
+    let read = |path: std::path::PathBuf| {
+        let ccx = ccx.clone();
+        async move {
+            let code = format!("print(read({:?}))", path.to_string_lossy());
+            run(ccx, &code, false).await.content.content_text_only()
+        }
+    };
+    let ordinary = read(through_link.join("ordinary.txt")).await;
+    assert!(ordinary.contains("ordinary checkout text"), "{ordinary}");
+    let secret = read(through_link.join("secret.txt")).await;
+    assert!(!secret.contains("secret checkout text"), "{secret}");
+    let unverified = read(unmapped.join("ordinary.txt")).await;
+    assert!(!unverified.contains("unmapped checkout text"), "{unverified}");
+}
+
+#[tokio::test]
+async fn grep_counts_do_not_reveal_whether_a_revoked_file_matched() {
+    let mut counts = Vec::new();
+    for revoked in ["apple revoked\n", "pear revoked\n"] {
+        let (dir, app, ccx) = fixture().await;
+        let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("project/src")).unwrap();
+        std::fs::write(dir.path().join("project/src/kept.txt"), "apple kept\n").unwrap();
+        std::fs::write(dir.path().join("project/src/revoked.txt"), revoked).unwrap();
+        let blocked = |name: &str| refact_privacy::PrivacyPolicy {
+            blocked: vec![name.into()],
+            ..Default::default()
+        };
+        crate::privacy::save_privacy_policy(app.gcx.clone(), blocked("unrelated.txt"))
+            .await
+            .unwrap();
+        let pause = crate::python_tool::workspace::arm_pause(&root, "grep_scanned");
+        let code = "r = grep('apple', 'src', data=True)\n\
+            print('counts', r['files_searched'], r['files_skipped'], r['total'], len(r['matches']))";
+        let (message, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(run(ccx, code, false), async {
+                pause.reached().await;
+                crate::privacy::save_privacy_policy(app.gcx.clone(), blocked("revoked.txt"))
+                    .await
+                    .unwrap();
+                pause.release();
+            })
+        })
+        .await
+        .unwrap();
+        let text = message.content.content_text_only();
+        assert!(!text.contains("apple revoked"), "{text}");
+        let line = text.lines().find(|line| line.contains("counts")).map(str::to_owned);
+        counts.push(line.unwrap_or_else(|| panic!("no counts in {text}")));
+    }
+    assert_eq!(counts[0], counts[1], "the counts reveal whether the revoked file matched");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn python_worktree_guard_resolves_a_symlinked_worktrees_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let physical = dunce::canonicalize(dir.path()).unwrap().join("physical-worktrees");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, cache.join("worktrees")).unwrap();
+    let unmapped = physical.join("0123456789abcdef/unmapped-checkout");
+    std::fs::create_dir_all(&unmapped).unwrap();
+    std::fs::write(unmapped.join("ordinary.txt"), "unmapped worktrees text").unwrap();
+    let (_dir, _app, ccx) = fixture_in(dir, cache, None).await;
+    let code = format!("print(read({:?}))", unmapped.join("ordinary.txt").to_string_lossy());
+    let text = run(ccx, &code, false).await.content.content_text_only();
+    assert!(!text.contains("unmapped worktrees text"), "{text}");
+}
+
+/// A checkout admitted before its mapping, the mapping published by a registry read, then the
+/// source rules committed by a refresh: Python and the provider audit agree at every step.
+#[tokio::test]
+async fn a_published_mapping_alone_never_authorizes_a_checkout_read() {
+    for nested in [false, true] {
+        let (dir, app, ccx) = fixture().await;
+        let gcx = app.gcx.clone();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join(".refact")).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit",
+                "--allow-empty", "-m", "initial"],
+        ] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&source).status()
+                .unwrap().success());
+        }
+        std::fs::write(source.join(".refact/privacy.yaml"), "blocked: [secret.txt]\n").unwrap();
+        let service =
+            refact_worktrees::service::WorktreeService::new_async(gcx.cache_dir.clone(), source)
+                .await
+                .unwrap();
+        let checkout = service
+            .create_worktree(refact_worktrees::types::CreateWorktreeRequest {
+                kind: Some("chat".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .worktree
+            .meta
+            .root;
+        std::fs::write(checkout.join("ordinary.txt"), "ordinary checkout text").unwrap();
+        std::fs::write(checkout.join("secret.txt"), "secret checkout text").unwrap();
+        let index = checkout.parent().unwrap().join("index.json");
+        let hidden = index.with_extension("hidden");
+        std::fs::rename(&index, &hidden).unwrap();
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
+            refact_privacy::PrivacyPolicy {
+                blocked: vec!["unrelated.txt".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::privacy::initialize_privacy(gcx.clone()).await.unwrap();
+        let admitted =
+            if nested { checkout.parent().unwrap().to_path_buf() } else { checkout.clone() };
+        assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+            roots.push(admitted.clone());
+            true
+        })
+        .await
+        .unwrap());
+        std::fs::rename(&hidden, &index).unwrap();
+        service.load_registry().await.unwrap();
+        let destination = crate::privacy::records::provider_destination("model");
+        let audit = |name: &str| {
+            let path = checkout.join(name);
+            crate::privacy::filename_filter::check_paths(&gcx, &destination, [path.as_path()])
+        };
+        let read = |name: &str| {
+            let (ccx, path) = (ccx.clone(), checkout.join(name));
+            async move {
+                let code = format!("print(read({:?}))", path.to_string_lossy());
+                run(ccx, &code, false).await.content.content_text_only()
+            }
+        };
+        // Mapped, but the source rules are not committed yet.
+        for name in ["ordinary.txt", "secret.txt"] {
+            assert!(audit(name).is_err(), "nested={nested}: {name} allowed before its rules");
+            let text = read(name).await;
+            assert!(!text.contains("checkout text"), "nested={nested}: {text}");
+        }
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
+        audit("ordinary.txt").unwrap();
+        assert!(matches!(audit("secret.txt"),
+            Err(crate::privacy::filename_filter::PathCheckError::Denied(_))));
+        assert!(read("ordinary.txt").await.contains("ordinary checkout text"), "nested={nested}");
+        assert!(!read("secret.txt").await.contains("secret checkout text"), "nested={nested}");
+    }
+}
+
+/// The kernel filter for `model` built the way a Python run builds it.
+fn kernel_filter(
+    gcx: &crate::global_context::GlobalContext,
+) -> refact_python_kernel::hostfs::FilenameFilter {
+    let privacy = crate::privacy::filename_filter::committed(gcx).unwrap();
+    let managed = [gcx.cache_dir.join("worktrees")];
+    let snapshot = python_filename_filter(&privacy, "model", None, Some(&managed[..])).unwrap();
+    refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap()
+}
+
+#[tokio::test]
+async fn python_evaluates_each_refusal_with_its_own_exceptions() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    crate::privacy::save_privacy_policy(
+        gcx.clone(),
+        refact_privacy::PrivacyPolicy {
+            blocked: vec!["unrelated.txt".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let source = gcx.cache_dir.join("source");
+    let parent = gcx.cache_dir.join("worktrees/0123456789abcdef");
+    let checkout = parent.join("checkout-id");
+    let sub = checkout.join("sub");
+    std::fs::create_dir_all(sub.join("deeper")).unwrap();
+    std::fs::create_dir_all(source.join("sub")).unwrap();
+    let mapping = crate::files_correction::RegisteredWorktreePathMapping {
+        root: checkout.clone(),
+        source_root: source.clone(),
+    };
+    // The checkout's source rules are committed; its subroot's own project rules are not.
+    crate::privacy::publish_test_scope(
+        &gcx,
+        vec![parent.clone(), sub.clone()],
+        vec![mapping],
+        vec![source.join(".refact/privacy.yaml")],
+    );
+    let destination = crate::privacy::records::provider_destination("model");
+    let audit = |path: &std::path::Path| {
+        crate::privacy::filename_filter::check_paths(&gcx, &destination, [path])
+    };
+    let python = kernel_filter(&gcx);
+    let lifted = checkout.join("notes.txt");
+    let refused = sub.join("deeper/notes.txt");
+    std::fs::write(&lifted, "ordinary fixture").unwrap();
+    std::fs::write(&refused, "ordinary fixture").unwrap();
+    audit(&lifted).expect("the parent's exception lifts it for the provider");
+    assert!(python.allows(&lifted), "the parent's exception lifts it for Python");
+    assert!(audit(&refused).is_err(), "the subroot's own refusal holds for the provider");
+    assert!(!python.allows(&refused), "another refusal's exception must not lift it in Python");
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn python_checks_the_resolved_source_alias_of_a_checkout_path() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let broken = gcx.cache_dir.join("broken-project");
+    std::fs::create_dir_all(broken.join(".refact")).unwrap();
+    std::fs::create_dir_all(broken.join("data")).unwrap();
+    std::fs::write(broken.join("data/notes.txt"), "in a refused project").unwrap();
+    std::fs::write(broken.join(".refact/privacy.yaml"), "privacy_rules: [").unwrap();
+    assert!(crate::privacy::change_workspace_roots(&gcx, |roots| {
+        roots.push(broken.clone());
+        true
+    })
+    .await
+    .unwrap());
+    let source = gcx.cache_dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    directory_alias(&broken.join("data"), &source.join("link"));
+    let checkout = gcx.cache_dir.join("worktrees/0123456789abcdef/checkout-id");
+    std::fs::create_dir_all(&checkout).unwrap();
+    crate::privacy::publish_test_scope(
+        &gcx,
+        vec![broken.clone()],
+        vec![crate::files_correction::RegisteredWorktreePathMapping {
+            root: checkout.clone(),
+            source_root: source.clone(),
+        }],
+        vec![broken.join(".refact/privacy.yaml"), source.join(".refact/privacy.yaml")],
+    );
+    std::fs::create_dir_all(checkout.join("link")).unwrap();
+    std::fs::write(checkout.join("link/notes.txt"), "ordinary").unwrap();
+    let path = checkout.join("link/notes.txt");
+    let destination = crate::privacy::records::provider_destination("model");
+    let audit = |p: &std::path::Path| crate::privacy::filename_filter::check_paths(&gcx, &destination, [p]);
+    assert!(matches!(audit(&path), Err(crate::privacy::filename_filter::PathCheckError::Refused(_))));
+    let python = kernel_filter(&gcx);
+    assert!(!python.allows(&path), "its resolved source alias is in a refused project");
+    #[cfg(windows)]
+    {
+        // std::fs returns a verbatim drive (or UNC) path; registry mappings use the
+        // engine's canonical spelling. The raw input must reach the same refusal.
+        let verbatim = std::fs::canonicalize(&path).unwrap();
+        assert!(matches!(audit(&verbatim), Err(crate::privacy::filename_filter::PathCheckError::Refused(_))));
+        assert!(!python.allows(&verbatim));
+    }
+    let normal = checkout.join("ordinary.txt");
+    std::fs::write(&normal, "ordinary").unwrap();
+    audit(&normal).unwrap();
+    assert!(python.allows(&normal));
+}
+
+// Temporary directory aliases only. Both directory junctions (Windows) and directory
+// symlinks (Unix) change canonical provenance without requiring symlinks on Windows CI.
+#[cfg(any(unix, windows))]
+fn directory_alias(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn canonical_input_alias_cannot_lend_another_targets_exception() {
+    use crate::files_correction::RegisteredWorktreePathMapping as Mapping;
+    use crate::privacy::filename_filter::{check_paths, PathCheckError};
+
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
+        blocked: vec!["unrelated.txt".into()],
+        ..Default::default()
+    }).await.unwrap();
+    let cache = crate::files_correction::canonicalize_normalized_path(gcx.cache_dir.clone());
+    let checkout = cache.join("worktrees/1111111111111111/checkout");
+    let source = cache.join("source-one");
+    let parent = cache.join("worktrees/2222222222222222");
+    let verified = parent.join("verified");
+    let unverified = parent.join("unverified");
+    let other_source = cache.join("source-two");
+    for dir in [&checkout, &source, &verified, &unverified, &other_source] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&verified, &unverified] {
+        std::fs::write(dir.join("notes.txt"), "test").unwrap();
+    }
+    directory_alias(&unverified, &checkout.join("linked"));
+    directory_alias(&verified, &source.join("linked"));
+    directory_alias(&verified, &parent.join("valid-link"));
+    crate::privacy::publish_test_scope(
+        &gcx,
+        vec![parent.clone()],
+        vec![
+            Mapping { root: checkout.clone(), source_root: source.clone() },
+            Mapping { root: verified.clone(), source_root: other_source.clone() },
+        ],
+        vec![source.join(".refact/privacy.yaml"), other_source.join(".refact/privacy.yaml")],
+    );
+    let destination = crate::privacy::records::provider_destination("model");
+    let python = kernel_filter(&gcx);
+    let valid = parent.join("valid-link/notes.txt");
+    check_paths(&gcx, &destination, [valid.as_path()]).expect("verified target");
+    assert!(python.allows(&valid), "the actual verified target keeps its exception");
+    let different_target = checkout.join("linked/notes.txt");
+    assert!(matches!(check_paths(&gcx, &destination, [different_target.as_path()]),
+        Err(PathCheckError::Refused(_))));
+    assert!(!python.allows(&different_target), "an unrelated source alias cannot lift a refusal");
+    // Check the refusal itself, not just the separate managed-worktree read guard.
+    let privacy = crate::privacy::filename_filter::committed(&gcx).unwrap();
+    let snapshot = python_filename_filter(&privacy, "model", None, None).unwrap();
+    let without_guard = refact_python_kernel::hostfs::FilenameFilter::new(&snapshot).unwrap();
+    assert!(without_guard.allows(&valid));
+    assert!(!without_guard.allows(&different_target));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn scoped_read_target_ownership_agrees_across_consumers() {
+    use crate::files_correction::RegisteredWorktreePathMapping;
+    use crate::files_in_workspace as files;
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
+        blocked: vec!["configured.txt".into()], ..Default::default()
+    }).await.unwrap();
+    let cache = crate::files_correction::canonicalize_normalized_path(gcx.cache_dir.clone());
+    let parent = cache.join("worktrees/1111111111111111");
+    let verified = parent.join("verified");
+    let refused = parent.join("unregistered");
+    let source = cache.join("source");
+    for dir in [&verified, &refused, &source, &verified.join("projection")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "ordinary fixture").unwrap();
+    }
+    std::fs::write(verified.join("configured.txt"), "configured fixture").unwrap();
+    let builtin = verified.join("project_browser_profiles/test/refact-shell/notes.txt");
+    std::fs::create_dir_all(builtin.parent().unwrap()).unwrap();
+    std::fs::write(&builtin, "builtin fixture").unwrap();
+    directory_alias(&verified, &parent.join("verified-link"));
+    directory_alias(&refused, &verified.join("other"));
+    std::fs::create_dir_all(source.join("other")).unwrap();
+    std::fs::write(source.join("other/notes.txt"), "ordinary source fixture").unwrap();
+    directory_alias(&refused, &source.join("projection"));
+    crate::privacy::publish_test_scope(&gcx, vec![parent.clone()], vec![RegisteredWorktreePathMapping {
+        root: verified.clone(), source_root: source.clone(),
+    }], vec![source.join(".refact/privacy.yaml")]);
+    let editor = files::prepare_file_read_context(gcx.clone()).await;
+    let model = files::prepare_model_file_read_context(gcx.clone(), "model".into()).await;
+    let privacy = crate::privacy::filename_filter::committed(&gcx).unwrap();
+    let spec = python_filename_filter(&privacy, "model", None, None).unwrap();
+    let kernel = refact_python_kernel::hostfs::FilenameFilter::new(&spec).unwrap();
+    let destination = crate::privacy::records::provider_destination("model");
+    let mut differences = Vec::new();
+    for (path, allow) in [
+        (verified.join("notes.txt"), true), (parent.join("verified-link/notes.txt"), true),
+        (source.join("notes.txt"), true), (source.join("other/notes.txt"), false),
+        (std::fs::canonicalize(verified.join("notes.txt")).unwrap(), true),
+        (verified.join("configured.txt"), false), (builtin, false), (refused.join("notes.txt"), false),
+        (verified.join("other/notes.txt"), false), (verified.join("projection/notes.txt"), false),
+        (verified.join("absent.txt"), false),
+    ] {
+        let prep = files::check_file_privacy_for_read_preparation_with_context(&model, &path);
+        let read = files::get_file_text_from_memory_or_disk_for_model_context_with_context(gcx.clone(), &path, &model, None).await;
+        let plain = files::get_file_text_from_memory_or_disk_with_context(gcx.clone(), &path, &editor, None).await;
+        for (consumer, ok) in [("prepare", prep.is_ok()), ("model read", read.is_ok()),
+            ("editor read", plain.is_ok()), ("provider", crate::privacy::filename_filter::check_paths(&gcx, &destination, [path.as_path()]).is_ok()),
+            ("kernel", kernel.allows(&path))] {
+            if ok != allow { differences.push((path.clone(), consumer, ok, allow)); }
+        }
+    }
+    assert!(differences.is_empty(), "(file, consumer, allowed, expected): {differences:#?}");
 }

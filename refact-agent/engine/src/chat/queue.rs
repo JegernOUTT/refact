@@ -2152,6 +2152,13 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
     })
 }
 
+#[cfg(test)]
+pub(super) async fn take_test_command(
+    session: &Arc<AMutex<ChatSession>>,
+) -> Option<CommandRequest> {
+    select_next_command(session).await?.command
+}
+
 /// Test barrier in the gap after the processor took a command and before its handler runs.
 #[cfg(test)]
 pub(crate) static COMMAND_TAKEN_GATE: std::sync::Mutex<

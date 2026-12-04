@@ -2191,15 +2191,15 @@ mod tests {
         );
         assert!(visible.contains("Claimable"));
         assert!(visible.contains("T-1"));
-        let original_policy = gcx.privacy_policy_load.read().unwrap().policy.clone();
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
+        let original_policy = crate::privacy::filename_filter::policy(&gcx).unwrap();
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
             zones: vec![refact_privacy::Zone {
                 name: "guarded".into(),
                 patterns: vec![board_path.to_string_lossy().into_owned()],
                 send_to: vec![],
             }],
             ..Default::default()
-        });
+        }).await.unwrap();
         let hidden = tool_text(
             ToolTaskBoardDiscover::new()
                 .tool_execute(observer.clone(), &"hidden".into(), &HashMap::new())
@@ -2227,7 +2227,7 @@ mod tests {
                 .reason,
             "private free-text reason"
         );
-        gcx.privacy_policy_load.write().unwrap().policy = original_policy;
+        crate::privacy::save_privacy_policy(gcx.clone(), original_policy.as_ref().clone()).await.unwrap();
         observer.lock().await.current_model = "unknown/model".into();
         assert!(ToolTaskBoardDiscover::new()
             .tool_execute(observer.clone(), &"unknown".into(), &HashMap::new())
@@ -2248,13 +2248,17 @@ mod tests {
             .await
             .is_err());
         session.lock().await.work_project_root = Some(workspace_root.clone());
-        gcx.privacy_policy_load.write().unwrap().error = Some("unavailable".into());
+        let policy_path = gcx.config_dir.join("privacy.yaml");
+        let original_bytes = std::fs::read(&policy_path).unwrap();
+        std::fs::write(&policy_path, "privacy_rules: [").unwrap();
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         assert!(ToolTaskBoardDiscover::new()
             .tool_execute(observer.clone(), &"policy".into(), &HashMap::new())
             .await
             .unwrap_err()
             .contains("policy_unavailable"));
-        gcx.privacy_policy_load.write().unwrap().error = None;
+        std::fs::write(&policy_path, original_bytes).unwrap();
+        crate::privacy::reload_privacy(gcx.clone()).await.unwrap();
         let claim_args = HashMap::from([("card_id".to_string(), json!("T-1"))]);
         let denied = ToolTaskBoardClaimCard::new()
             .tool_execute(observer, &"nonowner".into(), &claim_args)

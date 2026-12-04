@@ -60,7 +60,9 @@ impl LaunchScope {
         let parent = self.caller.model.as_ref().ok_or("launch destination unavailable")?;
         for model in [parent, &self.child_model] {
             clear_model_paths(gcx, model, [path]).map_err(|error| match error {
-                PathCheckError::Denied(message) => format!("Launch source is not permitted: {message}"),
+                PathCheckError::Denied(message) | PathCheckError::Refused(message) => {
+                    format!("Launch source is not permitted: {message}")
+                }
                 PathCheckError::Unavailable(message) => message,
             })?;
         }
@@ -1881,10 +1883,10 @@ mod tests {
         // The path is inside the authorized project scope, so the privacy policy
         // — not the scope gate — must be what rejects it.
         authorize_workspace(&gcx, temp.path());
-        gcx.privacy_policy_load.write().unwrap().policy = Arc::new(refact_privacy::PrivacyPolicy {
+        crate::privacy::save_privacy_policy(gcx.clone(), refact_privacy::PrivacyPolicy {
             blocked: vec!["*.env".into()],
             ..Default::default()
-        });
+        }).await.unwrap();
         let spec = LaunchSpec {
             context_entries: vec![LaunchContextEntry::FileRange {
                 path: blocked.to_string_lossy().to_string(),

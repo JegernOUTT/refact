@@ -3368,11 +3368,10 @@ mod tests {
             if change_scope {
                 parent.lock().await.work_project_root = Some(foreign.path().into());
             } else {
-                app.gcx.privacy_policy_load.write().unwrap().policy =
-                    Arc::new(refact_privacy::PrivacyPolicy {
-                        blocked: vec!["context.txt".into()],
-                        ..Default::default()
-                    });
+                crate::privacy::save_privacy_policy(app.gcx.clone(), refact_privacy::PrivacyPolicy {
+                    blocked: vec!["context.txt".into()],
+                    ..Default::default()
+                }).await.unwrap();
             }
             drop(blocker);
             let stopped = app
