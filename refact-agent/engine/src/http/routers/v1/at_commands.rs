@@ -541,7 +541,7 @@ pub async fn handle_v1_at_command_execute(
     let ccx_arc = Arc::new(AMutex::new(ccx));
 
     let mut has_rag_results = HasRagResults::new();
-    let (messages, any_context_produced) = run_at_commands_locally(
+    let (messages, any_context_produced, _) = run_at_commands_locally(
         ccx_arc.clone(),
         tokenizer.clone(),
         post.maxgen,

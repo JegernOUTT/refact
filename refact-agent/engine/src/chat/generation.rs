@@ -1826,6 +1826,13 @@ async fn run_fork_subchat(
         .unwrap_or_else(|| "Fork skill completed but produced no response.".to_string()))
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ContextOverflowSource {
+    pub(super) version: u64,
+    pub(super) settings: refact_chat_api::versioned_settings::SettingsRevision,
+    output_boost: Option<usize>,
+}
+
 struct GenerationAttemptContext {
     thread: ThreadParams,
     chat_id: String,
@@ -2271,6 +2278,72 @@ pub(crate) fn park_pending_verifier_at_generation_boundary(session: &mut ChatSes
     }
     session.set_runtime_state(SessionState::Idle, None);
     true
+}
+
+async fn recover_pre_send_overflow(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    context: &GenerationAttemptContext,
+    source: ContextOverflowSource,
+    goal_wake: Option<&GoalWakePin>,
+) -> Option<GenerationLoopControl> {
+    use super::context_rebuild::{compact_after_pre_send_overflow, CompactionOutcome};
+
+    let Ok(_operation) = super::session_runtime::begin_board_operation(app, session_arc).await else {
+        return Some(GenerationLoopControl::Stop);
+    };
+    if crate::agents::seal::is_sealed(app, &context.chat_id).await {
+        return Some(GenerationLoopControl::Stop);
+    }
+    let custody = match goal_wake {
+        Some(pin) => pin.check_custody(app, session_arc).await.ok(),
+        None => None,
+    };
+    if let Err(error) = instant_settings::verify_provider_request().await {
+        if error.message == SETTINGS_DISPATCH_REFUSED {
+            instant_settings::stop_after_settings_refusal(&mut *session_arc.lock().await);
+        }
+        return Some(GenerationLoopControl::Stop);
+    }
+    {
+        let mut session = session_arc.lock().await;
+        if session.closed || session.abort_flag.load(Ordering::Acquire) {
+            return Some(GenerationLoopControl::Stop);
+        }
+        if goal_wake.is_some_and(|pin| {
+            !custody.as_ref().is_some_and(|custody| pin.can_claim(&session, custody))
+        }) || context.goal_execution.as_ref().is_some_and(|pin| !pin.matches(&session))
+        {
+            if session.draft_message.as_ref().zip(context.message_id.as_ref())
+                .is_some_and(|(draft, id)| draft.message_id == *id)
+            {
+                session.clear_stream_for_retry();
+                cancel_goal_wake_progress(&mut session);
+            }
+            return Some(GenerationLoopControl::Stop);
+        }
+        if session.runtime.paused || !session.runtime.pause_reasons.is_empty()
+            || session.planner_paused()
+            || !session.command_queue.is_empty()
+            || !session.effective_thread().auto_compact_enabled_effective()
+            || session.trajectory_version != source.version
+            || session.settings_revision() != source.settings
+            || !session.draft_message.as_ref().zip(context.message_id.as_ref())
+                .is_some_and(|(draft, id)| draft.message_id == *id)
+        {
+            return None;
+        }
+        if session.pending_max_new_tokens_boost.is_none() {
+            session.pending_max_new_tokens_boost = source.output_boost;
+        }
+        session.clear_stream_for_retry();
+    }
+    drop(custody);
+    match compact_after_pre_send_overflow(app.gcx.clone(), session_arc, source).await {
+        CompactionOutcome::Applied => Some(GenerationLoopControl::Continue),
+        CompactionOutcome::LlmUnavailable => Some(GenerationLoopControl::Stop),
+        CompactionOutcome::NothingToCompact => None,
+    }
 }
 
 async fn handle_generation_error(
@@ -2865,6 +2938,7 @@ fn start_generation_inner(
             maybe_save_trajectory_background(app.clone(), session_arc.clone());
             return;
         };
+        let mut overflow_rebuild_attempted = false;
         loop {
             let Some(Ok(operation)) = super::recovery::within_budget(
                 &session_arc,
@@ -2961,7 +3035,7 @@ fn start_generation_inner(
             let Some(attempt) = super::recovery::within_budget(
                 &session_arc,
                 instant_settings::with_provider_scope(
-                    scope,
+                    scope.clone(),
                     start_generation_iteration(
                         &app,
                         &session_arc,
@@ -3000,6 +3074,21 @@ fn start_generation_inner(
                     instant_settings::stop_after_settings_refusal(&mut *session_arc.lock().await);
                     break;
                 }
+                if let Some(source) = error.context_overflow_source.filter(|_| !overflow_rebuild_attempted) {
+                    overflow_rebuild_attempted = true;
+                    let Some(result) = super::recovery::within_budget(
+                        &session_arc,
+                        instant_settings::with_provider_scope(
+                            scope,
+                            recover_pre_send_overflow(&app, &session_arc, &context, source, goal_wake.as_ref()),
+                        ),
+                    ).await else { break };
+                    match result {
+                        Some(GenerationLoopControl::Continue) => continue,
+                        Some(GenerationLoopControl::Stop) => break,
+                        None => {}
+                    }
+                }
                 match handle_generation_error(&app, &session_arc, &gcx, &context, error).await {
                     GenerationLoopControl::Continue => continue,
                     GenerationLoopControl::Stop => break,
@@ -3012,6 +3101,7 @@ fn start_generation_inner(
                     break;
                 }
                 super::recovery::succeeded(&mut session);
+                overflow_rebuild_attempted = false;
             }
             match process_successful_generation(&app, &session_arc, &gcx, &context).await {
                 GenerationLoopControl::Continue => continue,
@@ -3582,7 +3672,7 @@ async fn run_llm_generation_with_progress(
         mcp_lazy_active
     );
 
-    let (mut messages, existing_frozen_prefix) = {
+    let (mut messages, existing_frozen_prefix, history_version, settings_revision) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -3603,7 +3693,7 @@ async fn run_llm_generation_with_progress(
                 session.touch();
             }
         }
-        (messages, session.thread.frozen_request_prefix.clone())
+        (messages, session.thread.frozen_request_prefix.clone(), session.trajectory_version, session.settings_revision())
     };
     let canonical_tools = build_canonical_openai_tools_from_aliases(
         &tools,
@@ -3631,7 +3721,7 @@ async fn run_llm_generation_with_progress(
             || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
             || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)
     });
-    let (frozen_request_prefix, installed_frozen_prefix) = {
+    let (frozen_request_prefix, installed_frozen_prefix, overflow_source) = {
         let mut session = session_arc.lock().await;
         if !execution_current(&session) {
             return Err(super::stream_core::GOAL_RUN_SEND_REFUSED.to_owned().into());
@@ -3647,6 +3737,8 @@ async fn run_llm_generation_with_progress(
             session.invalidate_request_prefix();
             thread.previous_response_id = None;
         }
+        let overflow_source_current = session.trajectory_version == history_version
+            && session.settings_revision() == settings_revision;
         let installed = ensure_frozen_prefix_for_exposure(
             &mut session,
             system_prompt,
@@ -3654,7 +3746,12 @@ async fn run_llm_generation_with_progress(
             code_mode_active,
         )
         .is_some();
-        (session.thread.frozen_request_prefix.clone(), installed)
+        let overflow_source = overflow_source_current.then_some(ContextOverflowSource {
+            version: session.trajectory_version,
+            settings: settings_revision,
+            output_boost: None,
+        });
+        (session.thread.frozen_request_prefix.clone(), installed, overflow_source)
     };
     if installed_frozen_prefix {
         maybe_save_trajectory_background(app.clone(), session_arc.clone());
@@ -3691,12 +3788,10 @@ async fn run_llm_generation_with_progress(
         &model_rec.base.id,
     );
 
-    {
-        let mut session = session_arc.lock().await;
-        if let Some(boost) = session.pending_max_new_tokens_boost.take() {
-            if parameters.max_new_tokens > 0 && parameters.max_new_tokens < boost {
-                parameters.max_new_tokens = boost;
-            }
+    let output_boost = session_arc.lock().await.pending_max_new_tokens_boost.take();
+    if let Some(boost) = output_boost {
+        if parameters.max_new_tokens > 0 && parameters.max_new_tokens < boost {
+            parameters.max_new_tokens = boost;
         }
     }
 
@@ -3747,7 +3842,18 @@ async fn run_llm_generation_with_progress(
         &mut parameters,
         &options,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        let recoverable = matches!(error, super::prepare::PrepareError::ContextTooLarge { replay_safe: true, .. });
+        let mut error = LlmStreamError::from(error.to_string());
+        if recoverable {
+            error.context_overflow_source = overflow_source.map(|source| ContextOverflowSource {
+                output_boost,
+                ..source
+            });
+        }
+        error
+    })?;
     let mut prepared = match prepared {
         PrepareOutcome::Ready(prepared) => prepared,
         PrepareOutcome::Pending {

@@ -154,6 +154,7 @@ pub struct LlmStreamError {
     pub message: String,
     pub partial_output_emitted: bool,
     scoped_refusal: bool,
+    pub(super) context_overflow_source: Option<super::generation::ContextOverflowSource>,
 }
 
 impl LlmStreamError {
@@ -162,6 +163,7 @@ impl LlmStreamError {
             message: message.into(),
             partial_output_emitted,
             scoped_refusal: false,
+            context_overflow_source: None,
         }
     }
 

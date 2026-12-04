@@ -21,7 +21,7 @@ pub async fn run_at_commands_locally(
     maxgen: usize,
     mut original_messages: Vec<ChatMessage>,
     stream_back_to_user: &mut HasRagResults,
-) -> (Vec<ChatMessage>, bool) {
+) -> (Vec<ChatMessage>, bool, bool) {
     let (n_ctx, top_n, is_preview, app) = {
         let cgcx = ccx.lock().await;
         (cgcx.n_ctx, cgcx.top_n, cgcx.is_preview, cgcx.app.clone())
@@ -34,6 +34,7 @@ pub async fn run_at_commands_locally(
     info!("reserve_for_context {} tokens", reserve_for_context);
 
     let mut any_context_produced = false;
+    let mut ran_at_commands = false;
 
     let mut user_msg_starts = original_messages.len();
     let mut messages_with_at: usize = 0;
@@ -94,7 +95,8 @@ pub async fn run_at_commands_locally(
             .is_some_and(|source| source.starts_with("engine."));
         let mut messages_exec_output = vec![];
         if content.contains("@") && !written_by_script {
-            let (res, _) = execute_at_commands_in_query(ccx.clone(), &mut content).await;
+            let (res, members) = execute_at_commands_in_query(ccx.clone(), &mut content).await;
+            ran_at_commands |= !members.is_empty();
             messages_exec_output.extend(res);
         }
 
@@ -202,7 +204,7 @@ pub async fn run_at_commands_locally(
         }
     }
 
-    (new_messages, any_context_produced)
+    (new_messages, any_context_produced, ran_at_commands)
 }
 
 pub async fn correct_at_arg(
@@ -396,7 +398,7 @@ mod tests {
         let user = || ChatMessage::new("user".into(), text.into());
         let last_text =
             |messages: &[ChatMessage]| messages.last().unwrap().content.content_text_only();
-        let (out, _) = run_at_commands_locally(
+        let (out, produced, ran_at_commands) = run_at_commands_locally(
             ccx.clone(),
             None,
             1024,
@@ -406,6 +408,8 @@ mod tests {
         .await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert_eq!(last_text(&out), "look expanded");
+        assert!(!produced);
+        assert!(ran_at_commands);
         for source in [
             "engine.chats.patch",
             "engine.chats.send",
@@ -420,7 +424,7 @@ mod tests {
                 source,
                 true,
             );
-            let (out, _) = run_at_commands_locally(
+            let (out, _, _) = run_at_commands_locally(
                 ccx.clone(),
                 None,
                 1024,

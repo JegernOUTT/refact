@@ -269,6 +269,33 @@ pub enum PrepareOutcome {
     },
 }
 
+#[derive(Debug)]
+pub(super) enum PrepareError {
+    ContextTooLarge {
+        input_tokens: usize,
+        context_window: usize,
+        replay_safe: bool,
+    },
+    Other(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContextTooLarge { input_tokens, context_window, .. } => write!(f,
+                "Estimated input of {input_tokens} tokens leaves no output room in the context window of {context_window} tokens"
+            ),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
 pub struct ChatPrepareOptions {
     pub prepend_system_prompt: bool,
     pub allow_at_commands: bool,
@@ -437,6 +464,7 @@ pub async fn prepare_chat_passthrough(
         sampling_parameters, options,
     )
     .await
+    .map_err(|error| error.to_string())
 }
 
 pub(super) async fn prepare_chat_passthrough_with_model(
@@ -452,7 +480,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     meta: &ChatMeta,
     sampling_parameters: &mut SamplingParameters,
     options: &ChatPrepareOptions,
-) -> Result<PrepareOutcome, String> {
+) -> Result<PrepareOutcome, PrepareError> {
     let companion = crate::buddy::companion::is_companion(thread);
     let companion_options;
     let options = if companion {
@@ -584,12 +612,12 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         .await;
     }
     // 4. Run @-commands
-    let (mut messages, _) = if options.allow_at_commands {
+    let (mut messages, ran_at_commands) = if options.allow_at_commands {
         let mut messages = messages;
         let append_base = options.append_only_history.then(|| messages.clone());
         let review_context = detach_trailing_review_context(&mut messages);
         let first_at_result = has_rag_results.in_json.len();
-        let (mut messages, context_produced) = run_at_commands_locally(
+        let (mut messages, _, ran_at_commands) = run_at_commands_locally(
             ccx.clone(),
             t.tokenizer.clone(),
             sampling_parameters.max_new_tokens,
@@ -608,7 +636,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             .map_err(|error| format!("Could not prepare @-command context: {error}"))?;
         crate::privacy::filename_filter::check_messages(
             &gcx, &at_results, &model_record.base.id,
-        )?;
+        ).map_err(String::from)?;
         if let Some(mut base) = append_base {
             let results = &mut has_rag_results.in_json;
             let mut tail = results.split_off(first_at_result);
@@ -617,10 +645,10 @@ pub(super) async fn prepare_chat_passthrough_with_model(
                 base.push(serde_json::from_value(value.clone()).map_err(|error| error.to_string())?);
             }
             results.extend(tail);
-            (base, context_produced)
+            (base, ran_at_commands)
         } else {
             messages.extend(review_context);
-            (messages, context_produced)
+            (messages, ran_at_commands)
         }
     } else {
         (messages, false)
@@ -631,9 +659,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     //   - It's an assistant message with pending tool calls
     //   - The tool calls have not been answered yet (no subsequent tool result messages)
     // This prevents executing tools from injected/external assistant messages.
+    let mut ran_tools = false;
     if options.supports_tools && options.allow_tool_prerun {
         let unanswered_calls = tool_prerun_calls(&messages, |name| tool_names.contains(name));
         if !unanswered_calls.is_empty() {
+            ran_tools = true;
             let mut prerun_thread = thread.clone();
             prerun_thread.context_tokens_cap = Some(effective_n_ctx);
             prerun_thread.model = model_record.base.id.clone();
@@ -649,7 +679,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             .await;
             crate::privacy::filename_filter::check_messages(
                 &gcx, &tool_results, &model_record.base.id,
-            )?;
+            ).map_err(String::from)?;
             messages.extend(tool_results);
         }
     }
@@ -757,9 +787,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
     )?;
     let remaining = effective_n_ctx.saturating_sub(input_tokens);
     if remaining == 0 {
-        return Err(format!(
-            "Estimated input of {input_tokens} tokens leaves no output room in the context window of {effective_n_ctx} tokens"
-        ));
+        return Err(PrepareError::ContextTooLarge {
+            input_tokens,
+            context_window: effective_n_ctx,
+            replay_safe: !ran_at_commands && !ran_tools,
+        });
     }
     sampling_parameters.max_new_tokens = sampling_parameters.max_new_tokens.min(remaining);
 
@@ -1329,9 +1361,10 @@ mod tests {
             assert_eq!(tail.len(), 2);
             assert_eq!(prefix.len(), 3);
             let mut rag = HasRagResults::new();
-            let (mut expanded, produced) =
+            let (mut expanded, produced, ran_at_commands) =
                 run_at_commands_locally(ccx.clone(), None, 1024, prefix, &mut rag).await;
             assert!(!produced);
+            assert!(!ran_at_commands);
             assert!(rag.in_json.is_empty());
             expanded.extend(tail);
             assert_eq!(

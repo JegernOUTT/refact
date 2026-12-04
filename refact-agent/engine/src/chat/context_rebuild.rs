@@ -1215,21 +1215,32 @@ pub async fn rebuild_session(
     rebuild_session_checked(gcx, session_arc, request, expected_version, explicit, None).await
 }
 
-struct AutoBudgetFence {
-    thread: serde_json::Value,
-    provider_context_tokens: usize,
+enum AutoBudgetFence {
+    ProviderUsage {
+        thread: serde_json::Value,
+        provider_context_tokens: usize,
+    },
+    PreSendOverflow(refact_chat_api::versioned_settings::SettingsRevision),
 }
 
 impl AutoBudgetFence {
     fn matches(&self, session: &ChatSession) -> bool {
-        let mut effective = session.effective_thread();
-        effective.model = super::generation::effective_generation_model(
-            &effective.model,
-            session.active_command.model_override.as_deref(),
-        )
-        .to_owned();
-        session.fresh_provider_context_tokens() == Some(self.provider_context_tokens)
-            && serde_json::to_value(&effective).is_ok_and(|thread| thread == self.thread)
+        match self {
+            Self::ProviderUsage { thread, provider_context_tokens } => {
+                let mut effective = session.effective_thread();
+                effective.model = super::generation::effective_generation_model(
+                    &effective.model,
+                    session.active_command.model_override.as_deref(),
+                )
+                .to_owned();
+                session.fresh_provider_context_tokens() == Some(*provider_context_tokens)
+                    && serde_json::to_value(&effective).is_ok_and(|current| current == *thread)
+            }
+            Self::PreSendOverflow(settings) => {
+                session.effective_thread().auto_compact_enabled_effective()
+                    && session.settings_revision() == *settings
+            }
+        }
     }
 }
 
@@ -1859,7 +1870,7 @@ pub async fn maybe_auto_compact(
         let Some(tokens) = s.fresh_provider_context_tokens() else {
             return CompactionOutcome::NothingToCompact;
         };
-        let fence = AutoBudgetFence {
+        let fence = AutoBudgetFence::ProviderUsage {
             thread: checked_thread,
             provider_context_tokens: tokens,
         };
@@ -1887,6 +1898,26 @@ pub async fn maybe_auto_compact(
     {
         Ok(()) => CompactionOutcome::Applied,
         Err(e) => record_rebuild_failure(&mut *session.lock().await, &e),
+    }
+}
+
+pub(super) async fn compact_after_pre_send_overflow(
+    gcx: Arc<GlobalContext>,
+    session: &Arc<Mutex<ChatSession>>,
+    source: super::generation::ContextOverflowSource,
+) -> CompactionOutcome {
+    match rebuild_session_checked(
+        gcx,
+        session,
+        PendingContextRebuild { model: None, trigger: "automatic".into() },
+        Some(source.version),
+        false,
+        Some(AutoBudgetFence::PreSendOverflow(source.settings)),
+    )
+    .await
+    {
+        Ok(()) => CompactionOutcome::Applied,
+        Err(error) => record_rebuild_failure(&mut *session.lock().await, &error),
     }
 }
 
