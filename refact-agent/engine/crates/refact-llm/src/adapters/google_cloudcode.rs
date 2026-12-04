@@ -24,7 +24,10 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
         settings: &AdapterSettings,
     ) -> Result<HttpParts, String> {
         if settings.endpoint.trim_end_matches('/') == GEMINI_API_BASE_URL {
-            return build_public_gemini_http(req, settings);
+            return build_public_gemini_http(req, settings, false);
+        }
+        if crate::provider_quirks::is_opencode_inference_endpoint(&settings.endpoint, "google/v1beta") {
+            return build_public_gemini_http(req, settings, true);
         }
 
         let mut extra_headers = settings.extra_headers.clone();
@@ -328,7 +331,11 @@ impl LlmWireAdapter for GoogleCloudCodeAdapter {
     }
 }
 
-fn build_public_gemini_http(req: &LlmRequest, settings: &AdapterSettings) -> Result<HttpParts, String> {
+fn build_public_gemini_http(
+    req: &LlmRequest,
+    settings: &AdapterSettings,
+    opencode: bool,
+) -> Result<HttpParts, String> {
     if !settings.auth_token.is_empty() || settings.extra_headers.contains_key(PROJECT_HEADER) {
         return Err("Antigravity Cloud Code credentials cannot be used with public Gemini".into());
     }
@@ -342,14 +349,19 @@ fn build_public_gemini_http(req: &LlmRequest, settings: &AdapterSettings) -> Res
 
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let mut api_key = HeaderValue::from_str(&settings.api_key)
+    let (header, credential, base) = if opencode {
+        (AUTHORIZATION, format!("Bearer {}", settings.api_key), settings.endpoint.as_str())
+    } else {
+        (HeaderName::from_static("x-goog-api-key"), settings.api_key.clone(), "https://generativelanguage.googleapis.com/v1beta")
+    };
+    let mut api_key = HeaderValue::from_str(&credential)
         .map_err(|error| format!("invalid Google Gemini API key: {error}"))?;
     api_key.set_sensitive(true);
-    headers.insert("x-goog-api-key", api_key);
+    headers.insert(header, api_key);
     insert_extra_headers(&mut headers, &settings.extra_headers);
 
     Ok(HttpParts {
-        url: format!("{GEMINI_API_BASE_URL}/v1beta/models/{model}:streamGenerateContent?alt=sse"),
+        url: format!("{base}/models/{model}:streamGenerateContent?alt=sse"),
         headers,
         body: Value::Object(generate_content_body(req, settings, true)),
     })
@@ -1331,6 +1343,24 @@ mod tests {
         let cloud = GoogleCloudCodeAdapter.build_http(&request, &cloudcode_settings(true, "test")).unwrap();
         assert_eq!(gemini.body["contents"], expected);
         assert_eq!(cloud.body["request"]["contents"], expected);
+    }
+
+    #[test]
+    fn opencode_gemini_uses_native_body_and_bearer_auth_on_the_advertised_host() {
+        let mut settings = public_settings();
+        settings.endpoint = "https://opencode.ai/inference/go/google/v1beta".into();
+        settings.model_name = "gemini-4-argon".into();
+        let req = LlmRequest::new("opencode/gemini-4-argon".into(), vec![
+            ChatMessage::new("user".into(), "hello".into()),
+        ]);
+        let http = GoogleCloudCodeAdapter.build_http(&req, &settings).unwrap();
+        assert_eq!(http.url, "https://opencode.ai/inference/go/google/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse");
+        assert_eq!(http.headers[AUTHORIZATION], "Bearer test-gemini-key");
+        assert!(http.headers[AUTHORIZATION].is_sensitive());
+        assert!(!http.headers.contains_key("x-goog-api-key"));
+        assert_eq!(http.body["contents"], json!([{"role":"user","parts":[{"text":"hello"}]}]));
+        settings.endpoint = "https://example.invalid/inference/go/google/v1beta".into();
+        assert!(GoogleCloudCodeAdapter.build_http(&req, &settings).is_err());
     }
 
     #[test]

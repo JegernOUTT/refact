@@ -1605,6 +1605,34 @@ pub(crate) async fn provider_available_models(
         (provider, http_client)
     };
 
+    if let Some(opencode) = provider.as_any().downcast_ref::<OpenCodeProvider>() {
+        let (models, error) = match opencode.fetch_catalog(&http_client).await {
+            Ok(catalog) => {
+                let missing: Vec<_> = provider
+                    .enabled_models()
+                    .iter()
+                    .filter(|id| !catalog.models.iter().any(|model| model.id == **id))
+                    .map(String::as_str)
+                    .collect();
+                let mut warnings = Vec::new();
+                if !missing.is_empty() {
+                    warnings.push(format!(
+                        "Selected models unavailable in the OpenCode catalog: {}.",
+                        missing.join(", ")
+                    ));
+                }
+                if !catalog.unavailable.is_empty() {
+                    warnings.push(format!(
+                        "OpenCode returned incomplete or unsupported metadata for: {}.",
+                        catalog.unavailable.join(", ")
+                    ));
+                }
+                (catalog.models, (!warnings.is_empty()).then(|| warnings.join(" ")))
+            }
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        return Ok(AvailableModelsResponse { models, source: "api".into(), error });
+    }
     let source = provider.model_source();
     let (model_caps, caps_error) = match get_model_caps(gcx.clone(), false).await {
         Ok(caps) => (caps, None),
@@ -3898,7 +3926,7 @@ async fn opencode_usage_value(
         resolve_provider_for_base(&gcx, provider_name, "opencode").await?;
     let opencode = downcast_provider::<OpenCodeProvider>(provider.as_ref(), "OpenCode")?;
 
-    if opencode.usage_endpoint.trim().is_empty() {
+    if opencode.effective_usage_endpoint().is_none() {
         return Ok(json!({"data": null}));
     }
 
@@ -4334,7 +4362,7 @@ fn quota_auth_revision(provider: &dyn ProviderTrait) -> Option<Vec<u8>> {
     } else if let Some(provider) = provider.downcast_ref::<OpenCodeProvider>() {
         serde_json::to_vec(&(
             resolve_env_var(&provider.api_key, "", "opencode api_key"),
-            provider.usage_endpoint.trim(),
+            provider.effective_usage_endpoint(),
         ))
         .ok()
     } else if let Some(provider) = provider.downcast_ref::<LiteLLMProvider>() {
@@ -4517,7 +4545,7 @@ async fn fetch_provider_quota(
         "opencode" => (
             ProviderQuotaSource::Opencode,
             match downcast_provider::<OpenCodeProvider>(provider.as_ref(), "OpenCode") {
-                Ok(provider) if provider.usage_endpoint.trim().is_empty() => {
+                Ok(provider) if provider.effective_usage_endpoint().is_none() => {
                     return ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
                 }
                 Ok(provider) => provider
@@ -5389,6 +5417,24 @@ mod tests {
         let serialized = serde_json::to_value(snapshot).unwrap();
         assert!(serialized.get("details").is_none());
         assert!(serialized.get("account_id").is_none());
+    }
+
+    #[test]
+    fn opencode_go_usage_projects_all_three_quota_windows() {
+        let usage = OpenCodeProvider::parse_usage_payload(&json!({"usage": {
+            "rolling": {"percent": 31, "status": "ok", "resetsAt": "2026-12-04T20:00:00Z"},
+            "weekly": {"percent": 100, "status": "rate-limited", "resetsAt": "2026-12-07T00:00:00Z"},
+            "monthly": {"percent": 52, "status": "ok", "resetsAt": "2027-01-01T00:00:00Z"}
+        }}));
+        let snapshot = quota_snapshot_from_details(
+            "opencode-work", "opencode", ProviderQuotaSource::Opencode,
+            quota_details_json(usage).unwrap(),
+        );
+        assert!(snapshot.available);
+        assert_eq!(snapshot.windows.iter().map(|window| (window.id.as_str(), window.used_percent)).collect::<Vec<_>>(),
+            [("rolling", Some(31.0)), ("weekly", Some(100.0)), ("monthly", Some(52.0))]);
+        assert_eq!(snapshot.windows[1].status.as_deref(), Some("rate-limited"));
+        assert_eq!(snapshot.windows[1].reset_at.as_deref(), Some("2026-12-07T00:00:00Z"));
     }
 
     #[test]

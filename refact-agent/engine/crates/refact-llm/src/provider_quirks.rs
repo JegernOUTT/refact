@@ -42,6 +42,21 @@ pub fn is_github_copilot_request(req: &LlmRequest, settings: &AdapterSettings) -
         || is_github_copilot_endpoint(&settings.endpoint)
 }
 
+pub(crate) fn is_opencode_inference_endpoint(endpoint: &str, protocol_path: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str() == Some("opencode.ai")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.path() == format!("/inference/{protocol_path}")
+            || url.path() == format!("/inference/go/{protocol_path}"))
+}
+
 fn content_has_image(content: &ChatContent) -> bool {
     match content {
         ChatContent::Multimodal(elements) => elements.iter().any(|element| element.is_image()),

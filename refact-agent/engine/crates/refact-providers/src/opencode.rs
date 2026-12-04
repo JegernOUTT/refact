@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,14 +8,12 @@ use serde_json::{json, Map, Value};
 
 use refact_core::llm_types::WireFormat;
 use refact_core::model_caps::ModelCapabilities;
-use refact_core::models_dev::{
-    load_models_dev_snapshot_catalog, models_dev_snapshot_catalog, ModelsDevCatalog,
+use refact_core::provider_types::{
+    available_model_from_catalog_and_live, merge_custom_models, LiveModelFields,
 };
 use crate::config::resolve_env_var;
 use crate::models_dev_provider::{
-    build_models_dev_available_models, models_dev_provider_wire_format,
-    models_dev_runtime_endpoint, validate_models_dev_endpoint, ModelsDevEndpointSource,
-    ModelsDevProviderConfig, ModelsDevProviderFamily,
+    validate_models_dev_endpoint, ModelsDevEndpointSource, ModelsDevProviderFamily,
 };
 use crate::traits::{
     parse_custom_models, parse_enabled_models, set_model_enabled_impl, AvailableModel,
@@ -23,15 +21,12 @@ use crate::traits::{
 };
 
 const DEFAULT_MODELS_DEV_PROVIDER_ID: &str = "opencode-go";
-const DEFAULT_USAGE_ENDPOINT: &str = "";
-const OPENCODE_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const GO_USAGE_ENDPOINT: &str = "https://opencode.ai/inference/go/v1/usage";
+const OPENCODE_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const OPENCODE_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 fn default_models_dev_provider_id() -> String {
     DEFAULT_MODELS_DEV_PROVIDER_ID.to_string()
-}
-
-fn default_usage_endpoint() -> String {
-    DEFAULT_USAGE_ENDPOINT.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,7 +34,7 @@ pub struct OpenCodeProvider {
     pub api_key: String,
     #[serde(default = "default_models_dev_provider_id")]
     pub models_dev_provider_id: String,
-    #[serde(default = "default_usage_endpoint")]
+    #[serde(default)]
     pub usage_endpoint: String,
     pub enabled: bool,
     #[serde(default)]
@@ -53,7 +48,7 @@ impl Default for OpenCodeProvider {
         Self {
             api_key: String::new(),
             models_dev_provider_id: default_models_dev_provider_id(),
-            usage_endpoint: default_usage_endpoint(),
+            usage_endpoint: String::new(),
             enabled: false,
             enabled_models: Vec::new(),
             custom_models: HashMap::new(),
@@ -81,35 +76,176 @@ pub struct OpenCodeUsage {
     pub raw_extra: Map<String, Value>,
 }
 
+pub struct OpenCodeCatalog {
+    pub models: Vec<AvailableModel>,
+    pub unavailable: Vec<String>,
+}
+
 impl OpenCodeProvider {
-    fn models_dev_config(&self) -> ModelsDevProviderConfig {
-        ModelsDevProviderConfig::new(
-            &self.models_dev_provider_id,
-            ModelsDevProviderFamily::OpenCode,
-        )
-        .with_wire_format_override(WireFormat::OpenaiChatCompletions)
+    fn inference_base(&self) -> Result<&'static str, String> {
+        match self.models_dev_provider_id.as_str() {
+            "opencode-go" => Ok("https://opencode.ai/inference/go"),
+            "opencode" => Ok("https://opencode.ai/inference"),
+            _ => Err("OpenCode catalog must be opencode-go or opencode".into()),
+        }
     }
 
-    fn available_models_from_catalog(
-        &self,
-        catalog: &ModelsDevCatalog,
-    ) -> Result<Vec<AvailableModel>, String> {
-        build_models_dev_available_models(
-            catalog,
-            &self.models_dev_config(),
-            &self.enabled_models,
-            &self.custom_models,
-        )
+    pub fn effective_usage_endpoint(&self) -> Option<&str> {
+        let configured = self.usage_endpoint.trim();
+        if !configured.is_empty() {
+            Some(configured)
+        } else {
+            (self.models_dev_provider_id == DEFAULT_MODELS_DEV_PROVIDER_ID)
+                .then_some(GO_USAGE_ENDPOINT)
+        }
     }
 
-    fn build_runtime_from_catalog(
+    pub async fn fetch_catalog(
         &self,
-        catalog: &ModelsDevCatalog,
-    ) -> Result<ProviderRuntime, String> {
+        http_client: &reqwest::Client,
+    ) -> Result<OpenCodeCatalog, String> {
+        let base = self.inference_base()?;
         let api_key = resolve_env_var(&self.api_key, "", "opencode api_key");
-        let config = self.models_dev_config();
-        let chat_endpoint = models_dev_runtime_endpoint(catalog, &config)?;
-        let wire_format = models_dev_provider_wire_format(catalog, &config);
+        if api_key.trim().is_empty() && !self.api_key.trim().is_empty() {
+            return Err("Configured OpenCode API key could not be resolved".into());
+        }
+        let endpoint = format!("{base}/v1/models");
+        let request = http_client.get(endpoint);
+        let request = if api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(api_key)
+        };
+        let payload = fetch_json(request, "model discovery").await?;
+        self.parse_catalog(&payload, base)
+    }
+
+    fn parse_catalog(&self, root: &Value, base: &str) -> Result<OpenCodeCatalog, String> {
+        let entries = root
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or("OpenCode model response is missing its data array")?;
+        let enabled: HashSet<_> = self.enabled_models.iter().map(String::as_str).collect();
+        let mut models = Vec::new();
+        let mut ids = HashSet::new();
+        let mut unavailable = Vec::new();
+        for entry in entries {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or("OpenCode model response has a missing model ID")?;
+            if !ids.insert(id) {
+                return Err("OpenCode model response contains a duplicate model ID".into());
+            }
+            let Some(model_type) = entry["type"].as_str().filter(|value| !value.is_empty()) else {
+                unavailable.push(id.to_owned());
+                continue;
+            };
+            if model_type != "chat" {
+                continue;
+            }
+            let Some((wire_format, endpoint)) = model_route(&entry["api"], base) else {
+                tracing::warn!(
+                    model = id,
+                    "OpenCode chat model has no supported official inference route"
+                );
+                unavailable.push(id.to_owned());
+                continue;
+            };
+            let n_ctx = entry["limit"]["context"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0);
+            if n_ctx.is_none() {
+                tracing::warn!(model = id, "OpenCode chat model has no context limit");
+                unavailable.push(id.to_owned());
+                continue;
+            }
+            let capabilities = &entry["capabilities"];
+            let max_output_tokens = entry["limit"]["output"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0);
+            let tools = capabilities.get("tools");
+            let supports_tools = tools.and_then(|value| value["supported"].as_bool());
+            if (entry["limit"].get("output").is_some() && max_output_tokens.is_none())
+                || tools.is_some_and(|value| {
+                    !value.is_object()
+                        || (value.get("supported").is_some() && supports_tools.is_none())
+                })
+            {
+                unavailable.push(id.to_owned());
+                continue;
+            }
+            let modalities = entry["modalities"]["input"].as_array();
+            let accepts = |prefix: &str| {
+                modalities.is_some_and(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|value| value.starts_with(prefix))
+                })
+            };
+            let live = LiveModelFields {
+                display_name: entry["name"].as_str().map(str::to_owned),
+                n_ctx,
+                max_output_tokens,
+                supports_tools,
+                supports_multimodality: modalities.map(|_| {
+                    accepts("image/")
+                        || accepts("audio/")
+                        || accepts("video/")
+                        || accepts("application/pdf")
+                }),
+                supports_audio: modalities.map(|_| accepts("audio/")),
+                supports_video: modalities.map(|_| accepts("video/")),
+                supports_pdf: modalities.map(|_| accepts("application/pdf")),
+                reasoning_effort_options: capabilities["reasoning"]["effort"].as_array().map(
+                    |values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    },
+                ),
+                pricing: model_pricing(&entry["cost"]),
+                wire_format_override: Some(wire_format),
+                endpoint_override: Some(endpoint),
+                ..Default::default()
+            };
+            models.push(available_model_from_catalog_and_live(
+                id,
+                None,
+                &live,
+                enabled.contains(id),
+                0,
+            ));
+        }
+        if models.is_empty() && !unavailable.is_empty() {
+            return Err("OpenCode model response has no usable chat metadata".into());
+        }
+        let live_ids: HashSet<_> = models.iter().map(|model| model.id.as_str()).collect();
+        let overrides = self
+            .custom_models
+            .iter()
+            .filter(|(id, _)| live_ids.contains(id.as_str()))
+            .map(|(id, config)| (id.clone(), config.clone()))
+            .collect();
+        merge_custom_models(&mut models, &overrides, &enabled);
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        unavailable.sort();
+        Ok(OpenCodeCatalog {
+            models,
+            unavailable,
+        })
+    }
+
+    fn build_live_runtime(&self) -> Result<ProviderRuntime, String> {
+        let api_key = resolve_env_var(&self.api_key, "", "opencode api_key");
+        let chat_endpoint = format!("{}/openai/v1/chat/completions", self.inference_base()?);
+        let wire_format = self.default_wire_format();
 
         Ok(ProviderRuntime {
             name: self.name().to_string(),
@@ -136,50 +272,31 @@ impl OpenCodeProvider {
         if api_key.is_empty() {
             return Err("OpenCode API key is not configured".to_string());
         }
-        let usage_endpoint = self.usage_endpoint.trim();
-        if usage_endpoint.is_empty() {
-            return Err(
-                "OpenCode quota API is not currently available; configure a usage endpoint after OpenCode exposes one"
-                    .to_string(),
-            );
-        }
+        let usage_endpoint = self
+            .effective_usage_endpoint()
+            .ok_or("OpenCode Go quota is not available for this catalog")?;
         validate_models_dev_endpoint(
             usage_endpoint,
             ModelsDevProviderFamily::OpenCode,
             ModelsDevEndpointSource::UserConfigured,
             &[],
         )
-        .map_err(|e| format!("OpenCode usage endpoint is not safe: {e}"))?;
-
-        let response = http_client
-            .get(usage_endpoint)
-            .bearer_auth(api_key)
-            .header("Accept", "application/json")
-            .timeout(OPENCODE_USAGE_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| format!("OpenCode usage request failed: {e}"))?;
-        let status = response.status();
-        let content_type = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| format!("OpenCode usage response read failed: {e}"))?;
-        if !status.is_success() {
-            return Err(format_usage_http_error(status, &content_type, &text));
+        .map_err(|_| "OpenCode usage endpoint is not safe")?;
+        let payload = fetch_json(
+            http_client.get(usage_endpoint).bearer_auth(api_key),
+            "usage",
+        )
+        .await?;
+        let usage = Self::parse_usage_payload(&payload);
+        if usage.rolling.is_none() && usage.weekly.is_none() && usage.monthly.is_none() {
+            return Err("OpenCode usage response contains no valid quota windows".into());
         }
-        let payload: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("OpenCode usage response was not valid JSON: {e}"))?;
-        Ok(Self::parse_usage_payload(&payload))
+        Ok(usage)
     }
 
     pub fn parse_usage_payload(root: &Value) -> OpenCodeUsage {
         let data = root.get("data").unwrap_or(root);
+        let meters = data.get("usage").unwrap_or(data);
         let mut usage = OpenCodeUsage {
             plan_type: first_string(data, &["plan_type", "planType", "plan", "subscription"]),
             workspace_id: first_string(data, &["workspace_id", "workspaceID", "workspace"]),
@@ -188,14 +305,18 @@ impl OpenCodeProvider {
                 &["balance", "credits", "credit_balance", "creditBalance"],
             ),
             rolling: first_window(
-                data,
+                meters,
                 &["rolling", "rolling_usage", "rollingUsage", "five_hour"],
             ),
-            weekly: first_window(data, &["weekly", "weekly_usage", "weeklyUsage", "week"]),
-            monthly: first_window(data, &["monthly", "monthly_usage", "monthlyUsage", "month"]),
+            weekly: first_window(meters, &["weekly", "weekly_usage", "weeklyUsage", "week"]),
+            monthly: first_window(
+                meters,
+                &["monthly", "monthly_usage", "monthlyUsage", "month"],
+            ),
             raw_extra: collect_raw_extra(
                 data,
                 &[
+                    "usage",
                     "plan_type",
                     "planType",
                     "plan",
@@ -224,7 +345,7 @@ impl OpenCodeProvider {
         };
 
         if usage.rolling.is_none() && usage.weekly.is_none() && usage.monthly.is_none() {
-            usage.rolling = parse_usage_window(data);
+            usage.rolling = parse_usage_window(meters);
         }
         usage
     }
@@ -273,13 +394,13 @@ fields:
         sl_goto: "https://opencode.ai/settings"
   models_dev_provider_id:
     f_type: string
-    f_desc: "models.dev provider id: opencode-go for OpenCode Go subscription, or opencode for the base Zen endpoint."
+    f_desc: "Live OpenCode catalog: opencode-go for Go subscriptions, or opencode for OpenCode Models."
     f_default: "opencode-go"
     f_label: "Catalog Provider"
     f_extra: true
   usage_endpoint:
     f_type: string_long
-    f_desc: "Optional OpenCode usage endpoint used for quota visualization when OpenCode exposes one. Only safe HTTPS opencode.ai endpoints are accepted."
+    f_desc: "Optional OpenCode usage endpoint override. Leave blank for the official Go quota endpoint."
     f_default: ""
     f_label: "Usage Endpoint"
     f_extra: true
@@ -326,10 +447,7 @@ available:
     }
 
     fn build_runtime(&self) -> Result<ProviderRuntime, String> {
-        let catalog = models_dev_snapshot_catalog()
-            .as_ref()
-            .map_err(Clone::clone)?;
-        self.build_runtime_from_catalog(catalog)
+        self.build_live_runtime()
     }
 
     fn has_credentials(&self) -> bool {
@@ -338,7 +456,7 @@ available:
     }
 
     fn model_source(&self) -> ModelSource {
-        ModelSource::ModelCaps
+        ModelSource::Api
     }
 
     fn enabled_models(&self) -> &[String] {
@@ -369,22 +487,28 @@ available:
 
     async fn fetch_available_models(
         &self,
-        _http_client: &reqwest::Client,
+        http_client: &reqwest::Client,
         _model_caps: &HashMap<String, ModelCapabilities>,
     ) -> Vec<AvailableModel> {
-        match load_models_dev_snapshot_catalog() {
-            Ok(catalog) => match self.available_models_from_catalog(&catalog) {
-                Ok(models) => models,
-                Err(e) => {
-                    tracing::warn!("OpenCode: failed to build models.dev model list: {e}");
-                    self.get_custom_models_only()
+        match self.fetch_catalog(http_client).await {
+            Ok(catalog) => {
+                if !catalog.unavailable.is_empty() {
+                    tracing::warn!(models = ?catalog.unavailable, "OpenCode catalog omitted models with unusable metadata");
                 }
-            },
-            Err(e) => {
-                tracing::warn!("OpenCode: failed to load models.dev catalog: {e}");
-                self.get_custom_models_only()
+                catalog.models
+            }
+            Err(error) => {
+                tracing::warn!(%error, "OpenCode live model discovery failed");
+                Vec::new()
             }
         }
+    }
+
+    fn get_available_models_from_caps(
+        &self,
+        _model_caps: &HashMap<String, ModelCapabilities>,
+    ) -> Vec<AvailableModel> {
+        Vec::new()
     }
 }
 
@@ -394,24 +518,84 @@ fn first_window(data: &Value, keys: &[&str]) -> Option<OpenCodeUsageWindow> {
         .find_map(parse_usage_window)
 }
 
-fn format_usage_http_error(status: reqwest::StatusCode, content_type: &str, text: &str) -> String {
-    let trimmed = text.trim();
-    let is_html = content_type.contains("text/html")
-        || trimmed.starts_with("<!DOCTYPE")
-        || trimmed.starts_with("<html");
-    if status == reqwest::StatusCode::NOT_FOUND && is_html {
-        return "OpenCode quota API is not currently available; configure a usage endpoint after OpenCode exposes one"
-            .to_string();
+fn model_route(api: &Value, base: &str) -> Option<(WireFormat, String)> {
+    [
+        (
+            "chat-completions",
+            "openai/v1",
+            "/chat/completions",
+            WireFormat::OpenaiChatCompletions,
+        ),
+        (
+            "responses",
+            "openai/v1",
+            "/responses",
+            WireFormat::OpenaiResponses,
+        ),
+        (
+            "messages",
+            "anthropic/v1",
+            "/messages",
+            WireFormat::AnthropicMessages,
+        ),
+        (
+            "generate-content",
+            "google/v1beta",
+            "",
+            WireFormat::GoogleCloudCode,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(protocol, path, suffix, wire)| {
+        let expected = format!("{base}/{path}");
+        (api[protocol]["base_url"].as_str()?.trim_end_matches('/') == expected)
+            .then(|| (wire, format!("{expected}{suffix}")))
+    })
+}
+
+fn model_pricing(cost: &Value) -> Option<ModelPricing> {
+    let input = &cost["text"]["input"];
+    let output = &cost["text"]["output"];
+    let pricing = ModelPricing {
+        prompt: input["price"].as_f64()?,
+        generated: output["price"].as_f64()?,
+        cache_read: input["cache"]["read"].as_f64(),
+        cache_creation: input["cache"]["write"].as_f64(),
+        context_over_200k: None,
+    };
+    pricing.is_valid().then_some(pricing)
+}
+
+async fn fetch_json(request: reqwest::RequestBuilder, operation: &str) -> Result<Value, String> {
+    let mut response = request
+        .header("Accept", "application/json")
+        .timeout(OPENCODE_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "OpenCode {operation} request failed: {}",
+                error.without_url()
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("OpenCode {operation} returned HTTP {status}"));
     }
-    if is_html {
-        return format!("OpenCode usage request failed with {status}: non-JSON response");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        format!(
+            "OpenCode {operation} response read failed: {}",
+            error.without_url()
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > OPENCODE_MAX_RESPONSE_BYTES {
+            return Err(format!("OpenCode {operation} response is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    let preview = trimmed.chars().take(500).collect::<String>();
-    if preview.is_empty() {
-        format!("OpenCode usage request failed with {status}")
-    } else {
-        format!("OpenCode usage request failed with {status}: {preview}")
-    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("OpenCode {operation} returned invalid JSON: {error}"))
 }
 
 fn parse_usage_window(value: &Value) -> Option<OpenCodeUsageWindow> {
@@ -419,6 +603,7 @@ fn parse_usage_window(value: &Value) -> Option<OpenCodeUsageWindow> {
     let used_percent = first_f64_from_object(
         object,
         &[
+            "percent",
             "used_percent",
             "usedPercent",
             "usage_percent",
@@ -549,6 +734,139 @@ fn collect_raw_extra(data: &Value, known_keys: &[&str]) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_catalog_uses_live_ids_routes_and_limits_without_enabling_new_models() {
+        let provider = OpenCodeProvider {
+            enabled_models: vec!["kimi-k3".into(), "kimi-k2.5".into(), "bad-route".into()],
+            custom_models: HashMap::from([
+                (
+                    "kimi-k3".into(),
+                    CustomModelConfig {
+                        supports_parallel_tools: Some(true),
+                        ..Default::default()
+                    },
+                ),
+                ("bad-route".into(), CustomModelConfig::default()),
+                ("kimi-k2.5".into(), CustomModelConfig::default()),
+            ]),
+            ..Default::default()
+        };
+        let base = provider.inference_base().unwrap();
+        let mut entries = Vec::new();
+        for (id, protocol, path) in [
+            ("kimi-k3", "chat-completions", "openai/v1"),
+            ("gpt-6-luna", "responses", "openai/v1"),
+            ("claude-haiku-5-5", "messages", "anthropic/v1"),
+            ("gemini-4-argon", "generate-content", "google/v1beta"),
+        ] {
+            entries.push(json!({
+                "id": id, "type": "chat", "name": id,
+                "limit": {"context": 1000000, "output": 32000},
+                "capabilities": {"tools": {"supported": true}},
+                "cost": {"text": {"input": {"price": 3, "cache": {"read": 0.3}}, "output": {"price": 15}}},
+                "api": {(protocol): {"base_url": format!("{base}/{path}")}},
+            }));
+        }
+        entries.push(json!({"id":"embed","type":"embedding"}));
+        entries.push(json!({"id":"invalid-type","type":null}));
+        entries.push(
+            json!({"id":"invalid-tools","type":"chat", "limit":{"context":100},
+            "capabilities":{"tools":true},
+            "api":{"chat-completions":{"base_url":format!("{base}/openai/v1")}}}),
+        );
+        entries.push(json!({"id":"invalid-limit","type":"chat",
+            "limit":{"context":100,"output":"invalid"},
+            "api":{"chat-completions":{"base_url":format!("{base}/openai/v1")}}}));
+        entries.push(
+            json!({"id":"bad-route","type":"chat","limit":{"context":100},
+            "api":{"chat-completions":{"base_url":"https://opencode.ai.example/openai/v1"}}}),
+        );
+        let catalog = provider
+            .parse_catalog(&json!({"data": entries}), base)
+            .unwrap();
+        assert_eq!(
+            catalog.unavailable,
+            [
+                "bad-route",
+                "invalid-limit",
+                "invalid-tools",
+                "invalid-type"
+            ]
+        );
+        let models = catalog.models;
+        assert_eq!(models.len(), 4);
+        for (id, wire, route) in [
+            (
+                "kimi-k3",
+                WireFormat::OpenaiChatCompletions,
+                "openai/v1/chat/completions",
+            ),
+            (
+                "gpt-6-luna",
+                WireFormat::OpenaiResponses,
+                "openai/v1/responses",
+            ),
+            (
+                "claude-haiku-5-5",
+                WireFormat::AnthropicMessages,
+                "anthropic/v1/messages",
+            ),
+            (
+                "gemini-4-argon",
+                WireFormat::GoogleCloudCode,
+                "google/v1beta",
+            ),
+        ] {
+            let model = models.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.endpoint_override, Some(format!("{base}/{route}")));
+            assert_eq!(model.wire_format_override, Some(wire));
+            assert_eq!(model.enabled, id == "kimi-k3");
+            assert_eq!(model.n_ctx, 1000000);
+            assert_eq!(model.max_output_tokens, Some(32000));
+            assert!(model.supports_tools);
+            assert_eq!(model.supports_parallel_tools, id == "kimi-k3");
+            assert_eq!(model.pricing.as_ref().unwrap().cache_read, Some(0.3));
+        }
+        assert!(provider
+            .parse_catalog(&json!({"error":"unavailable"}), base)
+            .is_err());
+        assert!(provider
+            .parse_catalog(&json!({"data":[{"id":"no-metadata"}]}), base)
+            .is_err());
+        assert!(provider
+            .parse_catalog(&json!({"data":[]}), base)
+            .unwrap()
+            .models
+            .is_empty());
+    }
+
+    #[test]
+    fn opencode_go_defaults_to_official_usage_and_parses_documented_meters() {
+        let mut provider = OpenCodeProvider::default();
+        assert_eq!(
+            provider.effective_usage_endpoint(),
+            Some("https://opencode.ai/inference/go/v1/usage")
+        );
+        provider.models_dev_provider_id = "opencode".into();
+        assert_eq!(provider.effective_usage_endpoint(), None);
+        let usage = OpenCodeProvider::parse_usage_payload(&json!({"usage": {
+            "rolling": {"percent": 0, "status":"ok", "resetsAt":"2026-11-21T15:00:00.000Z"},
+            "weekly": {"percent":100,"status":"rate-limited","resetsAt":"2026-11-23T00:00:00.000Z"},
+            "monthly": {"percent":50,"status":"ok","resetsAt":"2026-12-01T00:00:00.000Z"}
+        }}));
+        let rolling = usage.rolling.unwrap();
+        let weekly = usage.weekly.unwrap();
+        let monthly = usage.monthly.unwrap();
+        assert_eq!(rolling.used_percent, 0.0);
+        assert_eq!(weekly.used_percent, 100.0);
+        assert_eq!(weekly.status.as_deref(), Some("rate-limited"));
+        assert_eq!(monthly.used_percent, 50.0);
+        assert_eq!(
+            monthly.reset_at.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+    }
 
     #[test]
     fn opencode_usage_parser_preserves_go_quota_windows() {

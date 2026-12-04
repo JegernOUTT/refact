@@ -46,12 +46,17 @@ impl LlmWireAdapter for AnthropicAdapter {
                 &mut headers,
                 req.claude_code_identity.as_ref(),
             )?;
-        } else if is_github_copilot && !settings.api_key.is_empty() {
-            headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", settings.api_key))
-                    .map_err(|e| format!("invalid api_key for header: {e}"))?,
-            );
+        } else if !settings.api_key.is_empty()
+            && (is_github_copilot
+                || crate::provider_quirks::is_opencode_inference_endpoint(
+                    &settings.endpoint,
+                    "anthropic/v1/messages",
+                ))
+        {
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", settings.api_key))
+                .map_err(|e| format!("invalid api_key for header: {e}"))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
         } else if !settings.api_key.is_empty() {
             headers.insert(
                 "x-api-key",
@@ -1748,6 +1753,19 @@ mod tests {
             native_web_search_enabled: false,
             supports_cache_control: true,
         }
+    }
+
+    #[test]
+    fn opencode_anthropic_uses_bearer_auth() {
+        let mut settings = settings();
+        settings.api_key = "test-key".into();
+        settings.endpoint = "https://opencode.ai/inference/go/anthropic/v1/messages".into();
+        let req = LlmRequest::new("opencode/claude-haiku-5-5".into(), vec![
+            refact_core::chat_types::ChatMessage::new("user".into(), "hello".into()),
+        ]);
+        let http = AnthropicAdapter.build_http(&req, &settings).unwrap();
+        assert_eq!(http.headers[AUTHORIZATION], "Bearer test-key");
+        assert!(!http.headers.contains_key("x-api-key"));
     }
 
     #[test]

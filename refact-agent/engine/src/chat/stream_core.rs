@@ -460,7 +460,7 @@ fn apply_opencode_session_headers(
     if url.scheme() != "https"
         || url.host_str() != Some("opencode.ai")
         || url.port_or_known_default() != Some(443)
-        || !url.path().starts_with("/zen/go/")
+        || !(url.path().starts_with("/zen/go/") || url.path().starts_with("/inference/go/"))
     {
         return;
     }
@@ -5269,7 +5269,7 @@ mod tests {
 
     #[tokio::test]
     async fn opencode_go_headers_bind_to_conversation_and_provider_instance() {
-        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let url = "https://opencode.ai/inference/go/openai/v1/chat/completions";
         let mut model = model_record("opencode");
         model.endpoint = url.to_string();
         let app = app_with_privacy_policy(privacy_policy("opencode")).await;
@@ -5322,6 +5322,7 @@ mod tests {
         for rejected in [
             "https://example.com/zen/go/v1/chat/completions",
             "https://opencode.ai/zen/v1/chat/completions",
+            "https://opencode.ai/inference/openai/v1/chat/completions",
             "http://opencode.ai/zen/go/v1/chat/completions",
             "https://opencode.ai:8443/zen/go/v1/chat/completions",
         ] {
