@@ -364,7 +364,8 @@ function PythonApprovalPrompt({
               <ScrollText
                 text={command}
                 label={
-                  request.tool_name === "skill_activate_source"
+                  request.tool_name === "skill_activate_source" ||
+                  request.tool_name === "skill_install"
                     ? "Staged skill review"
                     : "Command"
                 }
@@ -409,7 +410,10 @@ function PythonApprovalPrompt({
           >
             {request.tool_name === "skill_activate_source"
               ? "Enable for this chat"
-              : "Allow once"}
+              : request.tool_name === "skill_install" &&
+                  command?.startsWith("Install these exact files")
+                ? "Install reviewed skill"
+                : "Allow once"}
           </Button>
           {permits && (
             <Button

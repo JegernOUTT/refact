@@ -50,15 +50,23 @@ claim of equal bytes. Catalog records without actionable locators are discovery
 only. Anonymous exact IDs expire with the catalog cache; repeat the original
 search if necessary. Cached configured GitHub marketplaces can be refreshed from
 the marketplace. One-off HTTPS sources do not require marketplace registration.
-Git is HTTPS-only, with explicit optional ref and relative path; SSH, local Git
-transport, arbitrary archives, and redirects are not supported.
+The source accepts public HTTPS Git (optional ref/path), direct ZIP or raw SKILL.md
+(defaulting to HTTPS only), and authorized workspace packs. Format is determined
+by bytes; an HTML page is not a skill. A standalone SKILL.md does not fetch links.
 
-`skill_activate_source` takes the same selector and the exact inspected
-`candidate_id`. It resolves again, rejects stale IDs and requires person-only
-approval before adding instructions to the live chat. Temporary activation does
-not install a pack, grant callable tools, expand companion references, or run
-scripts. `skill_tool_search` remains exclusively for tools from eligible active
-skills. Marketplace clients can inspect via `POST /v1/skills/marketplace/inspect`
-and install via `POST /v1/skills/marketplace/install` with `source`, optional
-`git_ref`/`path`, the inspected `candidate_id`, and `scope` (`local` or `global`).
-Remote requests additionally require the client's explicit `allow_network: true`.
+`skill_install` takes the same selector, the exact inspected `candidate_id`, and
+`scope="local"` or `scope="global"`. It stages the complete selected pack and
+shows its review before asking a person to approve publication. First installs
+never overwrite; `replace=true` is an explicit replacement request. Install does
+not activate the pack or grant execution permission. See `ext/SKILL_REVIEW.md`
+for exact review and receipt semantics.
+
+`skill_activate_source` takes the same selector and exact inspected candidate ID.
+It resolves again, rejects stale IDs, and separately requires person-only
+approval before enabling instructions in the live chat. Temporary activation does
+not install the pack or grant callable tools. `skill_tool_search` only lists tools
+from eligible active skills.
+
+Marketplace clients use `POST /v1/skills/marketplace/inspect` and then
+`POST /v1/skills/marketplace/stage`; post only the approved `{stage_id,digest}`
+to `/v1/skills/marketplace/install`. Remote source reads require `allow_network`.

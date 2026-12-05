@@ -188,6 +188,27 @@ impl StagedSkill {
         .expect("staged selector and revision were validated")
     }
 
+    /// Explicit replacement after reviewing the installed baseline, including a changed upstream.
+    pub fn replacement_record(&self, prior: &InstalledSkill, now_ms: u64) -> InstalledSkill {
+        InstalledSkill::new(
+            prior.id().clone(),
+            self.requested.clone(),
+            self.resolved.clone(),
+            self.tree.digest(),
+            prior.installed_at_ms(),
+            now_ms.max(prior.updated_at_ms()),
+        )
+        .expect("validated staged selector and ordered timestamps")
+    }
+
+    pub fn requested(&self) -> &RequestedSelector {
+        &self.requested
+    }
+
+    pub fn resolved(&self) -> &ResolvedRevision {
+        &self.resolved
+    }
+
     pub fn tree(&self) -> &TreeSnapshot {
         &self.tree
     }

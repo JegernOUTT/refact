@@ -134,13 +134,156 @@ pub(crate) struct ResolvedSource {
     pub version: Option<String>,
     pub provider: Option<refact_skills::catalog::CatalogProvider>,
     pub review_origin: String,
-    pub clawhub_identity: Option<(String, String, String)>,
     pub public_preview: bool,
+    pub install_origin: InstallOrigin,
+}
+
+/// Transport-resolved, engine-owned inputs to durable provenance; no credentials.
+#[derive(Clone)]
+pub(crate) struct InstallOrigin {
+    locator: PackSource,
+    catalog_id: Option<String>,
+    clawhub: Option<(String, String, String)>,
+    workspace: Option<PathBuf>,
+    marketplace: Option<(market::ExtensionsMarketplaceSource, String)>,
+    pub marketplace_item: Option<market::MarketplaceItem>,
+    pub review_origin: String,
+    pub public_preview: bool,
+}
+
+impl InstallOrigin {
+    pub fn provenance(
+        &self,
+        candidate: &ResolvedPack,
+    ) -> Result<
+        (
+            refact_skills::provenance::RequestedSelector,
+            refact_skills::provenance::ResolvedRevision,
+        ),
+        String,
+    > {
+        use refact_skills::provenance::{
+            PackageRequest, RequestedSelector as Selector, ResolvedRevision as Exact, Sha256Digest,
+        };
+        let digest = || {
+            Sha256Digest::try_from(candidate.metadata.revision.clone()).map_err(|e| e.to_string())
+        };
+        let join = |prefix: &str| {
+            [prefix, &candidate.metadata.path]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        if let Some((owner, slug, version)) = &self.clawhub {
+            return Ok((
+                Selector::ClawHub {
+                    owner: owner.clone(),
+                    slug: slug.clone(),
+                    version: PackageRequest::Exact {
+                        version: version.clone(),
+                    },
+                },
+                Exact::ClawHub {
+                    version: version.clone(),
+                },
+            ));
+        }
+        Ok(match &self.locator {
+            PackSource::Local {
+                path,
+            } => (
+                Selector::Workspace {
+                    root: self
+                        .workspace
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .ok_or("Invalid source workspace")?
+                        .into(),
+                    path: join(path),
+                },
+                Exact::Snapshot {
+                    source_digest: digest()?,
+                },
+            ),
+            PackSource::Git {
+                repository,
+                git_ref,
+                path,
+            } => (
+                Selector::Git {
+                    repository: repository.to_string(),
+                    reference: git_ref.clone(),
+                    path: join(path),
+                    catalog_id: self.catalog_id.clone(),
+                },
+                Exact::Git {
+                    commit: candidate.metadata.revision.clone(),
+                },
+            ),
+            PackSource::Bundle {
+                url,
+                path,
+            } => (
+                Selector::Web {
+                    url: url.to_string(),
+                    path: join(path),
+                    catalog_id: self.catalog_id.clone(),
+                },
+                Exact::Snapshot {
+                    source_digest: digest()?,
+                },
+            ),
+            PackSource::Marketplace {
+                id,
+                item,
+            } => {
+                let (definition, path) = self
+                    .marketplace
+                    .as_ref()
+                    .ok_or("Missing marketplace source identity")?;
+                if definition.source_kind == market::MarketplaceSourceKind::BuiltinEmbedded
+                    && item.is_some()
+                {
+                    (
+                        Selector::Embedded {
+                            source_id: id.clone(),
+                            item_id: item.clone().unwrap(),
+                        },
+                        Exact::Embedded {
+                            bundle_digest: digest()?,
+                        },
+                    )
+                } else {
+                    let canonical_reference = definition
+                        .repo_url
+                        .as_deref()
+                        .and_then(|url| pack::https_url(url).ok())
+                        .map(|url| url.to_string());
+                    (
+                        Selector::Marketplace {
+                            source_id: id.clone(),
+                            item_id: item.clone(),
+                            path: join(path),
+                            canonical_reference,
+                        },
+                        Exact::Snapshot {
+                            source_digest: digest()?,
+                        },
+                    )
+                }
+            }
+        })
+    }
 }
 
 impl SourceContext<'_> {
     pub async fn resolve(&self, input: SourceInput) -> Result<ResolvedSource, E> {
         let source = input.source;
+        let mut resolved_locator = source.clone();
+        let mut workspace = None;
+        let mut marketplace = None;
+        let mut marketplace_item = None;
         let mut identity = serde_json::to_string(&source).map_err(|_| E::InvalidSource)?;
         if let Some(id) = &input.catalog_id {
             identity.push_str(id);
@@ -163,7 +306,7 @@ impl SourceContext<'_> {
                 } else {
                     let mut url = url.clone();
                     url.set_query(None);
-                    format!("ZIP: {url} (subdirectory: {path})")
+                    format!("HTTPS: {url} (subdirectory: {path})")
                 }
             }
             PackSource::Marketplace {
@@ -180,6 +323,7 @@ impl SourceContext<'_> {
                 }
                 let canonical = dunce::canonicalize(self.project).map_err(|_| E::NotFound)?;
                 identity.push_str(canonical.to_str().ok_or(E::UnsafePath)?);
+                workspace = Some(canonical.clone());
                 let tree = pack::directory_tree(&canonical, path).await?;
                 self.audit(&canonical.join(path), &tree)?;
                 pack::resolve_tree(tree, &identity, None)?
@@ -192,21 +336,10 @@ impl SourceContext<'_> {
                 if !self.network {
                     return Err(E::NotAllowed);
                 }
-                let repo = repository.clone();
-                let addrs = public_addresses(&repo).await?;
-                let proxy = GitTunnel::bind(&repo, addrs).await?;
-                let proxy_address = proxy.url.clone();
-                let git_ref = git_ref.clone();
-                let path = path.clone();
-                let (tree, commit) = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    tokio::task::spawn_blocking(move || {
-                        git_tree(repo, git_ref, &path, &proxy_address)
-                    }),
-                )
-                .await
-                .map_err(|_| E::Unavailable)?
-                .map_err(|_| E::Unavailable)??;
+                let auth = configured_auth(self.app, repository).await?;
+                public_preview = auth.is_none();
+                let (tree, commit) =
+                    fetch_git(repository.clone(), git_ref.clone(), path.clone(), auth).await?;
                 pack::resolve_tree(tree, &identity, Some(&commit))?
             }
             PackSource::Bundle {
@@ -221,15 +354,48 @@ impl SourceContext<'_> {
                 } else {
                     None
                 };
-                let bytes = download(url, HTTP_LIMIT).await?;
-                let path = path.clone();
-                let tree = tokio::task::spawn_blocking(move || zip_tree(bytes, &path))
+                let auth = if inventory.is_none() {
+                    configured_auth(self.app, url).await?
+                } else {
+                    None
+                };
+                public_preview &= auth.is_none();
+                let download = download_with_auth(url, HTTP_LIMIT, auth.as_ref()).await;
+                let subdirectory = path.clone();
+                if let Some(inventory) = inventory {
+                    let tree = tokio::task::spawn_blocking({
+                        let bytes = download?;
+                        move || zip_tree(bytes, &subdirectory)
+                    })
                     .await
                     .map_err(|_| E::Unavailable)??;
-                if let Some(inventory) = inventory {
                     verify_clawhub_inventory(&tree, &inventory)?;
+                    pack::resolve_tree(tree, &identity, input.version.as_deref())?
+                } else {
+                    let sniffed = match download {
+                        Ok(bytes) => {
+                            tokio::task::spawn_blocking(move || direct_tree(bytes, &subdirectory))
+                                .await
+                                .map_err(|_| E::Unavailable)?
+                        }
+                        Err(E::NotFound) => Err(E::DirectPackRequired),
+                        Err(error) => return Err(error),
+                    };
+                    match sniffed {
+                        Ok(tree) => pack::resolve_tree(tree, &identity, None)?,
+                        Err(E::DirectPackRequired) if is_smart_git(url, auth.as_ref()).await? => {
+                            let (tree, commit) =
+                                fetch_git(url.clone(), None, path.clone(), auth).await?;
+                            resolved_locator = PackSource::Git {
+                                repository: url.clone(),
+                                git_ref: None,
+                                path: path.clone(),
+                            };
+                            pack::resolve_tree(tree, &identity, Some(&commit))?
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                pack::resolve_tree(tree, &identity, input.version.as_deref())?
             }
             PackSource::Marketplace {
                 id,
@@ -278,6 +444,7 @@ impl SourceContext<'_> {
                         review_origin.push_str(&format!(" — {url}"));
                     }
                 }
+                marketplace = Some((definition.clone(), path.to_owned()));
                 let tree = pack::directory_tree(&root, path).await?;
                 self.audit(&root.join(path), &tree)?;
                 // Cached checkout contents may differ from HEAD; the exact tree digest is the revision.
@@ -288,17 +455,27 @@ impl SourceContext<'_> {
                         return Err(E::NotFound);
                     }
                 }
+                marketplace_item = entry;
                 packs
             }
         };
         Ok(ResolvedSource {
             packs,
-            locator: source,
+            install_origin: InstallOrigin {
+                locator: resolved_locator.clone(),
+                catalog_id: input.catalog_id.clone(),
+                clawhub: input.clawhub.map(|v| (v.owner, v.slug, v.version)),
+                workspace,
+                marketplace,
+                marketplace_item,
+                review_origin: review_origin.clone(),
+                public_preview,
+            },
+            locator: resolved_locator,
             catalog_id: input.catalog_id,
             version: input.version,
             provider: input.provider,
             review_origin,
-            clawhub_identity: input.clawhub.map(|v| (v.owner, v.slug, v.version)),
             public_preview,
         })
     }
@@ -528,24 +705,131 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn download(url: &Url, max_bytes: usize) -> Result<Vec<u8>, E> {
-    let addrs = public_addresses(url).await?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .referer(false)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(12))
-        .resolve_to_addrs(url.host_str().ok_or(E::NotAllowed)?, &addrs)
-        .build()
-        .map_err(|_| E::Unavailable)?;
-    let mut response = client
-        .get(url.clone())
-        .send()
+struct SourceAuth {
+    username: String,
+    token: String,
+}
+
+async fn configured_auth(app: &AppState, url: &Url) -> Result<Option<SourceAuth>, E> {
+    // Exact source URL keys, not host-wide credentials, ambient Git helpers, or URL userinfo.
+    let path = if app.gcx.cmdline.secrets_yaml.is_empty() {
+        app.paths.config_dir.join("secrets.yaml")
+    } else {
+        crate::files_correction::canonical_path(&app.gcx.cmdline.secrets_yaml)
+    };
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return Ok(None);
+    };
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    file.take(256 * 1024 + 1)
+        .read_to_end(&mut bytes)
         .await
         .map_err(|_| E::Unavailable)?;
+    if bytes.len() > 256 * 1024 {
+        return Err(E::LimitExceeded);
+    }
+    let secrets: BTreeMap<String, serde_yaml::Value> =
+        serde_yaml::from_slice(&bytes).map_err(|_| E::Unavailable)?;
+    let key = |prefix: &str| format!("{prefix}{}", url.as_str());
+    let Some(token) = secrets
+        .get(&key("skill_source_token:"))
+        .and_then(|s| s.as_str())
+    else {
+        return Ok(None);
+    };
+    let username = secrets
+        .get(&key("skill_source_user:"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("oauth2");
+    if token.is_empty()
+        || username.is_empty()
+        || token.len() > 4096
+        || username.len() > 256
+        || token.chars().chain(username.chars()).any(char::is_control)
+        || username.contains(':')
+    {
+        return Err(E::NotAllowed);
+    }
+    Ok(Some(SourceAuth {
+        username: username.into(),
+        token: token.into(),
+    }))
+}
+
+fn redirect_target(current: &Url, location: &str, credentialed: bool) -> Result<Url, E> {
+    // A redirect never expands source authority, especially for authenticated requests.
+    if credentialed
+        || location.contains(['\\', '@'])
+        || location.chars().any(char::is_control)
+        || location.split('/').any(|part| {
+            matches!(
+                part.to_ascii_lowercase().replace("%2e", ".").as_str(),
+                "." | ".."
+            )
+        })
+    {
+        return Err(E::NotAllowed);
+    }
+    let next = current.join(location).map_err(|_| E::NotAllowed)?;
+    let next = pack::https_url(next.as_str()).map_err(|_| E::NotAllowed)?;
+    if next.origin() != current.origin() {
+        return Err(E::NotAllowed);
+    }
+    Ok(next)
+}
+
+async fn get_response(
+    url: &Url,
+    auth: Option<&SourceAuth>,
+    follow: bool,
+) -> Result<reqwest::Response, E> {
+    let mut current = url.clone();
+    for step in 0..=3 {
+        let addrs = public_addresses(&current).await?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(12))
+            .resolve_to_addrs(current.host_str().ok_or(E::NotAllowed)?, &addrs)
+            .build()
+            .map_err(|_| E::Unavailable)?;
+        let mut request = client.get(current.clone());
+        if let Some(auth) = auth {
+            request = request.basic_auth(&auth.username, Some(&auth.token));
+        }
+        let response = request.send().await.map_err(|_| E::Unavailable)?;
+        if response.status().is_redirection() {
+            if !follow || step == 3 {
+                return Err(E::NotAllowed);
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(E::NotAllowed)?;
+            current = redirect_target(&current, location, auth.is_some())?;
+        } else {
+            return Ok(response);
+        }
+    }
+    Err(E::NotAllowed)
+}
+
+async fn download(url: &Url, max_bytes: usize) -> Result<Vec<u8>, E> {
+    download_with_auth(url, max_bytes, None).await
+}
+
+async fn download_with_auth(
+    url: &Url,
+    max_bytes: usize,
+    auth: Option<&SourceAuth>,
+) -> Result<Vec<u8>, E> {
+    let mut response = get_response(url, auth, url.query().is_none()).await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(E::NotFound);
     }
@@ -634,6 +918,40 @@ fn verify_clawhub_inventory(tree: &SourceTree, expected: &[VersionFile]) -> Resu
     Ok(())
 }
 
+async fn is_smart_git(url: &Url, auth: Option<&SourceAuth>) -> Result<bool, E> {
+    let mut probe = url.clone();
+    probe
+        .path_segments_mut()
+        .map_err(|_| E::InvalidSource)?
+        .pop_if_empty()
+        .extend(["info", "refs"]);
+    probe.set_query(Some("service=git-upload-pack"));
+    let response = get_response(&probe, auth, false).await?;
+    Ok(response.status() == reqwest::StatusCode::OK
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|mime| {
+                mime.split(';').next() == Some("application/x-git-upload-pack-advertisement")
+            }))
+}
+
+fn direct_tree(bytes: Vec<u8>, subdir: &str) -> Result<SourceTree, E> {
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return zip_tree(bytes, subdir);
+    }
+    if !bytes.starts_with(b"---\n") && !bytes.starts_with(b"---\r\n") {
+        return Err(E::DirectPackRequired);
+    }
+    if !subdir.is_empty() {
+        return Err(E::NotFound);
+    }
+    let mut tree = SourceTree::default();
+    tree.insert("SKILL.md".into(), bytes)?;
+    Ok(tree)
+}
+
 fn zip_tree(bytes: Vec<u8>, subdir: &str) -> Result<SourceTree, E> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| E::UnsupportedTransport)?;
     if zip.len() > MAX_TREE_ENTRIES {
@@ -701,7 +1019,11 @@ impl Drop for GitTunnel {
 
 impl GitTunnel {
     async fn bind(url: &Url, addresses: Vec<SocketAddr>) -> Result<Self, E> {
-        let authority = format!("{}:443", url.host_str().ok_or(E::NotAllowed)?);
+        let authority = format!(
+            "{}:{}",
+            url.host_str().ok_or(E::NotAllowed)?,
+            url.port_or_known_default().ok_or(E::NotAllowed)?
+        );
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| E::Unavailable)?;
@@ -760,11 +1082,30 @@ async fn tunnel_one(
     let _ = tokio::time::timeout(Duration::from_secs(14), connect).await;
 }
 
+async fn fetch_git(
+    repo: Url,
+    git_ref: Option<String>,
+    path: String,
+    auth: Option<SourceAuth>,
+) -> Result<(SourceTree, String), E> {
+    let addresses = public_addresses(&repo).await?;
+    let proxy = GitTunnel::bind(&repo, addresses).await?;
+    let proxy_address = proxy.url.clone();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || git_tree(repo, git_ref, &path, &proxy_address, auth)),
+    )
+    .await
+    .map_err(|_| E::Unavailable)?
+    .map_err(|_| E::Unavailable)?
+}
+
 fn git_tree(
     url: Url,
     git_ref: Option<String>,
     subdir: &str,
     proxy: &str,
+    auth: Option<SourceAuth>,
 ) -> Result<(SourceTree, String), E> {
     let _slot = GIT_LANES.try_acquire().map_err(|_| E::Unavailable)?;
     let start = std::time::Instant::now();
@@ -791,7 +1132,21 @@ fn git_tree(
             Err(git2::Error::from_str("unexpected skill source TLS host"))
         }
     });
-    callbacks.credentials(|_, _, _| Err(git2::Error::from_str("no credentials for skill sources")));
+    let mut tried = false;
+    callbacks.credentials(|target, _, allowed| {
+        if !tried
+            && pack::https_url(target).ok().as_ref() == Some(&url)
+            && allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT)
+        {
+            tried = true;
+            if let Some(auth) = &auth {
+                return git2::Cred::userpass_plaintext(&auth.username, &auth.token);
+            }
+        }
+        Err(git2::Error::from_str(
+            "no matching skill source credentials",
+        ))
+    });
     let mut exceeded = false;
     callbacks.transfer_progress(|stats| {
         exceeded = stats.received_bytes() > GIT_LIMIT;
@@ -937,6 +1292,48 @@ mod tests {
         assert!(!serde_json::to_string(&packs[0].metadata)
             .unwrap()
             .contains("Hidden body"));
+    }
+
+    #[test]
+    fn direct_response_sniffs_content_without_crawling() {
+        let body = b"---\nname: notes\ndescription: Format meeting notes\n---\n[companion](scripts/run.sh)";
+        for bytes in [body.to_vec(), zip_bytes("notes/SKILL.md", body)] {
+            let tree = direct_tree(bytes, "").unwrap();
+            let packs =
+                pack::resolve_tree(tree, "https://any-origin.example/download", None).unwrap();
+            assert_eq!(packs.len(), 1);
+            assert_eq!(packs[0].files.len(), 1);
+            assert_eq!(packs[0].files["SKILL.md"], body);
+        }
+        assert!(matches!(
+            direct_tree(b"<html><a href='/notes.zip'>Pack</a></html>".to_vec(), ""),
+            Err(E::DirectPackRequired)
+        ));
+        let tree = direct_tree(b"---\nname: notes\n---\nnot compliant".to_vec(), "").unwrap();
+        assert!(pack::resolve_tree(tree, "fixture", None).is_err());
+    }
+
+    #[test]
+    fn redirects_cannot_expand_network_or_credential_authority() {
+        let origin = Url::parse("https://files.example/serve").unwrap();
+        assert_eq!(
+            redirect_target(&origin, "/pack", false).unwrap().as_str(),
+            "https://files.example/pack"
+        );
+        for location in [
+            "http://files.example/pack",
+            "//other.example/pack",
+            "https://127.0.0.1/pack",
+            "/../pack",
+            "/%2e%2e/pack",
+            "/pack?token=secret",
+        ] {
+            assert_eq!(
+                redirect_target(&origin, location, false),
+                Err(E::NotAllowed)
+            );
+        }
+        assert_eq!(redirect_target(&origin, "/pack", true), Err(E::NotAllowed));
     }
 
     #[test]

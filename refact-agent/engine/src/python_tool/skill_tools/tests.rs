@@ -327,6 +327,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         "skill_search",
         "skill_inspect",
         "skill_activate_source",
+        "skill_install",
         alias.as_str(),
         "fiction/echo@v1",
     ] {
@@ -459,4 +460,109 @@ assert a['data']['scope'] == 'chat' and not a['data']['installed']
     let snapshot = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
     assert!(snapshot.content.content_text_only().contains("Temporary skill"));
     assert!(!snapshot.content.content_text_only().contains("Shipped with Refact"));
+}
+#[tokio::test]
+async fn skill_install_requires_person_and_keeps_activation_separate() {
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let project = dir.path().join("project");
+    let source = project.join("packs/meeting-review");
+    fs::create_dir_all(source.join("references")).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        "---\nname: meeting-review\ndescription: Review meeting notes\n---\nReviewed instructions",
+    )
+    .unwrap();
+    fs::write(source.join("references/example.md"), "approved companion").unwrap();
+    let other = project.join("packs/other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        other.join("SKILL.md"),
+        "---\nname: other\ndescription: Another fixture skill\n---\nFixture",
+    )
+    .unwrap();
+    let target = project.join(".refact/skills/meeting-review");
+    let generation = app
+        .integrations
+        .ext_cache_generation
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let code = r#"
+s = await skill_search(query='meeting-review')
+assert not any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['results'])
+i = await skill_inspect(source='packs')
+assert len(i['data']['results']) == 2
+p = [x for x in i['data']['results'] if x['name'] == 'meeting-review'][0]
+try:
+    await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
+    assert False
+except PermissionError:
+    pass
+r = await skill_install(source='packs', candidate_id=p['candidate_id'], scope='local')
+assert r['data']['installed'] and not r['data']['activated'] and r['data']['revision'] == p['revision']
+s = await skill_search(query='meeting-review')
+assert any(x['name'] == 'meeting-review' and x['installed'] for x in s['data']['results'])
+'install-ok'
+"#;
+    let mut install = launch(&app, "install-snapshot", code.into());
+    let first = tokio::select! {
+        result = &mut install => panic!("Install ended before first approval: {:?}", result.unwrap()),
+        ask = await_ask(&app, "skill_install") => ask,
+    };
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &first, Decision::Deny)
+        .await
+        .unwrap();
+    let ask = tokio::select! {
+        result = &mut install => panic!("Install ended before second approval: {:?}", result.unwrap()),
+        ask = await_ask(&app, "skill_install") => ask,
+    };
+    assert!(!target.exists());
+    assert_eq!(
+        app.integrations
+            .ext_cache_generation
+            .load(std::sync::atomic::Ordering::Relaxed),
+        generation
+    );
+    fs::write(source.join("references/example.md"), "mutated after review").unwrap();
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await
+        .unwrap();
+    payload(&install.await.unwrap(), "install-ok");
+    assert_eq!(
+        fs::read_to_string(target.join("references/example.md")).unwrap(),
+        "approved companion"
+    );
+    assert!(!target.with_file_name("other").exists());
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    assert!(session
+        .lock()
+        .await
+        .skill_model_index
+        .contains("meeting-review"));
+    assert!(
+        app.integrations
+            .ext_cache_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > generation
+    );
+    let activation = launch(&app, "activate-installed", r#"
+i = await skill_inspect(source='.refact/skills/meeting-review')
+a = await skill_activate_source(source='.refact/skills/meeting-review', candidate_id=i['data']['results'][0]['candidate_id'])
+assert a['data']['scope'] == 'chat'
+'activation-is-separate'
+"#.into());
+    let ask = await_ask(&app, "skill_activate_source").await;
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    app.python_tool
+        .approvals
+        .decide(&app, CHAT, &ask, Decision::AllowOnce)
+        .await
+        .unwrap();
+    payload(&activation.await.unwrap(), "activation-is-separate");
+    assert!(!session.lock().await.active_skill_instances.is_empty());
 }

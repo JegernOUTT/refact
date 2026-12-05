@@ -1,6 +1,6 @@
 //! Metadata discovery and exact-source operations in an admitted Code Mode run.
 use refact_chat_api::PythonCallApproval;
-use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_SEARCH};
+use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_INSTALL, SKILL_SEARCH};
 use refact_skills::{
     pack_source::{self as pack, SourceRequest},
     search,
@@ -172,12 +172,27 @@ impl NestedDispatcher {
         let input = skill_sources::parse(&c.app, request)
             .await
             .map_err(source_error)?;
+        let candidate = if matches!(function, SKILL_INSTALL | SKILL_ACTIVATE_SOURCE) {
+            Some(
+                text("candidate_id")
+                    .filter(|id| {
+                        id.len() == 70
+                            && id.starts_with("pack1_")
+                            && id[6..].bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .ok_or(Error::InputSchema)?,
+            )
+        } else {
+            None
+        };
         let network = if let Some(url) = input.source.remote_url() {
+            let mut displayed = url.clone();
+            displayed.set_query(None);
             self.approve_skill_source(
                 function,
                 call_id,
                 kwargs,
-                format!("Read skill pack from {url}; no chat or repository context is sent"),
+                format!("Read skill pack from {displayed}; no chat or repository context is sent"),
                 ForcedAsk::SkillSourceAccess,
                 approval,
             )
@@ -195,13 +210,88 @@ impl NestedDispatcher {
         .resolve(input)
         .await
         .map_err(source_error)?;
+        if function == SKILL_INSTALL {
+            let selected =
+                pack::select(resolved.packs, candidate.as_deref()).map_err(source_error)?;
+            let item_id = selected.metadata.candidate_id.clone();
+            let revision = selected.metadata.revision.clone();
+            let destination = kwargs["scope"].as_str().ok_or(Error::InputSchema)?;
+            let (stage, review) = crate::ext::extensions_marketplace::prepare_resolved_install(
+                &c.app,
+                project,
+                destination,
+                item_id,
+                Default::default(),
+                kwargs["replace"].as_bool().unwrap_or(false),
+                resolved.install_origin,
+                selected,
+            )
+            .await
+            .map_err(Error::Source)?;
+            let preview = skill_review::install_preview(&review).map_err(Error::Source)?;
+            self.approve_skill_source(
+                function,
+                call_id,
+                kwargs,
+                preview,
+                ForcedAsk::SkillInstallation,
+                approval,
+            )
+            .await?;
+            let latest = self.live_skill_authority().await?;
+            if latest.2 != live.2 || ExecutionScope::from_thread(&latest.1) != scope {
+                return Err(Error::Stale);
+            }
+            let installed = crate::ext::extensions_marketplace::promote_skill(&c.app, stage)
+                .await
+                .map_err(Error::Source)?;
+            // Refresh discovery only. The regular refresh can apply configured startup activations.
+            if let Ok(index) = self
+                .installed_for_discovery(scope.as_ref(), &latest.1.model)
+                .await
+            {
+                let mut current = latest.0.lock().await;
+                if !current.closed
+                    && ExecutionScope::from_thread(&current.thread) == scope
+                    && current.effective_thread().model == latest.1.model
+                {
+                    let indices = index.indices();
+                    let count = index
+                        .available_indices()
+                        .iter()
+                        .filter(|skill| !skill.disable_model_invocation)
+                        .count();
+                    // Keep the already-authorized MCP projection, if present.
+                    const MCP_INDEX: &str =
+                        "\n## MCP skills (activate by typing the slash command)";
+                    let mut model_index = crate::ext::skills_context::model_index_text(&indices);
+                    let mut total = count;
+                    if let Some(i) = current.skill_model_index.find(MCP_INDEX) {
+                        let mcp = &current.skill_model_index[i..];
+                        total += mcp.lines().filter(|line| line.starts_with("- `/")).count();
+                        model_index.push_str(mcp);
+                    }
+                    current.skill_model_index = model_index;
+                    current.skills_available_count = total;
+                    current
+                        .thread
+                        .skills_status
+                        .get_or_insert_with(Default::default)
+                        .available_count = total;
+                    current.emit_skill_projection();
+                }
+            }
+            return Ok(
+                json!({"installed": true, "activated": false, "scope": installed.scope,
+                "name": installed.name, "candidate_id": installed.item_id, "revision": revision,
+                "digest": review.report.digest }),
+            );
+        }
         if function == SKILL_ACTIVATE_SOURCE {
             let origin = resolved.review_origin;
             let public_preview = resolved.public_preview;
-            let candidate = text("candidate_id")
-                .filter(|id| id.len() == 70 && id.starts_with("pack1_"))
-                .ok_or(Error::InputSchema)?;
-            let selected = pack::select(resolved.packs, Some(&candidate)).map_err(source_error)?;
+            let selected =
+                pack::select(resolved.packs, candidate.as_deref()).map_err(source_error)?;
             if !selected.metadata.model_invocable {
                 return Err(Error::Denied(
                     "This skill does not permit model invocation".into(),
