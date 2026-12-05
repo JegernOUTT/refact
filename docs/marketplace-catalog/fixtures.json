@@ -1,0 +1,766 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "skills-sh-list",
+      "provider_id": "skills-sh",
+      "operation": "browse",
+      "request": "GET /api/v1/skills?page=0&per_page=1",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "id": "example-fixture/notes-skills/format-notes",
+              "slug": "format-notes",
+              "name": "format-notes",
+              "source": "example-fixture/notes-skills",
+              "installs": 12,
+              "sourceType": "github",
+              "installUrl": "https://github.com/example-fixture/notes-skills",
+              "url": "https://skills.sh/example-fixture/notes-skills/format-notes"
+            }
+          ],
+          "pagination": {
+            "page": 0,
+            "perPage": 1,
+            "total": 2,
+            "hasMore": true
+          }
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "skills-sh",
+            "external_id": "example-fixture/notes-skills/format-notes",
+            "kind": "skill",
+            "name": "format-notes",
+            "description": null,
+            "version": null,
+            "catalog_url": "https://skills.sh/example-fixture/notes-skills/format-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": {
+          "page": 1
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "skills-sh-search",
+      "provider_id": "skills-sh",
+      "operation": "search",
+      "request": "GET /api/v1/skills/search?q=format+notes&limit=10",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "id": "example-fixture/notes-skills/format-notes",
+              "slug": "format-notes",
+              "name": "Format Notes",
+              "source": "example-fixture/notes-skills",
+              "installs": 12,
+              "sourceType": "github",
+              "installUrl": "https://github.com/example-fixture/notes-skills",
+              "url": "https://skills.sh/example-fixture/notes-skills/format-notes"
+            }
+          ],
+          "query": "format notes",
+          "searchType": "semantic",
+          "count": 1,
+          "durationMs": 12
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "skills-sh",
+            "external_id": "example-fixture/notes-skills/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": null,
+            "version": null,
+            "catalog_url": "https://skills.sh/example-fixture/notes-skills/format-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "skills-sh-oidc-rejected",
+      "provider_id": "skills-sh",
+      "operation": "search",
+      "request": "GET /api/v1/skills/search?q=notes",
+      "response": {
+        "status": 401,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "error": "unauthorized",
+          "message": "Missing or invalid OIDC token."
+        }
+      },
+      "expected": {
+        "items": [],
+        "next_page": null,
+        "diagnostics": [
+          {
+            "code": "provisioning-required"
+          }
+        ]
+      }
+    },
+    {
+      "id": "clawhub-search",
+      "provider_id": "clawhub",
+      "operation": "search",
+      "request": "GET /api/v1/search?q=notes&limit=10",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "results": [
+            {
+              "score": 0.54,
+              "version": "1.2.3",
+              "slug": "format-notes",
+              "displayName": "Format Notes",
+              "summary": "Format a sample set of meeting notes.",
+              "updatedAt": 1730000000000,
+              "ownerHandle": "example-fixture"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "clawhub",
+            "external_id": "example-fixture/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": "1.2.3",
+            "catalog_url": null,
+            "resolution": {
+              "kind": "clawhub-version",
+              "slug": "format-notes",
+              "version": "1.2.3",
+              "owner_handle": "example-fixture"
+            }
+          }
+        ],
+        "next_page": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "clawhub-list",
+      "provider_id": "clawhub",
+      "operation": "browse",
+      "request": "GET /api/v1/skills?limit=1",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "items": [
+            {
+              "createdAt": 1730000000000,
+              "tags": {
+                "latest": "1.2.3"
+              },
+              "latestVersion": {
+                "version": "1.2.3",
+                "createdAt": 1730000000000,
+                "changelog": "Example update."
+              },
+              "slug": "format-notes",
+              "displayName": "Format Notes",
+              "summary": "Format a sample set of meeting notes.",
+              "updatedAt": 1730000000000,
+              "ownerHandle": "example-fixture"
+            }
+          ],
+          "nextCursor": "synthetic-next-page"
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "clawhub",
+            "external_id": "example-fixture/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": "1.2.3",
+            "catalog_url": null,
+            "resolution": {
+              "kind": "clawhub-version",
+              "slug": "format-notes",
+              "version": "1.2.3",
+              "owner_handle": "example-fixture"
+            }
+          }
+        ],
+        "next_page": {
+          "cursor": "synthetic-next-page"
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "clawhub-list-terminal",
+      "provider_id": "clawhub",
+      "operation": "browse",
+      "request": "GET /api/v1/skills?limit=1&cursor=synthetic-next-page",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "items": [
+            {
+              "slug": "outline-notes",
+              "displayName": "Outline Notes",
+              "summary": null,
+              "updatedAt": 1730000000000,
+              "ownerHandle": "example-fixture",
+              "latestVersion": null
+            }
+          ],
+          "nextCursor": null
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "clawhub",
+            "external_id": "example-fixture/outline-notes",
+            "kind": "skill",
+            "name": "Outline Notes",
+            "description": null,
+            "version": null,
+            "catalog_url": null,
+            "resolution": null
+          }
+        ],
+        "next_page": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "clawhub-version",
+      "provider_id": "clawhub",
+      "operation": "resolve",
+      "request": "GET /api/v1/skills/format-notes/versions/1.2.3?ownerHandle=example-fixture",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "skill": {
+            "slug": "format-notes",
+            "displayName": "Format Notes"
+          },
+          "version": {
+            "version": "1.2.3",
+            "createdAt": 1730000000000,
+            "changelog": "Example update.",
+            "changelogSource": null,
+            "files": [
+              {
+                "path": "SKILL.md",
+                "size": 123,
+                "sha256": "8a574503eb58556de7f7be9a9e34a706688f58c48f10d9f74ffa9ee4079822c7",
+                "contentType": "text/markdown"
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "resolution": {
+          "kind": "clawhub-version",
+          "slug": "format-notes",
+          "version": "1.2.3",
+          "owner_handle": "example-fixture"
+        },
+        "files": [
+          {
+            "path": "SKILL.md",
+            "size": 123,
+            "sha256": "8a574503eb58556de7f7be9a9e34a706688f58c48f10d9f74ffa9ee4079822c7"
+          }
+        ]
+      }
+    },
+    {
+      "id": "clawhub-hosted-zip",
+      "provider_id": "clawhub",
+      "operation": "resolve",
+      "request": "GET /api/v1/download?slug=format-notes&ownerHandle=example-fixture&version=1.2.3",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/zip",
+          "Content-Disposition": "attachment; filename=\"format-notes-1.2.3.zip\""
+        },
+        "body": "UEsDBBQAAAAAAAAAIQDf3Sg7ewAAAHsAAAAIAAAAU0tJTEwubWQtLS0KbmFtZTogZm9ybWF0LW5vdGVzCmRlc2NyaXB0aW9uOiBGb3JtYXQgYSBzYW1wbGUgc2V0IG9mIG1lZXRpbmcgbm90ZXMuCi0tLQoKVXNlIHRoZSBleGFtcGxlIGhlYWRpbmdzIFN1bW1hcnkgYW5kIE5vdGVzLgpQSwMEFAAAAAAAAAAhAPYP1bJwAAAAcAAAAAoAAABfbWV0YS5qc29uewogICJvd25lcklkIjogImZpeHR1cmUtb3duZXIiLAogICJzbHVnIjogImZvcm1hdC1ub3RlcyIsCiAgInZlcnNpb24iOiAiMS4yLjMiLAogICJwdWJsaXNoZWRBdCI6IDE3MzAwMDAwMDAwMDAKfVBLAQIUAxQAAAAAAAAAIQDf3Sg7ewAAAHsAAAAIAAAAAAAAAAAAAACAAQAAAABTS0lMTC5tZFBLAQIUAxQAAAAAAAAAIQD2D9WycAAAAHAAAAAKAAAAAAAAAAAAAACAAaEAAABfbWV0YS5qc29uUEsFBgAAAAACAAIAbgAAADkBAAAAAA==",
+        "body_encoding": "base64"
+      },
+      "expected": {
+        "resolution": {
+          "kind": "clawhub-version",
+          "slug": "format-notes",
+          "version": "1.2.3",
+          "owner_handle": "example-fixture"
+        },
+        "files": [
+          {
+            "path": "SKILL.md",
+            "size": 123,
+            "sha256": "8a574503eb58556de7f7be9a9e34a706688f58c48f10d9f74ffa9ee4079822c7"
+          }
+        ]
+      }
+    },
+    {
+      "id": "clawhub-current-github-not-hosted",
+      "provider_id": "clawhub",
+      "operation": "resolve",
+      "request": "GET /api/v1/download?slug=format-notes&ownerHandle=example-fixture",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "sourceRef": "public-github",
+          "repo": "example-fixture/notes-skills",
+          "commit": "0123456789abcdef0123456789abcdef01234567",
+          "path": "skills/format-notes",
+          "contentHash": "8a574503eb58556de7f7be9a9e34a706688f58c48f10d9f74ffa9ee4079822c7",
+          "archiveUrl": "https://api.github.com/repos/example-fixture/notes-skills/zipball/0123456789abcdef0123456789abcdef01234567"
+        }
+      },
+      "expected": {
+        "resolution": null,
+        "diagnostics": [
+          {
+            "code": "unsupported"
+          }
+        ]
+      }
+    },
+    {
+      "id": "clawhub-exact-version-missing",
+      "provider_id": "clawhub",
+      "operation": "resolve",
+      "request": "GET /api/v1/download?slug=format-notes&ownerHandle=example-fixture&version=1.2.3",
+      "response": {
+        "status": 404,
+        "headers": {
+          "Content-Type": "text/plain;charset=UTF-8"
+        },
+        "body": "Version not found"
+      },
+      "expected": {
+        "resolution": null,
+        "diagnostics": [
+          {
+            "code": "not-found"
+          }
+        ]
+      }
+    },
+    {
+      "id": "skillsmp-search-inexact",
+      "provider_id": "skillsmp",
+      "operation": "search",
+      "request": "GET /api/v1/skills/search?q=notes&page=1&limit=2",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "skills": [
+              {
+                "id": "example-fixture-notes-skills-skills-format-notes-skill-md",
+                "name": "format-notes",
+                "author": "example-fixture",
+                "description": "Format a sample set of meeting notes.",
+                "githubUrl": "https://github.com/example-fixture/notes-skills/tree/main/skills/format-notes",
+                "skillUrl": "https://skillsmp.com/creators/example-fixture/notes-skills/skills-format-notes",
+                "stars": 3,
+                "updatedAt": 1730000000,
+                "contentLanguage": "en"
+              },
+              {
+                "id": "example-fixture-notes-skills-outline-notes-skill-md",
+                "name": "outline-notes",
+                "author": "example-fixture",
+                "description": "Format a sample set of meeting notes.",
+                "githubUrl": "https://github.com/example-fixture/notes-skills",
+                "skillUrl": "https://skillsmp.com/creators/example-fixture/notes-skills/skills-outline-notes",
+                "stars": 3,
+                "updatedAt": 1730000000,
+                "contentLanguage": null
+              }
+            ],
+            "pagination": {
+              "page": 1,
+              "limit": 2,
+              "total": 2,
+              "totalPages": 1,
+              "hasNext": true,
+              "hasPrev": false,
+              "totalIsExact": false
+            }
+          },
+          "meta": {
+            "requestId": "00000000-0000-4000-8000-000000000001",
+            "responseTimeMs": 15
+          }
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "skillsmp",
+            "external_id": "example-fixture-notes-skills-skills-format-notes-skill-md",
+            "kind": "skill",
+            "name": "format-notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": "https://skillsmp.com/creators/example-fixture/notes-skills/skills-format-notes",
+            "resolution": {
+              "kind": "github-skill-url",
+              "url": "https://github.com/example-fixture/notes-skills/tree/main/skills/format-notes"
+            }
+          },
+          {
+            "provider_id": "skillsmp",
+            "external_id": "example-fixture-notes-skills-outline-notes-skill-md",
+            "kind": "skill",
+            "name": "outline-notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": "https://skillsmp.com/creators/example-fixture/notes-skills/skills-outline-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": {
+          "page": 2
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "skillsmp-rate-limit",
+      "provider_id": "skillsmp",
+      "operation": "search",
+      "request": "GET /api/v1/skills/search?q=notes",
+      "response": {
+        "status": 429,
+        "headers": {
+          "Content-Type": "application/json",
+          "Retry-After": "42"
+        },
+        "body": {
+          "success": false,
+          "error": {
+            "code": "RATE_LIMITED",
+            "message": "Too many requests."
+          }
+        }
+      },
+      "expected": {
+        "items": [],
+        "next_page": null,
+        "diagnostics": [
+          {
+            "code": "rate-limited",
+            "retry_after_seconds": 42
+          }
+        ]
+      }
+    },
+    {
+      "id": "smithery-search",
+      "provider_id": "smithery",
+      "operation": "search",
+      "request": "GET /skills?q=notes&page=1&pageSize=20",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "skills": [
+            {
+              "id": "00000000-0000-4000-8000-000000000002",
+              "namespace": "example-fixture",
+              "slug": "format-notes",
+              "displayName": "Format Notes",
+              "description": "Format a sample set of meeting notes.",
+              "prompt": null,
+              "qualityScore": 0.5,
+              "gitUrl": null,
+              "verified": false,
+              "listed": true,
+              "createdAt": "2024-10-27T03:33:20.000Z"
+            }
+          ],
+          "pagination": {
+            "currentPage": 1,
+            "pageSize": 20,
+            "totalPages": 1,
+            "totalCount": 1
+          }
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "smithery",
+            "external_id": "example-fixture/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": null,
+            "resolution": null
+          }
+        ],
+        "next_page": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "agentskills-codes-search",
+      "provider_id": "agentskills-codes",
+      "operation": "search",
+      "request": "GET /api/v1/skills?q=notes&limit=1&offset=0",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "skills": [
+            {
+              "id": 202,
+              "name": "Format Notes",
+              "slug": "format-notes",
+              "author": "example-fixture",
+              "description": "Format a sample set of meeting notes.",
+              "category": "Writing",
+              "views": 10,
+              "installs": 2
+            }
+          ],
+          "total": 2,
+          "limit": 1,
+          "offset": 0
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "agentskills-codes",
+            "external_id": "202",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": "https://agentskills.codes/skills/format-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": {
+          "offset": 1
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "skillmd-browse",
+      "provider_id": "skillmd",
+      "operation": "browse",
+      "request": "GET /v1/skills?offset=0&limit=1",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "items": [
+            {
+              "slug": "example-fixture/format-notes",
+              "title": "Format Notes",
+              "description": "Format a sample set of meeting notes.",
+              "verified": false,
+              "raw_url": "https://api.skillmd.com/api/skills/example-fixture/format-notes/raw"
+            }
+          ],
+          "limit": 1,
+          "offset": 0
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "skillmd",
+            "external_id": "example-fixture/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": "https://skillmd.com/skills/example-fixture/format-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": {
+          "offset": 1
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "skillmd-search-pack-discovery-only",
+      "provider_id": "skillmd",
+      "operation": "search",
+      "request": "GET /v1/search?q=notes&limit=10",
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "q": "notes",
+          "items": [
+            {
+              "type": "pack",
+              "slug": "example-fixture/format-notes",
+              "title": "Format Notes",
+              "description": "Format a sample set of meeting notes.",
+              "verified": false,
+              "raw_url": "https://api.skillmd.com/api/skills/example-fixture/format-notes/raw"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "skillmd",
+            "external_id": "example-fixture/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": "https://skillmd.com/skills/example-fixture/format-notes",
+            "resolution": null
+          }
+        ],
+        "next_page": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "id": "openai-plugins-pinned-local-skill",
+      "provider_id": "openai-plugins",
+      "operation": "browse",
+      "request": "Read pinned tree at 0123456789abcdef0123456789abcdef01234567",
+      "tree": {
+        "repository": "https://github.com/openai/plugins",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "files": {
+          ".agents/plugins/marketplace.json": {
+            "name": "example-curated",
+            "interface": {
+              "displayName": "Fixture Catalog"
+            },
+            "plugins": [
+              {
+                "name": "notes",
+                "source": {
+                  "source": "local",
+                  "path": "./plugins/notes"
+                },
+                "policy": {
+                  "installation": "AVAILABLE",
+                  "authentication": "ON_INSTALL"
+                },
+                "category": "Productivity"
+              },
+              {
+                "name": "external",
+                "source": {
+                  "source": "url",
+                  "url": "https://github.com/example-fixture/external.git"
+                },
+                "category": "Productivity"
+              }
+            ]
+          },
+          "plugins/notes/.codex-plugin/plugin.json": {
+            "name": "notes",
+            "version": "1.0.0",
+            "description": "Tools for formatting sample notes.",
+            "skills": "./skills/",
+            "mcpServers": "./.mcp.json"
+          },
+          "plugins/notes/skills/format-notes/SKILL.md": "---\nname: format-notes\ndescription: Format a sample set of meeting notes.\n---\n\nUse the example headings Summary and Notes.\n"
+        }
+      },
+      "expected": {
+        "items": [
+          {
+            "provider_id": "openai-plugins",
+            "external_id": "plugins/notes/skills/format-notes",
+            "kind": "skill",
+            "name": "Format Notes",
+            "description": "Format a sample set of meeting notes.",
+            "version": null,
+            "catalog_url": null,
+            "resolution": {
+              "kind": "git-tree-skill",
+              "repository": "https://github.com/openai/plugins",
+              "commit": "0123456789abcdef0123456789abcdef01234567",
+              "path": "plugins/notes/skills/format-notes"
+            }
+          }
+        ],
+        "next_page": null,
+        "diagnostics": [
+          {
+            "code": "unsupported",
+            "external_id": "external"
+          }
+        ]
+      }
+    }
+  ]
+}

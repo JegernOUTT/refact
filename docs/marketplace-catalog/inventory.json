@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "evidence_checked": "2026-12-05",
+  "providers": [
+    {
+      "id": "skills-sh",
+      "label": "Skills.sh",
+      "status": "provisioning-required",
+      "base_url": "https://skills.sh",
+      "auth": "vercel-oidc-bearer",
+      "evidence": [
+        "https://skills.sh/docs/api",
+        "https://vercel.com/changelog/the-skills-sh-api-is-now-available"
+      ],
+      "operations": {
+        "browse": {
+          "status": "provisioning-required",
+          "request": "GET /api/v1/skills"
+        },
+        "search": {
+          "status": "provisioning-required",
+          "request": "GET /api/v1/skills/search"
+        },
+        "resolve": {
+          "status": "unsupported",
+          "note": "Discovery only in this contract; no unpinned installUrl or undocumented anonymous endpoint fallback."
+        }
+      }
+    },
+    {
+      "id": "clawhub",
+      "label": "ClawHub",
+      "status": "supported",
+      "base_url": "https://clawhub.ai",
+      "auth": "anonymous",
+      "evidence": [
+        "https://docs.openclaw.ai/clawhub/api",
+        "https://docs.openclaw.ai/clawhub/http-api",
+        "https://clawhub.ai/api/v1/openapi.json",
+        "https://github.com/openclaw/clawhub/blob/51c41ea09100285318c22556ed0ded063cc4a567/convex/downloads.ts",
+        "https://github.com/openclaw/clawhub/blob/51c41ea09100285318c22556ed0ded063cc4a567/convex/httpApiV1/skillsV1.ts"
+      ],
+      "operations": {
+        "browse": {
+          "status": "supported",
+          "request": "GET /api/v1/skills"
+        },
+        "search": {
+          "status": "supported",
+          "request": "GET /api/v1/search"
+        },
+        "resolve": {
+          "status": "supported",
+          "request": "GET /api/v1/skills/{slug}/versions/{version}?ownerHandle={owner}; GET /api/v1/download?slug={slug}&ownerHandle={owner}&version={version}",
+          "note": "Explicit hosted versions only; no automatic current GitHub handoff or tag fallback."
+        }
+      }
+    },
+    {
+      "id": "skillsmp",
+      "label": "SkillsMP",
+      "status": "supported",
+      "base_url": "https://skillsmp.com",
+      "auth": "anonymous-keyword",
+      "evidence": [
+        "https://skillsmp.com/openapi.json",
+        "https://skillsmp.com/developers"
+      ],
+      "operations": {
+        "browse": {
+          "status": "unsupported",
+          "note": "Keyword/creator lookup is not an unfiltered list."
+        },
+        "search": {
+          "status": "supported",
+          "request": "GET /api/v1/skills/search"
+        },
+        "hybrid_search": {
+          "status": "unsupported",
+          "note": "Authenticated pilot; official spec reports production 503."
+        },
+        "resolve": {
+          "status": "supported",
+          "note": "Only pass through a validated GitHub skill tree locator to the GitHub resolver; repo root alone is discovery only."
+        }
+      }
+    },
+    {
+      "id": "smithery",
+      "label": "Smithery",
+      "status": "provisioning-required",
+      "base_url": "https://api.smithery.ai",
+      "auth": "smithery-api-key-bearer",
+      "evidence": [
+        "https://smithery.mintlify.dev/docs/api-reference/skills/list-or-search-skills.md",
+        "https://smithery.mintlify.dev/docs/api-reference/skills/get-a-skill"
+      ],
+      "operations": {
+        "browse": {
+          "status": "provisioning-required",
+          "request": "GET /skills"
+        },
+        "search": {
+          "status": "provisioning-required",
+          "request": "GET /skills"
+        },
+        "resolve": {
+          "status": "unsupported",
+          "note": "gitUrl can be null; prompt and MCP server metadata are not skills packages. No package handoff in this contract."
+        }
+      }
+    },
+    {
+      "id": "agentskills-codes",
+      "label": "AgentSkills.codes",
+      "status": "supported",
+      "base_url": "https://agentskills.codes",
+      "auth": "anonymous",
+      "evidence": [
+        "https://agentskills.codes/developers",
+        "https://agentskills.codes/openapi.json"
+      ],
+      "operations": {
+        "browse": {
+          "status": "supported",
+          "request": "GET /api/v1/skills"
+        },
+        "search": {
+          "status": "supported",
+          "request": "GET /api/v1/skills"
+        },
+        "resolve": {
+          "status": "unsupported",
+          "note": "Documented ZIP may synthesize SKILL.md if upstream is gone; discovery only."
+        }
+      }
+    },
+    {
+      "id": "skillmd",
+      "label": "SkillMD",
+      "status": "supported",
+      "base_url": "https://api.skillmd.com",
+      "auth": "anonymous",
+      "evidence": [
+        "https://skillmd.com/openapi.json",
+        "https://github.com/skillmds/SkillMD/blob/main/docs/registry-api.md"
+      ],
+      "operations": {
+        "browse": {
+          "status": "supported",
+          "request": "GET /v1/skills"
+        },
+        "search": {
+          "status": "supported",
+          "request": "GET /v1/search"
+        },
+        "resolve": {
+          "status": "unsupported",
+          "note": "raw_url is one file and could truncate a pack; bundle integrity/provenance integration deferred."
+        }
+      }
+    },
+    {
+      "id": "openai-plugins",
+      "label": "OpenAI Plugins",
+      "status": "supported",
+      "base_url": "https://github.com/openai/plugins",
+      "auth": "public-git",
+      "evidence": [
+        "https://github.com/openai/plugins/blob/981b02c0c44058b595f3b4180002c3ae3c806d40/README.md",
+        "https://github.com/openai/plugins/blob/981b02c0c44058b595f3b4180002c3ae3c806d40/.agents/plugins/marketplace.json",
+        "https://github.com/openai/plugins/blob/981b02c0c44058b595f3b4180002c3ae3c806d40/plugins/figma/.codex-plugin/plugin.json"
+      ],
+      "operations": {
+        "browse": {
+          "status": "supported",
+          "request": "Read .agents/plugins/marketplace.json and local plugin manifests from one pinned git tree"
+        },
+        "search": {
+          "status": "unsupported",
+          "note": "Not a remote search API; consumer may filter normalized metadata locally."
+        },
+        "resolve": {
+          "status": "supported",
+          "note": "Only local manifest-declared skills in the same pinned repo tree; external plugin sources and non-skill plugin surfaces are out of scope."
+        }
+      }
+    }
+  ],
+  "bundled_baseline": {
+    "path": "refact-agent/engine/src/yaml_configs/extensions_marketplace_sources.json",
+    "version": 1,
+    "updated_at": "2026-04-26",
+    "groups": [
+      {
+        "source_kind": "builtin_embedded",
+        "enabled": false,
+        "parser_mode": "scan",
+        "ids": [
+          "refact-starter-skills",
+          "refact-starter-commands",
+          "refact-starter-subagents"
+        ]
+      },
+      {
+        "source_kind": "builtin_github",
+        "enabled": true,
+        "parser_mode": "scan",
+        "ids": [
+          "anthropics-skills",
+          "voltagent-awesome-agent-skills",
+          "voltagent-subagents",
+          "trailofbits-skills",
+          "alirezarezvani-claude-skills",
+          "claude-command-suite",
+          "rohitg00-claude-toolkit",
+          "affaan-everything-claude-code",
+          "jeremylongshore-plugins-skills",
+          "hyperskill-marketplace",
+          "vijaythecoder-awesome-agents",
+          "dl-ezo-claude-code-sub-agents",
+          "softaworks-agent-toolkit",
+          "awesome-claude-code",
+          "addyosmani-agent-skills",
+          "obra-superpowers",
+          "tonone-ai-tonone",
+          "bergside-awesome-design-skills",
+          "rebelytics-task-observer",
+          "farenhytee-supabase-sentinel"
+        ]
+      },
+      {
+        "source_kind": "builtin_github",
+        "enabled": true,
+        "parser_mode": "manifest",
+        "ids": [
+          "wshobson-agents"
+        ]
+      }
+    ]
+  }
+}
