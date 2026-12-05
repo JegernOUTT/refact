@@ -11,6 +11,10 @@ user-invocable: false
 3. Present candidate IDs, paths, schema, tool budget and test plan. Use `ask_questions` before writing. Follow the current shipped subagent schema in `.refact/subagents/`, including required fields and an appropriate schema revision; do not invent keys or mix schemas from another product.
 4. Reread and validate discovery, effective tools and output with a harmless authorized task, such as reporting two local documentation paths. Check that unavailable tools are not assumed or inherited and that the result fits the intended contract. Report any reload requirements and checks not run.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-agents](../../capabilities/refact-agents/SKILL.md)

@@ -10,6 +10,10 @@ user-invocable: false
 - Locate real definitions, callers and tests before explaining behavior. Show only the most useful source snippets and cite paths. Label uncertainty and separate an example from the actual implementation. For a large topic, use a focused research child with an explicitly restricted read-only list and verify the results yourself.
 - Prefer read-only inspection and dry runs. For side-effecting demos, installs, service processes or scheduled work, explain effects, obtain explicit consent and clean up temporary state. Don't write project knowledge in this mode. An available shell or MCP tool is not proof of read-only behavior or authorization.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-code-navigation](../../capabilities/refact-code-navigation/SKILL.md)

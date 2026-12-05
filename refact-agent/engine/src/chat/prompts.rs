@@ -1695,6 +1695,10 @@ pub(super) async fn prepend_with_workspace_discovery(
             _ => {
                 let base_prompt =
                     get_mode_system_prompt(app.clone(), mode_id, Some(model_id)).await;
+                let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(
+                    &canonical_mode,
+                    &base_prompt,
+                );
                 let system_message_content = system_prompt_add_extra_instructions(
                     app.clone(),
                     base_prompt,
@@ -1704,11 +1708,14 @@ pub(super) async fn prepend_with_workspace_discovery(
                     mode_id,
                 )
                 .await;
-                let msg = ChatMessage {
+                let mut msg = ChatMessage {
                     role: "system".to_string(),
                     content: ChatContent::SimpleText(system_message_content),
                     ..Default::default()
                 };
+                if let Some(startup) = startup {
+                    startup.mark_preamble(&mut msg);
+                }
                 stream_back_to_user.push_in_json(serde_json::json!(msg));
                 messages.insert(0, msg);
             }

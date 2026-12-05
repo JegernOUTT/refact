@@ -12,6 +12,10 @@ user-invocable: false
 
 Example: Propose `git status --short` to inspect local changes without modifying them, then summarize what it shows.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-shell-processes](../../capabilities/refact-shell-processes/SKILL.md)

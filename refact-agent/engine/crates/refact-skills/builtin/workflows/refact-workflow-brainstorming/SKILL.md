@@ -11,6 +11,10 @@ user-invocable: false
 3. Compare two or three credible approaches and trade-offs. Lead with a recommendation and explain why. Present the design in sections sized to the problem: architecture and components, data flow and failure paths, testing, and rollout if relevant. Check agreement as you go. Ask whether the user wants a visual companion before rendering one. Use diagrams or mockups when they clarify a choice, not as a substitute for explaining the design or as a reason to edit product files.
 4. Summarize the agreed goal, non-goals, chosen design and alternatives, user flows/interfaces, edge cases, verification and unresolved decisions. Ask for explicit approval before handing off to Plan (or implementation if requested after approval). Do not write product code, edit project files, or scaffold in Brainstorming, even for a small idea.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-code-navigation](../../capabilities/refact-code-navigation/SKILL.md)

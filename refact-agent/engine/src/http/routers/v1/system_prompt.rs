@@ -53,6 +53,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_activation_api_resolves_review_task_planner_and_plan_separately() {
+        use crate::ext::skill_activation::StartupWorkflow;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, app) = make_app_with_workspace(dir.path()).await;
+        for (requested, canonical, expects_startup) in [
+            ("REVIEW", "review", true),
+            (" TASK_PLANNER ", "task_planner", true),
+            ("PLAN", "plan", false),
+        ] {
+            let chat_id = format!("workflow-preview-{canonical}");
+            let session = get_or_create_session_with_trajectory(
+                app.clone(), &app.chat.sessions, &chat_id,
+            ).await.unwrap();
+            session.lock().await.thread.mode = canonical.into();
+            let post = PrependSystemPromptPost {
+                messages: vec![ChatMessage::new("user".into(), "hello".into())],
+                chat_meta: ChatMeta {
+                    chat_id,
+                    chat_mode: requested.into(),
+                    include_project_info: false,
+                    ..Default::default()
+                },
+            };
+            let response = handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
+                State(app.clone()), serde_json::to_vec(&post).unwrap().into(),
+            ).await.unwrap();
+            let preview: PrependSystemPromptResponse = serde_json::from_slice(
+                &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+            ).unwrap();
+            assert_eq!(preview.messages[0].role, "system");
+            assert_eq!(StartupWorkflow::from_preamble(canonical, &preview.messages).is_some(), expects_startup);
+            assert_eq!(preview.messages.iter().filter(|message| message.role == "system").count(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn code_mode_preview_freezes_projected_schemas() {
         let dir = tempfile::tempdir().unwrap();
         let (_, app) = make_app_with_workspace(dir.path()).await;

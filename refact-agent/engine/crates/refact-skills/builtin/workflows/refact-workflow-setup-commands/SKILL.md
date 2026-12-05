@@ -13,6 +13,10 @@ user-invocable: false
 
 Example: A project-local formatting *check* is a one-shot command; a reusable prompt to explain a selected function is a toolbox action.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-integrations-models](../../capabilities/refact-integrations-models/SKILL.md)

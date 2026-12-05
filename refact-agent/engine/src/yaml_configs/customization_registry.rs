@@ -861,16 +861,8 @@ mod tests {
     }
 
     fn read_default_mode_file(filename: &str) -> String {
-        std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("crates")
-                .join("refact-yaml-configs")
-                .join("src")
-                .join("defaults")
-                .join("modes")
-                .join(filename),
-        )
-        .unwrap_or_default()
+        crate::yaml_configs::project_configs_bootstrap::embedded_default("modes", filename)
+            .unwrap_or_default()
     }
 
     fn write_file(path: &Path, content: &str) {

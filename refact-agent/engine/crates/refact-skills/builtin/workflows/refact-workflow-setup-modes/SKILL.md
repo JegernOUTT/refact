@@ -11,6 +11,10 @@ user-invocable: false
 3. Use the real `ModeConfig` fields and supported prompt/template variables, comparing to shipped examples. A new config starts at `schema_version: 1`; increment that config's own revision on change. For overlays, confirm `base`, `match_models` and `override` behavior; don't replicate the full base by accident. Leave confirmation and access settings in configuration rather than trying to enforce them with prose.
 4. Write only approved configs. Reread and verify parse/discovery, selector or model match, effective allowlist, category flags and confirmation defaults in a fresh mode chat or inspection surface, as available. Report anything still requiring reload or user testing.
 
+## Shipped mode instructions
+
+[Mode prompt](references/prompt.md)
+
 ## Capability guides
 
 - [refact-engine-operations](../../capabilities/refact-engine-operations/SKILL.md)
