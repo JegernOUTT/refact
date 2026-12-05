@@ -119,6 +119,7 @@ export function useLoadMoreHistory(options: LoadMoreHistoryOptions = {}) {
     retry,
     isLoading: active !== undefined && error === null,
     hasMore: pagination.hasMore,
+    cursor: pagination.cursor,
     error,
   };
 }

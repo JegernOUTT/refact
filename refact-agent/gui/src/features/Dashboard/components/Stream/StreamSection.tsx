@@ -3,9 +3,9 @@ import {
   useOrganizationData,
 } from "../../hooks/useOrganization";
 import { organizationItemKey } from "../../../../services/refact/organization";
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import classNames from "classnames";
-import { Virtuoso } from "react-virtuoso";
+import { Virtuoso, type ListRange } from "react-virtuoso";
 import { useAppSelector } from "../../../../hooks/useAppSelector";
 import { useLoadMoreHistory } from "../../../../hooks/useLoadMoreHistory";
 import { useDeleteTrajectoryMutation } from "../../../../services/refact/trajectories";
@@ -56,7 +56,8 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
   onOpenTask,
 }) => {
   const [deleteTrajectory] = useDeleteTrajectoryMutation();
-  const { loadMore, retry, isLoading, hasMore, error } = useLoadMoreHistory();
+  const { loadMore, retry, isLoading, hasMore, cursor, error } =
+    useLoadMoreHistory();
   const groups = useAppSelector((state) => selectStreamGroups(state, filter));
 
   const [expandedFamilies, setExpandedFamilies] = useState<Set<string>>(
@@ -120,7 +121,31 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
     organization.topics.currentData,
     organization.tags.currentData,
   ]);
-  const canLoadMoreChats = hasMore && filter.kind !== "task";
+  const canLoadMoreChats = cursor !== null && hasMore && filter.kind !== "task";
+  const isFiltered =
+    filter.query.trim().length > 0 ||
+    Boolean(filter.topicId && filter.topicId !== "all") ||
+    (filter.tagIds?.length ?? 0) > 0 ||
+    Boolean(filter.status && filter.status !== "all");
+  const needsAllChats =
+    isFiltered || filter.sort === "oldest" || filter.sort === "title";
+  const [reachedEndAt, setReachedEndAt] = useState<number>();
+  const shouldLoadMore =
+    canLoadMoreChats &&
+    (needsAllChats || entries.length === 0 || reachedEndAt === entries.length);
+
+  const handleRangeChanged = useCallback(
+    ({ endIndex }: ListRange) => {
+      setReachedEndAt(
+        endIndex === entries.length - 1 ? entries.length : undefined,
+      );
+    },
+    [entries.length],
+  );
+
+  useEffect(() => {
+    if (shouldLoadMore && !isLoading && !error) loadMore();
+  }, [shouldLoadMore, isLoading, error, loadMore, cursor]);
 
   const handleToggleFamily = useCallback((id: string) => {
     setExpandedFamilies((prev) => {
@@ -134,14 +159,6 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
   const handleTogglePeek = useCallback((id: string) => {
     setPeekId((prev) => (prev === id ? null : id));
   }, []);
-
-  const handleLoadMore = useCallback(() => {
-    if (error) {
-      retry();
-      return;
-    }
-    loadMore();
-  }, [error, loadMore, retry]);
 
   const handleOpen = useCallback(
     (item: StreamItem) => {
@@ -225,54 +242,40 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
   return (
     <OrganizationContext.Provider value={organization}>
       <div className={styles.container} data-testid="stream-section">
-        {(Boolean(filter.topicId && filter.topicId !== "all") ||
-          (filter.tagIds?.length ?? 0) > 0) && (
-          <div className={styles.scopeNote}>
-            Filtering loaded history only. Load older chats to include more.
-          </div>
-        )}
         {organization.assignments.currentData?.truncated && (
           <div className={styles.scopeNote} role="status">
             Some organization assignments are not shown. Items without metadata
             remain visible and cannot be edited here.
           </div>
         )}
-        {entries.length === 0 ? (
-          <div className={styles.empty}>
-            {filter.query.length > 0 ||
-            filter.kind !== "all" ||
-            Boolean(filter.topicId && filter.topicId !== "all") ||
-            (filter.tagIds?.length ?? 0) > 0 ||
-            (filter.status && filter.status !== "all")
-              ? "No matches in loaded history."
-              : "Nothing here yet."}
-          </div>
-        ) : (
+        {entries.length > 0 ? (
           <Virtuoso
             data={entries}
             overscan={200}
             className={styles.list}
             computeItemKey={(_index, entry) => entry.key}
             itemContent={renderEntry}
+            rangeChanged={handleRangeChanged}
           />
-        )}
-        {canLoadMoreChats ? (
+        ) : !canLoadMoreChats ? (
+          <div className={styles.empty}>
+            {isFiltered || filter.kind !== "all"
+              ? "No matches."
+              : "Nothing here yet."}
+          </div>
+        ) : null}
+        {canLoadMoreChats && error ? (
           <div className={styles.loadMore}>
-            <Button
-              size="sm"
-              variant="soft"
-              onClick={handleLoadMore}
-              disabled={isLoading}
-            >
-              {isLoading
-                ? "Loading older chats…"
-                : error
-                  ? "Retry loading older chats"
-                  : "Load older chats"}
+            <Button size="sm" variant="soft" onClick={retry}>
+              Retry loading older chats
             </Button>
-            {error ? (
-              <span className={styles.loadMoreError}>{error}</span>
-            ) : null}
+            <span className={styles.loadMoreError} role="alert">
+              {error}
+            </span>
+          </div>
+        ) : shouldLoadMore || (canLoadMoreChats && isLoading) ? (
+          <div className={styles.loadMore} role="status">
+            {isFiltered ? "Searching chat history…" : "Loading older chats…"}
           </div>
         ) : null}
       </div>

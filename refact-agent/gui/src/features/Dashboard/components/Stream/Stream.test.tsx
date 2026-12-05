@@ -147,6 +147,59 @@ const labeledTaxonomy = (kind: "topics" | "tags") => ({
 
 const ALL_FILTER = { kind: "all" as const, query: "" };
 
+function withOlderHistory(chats: ChatHistoryItem[]) {
+  const state = preloadedStateWith(chats);
+  return {
+    history: {
+      ...state.history,
+      pagination: {
+        ...state.history.pagination,
+        cursor: "older-page",
+        hasMore: true,
+      },
+    },
+  };
+}
+
+function historyPage(
+  variant: string,
+  trajectories: ReturnType<typeof trajectoryMeta>[],
+  next_cursor: string | null = null,
+) {
+  return {
+    topic: "history.list" as const,
+    variant,
+    payload: {
+      trajectories,
+      pagination: {
+        next_cursor,
+        has_more: next_cursor !== null,
+        total_count: 3,
+      },
+    },
+  };
+}
+
+function requestedHistoryPages(bus: ReturnType<typeof coreBusFixture>) {
+  return bus.controls.flatMap((control) =>
+    (control.replace ?? []).flatMap(({ topic, scope }) =>
+      topic === "history.list" && scope.kind === "project" && scope.variant
+        ? [scope.variant]
+        : [],
+    ),
+  );
+}
+
+function streamRange(endIndex: number) {
+  const calls = (globalThis as Record<string, unknown>).__VIRTUOSO_CALLS__ as {
+    rangeChanged?: (range: { startIndex: number; endIndex: number }) => void;
+  }[];
+  const rangeChanged = calls.at(-1)?.rangeChanged;
+  if (!rangeChanged)
+    throw new Error("Expected a dashboard stream range callback");
+  act(() => rangeChanged({ startIndex: 0, endIndex }));
+}
+
 describe("StreamSection", () => {
   it.each(["recent", "oldest", "title"])(
     "preserves ordered nonempty groups when sorting %s",
@@ -473,7 +526,7 @@ describe("StreamSection", () => {
       store.dispatch(stopEventBus());
       bus.close();
     });
-    fireEvent.click(screen.getByRole("button", { name: "Load older chats" }));
+    streamRange(1);
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Retry loading older chats" }),
@@ -685,8 +738,8 @@ describe("StreamSection", () => {
       topic_locked: false,
     });
   });
-  it("filters real loaded assignments while keeping unclassified history and pagination honest", async () => {
-    organizationFixture((kind) =>
+  it("applies Topics and Tags to older chats without scrolling", async () => {
+    const bus = organizationFixture((kind) =>
       kind === "items"
         ? {
             revision: 1,
@@ -698,11 +751,16 @@ describe("StreamSection", () => {
                 tag_ids: ["tag"],
               },
               emptyAssignment({ kind: "chat", id: "b" }),
+              {
+                ...emptyAssignment({ kind: "chat", id: "older" }),
+                topic_id: "topic",
+                tag_ids: ["tag"],
+              },
             ],
           }
         : labeledTaxonomy(kind),
     );
-    const state = preloadedStateWith([
+    const state = withOlderHistory([
       makeChat({ id: "a", title: "Classified" }),
       makeChat({ id: "b", title: "Unclassified" }),
     ]);
@@ -712,19 +770,7 @@ describe("StreamSection", () => {
         onOpenChat={vi.fn()}
         onOpenTask={vi.fn()}
       />,
-      {
-        preloadedState: {
-          ...state,
-          history: {
-            ...state.history,
-            pagination: {
-              ...state.history.pagination,
-              hasMore: true,
-              cursor: "older",
-            },
-          },
-        },
-      },
+      { preloadedState: state },
     );
     await waitFor(() =>
       expect(screen.getByText("Interface")).toBeInTheDocument(),
@@ -739,11 +785,16 @@ describe("StreamSection", () => {
     );
     expect(screen.getByText("Classified")).toBeInTheDocument();
     expect(screen.queryByText("Unclassified")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(requestedHistoryPages(bus)).toEqual(["older-page"]),
+    );
+    bus.push(
+      historyPage("older-page", [
+        trajectoryMeta("older", "Older classified chat"),
+      ]),
+    );
     expect(
-      screen.getByText(/Filtering loaded history only/),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Load older chats" }),
+      await screen.findByText("Older classified chat"),
     ).toBeInTheDocument();
     rerender(
       <StreamSection
@@ -754,6 +805,7 @@ describe("StreamSection", () => {
     );
     expect(screen.getByText("Unclassified")).toBeInTheDocument();
     expect(screen.queryByText("Classified")).not.toBeInTheDocument();
+    expect(screen.queryByText("Older classified chat")).not.toBeInTheDocument();
   });
   it("keeps a valid root filterable and editable beside a forbidden orphan", async () => {
     organizationFixture((kind) =>
@@ -958,134 +1010,111 @@ describe("StreamSection", () => {
     expect(screen.getByTestId("stream-peek-a")).toBeInTheDocument();
   });
 
-  it("offers pagination when older chats are available", () => {
-    const preloadedState = preloadedStateWith([
-      makeChat({ id: "a", title: "Current" }),
-    ]);
-    render(
-      <StreamSection
-        filter={ALL_FILTER}
-        onOpenChat={vi.fn()}
-        onOpenTask={vi.fn()}
-      />,
-      {
-        preloadedState: {
-          ...preloadedState,
-          history: {
-            ...preloadedState.history,
-            pagination: {
-              cursor: "older-page",
-              hasMore: true,
-              totalCount: 51,
-              generation: 1,
-            },
-          },
-        },
-      },
-    );
-
-    expect(
-      screen.getByRole("button", { name: "Load older chats" }),
-    ).toBeInTheDocument();
-  });
-
-  it("keeps loading older chats available when the current search is empty", () => {
-    const preloadedState = preloadedStateWith([
-      makeChat({ id: "a", title: "Current" }),
-    ]);
-    render(
-      <StreamSection
-        filter={{ kind: "chat", query: "older" }}
-        onOpenChat={vi.fn()}
-        onOpenTask={vi.fn()}
-      />,
-      {
-        preloadedState: {
-          ...preloadedState,
-          history: {
-            ...preloadedState.history,
-            pagination: {
-              cursor: "older-page",
-              hasMore: true,
-              totalCount: 51,
-              generation: 1,
-            },
-          },
-        },
-      },
-    );
-
-    expect(
-      screen.getByText("No matches in loaded history."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Load older chats" }),
-    ).toBeInTheDocument();
-  });
-
-  it("loads the next history page when requested", async () => {
-    const preloadedState = preloadedStateWith([
-      makeChat({ id: "current", title: "Current" }),
-    ]);
+  it("loads older chats only when browsing reaches the end of the visible list", async () => {
     const bus = coreBusFixture([
-      {
-        topic: "history.list",
-        variant: "older-page",
-        payload: {
-          trajectories: [trajectoryMeta("older", "Older flat chat")],
-          pagination: { next_cursor: null, has_more: false, total_count: 2 },
-        },
-      },
+      historyPage("older-page", [trajectoryMeta("older", "Older flat chat")]),
     ]);
     server.use(...bus.handlers);
-    const { store } = render(
+    onTestFinished(() => bus.close());
+    const { store } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
         onOpenTask={vi.fn()}
       />,
       {
-        preloadedState: {
-          ...preloadedState,
-          config: {
-            host: "web",
-            engineServed: true,
-            lspPort: 8001,
-            themeProps: {},
-          },
-          history: {
-            ...preloadedState.history,
-            pagination: {
-              cursor: "older-page",
-              hasMore: true,
-              totalCount: 2,
-              generation: 1,
-            },
-          },
-        },
+        preloadedState: withOlderHistory([
+          makeChat({ id: "current", title: "Current" }),
+        ]),
       },
     );
+    await waitFor(() => expect(bus.controls.length).toBeGreaterThan(0));
+    streamRange(0);
+    expect(requestedHistoryPages(bus)).toEqual([]);
+    expect(
+      screen.queryByRole("button", { name: "Load older chats" }),
+    ).not.toBeInTheDocument();
 
-    store.dispatch(startEventBus());
-    onTestFinished(() => {
-      store.dispatch(stopEventBus());
-      bus.close();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Load older chats" }));
+    streamRange(1);
+    streamRange(1);
+    expect(await screen.findByText("Older flat chat")).toBeInTheDocument();
+    expect(screen.getByText("Current")).toBeInTheDocument();
+    expect(store.getState().history.pagination.hasMore).toBe(false);
+    expect(requestedHistoryPages(bus)).toEqual(["older-page"]);
+  });
 
-    await waitFor(() => {
-      expect(
-        bus.controls.flatMap((control) => control.replace ?? []),
-      ).toContainEqual({
-        topic: "history.list",
-        scope: {
-          kind: "project",
-          project_id: "project-test",
-          variant: "older-page",
+  it.each([
+    { query: "needle", matchOnFirstPage: true, expected: "Needle at the end" },
+    { query: "needle", matchOnFirstPage: false, expected: "Needle at the end" },
+    { query: "missing", matchOnFirstPage: false, expected: "No matches." },
+  ])(
+    "searches every history page for $query (initial match: $matchOnFirstPage)",
+    async ({ query, matchOnFirstPage, expected }) => {
+      const bus = coreBusFixture([
+        historyPage(
+          "older-page",
+          [trajectoryMeta("middle", "An unrelated chat")],
+          "last-page",
+        ),
+      ]);
+      server.use(...bus.handlers);
+      onTestFinished(() => bus.close());
+      const { store } = renderOrganizationOnBus(
+        <StreamSection
+          filter={{ kind: "chat", query }}
+          onOpenChat={vi.fn()}
+          onOpenTask={vi.fn()}
+        />,
+        {
+          preloadedState: withOlderHistory([
+            makeChat({
+              id: "current",
+              title: matchOnFirstPage ? "Needle in recent chats" : "Current",
+            }),
+          ]),
         },
-      });
-      expect(screen.getByText("Older flat chat")).toBeInTheDocument();
-    });
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Searching chat history…",
+      );
+      expect(screen.queryByText("No matches.")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(requestedHistoryPages(bus)).toEqual(["older-page", "last-page"]),
+      );
+      expect(screen.queryByText("No matches.")).not.toBeInTheDocument();
+      expect(screen.queryByText("An unrelated chat")).not.toBeInTheDocument();
+
+      bus.push(
+        historyPage("last-page", [trajectoryMeta("last", "Needle at the end")]),
+      );
+      expect(await screen.findByText(expected)).toBeInTheDocument();
+      expect(
+        screen.queryByText("Searching chat history…"),
+      ).not.toBeInTheDocument();
+      expect(store.getState().history.pagination.hasMore).toBe(false);
+    },
+  );
+
+  it("does not exhaust chat history for a task-only search", async () => {
+    const bus = coreBusFixture();
+    server.use(...bus.handlers);
+    onTestFinished(() => bus.close());
+    const { store } = renderOrganizationOnBus(
+      <StreamSection
+        filter={{ kind: "task", query: "needle" }}
+        onOpenChat={vi.fn()}
+        onOpenTask={vi.fn()}
+      />,
+      {
+        preloadedState: withOlderHistory([
+          makeChat({ id: "current", title: "Current" }),
+        ]),
+      },
+    );
+    await waitFor(() => expect(bus.controls.length).toBeGreaterThan(0));
+    expect(requestedHistoryPages(bus)).toEqual([]);
+    expect(store.getState().history.pagination.hasMore).toBe(true);
+    expect(screen.getByText("No matches.")).toBeInTheDocument();
   });
 });
 

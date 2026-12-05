@@ -178,9 +178,10 @@ async fn load_history(
         } => variant.clone(),
         Scope::Daemon => None,
     };
+    let limit = if variant.is_none() { 300 } else { 200 };
     let page = crate::chat::list_trajectories_page_for(
         app.clone(),
-        50,
+        limit,
         variant,
         true,
         TrajectoryIndexListingCaller::Sidebar,
@@ -733,6 +734,75 @@ mod tests {
         SnapshotBegin, SnapshotChunk, WireRecord,
     };
     use super::super::hub::{Connection, Principal};
+
+    #[tokio::test]
+    async fn history_head_loads_300_indexed_chats_without_raising_the_public_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let trajectories =
+            crate::chat::trajectories::get_global_trajectories_dir(gcx.clone()).await;
+        std::fs::create_dir_all(&trajectories).unwrap();
+        for i in 0..301 {
+            let id = format!("chat-{i:03}");
+            let row = json!({
+                "id": id,
+                "title": "Saved chat",
+                "model": "model",
+                "mode": "agent",
+                "tool_use": "agent",
+                "messages": [],
+                "created_at": "2024-01-01T00:00:00Z",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "include_project_info": true,
+                "checkpoints_enabled": true,
+            });
+            std::fs::write(trajectories.join(format!("{id}.json")), row.to_string()).unwrap();
+        }
+
+        let mut key = project_key(&gcx, Topic::HistoryList);
+        let HistoryListPayload::Snapshot {
+            trajectories,
+            pagination,
+        } = load_history(&app, &key).await.unwrap()
+        else {
+            panic!("expected a history snapshot");
+        };
+        assert_eq!(trajectories.len(), 300);
+        assert_eq!(trajectories.first().unwrap().id, "chat-300");
+        assert_eq!(trajectories.last().unwrap().id, "chat-001");
+        assert!(pagination.has_more);
+        assert_eq!(pagination.total_count, 301);
+        let Scope::Project {
+            variant, ..
+        } = &mut key.scope
+        else {
+            panic!("history must be project-scoped");
+        };
+        *variant = Some(pagination.next_cursor.unwrap());
+
+        let HistoryListPayload::Snapshot {
+            trajectories,
+            pagination,
+        } = load_history(&app, &key).await.unwrap()
+        else {
+            panic!("expected a history snapshot");
+        };
+        assert_eq!(trajectories.len(), 1);
+        assert_eq!(trajectories[0].id, "chat-000");
+        assert!(!pagination.has_more);
+        assert_eq!(pagination.next_cursor, None);
+
+        let public_page = crate::chat::list_trajectories_page(app, 300, None, true)
+            .await
+            .unwrap();
+        assert_eq!(public_page.items.len(), 200);
+        assert!(public_page.has_more);
+    }
 
     async fn next(conn: &mut Connection) -> WireRecord {
         tokio::time::timeout(std::time::Duration::from_secs(5), conn.next())

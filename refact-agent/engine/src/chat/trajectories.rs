@@ -10314,7 +10314,7 @@ pub async fn list_trajectories_page(
 ) -> Result<PaginatedTrajectories, String> {
     list_trajectories_page_for(
         app,
-        limit,
+        limit.min(200),
         cursor,
         displayable_only,
         trajectory_index::TrajectoryIndexListingCaller::ChatApi,
@@ -10427,7 +10427,7 @@ pub async fn list_trajectories_page_for(
     caller: trajectory_index::TrajectoryIndexListingCaller,
 ) -> Result<PaginatedTrajectories, String> {
     let gcx = app.gcx.clone();
-    let limit = limit.clamp(1, 200);
+    let limit = limit.max(1);
     let cursor_filter = match cursor.as_deref() {
         Some(cursor) => {
             Some(decode_cursor(cursor).ok_or_else(|| "Invalid cursor format".to_string())?)
