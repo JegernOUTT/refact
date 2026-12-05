@@ -31,6 +31,15 @@ impl<R: Read, W: Write> KernelIo for Framed<R, W> {
     }
 }
 pub fn run_worker(reader: impl Read, writer: impl Write, os: Box<dyn OsBackend>) -> io::Result<()> {
+    run_worker_inner(reader, writer, os, false)
+}
+
+fn run_worker_inner(
+    reader: impl Read,
+    writer: impl Write,
+    os: Box<dyn OsBackend>,
+    isolated: bool,
+) -> io::Result<()> {
     let mut io = Framed {
         reader,
         writer,
@@ -38,18 +47,64 @@ pub fn run_worker(reader: impl Read, writer: impl Write, os: Box<dyn OsBackend>)
     io.emit(KernelEvent::Ready {
         monty_version: "1.6.0".into(),
     })?;
-    let mut kernel = Kernel::new(os);
+    let mut kernel = Kernel::with_strict_completion(os, isolated);
     loop {
         let cmd = match io.recv() {
             Ok(c) => c,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
+        // An isolated worker receives exactly one expression/script feed. Do not expose
+        // snapshot operations, configuration, callbacks, or an existing interpreter state.
+        if isolated {
+            if !matches!(&cmd, KernelCommand::Feed { globals, .. }
+                if globals.len() == 1 && globals[0].name == "ARGS"
+                    && matches!(&globals[0].kind, GlobalKind::Json(_)))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected one isolated feed",
+                ));
+            }
+            kernel.handle(cmd, &mut io)?;
+            return Ok(());
+        }
         if !kernel.handle(cmd, &mut io)? {
             return Ok(());
         }
     }
 }
+pub const ISOLATED_WORKER_ARG: &str = "--isolated-python-worker";
+
+struct DenyOs;
+impl OsBackend for DenyOs {
+    fn handle(
+        &mut self,
+        _: monty_types::OsFunctionCall,
+    ) -> Result<monty_types::MontyObject, (String, String)> {
+        Err((
+            "PermissionError".into(),
+            "host access is disabled for skill tools".into(),
+        ))
+    }
+}
+
+pub fn run_isolated_worker_stdio() -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("isolated-python-worker".into())
+        .stack_size(INTERPRETER_STACK_SIZE)
+        .spawn(|| {
+            run_worker_inner(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                Box::new(DenyOs),
+                true,
+            )
+        })?
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("isolated worker thread panicked")))
+}
+
 pub fn run_worker_stdio() -> io::Result<()> {
     std::thread::Builder::new()
         .name("python-worker".into())
