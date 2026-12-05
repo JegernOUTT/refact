@@ -21,6 +21,7 @@ fn skills() -> [SkillIndex; 3] {
     .map(|description| SkillIndex {
         name: "review".into(),
         description: description.into(),
+        argument_hint: None,
         user_invocable: true,
         disable_model_invocation: false,
         source: CommandSource::GlobalRefact,
