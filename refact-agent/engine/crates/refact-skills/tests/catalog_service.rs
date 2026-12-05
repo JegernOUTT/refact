@@ -414,3 +414,37 @@ fn custom_manifest_cannot_configure_transport_or_supply_unsafe_urls() {
         ));
     }
 }
+
+#[tokio::test]
+async fn offline_and_exact_lookup_never_request_the_network() {
+    use CatalogProvider::ClawHub;
+    let mock = Mock::default();
+    mock.seed(ClawHub, [response(200, json!({"results":[{"ownerHandle":"owner","slug":"notes","displayName":"Notes","version":"1.2.3"}]}))]);
+    let client = CatalogClient::new(&mock);
+    let config = cfg(&["clawhub"]);
+    let cold = client.discover_offline(&config, "notes").await.unwrap();
+    assert!(cold.groups.is_empty());
+    assert!(mock.calls.lock().unwrap().is_empty());
+    let online = client
+        .discover(&config, Some("notes"), Some("clawhub"), |_| None)
+        .await
+        .unwrap();
+    let id = refact_skills::search::catalog_candidates(&online)
+        .next()
+        .unwrap()
+        .candidate_key();
+    assert!(client.exact_candidate(&config, id.as_str()).is_some());
+    assert!(client.exact_candidate(&cfg(&[]), id.as_str()).is_none());
+    assert!(client.exact_candidate(&config, "sk1_invalid").is_none());
+    let warm = client.discover_offline(&config, "notes").await.unwrap();
+    assert_eq!(warm.groups.len(), 1);
+    assert_eq!(mock.calls.lock().unwrap().len(), 1);
+    let uncached = client
+        .discover(&config, Some("unavailable"), Some("clawhub"), |_| None)
+        .await
+        .unwrap();
+    assert!(uncached.groups.is_empty());
+    assert!(uncached.providers[0]
+        .diagnostics
+        .contains(&CatalogDiagnostic::TransportFailure));
+}

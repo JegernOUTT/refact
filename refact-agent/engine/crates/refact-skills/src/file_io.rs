@@ -55,6 +55,10 @@ pub(crate) enum ReadError {
 }
 
 pub(crate) async fn read_utf8(base: &Path, path: &Path, limit: u64) -> Result<String, ReadError> {
+    String::from_utf8(read_bytes(base, path, limit).await?).map_err(|_| ReadError::NotUtf8)
+}
+
+pub(crate) async fn read_bytes(base: &Path, path: &Path, limit: u64) -> Result<Vec<u8>, ReadError> {
     use std::io::Read;
 
     let base = base.to_path_buf();
@@ -75,7 +79,7 @@ pub(crate) async fn read_utf8(base: &Path, path: &Path, limit: u64) -> Result<St
         if bytes.len() as u64 > limit {
             return Err(ReadError::TooLarge);
         }
-        String::from_utf8(bytes).map_err(|_| ReadError::NotUtf8)
+        Ok(bytes)
     })
     .await
     .map_err(|err| ReadError::Io(io::Error::other(err)))?

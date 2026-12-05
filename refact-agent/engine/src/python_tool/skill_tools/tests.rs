@@ -43,7 +43,7 @@ async fn pack(
     )
     .await
     .unwrap();
-    assert_eq!(activation.companion_dir, path);
+    assert_eq!(activation.companion_dir.as_deref(), Some(path.as_path()));
     app.chat
         .sessions
         .committed_session(CHAT)
@@ -283,7 +283,7 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
     let session = app.chat.sessions.committed_session(CHAT).unwrap();
     let project = dir.path().join("project");
     let _pack = pack(&app, &project, "library-a", "ARGS").await;
-    let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\n'not-bound'";
+    let absent = "assert 'skill_tool_search' not in tools()\nassert 'skill_tool_call' not in tools()\nassert 'skill_search' not in tools()\nassert 'skill_inspect' not in tools()\nassert 'skill_activate_source' not in tools()\n'not-bound'";
     payload(
         &execute(app.clone(), &[call("native-python", absent, false)]).await,
         "not-bound",
@@ -324,6 +324,9 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         A,
         "skill_tool_search",
         "skill_tool_call",
+        "skill_search",
+        "skill_inspect",
+        "skill_activate_source",
         alias.as_str(),
         "fiction/echo@v1",
     ] {
@@ -393,4 +396,53 @@ async fn skill_tools_non_code_child_and_forged_native_are_closed() {
         .registry
         .record_worker_start_failure_for_test("blocked");
     assert!(!super::RunSkillTools::bind(authority()).await.is_bound());
+}
+
+#[tokio::test]
+async fn skill_source_discovery_without_active_skill_tools() {
+    let (dir, app, _) = fixture().await;
+    let app = with_tools(app);
+    let session = app.chat.sessions.committed_session(CHAT).unwrap();
+    session.lock().await.thread.code_mode_enabled = Some(true);
+    let root = dir.path().join("project");
+    for subdir in [".refact/skills/notes", "sibling/notes"] {
+        let dir = root.join(subdir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: notes\ndescription: Format meeting notes\n---\nPRIVATE_BODY",
+        )
+        .unwrap();
+    }
+    let script = r#"
+assert 'skill_inspect' in tools() and 'skill_tool_search' not in tools()
+s = await skill_search(query='meeting notes')
+assert any(x['name'] == 'notes' and x['installed'] for x in s['data']['results'])
+i = await skill_inspect(source='sibling/notes')
+assert i['data']['results'][0]['name'] == 'notes'
+assert i['data']['verification'] == 'pack_validated_not_trusted'
+assert 'PRIVATE_BODY' not in str(i) and 'PRIVATE_BODY' not in str(s)
+'discovery-ok'
+"#;
+    payload(
+        &execute(app.clone(), &[call("discovery", script, false)]).await,
+        "discovery-ok",
+    );
+    assert!(session.lock().await.active_skill_instances.is_empty());
+    let script = r#"
+i = await skill_inspect(source='sibling/notes')
+a = await skill_activate_source(source='sibling/notes', candidate_id=i['data']['results'][0]['candidate_id'])
+assert a['data']['scope'] == 'chat' and not a['data']['installed']
+'activation-ok'
+"#;
+    let handle = launch(&app, "activate-source", script.into());
+    decision(&app, "skill_activate_source", Decision::AllowOnce).await;
+    payload(&handle.await.unwrap(), "activation-ok");
+    skill_activation::refresh_chat_skills(&app, &session).await;
+    assert!(session
+        .lock()
+        .await
+        .active_skill_instances
+        .iter()
+        .any(|entry| entry.pin.id == "temporary:notes"));
 }

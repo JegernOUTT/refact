@@ -156,6 +156,14 @@ impl<'a> SearchCandidate<'a> {
         self
     }
 
+    /// Source metadata can be projected explicitly by callers that expose URL leads.
+    pub fn catalog_item(&self) -> Option<&'a crate::catalog::CatalogItem> {
+        match self.record {
+            Record::Catalog(hit) => Some(&hit.item),
+            _ => None,
+        }
+    }
+
     pub fn candidate_key(&self) -> CandidateKey {
         fn add(hash: &mut Sha256, field: impl AsRef<[u8]>) {
             let field = field.as_ref();
@@ -308,7 +316,7 @@ impl<'a> SearchCandidate<'a> {
     }
 }
 
-fn display_text(s: &str, max_bytes: usize) -> String {
+pub(crate) fn display_text(s: &str, max_bytes: usize) -> String {
     // Bound scanning and output, preserving a UTF-8 boundary. These are display
     // strings, not instructions; never copy raw body, paths, or locator fields.
     s[..s.floor_char_boundary(max_bytes)]
@@ -363,7 +371,15 @@ pub fn search_skills<'a>(
     candidates: impl IntoIterator<Item = SearchCandidate<'a>>,
     limit: usize,
 ) -> Vec<SearchResult> {
-    let limit = limit.min(MAX_SEARCH_RESULTS);
+    search_skills_bounded(query, candidates, limit.min(MAX_SEARCH_RESULTS))
+}
+
+pub fn search_skills_bounded<'a>(
+    query: &str,
+    candidates: impl IntoIterator<Item = SearchCandidate<'a>>,
+    limit: usize,
+) -> Vec<SearchResult> {
+    let limit = limit.min(128);
     if limit == 0 || query.len() > MAX_SEARCH_QUERY_BYTES {
         return Vec::new();
     }

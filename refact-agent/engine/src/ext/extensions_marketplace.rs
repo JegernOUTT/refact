@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::app_state::AppState;
-use crate::ext::plugins::{load_marketplace_json, marketplace_cache_dir};
+use crate::ext::plugins::marketplace_cache_dir;
 use crate::ext::config_dirs::collect_md_files_recursive;
 use crate::ext::slash_commands::parse_frontmatter_and_body;
 use crate::ext::yaml_util::{yaml_str, yaml_str_list};
@@ -376,7 +376,7 @@ pub fn source_id_from_repo(owner_repo: &str) -> String {
         .replace("--", "-")
 }
 
-fn is_local_source(source: &str) -> bool {
+pub(super) fn is_local_source(source: &str) -> bool {
     source.starts_with('/')
         || source.starts_with("./")
         || source.starts_with("../")
@@ -584,7 +584,7 @@ async fn ensure_source_ready(
     }
 }
 
-fn embedded_source_dir(id: &str) -> Result<PathBuf, String> {
+pub(super) fn embedded_source_dir(id: &str) -> Result<PathBuf, String> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("yaml_configs")
@@ -604,31 +604,26 @@ fn parse_manifest(content: &str) -> Result<ExtensionsMarketplaceManifest, String
 }
 
 async fn load_manifest(dir: &Path) -> Result<ExtensionsMarketplaceManifest, String> {
-    let explicit = dir.join(".refact-marketplace").join("marketplace.json");
-    if explicit.exists() {
-        let content = tokio::fs::read_to_string(&explicit)
-            .await
-            .map_err(|e| format!("read {:?}: {}", explicit, e))?;
-        return parse_manifest(&content);
+    use refact_skills::pack_source::{read_source_text, SourceError};
+    match read_source_text(dir, ".refact-marketplace/marketplace.json", 1024 * 1024).await {
+        Ok(content) => return parse_manifest(&content),
+        Err(SourceError::NotFound) => {}
+        Err(error) => return Err(error.to_string()),
     }
-    let root = dir.join("marketplace.json");
-    if root.exists() {
-        let content = tokio::fs::read_to_string(&root)
-            .await
-            .map_err(|e| format!("read {:?}: {}", root, e))?;
-        if let Ok(manifest) = parse_manifest(&content) {
-            return Ok(manifest);
-        }
-        let plugin_market = load_marketplace_json(dir).await?;
-        return Ok(ExtensionsMarketplaceManifest {
-            name: plugin_market.name,
-            owner: plugin_market.owner.map(|o| ExtensionsMarketplaceOwner {
-                name: o.name,
-            }),
-            ..Default::default()
-        });
+    let content = read_source_text(dir, "marketplace.json", 1024 * 1024)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Ok(manifest) = parse_manifest(&content) {
+        return Ok(manifest);
     }
-    Err("marketplace.json not found".to_string())
+    let plugin_market = crate::ext::plugins::parse_marketplace_json(&content)?;
+    Ok(ExtensionsMarketplaceManifest {
+        name: plugin_market.name,
+        owner: plugin_market.owner.map(|o| ExtensionsMarketplaceOwner {
+            name: o.name,
+        }),
+        ..Default::default()
+    })
 }
 
 fn relative_path_is_safe(path: &Path) -> Result<(), String> {
@@ -681,43 +676,6 @@ fn resolve_repo_path(repo_dir: &Path, relative: &str) -> Result<PathBuf, String>
     Ok(joined)
 }
 
-async fn copy_dir_recursive(src: &Path, dst: &Path, size_acc: &mut u64) -> Result<(), String> {
-    tokio::fs::create_dir_all(dst)
-        .await
-        .map_err(|e| format!("mkdir {:?}: {}", dst, e))?;
-    let mut entries = tokio::fs::read_dir(src)
-        .await
-        .map_err(|e| format!("readdir {:?}: {}", src, e))?;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let file_type = match entry.file_type().await {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        if file_type.is_symlink() {
-            tracing::warn!("skipping symlink {:?} during marketplace copy", src_path);
-            continue;
-        }
-        if file_type.is_dir() {
-            Box::pin(copy_dir_recursive(&src_path, &dst_path, size_acc)).await?;
-        } else if file_type.is_file() {
-            let file_len = tokio::fs::metadata(&src_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            *size_acc += file_len;
-            if *size_acc > MARKETPLACE_SIZE_LIMIT {
-                return Err("Marketplace item exceeds 50MB size limit".to_string());
-            }
-            tokio::fs::copy(&src_path, &dst_path)
-                .await
-                .map_err(|e| format!("copy {:?}: {}", src_path, e))?;
-        }
-    }
-    Ok(())
-}
-
 async fn scan_skill_items(
     repo_dir: &Path,
     source: &ExtensionsMarketplaceSource,
@@ -738,38 +696,54 @@ async fn scan_skill_items(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     // Support single-skill repos that place SKILL.md directly at the repo root.
-    let root_skill_md = repo_dir.join("SKILL.md");
-    if root_skill_md.exists() && seen.insert(String::new()) {
-        if let Ok(content) = tokio::fs::read_to_string(&root_skill_md).await {
-            let (fm, body) = parse_frontmatter_and_body(&content);
-            let name = yaml_str(&fm, "name");
-            if !name.is_empty() {
-                out.push(MarketplaceItem {
-                    id: name.clone(),
-                    name,
-                    description: yaml_str(&fm, "description"),
-                    tags: yaml_str_list(&fm, "tags"),
-                    publisher: source.label.clone(),
-                    homepage: source.repo_url.clone(),
-                    kind: MarketplaceKind::Skill,
-                    source_id: source.id.clone(),
-                    source_label: source.label.clone(),
-                    path: String::new(),
-                    installed_scopes: Vec::new(),
-                    body_preview: make_body_preview(&body),
-                    params: yaml_params(&fm),
-                });
-            }
+    if let Ok(content) = refact_skills::pack_source::read_source_text(
+        repo_dir,
+        "SKILL.md",
+        refact_skills::MAX_SKILL_BYTES,
+    )
+    .await
+    {
+        seen.insert(String::new());
+        let (fm, body) = parse_frontmatter_and_body(&content);
+        let name = yaml_str(&fm, "name");
+        if !name.is_empty() {
+            out.push(MarketplaceItem {
+                id: name.clone(),
+                name,
+                description: yaml_str(&fm, "description"),
+                tags: yaml_str_list(&fm, "tags"),
+                publisher: source.label.clone(),
+                homepage: source.repo_url.clone(),
+                kind: MarketplaceKind::Skill,
+                source_id: source.id.clone(),
+                source_label: source.label.clone(),
+                path: String::new(),
+                installed_scopes: Vec::new(),
+                body_preview: make_body_preview(&body),
+                params: yaml_params(&fm),
+            });
         }
     }
-    for root in roots {
+    let canonical = dunce::canonicalize(repo_dir).map_err(|_| "Marketplace source not found")?;
+    let mut scanned = 0;
+    for root in roots.into_iter().take(128) {
+        let Ok(relative) = root.strip_prefix(repo_dir) else {
+            continue;
+        };
+        if !dunce::canonicalize(&root).is_ok_and(|path| path == canonical.join(relative)) {
+            continue;
+        }
         let mut entries = match tokio::fs::read_dir(&root).await {
             Ok(v) => v,
             Err(_) => continue,
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
+            scanned += 1;
+            if scanned > 4096 {
+                return Err("Marketplace skill index exceeds the entry limit".into());
+            }
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let skill_md = path.join("SKILL.md");
@@ -784,7 +758,13 @@ async fn scan_skill_items(
             if !seen.insert(rel.clone()) {
                 continue;
             }
-            let content = match tokio::fs::read_to_string(&skill_md).await {
+            let content = match refact_skills::pack_source::read_source_text(
+                repo_dir,
+                &format!("{rel}/SKILL.md"),
+                refact_skills::MAX_SKILL_BYTES,
+            )
+            .await
+            {
                 Ok(v) => v,
                 Err(_) => continue,
             };
@@ -1108,13 +1088,23 @@ fn map_external_tools_to_refact(input: Vec<String>) -> Vec<String> {
 }
 
 async fn plugin_source_dirs(repo_dir: &Path) -> Vec<PathBuf> {
-    let market = match load_marketplace_json(repo_dir).await {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+    use refact_skills::pack_source::{read_source_text, SourceError};
+    let content =
+        match read_source_text(repo_dir, ".claude-plugin/marketplace.json", 1024 * 1024).await {
+            Err(SourceError::NotFound) => {
+                read_source_text(repo_dir, "marketplace.json", 1024 * 1024).await
+            }
+            other => other,
+        };
+    let Some(market) = content
+        .ok()
+        .and_then(|body| crate::ext::plugins::parse_marketplace_json(&body).ok())
+    else {
+        return Vec::new();
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for plugin in market.plugins {
+    for plugin in market.plugins.into_iter().take(128) {
         let Some(src) = plugin.source.as_str() else {
             continue;
         };
@@ -1247,7 +1237,7 @@ fn manifest_items_to_marketplace_items(
         .collect()
 }
 
-async fn load_items_for_source(
+pub(super) async fn load_items_for_source(
     repo_dir: &Path,
     source: &ExtensionsMarketplaceSource,
     kind: MarketplaceKind,
@@ -1399,7 +1389,15 @@ pub async fn installed_scopes_by_kind(
                     | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
                     crate::ext::config_dirs::CommandSource::BuiltinRefact => continue, // Shipped, not installed.
                     crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
-                    crate::ext::config_dirs::CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
+                    crate::ext::config_dirs::CommandSource::AdditionalSkills {
+                        project, ..
+                    } => {
+                        if project.is_some() {
+                            "local"
+                        } else {
+                            "global"
+                        }
+                    }
                 };
                 map.entry(item.name).or_default().push(scope.to_string());
             }
@@ -1415,7 +1413,15 @@ pub async fn installed_scopes_by_kind(
                     | crate::ext::config_dirs::CommandSource::ProjectAgents(_) => "local",
                     crate::ext::config_dirs::CommandSource::BuiltinRefact => continue, // Shipped, not installed.
                     crate::ext::config_dirs::CommandSource::InstalledPlugin(_) => "plugin",
-                    crate::ext::config_dirs::CommandSource::AdditionalSkills { project, .. } => if project.is_some() { "local" } else { "global" },
+                    crate::ext::config_dirs::CommandSource::AdditionalSkills {
+                        project, ..
+                    } => {
+                        if project.is_some() {
+                            "local"
+                        } else {
+                            "global"
+                        }
+                    }
                 };
                 map.entry(item.name).or_default().push(scope.to_string());
             }
@@ -1565,7 +1571,7 @@ pub async fn install_marketplace_item(
         return Err(format!("destination already exists: {}", target.display()));
     }
 
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent().filter(|_| kind != MarketplaceKind::Skill) {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("mkdir {:?}: {}", parent, e))?;
@@ -1573,38 +1579,21 @@ pub async fn install_marketplace_item(
 
     match kind {
         MarketplaceKind::Skill => {
-            // Stage into a temp dir first so the old install is only removed after
-            // the new one is fully prepared.
-            let temp = target.with_extension("installing");
-            if temp.exists() {
-                let _ = tokio::fs::remove_dir_all(&temp).await;
-            }
-            let mut size = 0u64;
-            if item.path.is_empty() {
-                // Root-level SKILL.md repo: create the skill dir and copy just the one file.
-                tokio::fs::create_dir_all(&temp)
-                    .await
-                    .map_err(|e| format!("mkdir {:?}: {}", temp, e))?;
-                size = tokio::fs::copy(abs_path.join("SKILL.md"), temp.join("SKILL.md"))
-                    .await
-                    .map_err(|e| format!("copy SKILL.md from root: {}", e))?;
-            } else {
-                copy_dir_recursive(&abs_path, &temp, &mut size).await?;
-            }
-            if size > MARKETPLACE_SIZE_LIMIT {
-                return Err("Marketplace item exceeds 50MB size limit".to_string());
-            }
-            // Apply substitutions to the staged dir, not the live target.
-            substitute_params_in_dir(&temp, &req.params).await?;
-            // Everything staged: now atomically swap.
-            if target.exists() {
-                tokio::fs::remove_dir_all(&target)
-                    .await
-                    .map_err(|e| format!("remove existing target {:?}: {}", target, e))?;
-            }
-            tokio::fs::rename(&temp, &target)
+            let project = get_project_dirs(app.gcx.clone())
                 .await
-                .map_err(|e| format!("rename install dir: {}", e))?;
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let source = refact_skills::pack_source::marketplace_id(&req.source_id, &req.item_id);
+            let resolved =
+                super::skill_sources::resolve_request(&app, &project, source, None, None, false)
+                    .await?;
+            let pack = refact_skills::pack_source::select(resolved.packs, None)
+                .map_err(|e| e.to_string())?;
+            if pack.metadata.name != item.name {
+                return Err("Marketplace metadata name does not match the skill pack".into());
+            }
+            install_snapshot(&base_dir, &target, pack, &req.params, req.overwrite).await?;
         }
         MarketplaceKind::Command => {
             let temp = target.with_extension("installing");
@@ -1681,6 +1670,129 @@ pub async fn install_marketplace_item(
         item_id: item.id,
         name: item.name,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallSourceSkillRequest {
+    pub source: String,
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
+    pub candidate_id: String,
+    pub scope: String,
+    #[serde(default)]
+    pub allow_network: bool,
+}
+
+/// Explicit GUI/API action. No native model install tool is registered.
+pub async fn install_source_skill(
+    app: AppState,
+    req: InstallSourceSkillRequest,
+) -> Result<InstallMarketplaceItemResponse, String> {
+    if req.candidate_id.len() != 70 || !req.candidate_id.starts_with("pack1_") {
+        return Err("Invalid candidate_id; inspect the source first".into());
+    }
+    let (base, scope) = resolve_scope_dir(app.clone(), &req.scope).await?;
+    let project = get_project_dirs(app.gcx.clone())
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let resolved = super::skill_sources::resolve_request(
+        &app,
+        &project,
+        req.source,
+        req.git_ref,
+        req.path,
+        req.allow_network,
+    )
+    .await?;
+    let pack = refact_skills::pack_source::select(resolved.packs, Some(&req.candidate_id))
+        .map_err(|e| e.to_string())?;
+    let item_id = pack.metadata.candidate_id.clone();
+    let name = pack.metadata.name.clone();
+    let target = base.join("skills").join(&name);
+    install_snapshot(&base, &target, pack, &HashMap::new(), false).await?;
+    app.integrations
+        .ext_cache_generation
+        .fetch_add(1, Ordering::Relaxed);
+    invalidate_slash_cache().await;
+    Ok(InstallMarketplaceItemResponse {
+        installed: true,
+        scope,
+        file_path: target.join("SKILL.md").display().to_string(),
+        item_id,
+        name,
+    })
+}
+
+async fn install_snapshot(
+    base: &Path,
+    target: &Path,
+    pack: refact_skills::pack_source::ResolvedPack,
+    params: &HashMap<String, String>,
+    overwrite: bool,
+) -> Result<(), String> {
+    let parent = target.parent().ok_or("Invalid destination")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|_| "Cannot create skill destination")?;
+    let base = dunce::canonicalize(base).map_err(|_| "Invalid install scope")?;
+    let canonical = dunce::canonicalize(parent).map_err(|_| "Invalid skill destination")?;
+    if canonical != base.join("skills") {
+        return Err("Skill destination escapes its scope".into());
+    }
+    let staged = tempfile::tempdir_in(&canonical).map_err(|_| "Cannot stage skill")?;
+    let stage = staged.path().join(&pack.metadata.name);
+    tokio::fs::create_dir(&stage)
+        .await
+        .map_err(|_| "Cannot stage skill")?;
+    for (path, bytes) in pack.files {
+        let path = stage.join(path);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|_| "Cannot stage skill directory")?;
+        }
+        tokio::fs::write(path, bytes)
+            .await
+            .map_err(|_| "Cannot stage skill file")?;
+    }
+    substitute_params_in_dir(&stage, params).await?;
+    let roots = refact_skills::SkillRoots(vec![refact_skills::SkillRoot::new(
+        staged.path().into(),
+        refact_skills::CommandSource::GlobalRefact,
+    )]);
+    if refact_skills::resolve_skill(&roots, &pack.metadata.name)
+        .await
+        .is_none()
+    {
+        return Err("Staged skill no longer passes pack validation".into());
+    }
+    let target = canonical.join(&pack.metadata.name);
+    let backup = staged.path().join(".previous");
+    let existing = match tokio::fs::symlink_metadata(&target).await {
+        Ok(info) if overwrite && info.is_dir() && !info.file_type().is_symlink() => true,
+        Ok(_) => return Err("destination already exists".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err("Cannot inspect skill destination".into()),
+    };
+    if existing {
+        tokio::fs::rename(&target, &backup)
+            .await
+            .map_err(|_| "Cannot stage the old skill")?;
+    }
+    if tokio::fs::rename(&stage, &target).await.is_err() {
+        if existing && tokio::fs::rename(&backup, &target).await.is_err() {
+            let recovered = staged.keep();
+            return Err(format!(
+                "Cannot restore the old skill; backup kept in {}",
+                recovered.display()
+            ));
+        }
+        return Err("Cannot publish the staged skill".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -486,6 +486,9 @@ impl Tool for ToolPython {
             tool_catalog.index.mcp_lazy_mode,
             options,
         );
+        if skill_tools.discovery_bound() {
+            catalog.bind_skill_source_helpers();
+        }
         if skill_tools.is_bound() {
             catalog.bind_skill_tool_helpers();
         }
@@ -960,7 +963,7 @@ impl Tool for ToolPython {
                             if engine {
                                 return d.dispatch_engine(n, kwargs, too_large, (line, col)).await;
                             }
-                            if matches!(function.as_str(), refact_python_catalog::SKILL_TOOL_SEARCH | refact_python_catalog::SKILL_TOOL_CALL) {
+                            if crate::python_tool::skill_tools::is_skill_helper(&function) {
                                 return d.dispatch_skill_tool(n, &function, kwargs, too_large, (line, col)).await;
                             }
                             let _call = d.enter_call().await;

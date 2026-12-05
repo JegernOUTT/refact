@@ -174,6 +174,8 @@ pub(crate) enum ForcedAsk {
     BoardOwnership,
     PythonRecovery,
     SkillToolExecution,
+    SkillSourceAccess,
+    SkillSourceActivation,
 }
 
 impl ForcedAsk {
@@ -184,6 +186,8 @@ impl ForcedAsk {
         ForcedAsk::BoardOwnership,
         ForcedAsk::PythonRecovery,
         ForcedAsk::SkillToolExecution,
+        ForcedAsk::SkillSourceAccess,
+        ForcedAsk::SkillSourceActivation,
     ];
 
     pub(crate) fn rule(self) -> &'static str {
@@ -198,6 +202,8 @@ impl ForcedAsk {
             ForcedAsk::BoardOwnership => "Changing board ownership requires your approval",
             ForcedAsk::PythonRecovery => "Restarting or recovering Python requires your approval",
             ForcedAsk::SkillToolExecution => "Running a skill tool requires your approval",
+            ForcedAsk::SkillSourceAccess => "Contacting an external skill source requires your approval",
+            ForcedAsk::SkillSourceActivation => "Activating an inspected skill pack requires your approval",
         }
     }
 

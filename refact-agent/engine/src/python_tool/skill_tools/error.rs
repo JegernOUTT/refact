@@ -20,6 +20,7 @@ pub(crate) enum SkillToolError {
     NonJson,
     Script(&'static str),
     Worker,
+    Source(String),
 }
 
 impl fmt::Display for SkillToolError {
@@ -42,6 +43,7 @@ impl fmt::Display for SkillToolError {
             Self::Memory => f.write_str("skill tool worker exceeded its memory budget"),
             Self::NonJson => f.write_str("skill tool returned a non-JSON value"),
             Self::Script(detail) => write!(f, "skill tool script failed ({detail})"),
+            Self::Source(detail) => f.write_str(detail),
             Self::Worker => f.write_str("isolated skill tool worker was unavailable or returned an unexpected response"),
         }
     }
