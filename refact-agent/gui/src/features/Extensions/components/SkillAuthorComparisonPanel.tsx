@@ -25,6 +25,10 @@ export type SkillAuthorComparisonPanelProps = {
   onRunOffline: (input: SkillAuthorComparisonInput) => void;
   /** No Live action is available unless the caller explicitly provides one. */
   onRunLive?: (input: SkillAuthorComparisonInput) => void;
+  onCancel?: () => void;
+  liveReady?: boolean;
+  workflowFixtures?: boolean;
+  previous?: Extract<SkillAuthorComparisonState, { status: "success" }>;
 };
 
 const MAX_CASES = 128;
@@ -50,7 +54,13 @@ function fixtureProblem(cases: readonly SkillAuthorFixtureCase[]) {
   const encoder = new TextEncoder();
   const ids = new Set<string>();
   let totalBytes = 0;
-  for (const { id, prompt } of cases) {
+  for (const { id, prompt, output_contains } of cases) {
+    if (
+      output_contains !== undefined &&
+      (!output_contains.trim() || encoder.encode(output_contains).length > 512)
+    ) {
+      return "Output assertions must contain 1–512 bytes of text.";
+    }
     if (!id || id.length > 64 || /[^A-Za-z0-9._-]/.test(id) || ids.has(id)) {
       return "Fixture IDs must be unique and contain 1–64 ASCII letters, digits, dots, underscores, or hyphens.";
     }
@@ -88,14 +98,21 @@ function sameInput(
   return (
     a.include_baseline === b.include_baseline &&
     a.cases.length === b.cases.length &&
-    a.cases.every(({ id, prompt, should_trigger }, index) => {
-      const other = b.cases[index];
-      return (
-        id === other.id &&
-        prompt === other.prompt &&
-        should_trigger === other.should_trigger
-      );
-    })
+    a.cases.every(
+      (
+        { id, prompt, should_trigger, output_contains, workflow_mode },
+        index,
+      ) => {
+        const other = b.cases[index];
+        return (
+          id === other.id &&
+          prompt === other.prompt &&
+          should_trigger === other.should_trigger &&
+          output_contains === other.output_contains &&
+          workflow_mode === other.workflow_mode
+        );
+      },
+    )
   );
 }
 
@@ -168,48 +185,67 @@ function ComparisonReport({
         Per-case outcomes
       </Text>
       <ol className={styles.outcomes}>
-        {input.cases.map(({ id, prompt, should_trigger }) => (
-          <li key={id}>
-            <h5 className={styles.caseHeading}>
-              Case <bdi>{id}</bdi>
-            </h5>
-            <p dir="auto" className={styles.literal}>
-              {prompt}
-            </p>
-            <Text as="p">
-              Expected: {should_trigger ? "Trigger" : "Do not trigger"}
-            </Text>
-            <ul>
-              {variants.map(({ variant, resultsById }) => {
-                const result = resultsById.get(id);
-                return (
-                  <li key={variant}>
-                    <strong>{variantLabels[variant]}:</strong>{" "}
-                    {result ? (
-                      <>
-                        {result.passed ? "Pass" : "Fail"} —{" "}
-                        {result.triggered ? "Triggered" : "Did not trigger"}
-                        {metricLabels.map(([key, label, unit]) => {
-                          const metric = result.metrics?.[key];
-                          return (
-                            metric !== undefined && (
-                              <span key={key}>
-                                {" "}
-                                · {label}: {metric} {unit}
-                              </span>
-                            )
-                          );
-                        })}
-                      </>
-                    ) : (
-                      "No outcome"
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </li>
-        ))}
+        {input.cases.map(
+          ({ id, prompt, should_trigger, output_contains, workflow_mode }) => (
+            <li key={id}>
+              <h5 className={styles.caseHeading}>
+                Case <bdi>{id}</bdi>
+              </h5>
+              <p dir="auto" className={styles.literal}>
+                {prompt}
+              </p>
+              <Text as="p">
+                Expected: {should_trigger ? "Trigger" : "Do not trigger"}
+                {workflow_mode && ` · Startup: ${workflow_mode}`}
+              </Text>
+              {output_contains && (
+                <Text as="p">
+                  Expected output substring: <bdi>{output_contains}</bdi>
+                </Text>
+              )}
+              <ul>
+                {variants.map(({ variant, resultsById }) => {
+                  const result = resultsById.get(id);
+                  return (
+                    <li key={variant}>
+                      <strong>{variantLabels[variant]}:</strong>{" "}
+                      {result ? (
+                        <>
+                          {result.passed ? "Pass" : "Fail"} —{" "}
+                          {result.triggered ? "Triggered" : "Did not trigger"}
+                          {output_contains && (
+                            <span>
+                              {" "}
+                              · Output assertion:{" "}
+                              {result.output_passed === undefined
+                                ? "Not run"
+                                : result.output_passed
+                                  ? "Pass"
+                                  : "Fail"}
+                            </span>
+                          )}
+                          {metricLabels.map(([key, label, unit]) => {
+                            const metric = result.metrics?.[key];
+                            return (
+                              metric !== undefined && (
+                                <span key={key}>
+                                  {" "}
+                                  · {label}: {metric} {unit}
+                                </span>
+                              )
+                            );
+                          })}
+                        </>
+                      ) : (
+                        "No outcome"
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </li>
+          ),
+        )}
       </ol>
     </div>
   );
@@ -232,6 +268,10 @@ export function SkillAuthorComparisonPanel({
   state,
   onRunOffline,
   onRunLive,
+  onCancel,
+  liveReady = true,
+  workflowFixtures,
+  previous,
 }: SkillAuthorComparisonPanelProps) {
   const panelId = useId();
   const headingId = `${panelId}-heading`;
@@ -263,54 +303,84 @@ export function SkillAuthorComparisonPanel({
               {title} prompts (
               {shouldTrigger ? "should trigger" : "should not trigger"})
             </legend>
-            {group.map(({ id, prompt }, index) => {
-              const promptId = `${panelId}-${polarity}-${index}`;
-              const label = `${title} prompt ${index + 1}`;
-              return (
-                <div className={styles.fixture} key={id}>
-                  <FieldStack
-                    label={label}
-                    htmlFor={promptId}
-                    control={
-                      <FieldTextarea
-                        id={promptId}
-                        dir="auto"
-                        spellCheck={false}
-                        value={prompt}
-                        rows={2}
-                        placeholder={
-                          shouldTrigger
-                            ? "Organize these notes into an outline."
-                            : "Convert 10 kilometers to miles."
-                        }
-                        onChange={(value) =>
-                          onCasesChange(
-                            cases.map((fixture) =>
-                              fixture.id === id
-                                ? { ...fixture, prompt: value }
-                                : fixture,
-                            ),
-                          )
-                        }
-                      />
-                    }
-                  />
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`Remove ${label.toLowerCase()}`}
-                    onClick={() =>
-                      onCasesChange(
-                        cases.filter((fixture) => fixture.id !== id),
-                      )
-                    }
-                  >
-                    Remove
-                  </Button>
-                </div>
-              );
-            })}
+            {group.map(
+              ({ id, prompt, output_contains, workflow_mode }, index) => {
+                const promptId = `${panelId}-${polarity}-${index}`;
+                const label = `${title} prompt ${index + 1}`;
+                const patch = (changes: Partial<SkillAuthorFixtureCase>) =>
+                  onCasesChange(
+                    cases.map((fixture) =>
+                      fixture.id === id ? { ...fixture, ...changes } : fixture,
+                    ),
+                  );
+                return (
+                  <div className={styles.fixture} key={id}>
+                    <FieldStack
+                      label={label}
+                      htmlFor={promptId}
+                      control={
+                        <FieldTextarea
+                          id={promptId}
+                          dir="auto"
+                          spellCheck={false}
+                          value={prompt}
+                          rows={2}
+                          placeholder={
+                            shouldTrigger
+                              ? "Organize these notes into an outline."
+                              : "Convert 10 kilometers to miles."
+                          }
+                          onChange={(prompt) => patch({ prompt })}
+                        />
+                      }
+                    />
+                    <details>
+                      <summary>Fixture options</summary>
+                      <label>
+                        Output contains (Live only)
+                        <input
+                          value={output_contains ?? ""}
+                          maxLength={512}
+                          onChange={(event) =>
+                            patch({
+                              output_contains: event.target.value || undefined,
+                            })
+                          }
+                        />
+                      </label>
+                      {workflowFixtures && (
+                        <label>
+                          Workflow startup mode (optional)
+                          <input
+                            value={workflow_mode ?? ""}
+                            maxLength={64}
+                            placeholder="review or task_planner"
+                            onChange={(event) =>
+                              patch({
+                                workflow_mode: event.target.value || undefined,
+                              })
+                            }
+                          />
+                        </label>
+                      )}
+                    </details>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove ${label.toLowerCase()}`}
+                      onClick={() =>
+                        onCasesChange(
+                          cases.filter((fixture) => fixture.id !== id),
+                        )
+                      }
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                );
+              },
+            )}
             <Button
               type="button"
               variant="soft"
@@ -341,7 +411,9 @@ export function SkillAuthorComparisonPanel({
         />
       )}
       <Text as="p">
-        Offline runs check trigger decisions without calling a model provider.
+        Offline runs check automatic prompt matching in isolation without a
+        model. They do not use workspace paths, companion files, or other
+        skills.
       </Text>
       {onRunLive && (
         <Text as="p" id={liveNoticeId}>
@@ -362,10 +434,15 @@ export function SkillAuthorComparisonPanel({
             type="button"
             variant="soft"
             aria-describedby={liveNoticeId}
-            disabled={!canRun}
+            disabled={!canRun || !liveReady}
             onClick={() => onRunLive(input)}
           >
             Run Live
+          </Button>
+        )}
+        {loading && onCancel && (
+          <Button type="button" variant="ghost" onClick={onCancel}>
+            Cancel run
           </Button>
         )}
       </div>
@@ -387,7 +464,21 @@ export function SkillAuthorComparisonPanel({
         </div>
       )}
       {state.status === "success" && (
-        <ComparisonReport report={state.report} input={state.input} />
+        <section aria-label={`${modeLabels[state.mode]} results`}>
+          <Text as="h4" weight="bold">
+            {modeLabels[state.mode]} results
+          </Text>
+          <ComparisonReport report={state.report} input={state.input} />
+        </section>
+      )}
+      {previous && (
+        <details>
+          <summary>
+            {modeLabels[previous.mode]} results
+            {!sameInput(previous.input, input) && " (earlier fixtures)"}
+          </summary>
+          <ComparisonReport report={previous.report} input={previous.input} />
+        </details>
       )}
     </section>
   );

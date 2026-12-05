@@ -219,11 +219,16 @@ pub(crate) async fn activate_resolved(
     chat_id: &str,
     root: Option<&Path>,
 ) -> Result<Activation, String> {
-    let id = &pack.full.index.name;
+    validate_resolved_origin(&pack.full, origin, arguments)?;
+    activate_pack(pack, origin, arguments, chat_id, root).await
+}
+
+fn validate_resolved_origin(skill: &SkillFull, origin: Origin, arguments: &str) -> Result<(), String> {
+    let id = &skill.index.name;
     if origin == Origin::BuiltinStartup {
         return Err("Built-in startup activation requires an engine-owned entry point".into());
     }
-    if matches!(pack.full.index.source, CommandSource::BuiltinRefact) {
+    if matches!(skill.index.source, CommandSource::BuiltinRefact) {
         if !matches!(
             builtin::get(id).map(|entry| entry.kind),
             Some(BuiltinSkillKind::Capability)
@@ -238,17 +243,10 @@ pub(crate) async fn activate_resolved(
             ));
         }
     }
-    activate_pack(pack, origin, arguments, chat_id, root).await
+    Ok(())
 }
 
-async fn activate_pack(
-    pack: &ResolvedSkill,
-    origin: Origin,
-    arguments: &str,
-    chat_id: &str,
-    root: Option<&Path>,
-) -> Result<Activation, String> {
-    let skill = &pack.full;
+fn validate_activation(skill: &SkillFull, origin: Origin, arguments: &str) -> Result<(), String> {
     let id = &skill.index.name;
     if origin == Origin::Slash && !skill.index.user_invocable {
         return Err(format!("Skill '{id}' cannot be invoked as a slash command"));
@@ -265,6 +263,59 @@ async fn activate_pack(
     if embedded && (!skill.allowed_tools.is_empty() || !skill.disallowed_tools.is_empty()) {
         return Err("Embedded guides must not define tool policy".into());
     }
+    Ok(())
+}
+
+fn render_activation(body: &str, skill: &SkillFull, arguments: &str, chat_id: &str, root: Option<&Path>) -> Result<String, String> {
+    if matches!(skill.index.source, CommandSource::BuiltinRefact) {
+        if body.len() > MAX_INSTRUCTION_BYTES {
+            return Err("Embedded skill instructions exceed size limit".into());
+        }
+        Ok(body.to_owned())
+    } else {
+        render(body, skill, arguments, chat_id, root)
+    }
+}
+
+/// Exercise the production matcher/activation rules without pins, file includes,
+/// project paths, settings, tools, or chat state. Workflow cases test the trusted
+/// startup selector, not an attempt to replay a builtin startup pin in a chat.
+pub(crate) fn fixture_activation(skill: &SkillFull, prompt: &str, workflow_mode: Option<&str>) -> Result<Option<String>, String> {
+    let origin = if let Some(mode) = workflow_mode {
+        let startup = StartupWorkflow::for_mode(mode)
+            .ok_or_else(|| "Mode has no shipped startup skill".to_owned())?;
+        if !matches!(skill.index.source, CommandSource::BuiltinRefact) || startup.id() != skill.index.name {
+            return Ok(None);
+        }
+        Origin::BuiltinStartup
+    } else {
+        if select_automatic_prompt_skills(std::slice::from_ref(&skill.index), prompt).is_empty()
+            || validate_resolved_origin(skill, Origin::Automatic, "").is_err()
+        {
+            return Ok(None);
+        }
+        Origin::Automatic
+    };
+    validate_activation(skill, origin, "")?;
+    render_activation(&skill.body, skill, "", "", None).map(Some)
+}
+
+fn select_automatic_prompt_skills(indices: &[refact_skills::SkillIndex], text: &str) -> Vec<String> {
+    let text = &text[..text.floor_char_boundary(text.len().min(8192))];
+    super::skills_matcher::select_relevant_skills(indices, text, 2, 0.5)
+}
+
+async fn activate_pack(
+    pack: &ResolvedSkill,
+    origin: Origin,
+    arguments: &str,
+    chat_id: &str,
+    root: Option<&Path>,
+) -> Result<Activation, String> {
+    let skill = &pack.full;
+    let id = &skill.index.name;
+    validate_activation(skill, origin, arguments)?;
+    let embedded = matches!(skill.index.source, CommandSource::BuiltinRefact);
     use super::skills_context::{expand_skill_includes, SkillCompanions};
     let companions = if embedded {
         SkillCompanions::Embedded(id)
@@ -292,15 +343,7 @@ async fn activate_pack(
             arguments: arguments.into(),
         },
         companion_dir: (!embedded).then(|| skill.skill_dir.clone()),
-        instructions: if embedded {
-            // Embedded packs have no host directory or template arguments.
-            if body.len() > MAX_INSTRUCTION_BYTES {
-                return Err("Embedded skill instructions exceed size limit".into());
-            }
-            body
-        } else {
-            render(&body, skill, arguments, chat_id, root)?
-        },
+        instructions: render_activation(&body, skill, arguments, chat_id, root)?,
         settings: SkillSettings {
             allowed: skill
                 .allowed_tools
@@ -528,8 +571,7 @@ pub(crate) async fn refresh_chat_skills_with_startup(
             .map(|pack| pack.full.index.name.clone())
             .take(2)
             .collect();
-        let text = &text[..text.floor_char_boundary(text.len().min(8192))];
-        for id in super::skills_matcher::select_relevant_skills(&indices, text, 2, 0.5) {
+        for id in select_automatic_prompt_skills(&indices, text) {
             if matched.len() < 2 && !matched.contains(&id) {
                 matched.push(id);
             }

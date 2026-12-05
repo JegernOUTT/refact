@@ -1,5 +1,9 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
+import type {
+  SkillAuthorComparisonInput,
+  SkillAuthorFixtureReport,
+} from "../../features/Extensions/components/skillAuthorFixtureTypes";
 import { lspQueryFn } from "./queryHelpers";
 
 export interface SkillRegistryItem {
@@ -78,6 +82,21 @@ export interface HookEntry {
   timeout?: number;
 }
 
+export type SkillAuthorDraft =
+  | { kind: "raw"; content: string }
+  | { kind: "form"; base_content: string; fields: Record<string, unknown> }
+  | { kind: "shipped" };
+
+export type SkillAuthorRunRequest = SkillAuthorComparisonInput & {
+  draft: SkillAuthorDraft;
+  draft_id?: string;
+  live?: { model: string; max_output_tokens: number };
+};
+
+type SkillAuthorRunResponse =
+  | { report: SkillAuthorFixtureReport }
+  | { detail: string };
+
 export const extensionsApi = createApi({
   reducerPath: "extensionsApi",
   tagTypes: ["ExtRegistry", "Skill", "Command", "Hooks"],
@@ -108,6 +127,29 @@ export const extensionsApi = createApi({
       providesTags: (_result, _error, { name }) => [
         { type: "Skill", id: name },
       ],
+    }),
+
+    evaluateSkill: builder.mutation<
+      SkillAuthorRunResponse,
+      { name: string; body: SkillAuthorRunRequest }
+    >({
+      queryFn: lspQueryFn<
+        { name: string; body: SkillAuthorRunRequest },
+        SkillAuthorRunResponse
+      >(({ name, body }) => ({
+        url: `/v1/ext/skills/${encodeURIComponent(name)}/evaluate`,
+        method: "POST",
+        body,
+        responseHandler: async (response) => {
+          if (
+            !response.headers.get("content-type")?.includes("application/json")
+          ) {
+            return response.text();
+          }
+          const payload = (await response.json()) as SkillAuthorRunResponse;
+          return !response.ok && "detail" in payload ? payload.detail : payload;
+        },
+      })),
     }),
 
     saveSkill: builder.mutation<
@@ -230,6 +272,7 @@ export const extensionsApi = createApi({
 export const {
   useGetExtRegistryQuery,
   useGetSkillQuery,
+  useEvaluateSkillMutation,
   useSaveSkillMutation,
   useCreateSkillMutation,
   useDeleteSkillMutation,
