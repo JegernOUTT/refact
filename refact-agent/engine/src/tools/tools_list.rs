@@ -30,7 +30,7 @@ pub struct ToolGating {
 /// The tool list is FIXED for the entire session (cache-safe).
 const MCP_LAZY_THRESHOLD: usize = 15;
 
-type LoadedIntegrations = indexmap::IndexMap<String, Box<dyn IntegrationTrait + Send + Sync>>;
+pub(crate) type LoadedIntegrations = indexmap::IndexMap<String, Box<dyn IntegrationTrait + Send + Sync>>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct IntegrationToolsCacheKey {
@@ -97,7 +97,7 @@ fn test_integration_factory(
     TEST_INTEGRATION_FACTORY.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
+pub(crate) async fn load_integrations_cached(gcx: Arc<GlobalContext>) -> Arc<LoadedIntegrations> {
     let key = IntegrationToolsCacheKey {
         config_dir: gcx.config_dir.clone(),
         generation: gcx

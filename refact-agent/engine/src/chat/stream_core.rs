@@ -3804,6 +3804,7 @@ pub(crate) struct RunnerHistory {
 
 struct FilenameDispatch {
     paths: Vec<std::path::PathBuf>,
+    mcp_skill_servers: std::collections::BTreeSet<String>,
     model: String,
 }
 
@@ -4012,6 +4013,8 @@ impl RequestFence {
                 Ok(())
         };
         };
+        filename_filter::check_mcp_skill_servers(&self.app.gcx, &filename.mcp_skill_servers, &filename.model)
+            .map_err(|error| error.to_string())?;
         let destination = crate::privacy::records::provider_destination(&filename.model);
         let prompt_paths = filename.paths.iter().map(std::path::PathBuf::as_path);
         if let Some(goal) = &self.goal_run {
@@ -4649,6 +4652,7 @@ async fn prepare_owned_llm_stream_request(
                     .map(std::path::Path::to_owned)
                     .chain(flattened_paths.iter().cloned())
                     .collect(),
+                mcp_skill_servers: filename_filter::mcp_skill_servers(&request.messages),
                 model: model.id,
             };
             Ok((http_parts, adapter_settings, filename, tool_order))

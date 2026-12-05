@@ -19,6 +19,9 @@ pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "worktree_create",
     "worktree_merge",
     "review_open",
+    // Keep MCP skill resource provenance on the native tool result. A script
+    // could copy the text into stdout, dropping the outbound privacy marker.
+    "activate_skill",
     "mcp_tool_search",
     "mcp_call",
     "agent_finish",

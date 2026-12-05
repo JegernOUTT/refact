@@ -1061,6 +1061,10 @@ macro_rules! impl_mcp_integration_trait {
                 self.common.clone()
             }
 
+            fn mcp_config_path(&self) -> Option<&str> {
+                Some(&self.config_path)
+            }
+
             async fn integr_tools(
                 &self,
                 _integr_name: &str,
