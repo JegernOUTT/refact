@@ -307,6 +307,11 @@ fn render_activation(body: &str, skill: &SkillFull, arguments: &str, chat_id: &s
     }
 }
 
+/// Check fixture eligibility without exposing the startup activation constructor.
+pub(crate) fn supports_fixture_workflow(mode: &str) -> bool {
+    StartupWorkflow::for_mode(mode).is_some()
+}
+
 /// Exercise the production matcher/activation rules without pins, file includes,
 /// project paths, settings, tools, or chat state. Workflow cases test the trusted
 /// startup selector, not an attempt to replay a builtin startup pin in a chat.

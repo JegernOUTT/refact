@@ -30,7 +30,7 @@ use crate::{
     custom_error::ScratchError,
     ext::{
         config_dirs::get_skill_roots,
-        skill_activation::{fixture_activation, StartupWorkflow},
+        skill_activation::{fixture_activation, supports_fixture_workflow},
     },
     llm::{LlmRequest, WireFormat},
 };
@@ -279,7 +279,7 @@ fn selections<'a>(
         if case
             .workflow_mode
             .as_deref()
-            .is_some_and(|mode| StartupWorkflow::for_mode(mode).is_none())
+            .is_some_and(|mode| !supports_fixture_workflow(mode))
         {
             return Err(invalid(
                 "Workflow fixture mode has no shipped startup skill",
