@@ -1588,16 +1588,276 @@ describe("FilesPanel", () => {
     expect(screen.getByText(/outside of project directories/)).toBeVisible();
   });
 
-  it("shows the truncation banner returned by the backend", async () => {
+  it("previews the end of HTML larger than one MiB", async () => {
+    const path = `${rootPath}/large.html`;
+    const content = `<html><body><!--${"x".repeat(
+      1024 * 1024,
+    )}--><h1>After the old limit</h1></body></html>`;
     server.use(
       http.get("*/v1/files/read", () =>
-        HttpResponse.json(readResponse({ truncated: true })),
+        HttpResponse.json(
+          readResponse({
+            path,
+            content,
+            size: content.length,
+            can_edit: false,
+          }),
+        ),
       ),
     );
-    const view = render(<FileViewer path={filePath} />);
-    view.store.dispatch(openFileInFilesPanel({ path: filePath }));
+    render(<FileViewer path={path} />);
 
-    expect(await screen.findByText("File truncated at 1 MiB")).toBeVisible();
+    const preview = await screen.findByTitle("HTML preview");
+    expect(preview.getAttribute("srcdoc")).toContain(
+      "<h1>After the old limit</h1>",
+    );
+    expect(
+      screen.getByRole("button", { name: "Edit this file" }),
+    ).toBeDisabled();
+  });
+
+  it.each([
+    ["csv", ",", "CSV"],
+    ["tsv", "\t", "TSV"],
+  ])(
+    "renders quoted %s cells and makes the final page and source accessible",
+    async (extension, delimiter, label) => {
+      const path = `${rootPath}/table.${extension}`;
+      const content =
+        [
+          `Name${delimiter}Notes`,
+          `001${delimiter}"Quoted${delimiter}cell\nsecond line"`,
+          ...Array<string>(98).fill(`middle${delimiter}value`),
+          `tail${delimiter}last row`,
+        ].join("\r\n") + "\r\n";
+      server.use(
+        http.get("*/v1/files/read", () =>
+          HttpResponse.json(readResponse({ path, content })),
+        ),
+      );
+      const view = render(<FileViewer path={path} />);
+      const table = await screen.findByRole("table", {
+        name: `${label} table`,
+      });
+      expect(within(table).getByRole("cell", { name: "001" })).toBeVisible();
+      expect(
+        within(table)
+          .getAllByRole("cell")
+          .some(
+            (cell) =>
+              cell.textContent === `Quoted${delimiter}cell\nsecond line`,
+          ),
+      ).toBe(true);
+      expect(screen.getByText("Rows 1–100 of 101")).toBeVisible();
+      await view.user.click(screen.getByRole("button", { name: "Next rows" }));
+      expect(
+        within(table).getByRole("cell", { name: "last row" }),
+      ).toBeVisible();
+      expect(screen.getByText("Rows 101–101 of 101")).toBeVisible();
+      await view.user.click(
+        screen.getByRole("button", { name: `Show ${label} source` }),
+      );
+      await expectEditorText("last row");
+    },
+  );
+
+  it.each([
+    ["csv", ","],
+    ["tsv", "\t"],
+  ])(
+    "filters and sorts %s, then saves the selected cell in original row order",
+    async (extension, separator) => {
+      const path = `${rootPath}/editable.${extension}`;
+      const original = `\uFEFF"Name"${separator}Count\r\n"Zebra"${separator}10\r\nApple${separator}2\r\nBerry${separator}3\r\n`;
+      const expected = original.replace(
+        `Apple${separator}2`,
+        `Apple${separator}"4${separator}5"`,
+      );
+      let disk = original;
+      const writes: unknown[] = [];
+      server.use(
+        http.get("*/v1/files/read", () =>
+          HttpResponse.json(readResponse({ path, content: disk })),
+        ),
+        http.post("*/v1/files/write", async ({ request }) => {
+          writes.push(await request.json());
+          disk = expected;
+          return HttpResponse.json({
+            path,
+            size: expected.length,
+            mtime_ms: 2,
+          });
+        }),
+      );
+      const view = render(<FileViewer path={path} />);
+      const table = await screen.findByRole("table");
+      await view.user.click(screen.getByLabelText("First row is a header"));
+      const sort = screen.getByRole("button", { name: "Sort column B" });
+      await view.user.click(sort);
+      expect(within(table).getAllByRole("row").at(1)).toHaveTextContent(
+        "Apple",
+      );
+      await view.user.click(sort);
+      expect(within(table).getAllByRole("row").at(1)).toHaveTextContent(
+        "Zebra",
+      );
+      await view.user.selectOptions(
+        screen.getByRole("combobox", { name: "Filter column" }),
+        "0",
+      );
+      await view.user.type(
+        screen.getByRole("searchbox", { name: "Filter rows" }),
+        "apple",
+      );
+      expect(within(table).queryByText("Zebra")).not.toBeInTheDocument();
+      expect(within(table).getByText("Apple")).toBeVisible();
+      await view.user.click(
+        screen.getByRole("button", { name: "Edit this file" }),
+      );
+      await view.user.click(
+        screen.getByRole("button", { name: "Edit cell B3: 2" }),
+      );
+      fireEvent.change(screen.getByRole("textbox", { name: "Cell B3" }), {
+        target: { value: `4${separator}5` },
+      });
+      await view.user.click(
+        screen.getByRole("button", { name: "Apply cell change" }),
+      );
+      expect(writes).toEqual([]);
+      await view.user.click(
+        screen.getByRole("button", { name: "Save" }),
+      );
+      await waitFor(() =>
+        expect(writes).toEqual([
+          {
+            path,
+            content: expected,
+            expected_mtime_ms: 1,
+            expected_digest: "loaded-content-digest",
+          },
+        ]),
+      );
+    },
+  );
+
+  it("keeps table edits in the draft when the save conflicts", async () => {
+    const path = `${rootPath}/conflicting.csv`;
+    server.use(
+      http.get("*/v1/files/read", () =>
+        HttpResponse.json(readResponse({ path, content: "A,B\n" })),
+      ),
+      http.post("*/v1/files/write", () =>
+        HttpResponse.json({ detail: "Changed on disk" }, { status: 409 }),
+      ),
+    );
+    const view = render(<FileViewer path={path} />);
+    await view.user.click(
+      await screen.findByRole("button", { name: "Edit this file" }),
+    );
+    await view.user.click(
+      screen.getByRole("button", { name: "Edit cell B1: B" }),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Cell B1" }), {
+      target: { value: "Draft" },
+    });
+    await view.user.click(
+      screen.getByRole("button", { name: "Apply cell change" }),
+    );
+    await view.user.click(
+      screen.getByRole("button", { name: "Save" }),
+    );
+    expect(
+      await screen.findByText("This file changed on disk since it was loaded."),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Edit cell B1: Draft" }),
+    ).toBeVisible();
+  });
+
+  it("shows malformed CSV as an error while retaining access to the source", async () => {
+    const path = `${rootPath}/broken.csv`;
+    server.use(
+      http.get("*/v1/files/read", () =>
+        HttpResponse.json(readResponse({ path, content: 'a,"unclosed' })),
+      ),
+    );
+    const view = render(<FileViewer path={path} />);
+    expect(await screen.findByText("Could not render CSV")).toBeVisible();
+    await view.user.click(
+      screen.getByRole("button", { name: "Show CSV source" }),
+    );
+    await expectEditorText("unclosed");
+  });
+
+  it("renders a real Excel workbook and switches worksheets", async () => {
+    const path = `${rootPath}/workbook.xlsx`;
+    const fixture = readFileSync("src/__fixtures__/file-viewer.xlsx");
+    server.use(
+      http.get("*/v1/files/read", () =>
+        HttpResponse.json(
+          readResponse({
+            path,
+            content: "",
+            binary: true,
+            workbook_data: fixture.toString("base64"),
+          }),
+        ),
+      ),
+    );
+    const view = render(<FileViewer path={path} />);
+    const summary = await screen.findByRole("table", {
+      name: "Summary worksheet",
+    });
+    expect(within(summary).getByRole("cell", { name: "42" })).toBeVisible();
+    expect(
+      within(summary).getByRole("cell", { name: "apples" }).textContent,
+    ).toBe("  apples  ");
+    await view.user.click(screen.getByLabelText("First row is a header"));
+    await view.user.click(
+      screen.getByRole("button", { name: "Sort column B" }),
+    );
+    expect(within(summary).getAllByRole("columnheader").at(2)).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
+    await view.user.type(
+      screen.getByRole("searchbox", { name: "Filter rows" }),
+      "missing",
+    );
+    expect(screen.getByText("No matching rows")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Edit this file" }),
+    ).toBeDisabled();
+    await view.user.selectOptions(
+      screen.getByRole("combobox", { name: "Worksheet" }),
+      "1",
+    );
+    const details = screen.getByRole("table", { name: "Details worksheet" });
+    const cell = within(details).getByRole("cell", {
+      name: "Second worksheet cell",
+    });
+    expect(cell).toBeVisible();
+    expect(cell.previousElementSibling).toHaveTextContent(/^$/u);
+  });
+
+  it("reports a malformed workbook instead of showing an empty table", async () => {
+    const path = `${rootPath}/broken.xlsx`;
+    server.use(
+      http.get("*/v1/files/read", () =>
+        HttpResponse.json(
+          readResponse({
+            path,
+            content: "",
+            binary: true,
+            workbook_data: btoa("PK\x03\x04"),
+          }),
+        ),
+      ),
+    );
+    render(<FileViewer path={path} />);
+    expect(
+      await screen.findByText("Could not render Excel workbook"),
+    ).toBeVisible();
   });
 
   it("renders reread content and keeps changed-line highlights", async () => {
@@ -2089,27 +2349,29 @@ describe("FilesPanel", () => {
     expect(await screen.findByText("File blocked")).toBeVisible();
   });
 
-  it("explains the image size limit for oversized images", async () => {
-    const bigPath = `${rootPath}/huge.png`;
+  it("does not reject supported image data above the former size limit", async () => {
+    const path = `${rootPath}/large.png`;
+    const data = "iVBORw0KGgoA" + "AAAA".repeat(4 * 1024 * 1024);
     server.use(
       http.get("*/v1/files/read", () =>
         HttpResponse.json(
           readResponse({
-            path: bigPath,
+            path,
             content: "",
+            size: (data.length / 4) * 3,
             binary: true,
-            size: 11 * 1024 * 1024,
-            image_mime: null,
-            image_data: null,
+            image_mime: "image/png",
+            image_data: data,
           }),
         ),
       ),
     );
-    const view = render(<FileViewer path={bigPath} />);
-    view.store.dispatch(openFileInFilesPanel({ path: bigPath }));
+    render(<FileViewer path={path} />);
 
-    expect(await screen.findByText("Image too large")).toBeVisible();
-    expect(screen.getByText(/limited to 10 MiB/)).toBeVisible();
+    const image = await screen.findByRole("img", { name: "large.png" });
+    expect(image.getAttribute("src")?.length).toBe(
+      "data:image/png;base64,".length + data.length,
+    );
   });
 
   it("refetches a manual path when it is opened again", async () => {

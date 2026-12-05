@@ -21,8 +21,7 @@ pub const PRIVACY_BLOCKED_PREFIX: &str = "Blocked by privacy rules:";
 
 const DEFAULT_MAX_ENTRIES: usize = 2_000;
 const MAX_ENTRIES: usize = 5_000;
-const MAX_CONTENT_BYTES: usize = 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_EDIT_BYTES: usize = 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -114,6 +113,8 @@ pub struct ReadResponse {
     can_edit: bool,
     image_mime: Option<String>,
     image_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workbook_data: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -388,18 +389,6 @@ fn validate_line_range(
     Ok(())
 }
 
-fn truncate_content(mut content: String) -> (String, bool) {
-    if content.len() <= MAX_CONTENT_BYTES {
-        return (content, false);
-    }
-    let mut end = MAX_CONTENT_BYTES;
-    while !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    content.truncate(end);
-    (content, true)
-}
-
 fn language_for_path(path: &Path) -> Option<String> {
     let file_name = path.file_name()?.to_string_lossy().to_lowercase();
     let language = match file_name.as_str() {
@@ -479,7 +468,6 @@ struct LineSelector {
     end: usize,
     line: usize,
     selected: Vec<u8>,
-    overflow: bool,
 }
 
 impl LineSelector {
@@ -489,21 +477,21 @@ impl LineSelector {
             end: line_end.unwrap_or(usize::MAX),
             line: 1,
             selected: Vec::new(),
-            overflow: false,
         }
     }
 
     fn push(&mut self, mut data: &[u8]) {
-        let cap = MAX_CONTENT_BYTES + 4;
+        if self.start == 1 && self.end == usize::MAX {
+            self.selected.extend_from_slice(data);
+            return;
+        }
         while !data.is_empty() && self.line <= self.end {
             let (segment, rest, newline) = match data.iter().position(|byte| *byte == b'\n') {
                 Some(index) => (&data[..=index], &data[index + 1..], true),
                 None => (data, &data[data.len()..], false),
             };
             if self.line >= self.start {
-                let keep = segment.len().min(cap - self.selected.len());
-                self.selected.extend_from_slice(&segment[..keep]);
-                self.overflow |= keep < segment.len();
+                self.selected.extend_from_slice(segment);
             }
             if newline {
                 self.line += 1;
@@ -541,10 +529,10 @@ impl Utf8Stream {
 struct StreamedFile {
     metadata: std::fs::Metadata,
     head: Vec<u8>,
-    complete_head: bool,
+    image_mime: Option<&'static str>,
+    workbook: bool,
     selected: Vec<u8>,
-    selected_overflow: bool,
-    utf8: bool,
+    text: bool,
     digest: String,
 }
 
@@ -576,15 +564,27 @@ fn stream_regular_file(
         return Err(not_regular_file());
     }
     let mut file = file.take(metadata.len());
+    let mut head = Vec::with_capacity(BINARY_PROBE_BYTES);
+    (&mut file)
+        .take(BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut head)?;
+    let may_be_image = may_be_preview_image(&head);
+    let workbook = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        && head.starts_with(b"PK\x03\x04");
+    let probe_is_text = !workbook && !head.contains(&0);
     let mut hasher = Sha256::new();
-    let mut head_cap = BINARY_PROBE_BYTES;
-    let mut head = Vec::with_capacity(head_cap);
-    let mut total = 0usize;
     let mut lines = LineSelector::new(line_start, line_end);
     let mut utf8 = Utf8Stream {
         carry: Vec::new(),
-        valid: true,
+        valid: probe_is_text,
     };
+    hasher.update(&head);
+    utf8.push(&head);
+    if utf8.valid {
+        lines.push(&head);
+    }
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let read = match file.read(&mut chunk) {
@@ -594,24 +594,30 @@ fn stream_regular_file(
             Err(error) => return Err(error),
         };
         let data = &chunk[..read];
-        if total == 0 && may_be_preview_image(data) {
-            head_cap = MAX_IMAGE_BYTES;
-        }
         hasher.update(data);
-        let keep = read.min(head_cap.saturating_sub(head.len()));
-        head.extend_from_slice(&data[..keep]);
-        utf8.push(data);
-        lines.push(data);
-        total = total.saturating_add(read);
+        if may_be_image || workbook {
+            head.extend_from_slice(data);
+        }
+        if utf8.valid {
+            utf8.push(data);
+            if utf8.valid {
+                lines.push(data);
+            } else {
+                lines.selected = Vec::new();
+            }
+        }
     }
     let out = hasher.finalize();
+    let image_mime = may_be_image
+        .then(|| browser_safe_image_mime(&head))
+        .flatten();
     Ok(StreamedFile {
         metadata,
-        complete_head: total == head.len(),
+        image_mime,
+        workbook,
         head,
         selected: lines.selected,
-        selected_overflow: lines.overflow,
-        utf8: utf8.finish(),
+        text: utf8.finish(),
         digest: hex::encode(&out[..16]),
     })
 }
@@ -647,45 +653,31 @@ async fn read_file_core(
             })?;
     let StreamedFile {
         metadata,
+        image_mime,
+        workbook,
         head,
-        complete_head,
         selected,
-        selected_overflow,
-        utf8,
+        text,
         digest,
     } = streamed;
     let language = language_for_path(path);
     let path = path.to_string_lossy().to_string();
-    let image_mime = complete_head
-        .then(|| browser_safe_image_mime(&head))
-        .flatten();
-    let binary = image_mime.is_some() || head[..head.len().min(BINARY_PROBE_BYTES)].contains(&0);
-    if !binary && utf8 {
-        let text = match std::str::from_utf8(&selected) {
-            Ok(text) => text,
-            Err(error) => std::str::from_utf8(&selected[..error.valid_up_to()]).unwrap_or_default(),
-        };
-        let (content, truncated) = truncate_content(text.to_string());
-        return Ok(ReadResponse {
-            path,
-            content,
-            language,
-            size: metadata.len(),
-            truncated: truncated || selected_overflow,
-            line_start,
-            line_end,
-            mtime_ms: mtime_ms(&metadata),
-            digest,
-            binary: false,
-            can_edit,
-            image_mime: None,
-            image_data: None,
-        });
-    }
+    let binary = image_mime.is_some() || !text;
+    let content = if binary {
+        String::new()
+    } else {
+        String::from_utf8(selected).map_err(|error| {
+            ScratchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to decode '{path}': {error}"),
+            )
+        })?
+    };
     let image_data = image_mime.map(|_| base64::engine::general_purpose::STANDARD.encode(&head));
+    let workbook_data = workbook.then(|| base64::engine::general_purpose::STANDARD.encode(&head));
     Ok(ReadResponse {
         path,
-        content: String::new(),
+        content,
         language,
         size: metadata.len(),
         truncated: false,
@@ -693,10 +685,11 @@ async fn read_file_core(
         line_end,
         mtime_ms: mtime_ms(&metadata),
         digest,
-        binary: true,
-        can_edit,
+        binary,
+        can_edit: can_edit && metadata.len() <= MAX_EDIT_BYTES as u64,
         image_mime: image_mime.map(str::to_string),
         image_data,
+        workbook_data,
     })
 }
 
@@ -814,10 +807,10 @@ pub async fn handle_v1_files_write(
     State(app): State<AppState>,
     Json(request): Json<WriteRequest>,
 ) -> Result<Json<WriteResponse>, ScratchError> {
-    if request.content.len() > MAX_CONTENT_BYTES {
+    if request.content.len() > MAX_EDIT_BYTES {
         return Err(ScratchError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("File content exceeds the {MAX_CONTENT_BYTES} byte editing limit"),
+            format!("File content exceeds the {MAX_EDIT_BYTES} byte editing limit"),
         ));
     }
     let requested = PathBuf::from(&request.path);
@@ -929,7 +922,7 @@ mod tests {
     use tower::ServiceExt;
     use refact_privacy::{PrivacyPolicy, Zone};
 
-    use super::{clamped_tree_limit, MAX_CONTENT_BYTES, MAX_ENTRIES};
+    use super::{clamped_tree_limit, MAX_EDIT_BYTES, MAX_ENTRIES};
     use crate::app_state::AppState;
     use crate::global_context::{GlobalContext, SharedGlobalContext};
     use crate::privacy::{FilePrivacySettings, PrivacySettings};
@@ -1518,10 +1511,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn big_file_is_truncated_on_utf8_boundary() {
+    async fn large_utf8_file_and_selected_lines_are_read_in_full() {
         let workspace = tempfile::tempdir().unwrap();
         let path = workspace.path().join("big.txt");
-        let content = format!("{}é-tail\nlast\n", "a".repeat(MAX_CONTENT_BYTES - 1));
+        let content = format!("{}é-tail\nlast\n", "a".repeat(MAX_EDIT_BYTES - 1));
         tokio::fs::write(&path, content.as_bytes()).await.unwrap();
         let (_gcx, router) = test_router(&[workspace.path()]).await;
 
@@ -1535,16 +1528,28 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(response["truncated"], true);
-        assert_eq!(
-            response["content"].as_str().unwrap().len(),
-            MAX_CONTENT_BYTES - 1
-        );
+        assert_eq!(response["truncated"], false);
+        assert_eq!(response["content"].as_str(), Some(content.as_str()));
+        assert_eq!(response["can_edit"], false);
         assert_eq!(response["language"], "plaintext");
         assert_eq!(
             response["digest"],
             crate::file_activity::digest_bytes(content.as_bytes())
         );
+
+        let (status, first) = get_json(
+            router.clone(),
+            query_uri(
+                "/v1/files/read",
+                &[
+                    ("path", path.to_string_lossy().to_string()),
+                    ("line_end", "1".to_string()),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["content"].as_str(), content.strip_suffix("last\n"));
 
         let (status, late) = get_json(
             router,
@@ -1560,6 +1565,56 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(late["content"], "last\n");
         assert_eq!(late["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn workbook_reads_return_complete_bytes_for_workspace_and_explicit_open() {
+        use base64::Engine;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("sheet.XLSX");
+        let workbook = b"PK\x03\x04\0workbook payload";
+        tokio::fs::write(&path, workbook).await.unwrap();
+        let (_gcx, router) = test_router(&[workspace.path()]).await;
+        let (read_status, read) = get_json(
+            router.clone(),
+            query_uri(
+                "/v1/files/read",
+                &[("path", path.to_string_lossy().to_string())],
+            ),
+        )
+        .await;
+        let (open_status, open) = post_json(
+            router,
+            "/v1/files/open",
+            serde_json::json!({ "path": path }),
+        )
+        .await;
+        for (status, response) in [(read_status, read), (open_status, open)] {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response["binary"], true);
+            assert_eq!(response["image_data"], Value::Null);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(response["workbook_data"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(decoded, workbook.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn write_still_rejects_content_over_the_editing_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("main.txt");
+        tokio::fs::write(&path, "original").await.unwrap();
+        let (_gcx, router) = test_router(&[workspace.path()]).await;
+        let (status, _) = post_json(
+            router,
+            "/v1/files/write",
+            serde_json::json!({ "path": path, "content": "x".repeat(MAX_EDIT_BYTES + 1) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
     }
 
     #[tokio::test]
@@ -1785,7 +1840,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_previews_only_bounded_recognized_raster_regular_files() {
+    async fn open_previews_complete_recognized_raster_regular_files() {
         use base64::Engine;
 
         let outside = tempfile::tempdir().unwrap();
@@ -1795,10 +1850,21 @@ mod tests {
             .unwrap();
         let png_path = outside.path().join("pixel.dat");
         tokio::fs::write(&png_path, &png).await.unwrap();
-        let mut oversized = png.clone();
-        oversized.resize(super::MAX_IMAGE_BYTES + 1, 0);
-        let oversized_path = outside.path().join("huge.png");
-        tokio::fs::write(&oversized_path, &oversized).await.unwrap();
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::ImageEncoder;
+
+        let mut large_png = Vec::new();
+        let pixels = vec![255; 2048 * 1536 * 4];
+        PngEncoder::new_with_quality(
+            &mut large_png,
+            CompressionType::Uncompressed,
+            FilterType::NoFilter,
+        )
+        .write_image(&pixels, 2048, 1536, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        assert!(large_png.len() > 10 * 1024 * 1024);
+        let large_path = outside.path().join("large.png");
+        tokio::fs::write(&large_path, &large_png).await.unwrap();
         let svg_path = outside.path().join("icon.svg");
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>x</script></svg>";
         tokio::fs::write(&svg_path, svg).await.unwrap();
@@ -1821,11 +1887,17 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, png);
 
-        let (status, huge) = open(oversized_path).await;
+        let (status, large) = open(large_path).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(huge["image_mime"], Value::Null);
-        assert_eq!(huge["image_data"], Value::Null);
-        assert_eq!(huge["size"], oversized.len() as u64);
+        assert_eq!(large["image_mime"], "image/png");
+        assert_eq!(large["size"], large_png.len() as u64);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(large["image_data"].as_str().unwrap())
+            .unwrap();
+        assert!(
+            decoded == large_png,
+            "preview must contain the complete image"
+        );
 
         let (status, svg_response) = open(svg_path).await;
         assert_eq!(status, StatusCode::OK);
