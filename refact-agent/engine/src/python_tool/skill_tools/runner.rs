@@ -80,19 +80,35 @@ impl PreparedCall<'_> {
         let output_limit = max_result_bytes.min(limits.max_output_bytes as usize);
         let timer = tokio::time::sleep(timeout);
         tokio::pin!(timer);
-        let mut client = KernelClient::spawn(
-            WorkerCommand {
-                program: program()?,
-                args: vec![ISOLATED_WORKER_ARG.into()],
-                env: Default::default(),
-                cwd: None,
-            },
-            ClientOptions {
-                memory_limit_bytes: WORKER_RSS_BYTES,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| Error::Worker)?;
+        let program = program()?;
+        #[cfg(test)]
+        let test_client = if program.as_os_str().is_empty() {
+            Some(
+                refact_python_kernel::worker::isolated_in_thread_for_tests()
+                    .map_err(|_| Error::Worker)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(test))]
+        let test_client = None;
+        let mut client = if let Some(client) = test_client {
+            client
+        } else {
+            KernelClient::spawn(
+                WorkerCommand {
+                    program,
+                    args: vec![ISOLATED_WORKER_ARG.into()],
+                    env: Default::default(),
+                    cwd: None,
+                },
+                ClientOptions {
+                    memory_limit_bytes: WORKER_RSS_BYTES,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| Error::Worker)?
+        };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),

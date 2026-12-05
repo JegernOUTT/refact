@@ -63,6 +63,7 @@ pub struct NestedDispatchConfig {
     pub llm: Option<Arc<super::llm::LlmBudget>>,
     /// `engine()` state of this run; `None` when engine reads are switched off.
     pub engine: Option<Arc<super::engine_fns::EngineRunState>>,
+    pub(crate) skill_tools: super::skill_tools::RunSkillTools,
     /// PROJECT_ROOT of the run; `git()` reads the repository that holds it.
     pub project_root: PathBuf,
     /// The chat's workspace folders; `git()` lists and reads nothing outside them.
@@ -459,6 +460,9 @@ impl NestedDispatcher {
         let name: String = record
             .tool
             .chars()
+            // A qualified skill ID can exceed a filesystem component's limit.
+            // The sequence is unique; the full name stays in the JSON record.
+            .take(220)
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '_' {
                     c
@@ -685,6 +689,13 @@ impl NestedDispatcher {
         run: bool,
     ) -> Result<(ChatToolCall, Vec<ChatMessage>, ThreadParams), (&'static str, String, bool)> {
         let c = &self.config;
+        if super::skill_tools::is_skill_only_name(function) {
+            return Err((
+                "PermissionError",
+                "skill tools are only available through Code Mode helpers".into(),
+                false,
+            ));
+        }
         let entry = c
             .catalog
             .resolve(function)
@@ -701,6 +712,13 @@ impl NestedDispatcher {
         } else {
             &entry.tool_name
         };
+        if super::skill_tools::is_skill_only_name(tool) {
+            return Err((
+                "PermissionError",
+                "skill tools cannot be dispatched as native tools".into(),
+                false,
+            ));
+        }
         record.tool = tool.into();
         if c.tool_catalog
             .as_ref()

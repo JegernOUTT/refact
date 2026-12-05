@@ -69,6 +69,7 @@ pub struct PythonToolRuntime {
     pub(crate) task_bus: crate::event_bus::task_state::Cache,
     pub(crate) task_goal_changes: WorkspaceChanges,
     pub approvals: ApprovalBroker,
+    pub(crate) skill_tool_grants: super::skill_tools::SkillToolGrants,
     pub tickets: Mutex<HashMap<(String, String), super::registry::TurnTicket>>,
     pub detached: Mutex<HashMap<(String, String), String>>,
     pub nested_parents: Mutex<HashMap<(String, String), String>>,

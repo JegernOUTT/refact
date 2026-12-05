@@ -77,6 +77,12 @@ fn run_worker_inner(
 pub const ISOLATED_WORKER_ARG: &str = "--isolated-python-worker";
 
 struct DenyOs;
+
+/// A fresh, host-denying Monty transport for engine integration tests.
+#[doc(hidden)]
+pub fn isolated_in_thread_for_tests() -> io::Result<crate::client::KernelClient> {
+    crate::client::KernelClient::spawn_in_thread(Box::new(DenyOs), Default::default())
+}
 impl OsBackend for DenyOs {
     fn handle(
         &mut self,

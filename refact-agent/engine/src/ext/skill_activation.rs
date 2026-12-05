@@ -27,6 +27,7 @@ const MAX_INSTRUCTION_BYTES: usize = 96 * 1024;
 pub(crate) struct Activation {
     pub pin: ActiveSkill,
     pub companion_dir: PathBuf,
+    pub(crate) raw_sha256: [u8; 32],
     pub instructions: String,
     pub settings: SkillSettings,
 }
@@ -223,6 +224,7 @@ pub(crate) async fn activate_resolved(
             arguments: arguments.into(),
         },
         companion_dir: skill.skill_dir.clone(),
+        raw_sha256: Sha256::digest(pack.raw_content.as_bytes()).into(),
         instructions: render(&body, skill, arguments, chat_id, root)?,
         settings: SkillSettings {
             allowed: skill

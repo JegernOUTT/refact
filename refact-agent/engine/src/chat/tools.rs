@@ -422,6 +422,10 @@ pub fn resolve_tool_call_aliases_with_catalog(
     let resolved = tool_calls
         .into_iter()
         .map(|mut tc| {
+            // A forged host-only name must not acquire authority through provider aliases.
+            if crate::python_tool::skill_tools::is_skill_only_name(&tc.function.name) {
+                return tc;
+            }
             if matches!(tc.function.name.as_str(), "Grep" | "Glob") {
                 rewrite_cc_native_stub_tool_call(&mut tc);
                 return tc;

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PYTHON_TOOL_NAME: &str = "python";
+pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
+pub const SKILL_TOOL_CALL: &str = "skill_tool_call";
 pub const NATIVE_ONLY_TOOLS: &[&str] = &[
     "python",
     "ask_questions",
@@ -38,6 +40,8 @@ const HELPERS: &[&str] = &[
     "virtual_path",
     "mcp_search",
     "mcp_call",
+    SKILL_TOOL_SEARCH,
+    SKILL_TOOL_CALL,
     "llm",
     "show",
     "engine",
@@ -100,6 +104,26 @@ pub struct PythonCatalog {
 }
 
 impl PythonCatalog {
+    /// Only the run host can bind these. Do not use this for provider tool descriptions.
+    pub fn bind_skill_tool_helpers(&mut self) {
+        for (name, description, schema) in [
+            (SKILL_TOOL_SEARCH, "Search the active skills' tool inventory by qualified ID or description. Use an empty query to list tools. Discovery does not authorize a call.",
+                json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"}},"required":["query"]})),
+            (SKILL_TOOL_CALL, "Call a skill tool by its exact qualified versioned ID. Each call needs approval from a person.",
+                json!({"type":"object","additionalProperties":false,"properties":{"tool_name":{"type":"string"},"args":{"type":"object","additionalProperties":{}}},"required":["tool_name","args"]})),
+        ] {
+            self.helpers.push(CatalogFunction {
+                py_name: name.into(),
+                tool_name: name.into(),
+                description: description.into(),
+                summary: description.into(),
+                input_schema: schema,
+                output_schema: None,
+                is_async: true,
+            });
+        }
+    }
+
     pub fn resolve(&self, py_name: &str) -> Option<&CatalogFunction> {
         self.functions
             .iter()

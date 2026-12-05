@@ -1,17 +1,21 @@
 //! Execution substrate for the dedicated Code Mode bridge. Not a registered native Tool.
+mod bridge;
 mod error;
+mod grants;
 mod inventory;
 mod runner;
+#[cfg(all(test, unix))]
+mod tests;
 
-pub(crate) use inventory::AuthorizedSkillTools;
-// The activation caller lands with SK-4.
-#[allow(unused_imports)]
-pub(crate) use inventory::{ActiveSkillRevision, SkillToolGrant};
+pub(crate) use bridge::{is_skill_only_name, Authority, RunSkillTools};
+pub(crate) use grants::SkillToolGrants;
+use inventory::AuthorizedSkillTools;
 
+use refact_chat_api::{ActiveSkill, PythonCallApproval, ThreadParams};
 use refact_python_catalog::PYTHON_TOOL_NAME;
 use serde_json::Value;
 use super::approvals::{ApprovalAsk, ApprovalOutcome};
-use super::dispatcher::{authorize_tool, NestedDispatcher};
+use super::dispatcher::NestedDispatcher;
 use crate::chat::tools::ForcedAsk;
 use crate::ext::hooks_runner::ControlVerdict;
 use crate::yaml_configs::customization_registry::{
@@ -20,31 +24,23 @@ use crate::yaml_configs::customization_registry::{
 
 pub(crate) use error::SkillToolError;
 
-/// Callable inside `python_tool` only. SK-4 supplies the authority-owned snapshot and
-/// records the call/reply on the ordinary nested-call sink. IDs and arguments are the
+/// Callable inside `python_tool` only. IDs and arguments are the
 /// only model-controlled fields; `call_id` is allocated by the bridge.
 pub(super) async fn invoke(
     bridge: &NestedDispatcher,
     snapshot: &AuthorizedSkillTools,
+    pin: &ActiveSkill,
     call_id: &str,
     id: &str,
     args: Value,
+    approval: &mut PythonCallApproval,
+    max_data_bytes: usize,
 ) -> Result<Value, SkillToolError> {
     let c = &bridge.config;
     if snapshot.active.chat_id != c.chat_id {
         return Err(SkillToolError::Stale);
     }
     let prepared = runner::prepare(snapshot, id, args)?;
-    let _gate = tokio::select! {
-        biased;
-        _ = snapshot.valid_until.cancelled() => return Err(SkillToolError::Stale),
-        guard = bridge.enter_call() => guard.ok_or(SkillToolError::Cancelled)?,
-    };
-    if !bridge.charge_nested_call() {
-        return Err(SkillToolError::Denied(
-            "nested call budget exhausted".into(),
-        ));
-    }
     let args = prepared.args().clone();
     let entrypoint = prepared.entrypoint();
     let revision_summary = format!(
@@ -55,7 +51,7 @@ pub(super) async fn invoke(
         hex::encode(snapshot.entrypoint_revision(entrypoint)),
     );
     let approve = async {
-        check_context(bridge, snapshot, id).await?;
+        bridge.check_skill_call(snapshot, pin, id).await?;
         match bridge.pre_tool_use(id, args.clone(), call_id).await {
             ControlVerdict::Allow => {}
             ControlVerdict::Deny(reason) => return Err(SkillToolError::Denied(reason)),
@@ -65,6 +61,7 @@ pub(super) async fn invoke(
                 ))
             }
         }
+        *approval = PythonCallApproval::Cancelled;
         let outcome = c
             .app
             .python_tool
@@ -88,97 +85,66 @@ pub(super) async fn invoke(
         let _permit = match outcome {
             ApprovalOutcome::Allowed {
                 for_chat: false,
-            } => tokio::select! {
-                biased;
-                _ = c.cancel.cancelled() => return Err(SkillToolError::Cancelled),
-                permit = bridge.parallel.acquire() => permit.map_err(|_| SkillToolError::Cancelled)?,
-            },
+            } => {
+                *approval = PythonCallApproval::Allowed;
+                tokio::select! {
+                    biased;
+                    _ = c.cancel.cancelled() => return Err(SkillToolError::Cancelled),
+                    permit = bridge.parallel.acquire() => permit.map_err(|_| SkillToolError::Cancelled)?,
+                }
+            }
             ApprovalOutcome::Cancelled | ApprovalOutcome::Stopped => {
                 return Err(SkillToolError::Cancelled)
             }
             _ => {
+                *approval = PythonCallApproval::Denied;
                 return Err(SkillToolError::Denied(
                     "one-call approval was not granted".into(),
-                ))
+                ));
             }
         };
-        check_context(bridge, snapshot, id).await?;
+        bridge.check_skill_call(snapshot, pin, id).await?;
         Ok(_permit)
     };
+    #[cfg(not(test))]
     let program = || {
         refact_python_kernel::client::running_image_program().map_err(|_| SkillToolError::Worker)
     };
-    prepared
-        .run(approve, program, &c.cancel, c.max_nested_result_bytes)
-        .await
+    #[cfg(test)]
+    let program = || Ok(std::path::PathBuf::new());
+    let result = prepared
+        .run(approve, program, &c.cancel, max_data_bytes)
+        .await;
+    if matches!(
+        result,
+        Err(SkillToolError::Unverified
+            | SkillToolError::ManifestFile
+            | SkillToolError::Manifest(_)
+            | SkillToolError::Entrypoint(_))
+    ) {
+        snapshot.valid_until.cancel();
+    }
+    result
 }
 
-async fn check_context(
+async fn check_visibility(
     bridge: &NestedDispatcher,
     snapshot: &AuthorizedSkillTools,
+    thread: &ThreadParams,
     id: &str,
 ) -> Result<(), SkillToolError> {
     let c = &bridge.config;
-    let restricted =
-        || SkillToolError::Denied("skill tools are unavailable in restricted chats".into());
-    let checkout = {
-        let context = c.ccx.lock().await;
-        if context.chat_id != c.chat_id
-            || context.background_agent_id.is_some()
-            || context
-                .child_tool_ceiling
-                .as_ref()
-                .is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All))
-        {
-            return Err(restricted());
-        }
-        context
-            .execution_scope
-            .as_ref()
-            .map(|scope| scope.effective_root().to_path_buf())
-    };
-    if snapshot.active.chat_id != c.chat_id || snapshot.active.checkout != checkout {
-        return Err(SkillToolError::Stale);
-    }
-    if !c.allowed_tools.is_empty()
-        || crate::tools::tools_list::python_engine_hidden(&c.app, &c.chat_id).await
-        || crate::tools::tools_list::chat_has_parent_agent(&c.app, &c.chat_id).await
-    {
-        return Err(restricted());
-    }
-    authorize_tool(
-        &c.ccx,
-        c.tool_catalog.as_deref(),
-        &c.allowed_tools,
-        PYTHON_TOOL_NAME,
-    )
-    .await
-    .map_err(SkillToolError::Denied)?;
-    let session = c
-        .app
-        .chat
-        .sessions
-        .committed_session(&c.chat_id)
-        .ok_or(SkillToolError::Stale)?;
-    let (mode, model) = {
-        let session = session.lock().await;
-        if session.closed || !session.active_command.allowed_tools.is_empty() {
-            return Err(restricted());
-        }
-        let live_checkout = crate::worktrees::scope::ExecutionScope::from_thread(&session.thread)
-            .map(|scope| scope.effective_root().to_path_buf());
-        if live_checkout != checkout {
-            return Err(SkillToolError::Stale);
-        }
-        (session.thread.mode.clone(), session.thread.model.clone())
-    };
+    crate::agents::tool_authority::ensure_skill_tool(&c.app, &c.chat_id, id)
+        .await
+        .map_err(SkillToolError::Denied)?;
+    let model = &thread.model;
     let privacy =
         crate::privacy::filename_filter::committed(&c.app.gcx).map_err(SkillToolError::Denied)?;
     let paths = snapshot.paths();
     privacy
         .audit(
             &c.app.gcx,
-            &crate::privacy::records::provider_destination(&model),
+            &crate::privacy::records::provider_destination(model),
             paths.iter().map(|path| path.as_path()),
         )
         .map_err(|_| {
@@ -188,8 +154,8 @@ async fn check_context(
         })?;
     let mode = get_mode_config(
         c.app.gcx.clone(),
-        map_legacy_mode_to_id(&mode),
-        Some(&model),
+        map_legacy_mode_to_id(&thread.mode),
+        Some(model),
     )
     .await
     .ok_or_else(|| SkillToolError::Denied("cannot resolve current mode policy".into()))?;

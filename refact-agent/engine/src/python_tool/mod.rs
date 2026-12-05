@@ -9,8 +9,6 @@ pub mod llm;
 #[cfg(test)]
 mod llm_tests;
 pub mod registry;
-// SK-4 adds the activation and dispatch callers.
-#[allow(dead_code)]
 pub(crate) mod skill_tools;
 pub mod workspace;
 #[cfg(test)]
