@@ -10,6 +10,8 @@ const heading = "Why didn’t this skill load?";
 describe("SkillLoadDiagnosticsPanel", () => {
   const cases: [SkillLoadDiagnostic["status"], string, RegExp][] = [
     ["found", "Found", /does not mean the skill was loaded/],
+    ["not-found", "Not found", /no source was found/i],
+    ["selected", "Activation requested", /may not have succeeded/],
     ["invalid", "Invalid", /did not contain a valid skill/],
     ["shadowed", "Shadowed", /another source.*takes precedence/i],
     [
@@ -117,6 +119,23 @@ describe("SkillLoadDiagnosticsPanel", () => {
     expect(review().getByText("Missing requirements")).toBeTruthy();
     expect(review().getByText("Tool required: git")).toBeTruthy();
     expect(release.getByText("Active")).toBeTruthy();
+  });
+
+  test("distinguishes historical provider inclusion from current activation", () => {
+    render(
+      <SkillLoadDiagnosticsPanel
+        skillName="review"
+        diagnostics={[
+          {
+            status: "active",
+            stage: "provider",
+            detail: "Instructions were in the previous request.",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText("Included in request")).toBeTruthy();
+    expect(screen.queryByText("This skill is loaded and active.")).toBeNull();
   });
 
   test("shows skill names, sources, and details literally, without HTML or Markdown rendering", () => {

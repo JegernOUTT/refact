@@ -5,6 +5,8 @@ import styles from "./SkillLoadDiagnosticsPanel.module.css";
 export type SkillLoadDiagnostic = {
   status:
     | "found"
+    | "not-found"
+    | "selected"
     | "invalid"
     | "shadowed"
     | "missing-requirements"
@@ -14,7 +16,11 @@ export type SkillLoadDiagnostic = {
     | "offered-not-selected"
     | "active"
     | "unknown";
+  stage?: "resolver" | "activation" | "provider";
+  origin?: string;
   source?: string;
+  path?: string;
+  winner_path?: string;
   detail?: string;
 };
 
@@ -32,6 +38,16 @@ const statusCopy: Record<
     label: "Found",
     explanation:
       "A source for this skill was found. That alone does not mean the skill was loaded.",
+  },
+  "not-found": {
+    label: "Not found",
+    explanation:
+      "No source was found for this skill in the current chat context.",
+  },
+  selected: {
+    label: "Activation requested",
+    explanation:
+      "The observed reply requested activation, which may not have succeeded.",
   },
   invalid: {
     label: "Invalid",
@@ -98,27 +114,50 @@ export function SkillLoadDiagnosticsPanel({
         <bdi>{skillName}</bdi>
       </Text>
       <ul className={styles.diagnostics}>
-        {rows.map(({ status, source, detail }, index) => {
-          const { label, explanation } = statusCopy[status];
-          return (
-            <li key={index}>
-              <Text weight="bold">{label}</Text>
-              <Text as="p" className={styles.copy}>
-                {explanation}
-              </Text>
-              {source && (
+        {rows.map(
+          (
+            { status, stage, origin, source, path, winner_path, detail },
+            index,
+          ) => {
+            const { label, explanation } = statusCopy[status];
+            const pastActive = status === "active" && stage === "provider";
+            return (
+              <li key={index}>
+                <Text weight="bold">
+                  {pastActive ? "Included in request" : label}
+                </Text>
                 <Text as="p" className={styles.copy}>
-                  Source: <bdi>{source}</bdi>
+                  {detail ?? explanation}
                 </Text>
-              )}
-              {detail && (
-                <Text as="p" className={styles.detail} dir="auto">
-                  {detail}
-                </Text>
-              )}
-            </li>
-          );
-        })}
+                {stage && (
+                  <Text as="p" className={styles.copy}>
+                    Stage: {stage}
+                  </Text>
+                )}
+                {origin && (
+                  <Text as="p" className={styles.copy}>
+                    Invocation: <bdi>{origin.replace(/_/g, " ")}</bdi>
+                  </Text>
+                )}
+                {source && (
+                  <Text as="p" className={styles.copy}>
+                    Source: <bdi>{source}</bdi>
+                  </Text>
+                )}
+                {path && (
+                  <Text as="p" className={styles.detail}>
+                    Path: <bdi>{path}</bdi>
+                  </Text>
+                )}
+                {winner_path && (
+                  <Text as="p" className={styles.detail}>
+                    Winning path: <bdi>{winner_path}</bdi>
+                  </Text>
+                )}
+              </li>
+            );
+          },
+        )}
       </ul>
     </section>
   );

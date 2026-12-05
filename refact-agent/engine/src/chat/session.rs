@@ -1432,6 +1432,7 @@ impl ChatSession {
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
             skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
@@ -1639,6 +1640,7 @@ impl ChatSession {
             verifier_readiness_resume_nonce: None,
             skills_available_count: 0,
             skill_model_index: String::new(),
+            skill_load_diagnostics: Default::default(),
             mcp_skill_index_servers: Vec::new(),
             skills_included: Vec::new(),
             post_turn_task_handles: Vec::new(),
@@ -2641,7 +2643,15 @@ impl ChatSession {
         self.touch();
     }
 
+    pub(crate) fn record_skill_rejection(&mut self, id: &str, origin: refact_chat_api::SkillActivationOrigin, reason: crate::ext::skill_load_diagnostics::Rejection) {
+        let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
+        self.skill_load_diagnostics.bind(binding);
+        self.skill_load_diagnostics.rejected(id, origin, reason);
+    }
+
     pub(crate) fn apply_skill_activation(&mut self, activation: crate::ext::skill_activation::Activation) -> Result<bool, String> {
+        let binding = crate::ext::skill_load_diagnostics::Binding::of(&self.effective_thread());
+        self.skill_load_diagnostics.bind(binding);
         let mut pins = self.thread.active_skills.clone().unwrap_or_default();
         if let Some(index) = pins.iter().position(|pin| pin.id == activation.pin.id) {
             if pins[index] == activation.pin
@@ -2655,11 +2665,14 @@ impl ChatSession {
                 pin.origin != refact_chat_api::SkillActivationOrigin::BuiltinStartup
             }).count();
             if ordinary_pins >= crate::ext::skill_activation::MAX_ACTIVE_SKILLS {
+                self.skill_load_diagnostics.rejected(&activation.pin.id, activation.pin.origin,
+                    crate::ext::skill_load_diagnostics::Rejection::LIMIT);
                 return Err("This chat has reached the active skill limit".into());
             }
             pins.push(activation.pin.clone());
         }
         self.active_skill_instances.retain(|active| active.pin.id != activation.pin.id);
+        self.skill_load_diagnostics.activated(&activation.pin.id);
         self.active_skill_instances.push(activation);
         self.install_skill_pins(pins);
         Ok(true)

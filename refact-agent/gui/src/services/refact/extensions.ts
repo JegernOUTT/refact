@@ -5,6 +5,13 @@ import type {
   SkillAuthorFixtureReport,
 } from "../../features/Extensions/components/skillAuthorFixtureTypes";
 import { lspQueryFn } from "./queryHelpers";
+import type { SkillLoadDiagnostic } from "../../features/Extensions/components/SkillLoadDiagnosticsPanel";
+
+type SkillLoadDiagnosticQuery = { chatId: string; name: string };
+type SkillLoadDiagnosticReport = {
+  diagnostics: readonly SkillLoadDiagnostic[];
+  truncated: boolean;
+};
 
 export interface SkillRegistryItem {
   name: string;
@@ -117,6 +124,18 @@ export const extensionsApi = createApi({
         () => "/v1/ext/registry",
       ),
       providesTags: ["ExtRegistry"],
+    }),
+
+    getSkillLoadDiagnostics: builder.query<
+      SkillLoadDiagnosticReport,
+      SkillLoadDiagnosticQuery
+    >({
+      queryFn: lspQueryFn<SkillLoadDiagnosticQuery, SkillLoadDiagnosticReport>(
+        ({ chatId, name }) =>
+          `/v1/chats/${encodeURIComponent(
+            chatId,
+          )}/skill-diagnostics?${new URLSearchParams({ name }).toString()}`,
+      ),
     }),
 
     getSkill: builder.query<SkillDetail, { name: string; scope?: string }>({
@@ -273,6 +292,7 @@ export const {
   useGetExtRegistryQuery,
   useGetSkillQuery,
   useEvaluateSkillMutation,
+  useGetSkillLoadDiagnosticsQuery,
   useSaveSkillMutation,
   useCreateSkillMutation,
   useDeleteSkillMutation,
