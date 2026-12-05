@@ -1,0 +1,15 @@
+{
+  "name": "Pebble Smoke",
+  "skills": [
+    {
+      "id": "pebble-import",
+      "name": "pebble-import",
+      "description": "Synthetic pack for staged skills review",
+      "tags": [
+        "smoke"
+      ],
+      "path": "pebble-import/SKILL.md",
+      "publisher": "Fixture"
+    }
+  ]
+}
