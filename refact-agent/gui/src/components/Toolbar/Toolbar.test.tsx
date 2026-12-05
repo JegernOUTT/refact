@@ -279,7 +279,7 @@ describe("Toolbar pane-only workspace navigation", () => {
   it("opens a server-created Review without sending mode settings or a message", async () => {
     useToolbarHandlers();
     const engineRequests = recordChatCreationRequests();
-    const reviewRequest = vi.fn();
+    const reviewRequest = vi.fn<(body: { client_request_id: string }) => void>();
     const reviewChatId = "00000000-0000-4000-8000-000000000123";
     server.use(http.post("*/v1/review-chats", async ({ request }) => {
       const body = await request.json() as { client_request_id: string };
@@ -302,6 +302,9 @@ describe("Toolbar pane-only workspace navigation", () => {
     await view.user.click(
       screen.getByRole("button", { name: "More new actions" }),
     );
+    const retiredActions = /handoff|switch mode|restart mode/i;
+    expect(screen.queryByRole("button", { name: retiredActions })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: retiredActions })).toBeNull();
     await view.user.click(
       await screen.findByRole("menuitem", { name: "New Review" }),
     );
@@ -322,7 +325,10 @@ describe("Toolbar pane-only workspace navigation", () => {
     );
     expect(state.pages.at(-1)).toEqual({ name: "chat" });
     expect(isLocalDraftChatId(reviewId)).toBe(false);
-    expect(reviewRequest).toHaveBeenCalledExactlyOnceWith({ client_request_id: expect.any(String) });
+    expect(reviewRequest).toHaveBeenCalledTimes(1);
+    const [[body]] = reviewRequest.mock.calls;
+    expect(Object.keys(body)).toEqual(["client_request_id"]);
+    expect(typeof body.client_request_id).toBe("string");
     expect(engineRequests).not.toHaveBeenCalled();
   });
 

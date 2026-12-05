@@ -174,6 +174,7 @@ describe("Continue in a new chat", () => {
         release = resolve;
       });
       const started = vi.fn();
+      const sourceCommand = vi.fn();
       server.use(
         http.post(
           `*/v1/chats/${chatId}/trajectory/continue`,
@@ -194,6 +195,10 @@ describe("Continue in a new chat", () => {
           started(await request.json());
           return HttpResponse.json({ status: "queued" });
         }),
+        http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
+          sourceCommand(await request.json());
+          return HttpResponse.json({ status: "queued" });
+        }),
       );
       expect(requestText).toBeUndefined();
       await user.click(action);
@@ -208,7 +213,7 @@ describe("Continue in a new chat", () => {
       expect(store.getState().chat.current_thread_id).toBe(chatId);
       release();
       await waitFor(() =>
-        expect(started).toHaveBeenCalledWith(
+        expect(started).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({ type: "regenerate" }),
         ),
       );
@@ -227,6 +232,7 @@ describe("Continue in a new chat", () => {
           "Python workspace was not copied",
         ),
       );
+      expect(sourceCommand).not.toHaveBeenCalled();
     },
   );
 
