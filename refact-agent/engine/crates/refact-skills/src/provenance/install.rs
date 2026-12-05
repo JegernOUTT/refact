@@ -123,6 +123,27 @@ pub enum RequestedSelector {
         slug: String,
         version: PackageRequest,
     },
+    Git {
+        repository: String,
+        path: String,
+        reference: Option<String>,
+        catalog_id: Option<String>,
+    },
+    Web {
+        url: String,
+        path: String,
+        catalog_id: Option<String>,
+    },
+    Workspace {
+        root: String,
+        path: String,
+    },
+    Marketplace {
+        source_id: String,
+        item_id: Option<String>,
+        path: String,
+        canonical_reference: Option<String>,
+    },
     Embedded {
         source_id: String,
         item_id: String,
@@ -172,6 +193,10 @@ impl RequestedSelector {
                 },
                 ..
             } => Pinned,
+            Self::Git {
+                reference: Some(reference),
+                ..
+            } if lower_hex(reference, 40) || reference.starts_with("refs/tags/") => Pinned,
             _ => Floating,
         }
     }
@@ -220,6 +245,46 @@ impl RequestedSelector {
                 source_id,
                 item_id,
             } => safe_segment(source_id) && safe_segment(item_id),
+            Self::Git {
+                repository,
+                path,
+                reference,
+                catalog_id,
+            } => {
+                public_url(repository)
+                    && pack_path(path)
+                    && reference
+                        .as_deref()
+                        .is_none_or(crate::pack_source::valid_ref)
+                    && catalog_id.as_deref().is_none_or(safe_segment)
+            }
+            Self::Web {
+                url,
+                path,
+                catalog_id,
+            } => {
+                public_url(url) && pack_path(path) && catalog_id.as_deref().is_none_or(safe_segment)
+            }
+            Self::Workspace {
+                root,
+                path,
+            } => {
+                std::path::Path::new(root).is_absolute()
+                    && root.len() <= 4096
+                    && !root.chars().any(char::is_control)
+                    && pack_path(path)
+            }
+            Self::Marketplace {
+                source_id,
+                item_id,
+                path,
+                canonical_reference,
+            } => {
+                safe_segment(source_id)
+                    && item_id.as_deref().is_none_or(safe_segment)
+                    && pack_path(path)
+                    && canonical_reference.as_deref().is_none_or(public_url)
+            }
         };
         if valid {
             Ok(())
@@ -264,6 +329,33 @@ impl RequestedSelector {
                     ..
                 },
             ) => true,
+            (
+                Self::Git {
+                    reference, ..
+                },
+                ResolvedRevision::Git {
+                    commit,
+                },
+            ) => {
+                lower_hex(commit, 40)
+                    && reference
+                        .as_ref()
+                        .is_none_or(|r| !lower_hex(r, 40) || r == commit)
+            }
+            (
+                Self::Web {
+                    ..
+                }
+                | Self::Workspace {
+                    ..
+                }
+                | Self::Marketplace {
+                    ..
+                },
+                ResolvedRevision::Snapshot {
+                    ..
+                },
+            ) => true,
             _ => false,
         };
         if matches {
@@ -272,6 +364,14 @@ impl RequestedSelector {
             Err(ProvenanceError::InvalidResolution)
         }
     }
+}
+
+fn pack_path(value: &str) -> bool {
+    crate::pack_source::check_path(value, true).is_ok()
+}
+
+fn public_url(value: &str) -> bool {
+    crate::pack_source::https_url(value).is_ok()
 }
 
 fn lower_hex(value: &str, len: usize) -> bool {
@@ -307,11 +407,23 @@ fn valid_version(value: &str) -> bool {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResolvedRevision {
     #[serde(rename = "github")]
-    GitHub { commit: String },
+    GitHub {
+        commit: String,
+    },
     #[serde(rename = "clawhub")]
-    ClawHub { version: String },
+    ClawHub {
+        version: String,
+    },
+    Git {
+        commit: String,
+    },
+    Snapshot {
+        source_digest: Sha256Digest,
+    },
     /// Digest identifying the immutable embedded input (before materialization).
-    Embedded { bundle_digest: Sha256Digest },
+    Embedded {
+        bundle_digest: Sha256Digest,
+    },
 }
 
 /// A verified-by-the-caller installation receipt, not a signature or trust grant.
@@ -402,6 +514,16 @@ impl InstalledSkill {
                         ..
                     },
                 ) => (),
+                (
+                    RequestedSelector::Git {
+                        reference, ..
+                    },
+                    ResolvedRevision::Git {
+                        commit,
+                    },
+                ) => {
+                    *reference = Some(commit.clone());
+                }
                 _ => unreachable!("validated provenance pairs a selector with its backend"),
             }
         }

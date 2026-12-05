@@ -1666,13 +1666,13 @@ pub(crate) async fn stage_skill(
     app: AppState,
     req: StageSkillRequest,
 ) -> Result<StageSkillResponse, String> {
-    use super::{skill_review, skill_sources};
+    use super::skill_sources;
     let project = get_project_dirs(app.gcx.clone())
         .await
         .into_iter()
         .next()
         .unwrap_or_default();
-    let (resolved, scope, expected_name, item_id, params, update) = match req {
+    let (resolved, candidate_id, scope, params, update) = match req {
         StageSkillRequest::Source {
             source,
             git_ref,
@@ -1681,59 +1681,67 @@ pub(crate) async fn stage_skill(
             scope,
             allow_network,
             update,
-        } => {
-            let mut resolved = skill_sources::resolve_request(
-                &app,
-                &project,
-                source,
-                git_ref,
-                path,
-                allow_network,
-            )
-            .await?;
-            let pack = refact_skills::pack_source::select(
-                std::mem::take(&mut resolved.packs),
-                candidate_id.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-            let id = pack.metadata.candidate_id.clone();
-            resolved.packs.push(pack);
-            (resolved, scope, None, id, HashMap::new(), update)
-        }
+        } => (
+            skill_sources::resolve_request(&app, &project, source, git_ref, path, allow_network)
+                .await?,
+            candidate_id,
+            scope,
+            HashMap::new(),
+            update,
+        ),
         StageSkillRequest::Marketplace(req) => {
-            let (definition, root) = skill_sources::marketplace_root(&app, &req.source_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let item = load_items_for_source(&root, &definition, MarketplaceKind::Skill)
-                .await?
-                .into_iter()
-                .find(|item| item.id == req.item_id)
-                .ok_or("Marketplace skill not found")?;
-            if req
-                .params
-                .keys()
-                .any(|name| !item.params.iter().any(|param| &param.name == name))
-                || item.params.iter().any(|param| {
-                    param.required && req.params.get(&param.name).is_none_or(String::is_empty)
-                })
-            {
-                return Err("Invalid or missing marketplace parameters".into());
-            }
             let source = refact_skills::pack_source::marketplace_id(&req.source_id, &req.item_id);
             let resolved =
                 skill_sources::resolve_request(&app, &project, source, None, None, false).await?;
-            (
-                resolved,
-                req.scope,
-                Some(item.name),
-                item.id,
-                req.params,
-                req.overwrite,
-            )
+            (resolved, None, req.scope, req.params, req.overwrite)
         }
     };
+    let pack = refact_skills::pack_source::select(resolved.packs, candidate_id.as_deref())
+        .map_err(|e| e.to_string())?;
+    let id = resolved
+        .install_origin
+        .marketplace_item
+        .as_ref()
+        .map(|item| item.id.clone())
+        .unwrap_or_else(|| pack.metadata.candidate_id.clone());
+    let (stage, review) = prepare_resolved_install(
+        &app,
+        &project,
+        &scope,
+        id,
+        params,
+        update,
+        resolved.install_origin,
+        pack,
+    )
+    .await?;
+    let stage_id = app.integrations.skill_review_stages.put(stage)?;
+    Ok(StageSkillResponse {
+        stage_id,
+        review,
+    })
+}
+
+/// Stage selected immutable bytes, not a URL. Shared with Code Mode and temporary promotion.
+pub(crate) async fn prepare_resolved_install(
+    app: &AppState,
+    project: &Path,
+    scope: &str,
+    item_id: String,
+    params: HashMap<String, String>,
+    replace: bool,
+    origin: super::skill_sources::InstallOrigin,
+    mut pack: refact_skills::pack_source::ResolvedPack,
+) -> Result<
+    (
+        super::skill_review::StagedInstall,
+        super::skill_review::SnapshotReview,
+    ),
+    String,
+> {
+    use super::skill_review;
     // Use the same checkout for source and destination, even if the UI switches roots mid-request.
-    let base = match scope.as_str() {
+    let base = match scope {
         "global" => {
             dunce::canonicalize(&app.paths.config_dir).map_err(|_| "Invalid install scope")?
         }
@@ -1742,24 +1750,28 @@ pub(crate) async fn stage_skill(
             .join(".refact"),
         _ => return Err("Invalid scope or no project root".into()),
     };
-    check_skill_base(&base, &scope)?;
-    let public_preview = params.is_empty() && resolved.public_preview;
-    let mut pack =
-        refact_skills::pack_source::select(resolved.packs, None).map_err(|e| e.to_string())?;
+    check_skill_base(&base, scope)?;
+    let public_preview = params.is_empty() && origin.public_preview;
+    let receipt_source = origin.provenance(&pack)?;
     if !cfg!(unix) && !pack.executable.is_empty() {
         return Err("This host cannot preserve the staged executable file modes".into());
     }
-    let source = skill_review::ResolvedIdentity {
-        locator: resolved.locator,
-        path_in_source: pack.metadata.path.clone(),
-        candidate_id: pack.metadata.candidate_id.clone(),
-        revision: pack.metadata.revision.clone(),
-        catalog_id: resolved.catalog_id,
-        provider: resolved.provider,
-        clawhub_identity: resolved.clawhub_identity,
-    };
-    if expected_name.is_some_and(|name| pack.metadata.name != name) {
-        return Err("Marketplace metadata name does not match the skill pack".into());
+    if let Some(item) = &origin.marketplace_item {
+        if pack.metadata.name != item.name {
+            return Err("Marketplace metadata name does not match the skill pack".into());
+        }
+        if params
+            .keys()
+            .any(|name| !item.params.iter().any(|param| &param.name == name))
+            || item
+                .params
+                .iter()
+                .any(|param| param.required && params.get(&param.name).is_none_or(String::is_empty))
+        {
+            return Err("Invalid or missing marketplace parameters; use the Skills Marketplace to provide required values".into());
+        }
+    } else if !params.is_empty() {
+        return Err("This source does not declare marketplace parameters".into());
     }
     if !params.is_empty() {
         let requirements =
@@ -1789,38 +1801,24 @@ pub(crate) async fn stage_skill(
         }
     }
     let prior = skill_review::read_baseline(&base, &pack.metadata.name).await?;
-    match (update, prior.is_some()) {
+    match (replace, prior.is_some()) {
         (false, true) => return Err("destination already exists".into()),
         (true, false) => return Err("No installed skill at the selected scope to update".into()),
         _ => (),
     }
-    let review = skill_review::describe(
+    let mut review = skill_review::describe(
         &pack,
-        &format!("{} / {}", resolved.review_origin, pack.metadata.path),
-        prior.as_ref(),
+        &format!("{} / {}", origin.review_origin, pack.metadata.path),
+        prior.as_ref().map(|old| &old.tree),
         public_preview,
     )?;
-    let baseline_digest = prior
-        .as_ref()
-        .map(skill_review::baseline_digest)
-        .transpose()?;
-    let digest = review.report.digest.clone();
-    let stage_id = app
-        .integrations
-        .skill_review_stages
-        .put(skill_review::StagedInstall {
-            pack,
-            scope,
-            base,
-            baseline_digest,
-            item_id,
-            digest,
-            source,
-        })?;
-    Ok(StageSkillResponse {
-        stage_id,
-        review,
-    })
+    review.destination = Some(skill_review::ReviewDestination {
+        scope: scope.to_owned(),
+        path: base.join("skills").join(&pack.metadata.name),
+    });
+    let stage =
+        skill_review::StagedInstall::new(pack, &review, base, prior, item_id, receipt_source)?;
+    Ok((stage, review))
 }
 
 fn check_skill_base(base: &Path, scope: &str) -> Result<(), String> {
@@ -1881,29 +1879,63 @@ async fn commit_skill(
     app: AppState,
     req: ApproveSkillRequest,
 ) -> Result<InstallMarketplaceItemResponse, String> {
-    let stages = &app.integrations.skill_review_stages;
-    let _publish = stages.publish.lock().await;
-    let stage = stages.take(req.stage_id, &req.digest)?;
-    check_skill_base(&stage.base, &stage.scope)?;
-    let file_path = super::skill_review::publish_skill(&stage).await?;
-    // The durable receipt integration can consume this identity and stage.digest here.
-    let item_id = stage.item_id;
-    app.integrations
-        .ext_cache_generation
-        .fetch_add(1, Ordering::Relaxed);
-    invalidate_slash_cache().await;
-    Ok(InstallMarketplaceItemResponse {
-        installed: true,
-        scope: stage.scope,
-        file_path: file_path.display().to_string(),
-        item_id,
-        name: stage.pack.metadata.name,
+    let stage = app
+        .integrations
+        .skill_review_stages
+        .take(req.stage_id, &req.digest)?;
+    promote_skill(&app, stage).await
+}
+
+/// Consumers must obtain human approval of this exact reviewed snapshot before calling.
+/// Dropping the request cannot cancel a publication in progress.
+pub(crate) async fn promote_skill(
+    app: &AppState,
+    stage: super::skill_review::StagedInstall,
+) -> Result<InstallMarketplaceItemResponse, String> {
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _publish = app.integrations.skill_review_stages.publish.lock().await;
+        check_skill_base(&stage.base, &stage.scope)?;
+        let file_path = super::skill_review::publish_skill(&stage).await?;
+        app.integrations
+            .ext_cache_generation
+            .fetch_add(1, Ordering::Relaxed);
+        invalidate_slash_cache().await;
+        Ok(InstallMarketplaceItemResponse {
+            installed: true,
+            scope: stage.scope,
+            file_path: file_path.display().to_string(),
+            item_id: stage.item_id,
+            name: stage.pack.metadata.name,
+        })
     })
+    .await
+    .map_err(|_| "Skill commit did not complete")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_install_rejects_direct_source_or_destination_arguments() {
+        let id = uuid::Uuid::new_v4();
+        let approved = serde_json::json!({"stage_id": id, "digest": "sha256:fixture"});
+        assert!(serde_json::from_value::<ApproveSkillRequest>(approved.clone()).is_ok());
+        for (key, value) in [
+            ("source", "packs/notes"),
+            ("scope", "global"),
+            ("path", "other"),
+        ] {
+            let mut changed = approved.clone();
+            changed[key] = serde_json::json!(value);
+            assert!(serde_json::from_value::<ApproveSkillRequest>(changed).is_err());
+        }
+        assert!(serde_json::from_value::<ApproveSkillRequest>(
+            serde_json::json!({"source": "packs/notes", "scope": "local"})
+        )
+        .is_err());
+    }
 
     #[test]
     fn test_relative_path_is_safe() {

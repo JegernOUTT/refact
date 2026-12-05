@@ -55,6 +55,7 @@ export type StageMarketplaceSkillResponse = {
   review: {
     name: string;
     origin: string;
+    destination?: { scope: "local" | "global"; path: string };
     inline_hooks: string[];
     compatibility_declared: boolean;
     provenance: { source: string; revision?: string };

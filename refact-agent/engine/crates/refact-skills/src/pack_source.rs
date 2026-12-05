@@ -14,6 +14,7 @@ use crate::{CommandSource, ResolvedSkill, MAX_SKILL_BYTES};
 use crate::catalog::ResolutionCandidate;
 use crate::metadata::{parse_skill, split_frontmatter};
 
+pub const INSTALL_RECEIPT_FILE: &str = ".refact-skill-install.json";
 pub const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TREE_ENTRIES: usize = 2048;
 pub const MAX_PACKS: usize = 256;
@@ -24,6 +25,7 @@ pub const MAX_PAGE_SIZE: usize = 16;
 pub enum SourceError {
     InvalidSource,
     UnsupportedTransport,
+    DirectPackRequired,
     UnsafePath,
     LimitExceeded,
     NotFound,
@@ -40,7 +42,8 @@ impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidSource => "invalid skill source, Git ref, or selector",
-            Self::UnsupportedTransport => "unsupported skill source transport (use HTTPS Git, HTTPS ZIP, or a workspace directory)",
+            Self::UnsupportedTransport => "unsupported skill source transport (use HTTPS Git, a direct HTTPS skill pack, or a workspace directory)",
+            Self::DirectPackRequired => "no supported skill content found; use a direct SKILL.md, ZIP, or Git repository URL",
             Self::UnsafePath => "source contains an unsafe path or non-regular entry",
             Self::LimitExceeded => "skill source exceeds inspection limits; select a smaller subdirectory",
             Self::NotFound => "skill source or pack not found",
@@ -182,46 +185,26 @@ impl SourceRequest {
         }
         if raw.starts_with("https://") {
             let url = https_url(raw)?;
-            if url.host_str() == Some("github.com")
-                && url
-                    .path_segments()
-                    .is_some_and(|segments| segments.skip(2).next() == Some("tree"))
-            {
-                if self.git_ref.is_some() || self.path.is_some() {
-                    return Err(SourceError::InvalidSource);
-                }
-                return PackSource::from_locator(&ResolutionCandidate::GitHubSkillUrl {
-                    url: raw.clone(),
-                });
-            }
-            if [".tar", ".tar.gz", ".tgz", ".7z", ".rar"]
-                .iter()
-                .any(|ext| url.path().to_ascii_lowercase().ends_with(ext))
-            {
-                return Err(SourceError::UnsupportedTransport);
-            }
-            if url.path().to_ascii_lowercase().ends_with(".zip") {
-                if self.git_ref.is_some() {
-                    return Err(SourceError::InvalidSource);
-                }
-                return Ok(PackSource::Bundle {
-                    url,
-                    path: path.into(),
-                });
-            }
             let git_ref = self.git_ref.as_deref();
             if git_ref.is_some_and(|r| !valid_ref(r)) {
                 return Err(SourceError::InvalidSource);
             }
-            if !url
-                .path_segments()
-                .is_some_and(|mut p| p.any(|s| !s.is_empty()))
-            {
-                return Err(SourceError::InvalidSource);
+            if git_ref.is_none() && self.path.is_none() {
+                if let Some(locator) = git_web_locator(&url)? {
+                    return Ok(locator);
+                }
             }
-            return Ok(PackSource::Git {
-                repository: url,
-                git_ref: self.git_ref.clone(),
+            if git_ref.is_some() || url.path().trim_end_matches('/').ends_with(".git") {
+                return Ok(PackSource::Git {
+                    repository: url,
+                    git_ref: self.git_ref.clone(),
+                    path: path.into(),
+                });
+            }
+            // No suffix is required. The engine validates the received bytes as ZIP or SKILL.md,
+            // or recognizes a smart Git repository via the pinned transport.
+            return Ok(PackSource::Bundle {
+                url,
                 path: path.into(),
             });
         }
@@ -249,7 +232,7 @@ impl SourceRequest {
     }
 }
 
-fn valid_ref(value: &str) -> bool {
+pub(crate) fn valid_ref(value: &str) -> bool {
     value == "HEAD"
         || (!value.starts_with('-')
             && !value.contains("..")
@@ -259,21 +242,83 @@ fn valid_ref(value: &str) -> bool {
             }))
 }
 
-fn https_url(raw: &str) -> Result<Url, SourceError> {
+pub fn https_url(raw: &str) -> Result<Url, SourceError> {
     let url = Url::parse(raw).map_err(|_| SourceError::InvalidSource)?;
     if url.scheme() != "https" || !matches!(url.host(), Some(Host::Domain(_))) {
         return Err(SourceError::UnsupportedTransport);
     }
-    if raw.contains(['@', '\\', '%'])
-        || url.port().is_some()
+    if raw.len() > 2048
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(['@', '\\'])
+        || !url.username().is_empty()
+        || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || !url.path().split('/').filter(|p| !p.is_empty()).all(atom)
-        || raw.split('/').any(|p| matches!(p, "." | ".."))
+        || raw.split('/').any(|part| {
+            let part = part.to_ascii_lowercase().replace("%2e", ".");
+            matches!(part.as_str(), "." | "..")
+                || part.contains("%2f")
+                || part.contains("%5c")
+                || part.contains("%00")
+        })
     {
         return Err(SourceError::InvalidSource);
     }
     Ok(url)
+}
+
+/// Common Git forge link layouts. A file link must name SKILL.md; treat it as the
+/// containing directory of a Git pack, not as a request to crawl a web page.
+fn git_web_locator(url: &Url) -> Result<Option<PackSource>, SourceError> {
+    let parts: Vec<_> = url
+        .path_segments()
+        .ok_or(SourceError::InvalidSource)?
+        .collect();
+    let (repo_end, kind, ref_at) = if let Some(i) = parts.iter().position(|p| *p == "-") {
+        if i < 2 || !matches!(parts.get(i + 1), Some(&"tree") | Some(&"blob")) {
+            return Ok(None);
+        }
+        (i, parts[i + 1], i + 2)
+    } else if parts.len() >= 5
+        && parts[2] == "src"
+        && matches!(parts[3], "branch" | "tag" | "commit")
+    {
+        (2, "src", 4)
+    } else if parts.len() >= 4 && matches!(parts[2], "tree" | "blob") {
+        (2, parts[2], 3)
+    } else {
+        return Ok(None);
+    };
+    if !parts[..repo_end].iter().all(|part| atom(part)) {
+        return Err(SourceError::InvalidSource);
+    }
+    let reference = parts
+        .get(ref_at)
+        .filter(|r| valid_ref(r))
+        .ok_or(SourceError::InvalidSource)?;
+    let mut tail = &parts[ref_at + 1..];
+    if tail.last() == Some(&"") {
+        tail = &tail[..tail.len() - 1];
+    }
+    if tail.last() == Some(&"SKILL.md") {
+        tail = &tail[..tail.len() - 1];
+    } else if kind == "blob" {
+        return Err(SourceError::InvalidSource);
+    }
+    let path = tail.join("/");
+    check_path(&path, true)?;
+    let mut repo = url.clone();
+    repo.set_path(&format!("/{}", parts[..repo_end].join("/")));
+    let git_ref = match (kind, parts.get(3)) {
+        ("src", Some(&"tag")) => format!("refs/tags/{reference}"),
+        ("src", Some(&"branch")) => format!("refs/heads/{reference}"),
+        _ => reference.to_string(),
+    };
+    Ok(Some(PackSource::Git {
+        repository: repo,
+        git_ref: Some(git_ref),
+        path,
+    }))
 }
 
 /// Platform-independent path grammar used before any materialization. Reject
@@ -637,6 +682,22 @@ pub async fn installed_tree(boundary: &Path, relative: &str) -> Result<SourceTre
     read_directory_tree(boundary, relative, true).await
 }
 
+/// Read an engine-generated install receipt without following aliases or links.
+pub async fn installed_receipt_bytes(
+    boundary: &Path,
+    relative: &str,
+) -> Result<Option<Vec<u8>>, SourceError> {
+    check_path(relative, true)?;
+    let path = Path::new(relative).join(INSTALL_RECEIPT_FILE);
+    match crate::file_io::read_regular(boundary, &path, 16_384).await {
+        Ok((bytes, false)) => Ok(Some(bytes)),
+        Err(crate::file_io::ReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        _ => Err(SourceError::UnsafePath),
+    }
+}
+
 async fn read_directory_tree(
     boundary: &Path,
     relative: &str,
@@ -681,6 +742,18 @@ async fn read_directory_tree(
                 format!("{dir}/{name}")
             };
             check_path(&path, false)?;
+            if path.eq_ignore_ascii_case(INSTALL_RECEIPT_FILE) {
+                if path != INSTALL_RECEIPT_FILE
+                    || !entry
+                        .file_type()
+                        .await
+                        .map_err(|_| SourceError::UnsafePath)?
+                        .is_file()
+                {
+                    return Err(SourceError::UnsafePath);
+                }
+                continue; // Never use a local receipt as upstream authority.
+            }
             let kind = entry
                 .file_type()
                 .await

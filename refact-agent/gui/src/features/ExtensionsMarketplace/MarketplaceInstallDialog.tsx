@@ -250,10 +250,18 @@ export const MarketplaceInstallDialog: React.FC<
             </p>
           )}
           {review && (
-            <StagedSkillReviewPanel
-              snapshot={toStagedSkillReviewSnapshot(review.review)}
-              headingLevel={3}
-            />
+            <>
+              {review.review.destination && (
+                <p className={styles.smallText}>
+                  Install destination ({review.review.destination.scope}):{" "}
+                  <code>{review.review.destination.path}</code>
+                </p>
+              )}
+              <StagedSkillReviewPanel
+                snapshot={toStagedSkillReviewSnapshot(review.review)}
+                headingLevel={3}
+              />
+            </>
           )}
         </div>
 

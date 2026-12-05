@@ -40,7 +40,6 @@ fn canonical_selectors_distinguish_supported_transports() {
         "git@host.example:owner/repo",
         "ssh://host.example/repo",
         "file:///repo",
-        "https://host.example/archive.tgz",
         "http://host.example/a",
         "https://127.0.0.1/repo",
     ] {
@@ -52,7 +51,7 @@ fn canonical_selectors_distinguish_supported_transports() {
     }
     for url in [
         "https://example.org/repo?token=secret",
-        "https://user@example.org/repo",
+        "https://user@example.org/%2e%2e/repo",
         "https://example.org/../repo",
     ] {
         assert_eq!(
@@ -61,6 +60,20 @@ fn canonical_selectors_distinguish_supported_transports() {
             "{url}"
         );
     }
+    for url in ["https://files.example/opaque", "https://files.example/"] {
+        assert!(matches!(
+            source(url, None, None),
+            Ok(PackSource::Bundle { .. })
+        ));
+    }
+    assert!(
+        matches!(source("https://forge.example/team/group/notes/-/blob/v1/skills/notes/SKILL.md", None, None),
+        Ok(PackSource::Git { repository, git_ref: Some(r), path }) if r == "v1" && path == "skills/notes" && repository.as_str() == "https://forge.example/team/group/notes")
+    );
+    assert!(
+        matches!(source("https://codeberg.org/team/notes/src/tag/v1/skills/notes", None, None),
+        Ok(PackSource::Git { git_ref: Some(r), path, .. }) if r == "refs/tags/v1" && path == "skills/notes")
+    );
     assert!(source("https://example.org/team/repo", Some("main:other"), None).is_err());
     assert!(source("https://example.org/team/repo", None, Some("../../secret")).is_err());
 }

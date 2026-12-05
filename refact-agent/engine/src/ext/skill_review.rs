@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 use refact_skills::{
     pack_source::{self, ResolvedPack, SourceTree},
     preflight::{Observation, Observations, Requirements},
+    install_plan::{StagedSkill, TreeEntry, TreeSnapshot},
+    provenance::{
+        InstallScope, InstalledSkill, InstalledSkillId, RequestedSelector, ResolvedRevision,
+    },
     staged_review::{self as review, PreviewExcerpt, ReviewInput, ReviewReport, StagedFile},
 };
 use serde::Serialize;
@@ -16,6 +20,14 @@ pub(crate) struct SnapshotReview {
     pub candidate_id: String,
     pub inline_hooks: Vec<String>,
     pub compatibility_declared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<ReviewDestination>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReviewDestination {
+    pub scope: String,
+    pub path: PathBuf,
 }
 
 pub(crate) fn describe(
@@ -69,6 +81,7 @@ pub(crate) fn describe(
         candidate_id: pack.metadata.candidate_id.clone(),
         inline_hooks,
         compatibility_declared: requirements.compatibility.is_some(),
+        destination: None,
     })
 }
 
@@ -134,6 +147,14 @@ pub(crate) fn tree_descriptors(tree: &SourceTree) -> Vec<StagedFile<'_>> {
 
 pub(crate) fn activation_preview(snapshot: &SnapshotReview) -> Result<String, String> {
     let instruction = "Enable for this chat only. This adds untrusted instructions. No files are installed, no scripts are run, and no tools or permissions are granted. Host checks are observations, not sandbox guarantees.\n\n";
+    approval_preview(snapshot, instruction)
+}
+
+pub(crate) fn install_preview(snapshot: &SnapshotReview) -> Result<String, String> {
+    approval_preview(snapshot, "Install these exact files at the reviewed destination. This does not activate the skill, run scripts or hooks, or authorize runtime tools. A replacement removes obsolete files.\n\n")
+}
+
+fn approval_preview(snapshot: &SnapshotReview, instruction: &str) -> Result<String, String> {
     let mut text = instruction.to_owned();
     text.push_str(
         &serde_json::to_string_pretty(snapshot).map_err(|_| "Cannot display skill review")?,
@@ -243,7 +264,20 @@ fn binary_on_path(path: Option<&std::ffi::OsStr>, name: &str) -> Observation {
     }
 }
 
-pub(crate) async fn read_baseline(base: &Path, name: &str) -> Result<Option<SourceTree>, String> {
+pub(crate) struct InstalledBaseline {
+    pub tree: SourceTree,
+    pub receipt: Option<InstalledSkill>,
+    receipt_bytes: Option<Vec<u8>>,
+}
+
+pub(crate) async fn read_baseline(
+    base: &Path,
+    name: &str,
+) -> Result<Option<InstalledBaseline>, String> {
+    pack_source::check_path(name, false).map_err(|e| e.to_string())?;
+    if name.contains('/') {
+        return Err("Invalid install name".into());
+    }
     let skills = base.join("skills");
     let target = skills.join(name);
     for dir in [&skills, &target] {
@@ -253,10 +287,28 @@ pub(crate) async fn read_baseline(base: &Path, name: &str) -> Result<Option<Sour
             _ => return Err("Cannot safely read the installed skill baseline".into()),
         }
     }
-    pack_source::installed_tree(base, &format!("skills/{name}"))
+    read_snapshot(base, &format!("skills/{name}"))
         .await
         .map(Some)
-        .map_err(|_| "Cannot safely read the installed skill baseline".into())
+}
+
+async fn read_snapshot(base: &Path, relative: &str) -> Result<InstalledBaseline, String> {
+    let tree = pack_source::installed_tree(base, relative)
+        .await
+        .map_err(|e| e.to_string())?;
+    let receipt_bytes = pack_source::installed_receipt_bytes(base, relative)
+        .await
+        .map_err(|e| e.to_string())?;
+    let receipt = receipt_bytes
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|_| "Invalid managed skill receipt")?;
+    Ok(InstalledBaseline {
+        tree,
+        receipt,
+        receipt_bytes,
+    })
 }
 
 // A person approves a one-shot token plus the full digest. No source I/O is needed at commit.
@@ -273,22 +325,87 @@ pub(crate) struct StagedInstall {
     pub digest: String,
     pub scope: String,
     pub base: std::path::PathBuf,
-    pub baseline_digest: Option<String>,
+    baseline: Option<(String, Option<Vec<u8>>)>,
     pub item_id: String,
-    #[allow(dead_code)] // Reserved for the durable receipt integration (SK-10/SK-16).
-    pub source: ResolvedIdentity,
+    receipt: InstalledSkill,
 }
 
-/// Transport-resolved evidence; not a durable receipt and not a capability grant.
-#[derive(Serialize)]
-pub(crate) struct ResolvedIdentity {
-    pub locator: pack_source::PackSource,
-    pub path_in_source: String,
-    pub candidate_id: String,
-    pub revision: String,
-    pub catalog_id: Option<String>,
-    pub provider: Option<refact_skills::catalog::CatalogProvider>,
-    pub clawhub_identity: Option<(String, String, String)>,
+impl StagedInstall {
+    pub(crate) fn new(
+        pack: ResolvedPack,
+        review: &SnapshotReview,
+        base: PathBuf,
+        prior: Option<InstalledBaseline>,
+        item_id: String,
+        (selector, exact): (RequestedSelector, ResolvedRevision),
+    ) -> Result<Self, String> {
+        let destination = review
+            .destination
+            .as_ref()
+            .ok_or("Missing review destination")?;
+        let scope = match destination.scope.as_str() {
+            "local" => InstallScope::Local,
+            "global" => InstallScope::Global,
+            _ => return Err("Invalid skill scope".into()),
+        };
+        let id = InstalledSkillId::new(scope, &pack.metadata.name).map_err(|e| e.to_string())?;
+        if destination.path != base.join("skills").join(id.name()) {
+            return Err("Skill review destination does not match staging".into());
+        }
+        for path in pack.files.keys() {
+            validate_payload_path(path)?;
+        }
+        if review::snapshot_digest(&descriptors(&pack, false)).map_err(|e| e.to_string())?
+            != review.report.digest
+        {
+            return Err("Staged files do not match the review digest".into());
+        }
+        let tree =
+            TreeSnapshot::from_entries(pack.files.iter().map(|(path, bytes)| TreeEntry::File {
+                path,
+                bytes,
+                executable: pack.executable.contains(path),
+            }))
+            .map_err(|e| e.to_string())?;
+        let validated = StagedSkill::new(selector, exact, tree).map_err(|e| e.to_string())?;
+        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let receipt = match prior.as_ref().and_then(|old| old.receipt.as_ref()) {
+            Some(old) if *old.id() != id => {
+                return Err("Installed skill receipt has the wrong target identity".into())
+            }
+            Some(old)
+                if old.tree_digest() == validated.tree().digest()
+                    && old.requested() == validated.requested()
+                    && old.resolved() == validated.resolved() =>
+            {
+                old.clone()
+            }
+            Some(old) => validated.replacement_record(old, now),
+            None => validated.initial_record(id, now),
+        };
+        let baseline = prior
+            .map(|old| Ok::<_, String>((baseline_digest(&old.tree)?, old.receipt_bytes)))
+            .transpose()?;
+        Ok(Self {
+            pack,
+            digest: review.report.digest.clone(),
+            scope: destination.scope.clone(),
+            base,
+            baseline,
+            item_id,
+            receipt,
+        })
+    }
+
+    fn matches_baseline(&self, old: Option<&InstalledBaseline>) -> Result<bool, String> {
+        match (&self.baseline, old) {
+            (None, None) => Ok(true),
+            (Some((digest, raw)), Some(old)) => {
+                Ok(*digest == baseline_digest(&old.tree)? && *raw == old.receipt_bytes)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 impl InstallStages {
@@ -334,11 +451,30 @@ pub(crate) fn baseline_digest(tree: &SourceTree) -> Result<String, String> {
     review::snapshot_digest(&tree_descriptors(tree)).map_err(|e| e.to_string())
 }
 
+fn validate_payload_path(path: &str) -> Result<(), String> {
+    pack_source::check_path(path, false).map_err(|e| e.to_string())?;
+    if path
+        .split('/')
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case(pack_source::INSTALL_RECEIPT_FILE))
+    {
+        return Err("Pack contains a reserved install receipt path".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn publish_skill(stage: &StagedInstall) -> Result<PathBuf, String> {
     let name = &stage.pack.metadata.name;
     let parent = stage.base.join("skills");
     let prior = read_baseline(&stage.base, name).await?;
-    if prior.as_ref().map(baseline_digest).transpose()? != stage.baseline_digest {
+    if let Some(old) = &prior {
+        if old.receipt.as_ref() == Some(&stage.receipt)
+            && baseline_digest(&old.tree)? == stage.digest
+        {
+            return Ok(parent.join(name).join("SKILL.md"));
+        }
+    }
+    if !stage.matches_baseline(prior.as_ref())? {
         return Err("Installed files changed after review; review the skill again".into());
     }
     tokio::fs::create_dir_all(&parent)
@@ -358,6 +494,7 @@ pub(crate) async fn publish_skill(stage: &StagedInstall) -> Result<PathBuf, Stri
         .await
         .map_err(|_| "Cannot stage skill")?;
     for (label, bytes) in &stage.pack.files {
+        validate_payload_path(label)?;
         let path = incoming.join(label);
         tokio::fs::create_dir_all(path.parent().ok_or("Invalid staged path")?)
             .await
@@ -379,56 +516,74 @@ pub(crate) async fn publish_skill(stage: &StagedInstall) -> Result<PathBuf, Stri
     if baseline_digest(&written)? != stage.digest {
         return Err("Staged files do not match the approved digest".into());
     }
-    let target = canonical.join(name);
-    let backup = staging.path().join("previous");
-    let existing = stage.baseline_digest.is_some();
-    if existing {
-        tokio::fs::rename(&target, &backup)
-            .await
-            .map_err(|_| "Cannot stage the old skill")?;
-        let actual = refact_skills::pack_source::installed_tree(staging.path(), "previous")
-            .await
-            .ok()
-            .and_then(|tree| baseline_digest(&tree).ok());
-        if actual != stage.baseline_digest {
-            return restore_skill(
-                staging,
-                &backup,
-                &target,
-                "Installed files changed after review; review the skill again",
-            )
-            .await;
-        }
-    } else if !matches!(tokio::fs::symlink_metadata(&target).await, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Err("destination already exists".into());
+    let receipt =
+        serde_json::to_vec_pretty(&stage.receipt).map_err(|_| "Cannot serialize skill receipt")?;
+    if receipt.len() > 16_384 {
+        return Err("Skill receipt is too large".into());
     }
-    if rename_without_replacing(&incoming, &target).await.is_err() {
-        if existing {
-            return restore_skill(staging, &backup, &target, "Cannot publish the staged skill")
-                .await;
+    tokio::fs::write(incoming.join(pack_source::INSTALL_RECEIPT_FILE), receipt)
+        .await
+        .map_err(|_| "Cannot stage skill receipt")?;
+    let target = canonical.join(name);
+    if !stage.matches_baseline(read_baseline(&stage.base, name).await?.as_ref())? {
+        return Err("Installed files changed after review; review the skill again".into());
+    }
+    if stage.baseline.is_some() {
+        // Exchange atomically rather than leave an interval with no skill or receipt.
+        rename_skill(&incoming, &target, true)
+            .map_err(|_| "Cannot exchange the staged skill atomically")?;
+        let old = read_snapshot(staging.path(), "incoming").await;
+        if !old
+            .as_ref()
+            .is_ok_and(|old| stage.matches_baseline(Some(old)).unwrap_or(false))
+        {
+            if rename_skill(&incoming, &target, true).is_err() {
+                return Err(format!(
+                    "Cannot restore the old skill; backup kept in {}",
+                    staging.keep().display()
+                ));
+            }
+            return Err("Installed files changed after review; review the skill again".into());
         }
-        return Err("Cannot publish the staged skill".into());
+    } else {
+        rename_skill(&incoming, &target, false)
+            .map_err(|_| "Cannot publish the staged skill; destination may already exist")?;
     }
     Ok(target.join("SKILL.md"))
 }
 
-/// Never overwrite an unexpected entry created during an install or rollback on Linux.
-async fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
+fn rename_skill(from: &Path, to: &Path, exchange: bool) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         let from = CString::new(from.as_os_str().as_bytes())?;
         let to = CString::new(to.as_os_str().as_bytes())?;
-        // Both C strings stay alive through the call. Never fall back to overwrite on error.
+        // Never fall back to a rename that can overwrite an unexpected entry.
+        #[cfg(target_os = "linux")]
         let result = unsafe {
             libc::renameat2(
                 libc::AT_FDCWD,
                 from.as_ptr(),
                 libc::AT_FDCWD,
                 to.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                if exchange {
+                    libc::RENAME_EXCHANGE
+                } else {
+                    libc::RENAME_NOREPLACE
+                },
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renamex_np(
+                from.as_ptr(),
+                to.as_ptr(),
+                if exchange {
+                    libc::RENAME_SWAP
+                } else {
+                    libc::RENAME_EXCL
+                },
             )
         };
         if result != 0 {
@@ -436,31 +591,28 @@ async fn rename_without_replacing(from: &Path, to: &Path) -> std::io::Result<()>
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        match tokio::fs::symlink_metadata(to).await {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                tokio::fs::rename(from, to).await
-            }
-            Err(err) => Err(err),
-            Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileW(src: *const u16, dst: *const u16) -> i32;
         }
+        if exchange {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+        let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+        if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
-}
-
-async fn restore_skill(
-    staging: tempfile::TempDir,
-    backup: &Path,
-    target: &Path,
-    error: &str,
-) -> Result<PathBuf, String> {
-    if rename_without_replacing(backup, target).await.is_err() {
-        return Err(format!(
-            "Cannot restore the old skill; backup kept in {}",
-            staging.keep().display()
-        ));
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (from, to, exchange);
+        Err(std::io::ErrorKind::Unsupported.into())
     }
-    Err(error.into())
 }
 
 #[cfg(test)]
@@ -491,9 +643,10 @@ mod tests {
     fn review_stage(
         base: PathBuf,
         pack: refact_skills::pack_source::ResolvedPack,
-        prior: Option<&refact_skills::pack_source::SourceTree>,
+        prior: Option<InstalledBaseline>,
     ) -> StagedInstall {
-        let review = describe(&pack, "Fixture", prior, true).unwrap();
+        let mut review =
+            describe(&pack, "Fixture", prior.as_ref().map(|old| &old.tree), true).unwrap();
         assert_eq!(
             review.report.inventory.scripts[0]
                 .preview
@@ -502,26 +655,27 @@ mod tests {
                 .text,
             "#!/bin/sh\necho review-only\n"
         );
-        let source = ResolvedIdentity {
-            locator: refact_skills::pack_source::PackSource::Local {
-                path: "packs".into(),
-            },
-            path_in_source: String::new(),
-            revision: pack.metadata.revision.clone(),
-            candidate_id: pack.metadata.candidate_id.clone(),
-            catalog_id: None,
-            provider: None,
-            clawhub_identity: None,
-        };
-        StagedInstall {
-            pack,
+        review.destination = Some(ReviewDestination {
             scope: "global".into(),
-            base,
-            item_id: "example".into(),
-            baseline_digest: prior.map(baseline_digest).transpose().unwrap(),
-            digest: review.report.digest,
-            source,
-        }
+            path: base.join("skills/example"),
+        });
+        StagedInstall::new(
+            pack,
+            &review,
+            base.clone(),
+            prior,
+            "example".into(),
+            (
+                RequestedSelector::Workspace {
+                    root: base.display().to_string(),
+                    path: "packs".into(),
+                },
+                ResolvedRevision::Snapshot {
+                    source_digest: refact_skills::provenance::Sha256Digest::from_bytes([3; 32]),
+                },
+            ),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -549,9 +703,35 @@ mod tests {
             .unwrap()
             .ends_with("Reviewed body"));
         let tree = read_baseline(&base, "example").await.unwrap().unwrap();
-        assert_eq!(baseline_digest(&tree).unwrap(), digest);
+        assert_eq!(baseline_digest(&tree.tree).unwrap(), digest);
+        let receipt = tree.receipt.unwrap();
+        assert_eq!(receipt.id().name(), "example");
+        assert_eq!(receipt.id().scope(), InstallScope::Global);
+        assert_eq!(receipt, staged.receipt);
+        assert_eq!(
+            publish_skill(&staged).await.unwrap(),
+            base.join("skills/example/SKILL.md")
+        );
     }
 
+    #[tokio::test]
+    async fn skill_first_install_never_overwrites_a_destination_created_after_review() {
+        let root = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(root.path()).unwrap();
+        let stage = review_stage(base.clone(), review_pack("Reviewed"), None);
+        let target = base.join("skills/example");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("SKILL.md"), "concurrent install").unwrap();
+        assert!(publish_skill(&stage).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("SKILL.md")).unwrap(),
+            "concurrent install"
+        );
+        assert!(!target.join(pack_source::INSTALL_RECEIPT_FILE).exists());
+        assert!(!target.join("scripts").exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn skill_update_review_rejects_an_edited_baseline_and_lists_removals() {
         let root = tempfile::tempdir().unwrap();
@@ -562,8 +742,10 @@ mod tests {
         let obsolete = old.with_file_name("obsolete.md");
         std::fs::write(&obsolete, "preserve until approved").unwrap();
         let baseline = read_baseline(&base, "example").await.unwrap().unwrap();
-        let stage = review_stage(base.clone(), review_pack("New"), Some(&baseline));
-        let review = describe(&stage.pack, "Fixture", Some(&baseline), false).unwrap();
+        let old_install_time = baseline.receipt.as_ref().unwrap().installed_at_ms();
+        let new = review_pack("New");
+        let review = describe(&new, "Fixture", Some(&baseline.tree), false).unwrap();
+        let stage = review_stage(base.clone(), new, Some(baseline));
         assert!(
             matches!(review.report.change, refact_skills::staged_review::ReviewChange::Update { destructive: true, changed_files, removed_files, .. } if changed_files == ["SKILL.md"] && removed_files == ["obsolete.md"])
         );
@@ -577,10 +759,16 @@ mod tests {
             "changed after approval request"
         );
         let baseline = read_baseline(&base, "example").await.unwrap().unwrap();
-        publish_skill(&review_stage(base, review_pack("New"), Some(&baseline)))
-            .await
-            .unwrap();
+        publish_skill(&review_stage(
+            base.clone(),
+            review_pack("New"),
+            Some(baseline),
+        ))
+        .await
+        .unwrap();
         assert!(!obsolete.exists());
+        let current = read_baseline(&base, "example").await.unwrap().unwrap();
+        assert_eq!(current.receipt.unwrap().installed_at_ms(), old_install_time);
     }
 
     #[cfg(unix)]
