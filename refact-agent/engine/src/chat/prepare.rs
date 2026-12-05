@@ -230,6 +230,7 @@ pub struct PreparedChat {
     pub llm_request: LlmRequest,
     pub limited_messages: Vec<ChatMessage>,
     pub rag_results: Vec<serde_json::Value>,
+    pub(super) skill_window_omissions: Option<Vec<String>>,
 }
 
 pub enum PrepareOutcome {
@@ -267,6 +268,12 @@ impl std::fmt::Display for PrepareError {
     }
 }
 
+pub(crate) struct OptionalSkillCatalog {
+    pub message_id: String,
+    pub without_catalog: Option<ChatMessage>,
+    pub offered: Vec<String>,
+}
+
 pub struct ChatPrepareOptions {
     pub prepend_system_prompt: bool,
     pub allow_at_commands: bool,
@@ -281,6 +288,7 @@ pub struct ChatPrepareOptions {
     pub code_mode_mcp_lazy: bool,
     pub code_mode_engine_restricted: bool,
     pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
+    pub(crate) optional_skill_catalog: Option<OptionalSkillCatalog>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +319,7 @@ impl Default for ChatPrepareOptions {
             code_mode_engine_restricted: false,
             code_mode: false,
             code_mode_execution_tools: None,
+            optional_skill_catalog: None,
         }
     }
 }
@@ -469,6 +478,7 @@ pub(super) async fn prepare_chat_passthrough_with_model(
             code_mode_engine_restricted: false,
             code_mode: false,
             code_mode_execution_tools: None,
+            optional_skill_catalog: None,
         };
         &companion_options
     } else {
@@ -755,11 +765,11 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         refact_core::image_policy::OUTBOUND_IMAGE_BASE64_BUDGET,
     )?;
 
-    let input_tokens = super::context_rebuild::estimate_request_input_tokens(
-        full_history.as_deref().unwrap_or(&limited_adapted_msgs),
-        &openai_tools,
-        t.tokenizer.clone(),
-        model_record.base.image_token_mode,
+    let (input_tokens, skill_window_omissions) = fit_optional_skill_catalog(
+        &mut limited_adapted_msgs, full_history.as_deref(), options.optional_skill_catalog.as_ref(),
+        effective_n_ctx, |messages| super::context_rebuild::estimate_request_input_tokens(
+            messages, &openai_tools, t.tokenizer.clone(), model_record.base.image_token_mode,
+        ),
     )?;
     let remaining = effective_n_ctx.saturating_sub(input_tokens);
     if remaining == 0 {
@@ -840,7 +850,49 @@ pub(super) async fn prepare_chat_passthrough_with_model(
         llm_request,
         limited_messages: limited_adapted_msgs,
         rag_results: has_rag_results.in_json,
+        skill_window_omissions,
     }))
+}
+
+/// Try the same provider budget with just the newly prepared catalog removed.
+/// Older notices and active skill bodies are never removed or rewritten here.
+fn fit_optional_skill_catalog<E>(
+    messages: &mut Vec<ChatMessage>,
+    full_history: Option<&[ChatMessage]>,
+    catalog: Option<&OptionalSkillCatalog>,
+    window: usize,
+    mut estimate: impl FnMut(&[ChatMessage]) -> Result<usize, E>,
+) -> Result<(usize, Option<Vec<String>>), E> {
+    let tokens = estimate(full_history.unwrap_or(messages))?;
+    if tokens < window {
+        return Ok((tokens, None));
+    }
+    let Some(catalog) = catalog else { return Ok((tokens, None)); };
+    let find = |history: &[ChatMessage]| history.iter().position(|message| {
+        message.message_id == catalog.message_id
+            && crate::ext::skill_activation::is_skill_update(message)
+    });
+    let Some(index) = find(messages) else { return Ok((tokens, None)); };
+    let replace = |history: &mut Vec<ChatMessage>, index| {
+        if let Some(replacement) = &catalog.without_catalog {
+            history[index] = replacement.clone();
+        } else {
+            history.remove(index);
+        }
+    };
+    // For Responses continuations the wire contains just the tail, but the
+    // provider's context window also includes the history behind the response ID.
+    let context = full_history.unwrap_or(messages);
+    let Some(context_index) = find(context) else { return Ok((tokens, None)); };
+    let mut reduced = context.to_vec();
+    replace(&mut reduced, context_index);
+    let smaller = estimate(&reduced)?;
+    if smaller < window {
+        replace(messages, index);
+        Ok((smaller, Some(catalog.offered.clone())))
+    } else {
+        Ok((tokens, None))
+    }
 }
 
 #[cfg(test)]
@@ -1166,6 +1218,62 @@ mod tests {
         let unsupported = build_canonical_openai_tools(gcx, &tools, true, false).await;
         assert!(unsupported.tools.is_empty());
         assert!(unsupported.alias_registry.get_alias("du p").is_none());
+    }
+
+    #[tokio::test]
+    async fn skill_catalog_omission_reaches_provider_wire_without_rewriting_history() {
+        use crate::ext::{skill_activation::next_skill_update_with_facts, skill_load_diagnostics::NoticeFacts};
+        use refact_llm::adapter::{get_adapter, AdapterSettings};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "test/skill-window";
+        let settings = AdapterSettings {
+            api_key: String::new(), auth_token: String::new(),
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            extra_headers: Default::default(), model_name: id.into(),
+            supports_tools: true, supports_reasoning: false, reasoning_type: None,
+            supports_temperature: true, supports_max_completion_tokens: false,
+            eof_is_done: false, native_web_search_enabled: false, supports_cache_control: false,
+        };
+        let original = vec![ChatMessage::new("user".into(), "preserve this turn".into())];
+        let entry = "budget-probe-skill".to_owned();
+        let candidate = format!("## Available skills\n- {entry}: {}", "catalog word ".repeat(600));
+        let notice = next_skill_update_with_facts(&original, &[], Some(&candidate), &[], NoticeFacts {
+            offered: vec![entry.clone()], ..Default::default()
+        }).unwrap();
+        let options = ChatPrepareOptions {
+            prepend_system_prompt: false, allow_at_commands: false, allow_tool_prerun: false,
+            append_only_history: true,
+            optional_skill_catalog: Some(OptionalSkillCatalog {
+                message_id: notice.message_id.clone(), without_catalog: None, offered: vec![entry.clone()],
+            }),
+            ..Default::default()
+        };
+        for wire in [WireFormat::OpenaiChatCompletions, WireFormat::OpenaiResponses, WireFormat::AnthropicMessages] {
+            let model = ChatModelRecord {
+                base: crate::caps::BaseModelRecord { id: id.into(), n_ctx: 32_000, wire_format: wire, ..Default::default() },
+                supports_tools: true, ..Default::default()
+            };
+            let thread = ThreadParams { model: id.into(), ..Default::default() };
+            let mut messages = original.clone();
+            messages.push(notice.clone());
+            for (window, dropped) in [(1024, true), (32_000, false)] {
+                let meta = ChatMeta { chat_id: "skill-window".into(), context_tokens_cap: Some(window), ..Default::default() };
+                let ccx = AtCommandsContext::new_from_app(app.clone(), window, 1, false,
+                    messages.clone(), meta.chat_id.clone(), None, id.into(), None, None).await;
+                let PrepareOutcome::Ready(prepared) = prepare_chat_passthrough_with_model(
+                    gcx.clone(), Arc::new(AMutex::new(ccx)), &HasTokenizerAndEot::new(None),
+                    messages.clone(), &thread, id, &model, "agent", vec![], &meta,
+                    &mut make_sampling_params(), &options,
+                ).await.unwrap() else { panic!("unexpected pending request") };
+                assert_eq!(prepared.skill_window_omissions, dropped.then(|| vec![entry.clone()]));
+                let body = get_adapter(wire).build_http(&prepared.llm_request, &settings).unwrap().body.to_string();
+                assert_eq!(body.contains(&entry), !dropped);
+                assert!(body.contains("preserve this turn"));
+                assert!(!body.contains("skill_notice_facts"));
+            }
+        }
     }
 
     fn make_model_record_no_reasoning() -> ChatModelRecord {

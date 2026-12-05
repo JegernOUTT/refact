@@ -89,7 +89,8 @@ pub(crate) async fn expand_skill_includes(body: &str, source: SkillCompanions<'_
     new_lines.join("\n")
 }
 
-pub(crate) fn model_index_text(indices: &[crate::ext::skills::SkillIndex]) -> String {
+pub(crate) fn model_index_text(indices: &[crate::ext::skills::SkillIndex]) -> (String, Vec<String>) {
+    let mut offered = Vec::new();
     let mut text =
         "## Available skills\nUse activate_skill(name) when a listed skill is relevant.\n"
             .to_string();
@@ -103,6 +104,7 @@ pub(crate) fn model_index_text(indices: &[crate::ext::skills::SkillIndex]) -> St
             break;
         }
         text.push_str(&format!("- **{}**: {}\n", skill.name, description));
+        offered.push(skill.name.clone());
     }
-    text
+    (text, offered)
 }

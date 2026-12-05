@@ -455,6 +455,7 @@ pub struct ChatSession {
     pub(crate) active_skill_instances: Vec<crate::ext::skill_activation::Activation>,
     pub skills_available_count: usize,
     pub(crate) skill_model_index: String,
+    pub(crate) skill_load_diagnostics: crate::ext::skill_load_diagnostics::LiveDiagnostics,
     pub(crate) mcp_skill_index_servers: Vec<String>,
     pub skills_included: Vec<String>,
     pub post_turn_task_handles: Vec<tokio::task::JoinHandle<()>>,

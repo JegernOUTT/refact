@@ -14,6 +14,7 @@ pub mod plugins;
 pub mod skills;
 pub mod skills_context;
 pub(crate) mod skill_activation;
+pub(crate) mod skill_load_diagnostics;
 pub mod skills_matcher;
 pub mod slash_commands;
 pub mod slash_expand;

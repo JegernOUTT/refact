@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 pub const PYTHON_TOOL_NAME: &str = "python";
 pub const SKILL_SEARCH: &str = "skill_search";
+pub const SKILL_DIAGNOSE: &str = "skill_diagnose";
 pub const SKILL_INSPECT: &str = "skill_inspect";
 pub const SKILL_ACTIVATE_SOURCE: &str = "skill_activate_source";
 pub const SKILL_TOOL_SEARCH: &str = "skill_tool_search";
@@ -48,6 +49,7 @@ const HELPERS: &[&str] = &[
     "mcp_call",
     SKILL_SEARCH,
     SKILL_INSPECT,
+    SKILL_DIAGNOSE,
     SKILL_ACTIVATE_SOURCE,
     SKILL_TOOL_SEARCH,
     SKILL_TOOL_CALL,
@@ -122,6 +124,8 @@ impl PythonCatalog {
              json!({"query":{"type":"string"},"provider":{"type":"string"},"offset":page,"limit":limit}), json!(["query"])),
             (SKILL_INSPECT, "Inspect metadata without activating: exact catalog ID, workspace-relative directory, HTTPS Git repository with optional git_ref/path, or HTTPS ZIP. Remote access requires approval. No instruction body is returned.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"offset":page,"limit":limit}), json!(["source"])),
+            (SKILL_DIAGNOSE, "Explain a skill ID in this chat and checkout. Read-only and offline; reports resolution, eligibility, and the last observed provider reply, not model reasoning.",
+             json!({"name":{"type":"string","maxLength":256}}), json!(["name"])),
             (SKILL_ACTIVATE_SOURCE, "Temporarily activate a previously inspected candidate in this chat. Pass the same source/ref/path and exact candidate_id. Requires person approval of the exact candidate; does not install it.",
              json!({"source":{"type":"string"},"git_ref":{"type":"string"},"path":{"type":"string"},"candidate_id":{"type":"string"},"arguments":{"type":"string"}}), json!(["source","candidate_id"])),
         ] {

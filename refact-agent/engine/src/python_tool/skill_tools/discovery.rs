@@ -1,6 +1,6 @@
 //! Metadata discovery and exact-source operations in an admitted Code Mode run.
 use refact_chat_api::PythonCallApproval;
-use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_INSPECT, SKILL_SEARCH};
+use refact_python_catalog::{SKILL_ACTIVATE_SOURCE, SKILL_DIAGNOSE, SKILL_INSPECT, SKILL_SEARCH};
 use refact_skills::{
     pack_source::{self as pack, SourceRequest},
     search,
@@ -49,6 +49,16 @@ impl NestedDispatcher {
         self.skill_discovery_policy(&live, function, kwargs, call_id)
             .await?;
         let scope = ExecutionScope::from_thread(&live.1);
+        if function == SKILL_DIAGNOSE {
+            let id = kwargs["name"].as_str().ok_or(Error::InputSchema)?;
+            use crate::ext::skill_load_diagnostics::{explain, ReadError};
+            let report = explain(&c.app, &live.0, scope.as_ref(), id).await.map_err(|error| match error {
+                ReadError::InvalidId => Error::InputSchema,
+                ReadError::Stale => Error::Stale,
+            })?;
+            self.live_skill_authority().await?;
+            return serde_json::to_value(report).map_err(|_| Error::Worker);
+        }
         let project = live.2.as_deref().unwrap_or(&c.project_root);
         let offset = kwargs["offset"].as_u64().unwrap_or(0) as usize;
         let limit = kwargs["limit"].as_u64().unwrap_or(8) as usize;

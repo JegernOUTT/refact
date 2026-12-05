@@ -25,6 +25,9 @@ import {
   CreateItemDialog,
 } from "./components";
 import styles from "./Extensions.module.css";
+import { SkillLoadDiagnosticsLookup } from "./components/SkillLoadDiagnosticsLookup";
+import { useAppSelector } from "../../hooks/useAppSelector";
+import { selectChatId } from "../Chat";
 import { SettingsSection } from "../Settings/SettingsSection";
 
 export type ExtensionsTab = "skills" | "commands" | "hooks";
@@ -61,6 +64,7 @@ export const Extensions: React.FC<ExtensionsProps> = ({
   draftId,
   embedded = false,
 }) => {
+  const chatId = useAppSelector(selectChatId);
   const [activeTab, setActiveTab] = useState<ExtensionsTab>(initialTab);
   const [selectedSkill, setSelectedSkill] = useState<string | null>(
     initialTab === "skills" ? initialItemId ?? null : null,
@@ -230,6 +234,13 @@ export const Extensions: React.FC<ExtensionsProps> = ({
         >
           {deleteError ? <FieldError>{deleteError}</FieldError> : null}
 
+          {activeTab === "skills" && (
+            <SkillLoadDiagnosticsLookup
+              key={`${chatId}:${selectedSkill ?? ""}`}
+              chatId={chatId}
+              initialName={selectedSkill ?? ""}
+            />
+          )}
           <div className={styles.panelContainer}>
             {activeTab === "skills" &&
               (selectedSkill ? (

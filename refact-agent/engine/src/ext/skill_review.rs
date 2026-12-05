@@ -145,7 +145,7 @@ pub(crate) fn activation_preview(snapshot: &SnapshotReview) -> Result<String, St
     Ok(text)
 }
 
-fn observe(
+pub(super) fn observe(
     req: &Requirements,
     os: &str,
     path: Option<&std::ffi::OsStr>,

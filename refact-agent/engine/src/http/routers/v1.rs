@@ -995,6 +995,7 @@ fn stats_routes() -> Router<AppState> {
 fn extensions_routes() -> Router<AppState> {
     Router::new()
         .route("/ext/registry", get(handle_v1_ext_registry))
+        .route("/chats/:chat_id/skill-diagnostics", get(crate::ext::skill_load_diagnostics::handle))
         .route("/ext/skills", post(handle_v1_ext_skill_post))
         .route(
             "/ext/skills/:name/evaluate",

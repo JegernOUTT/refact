@@ -136,6 +136,14 @@ pub async fn resolve_skills(roots: &SkillRoots) -> SkillResolution {
     resolve(roots, None).await
 }
 
+/// Resolve a single local identity, preserving invalid and shadowed candidates.
+pub async fn resolve_skill_candidates(roots: &SkillRoots, id: &str) -> SkillResolution {
+    if validate_skill_invocation_id(id).is_err() {
+        return SkillResolution::default();
+    }
+    resolve(roots, Some(id)).await
+}
+
 /// Resolve one invocation ID using the same precedence and checks as the complete index.
 pub async fn resolve_skill(roots: &SkillRoots, id: &str) -> Option<ResolvedSkill> {
     if let Some(entry) = builtin::get(id) {
@@ -154,8 +162,7 @@ pub async fn resolve_skill(roots: &SkillRoots, id: &str) -> Option<ResolvedSkill
             raw_content: raw_content.to_owned(),
         });
     }
-    validate_skill_invocation_id(id).ok()?;
-    resolve(roots, Some(id)).await.winners.remove(id)
+    resolve_skill_candidates(roots, id).await.winners.remove(id)
 }
 
 async fn resolve(roots: &SkillRoots, requested: Option<&str>) -> SkillResolution {
