@@ -10,6 +10,7 @@ import {
 } from "../../utils/test-utils";
 import { getInformationMessage } from "../../features/Errors/informationSlice";
 import { applyChatEvent } from "../../features/Chat/Thread/actions";
+import { updateConfig } from "../../features/Config/configSlice";
 import {
   server,
   goodCaps,
@@ -173,7 +174,7 @@ describe("Continue in a new chat", () => {
       const ready = new Promise<void>((resolve) => {
         release = resolve;
       });
-      const started = vi.fn();
+      const childCommand = vi.fn();
       const sourceCommand = vi.fn();
       server.use(
         http.post(
@@ -192,7 +193,7 @@ describe("Continue in a new chat", () => {
           },
         ),
         http.post("*/v1/chats/engine-child/commands", async ({ request }) => {
-          started(await request.json());
+          childCommand(await request.json());
           return HttpResponse.json({ status: "queued" });
         }),
         http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
@@ -202,7 +203,10 @@ describe("Continue in a new chat", () => {
       );
       expect(requestText).toBeUndefined();
       await user.click(action);
-      await waitFor(() => expect(requestText).toBe(""));
+      await waitFor(() => expect(requestText).toBeDefined());
+      expect(JSON.parse(requestText ?? "{}")).toEqual({
+        operation_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      });
       expect(panel.getByRole("status")).toHaveTextContent(
         "Analyzing conversation",
       );
@@ -213,9 +217,7 @@ describe("Continue in a new chat", () => {
       expect(store.getState().chat.current_thread_id).toBe(chatId);
       release();
       await waitFor(() =>
-        expect(started).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({ type: "regenerate" }),
-        ),
+        expect(store.getState().chat.current_thread_id).toBe("engine-child"),
       );
       const state = store.getState();
       expect(state.chat.current_thread_id).toBe("engine-child");
@@ -232,9 +234,80 @@ describe("Continue in a new chat", () => {
           "Python workspace was not copied",
         ),
       );
+      expect(childCommand).not.toHaveBeenCalled();
       expect(sourceCommand).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["lost response", "engine reconnect"])(
+    "recovers the same operation after %s without a chat command",
+    async (failure) => {
+      const { user, store, action, panel, chatId } = await openChoice();
+      const requests: unknown[] = [];
+      const command = vi.fn();
+      server.use(
+        http.post(`*/v1/chats/${chatId}/trajectory/continue`, async ({ request }) => {
+          requests.push(await request.json());
+          if (requests.length === 1) {
+            if (failure === "lost response") return HttpResponse.error();
+            store.dispatch(updateConfig({ lspPort: 8002 }));
+          }
+          return HttpResponse.json({
+            new_chat_id: "recovered-child",
+            messages_count: 1,
+            mode: "explore",
+            keep_source_open: false,
+            recovered: true,
+          });
+        }),
+        http.post("*/v1/chats/:id/commands", () => {
+          command();
+          return HttpResponse.json({ status: "queued" });
+        }),
+      );
+      await user.click(action);
+      const error = await panel.findByRole("alert");
+      if (failure === "engine reconnect") {
+        expect(error).toHaveTextContent("original engine's history");
+        store.dispatch(updateConfig({ lspPort: 8001 }));
+      }
+      expect(store.getState().chat.current_thread_id).toBe(chatId);
+      expect(requests).toHaveLength(1);
+      await user.click(action);
+      await waitFor(() =>
+        expect(store.getState().chat.current_thread_id).toBe("recovered-child"),
+      );
+      expect(requests).toEqual([requests[0], requests[0]]);
+      expect(store.getState().chat.threads["recovered-child"]?.thread.mode).toBe("explore");
+      expect(command).not.toHaveBeenCalled();
+    },
+  );
+
+  it("shows a startup refusal on the persisted child, not on the source", async () => {
+    const { user, store, action, chatId } = await openChoice();
+    const command = vi.fn();
+    server.use(
+      http.post(`*/v1/chats/${chatId}/trajectory/continue`, () => HttpResponse.json({
+        new_chat_id: "saved-child",
+        messages_count: 1,
+        mode: "agent",
+        keep_source_open: true,
+        first_reply_error: "The saved continuation changed",
+      })),
+      http.post("*/v1/chats/:id/commands", () => {
+        command();
+        return HttpResponse.json({ status: "queued" });
+      }),
+    );
+    await user.click(action);
+    await waitFor(() => expect(store.getState().chat.threads["saved-child"]).toMatchObject({
+      session_state: "error",
+      error: "Failed to start assistant in the new chat: The saved continuation changed",
+    }));
+    expect(store.getState().chat.open_thread_ids).toContain(chatId);
+    expect(store.getState().chat.threads[chatId]?.session_state).not.toBe("error");
+    expect(command).not.toHaveBeenCalled();
+  });
 
   it("blocks while streaming and leaves the source intact after reconstruction fails", async () => {
     const { user, store, action, panel, chatId } = await openChoice();

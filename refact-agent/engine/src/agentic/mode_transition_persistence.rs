@@ -156,6 +156,7 @@ pub(crate) struct TransitionPin {
     abort: Arc<std::sync::atomic::AtomicBool>,
     aborted: bool,
     continuation: bool,
+    first_reply: bool,
 }
 
 impl TransitionPin {
@@ -167,11 +168,13 @@ impl TransitionPin {
             abort: source.abort_flag.clone(),
             aborted: source.abort_flag.load(std::sync::atomic::Ordering::Acquire),
             continuation: false,
+            first_reply: false,
         }
     }
 
-    pub(crate) fn for_continuation(mut self) -> Self {
+    pub(crate) fn for_continuation(mut self, first_reply: bool) -> Self {
         self.continuation = true;
+        self.first_reply = first_reply;
         self
     }
 
@@ -215,14 +218,30 @@ pub(crate) async fn persist_transition(
         .as_ref()
         .filter(|meta| snapshot.mode == "task_planner" && meta.role == "planner");
     let destination_dir = if pin.continuation && snapshot.task_meta.is_none() {
+        let project = if pin.first_reply && project.is_none() {
+            match snapshot.admission_scope.as_ref() {
+                Some(refact_chat_api::AdmissionScope::Project { root }) => Some(root.clone()),
+                Some(refact_chat_api::AdmissionScope::Global) => {
+                    // An explicitly global child must not be adopted by the first open workspace.
+                    return crate::chat::trajectories::save_new_continuation_snapshot(
+                        gcx.clone(), snapshot.clone(),
+                        Some(&crate::chat::trajectories::get_global_trajectories_dir(gcx).await),
+                    ).await.map_err(Into::into);
+                }
+                None => None,
+            }
+        } else {
+            project
+        };
         crate::chat::trajectories::continuation_destination_dir(gcx.clone(), project.as_deref(), &source_id).await?
     } else {
         None
     };
     if planner.is_none() && !transfer.transferred() {
-        if let Some(dir) = destination_dir.as_deref() {
-            return crate::chat::trajectories::save_continuation_snapshot(gcx, snapshot.clone(), dir)
-                .await.map_err(Into::into);
+        if pin.first_reply || destination_dir.is_some() {
+            return crate::chat::trajectories::save_new_continuation_snapshot(
+                gcx, snapshot.clone(), destination_dir.as_deref(),
+            ).await.map_err(Into::into);
         }
         return save_trajectory_snapshot(gcx, snapshot.clone())
             .await

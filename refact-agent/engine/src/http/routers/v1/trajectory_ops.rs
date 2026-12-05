@@ -29,6 +29,7 @@ struct TransitionReservation {
     session: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     marker: serde_json::Value,
     continuation: bool,
+    first_reply: bool,
     fingerprint: serde_json::Value,
     abort: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -65,6 +66,7 @@ impl TransitionReservation {
             session,
             marker,
             continuation: false,
+            first_reply: false,
             fingerprint,
             abort,
             abort_token: tokio_util::sync::CancellationToken::new(),
@@ -481,7 +483,36 @@ pub struct ModeTransitionApplyRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ContinueChatRequest {}
+struct ContinueChatRequest {
+    // Old clients send an empty body and still own their startup step.
+    operation_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct ContinueChatResponse {
+    #[serde(flatten)]
+    transition: ModeTransitionApplyResponse,
+    mode: String,
+    keep_source_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_meta: Option<refact_chat_api::TaskMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_reply_error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    recovered: bool,
+}
+
+// Derive an internal child ID, not a caller-selected chat ID. An uncertain retry
+// can resolve the same durable child after reconnect without keeping server memory.
+fn continuation_child_id(source: &str, operation: Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"refact/compression-continuation/v1\0");
+    hash.update(operation.as_bytes());
+    hash.update(source.as_bytes());
+    Uuid::from_slice(&hash.finalize()[..16]).expect("16-byte UUID").to_string()
+}
+
 
 #[derive(Serialize)]
 pub struct ModeTransitionApplyResponse {
@@ -781,8 +812,8 @@ async fn commit_transition_snapshot(
     }
     let source_id = session.chat_id.clone();
     let mut pin = TransitionPin::capture(&session);
-    if reservation.is_some_and(|reservation| reservation.continuation) {
-        pin = pin.for_continuation();
+    if let Some(reservation) = reservation.filter(|reservation| reservation.continuation) {
+        pin = pin.for_continuation(reservation.first_reply);
     }
     drop(session);
     persist_transition(gcx.clone(), session_arc, pin, &snapshot, transferred_goal).await?;
@@ -870,8 +901,8 @@ pub async fn handle_mode_transition_apply(
         ));
     }
 
-    let (response, _, _, _) = continue_or_switch(app, chat_id, Some((target_mode, req.target_mode_description))).await?;
-    json_response(&response)
+    let response = continue_or_switch(app, chat_id, Some((target_mode, req.target_mode_description)), None).await?;
+    json_response(&response.transition)
 }
 
 pub async fn handle_continue_chat(
@@ -884,21 +915,15 @@ pub async fn handle_continue_chat(
         ScratchError::new(StatusCode::UNAUTHORIZED, "Daemon authorization required".into())
     })?;
     // No destination workflow or settings can be supplied by the client.
-    if !body_bytes.is_empty() {
+    let operation = if body_bytes.is_empty() {
+        None
+    } else {
         serde_json::from_slice::<ContinueChatRequest>(&body_bytes)
-            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?;
-    }
-    let (transition, mode, keep_source_open, task_meta) = continue_or_switch(app, chat_id, None).await?;
-    #[derive(Serialize)]
-    struct ContinueChatResponse {
-        #[serde(flatten)]
-        transition: ModeTransitionApplyResponse,
-        mode: String,
-        keep_source_open: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        task_meta: Option<refact_chat_api::TaskMeta>,
-    }
-    json_response(&ContinueChatResponse { transition, mode, keep_source_open, task_meta })
+            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")))?
+            .operation_id
+    };
+    let child = operation.map(|id| continuation_child_id(&chat_id, id));
+    json_response(&continue_or_switch(app, chat_id, None, child).await?)
 }
 
 // Carry already-loaded instructions as text, never the command's tool/model overrides.
@@ -973,16 +998,63 @@ fn keep_continuation_source_open(session: &ChatSession) -> bool {
         || session.pending_questions.iter().any(|set| set.status == refact_chat_api::PendingQuestionStatus::Pending)
 }
 
+async fn saved_continuation(
+    app: &AppState,
+    source: &Arc<tokio::sync::Mutex<ChatSession>>,
+    source_id: &str,
+    child_id: &str,
+) -> Result<Option<ContinueChatResponse>, ScratchError> {
+    use crate::chat::trajectories::{find_trajectory_path, load_trajectory_for_chat};
+    let Some(child) = load_trajectory_for_chat(app.gcx.clone(), child_id).await else {
+        if find_trajectory_path(app.gcx.clone(), child_id).await.is_some() {
+            return Err(ScratchError::new(StatusCode::CONFLICT, "The saved continuation could not be read".into()));
+        }
+        return Ok(None);
+    };
+    if child.transition_inactive || child.thread.parent_id.as_deref() != Some(source_id)
+        || child.thread.link_type.as_deref() != Some("mode_transition")
+    {
+        return Err(ScratchError::new(StatusCode::CONFLICT, "The saved continuation does not match this source".into()));
+    }
+    Ok(Some(ContinueChatResponse {
+        transition: ModeTransitionApplyResponse {
+            new_chat_id: child_id.into(),
+            messages_count: child.messages.len(),
+            root_chat_id: child.thread.root_chat_id,
+            python_workspace_warning: None,
+        },
+        mode: child.thread.mode,
+        keep_source_open: keep_continuation_source_open(&*source.lock().await),
+        task_meta: child.thread.task_meta,
+        first_reply_error: None,
+        recovered: true,
+    }))
+}
+
 async fn continue_or_switch(
     app: AppState,
     chat_id: String,
     switch: Option<(String, String)>,
-) -> Result<(ModeTransitionApplyResponse, String, bool, Option<refact_chat_api::TaskMeta>), ScratchError> {
+    operation_child: Option<String>,
+) -> Result<ContinueChatResponse, ScratchError> {
     let gcx = app.gcx.clone();
-    let session_arc = get_or_create_session_with_trajectory(app, &gcx.chat_sessions, &chat_id).await?;
+    crate::chat::trajectories::validate_trajectory_id(&chat_id)?;
+    let session_arc = get_or_create_session_with_trajectory(app.clone(), &gcx.chat_sessions, &chat_id).await?;
+    if let Some(child) = operation_child.as_deref() {
+        if let Some(response) = saved_continuation(&app, &session_arc, &chat_id, child).await? {
+            return Ok(response);
+        }
+    }
     let mut reservation = TransitionReservation::acquire(session_arc.clone()).await?;
     reservation.continuation = switch.is_none();
-    let (messages, thread, source_goal, source_version, keep_source_open, live_ids, source_project) = {
+    if let Some(child) = operation_child.as_deref() {
+        if let Some(response) = saved_continuation(&app, &session_arc, &chat_id, child).await? {
+            return Ok(response);
+        }
+    }
+    let modern = operation_child.is_some();
+    reservation.first_reply = modern;
+    let (messages, thread, source_goal, source_version, keep_source_open, live_ids, source_scope, legacy_project) = {
         let session = session_arc.lock().await;
         (
             session.messages.clone(),
@@ -991,9 +1063,11 @@ async fn continue_or_switch(
             session.trajectory_version,
             keep_continuation_source_open(&session),
             live_tool_call_ids(&session),
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&session),
             crate::coordination::scope::session_source_root(&session),
         )
     };
+    let source_scope = source_scope.resolve(&gcx);
     let same_workflow = switch.is_none();
     let (target_mode, target_mode_description) = match switch {
         Some(target) => {
@@ -1008,7 +1082,8 @@ async fn continue_or_switch(
         None => {
             let mode = canonical_transition_mode(&thread.mode);
             use crate::yaml_configs::customization_registry::{get_project_registry_for_root, resolve_mode_for_model};
-            let registry = get_project_registry_for_root(gcx.clone(), source_project, false)
+            let root = if modern { source_scope.root().map(std::path::Path::to_path_buf) } else { legacy_project };
+            let registry = get_project_registry_for_root(gcx.clone(), root, false)
                 .await
                 .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
             let description = resolve_mode_for_model(&registry, &mode, Some(&thread.model))
@@ -1055,7 +1130,9 @@ async fn continue_or_switch(
         gcx.clone(),
         ReconstructionRequest {
             messages: &reconstruction_input,
-            mode_scope: crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &thread),
+            mode_scope: if modern { Some(source_scope.clone()) } else {
+                crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, &thread)
+            },
             target_mode: &target_mode,
             target_mode_description: &target_mode_description,
             parent_chat_id: Some(chat_id.as_str()),
@@ -1075,15 +1152,14 @@ async fn continue_or_switch(
     let mut new_messages = rebuilt.messages;
     let _decisions = rebuilt.decisions;
 
-    let new_chat_id = Uuid::new_v4().to_string();
-    let transferred_goal = transition_goal(
-        &messages,
-        source_goal.as_ref(),
-        &chat_id,
-        &new_chat_id,
-        &target_mode,
-    )
-    .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+    let new_chat_id = operation_child.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let transferred_goal = if modern {
+        // The analyzed context can carry plans, not custody of the live goal.
+        GoalTransferResult::default()
+    } else {
+        transition_goal(&messages, source_goal.as_ref(), &chat_id, &new_chat_id, &target_mode)
+            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?
+    };
     if transferred_goal.transferred() {
         insert_goal_messages_before_plan(
             &mut new_messages,
@@ -1135,9 +1211,9 @@ async fn continue_or_switch(
         auto_compression_cap_pending: thread.auto_compression_cap.is_none(),
         include_project_info: thread.include_project_info,
         is_title_generated: false,
-        auto_approve_editing_tools: thread.auto_approve_editing_tools,
-        auto_approve_dangerous_commands: thread.auto_approve_dangerous_commands,
-        autonomous_no_confirm: thread.autonomous_no_confirm,
+        auto_approve_editing_tools: !modern && thread.auto_approve_editing_tools,
+        auto_approve_dangerous_commands: !modern && thread.auto_approve_dangerous_commands,
+        autonomous_no_confirm: !modern && thread.autonomous_no_confirm,
         version: 1,
         task_meta: task_meta.clone(),
         worktree: thread.worktree.clone(),
@@ -1169,28 +1245,45 @@ async fn continue_or_switch(
         app_workspace: crate::chat::app_workspace::fork_app_workspace_for_new_chat(
             thread.app_workspace.as_ref(),
         ),
-        admission_scope: None,
+        admission_scope: modern.then(|| source_scope.to_admission()),
         empty_prompt_governance: None,
     };
     reset_transition_snapshot_identity(&mut snapshot);
 
-    let python_workspace_warning = commit_transition_snapshot(
-        gcx.clone(),
-        session_arc,
-        source_version,
-        snapshot,
-        &transferred_goal,
-        Some(&reservation),
-    )
-    .await
-    .map_err(transition_commit_failure)?;
-
-    Ok((ModeTransitionApplyResponse {
-        new_chat_id,
-        messages_count: new_messages.len(),
-        root_chat_id,
-        python_workspace_warning,
-    }, target_mode, keep_source_open, task_meta))
+    let messages_count = new_messages.len();
+    let finish = async move {
+        let python_workspace_warning = commit_transition_snapshot(
+            gcx, session_arc, source_version, snapshot, &transferred_goal, Some(&reservation),
+        )
+        .await
+        .map_err(transition_commit_failure)?;
+        let first_reply_error = if modern {
+            crate::chat::queue::queue_compression_first_reply(app, &new_chat_id, &chat_id, &source_scope)
+                .await.err()
+        } else {
+            None
+        };
+        Ok(ContinueChatResponse {
+            transition: ModeTransitionApplyResponse {
+                new_chat_id, messages_count, root_chat_id, python_workspace_warning,
+            },
+            mode: target_mode,
+            keep_source_open,
+            task_meta,
+            first_reply_error,
+            recovered: false,
+        })
+    };
+    if modern {
+        // From commit through enqueue, client disconnects must not strand a half-finished
+        // operation. A retry only observes the durable child; it never dispatches again.
+        tokio::spawn(finish).await.map_err(|error| {
+            tracing::error!(%error, "Compression continuation commit task stopped");
+            ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, "Continuation outcome is unknown. Retry to recover the saved chat.".into())
+        })?
+    } else {
+        finish.await
+    }
 }
 
 pub async fn handle_planner_from_transition(
@@ -1473,9 +1566,166 @@ mod tests {
         (dir, AppState::from_gcx(gcx).await, session)
     }
 
-    async fn continue_test_request(app: AppState, source: &str, body: &'static str) -> Result<Value, ScratchError> {
-        let response = handle_continue_chat(State(app), Path(source.into()), Default::default(), body.into()).await?;
+    async fn continue_test_request(app: AppState, source: &str, body: &str) -> Result<Value, ScratchError> {
+        let response = handle_continue_chat(State(app), Path(source.into()), Default::default(), body.to_owned().into()).await?;
         Ok(serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap())
+    }
+
+    const OPERATION: &str = r#"{"operation_id":"631abecb-86d1-461c-8579-e6a89cc812d2"}"#;
+
+    #[tokio::test]
+    async fn modern_compression_continuation_first_provider_wire_is_new_and_once() {
+        use axum::{routing::post, Json, Router};
+        use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps, WireFormat};
+        use crate::yaml_configs::{customization_registry::get_project_registry_for_root,
+            mode_scope::{committed_mode_config, ModeScope}};
+        use std::time::Duration;
+
+        let (dir, app, source) = continuation_fixture().await;
+        let project = dir.path().join("source-project");
+        let mode_dir = project.join(".refact/modes");
+        tokio::fs::create_dir_all(&mode_dir).await.unwrap();
+        tokio::fs::write(mode_dir.join("fixture-restricted.yaml"), concat!(
+            "schema_version: 1\nid: fixture-restricted\ntitle: Fixture Restricted\n",
+            "prompt: PROJECT RESTRICTED MARKER\ntools: [cat]\n",
+        )).await.unwrap();
+        get_project_registry_for_root(app.gcx.clone(), Some(project.clone()), true).await.unwrap();
+        let scope = ModeScope::Project(project.clone());
+        let model = "fixture/continuation-wire";
+        assert!(committed_mode_config(&app.gcx, &scope, "fixture-restricted", Some(model)).await.is_some());
+
+        let child_id = continuation_child_id("continue-source", Uuid::parse_str("631abecb-86d1-461c-8579-e6a89cc812d2").unwrap());
+        let saved_path = project.join(".refact/trajectories/original-root").join(format!("{child_id}.json"));
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+            let saved_path = saved_path.clone();
+            let tx = tx.clone();
+            async move {
+                // Observe durable bytes at the actual provider admission boundary.
+                tx.send((body, tokio::fs::read(saved_path).await)).unwrap();
+                ([ ("content-type", "text/event-stream") ], concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"fresh reply\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_child\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                ))
+            }
+        }));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            axum::Server::from_tcp(listener).unwrap().serve(router.into_make_service()),
+        ));
+        use crate::providers::{custom::CustomProvider, instance::ProviderInstance};
+        app.gcx.providers.write().await.add(Box::new(ProviderInstance::from_inner(
+            "fixture", Box::new(CustomProvider {
+                chat_endpoint: endpoint.clone(),
+                api_key: "disposable-loopback-only".into(),
+                wire_format: Some(WireFormat::OpenaiResponses),
+                enabled: true,
+                enabled_models: vec!["continuation-wire".into()],
+                ..Default::default()
+            }),
+        )));
+        let mut caps = CodeAssistantCaps::default();
+        caps.defaults.chat_default_model = model.into();
+        caps.chat_models.insert(model.into(), Arc::new(ChatModelRecord {
+            base: BaseModelRecord {
+                id: model.into(), name: "continuation-wire".into(), enabled: true,
+                endpoint, tokenizer: "fake".into(), n_ctx: 32_000,
+                api_key: "disposable-loopback-only".into(),
+                wire_format: WireFormat::OpenaiResponses,
+                ..Default::default()
+            },
+            supports_tools: true,
+            supports_agent: true,
+            ..Default::default()
+        }));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx, Arc::new(caps), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        ).await;
+        let source_snapshot = {
+            let mut live = source.lock().await;
+            live.install_goal("agent", "Retained source objective", true, Default::default());
+            live.thread.mode = "fixture-restricted".into();
+            live.thread.model = model.into();
+            live.thread.include_project_info = false;
+            live.thread.auto_enrichment_enabled = Some(false);
+            live.thread.code_mode_enabled = Some(false);
+            live.thread.auto_approve_editing_tools = true;
+            live.thread.auto_approve_dangerous_commands = true;
+            live.thread.autonomous_no_confirm = true;
+            live.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
+                schema_version: 1, created_at: "old".into(), code_mode: false,
+                system_prompt: Some("stale source system marker".into()), tools_canonical: None,
+            });
+            crate::chat::trajectories::trajectory_snapshot_from_session(&live)
+        };
+        let source_dir = project.join(".refact/trajectories");
+        crate::chat::trajectories::save_continuation_snapshot(app.gcx.clone(), source_snapshot.clone(), &source_dir).await.unwrap();
+        let source_path = source_dir.join("original-root/continue-source.json");
+        let source_bytes = tokio::fs::read(&source_path).await.unwrap();
+        // Stub only the analyzer output: the persisted report, session restore, native
+        // queue, governed preamble and provider dispatch all run normally.
+        let response = TRANSITION_RECONSTRUCTION.scope(
+            std::cell::RefCell::new(Some(reconstructed_planner_context())),
+            continue_test_request(app.clone(), "continue-source", OPERATION),
+        ).await.unwrap();
+        assert_eq!(response["new_chat_id"], child_id);
+        assert!(response.get("first_reply_error").is_none(), "{response}");
+        let child = app.chat.sessions.read().await.get(&child_id).cloned().unwrap();
+        let (wire, saved) = match tokio::time::timeout(Duration::from_secs(12), requests.recv()).await {
+            Ok(Some(request)) => request,
+            _ => {
+                let child = child.lock().await;
+                panic!("first reply did not reach Responses: {response}; runtime={:?}; messages={:?}; queued={:?}",
+                    child.runtime, child.messages, child.command_queue);
+            }
+        };
+        let persisted: Value = serde_json::from_slice(&saved.unwrap()).unwrap();
+        assert_eq!(persisted["parent_id"], "continue-source");
+        assert_eq!(persisted["mode"], "fixture-restricted");
+        assert!(persisted["goal"].is_null());
+        for key in ["auto_approve_editing_tools", "auto_approve_dangerous_commands", "autonomous_no_confirm"] {
+            assert_eq!(persisted[key], false, "{key}");
+        }
+        assert!(wire["previous_response_id"].is_null(), "{wire}");
+        let wire_text = wire.to_string();
+        assert_eq!(wire_text.matches("PROJECT RESTRICTED MARKER").count(), 1, "{wire}");
+        assert!(wire_text.contains("Continue the release plan"), "{wire}");
+        for disallowed in ["source-provider-id", "Preserve the source", "stale source system marker", "Retained source objective", "function_call_output", "\"name\":\"shell\""] {
+            assert!(!wire_text.contains(disallowed), "unexpected {disallowed} in {wire}");
+        }
+        let retry = continue_test_request(app.clone(), "continue-source", OPERATION).await.unwrap();
+        assert_eq!(retry["new_chat_id"], child_id);
+        assert_eq!(retry["recovered"], true);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = {
+                    let child = child.lock().await;
+                    if child.commands_taken == 0 && child.command_queue.is_empty() {
+                        assert_eq!(child.thread.previous_response_id.as_deref(), Some("resp_child"), "{:?}", child.runtime);
+                        assert!(child.messages.iter().any(|message| {
+                            message.role == "assistant" && message.content.content_text_only() == "fresh reply"
+                        }));
+                        assert!(child.goal.is_none());
+                        assert_eq!(child.work_project_root.as_deref(), Some(project.as_path()));
+                        break;
+                    }
+                    assert_ne!(child.runtime.state, SessionState::Error, "{:?}", child.runtime);
+                    let mut notified = Box::pin(child.queue_notify.clone().notified_owned());
+                    notified.as_mut().enable();
+                    notified
+                };
+                notified.await;
+            }
+        }).await.unwrap();
+        assert!(requests.try_recv().is_err(), "duplicate provider dispatch");
+        assert_eq!(tokio::fs::read(source_path).await.unwrap(), source_bytes);
+        let live = source.lock().await;
+        assert_eq!(live.thread.previous_response_id, source_snapshot.previous_response_id);
+        assert_eq!(live.goal, source_snapshot.goal);
+        assert!(live.command_queue.is_empty());
+        drop(server);
     }
 
     #[tokio::test]
@@ -1512,6 +1762,7 @@ mod tests {
         assert_eq!(response["mode"], "agent");
         assert_eq!(response["root_chat_id"], "original-root");
         assert_eq!(response["keep_source_open"], true);
+        assert!(app.chat.sessions.read().await.get(child_id).is_none(), "legacy request stays persist-only");
         let child = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), child_id).await.unwrap();
         assert!(child.source_path.starts_with(dir.path().join("source-project")));
         assert_eq!(child.thread.id, child_id);
@@ -1535,6 +1786,55 @@ mod tests {
         assert_eq!(serde_json::to_value(&source.messages).unwrap(), before);
         drop(source);
         assert_eq!(tokio::fs::read(source_file).await.unwrap(), source_bytes);
+    }
+
+    #[tokio::test]
+    async fn modern_compression_continuation_failed_commit_can_retry_but_saved_child_is_not_replayed() {
+        let (dir, app, source) = continuation_fixture().await;
+        let child_id = continuation_child_id("continue-source", Uuid::parse_str("631abecb-86d1-461c-8579-e6a89cc812d2").unwrap());
+        let dot_refact = dir.path().join("source-project/.refact");
+        // Refuse the destination save after analysis without configuring any providers.
+        let block_save = dot_refact.clone();
+        let answer = Box::pin(async move {
+            tokio::fs::write(&block_save, "not a directory").await.unwrap();
+            reconstructed_planner_context().await
+        });
+        let err = TRANSITION_RECONSTRUCTION.scope(
+            std::cell::RefCell::new(Some(answer)),
+            continue_test_request(app.clone(), "continue-source", OPERATION),
+        ).await.unwrap_err();
+        assert_eq!(err.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(app.chat.sessions.read().await.get(&child_id).is_none());
+        tokio::fs::remove_file(dot_refact).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while source.lock().await.pending_mode_handoff.is_some() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        // Simulate an engine stop after a durable commit but before startup. The same
+        // operation must reveal the child, even with no live child or kickoff receipt.
+        let mut saved = transition_identity_snapshot("mode_transition");
+        saved.chat_id = child_id.clone();
+        saved.parent_id = Some("continue-source".into());
+        saved.mode = "agent".into();
+        saved.messages = transition_report(&saved.messages, 1, "model".into(), "agent".into(), "agent".into()).unwrap();
+        crate::chat::trajectories::save_new_continuation_snapshot(
+            app.gcx.clone(), saved, Some(&dir.path().join("source-project/.refact/trajectories")),
+        ).await.unwrap();
+        let recovered = continue_test_request(app.clone(), "continue-source", OPERATION).await.unwrap();
+        assert_eq!(recovered["new_chat_id"], child_id);
+        assert_eq!(recovered["recovered"], true);
+        assert!(app.chat.sessions.read().await.get(&child_id).is_none());
+        assert!(source.lock().await.command_queue.is_empty());
+        assert_ne!(child_id, continuation_child_id("other-source", Uuid::parse_str("631abecb-86d1-461c-8579-e6a89cc812d2").unwrap()));
+    }
+
+    #[test]
+    fn modern_compression_continuation_start_cannot_be_submitted_as_a_chat_command() {
+        assert!(serde_json::from_value::<refact_chat_api::CommandRequest>(json!({
+            "type": "start_compression_continuation",
+            "client_request_id": "not-a-native-continuation",
+        })).is_err());
     }
 
     #[tokio::test]

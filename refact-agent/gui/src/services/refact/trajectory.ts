@@ -77,6 +77,8 @@ export type ContinueChatResponse = {
   python_workspace_warning?: string;
   mode: string;
   keep_source_open: boolean;
+  first_reply_error?: string;
+  recovered?: boolean;
   task_meta?: TaskMeta;
 };
 
@@ -213,8 +215,11 @@ export const trajectoryApi = createApi({
       },
     }),
 
-    continueChat: builder.mutation<ContinueChatResponse, { chatId: string }>({
-      async queryFn({ chatId }, api, _opts, baseQuery) {
+    continueChat: builder.mutation<
+      ContinueChatResponse,
+      { chatId: string; operationId: string }
+    >({
+      async queryFn({ chatId, operationId }, api, _opts, baseQuery) {
         const state = api.getState() as RootState;
         const result = await baseQuery({
           url: buildApiUrlFromState(
@@ -222,6 +227,7 @@ export const trajectoryApi = createApi({
             buildPath(TRAJECTORY_CONTINUE_URL, chatId),
           ),
           method: "POST",
+          body: { operation_id: operationId },
         });
         if (result.error) return { error: result.error };
         return { data: result.data as ContinueChatResponse };
