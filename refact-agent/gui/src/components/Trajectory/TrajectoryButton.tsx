@@ -24,6 +24,7 @@ export const TrajectoryButton: React.FC<TrajectoryButtonProps> = ({
   chatId,
 }) => {
   const [internalOpen, setInternalOpen] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const isControlled = forceOpen !== undefined;
   const open = isControlled ? forceOpen : internalOpen;
 
@@ -40,12 +41,18 @@ export const TrajectoryButton: React.FC<TrajectoryButtonProps> = ({
       initialTab={initialTab}
       chatId={chatId}
       onClose={() => handleOpenChange(false)}
+      onContinuationBusyChange={setContinuing}
     />
   );
 
   if (label) {
     return (
-      <Popover.Root open={open} onOpenChange={handleOpenChange}>
+      <Popover.Root
+        open={open}
+        onOpenChange={(next) => {
+          if (!continuing || next) handleOpenChange(next);
+        }}
+      >
         <Popover.Trigger asChild>
           <Button
             disabled={disabled}
@@ -62,7 +69,12 @@ export const TrajectoryButton: React.FC<TrajectoryButtonProps> = ({
   }
 
   return (
-    <Popover.Root open={open} onOpenChange={handleOpenChange}>
+    <Popover.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!continuing || next) handleOpenChange(next);
+      }}
+    >
       <KitTooltip label="Compress or rebuild context">
         <Popover.Trigger asChild>
           <ComposerTrigger

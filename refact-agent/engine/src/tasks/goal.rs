@@ -1690,7 +1690,7 @@ pub async fn move_planner_controller(
     source_chat_id: &str,
     chat_id: &str,
 ) -> Result<(), String> {
-    move_planner_controller_when(gcx, task_id, source_chat_id, chat_id, || true).await
+    move_planner_controller_when(gcx, task_id, source_chat_id, chat_id, false, || true).await
 }
 
 pub(crate) async fn move_planner_controller_when(
@@ -1698,11 +1698,15 @@ pub(crate) async fn move_planner_controller_when(
     task_id: &str,
     source_chat_id: &str,
     chat_id: &str,
+    require_source_owner: bool,
     current: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     let expected_owner = super::storage::load_board(gcx.clone(), task_id)
         .await?
         .owner_chat_id;
+    if require_source_owner && expected_owner.is_none() {
+        return Err("Task planner owner changed during transfer".into());
+    }
     if expected_owner.as_deref() == Some(chat_id) {
         if let Err(error) = super::custody::rebind_task_agents(gcx, task_id).await {
             tracing::warn!(%error, "committed planner custody reconciliation deferred");

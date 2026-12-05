@@ -93,7 +93,7 @@ use crate::http::routers::v1::tasks::{
 use crate::http::routers::v1::trajectory_ops::{
     handle_transform_preview, handle_transform_apply, handle_mode_transition_apply,
     handle_planner_from_transition, handle_llm_compress_preview, handle_llm_compress_apply,
-    handle_refresh_tools,
+    handle_refresh_tools, handle_continue_chat,
 };
 use crate::http::routers::v1::project_configs::{
     handle_v1_project_configs_rescan, handle_v1_project_configs_bootstrap,
@@ -785,6 +785,10 @@ fn chats_routes() -> Router<AppState> {
         .route(
             "/chats/:chat_id/trajectory/mode-transition/apply",
             post(handle_mode_transition_apply),
+        )
+        .route(
+            "/chats/:chat_id/trajectory/continue",
+            post(handle_continue_chat),
         )
 }
 
