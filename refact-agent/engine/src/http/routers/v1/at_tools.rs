@@ -63,6 +63,8 @@ pub struct ToolsExecutePost {
 pub struct ToolExecuteResponse {
     pub messages: Vec<ChatMessage>,
     pub tools_ran: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_notice: Option<ChatMessage>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -309,8 +311,82 @@ pub async fn handle_v1_tools_check_if_confirmation_needed(
     Ok(reply(!result_messages.is_empty(), &result_messages))
 }
 
+use crate::chat::types::ChatSession;
+use crate::yaml_configs::mode_scope::ModeScope;
+
+struct LegacyAuthority {
+    thread: ThreadParams,
+    allowed_tools: Vec<String>,
+    owner: Option<Arc<AMutex<ChatSession>>>,
+    scope: ModeScope,
+    allow_shipped: bool,
+}
+
+async fn legacy_authority(app: &AppState, post: &ToolsExecutePost) -> Result<LegacyAuthority, ScratchError> {
+    let id = &post.chat_id;
+    let sessions = &app.chat.sessions;
+    let conflict = || ScratchError::new(
+        StatusCode::CONFLICT,
+        "Chat ownership is changing; use the chat's normal tool execution path".into(),
+    );
+    let is_registered_child = app.agents.find_agent_id_by_child_chat_id(id).await.is_some();
+    if let Some((owner, published)) = sessions.committed_tool_recovery(id) {
+        if published.closed || !sessions.is_committed_owner(id, &owner) {
+            return Err(conflict());
+        }
+        let scope = published.scope.resolve(&app.gcx);
+        let mut thread = published.thread.clone();
+        thread.admission_scope = Some(scope.to_admission());
+        let allow_shipped = published.settings_only
+            && !is_registered_child
+            && app.runtime.tool_jobs.list(Some(id)).is_empty();
+        return Ok(LegacyAuthority {
+            thread, allowed_tools: published.allowed_tools.clone(), owner: Some(owner), scope, allow_shipped,
+        });
+    }
+    // A detached trajectory or registered child is not a synthetic chat. Do not reopen
+    // it implicitly or use stateless authority if its owner is not currently available.
+    if is_registered_child || sessions.owner_guard(id).is_some()
+        || crate::chat::find_trajectory_or_buddy_path(app.gcx.clone(), id).await.is_some()
+        || sessions.owner_guard(id).is_some()
+    {
+        return Err(conflict());
+    }
+    let scope = ModeScope::for_new_chat(&app.gcx);
+    Ok(LegacyAuthority {
+        thread: ThreadParams {
+            id: id.clone(),
+            model: post.model_name.clone(),
+            mode: "agent".to_string(),
+            context_tokens_cap: Some(post.n_ctx),
+            admission_scope: Some(scope.to_admission()),
+            ..Default::default()
+        },
+        allowed_tools: Vec::new(), owner: None, scope, allow_shipped: true,
+    })
+}
+
+fn cold_catalog_notice(tool_calls: &[ChatToolCall]) -> ChatMessage {
+    refact_chat_api::internal_roles::event(
+        refact_chat_api::internal_roles::EventSubkind::SystemNotice,
+        "chat.recovery",
+        serde_json::json!({
+            "code": "catalog_unavailable",
+            "reason": "cold_scope",
+            "affected_action": {
+                "kind": "execute_tools",
+                "tool_call_ids": tool_calls.iter().map(|call| &call.id).collect::<Vec<_>>(),
+            },
+            "delivery_state": "known_unsent",
+            "recovery_instructions": "This request uses shipped builtin tools. The project catalog is loading in the background.",
+            "safe_retry_conditions": "For project tools, wait for the project catalog to load. Check tool results and job status before retrying; do not replay completed or in-flight calls.",
+        }),
+        "Project tool catalog is loading; this request uses shipped builtin tools.",
+    )
+}
+
 pub async fn handle_v1_tools_execute(
-    State(app): State<AppState>,
+    State(mut app): State<AppState>,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
@@ -334,6 +410,7 @@ pub async fn handle_v1_tools_execute(
         let response = ToolExecuteResponse {
             messages: vec![],
             tools_ran: false,
+            recovery_notice: None,
         };
         let response_json = serde_json::to_string(&response).map_err(|e| {
             ScratchError::new(
@@ -348,14 +425,15 @@ pub async fn handle_v1_tools_execute(
             .unwrap());
     }
 
-    let thread = ThreadParams {
-        id: tools_execute_post.chat_id.clone(),
-        model: tools_execute_post.model_name.clone(),
-        context_tokens_cap: Some(tools_execute_post.n_ctx),
-        ..Default::default()
-    };
-
+    let LegacyAuthority { thread, allowed_tools, owner, scope, allow_shipped } =
+        legacy_authority(&app, &tools_execute_post).await?;
+    let catalog = app.stateless_recovery_catalog(&thread, &scope, owner.as_ref(), allow_shipped).await;
+    // This notice describes the unavailable *project* catalog, not whether the builtin
+    // calls ran. Keep native results/receipts separate and unchanged for legacy clients.
+    let recovery_notice = catalog.as_ref().map(|_| cold_catalog_notice(&tool_calls));
     let options = ExecuteToolsOptions {
+        allowed_tools,
+        catalog,
         subchat_tool_parameters: Some(tools_execute_post.subchat_tool_parameters.clone()),
         postprocess_settings: Some(tools_execute_post.postprocess_parameters.clone()),
         ..Default::default()
@@ -366,7 +444,7 @@ pub async fn handle_v1_tools_execute(
         &tool_calls,
         &tools_execute_post.messages,
         &thread,
-        "agent",
+        &thread.mode,
         Some(&thread.model),
         options,
     )
@@ -375,6 +453,7 @@ pub async fn handle_v1_tools_execute(
     let response = ToolExecuteResponse {
         messages,
         tools_ran,
+        recovery_notice,
     };
 
     let response_json = serde_json::to_string(&response).map_err(|e| {
@@ -389,4 +468,131 @@ pub async fn handle_v1_tools_execute(
         .header("Content-Type", "application/json")
         .body(Body::from(response_json))
         .unwrap())
+}
+
+#[cfg(test)]
+mod cold_catalog_tests {
+    use super::*;
+    use crate::yaml_configs::customization_registry::tests::hold_registry_loads;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn post(chat_id: &str, tool: &str) -> ToolsExecutePost {
+        serde_json::from_value(json!({
+            "chat_id": chat_id, "model_name": "model", "n_ctx": 32768, "maxgen": 128,
+            "subchat_tool_parameters": {}, "postprocess_parameters": PostprocessSettings::default(),
+            "messages": [
+                {"role": "user", "content": "List processes"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call-list", "type": "function", "function": {"name": tool, "arguments": "{}"}}
+                ]}
+            ]
+        })).unwrap()
+    }
+
+    async fn execute(app: AppState, post: &ToolsExecutePost) -> ToolExecuteResponse {
+        let response = tokio::time::timeout(Duration::from_secs(5), handle_v1_tools_execute(
+            State(app.clone()), serde_json::to_vec(post).unwrap().into(),
+        )).await.expect("legacy tool action waited for a held customization load").unwrap();
+        let mut response: ToolExecuteResponse = serde_json::from_slice(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        ).unwrap();
+        if let Some(job_id) = response.messages.iter().find_map(|message| {
+            message.extra.get("tool_job")?.get("job_id")?.as_str()
+        }) {
+            response.messages = tokio::time::timeout(Duration::from_secs(5),
+                app.runtime.tool_jobs.wait_terminal(&post.chat_id, job_id),
+            ).await.unwrap().unwrap().result.unwrap().messages;
+        }
+        response
+    }
+
+    #[tokio::test]
+    async fn stateless_cold_action_returns_builtin_result_then_uses_committed_project_policy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let modes = root.join(".refact/modes");
+        std::fs::create_dir_all(&modes).unwrap();
+        std::fs::write(modes.join("agent.yaml"), "schema_version: 1\nid: agent\ntools: [tree]\n").unwrap();
+        let gate = hold_registry_loads(&gcx, &root);
+        let scope = ModeScope::Project(root);
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let post = post("stateless-cold", "process_list");
+        let authority = legacy_authority(&app, &post).await.unwrap();
+        assert!(authority.owner.is_none());
+        assert_eq!(authority.scope, scope);
+        let snapshot = app.clone().stateless_recovery_catalog(&authority.thread, &scope, None, true).await.unwrap();
+        assert!(snapshot.index.tools.iter().all(|tool| matches!(tool.source.source_type, crate::tools::tools_description::ToolSourceType::Builtin)));
+        for name in ["process_start", "process_list", "schedule", "python", "tool_job"] {
+            assert!(snapshot.index.tools.iter().any(|tool| tool.name == name), "missing {name}");
+        }
+        assert!(!snapshot.index.tools.iter().any(|tool| tool.name == "subagent" || tool.name == "mcp_call"));
+        let cold = execute(app.clone(), &post).await;
+        let notice = &cold.recovery_notice.unwrap().extra["event"];
+        assert_eq!(notice["source"], "chat.recovery");
+        assert_eq!(notice["payload"]["reason"], "cold_scope");
+        assert_eq!(notice["payload"]["delivery_state"], "known_unsent");
+        assert_eq!(cold.messages[0].tool_call_id, "call-list");
+        assert_ne!(cold.messages[0].tool_failed, Some(true));
+        assert!(cold.messages[0].content.content_text_only().contains("Processes"));
+        assert!(gcx.committed_registries.publication(&scope).is_none());
+
+        gate.close();
+        gcx.committed_registries.settle().await;
+        assert!(gcx.committed_registries.publication(&scope).is_some());
+        let published = app.tool_registry.acquire_tool_catalog_in_scope(
+            "agent", Some("model"), None, refact_runtime_api::ToolCatalogIntent::UserFacing,
+            Some(&scope.to_catalog()),
+        ).await;
+        assert!(published.index.tools.iter().any(|tool| tool.name == "tree"));
+        assert!(!published.index.tools.iter().any(|tool| tool.name == "process_list"));
+        let warm = execute(app, &post).await;
+        assert!(warm.recovery_notice.is_none());
+        assert_eq!(warm.messages[0].tool_call_id, "call-list");
+        assert_eq!(warm.messages[0].tool_failed, Some(true));
+        assert!(snapshot.index.tools.iter().any(|tool| tool.name == "process_list"));
+    }
+
+    #[tokio::test]
+    async fn busy_owner_never_waits_or_uses_request_mode_and_established_owner_cannot_gain_agent_tools() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let gate = hold_registry_loads(&gcx, &root);
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let scope = ModeScope::Project(root);
+        let id = "settings-shell";
+        let mut initial = ChatSession::new(id.into());
+        initial.admission_scope = Some(scope.clone());
+        initial.thread.mode = "agent".into();
+        initial.thread.model = "committed/model".into();
+        let owner = Arc::new(AMutex::new(initial));
+        app.chat.sessions.write().await.insert(id.into(), owner.clone());
+        let mut held = owner.lock().await;
+        let post = post(id, "schedule");
+        let read = || tokio::time::timeout(Duration::from_secs(1), legacy_authority(&app, &post));
+        let fresh = read().await.unwrap().unwrap();
+        assert!(fresh.allow_shipped);
+        assert_eq!(fresh.thread.model, "committed/model");
+        assert_eq!(fresh.scope, scope);
+        assert!(Arc::ptr_eq(fresh.owner.as_ref().unwrap(), &owner));
+
+        held.thread.mode = "custom-mode".into();
+        held.active_command.allowed_tools = vec!["tool_job".into()];
+        held.messages.push(ChatMessage::new("tool".into(), "prior tool result".into()));
+        held.increment_version();
+        let established = read().await.unwrap().unwrap();
+        assert!(!established.allow_shipped);
+        assert_eq!(established.thread.mode, "custom-mode");
+        assert_eq!(established.allowed_tools, ["tool_job"]);
+        let minimal = app.clone().stateless_recovery_catalog(
+            &established.thread, &scope, established.owner.as_ref(), established.allow_shipped,
+        ).await.unwrap();
+        assert_eq!(minimal.index.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["tool_job"]);
+        drop(held);
+        gate.close();
+        gcx.committed_registries.settle().await;
+    }
 }

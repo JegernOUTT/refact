@@ -408,12 +408,26 @@ async fn recipient_agent_id_resolves_to_its_root() {
 
 #[tokio::test]
 async fn role_grant_requires_confirmation() {
-    let (app, _workspace, ccx) = fixture().await;
+    let (app, workspace, ccx) = fixture().await;
     crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(
         &app.gcx.config_dir,
     )
     .await
     .unwrap();
+    // The fixture registry carries no modes; a confirmation needs the chat's mode to resolve.
+    app.gcx
+        .project_registry_cache
+        .write()
+        .unwrap()
+        .cache
+        .get_mut(&dunce::canonicalize(workspace.path()).unwrap())
+        .unwrap()
+        .registry
+        .modes
+        .insert(
+            "agent".into(),
+            serde_yaml::from_str("schema_version: 1\nid: agent\n").unwrap(),
+        );
     let chat_id = ccx.lock().await.chat_id.clone();
     let thread = ThreadParams {
         id: chat_id,
@@ -462,6 +476,7 @@ async fn role_grant_requires_confirmation() {
         },
         policy: vec![],
         aliases: refact_tool_api::ToolAliasRegistry::new(),
+        mode_scope: None,
     });
     let (confirmations, denials) = crate::chat::tools::check_tools_confirmation(
         app,

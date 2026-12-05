@@ -291,7 +291,14 @@ pub(crate) struct ReviewReadinessContinuation {
     pub ready: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerRestoreAuthority {
+    Current,
+    RetiredHistorical,
+}
+
 pub struct ChatSession {
+    pub(crate) worker_restore_authority: WorkerRestoreAuthority,
     pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
     #[cfg(test)]
     pub(crate) test_queue_capacity: Option<usize>,
@@ -384,6 +391,14 @@ pub struct ChatSession {
     /// Trusted creation/restoration project; not request-editable thread metadata.
     pub(crate) work_project_root: Option<std::path::PathBuf>,
     pub(crate) restored_planner_path: Option<std::path::PathBuf>,
+    /// The first preamble skipped project memories while the index was busy.
+    pub(crate) memories_deferred: bool,
+    /// The mode scope this chat was admitted in when it is bound to no project root or worktree.
+    pub(crate) admission_scope: Option<crate::yaml_configs::mode_scope::ModeScope>,
+    /// See `refact_chat_api::EmptyPromptGovernance`.
+    pub(crate) empty_prompt_governance: Option<refact_chat_api::EmptyPromptGovernance>,
+    /// This chat's scope binding as the session store's readers see it without the chat's lock.
+    pub(crate) scope_binding: crate::yaml_configs::mode_scope::SharedScopeBinding,
     pub(crate) work_provenance: crate::coordination::provenance::WorkProvenance,
     pub work_capsule_state: crate::coordination::capsule::CapsuleState,
     pub(crate) work_catalog_signature: String,

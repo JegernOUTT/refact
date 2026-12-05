@@ -272,6 +272,9 @@ async fn r11_non_turn_workspace_readers_reject_warm_invalid_and_unavailable_sett
 #[serial_test::serial(runtime_settings)]
 async fn r11_python_turn_uses_warm_settings_with_one_notice() {
     let (dir, app, ccx) = fixture().await;
+    // Direct tool invocation bypasses Send's committed-mode preflight. Publish the
+    // real project's modes as startup does; warming coordination settings is separate.
+    crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
     warm_malformed_workspace(dir.path(), &app).await;
     let session = app.chat.sessions.read().await["python-test"].clone();
     // A nested engine read resolves settings again (including the workspace view).
@@ -569,7 +572,7 @@ async fn fixture_in(
             .cmdline
             .secrets_yaml = path.to_string_lossy().into_owned();
     }
-    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root];
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
     let mut app = AppState::from_gcx(gcx).await;
     app.python_tool = Arc::new(crate::python_tool::PythonToolRuntime {
         registry: crate::python_tool::registry::KernelRegistry::new(
@@ -577,14 +580,14 @@ async fn fixture_in(
         ),
         ..Default::default()
     });
-    let session = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(
-        "python-test".into(),
-    )));
+    let mut session = crate::chat::types::ChatSession::new("python-test".into());
+    // The chat belongs to the open project, as a chat created in it does.
+    session.work_project_root = Some(root);
     app.chat
         .sessions
         .write()
         .await
-        .insert("python-test".into(), session);
+        .insert("python-test".into(), Arc::new(AMutex::new(session)));
     let ccx = Arc::new(AMutex::new(
         AtCommandsContext::new_from_app(
             app.clone(),
@@ -5369,4 +5372,48 @@ async fn scoped_read_target_ownership_agrees_across_consumers() {
         }
     }
     assert!(differences.is_empty(), "(file, consumer, allowed, expected): {differences:#?}");
+}
+
+#[tokio::test]
+async fn a_mode_removed_after_authorization_never_yields_a_write_capable_policy() {
+    let (dir, app, ccx) = fixture().await;
+    let modes = dir.path().join("project/.refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    let mode_file = modes.join("fixture_writes.yaml");
+    std::fs::write(
+        &mode_file,
+        "schema_version: 1\nid: fixture_writes\ntools: [python, create_textdoc, update_textdoc, rm, mv]\ntool_confirm:\n  rules:\n    - match: '*'\n      action: auto\n",
+    )
+    .unwrap();
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let thread = {
+        let mut live = session.lock().await;
+        live.thread.mode = "fixture_writes".into();
+        live.thread.model = "model".into();
+        live.thread.auto_approve_editing_tools = true;
+        live.thread.clone()
+    };
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog("fixture_writes", Some("model"), None)
+        .await;
+    let authorized = super::script_writes(&app, &ccx, &catalog, &[], &thread).await;
+    assert!(
+        authorized.update,
+        "the fixture must authorize writes while its mode exists"
+    );
+
+    std::fs::remove_file(&mode_file).unwrap();
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    // The committed view reloads in the background; let that reload publish the removal.
+    let _ = super::script_writes(&app, &ccx, &catalog, &[], &thread).await;
+    app.gcx.committed_registries.settle().await;
+    let policy = super::script_writes(&app, &ccx, &catalog, &[], &thread).await;
+    assert!(
+        !(policy.create || policy.update || policy.delete || policy.rename),
+        "a removed mode's empty rules authorized script writes"
+    );
 }

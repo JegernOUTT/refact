@@ -40,6 +40,7 @@ use super::openai_codex_ws::{
 use super::handlers::instant_settings::{
     capture_provider_scope, verify_provider_request, verify_provider_retry, with_provider_scope,
 };
+use super::generation::ProviderGovernance;
 use super::types::{ChatSession, DeltaOp};
 use super::retry_policy::{classify_llm_error_for_retry, should_retry_llm_error, RetryDecision};
 use super::openai_merge::ToolCallAccumulator;
@@ -154,6 +155,7 @@ pub struct LlmStreamError {
     pub message: String,
     pub partial_output_emitted: bool,
     scoped_refusal: bool,
+    pre_handoff_code: Option<super::notifications::RecoveryCode>,
     pub(super) context_overflow_source: Option<super::generation::ContextOverflowSource>,
 }
 
@@ -163,12 +165,48 @@ impl LlmStreamError {
             message: message.into(),
             partial_output_emitted,
             scoped_refusal: false,
+            pre_handoff_code: None,
             context_overflow_source: None,
         }
     }
 
     pub(crate) fn scoped_refusal(message: String) -> Self {
         Self { scoped_refusal: true, ..Self::new(message, false) }
+    }
+
+    pub(super) fn before_handoff(code: super::notifications::RecoveryCode, message: &'static str) -> Self {
+        Self { pre_handoff_code: Some(code), ..Self::new(message, false) }
+    }
+
+    pub(super) fn chat_recovery(&self) -> Option<(super::notifications::RecoveryCode, super::notifications::DeliveryState, &'static str)> {
+        use super::notifications::{DeliveryState, RecoveryCode};
+        let (code, message) = if let Some(code) = self.pre_handoff_code {
+            (code, match code {
+                RecoveryCode::ProviderUnavailable => "Reply did not start because its selected provider or model is unavailable.",
+                _ => "Reply did not start because its configuration or authority changed.",
+            })
+        } else {
+            match self.message.as_str() {
+                DELIVERY_UNKNOWN => return Some((RecoveryCode::DeliveryUnknown,
+                    if self.partial_output_emitted { DeliveryState::Delivered } else { DeliveryState::PossiblyDelivered },
+                    DELIVERY_UNKNOWN)),
+                PROVIDER_CHANGED | BEARER_SUPERSEDED | super::generation::PREAMBLE_SCOPE_CHANGED
+                    | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED => (
+                        RecoveryCode::AuthorityChanged, "The reply could not start under the current configuration or authority.",
+                    ),
+                MODEL_GONE | "Provider registry closed" => (
+                    RecoveryCode::ProviderUnavailable, "The selected provider or model is unavailable.",
+                ),
+                super::generation::SENT_HEAD_CHANGED => (
+                    RecoveryCode::ContextRebuildRequired, "The governing instructions differ from those already sent.",
+                ),
+                super::generation::UNGOVERNED_DISPATCH => (
+                    RecoveryCode::PreambleUnavailable, "The reply did not include its governing instructions.",
+                ),
+                _ => return None,
+            }
+        };
+        Some((code, if self.partial_output_emitted { DeliveryState::Delivered } else { DeliveryState::KnownUnsent }, message))
     }
 
     pub(crate) fn retry_after_ms(&self) -> u64 {
@@ -185,10 +223,12 @@ impl LlmStreamError {
 
     pub(crate) fn permits_automatic_retry(&self) -> bool {
         !self.partial_output_emitted
+            && self.chat_recovery().is_none()
             && !self.scoped_refusal
             && !matches!(
                 self.message.as_str(),
                 DELIVERY_UNKNOWN | GOAL_RUN_SEND_REFUSED | GOAL_RUN_PRIVACY_REFUSED
+                    | super::generation::SENT_HEAD_CHANGED
             )
             && !filename_filter::is_refusal(&self.message)
             && !self.retry_decision().is_user_cancelled()
@@ -379,7 +419,7 @@ pub(crate) const DELIVERY_UNKNOWN: &str = "Provider delivery is unknown; generat
 
 fn durable_prompt_handoff() -> bool {
     REQUEST_FENCE
-        .try_with(|fence| fence.as_ref().is_some_and(|fence| fence.goal_run.is_some()))
+        .try_with(|fence| fence.as_ref().is_some_and(|fence| fence.goal_run.is_some() || fence.governance.is_some()))
         .unwrap_or(false)
 }
 
@@ -2134,6 +2174,9 @@ async fn ensure_openai_codex_websocket_connected(
     }
 
     verify_provider_request().await?;
+    if let Some(fence) = REQUEST_FENCE.try_with(Clone::clone).ok().flatten() {
+        fence.verify_unsent_governance().await?;
+    }
     verify_request_fence()?;
     if abort_requested(abort_flag.as_ref()) {
         return Err(ABORT_ERROR_MESSAGE.to_string());
@@ -2921,6 +2964,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 provider_instance: provider_instance.to_owned(),
                 provider_revision,
                 published_provider: Some(pin),
+                reconstruction_selected: reconstruction_dispatch().map(|dispatch| dispatch.selected),
                 oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(
                     &params.model_rec,
                 ),
@@ -2934,6 +2978,7 @@ async fn run_codex_websocket_job<C: StreamCollector>(
                 approval_request_digest: None,
                 codex_developer_instructions: None,
                 goal_run: None,
+                governance: None,
             }
         }
     };
@@ -3435,7 +3480,7 @@ pub enum LlmStreamOutcome {
     PausedForCacheGuard,
 }
 
-const PROVIDER_CHANGED: &str =
+pub(crate) const PROVIDER_CHANGED: &str =
     "Provider configuration changed before dispatch. Wait for capabilities to refresh, then retry the reply.";
 const MODEL_GONE: &str =
     "The selected model is no longer available from its provider. Choose another model to retry.";
@@ -3460,7 +3505,7 @@ enum PinnedAuthority {
 /// provider, including other models' selection, leave it unchanged; disabling or
 /// reconfiguring this model, removing its provider, or any transport, credential or
 /// account change changes it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct PublishedProvider {
     /// The chat model id.
     model_id: String,
@@ -3769,6 +3814,65 @@ pub(super) async fn with_published_provider<F: std::future::Future>(
     PUBLISHED_PROVIDER.scope(provider, future).await
 }
 
+// Overflow recovery may run more than one analysis candidate. It may not adopt a newer
+// publication, change the selected turn's authority, or recapture mutable prompt governance.
+#[derive(Clone)]
+pub(crate) struct ReconstructionDispatch {
+    pub(super) selected: PublishedProvider,
+    pub(super) publication: Arc<crate::global_context::PublishedChatCaps>,
+    pub(crate) governance: Option<GovernedRequest>,
+}
+
+impl std::fmt::Debug for ReconstructionDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReconstructionDispatch").field("selected", &self.selected).finish_non_exhaustive()
+    }
+}
+
+impl ReconstructionDispatch {
+    pub(crate) fn verify(&self, authority: &ProviderDispatchAuthority) -> Result<(), String> {
+        self.selected.verify_published(authority)
+    }
+
+    pub(crate) async fn with_candidate<F: std::future::Future>(
+        &self,
+        gcx: &crate::global_context::GlobalContext,
+        model: &BaseModelRecord,
+        future: F,
+    ) -> Result<F::Output, String> {
+        self.verify(&gcx.provider_dispatch_authority)?;
+        let pin = if self.selected.is_model(&model.id) {
+            self.selected.clone()
+        } else {
+            let record = self.publication.caps.chat_models.get(&model.id)
+                .ok_or_else(|| PROVIDER_CHANGED.to_owned())?;
+            PublishedProvider::published(&model.id, &self.publication)
+                .with_account(crate::providers::oauth_refresh::model_oauth_auth_epoch(&record.base))
+        };
+        if pin.model != crate::caps::provider_model_id(model) {
+            return Err(PROVIDER_CHANGED.into());
+        }
+        pin.verify_published(&gcx.provider_dispatch_authority)?;
+        Ok(with_published_provider(Some(pin), future).await)
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static RECONSTRUCTION_DISPATCH: Option<ReconstructionDispatch>;
+}
+
+pub(crate) fn reconstruction_dispatch() -> Option<ReconstructionDispatch> {
+    RECONSTRUCTION_DISPATCH.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn terminal_reconstruction_refusal(message: &str) -> bool {
+    reconstruction_dispatch().is_some() && matches!(message,
+        PROVIDER_CHANGED | MODEL_GONE | super::generation::SENT_HEAD_CHANGED
+            | super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED
+            | "Provider registry closed"
+    )
+}
+
 /// The selected model's pin decides provider authority; `provider_revision` is the
 /// structural revision recorded with sent-history confirmations. Same-identity OAuth
 /// rotations and other models' selection changes do not refuse a prepared request.
@@ -3779,6 +3883,7 @@ struct RequestFence {
     provider_instance: String,
     provider_revision: Option<u64>,
     published_provider: Option<PublishedProvider>,
+    reconstruction_selected: Option<PublishedProvider>,
     oauth_epoch: Option<u64>,
     oauth: Option<OAuthBinding>,
     filename: Option<Arc<FilenameDispatch>>,
@@ -3790,6 +3895,14 @@ struct RequestFence {
     approval_request_digest: Option<[u8; 32]>,
     codex_developer_instructions: Option<bool>,
     goal_run: Option<Arc<super::generation::GoalStreamExecution>>,
+    governance: Option<GovernedRequest>,
+}
+
+/// A prompt owner can differ from the private checkpoint owner of an in-memory runner.
+#[derive(Clone)]
+pub(crate) struct GovernedRequest {
+    pub(crate) pin: ProviderGovernance,
+    pub(crate) owner: Weak<tokio::sync::Mutex<ChatSession>>,
 }
 
 /// Explicit owner for a continuing runner request. Standalone requests never acquire one.
@@ -3878,6 +3991,9 @@ impl RequestFence {
         if self.authority.is_closed() {
             return Err("Provider registry closed".into());
         }
+        if let Some(selected) = &self.reconstruction_selected {
+            selected.verify_snapshot(snapshot)?;
+        }
         let current = snapshot.instance(&self.provider_instance);
         match &self.published_provider {
             Some(provider) => provider.verify_snapshot(snapshot)?,
@@ -3887,6 +4003,9 @@ impl RequestFence {
     }
 
     fn verify_locked(&self, providers: &ProviderRegistry) -> Result<(), String> {
+        if let Some(selected) = &self.reconstruction_selected {
+            selected.verify(providers)?;
+        }
         match &self.published_provider {
             Some(provider) => provider.verify(providers)?,
             None => {
@@ -4005,6 +4124,12 @@ fn verify_request_fence() -> Result<(), String> {
 }
 
 impl RequestFence {
+    // Handshakes and file uploads do not commit prompt admission or sent history.
+    async fn verify_unsent_governance(&self) -> Result<(), String> {
+        let Some(pin) = &self.governance else { return Ok(()); };
+        pin.pin.verify_unsent(&self.app.gcx, &pin.owner).await
+    }
+
     fn verify_filename(&self) -> Result<(), String> {
         let Some(filename) = &self.filename else {
             return if self.goal_run.is_some() {
@@ -4203,6 +4328,17 @@ async fn admit_model_send_bound(
     let scope = capture_provider_scope();
     let handoff = COUNT_HANDOFF.try_with(Clone::clone).ok().flatten();
     let fence = REQUEST_FENCE.try_with(Clone::clone).ok().flatten();
+    let governance = fence.as_ref().and_then(|fence| fence.governance.as_ref());
+    // Resolve once per physical attempt even if the binding bytes are unchanged: its registered
+    // worktree/project mapping may have changed since the decision.
+    let mut verified_binding = None;
+    #[cfg(test)]
+    if let Some(hook) = governance.and_then(|pin| {
+        use super::generation::preamble_hooks::{self, Point};
+        preamble_hooks::at(&pin.pin.chat_id, Point::BeforeProviderAdmission)
+    }) {
+        hook().await;
+    }
     loop {
         let mut session = if let Some(scope) = &scope {
             Some(scope.lock_for_boundary(retry, true).await.map_err(String::from)?)
@@ -4232,6 +4368,27 @@ async fn admit_model_send_bound(
                 };
             }
         }
+        let separate_governance = governance.is_some_and(|request| {
+            !fence.as_ref().and_then(|fence| fence.history_session.as_ref())
+                .is_some_and(|history| unscoped_history.is_some() && Weak::ptr_eq(history, &request.owner))
+                && !scope.as_ref().is_some_and(|scope| {
+                    Weak::ptr_eq(&Arc::downgrade(&scope.session), &request.owner)
+                })
+        });
+        let governance_session = if let Some(request) = governance.filter(|_| separate_governance) {
+            let owner = request.owner.upgrade().ok_or(ABORT_ERROR_MESSAGE)?;
+            match owner.clone().try_lock_owned() {
+                Ok(live) => Some(live),
+                Err(_) => {
+                    drop(unscoped_history);
+                    drop(session);
+                    drop(owner.lock_owned().await);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let mut runner_owner = None;
         let mut _goal_owner = None;
         if let Some((fence, goal_run)) = fence
@@ -4289,6 +4446,34 @@ async fn admit_model_send_bound(
                     .filter(|registered| registered.is_owner(&scope.session))
                     .ok_or(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED)?)
             }
+        } else {
+            None
+        };
+        // No async work follows this governance check on the successful admission path.
+        // Keep the actual prompt owner's lock through the existing admission commits.
+        let _governed_owner = if let (Some(fence), Some(request)) = (&fence, governance) {
+            let live = if let Some(live) = governance_session.as_deref() {
+                Some(live)
+            } else if fence.history_session.as_ref().is_some_and(|owner| Weak::ptr_eq(owner, &request.owner)) {
+                unscoped_history.as_deref().or(session.as_deref())
+            } else {
+                session.as_deref()
+            }.ok_or(ABORT_ERROR_MESSAGE)?;
+            let binding = request.pin.verify_locked(live)?;
+            if verified_binding.as_ref() != Some(&binding) {
+                drop(_scoped_owner);
+                drop(_goal_owner);
+                drop(runner_owner);
+                drop(governance_session);
+                drop(unscoped_history);
+                drop(session);
+                request.pin.verify_rebound_scope(&fence.app.gcx, &binding)?;
+                verified_binding = Some(binding);
+                continue;
+            }
+            Some(fence.app.chat.sessions.owner_guard(&live.chat_id)
+                .filter(|registered| registered.is_weak_owner(&request.owner))
+                .ok_or(ABORT_ERROR_MESSAGE)?)
         } else {
             None
         };
@@ -4351,8 +4536,16 @@ async fn admit_model_send_bound(
                 }
             }
             if live.thread.sent_provider_history.as_ref() != Some(&checkpoint) {
+                let first_checkpoint = live.thread.sent_provider_history.is_none();
                 live.thread.sent_provider_history = Some(checkpoint);
                 live.mark_persisted_runtime_changed();
+                if first_checkpoint && fence.goal_run.is_none() && !fence.isolated_secondary {
+                    if let Some(request) = governance.filter(|request| {
+                        fence.history_session.as_ref().is_some_and(|owner| Weak::ptr_eq(owner, &request.owner))
+                    }) {
+                        request.pin.pin_committed_sent_head(live);
+                    }
+                }
             }
             drop(registered_owner);
         }
@@ -4475,6 +4668,7 @@ async fn prepare_llm_stream_request(
         prepare_started_at,
         None,
         None,
+        None,
     )
     .await
 }
@@ -4491,6 +4685,7 @@ async fn prepare_owned_llm_stream_request(
     prepare_started_at: Option<Instant>,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
     runner_history: Option<RunnerHistory>,
+    governance: Option<GovernedRequest>,
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     let partial_output_emitted = false;
     if params.goal_run.as_ref().is_some_and(|goal_run| {
@@ -4662,6 +4857,7 @@ async fn prepare_owned_llm_stream_request(
         app: app.clone(),
         authority,
         published_provider: Some(pin),
+        reconstruction_selected: reconstruction_dispatch().map(|dispatch| dispatch.selected),
         provider_instance,
         provider_revision,
         oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
@@ -4675,6 +4871,7 @@ async fn prepare_owned_llm_stream_request(
         approval_request_digest: None,
         codex_developer_instructions,
         goal_run: params.goal_run.clone(),
+        governance,
     };
     let route = super::cache_diagnostics::sent_history_route(
         &model_id,
@@ -4695,12 +4892,13 @@ async fn prepare_owned_llm_stream_request(
         && params.model_rec.credential.is_none();
     let mutated = if let Some(id) = chat_id.as_deref() {
         let authorize = || async {
+            verify_provider_request().await?;
+            fence.verify_unsent_governance().await.map_err(LlmStreamError::scoped_refusal)?;
             fence.verify()?;
-            verify_provider_request().await.map_err(String::from)?;
             fence.verify_filename()?;
 
             if abort_requested(params.abort_flag.as_ref()) {
-                return Err(ABORT_ERROR_MESSAGE.to_owned());
+                return Err(ABORT_ERROR_MESSAGE.to_owned().into());
             }
             if let Some(budget) = &params.recovery_budget {
                 budget.check()?;
@@ -5506,14 +5704,15 @@ pub async fn run_llm_stream<C: StreamCollector>(
     params: StreamRunParams,
     collector: &mut C,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_checked(app, params, collector, None, None, true, None, None).await
+    run_llm_stream_checked(app, params, collector, None, None, true, None, None, None).await
 }
 
-pub(crate) async fn run_runner_llm_stream<C: StreamCollector>(
+pub(crate) async fn run_subchat_llm_stream<C: StreamCollector>(
     app: AppState,
     params: StreamRunParams,
     collector: &mut C,
-    history: RunnerHistory,
+    history: Option<RunnerHistory>,
+    governance: Option<GovernedRequest>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     run_llm_stream_checked(
         app,
@@ -5523,11 +5722,13 @@ pub(crate) async fn run_runner_llm_stream<C: StreamCollector>(
         None,
         true,
         None,
-        Some(history),
+        history,
+        governance,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     app: AppState,
     params: StreamRunParams,
@@ -5535,6 +5736,18 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     prepare_started_at: Option<Instant>,
     progress: Option<StreamProgress>,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+) -> Result<LlmStreamOutcome, LlmStreamError> {
+    run_governed_chat_stream(app, params, collector, prepare_started_at, progress, history_session, None).await
+}
+
+pub(super) async fn run_governed_chat_stream<C: StreamCollector>(
+    app: AppState,
+    params: StreamRunParams,
+    collector: &mut C,
+    prepare_started_at: Option<Instant>,
+    progress: Option<StreamProgress>,
+    history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
+    governance: Option<GovernedRequest>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     run_llm_stream_checked(
         app,
@@ -5545,6 +5758,7 @@ pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
         false,
         history_session,
         None,
+        governance,
     )
     .await
 }
@@ -5558,6 +5772,7 @@ async fn run_llm_stream_checked<C: StreamCollector>(
     audit_secondary_request: bool,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
     runner_history: Option<RunnerHistory>,
+    governance: Option<GovernedRequest>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let budget = params.recovery_budget.clone();
     let shutdown = app.gcx.shutdown.clone();
@@ -5574,9 +5789,9 @@ async fn run_llm_stream_checked<C: StreamCollector>(
             _ = shutdown.cancelled() => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             _ = wait_for_abort_signal(cancellation) => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             error = wait_for_recovery_stop(budget) => Err(LlmStreamError::new(error, false)),
-            result = run_llm_stream_with_prepare_started_inner(
-                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, history_session, runner_history,
-            ) => result,
+            result = Box::pin(run_llm_stream_with_prepare_started_inner(
+                app, params, &mut tracking, prepare_started_at, progress, audit_secondary_request, history_session, runner_history, governance,
+            )) => result,
         }
     };
     result.map_err(|mut error| {
@@ -5594,6 +5809,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     audit_secondary_request: bool,
     history_session: Option<Weak<tokio::sync::Mutex<ChatSession>>>,
     runner_history: Option<RunnerHistory>,
+    governance: Option<GovernedRequest>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let mut partial_output_emitted = false;
     if params.llm_request.params.n.unwrap_or(1) != 1 {
@@ -5614,10 +5830,16 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     );
     advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
     let authority = &app.gcx.provider_dispatch_authority;
-    let mut pin = published_provider().filter(|provider| provider.is_model(&params.model_rec.id));
+    let mut pin = published_provider();
     if let Some(provider) = &pin {
-        // The turn was prepared under this pin: a changed authority refuses, never rebinds.
-        provider.verify_published(authority)?;
+        // The enclosing request authorizes only the selected provider model.
+        // Even an alias resolving to a different provider model must not rebind it.
+        if !provider.is_model(&params.model_rec.id)
+            || provider.model != crate::caps::provider_model_id(&params.model_rec)
+        {
+            return Err(LlmStreamError::scoped_refusal(provider.refusal.into()));
+        }
+        provider.verify_published(authority).map_err(LlmStreamError::scoped_refusal)?;
     } else {
         let published = app.gcx.published_chat_caps.load_full();
         if let Some(mut provider) =
@@ -5654,7 +5876,8 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         receipt.ensure_current(&app.gcx).await?;
         params.model_rec = receipt.model;
     }
-    let prepare = prepare_owned_llm_stream_request(
+    // Keep the large preparation future out of the nested task-local values.
+    let prepare = Box::pin(prepare_owned_llm_stream_request(
         &app,
         &params,
         request,
@@ -5662,7 +5885,8 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         prepare_started_at,
         history_session,
         runner_history,
-    );
+        governance,
+    ));
     let Some(mut prepared) = PUBLISHED_PROVIDER
         .scope(pin, OAUTH_DISPATCH.scope(pinned, prepare))
         .await?
@@ -6143,6 +6367,7 @@ mod tests {
                 None,
                 Some(Arc::downgrade(&owner)),
                 None,
+                None,
             )
         };
         let mut replaced = prepare().await.unwrap().unwrap();
@@ -6202,6 +6427,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         {
@@ -6233,6 +6459,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -6243,6 +6470,7 @@ mod tests {
                 &params,
                 params.llm_request.clone(),
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -6454,7 +6682,7 @@ mod tests {
             let mut request = LlmRequest::new(model.id.clone(), messages);
             request.append_only_history = true;
             let audit = Arc::downgrade(&live);
-            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit), None)
+            prepare_owned_llm_stream_request(&app, &params, request, false, None, Some(audit), None, None)
         };
         let initial = vec![prompt.clone(), first_user];
         for legacy in [false, true] {
@@ -6740,6 +6968,7 @@ mod tests {
                 false,
                 None,
                 Some(audit.clone()),
+                None,
                 None,
             )
         };
@@ -7406,6 +7635,7 @@ mod tests {
             provider_instance: instance.to_owned(),
             provider_revision,
             published_provider: pin,
+            reconstruction_selected: None,
             oauth_epoch: None,
             oauth: None,
             filename: None,
@@ -7417,6 +7647,7 @@ mod tests {
             approval_request_digest: None,
             codex_developer_instructions: None,
             goal_run: None,
+            governance: None,
         }
     }
 

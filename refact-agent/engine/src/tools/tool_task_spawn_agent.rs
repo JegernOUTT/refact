@@ -915,6 +915,7 @@ async fn run_queued_board_agent(
     files_to_open: Vec<String>,
     suggested_steps: usize,
     model: String,
+    initial_settings: FirstLaunchWorkerSettings,
     starting_new_run: bool,
 ) -> Result<(), String> {
     crate::tasks::admission::wait_for_permit(&agent_chat_id)
@@ -1107,6 +1108,7 @@ async fn run_queued_board_agent(
         &planner_chat_id,
         prepared_worktree.meta.clone(),
     );
+    initial_settings.apply(&mut thread);
     thread.auto_approve_dangerous_commands =
         crate::agents::approval::dangerous_confirmation_enabled(&app, &planner_chat_id).await;
     let user_prompt = assignment.render_prompt();
@@ -1293,6 +1295,41 @@ pub(crate) async fn rollback_retain(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FirstLaunchWorkerSettings {
+    code_mode_enabled: Option<bool>,
+}
+
+impl FirstLaunchWorkerSettings {
+    pub(crate) async fn capture(
+        app: &crate::app_state::AppState,
+        planner_chat_id: &str,
+        task_id: &str,
+    ) -> Self {
+        let Some(owner) = app.chat.sessions.committed_session(planner_chat_id) else {
+            return Self::default();
+        };
+        let planner = owner.lock().await;
+        if planner.closed
+            || !app.chat.sessions.is_committed_owner(planner_chat_id, &owner)
+            || !planner.thread.task_meta.as_ref().is_some_and(|meta| {
+                meta.role == "planner" && meta.task_id == task_id
+            })
+        {
+            return Self::default();
+        }
+        Self { code_mode_enabled: planner.thread.code_mode_enabled }
+    }
+
+    pub(crate) fn apply(self, thread: &mut ThreadParams) {
+        // An explicit planner preference applies from the first published
+        // worker snapshot. Unset leaves the worker-specific default intact.
+        if let Some(enabled) = self.code_mode_enabled {
+            thread.code_mode_enabled = Some(enabled);
+        }
+    }
+}
+
 pub(crate) fn build_agent_thread_params(
     agent_chat_id: &str,
     card_title: &str,
@@ -1306,6 +1343,7 @@ pub(crate) fn build_agent_thread_params(
     ThreadParams {
         recovery_policy: None,
         generation_baseline: None,
+        admission_scope: None,
         id: agent_chat_id.to_string(),
         title: format!("Agent: {}", card_title),
         model: model.to_string(),
@@ -1519,6 +1557,7 @@ struct PreparedSpawn {
     base_branch: Option<String>,
     base_commit: Option<String>,
     model: String,
+    initial_settings: FirstLaunchWorkerSettings,
     agent_id: String,
     agent_chat_id: String,
     source: AcceptedAgentSource,
@@ -1714,6 +1753,8 @@ async fn prepare_spawn(
         let ccx = request.ccx.lock().await;
         (ccx.app.clone(), ccx.subchat_depth)
     };
+    let initial_settings =
+        FirstLaunchWorkerSettings::capture(&app, &request.planner_chat_id, &request.task_id).await;
     let original_card = card.clone();
     let root = if request.root_chat_id.is_empty() {
         request.planner_chat_id.as_str()
@@ -1730,6 +1771,7 @@ async fn prepare_spawn(
         base_branch,
         base_commit,
         model,
+        initial_settings,
         agent_id,
         agent_chat_id,
         source,
@@ -1755,6 +1797,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
     let files_to_open = request.files_to_open;
     let suggested_steps = request.suggested_steps;
     let model = prepared.model;
+    let initial_settings = prepared.initial_settings;
     let original = prepared.original_card;
     let app = prepared.app;
     let claim_card = card_id.clone();
@@ -1846,6 +1889,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
                         files_to_open,
                         suggested_steps,
                         model,
+                        initial_settings,
                         starting_new_run,
                     )
                     .await

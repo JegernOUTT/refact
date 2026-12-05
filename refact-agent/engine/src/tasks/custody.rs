@@ -510,6 +510,105 @@ pub(crate) async fn repair_owner_on_planner_use(
     Ok(())
 }
 
+/// The board-selected worker chat is the durable attempt identity. Hold the
+/// same lock used to select its successor through session/writer publication.
+/// Terminal history without a successor remains available for inspection.
+pub(crate) async fn lock_restored_worker_binding(
+    gcx: Arc<GlobalContext>,
+    meta: &crate::chat::types::TaskMeta,
+    chat_id: &str,
+    source_path: Option<&Path>,
+    allow_unsaved: bool,
+) -> Result<(super::board_lock::BoardLockGuard, crate::chat::types::WorkerRestoreAuthority), WorkerBindingError> {
+    use WorkerBindingError::Unavailable;
+    let card_id = meta.card_id.as_deref().filter(|id| !id.is_empty()).ok_or(WorkerBindingError::InvalidIdentity)?;
+    let agent_id = meta.agent_id.as_deref().ok_or_else(|| Unavailable("worker ID is missing".into()))?;
+    for id in [&meta.task_id[..], agent_id, chat_id] {
+        super::storage::validate_task_id(id).map_err(Unavailable)?;
+    }
+    let (dir, guard) = if let Some(path) = source_path {
+        // Different visible projects can have the same task ID. The validated
+        // trajectory's exact storage path picks the board, not workspace order.
+        let tasks_dir = path.ancestors().nth(5).ok_or_else(|| Unavailable("invalid worker trajectory path".into()))?;
+        let visible = super::storage::get_all_tasks_dirs(gcx.clone()).await;
+        if !visible.iter().any(|root| dunce::canonicalize(root).ok().as_deref() == Some(tasks_dir)) {
+            return Err(Unavailable("worker trajectory does not belong to a visible task".into()));
+        }
+        let dir = tasks_dir.join(&meta.task_id);
+        let expected = super::storage::get_task_trajectory_dir(&dir, "agents", Some(agent_id))
+            .join(format!("{chat_id}.json"));
+        if path != expected {
+            return Err(Unavailable("worker trajectory does not belong to its task and agent".into()));
+        }
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink()
+                && dunce::canonicalize(path).map_err(|error| Unavailable(error.to_string()))? == expected => {}
+            Err(error) if allow_unsaved && error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().expect("expected worker path has a parent");
+                if dunce::canonicalize(parent).map_err(|error| Unavailable(error.to_string()))? != parent {
+                    return Err(Unavailable("unsaved worker trajectory has an unsafe parent".into()));
+                }
+            }
+            _ => return Err(Unavailable("worker trajectory backing is unavailable or unsafe".into())),
+        }
+        let guard = super::board_lock::acquire_board(&dir).await.map_err(Unavailable)?;
+        if guard.dir() != dir {
+            return Err(Unavailable("worker task directory changed".into()));
+        }
+        (dir, guard)
+    } else {
+        super::storage::locked_task_dir(gcx.clone(), &meta.task_id).await.map_err(Unavailable)?
+    };
+    let board = super::storage::PinnedTaskRead::capture(dir)
+        .await.map_err(Unavailable)?
+        .load_board(&gcx).await.map_err(Unavailable)?;
+    // Only the board's independently recorded attempt identity authenticates
+    // displaced history. It grants no execution authority, whatever the card's
+    // current owner, claim, or column (or even if the card was later removed).
+    let retired = board.retired_workers.get(chat_id);
+    if retired.is_some_and(|identity| identity.card_id != card_id || identity.agent_id != agent_id) {
+        return Err(WorkerBindingError::InvalidIdentity);
+    }
+    let Some(card) = board.get_card(card_id) else {
+        return if retired.is_some() {
+            Ok((guard, crate::chat::types::WorkerRestoreAuthority::RetiredHistorical))
+        } else {
+            Err(WorkerBindingError::InvalidIdentity)
+        };
+    };
+    let primary = card.agent_chat_id.as_deref() == Some(chat_id)
+        && card.assignee.as_deref() == Some(agent_id);
+    let alternate = card.team_members.iter().any(|member| {
+        member.agent_chat_id.as_deref() == Some(chat_id) && member.agent_id.as_deref() == Some(agent_id)
+    })
+        || card.ab_variants.as_ref().is_some_and(|variants| {
+            [&variants.a, &variants.b].iter().any(|variant| variant.chat_id == chat_id && variant.agent_id == agent_id)
+                && variants.winner.as_deref().and_then(|key| variants.variant(key)).is_none_or(|winner| winner.chat_id != chat_id)
+        });
+    let foreign_claim = board.card_claim(card_id).is_some_and(|claim| claim.claimant_chat_id != chat_id);
+    if !primary && !alternate {
+        return if retired.is_some() {
+            Ok((guard, crate::chat::types::WorkerRestoreAuthority::RetiredHistorical))
+        } else {
+            Err(WorkerBindingError::InvalidIdentity)
+        };
+    }
+    // A restart rollback can restore the exact prior primary binding. The
+    // current board, not its historical index, decides current authority.
+    if !alternate && foreign_claim {
+        // The source still authenticates, but an in-progress claim fences
+        // execution. Don't retire the writer on an uncommitted transfer.
+        return Err(WorkerBindingError::Replaced);
+    }
+    Ok((guard, crate::chat::types::WorkerRestoreAuthority::Current))
+}
+
+pub(crate) enum WorkerBindingError {
+    Replaced,
+    InvalidIdentity,
+    Unavailable(String),
+}
+
 pub(crate) async fn rebind_task_agents(
     gcx: Arc<GlobalContext>,
     task_id: &str,
@@ -692,9 +791,10 @@ mod tests {
                 vec![],
             )
             .await;
+        let agent_id = session.lock().await.thread.task_meta.as_ref().unwrap().agent_id.clone().unwrap();
         let (record, _, _) = app
             .agents
-            .create(crate::agents::types::CreateAgentRequest {
+            .create_with_id(crate::agents::types::CreateAgentRequest {
                 parent_chat_id: "planner-test".into(),
                 parent_root_chat_id: Some("planner-test".into()),
                 parent_tool_call_id: None,
@@ -709,7 +809,7 @@ mod tests {
                 plan_present: false,
                 worktree_id: None,
                 worktree_branch: None,
-            })
+            }, agent_id)
             .await
             .unwrap();
         app.agents
@@ -729,7 +829,6 @@ mod tests {
         app.agent_executions
             .remember_config(&record.agent_id, config);
         super::super::storage::update_board_atomic(app.gcx.clone(), &task, |board| {
-            board.get_card_mut("T-1").unwrap().assignee = Some(record.agent_id.clone());
             board.transfer_owner("planner-test", 1);
             board.transfer_owner("successor", 2);
             Ok(())

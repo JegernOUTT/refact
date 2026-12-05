@@ -954,6 +954,7 @@ impl HostFs {
             | OsFunctionCall::AppendText(_)
             | OsFunctionCall::WriteBytes(_)
             | OsFunctionCall::AppendBytes(_)
+            | OsFunctionCall::WriteBytesAt(_)
             | OsFunctionCall::CreateExclusive(_) => Some(Access::Content),
             OsFunctionCall::Open(a) if a.mode.writable() || a.mode.create() => {
                 Some(Access::Content)
@@ -1039,6 +1040,13 @@ impl HostFs {
                 bytes = a.data.len() as u64;
                 self.write(p, &a.data, op == "Path.append_bytes")?;
                 MontyObject::int(bytes as i64)
+            }
+            OsFunctionCall::WriteBytesAt(_) => {
+                self.check(p, Access::Content)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "positional filesystem writes are not supported",
+                ));
             }
             OsFunctionCall::Stat(_) => {
                 self.guard_read(p)?;

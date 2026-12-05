@@ -138,9 +138,9 @@ class Scenario:
         launch = json.loads(
             await self.tool("spawn_agent", card_id=cid, base_branch="audit")
         )
-        return await self.worker(launch["agent_chat_id"])
+        return await self.worker(launch["agent_chat_id"], first_launch=True)
 
-    async def worker(self, cid):
+    async def worker(self, cid, *, first_launch=False, replacement=False):
         async def persisted():
             return next(
                 (
@@ -154,8 +154,12 @@ class Scenario:
         await until(f"{cid} trajectory persisted", persisted, seconds=24)
         chat = Chat(self.engine, self.http.session, cid)
         snap = await chat.snapshot()
+        if replacement:
+            assert snap["thread"]["code_mode_enabled"] is False
         path = Path(snap["thread"]["worktree"]["root"])
         assert path.is_relative_to(self.tmp)
+        if first_launch:
+            assert snap["thread"]["code_mode_enabled"] is False, snap["thread"]
         await chat.command(
             "set_params_versioned", expected=200, patch={"code_mode_enabled": False}
         )
@@ -199,7 +203,7 @@ async def test_parallel_batch_and_ab(tmp_path):
             )
         )
         assert len(batch) == 2 and all(r["success"] for r in batch), batch
-        workers = [await s.worker(r["agent_chat_id"]) for r in batch]
+        workers = [await s.worker(r["agent_chat_id"], first_launch=True) for r in batch]
         assert len({str(path) for _, path in workers}) == 2
         for (worker, path), file in zip(workers, ("one.txt", "two.txt")):
             await s.write(worker, path, file, "expected\n")
@@ -225,8 +229,8 @@ async def test_parallel_batch_and_ab(tmp_path):
                 variant_b={"model": MODEL},
             )
         )
-        a, ap = await s.worker(ab["variant_a"]["agent_chat_id"])
-        b, bp = await s.worker(ab["variant_b"]["agent_chat_id"])
+        a, ap = await s.worker(ab["variant_a"]["agent_chat_id"], first_launch=True)
+        b, bp = await s.worker(ab["variant_b"]["agent_chat_id"], first_launch=True)
         assert ap != bp
         early = await s.tool("pick_ab_winner", card_id="T-3", winner="a", failed=True)
         assert "winner a for card T-3 has not finished yet" in early, early
@@ -278,7 +282,9 @@ async def test_restart_replaces_failed_attempt(tmp_path, mode, stop):
         assert (checkout / "restart.txt").read_text() == "retained-dirty-sentinel\n"
 
         restart = json.loads(await s.tool("restart_agent", card_id="T-1", mode=mode))
-        replacement, new_checkout = await s.worker(restart["agent_chat_id"])
+        replacement, new_checkout = await s.worker(
+            restart["agent_chat_id"], replacement=True
+        )
         assert replacement.id != original.id
 
         async def replacement_started():
@@ -297,7 +303,11 @@ async def test_restart_replaces_failed_attempt(tmp_path, mode, stop):
         rejected, _ = await original.command(
             "user_message", expected=403, content="Do not reopen the replaced attempt"
         )
-        assert rejected["code"] == "chat_sealed", rejected
+        assert rejected["code"] == "worker_custody_transfer", rejected
+        assert rejected["custody_state"] == "transferred", rejected
+        assert {"detach", "request_reassignment", "inspect_history", "yield"}.issubset(
+            set(rejected.get("recovery_actions") or ())
+        ), rejected
         card = s.card("T-1")
         assert card["column"] == "doing" and card["agent_chat_id"] == replacement.id, (
             card

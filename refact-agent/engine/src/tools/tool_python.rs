@@ -1969,7 +1969,10 @@ async fn script_writes(
             authorized.insert(tool.name.clone());
         }
     }
-    let rules = script_mode_confirm_rules(app, thread).await;
+    let Some(rules) = script_mode_confirm_rules(app, thread).await else {
+        // A mode removed or out of reach after its tools were authorized: scripts stay read-only.
+        return ScriptWritePolicy::default();
+    };
     if supervised
         || has_task_edit_scope(app, task_meta.as_ref().or(thread.task_meta.as_ref())).await
     {
@@ -1979,8 +1982,10 @@ async fn script_writes(
         };
     }
     let mut thread = thread.clone();
-    thread.auto_approve_dangerous_commands &=
-        crate::agents::approval::dangerous_confirmation_enabled(app, &thread.id).await;
+    if thread.auto_approve_dangerous_commands {
+        thread.auto_approve_dangerous_commands =
+            crate::agents::approval::dangerous_confirmation_enabled(app, &thread.id).await;
+    }
     script_write_policy(&authorized, &rules, &thread, allowed_tools)
 }
 
@@ -2019,24 +2024,28 @@ async fn has_task_edit_scope(app: &AppState, task: Option<&refact_chat_api::Task
         )
 }
 
+/// The committed rules of the chat's mode in its scope, resolved without waiting. `None` when the
+/// mode or the chat's scope is unavailable: callers fail closed.
 pub(crate) async fn mode_confirm_rules(
     app: &AppState,
+    thread: &refact_chat_api::ThreadParams,
     mode: &str,
     model: Option<&str>,
-) -> Vec<crate::yaml_configs::customization_types::ToolConfirmRule> {
-    use crate::yaml_configs::customization_registry::{get_mode_config, map_legacy_mode_to_id};
-    get_mode_config(app.gcx.clone(), map_legacy_mode_to_id(mode), model)
+) -> Option<Vec<crate::yaml_configs::customization_types::ToolConfirmRule>> {
+    use crate::yaml_configs::mode_scope::{chat_mode_scope, committed_mode_config};
+    let scope = chat_mode_scope(&app.gcx, thread)?;
+    committed_mode_config(&app.gcx, &scope, mode, model)
         .await
         .map(|config| config.tool_confirm.rules)
-        .unwrap_or_default()
 }
 
 async fn script_mode_confirm_rules(
     app: &AppState,
     thread: &refact_chat_api::ThreadParams,
-) -> Vec<crate::yaml_configs::customization_types::ToolConfirmRule> {
+) -> Option<Vec<crate::yaml_configs::customization_types::ToolConfirmRule>> {
     mode_confirm_rules(
         app,
+        thread,
         &thread.mode,
         (!thread.model.is_empty()).then_some(thread.model.as_str()),
     )
@@ -2133,14 +2142,24 @@ fn configure_script_writes(
     rules.write_scope = Some(scope);
 }
 
+/// The chat's thread for prompt text, read without waiting: a chat whose lock is busy gets its
+/// mode's defaults. Turn preparation passes its own thread instead.
 pub(crate) async fn prompt_thread(
     app: &AppState,
     chat_id: &str,
     mode: &str,
 ) -> refact_chat_api::ThreadParams {
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
-    if let Some(session) = session {
-        let mut thread = session.lock().await.thread.clone();
+    let live = match app.chat.sessions.committed_session(chat_id) {
+        Some(session) => {
+            let thread = session
+                .try_lock()
+                .ok()
+                .map(|session| session.thread.clone());
+            thread
+        }
+        None => None,
+    };
+    if let Some(mut thread) = live {
         thread.mode = mode.into();
         return thread;
     }
@@ -2164,7 +2183,27 @@ pub(crate) async fn prompt_tool_names(
     names: &std::collections::HashSet<String>,
     thread: &refact_chat_api::ThreadParams,
 ) -> std::collections::HashSet<String> {
-    let rules = script_mode_confirm_rules(app, thread).await;
+    prompt_tool_names_in_scope(app, names, thread, None).await
+}
+
+pub(crate) async fn prompt_tool_names_in_scope(
+    app: &AppState,
+    names: &std::collections::HashSet<String>,
+    thread: &refact_chat_api::ThreadParams,
+    scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
+) -> std::collections::HashSet<String> {
+    let rules = match scope {
+        Some(scope) => {
+            let model = (!thread.model.is_empty()).then_some(thread.model.as_str());
+            crate::yaml_configs::mode_scope::committed_mode_config(&app.gcx, scope, &thread.mode, model)
+                .await
+                .map(|config| config.tool_confirm.rules)
+        }
+        None => script_mode_confirm_rules(app, thread).await,
+    };
+    let Some(rules) = rules else {
+        return Default::default();
+    };
     names
         .iter()
         .filter(|name| {

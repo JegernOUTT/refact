@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
+use crate::http::routers::v1::client_state::refresh::FreshChatModes;
 use crate::chat::stream_core::LlmStreamError;
 use crate::chat::types::{ChatEvent, ChatSession, SessionState, ThreadParams};
 use crate::chat::versioned_settings::{
@@ -29,6 +30,8 @@ pub(crate) struct SettingsState {
     pub(crate) awaiting_message_id: Option<String>,
     pub(crate) sends: crate::chat::send_events::SendLedger,
     pub(crate) turn_settings: Option<Arc<PinnedOrdinary>>,
+    pub(in crate::chat) fresh_modes: Option<Arc<FreshChatModes>>,
+    pub(in crate::chat) last_admitted_modes: Option<Arc<FreshChatModes>>,
     pub(in crate::chat) draft_admission: Option<crate::chat::draft_settings::DraftAdmission>,
     auto_enrichment_only_versions: Option<(u64, u64)>,
     auto_enrichment_disabled_revision: Option<SettingsRevision>,
@@ -47,6 +50,8 @@ impl Default for SettingsState {
             awaiting_message_id: None,
             sends: Default::default(),
             turn_settings: None,
+            fresh_modes: None,
+            last_admitted_modes: None,
             draft_admission: None,
             auto_enrichment_only_versions: None,
             auto_enrichment_disabled_revision: None,
@@ -218,6 +223,8 @@ impl ChatSession {
         state.cas = SettingsCas::new(SettingsIncarnation::fresh());
         state.observed = None;
         state.draft_admission = None;
+        state.fresh_modes = None;
+        state.last_admitted_modes = None;
     }
 
     pub(crate) fn has_queued_settings_pin(&self, request_id: &str) -> bool {
@@ -226,6 +233,107 @@ impl ChatSession {
             .unwrap()
             .queued
             .contains_key(request_id)
+    }
+
+    pub(in crate::chat) fn select_send_modes(&self, gcx: &crate::global_context::GlobalContext) -> Option<Arc<FreshChatModes>> {
+        if self.thread.worktree.is_some() || !super::super::draft_settings::ordinary_thread(&self.thread) {
+            return None;
+        }
+        let state = self.settings.lock().unwrap();
+        let root = self.work_project_root.as_ref();
+        let matches_root = |modes: &&Arc<FreshChatModes>| modes.effective_project_root.as_ref() == root;
+        let refresh = &gcx.client_state_refresh;
+        Some(state.fresh_modes.as_ref().filter(matches_root).cloned()
+            .or_else(|| refresh.committed_project_modes(root))
+            .or_else(|| state.last_admitted_modes.as_ref().filter(matches_root).cloned())
+            .or_else(|| refresh.committed_chat_modes(root))
+            .unwrap_or_else(|| refresh.shipped_snapshot(root.cloned(), root.unwrap_or(&gcx.config_dir).clone())))
+    }
+
+    pub(crate) fn committed_dispatch_modes(&self) -> Option<Arc<FreshChatModes>> {
+        self.settings.lock().unwrap().awaiting_dispatch.as_ref()?.committed_modes.clone()
+    }
+
+    /// Re-evaluate a retained ordinary Send against committed inputs, before any provider
+    /// handoff. A confirmed draft is immutable. This never changes the requested model,
+    /// mode, message, destination project, or queue position.
+    pub(crate) fn rebind_unsent_reply(
+        &mut self,
+        gcx: &crate::global_context::GlobalContext,
+    ) -> bool {
+        if !admission_scope_open(self) || gcx.shutdown.is_cancelled()
+            || self.execution_abort.load(Ordering::Acquire)
+            || self.user_interrupt_flag.load(Ordering::Acquire)
+            || self.draft_message.is_some()
+            || self.thread.worktree.is_some()
+            || !super::super::draft_settings::ordinary_thread(&self.thread)
+        {
+            return false;
+        }
+        let (mut pin, message_id) = {
+            let state = self.settings.get_mut().unwrap();
+            let Some(pin) = state.awaiting_dispatch.clone().filter(|pin| pin.draft_receipt.is_none()) else {
+                return false;
+            };
+            if state.dispatched { return false; }
+            (pin, state.awaiting_message_id.clone())
+        };
+        if message_id.as_ref().is_none_or(|id| self.messages.iter().rev().find(|m| m.role == "user")
+            .is_none_or(|m| &m.message_id != id))
+        {
+            return false;
+        }
+        let Some(modes) = self.select_send_modes(gcx) else { return false; };
+        let Some(publication) = gcx.published_chat_caps.load_full() else { return false; };
+        if publication.effective_project_root() != modes.effective_project_root.as_deref()
+            || modes.effective_project_root != self.work_project_root
+        {
+            // No same-scope committed tuple yet. Never project another project's defaults.
+            return false;
+        }
+        let revision = self.settings_revision();
+        let scope_changed = pin.revision.incarnation() != revision.incarnation()
+            || pin.committed_modes.as_ref().is_some_and(|old| old.effective_project_root != modes.effective_project_root);
+        if scope_changed && super::super::generation::provider_history_started(self) {
+            // A previous provider context may already contain the old project's data.
+            return false;
+        }
+        if !scope_changed && pin.caps.as_ref().is_some_and(|old| Arc::ptr_eq(old, &publication.caps))
+            && pin.committed_modes.as_ref().is_some_and(|old| Arc::ptr_eq(old, &modes))
+        {
+            return false;
+        }
+        let thread = self.effective_thread();
+        let Ok(model) = crate::caps::resolve_chat_model(publication.caps.clone(), &thread.model) else {
+            return false;
+        };
+        if !pin.model_id.is_empty() && pin.model_id != model.base.id {
+            return false;
+        }
+        if crate::yaml_configs::customization_registry::resolve_mode_for_model(
+            &modes.registry,
+            crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode),
+            Some(&model.base.id),
+        ).is_none() {
+            return false;
+        }
+        let Some(_publication_guard) = gcx.try_pin_chat_caps(|current| std::ptr::eq(current, &*publication)) else {
+            return false;
+        };
+        if scope_changed {
+            // Drop only the preamble that this engine installed before handoff; never delete
+            // or move a user message or transplant a previously sent provider history.
+            self.clear_unsent_preamble_for_rebind();
+        }
+        pin.revision = revision;
+        pin.compression_cap = self.compression_cap_fence();
+        pin.caps = Some(publication.caps.clone());
+        pin.caps_error = None;
+        pin.model_id = model.base.id.clone();
+        pin.committed_modes = Some(modes);
+        self.tool_catalog = None;
+        self.settings.get_mut().unwrap().awaiting_dispatch = Some(pin);
+        true
     }
 
     pub(crate) fn has_pending_settings_dispatch(&self) -> bool {
@@ -436,6 +544,7 @@ impl SendPin {
                 caps_error: None,
                 model_id: String::new(),
                 draft_receipt: None,
+                committed_modes: None,
             },
             ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
             hook_cancellation: Default::default(),
@@ -472,6 +581,17 @@ impl SendPin {
 
             let model = crate::caps::resolve_chat_model(caps.clone(), &session.thread.model)
                 .map_err(|error| crate::custom_error::ScratchError::new(hyper::StatusCode::BAD_REQUEST, error))?;
+            if self.settings.committed_modes.as_ref().is_some_and(|modes| {
+                crate::yaml_configs::customization_registry::resolve_mode_for_model(
+                    &modes.registry,
+                    crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&prepared.mode),
+                    Some(&model.base.id),
+                ).is_none()
+            }) {
+                return Err(crate::custom_error::ScratchError::new(
+                    hyper::StatusCode::CONFLICT, format!("Mode '{}' is unavailable", prepared.mode),
+                ));
+            }
             Ok((caps, model.base.id.clone()))
         });
         match resolved {
@@ -516,6 +636,7 @@ pub(crate) struct SettingsPin {
     pub(crate) caps_error: Option<crate::custom_error::ScratchError>,
     pub(crate) model_id: String,
     pub(in crate::chat) draft_receipt: Option<Arc<crate::chat::draft_settings::DraftReceipt>>,
+    pub(in crate::chat) committed_modes: Option<Arc<FreshChatModes>>,
 }
 
 impl SettingsPin {
@@ -540,6 +661,13 @@ impl SettingsPin {
     }
 
     fn verify_incarnation(&self, session: &ChatSession) -> Result<(), SettingsCheckError> {
+        if self.committed_modes.as_ref().is_some_and(|modes| {
+            modes.has_workspace != session.work_project_root.is_some()
+                || (modes.has_workspace && Some(dunce::simplified(&modes.storage_root)) != session.work_project_root.as_deref())
+                || session.thread.worktree.is_some()
+        }) {
+            return Err("scope_changed".into());
+        }
         (session.settings.lock().unwrap().cas.current().incarnation() == self.revision.incarnation())
             .then_some(())
             .ok_or("scope_changed".into())
@@ -898,6 +1026,12 @@ pub(crate) async fn admit_provider_request_with_session_check(
     provider_boundary(true, retry, check).await
 }
 
+pub(crate) fn provider_committed_modes(gcx: &Arc<crate::global_context::GlobalContext>) -> Option<Arc<FreshChatModes>> {
+    PROVIDER_SCOPE.try_with(|scope| {
+        Arc::ptr_eq(&scope.app.gcx, gcx).then(|| scope.pin.committed_modes.clone()).flatten()
+    }).ok().flatten()
+}
+
 pub(crate) fn capture_provider_scope() -> Option<ProviderScope> {
     PROVIDER_SCOPE.try_with(Clone::clone).ok()
 }
@@ -975,8 +1109,13 @@ pub(crate) async fn with_provider_scope<F: Future>(
 }
 
 pub(crate) fn stop_after_settings_refusal(session: &mut ChatSession) {
-    session.abort_stream();
-    session.set_runtime_state(SessionState::Idle, Some(SETTINGS_DISPATCH_REFUSED.into()));
+    use crate::chat::notifications::{DeliveryState, RecoveryCode};
+    let delivered = session.settings.get_mut().unwrap().dispatched;
+    session.finish_recoverable_reply(
+        RecoveryCode::AuthorityChanged,
+        if delivered { DeliveryState::PossiblyDelivered } else { DeliveryState::KnownUnsent },
+        SETTINGS_DISPATCH_REFUSED,
+    );
 }
 
 pub(crate) fn project_thread_event(session: &ChatSession, params: &mut Value) {
@@ -1097,8 +1236,10 @@ pub(crate) async fn stage_settings(
     patch: Option<&OrdinaryPatch>,
     require_model: bool,
 ) -> Result<StagedSettings, StageError> {
-    let (base, model, mode, include_project_info, task_meta, has_goal, thread) = {
+    let (base, model, mode, include_project_info, task_meta, has_goal, thread, binding) = {
         let session = session_arc.lock().await;
+        // Staging offers the modes of the scope that governs this chat's turns.
+        let binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
         (
             session.settings_revision(),
             session.thread.model.clone(),
@@ -1107,8 +1248,10 @@ pub(crate) async fn stage_settings(
             session.thread.task_meta.clone(),
             session.goal.is_some(),
             session.thread.clone(),
+            binding,
         )
     };
+    let scope = binding.resolve(&app.gcx);
     let proposed_model = patch
         .and_then(OrdinaryPatch::model)
         .unwrap_or(&model)
@@ -1160,17 +1303,12 @@ pub(crate) async fn stage_settings(
         None => None,
         Some(to) => {
             let model = (!proposed_model.is_empty()).then_some(proposed_model.as_str());
-            let to_config = crate::yaml_configs::customization_registry::get_mode_config(
-                app.gcx.clone(),
-                to,
-                model,
-            )
-            .await
-            .ok_or(StageError::Conflict("mode_unavailable"))?;
-            let from_config = crate::yaml_configs::customization_registry::get_mode_config(
-                app.gcx.clone(),
-                &mode,
-                model,
+            let to_config =
+                crate::yaml_configs::mode_scope::committed_mode_config(&app.gcx, &scope, to, model)
+                    .await
+                    .ok_or(StageError::Conflict("mode_unavailable"))?;
+            let from_config = crate::yaml_configs::mode_scope::committed_mode_config(
+                &app.gcx, &scope, &mode, model,
             )
             .await;
             let diff = match &from_config {
@@ -1627,6 +1765,7 @@ fn admit_test_send(
             caps_error: None,
             model_id,
             draft_receipt: None,
+            committed_modes: None,
         },
         ordinary: Arc::new(PinnedOrdinary::capture(&session.thread)),
             hook_cancellation: Default::default(),
@@ -1677,6 +1816,7 @@ async fn checked_provider_admission_requires_success_before_dispatch() {
         caps_error: None,
         model_id: session.thread.model.clone(),
         draft_receipt: None,
+        committed_modes: None,
     };
     session.attach_settings_dispatch(Some(pin.clone()));
     let execution_abort = session.execution_abort.clone();

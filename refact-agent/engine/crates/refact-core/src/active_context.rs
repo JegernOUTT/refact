@@ -646,6 +646,57 @@ pub fn insert_active_message(
     Ok((result, origin))
 }
 
+/// Replace one active message in place, through a reconstruction payload when it lives there.
+/// The replacement keeps the message ID and role.
+pub fn replace_active_message(
+    stored: &[ChatMessage],
+    active_index: usize,
+    message: ChatMessage,
+) -> Result<(Vec<ChatMessage>, MessageOrigin), ActiveContextError> {
+    let active = active_context(stored)?;
+    let (Some(current), Some(origin)) = (
+        active.messages.get(active_index),
+        active.origins.get(active_index).cloned(),
+    ) else {
+        return Err(ActiveContextError::InvalidWriteback(
+            "no active message to replace".into(),
+        ));
+    };
+    if current.message_id != message.message_id
+        || current.role != message.role
+        || is_boundary_candidate(&message)
+        || is_legacy_summary(&message)
+    {
+        return Err(ActiveContextError::InvalidWriteback(
+            "replacement changed message identity".into(),
+        ));
+    }
+    let mut result = stored.to_vec();
+    match origin {
+        MessageOrigin::ReportPayload {
+            report_index,
+            message_index,
+        } => {
+            let mut payload = parse_reconstruction_report(&stored[report_index])?
+                .payload
+                .messages;
+            payload[message_index] = message.clone();
+            store_payload_messages(&mut result[report_index], payload)?;
+        }
+        MessageOrigin::Stored {
+            message_index,
+        } => result[message_index] = message.clone(),
+    }
+    let mut expected = active.messages;
+    expected[active_index] = message;
+    if !same_messages(&active_context(&result)?.messages, &expected) {
+        return Err(ActiveContextError::InvalidWriteback(
+            "projection changed during replace".into(),
+        ));
+    }
+    Ok((result, origin))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

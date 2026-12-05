@@ -776,12 +776,19 @@ impl NestedDispatcher {
         }
         let call: ChatToolCall = serde_json::from_value(json!({"id":record.call_id,"type":"function","function":{"name":tool,"arguments":args.to_string()}})).map_err(|e| ("RuntimeError", e.to_string(), false))?;
         let messages = c.ccx.lock().await.messages.clone();
-        let thread =
-            if let Some(session) = c.app.chat.sessions.read().await.get(&c.chat_id).cloned() {
-                session.lock().await.thread.clone()
-            } else {
-                c.thread.clone()
-            };
+        // The chat's binding is copied under its lock and resolved outside it and the map's.
+        let session = c.app.chat.sessions.read().await.get(&c.chat_id).cloned();
+        let (thread, binding) = match session {
+            Some(session) => {
+                let session = session.lock().await;
+                (
+                    session.thread.clone(),
+                    Some(crate::yaml_configs::mode_scope::ScopeBinding::of(&session)),
+                )
+            }
+            None => (c.thread.clone(), None),
+        };
+        let scope = binding.map(|binding| binding.resolve(&c.app.gcx));
         let (asks, denials, auto_suppressed) = check_tools_confirmation_reporting_auto(
             c.app.clone(),
             std::slice::from_ref(&call),
@@ -793,6 +800,7 @@ impl NestedDispatcher {
             &c.allowed_tools,
             "python",
             c.turn_tool_pool.as_ref(),
+            scope.as_ref(),
         )
         .await;
         if let Some(denial) = denials.first() {

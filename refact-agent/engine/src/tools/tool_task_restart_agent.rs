@@ -34,6 +34,7 @@ struct RestartRecovery {
     attempt: Option<crate::tasks::admission::Attempt>,
     revision: Option<u64>,
     accepted_state: Option<Value>,
+    previous_code_mode_enabled: Option<Option<bool>>,
     goal: Option<refact_chat_api::GoalSnapshot>,
     controls: Vec<ChatMessage>,
     stopped_state: Option<Value>,
@@ -390,6 +391,7 @@ impl RestartRecovery {
             attempt,
             revision,
             accepted_state,
+            previous_code_mode_enabled: thread.map(|thread| thread.code_mode_enabled),
             goal,
             controls,
             stopped_state: None,
@@ -1309,6 +1311,12 @@ impl Tool for ToolTaskRestartAgent {
                     "card_id": card_id, "agent_id": agent_id, "agent_chat_id": agent_chat_id,
                     "mode": mode, "execution_state": "queued", "model": model,
                     "worktree": null,
+                    "previous_worker_custody": original.agent_chat_id.as_ref().map(|chat| json!({
+                        "chat_id": chat,
+                        "execution_allowed": false,
+                        "recovery_command": "recover_worker_custody",
+                        "note": "The previous attempt has no task or checkout authority while the replacement owns the card. Open its history or detach for ordinary conversation."
+                    })),
                 })
                 .to_string();
                 let card_id = card_id.to_string();
@@ -1866,6 +1874,11 @@ impl ToolTaskRestartAgent {
         );
         thread.auto_approve_dangerous_commands =
             crate::agents::approval::dangerous_confirmation_enabled(&app, planner_chat_id).await;
+        // Install the predecessor's committed code mode before the replacement can dispatch.
+        // Reapplying that setting while its first request prepares is then a no-op.
+        if let Some(code_mode_enabled) = recovery.previous_code_mode_enabled {
+            thread.code_mode_enabled = code_mode_enabled;
+        }
 
         let board = storage::load_board(gcx.clone(), task_id).await?;
         if board
@@ -2079,6 +2092,8 @@ mod tests {
         inner: Arc<crate::tools::tool_spawn_ab::tests::RecordingFacade>,
         seeds: std::sync::Mutex<Vec<Vec<ChatMessage>>>,
         generations: std::sync::Mutex<Vec<u64>>,
+        saved: tokio::sync::Notify,
+        continue_after_save: tokio::sync::Notify,
     }
 
     #[async_trait]
@@ -2127,7 +2142,15 @@ mod tests {
         ) -> Result<Option<refact_runtime_api::SessionState>, String> {
             self.inner.session_state(id).await
         }
-        async fn maybe_save_session(&self, _: &str) -> Result<(), String> {
+        async fn maybe_save_session(&self, id: &str) -> Result<(), String> {
+            let session = self.app.chat.sessions.committed_session(id).unwrap();
+            let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(
+                &*session.lock().await,
+            );
+            crate::chat::trajectories::save_trajectory_snapshot(self.app.gcx.clone(), snapshot)
+                .await?;
+            self.saved.notify_one();
+            self.continue_after_save.notified().await;
             Ok(())
         }
         async fn save_trajectory_snapshot(
@@ -2472,29 +2495,96 @@ mod tests {
             Some(&expected)
         );
         assert!(final_board.get_card("T-1").unwrap().started_at.is_some());
+        assert_eq!(facade.threads.lock().unwrap()[0].code_mode_enabled, Some(true));
         crate::tasks::admission::shutdown(&app).await;
         assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
     }
 
+    async fn assert_worker_history_open(response: axum::http::Response<axum::body::Body>) {
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["worker_custody"]["code"], "worker_custody_transfer");
+        assert_eq!(body["worker_custody"]["execution_allowed"], false);
+    }
+
     #[tokio::test]
     async fn restart_tool_queues_at_capacity_then_admits_without_losing_retained_edits() {
-        exercise_retained_restart(false).await;
+        exercise_retained_restart(false, None).await;
     }
 
     #[tokio::test]
     async fn force_restart_of_parked_worker_retires_its_old_ticket_and_preserves_checkout() {
-        exercise_retained_restart(true).await;
+        exercise_retained_restart(true, None).await;
     }
 
-    async fn exercise_retained_restart(force_parked: bool) {
+    #[tokio::test]
+    async fn restart_queue_owned_goal_wake_refuses_stale_settings_without_dispatching() {
+        exercise_retained_restart(false, Some(true)).await;
+    }
+
+    #[tokio::test]
+    async fn restart_queue_owned_goal_wake_dispatches_with_unchanged_settings() {
+        exercise_retained_restart(false, Some(false)).await;
+    }
+
+    async fn exercise_retained_restart(force_parked: bool, goal_wake_code_mode_patch: Option<bool>) {
         use crate::tools::tool_spawn_ab::tests::{setup_repo_task, RecordingFacade, await_started};
         use crate::app_state::AppState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let (gcx, _temp, source) = setup_repo_task().await;
         let old_chat = if force_parked { "old-parked-chat" } else { "old-chat" };
+        *gcx.privacy_policy_load.write().unwrap() = Default::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let provider_hits = hits.clone();
+        let refused_input_hits = Arc::new(AtomicUsize::new(0));
+        let provider_refused_input_hits = refused_input_hits.clone();
+        const NEXT_TURN: &str = "Next worker turn";
+        let provider = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let hits = provider_hits.clone();
+                let refused_input_hits = provider_refused_input_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if body["messages"].as_array().unwrap().iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"].to_string().contains(NEXT_TURN)
+                    }) {
+                        refused_input_hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Replacement reply\"},",
+                            "\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        ),
+                    )
+                }
+            }),
+        );
+        let provider = axum::Server::from_tcp(listener)
+            .unwrap()
+            .serve(provider.into_make_service());
+        let _stop_provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(provider));
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),
-            Arc::new(crate::caps::ChatModelRecord::default()),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: "test/model".into(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    n_ctx: 262_144,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
         );
         crate::global_context::tests::install_stamped_caps(
             &gcx,
@@ -2557,6 +2647,8 @@ mod tests {
             inner: facade.clone(),
             seeds: Default::default(),
             generations: Default::default(),
+            saved: Default::default(),
+            continue_after_save: Default::default(),
         });
         app.chat.facade = recorder.clone();
         let mut previous = crate::chat::types::ChatSession::new(old_chat.into());
@@ -2570,6 +2662,7 @@ mod tests {
             "planner",
             old.worktree_meta(),
         );
+        previous.thread.code_mode_enabled = Some(false);
         previous.install_goal(
             "agent",
             "Keep working within this finite lifetime",
@@ -2780,6 +2873,7 @@ mod tests {
         );
         let queued = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         assert!(queued.get_card("T-1").unwrap().started_at.is_none());
+        let mut old_backing = None;
         let response = if force_parked {
             response
         } else {
@@ -2801,6 +2895,17 @@ mod tests {
             );
             assert_eq!(app.work_scheduler.snapshot().outstanding, 1);
             assert!(facade.created.lock().unwrap().is_empty());
+            let snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(
+                &*previous.lock().await,
+            );
+            crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), snapshot)
+                .await
+                .unwrap();
+            let previous_path = crate::chat::trajectories::find_trajectory_path(gcx.clone(), old_chat)
+                .await
+                .expect("old worker exists on disk");
+            let previous_bytes = std::fs::read(&previous_path).unwrap();
+            old_backing = Some((previous_path, previous_bytes));
             let response = restart_response(ccx.clone()).await;
             assert_ne!(response["agent_chat_id"], cancelled_chat);
             cancelled_attempt.end();
@@ -2808,7 +2913,47 @@ mod tests {
             response
         };
         holder.release();
+        tokio::time::timeout(std::time::Duration::from_secs(10), recorder.saved.notified())
+            .await
+            .expect("replacement saved its trajectory before dispatch");
+        let custody_probe = if let Some((previous_path, previous_bytes)) = old_backing {
+            let queued_bytes = std::fs::read(&board_path).unwrap();
+            assert!(facade.started.lock().unwrap().is_empty());
+            assert!(previous.lock().await.closed);
+            let open_old = || crate::chat::handle_v1_chat_command_http(
+                axum::extract::State(app.clone()),
+                axum::extract::Path(old_chat.into()),
+                axum::http::HeaderMap::new(),
+                axum::body::Bytes::from_static(
+                    br#"{"type":"open_chat","client_request_id":"old-open"}"#,
+                ),
+            );
+            let probe = open_old().await;
+            let owner_unchanged = app.chat.sessions.is_committed_owner(old_chat, &previous);
+            let previous_unchanged = std::fs::read(&previous_path).unwrap() == previous_bytes;
+            let board_unchanged = std::fs::read(&board_path).unwrap() == queued_bytes;
+            recorder.continue_after_save.notify_one();
+            assert!(owner_unchanged, "stale HTTP open replaced the stopped worker session");
+            assert!(previous_unchanged, "stale HTTP open rewrote the old trajectory");
+            assert!(board_unchanged, "stale HTTP open rewrote the queued board");
+            assert_worker_history_open(probe.unwrap()).await;
+            Some((open_old, previous_path, previous_bytes))
+        } else {
+            recorder.continue_after_save.notify_one();
+            None
+        };
         await_started(&facade, 1).await;
+        if let Some((open_old, previous_path, previous_bytes)) = custody_probe {
+            // Simulate losing the in-memory worker after dispatch.
+            assert!(app.chat.sessions.write().await.remove_if_owner(old_chat, &previous).is_some());
+            let after_dispatch = std::fs::read(&board_path).unwrap();
+            assert_worker_history_open(open_old().await.unwrap()).await;
+            let history = app.chat.sessions.committed_session(old_chat).expect("history restored");
+            assert_eq!(history.lock().await.worker_restore_authority,
+                crate::chat::types::WorkerRestoreAuthority::RetiredHistorical);
+            assert_eq!(std::fs::read(&previous_path).unwrap(), previous_bytes);
+            assert_eq!(std::fs::read(&board_path).unwrap(), after_dispatch);
+        }
         if force_parked {
             assert!(crate::tasks::admission::Attempt::capture_for_app(&app, old_chat)
                 .unwrap()
@@ -2872,9 +3017,126 @@ mod tests {
             std::fs::read_to_string(old_root.join("retained.txt")).unwrap(),
             "preserve me"
         );
-        crate::tasks::admission::cancel_setup_and_wait(chat, std::time::Duration::from_secs(5))
+        if force_parked {
+            crate::tasks::admission::cancel_setup_and_wait(chat, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            crate::tasks::admission::end(chat).await;
+            app.chat.sessions.write().await.clear();
+            old.cleanup_unlinked(gcx).await;
+            assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
+            return;
+        }
+        use crate::chat::task_agent_monitor::tests::run_worker_generation_at_stream_claim;
+        let mutate_at_claim = async |code_mode_enabled| {
+            use axum::extract::{Path, State};
+
+            let revision = seeded.lock().await.settings_revision();
+            let response = crate::chat::handle_v1_chat_command(
+                State(app.clone()),
+                Path(chat.into()),
+                serde_json::to_vec(&json!({
+                    "type": "set_params_versioned",
+                    "client_request_id": Uuid::new_v4(),
+                    "mutation": {
+                        "expected_revision": revision,
+                        "mutation_id": Uuid::new_v4(),
+                        "patch": {"code_mode_enabled": code_mode_enabled},
+                    },
+                }))
+                .unwrap()
+                .into(),
+            )
             .await
             .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(
+                seeded.lock().await.thread.code_mode_enabled,
+                Some(code_mode_enabled),
+            );
+        };
+        let assert_initial_reply = async || {
+            let live = seeded.lock().await;
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "replacement sealed before provider admission: {:?}",
+                live.task_agent_error,
+            );
+            assert!(live.messages.iter().any(|message| {
+                message.role == "assistant" && message.content.content_text_only() == "Replacement reply"
+            }));
+        };
+        if let Some(code_mode_patch) = goal_wake_code_mode_patch {
+            // RecordingFacade captured the restart's Regenerate without executing it.
+            // Run that command and its inline goal continuation through the same real queue.
+            seeded
+                .lock()
+                .await
+                .command_queue
+                .push_back(crate::chat::test_command_request(
+                    "restart-fixture-regenerate",
+                    json!({"type":"regenerate"}),
+                ));
+            crate::chat::task_agent_monitor::tests::run_worker_queue_at_stream_claims(
+                app.clone(),
+                seeded.clone(),
+                mutate_at_claim(false),
+                async {
+                    assert_initial_reply().await;
+                    let mut live = seeded.lock().await;
+                    assert!(live.messages.iter().any(|message| {
+                        message.extra.get("event").is_some_and(|event| {
+                            event["subkind"] == "goal_pursuit"
+                                && event["payload"]["trigger"] == "inline_turn_end"
+                        })
+                    }));
+                    if code_mode_patch {
+                        live.add_message(ChatMessage::new("user".into(), NEXT_TURN.into()));
+                    }
+                    drop(live);
+                    mutate_at_claim(code_mode_patch).await;
+                },
+            )
+            .await;
+        } else {
+            // This case exercises the ordinary settings fence without an independent goal
+            // continuation. The other case keeps the inherited goal active.
+            assert!(seeded
+                .lock()
+                .await
+                .goal_set_status(refact_chat_api::GoalStatus::Stopped));
+            run_worker_generation_at_stream_claim(app.clone(), seeded.clone(), mutate_at_claim(false))
+                .await;
+            assert_initial_reply().await;
+            assert!(!crate::agents::seal::is_sealed(&app, chat).await);
+            seeded
+                .lock()
+                .await
+                .add_message(ChatMessage::new("user".into(), NEXT_TURN.into()));
+            run_worker_generation_at_stream_claim(app.clone(), seeded.clone(), mutate_at_claim(true))
+                .await;
+        }
+        assert_eq!(
+            refused_input_hits.load(Ordering::SeqCst),
+            0,
+            "refused worker input reached the provider",
+        );
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        if goal_wake_code_mode_patch == Some(false) {
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            assert!(seeded.lock().await.task_agent_error.is_none());
+            assert_eq!(board.get_card("T-1").unwrap().column, "doing");
+            assert!(!crate::agents::seal::is_sealed(&app, chat).await);
+        } else {
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                seeded.lock().await.task_agent_error.as_deref(),
+                Some("Chat parameters changed while preparing the request. Please retry."),
+            );
+            assert_eq!(board.get_card("T-1").unwrap().column, "failed");
+            assert!(crate::agents::seal::is_sealed(&app, chat).await);
+        }
         crate::tasks::admission::end(chat).await;
         app.chat.sessions.write().await.clear();
         old.cleanup_unlinked(gcx).await;

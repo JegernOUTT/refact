@@ -1,7 +1,9 @@
+use std::path::Path;
+
 use refact_python_catalog::{build_catalog, CatalogOptions, PythonCatalog};
 use refact_tool_api::ToolDesc;
 
-pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult envelopes (ok, data, text, files, diffs, images, error, truncated). PermissionError means a call was denied; TypeError means invalid arguments. Scripts can write to ARTIFACTS_DIR; other direct file changes require an auto-approved equivalent editing tool. Call the editing tool if approval is needed. Variables persist per chat; restart clears variables, not files. If Python is stuck, call with action: hard_restart instead of code. Recovery requires approval and keeps files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn, so do not poll for it.\n\n";
+pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult dictionaries (ok, data, text, files, diffs, images, error, truncated). Use result['ok'] and result['text'], not result.ok or result.text. Await async tools with named arguments; do not await synchronous helpers like read and grep. PermissionError means a call was denied; TypeError means invalid arguments. Scripts can write to ARTIFACTS_DIR; other direct file changes require an auto-approved equivalent editing tool. Call the editing tool if approval is needed. Variables persist per chat; restart clears variables, not files. If Python is stuck, call with action: hard_restart instead of code. Recovery requires approval and keeps files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn. Do not poll or start another Python run while it is active.\n\n";
 
 pub(crate) const CODE_MODE_INTRO: &str = "Code mode is active. Call tool functions from this python tool; discover them with tools() and help(name).\n\n";
 
@@ -89,6 +91,16 @@ impl BindOptions {
             engine: settings.python_engine_read_enabled,
         }
     }
+    /// Bind catalog switches to an explicit chat-bound project root. `None` is global settings;
+    /// unlike `for_project`, this never follows the currently active workspace.
+    pub async fn for_bound_project(project_root: Option<&Path>) -> Self {
+        let settings = match project_root {
+            Some(root) => crate::runtime_settings::coordination_for_project(root).await.ok(),
+            None => None,
+        }
+        .unwrap_or_else(refact_work_core::coordination_settings);
+        Self::from_settings(&settings)
+    }
     pub async fn for_project(gcx: crate::global_context::SharedGlobalContext) -> Self {
         let settings = match crate::files_correction::get_active_project_path(gcx).await {
             Some(root) => crate::runtime_settings::coordination_for_project(&root)
@@ -119,8 +131,13 @@ pub fn bind(
     options: BindOptions,
 ) {
     let descriptions: Vec<_> = tools.iter().map(|t| t.tool_description()).collect();
+    let recovery = if options.engine {
+        "For configuration recovery, call await engine(\"recovery.status\") and await engine(\"recovery.validate\"). A refresh only schedules work; use recovery.observe in a later call. Never replay ambiguous delivery.\n\n"
+    } else {
+        ""
+    };
     let description = format!(
-        "{INTRO}{}",
+        "{INTRO}{recovery}{}",
         catalog_with_options(&descriptions, lazy, options).description
     );
     for tool in tools.iter_mut() {

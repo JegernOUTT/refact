@@ -31,6 +31,7 @@ mod previewed;
 mod privacy;
 mod processes;
 mod providers;
+mod recovery;
 mod scheduler;
 mod session;
 mod settings;
@@ -70,6 +71,7 @@ fn registry() -> Vec<EngineFn> {
     all.extend(chats::functions());
     all.extend(models::functions());
     all.extend(providers::functions());
+    all.extend(recovery::functions());
     all.extend(modes::functions());
     all.extend(tools::functions());
     all.extend(hooks::functions());

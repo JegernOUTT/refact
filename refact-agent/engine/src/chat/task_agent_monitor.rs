@@ -2098,6 +2098,259 @@ fn attention_is(card: &BoardCard, kind: &str) -> bool {
 pub(crate) mod tests {
     use super::*;
 
+    /// Drive an admitted worker up to the first generation's thread-snapshot barrier.
+    pub(crate) async fn run_worker_generation_at_stream_claim<T>(
+        app: AppState,
+        session: Arc<AMutex<ChatSession>>,
+        at_claim: impl std::future::Future<Output = T>,
+    ) -> T {
+        use super::super::generation::{start_generation, STREAM_CLAIM_GATE};
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let generation = STREAM_CLAIM_GATE.scope(
+            (entered.clone(), release.clone()),
+            start_generation(app, session.clone()),
+        );
+        tokio::pin!(generation);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = entered.notified() => {},
+                _ = &mut generation => panic!(
+                    "Worker did not reach stream claim: {:?}", session.lock().await.runtime
+                ),
+            }
+            let result = at_claim.await;
+            release.notify_one();
+            generation.await;
+            result
+        })
+        .await
+        .expect("worker generation barrier timed out")
+    }
+
+    pub(crate) async fn run_worker_queue_at_stream_claims(
+        app: AppState,
+        session: Arc<AMutex<ChatSession>>,
+        at_first_claim: impl std::future::Future<Output = ()>,
+        at_goal_claim: impl std::future::Future<Output = ()>,
+    ) {
+        use super::super::generation::STREAM_CLAIM_GATE;
+        use crate::chat::queue::process_command_queue;
+
+        let running = session.lock().await.queue_processor_running.clone();
+        assert!(!running.swap(true, Ordering::SeqCst));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let queue = STREAM_CLAIM_GATE.scope(
+            (entered.clone(), release.clone()),
+            process_command_queue(app, session.clone(), running),
+        );
+        tokio::pin!(queue);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = entered.notified() => {},
+                _ = &mut queue => panic!("queue exited before first stream claim"),
+            }
+            at_first_claim.await;
+            release.notify_one();
+            tokio::select! {
+                _ = entered.notified() => {},
+                _ = &mut queue => panic!("queue exited before goal wake stream claim"),
+            }
+            assert!(session.lock().await.goal_wake_turn);
+            at_goal_claim.await;
+            release.notify_one();
+
+            // Drive the processor through completion of the selected wake,
+            // without starting a second runner for its session.
+            let completed = async {
+                loop {
+                    let live = session.lock().await;
+                    if live.commands_taken == 0 {
+                        break;
+                    }
+                    let mut changed = Box::pin(live.state_changed.clone().notified_owned());
+                    changed.as_mut().enable();
+                    drop(live);
+                    changed.await;
+                }
+            };
+            tokio::select! {
+                _ = completed => {},
+                _ = &mut queue => panic!("queue exited before completing the selected goal wake"),
+                _ = entered.notified() => panic!("an unexpected third generation reached the stream claim"),
+            }
+        })
+        .await
+        .expect("worker queue stream barriers timed out");
+    }
+
+    #[tokio::test]
+    async fn first_launch_worker_preference_survives_the_initial_client_patch() {
+        use axum::extract::{Path, State};
+        use refact_chat_api::{ChatCommand, ThreadParams};
+        use refact_runtime_api::{ChatSessionFacade, ChatSessionSnapshot, ChatSessionUpdate,
+            CreateSessionRequest, RuntimeTrajectorySnapshot};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::{io::AsyncWriteExt, sync::Notify, time::timeout};
+
+        // Let the real facade publish/save and enqueue the first Regenerate. The
+        // test owns the real queue processor so its stream-claim gate can run in
+        // task-local scope rather than inside a detached spawn.
+        struct GatedQueue {
+            engine: crate::app_state::EngineChatSessionFacade,
+            sessions: crate::chat::SessionsMap,
+            enqueued: Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl ChatSessionFacade for GatedQueue {
+            async fn session_snapshot(&self, id: &str) -> Result<ChatSessionSnapshot, String> {
+                self.engine.session_snapshot(id).await
+            }
+            async fn update_session(&self, id: &str, update: ChatSessionUpdate) -> Result<(), String> {
+                self.engine.update_session(id, update).await
+            }
+            async fn create_session(&self, request: CreateSessionRequest) -> Result<(), String> {
+                let id = request.chat_id.clone();
+                self.engine.create_session(request).await?;
+                let owner = self.sessions.committed_session(&id).unwrap();
+                owner.lock().await.queue_processor_running.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn push_command(&self, id: &str, command: ChatCommand) -> Result<(), String> {
+                self.engine.push_command(id, command).await
+            }
+            async fn push_priority_command(&self, id: &str, command: ChatCommand) -> Result<(), String> {
+                assert!(matches!(command, ChatCommand::Regenerate {}));
+                self.engine.push_priority_command(id, command).await?;
+                self.enqueued.notify_one();
+                Ok(())
+            }
+            async fn session_state(&self, id: &str) -> Result<Option<SessionState>, String> {
+                self.engine.session_state(id).await
+            }
+            async fn maybe_save_session(&self, id: &str) -> Result<(), String> {
+                self.engine.maybe_save_session(id).await
+            }
+            async fn save_trajectory_snapshot(&self, snapshot: RuntimeTrajectorySnapshot) -> Result<(), String> {
+                self.engine.save_trajectory_snapshot(snapshot).await
+            }
+        }
+
+        async fn patch_code_mode(app: &AppState, id: &str, enabled: bool) -> hyper::StatusCode {
+            let session = app.chat.sessions.committed_session(id).unwrap();
+            let revision = session.lock().await.settings_revision();
+            let response = super::super::handlers::handle_v1_chat_command(
+                State(app.clone()), Path(id.into()), json!({
+                    "type": "set_params_versioned",
+                    "client_request_id": uuid::Uuid::new_v4().to_string(),
+                    "mutation": {
+                        "expected_revision": revision,
+                        "mutation_id": uuid::Uuid::new_v4(),
+                        "patch": {"code_mode_enabled": enabled},
+                    },
+                }).to_string().into(),
+            ).await.unwrap();
+            response.status()
+        }
+
+        let (gcx, _temp, _source) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.try_transfer_owner("planner", crate::agents::approval::now_ms())
+                .map_err(|error| error.to_string())
+        }).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        crate::global_context::tests::configure_local_test_models(&gcx, endpoint).await;
+        crate::global_context::publish_startup_local_chat_caps(&gcx).await;
+        let mut app = AppState::from_gcx(gcx.clone()).await;
+        let facade = Arc::new(GatedQueue {
+            engine: crate::app_state::EngineChatSessionFacade::new(gcx.clone()),
+            sessions: app.chat.sessions.clone(),
+            enqueued: Notify::new(),
+        });
+        app.chat.facade = facade.clone();
+        let planner_meta = TaskMeta {
+            task_id: "task-1".into(), role: "planner".into(), agent_id: None,
+            card_id: None, planner_chat_id: Some("planner".into()),
+        };
+        let mut planner = ChatSession::new("planner".into());
+        planner.thread = ThreadParams {
+            id: "planner".into(), model: "test/first".into(), mode: "task_planner".into(),
+            task_meta: Some(planner_meta.clone()), ..planner.thread
+        };
+        app.chat.sessions.write().await.insert("planner".into(), Arc::new(AMutex::new(planner)));
+        assert_eq!(patch_code_mode(&app, "planner", false).await, hyper::StatusCode::OK);
+
+        let worker_hit = Arc::new(AtomicBool::new(false));
+        let hit = worker_hit.clone();
+        let provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = super::super::generation_retry_tests::read_provider_request(&mut socket).await;
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let body = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"worker started\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            hit.store(true, Ordering::SeqCst);
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request
+        }));
+        let ccx = Arc::new(AMutex::new(crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+            app.clone(), 4096, 20, false, vec![], "planner".into(), Some("planner".into()),
+            "test/first".into(), Some(planner_meta), None,
+        ).await));
+        use crate::tools::tools_description::Tool;
+        crate::tools::tool_task_spawn_agent::ToolTaskSpawnAgent::new().tool_execute(
+            ccx, &"spawn-first-worker".into(), &[("card_id".into(), json!("T-1"))].into(),
+        ).await.unwrap();
+
+        let deadline = Duration::from_secs(15);
+        timeout(deadline, facade.enqueued.notified()).await.expect("worker auto-Regenerate queued");
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let card = board.get_card("T-1").unwrap();
+        assert!(card.started_at.is_some());
+        let id = card.agent_chat_id.as_deref().unwrap();
+        let published = super::super::trajectories::load_trajectory_for_chat(gcx.clone(), id)
+            .await.unwrap().thread.code_mode_enabled;
+        let worker = app.chat.sessions.committed_session(id).unwrap();
+        let command = super::super::queue::take_test_command(&worker)
+            .await.expect("the auto-dispatched command is queued");
+        assert!(command.priority && matches!(command.command, ChatCommand::Regenerate {}));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let dispatch = super::super::generation::STREAM_CLAIM_GATE.scope(
+            (entered.clone(), release.clone()),
+            super::super::queue::run_command_for_test(app.clone(), worker.clone(), command),
+        );
+        tokio::pin!(dispatch);
+        timeout(deadline, async {
+            tokio::select! {
+                _ = entered.notified() => {}, // Regenerate has captured the worker thread.
+                result = &mut dispatch => {
+                    let worker = worker.lock().await;
+                    panic!("Regenerate left before the stream gate: finished={result}, error={:?}, interruption={:?}",
+                        worker.runtime.error, worker.runtime.interruption);
+                }
+            }
+        }).await.expect("Regenerate reaches stream claim");
+        assert_eq!(patch_code_mode(&app, id, false).await, hyper::StatusCode::OK);
+        assert_eq!(worker.lock().await.thread.code_mode_enabled, Some(false));
+        release.notify_one();
+        assert!(timeout(deadline, dispatch).await.expect("gated generation completes"));
+
+        let error = worker.lock().await.runtime.error.clone();
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let column = board.get_card("T-1").unwrap().column.as_str();
+        assert_eq!((error.as_deref(), worker_hit.load(Ordering::SeqCst), column, published),
+            (None, true, "doing", Some(false)), "first launch must reach the provider without a settings refusal");
+        let request = timeout(deadline, provider).await.unwrap().unwrap();
+        assert_eq!(request["model"], "first");
+    }
+
     #[tokio::test]
     async fn agent_monitor_retries_busy_worker_custody_without_another_board_event() {
         let (_temp, app, task_id, _, agent, planner) =

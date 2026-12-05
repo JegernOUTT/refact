@@ -160,6 +160,7 @@ fn config(agent: &str) -> SubchatConfig {
         buddy_meta: None,
         step_progress: None,
         trace_parent: TraceParent::rooted("root", "root"),
+        bound_scope: None,
     }
 }
 

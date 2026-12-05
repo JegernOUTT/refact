@@ -5,8 +5,7 @@ use crate::files_correction::get_project_dirs;
 use crate::global_context::GlobalContext;
 use crate::yaml_configs::customization_types::*;
 use crate::yaml_configs::project_configs_bootstrap::{
-    global_configs_try_create_all, project_configs_ensure_dirs, compute_checksum,
-    get_default_checksum,
+    global_configs_try_create_all, compute_checksum, get_default_checksum,
 };
 
 pub use refact_yaml_configs::registry_cache::{RegistryCache, RegistryCacheManager};
@@ -45,8 +44,11 @@ pub fn should_expose_subagent_as_config_tool(config: &SubagentConfig) -> bool {
     config.expose_as_tool && !config.has_code && !is_builtin_subagent_tool_id(&config.id)
 }
 
+/// The effective registry: global and project files, where a shipped default whose global file
+/// is missing comes from its embedded copy (as the fresh-chat modes do); nothing is written.
 pub async fn load_merged_registry(global_dir: &Path, local_dir: Option<&Path>) -> ProjectRegistry {
-    let global_registry = load_registry_from_dir(global_dir).await;
+    let mut global_registry = load_registry_from_dir(global_dir).await;
+    add_missing_shipped_defaults(global_dir, &mut global_registry).await;
 
     let local_registry = match local_dir {
         Some(dir) => {
@@ -567,7 +569,31 @@ pub(crate) fn customization_generation(gcx: &GlobalContext) -> u64 {
         .load(std::sync::atomic::Ordering::Acquire)
 }
 
+pub(crate) fn committed_registry(
+    gcx: &GlobalContext,
+    modes: &crate::http::routers::v1::client_state::refresh::FreshChatModes,
+) -> Option<ProjectRegistry> {
+    let scope = modes.effective_project_root.as_ref().unwrap_or(&gcx.config_dir);
+    let cache = gcx.project_registry_cache.read().ok()?;
+    let mut registry = cache.cache.get(scope).map(|entry| entry.registry.clone()).unwrap_or_default();
+    registry.modes.clone_from(&modes.registry.modes);
+    registry.mode_overrides.clone_from(&modes.registry.mode_overrides);
+    Some(registry)
+}
+
+tokio::task_local! {
+    pub(crate) static COMMITTED_ANCILLARY: (Arc<GlobalContext>, ProjectRegistry);
+}
+
 pub async fn get_project_registry(gcx: Arc<GlobalContext>) -> Option<ProjectRegistry> {
+    if let Ok(Some(registry)) = COMMITTED_ANCILLARY.try_with(|(owner, registry)| {
+        Arc::ptr_eq(owner, &gcx).then(|| registry.clone())
+    }) {
+        return Some(registry);
+    }
+    if let Some(modes) = committed_modes_in_scope(&gcx) {
+        return committed_registry(&gcx, &modes);
+    }
     let dirs = get_project_dirs(gcx.clone()).await;
     get_project_registry_for_root(gcx, dirs.first().cloned(), false)
         .await
@@ -604,6 +630,19 @@ fn read_modes_dir(
             std::io::Error::new(error.kind(), format!("{}: {error}", modes.display()))
         }),
     }
+}
+
+pub(crate) fn shipped_modes() -> Arc<ProjectRegistry> {
+    static SHIPPED: std::sync::OnceLock<Arc<ProjectRegistry>> = std::sync::OnceLock::new();
+    SHIPPED.get_or_init(|| {
+        let mut registry = ProjectRegistry::default();
+        for (filename, content) in crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes") {
+            let config = serde_yaml::from_str(&content)
+                .unwrap_or_else(|error| panic!("invalid shipped mode {filename}: {error}"));
+            insert_mode(&mut registry, Path::new(&filename), config);
+        }
+        Arc::new(registry)
+    }).clone()
 }
 
 pub(crate) async fn load_unscoped_modes(
@@ -643,17 +682,56 @@ pub(crate) async fn load_unscoped_modes(
     }).await.map_err(std::io::Error::other)?
 }
 
-async fn load_registry_with_defaults(
-    config_dir: &Path,
-    project_root: Option<&Path>,
-) -> ProjectRegistry {
-    let _ = global_configs_try_create_all(config_dir).await;
-    if let Some(root) = project_root {
-        let _ = project_configs_ensure_dirs(root).await;
+async fn add_missing_shipped_defaults(config_dir: &Path, global: &mut ProjectRegistry) {
+    use crate::yaml_configs::project_configs_bootstrap::embedded_defaults;
+    let mut missing = Vec::new();
+    for kind in ["modes", "subagents", "toolbox_commands", "code_lens"] {
+        for (filename, content) in embedded_defaults(kind) {
+            let path = config_dir.join(kind).join(&filename);
+            if !tokio::fs::try_exists(&path).await.unwrap_or(true) {
+                missing.push((kind, filename, content));
+            }
+        }
     }
-    load_merged_registry(config_dir, project_root).await
+    for (kind, filename, content) in missing {
+        let path = Path::new(&filename);
+        match kind {
+            "modes" => {
+                if let Ok(config) = serde_yaml::from_str::<ModeConfig>(&content) {
+                    let overlay = config.base.is_some() && config.match_models.is_some();
+                    if overlay || !global.modes.contains_key(&config.id) {
+                        insert_mode(global, path, config);
+                    }
+                }
+            }
+            "subagents" => {
+                if let Ok(config) = serde_yaml::from_str::<SubagentConfig>(&content) {
+                    if config.base.is_some() && config.match_models.is_some() {
+                        global.subagent_overrides.push(config);
+                    } else if !global.subagents.contains_key(&config.id) {
+                        global.subagents.insert(config.id.clone(), config);
+                    }
+                }
+            }
+            "toolbox_commands" => {
+                if let Ok(config) = serde_yaml::from_str::<ToolboxCommandConfig>(&content) {
+                    global
+                        .toolbox_commands
+                        .entry(config.id.clone())
+                        .or_insert(config);
+                }
+            }
+            _ => {
+                if let Ok(config) = serde_yaml::from_str::<CodeLensConfig>(&content) {
+                    global.code_lens.entry(config.id.clone()).or_insert(config);
+                }
+            }
+        }
+    }
 }
 
+/// One disk load per cache miss: an invalidation during the load leaves its result
+/// unpublished instead of loading again. Shipped defaults are installed at startup, not here.
 pub(crate) async fn get_project_registry_for_root(
     gcx: Arc<GlobalContext>,
     project_root: Option<PathBuf>,
@@ -661,49 +739,48 @@ pub(crate) async fn get_project_registry_for_root(
 ) -> Result<ProjectRegistry, String> {
     let config_dir = gcx.config_dir.clone();
     let cache_key = project_root.clone().unwrap_or_else(|| config_dir.clone());
-    loop {
-        let generation = {
-            let cache = gcx
-                .project_registry_cache
-                .read()
-                .map_err(|_| "customization cache unavailable")?;
-            if let Some(cached) = cache.get(&cache_key) {
-                if validate && !cached.registry.errors.is_empty() {
-                    return Err("customization registry reload has validation errors".into());
-                }
-                return Ok(cached.registry.clone());
-            }
-            gcx.tool_catalog_generations
-                .customization
-                .load(std::sync::atomic::Ordering::Acquire)
-        };
-        let registry = load_registry_with_defaults(&config_dir, project_root.as_deref()).await;
-        #[cfg(test)]
-        tests::before_registry_publication(&gcx, &cache_key, &registry);
-        let mut cache = gcx
+    let generation = {
+        let cache = gcx
             .project_registry_cache
-            .write()
+            .read()
             .map_err(|_| "customization cache unavailable")?;
-        if gcx
-            .tool_catalog_generations
-            .customization
-            .load(std::sync::atomic::Ordering::Acquire)
-            != generation
-        {
-            continue;
-        }
         if let Some(cached) = cache.get(&cache_key) {
             if validate && !cached.registry.errors.is_empty() {
                 return Err("customization registry reload has validation errors".into());
             }
             return Ok(cached.registry.clone());
         }
-        if validate && !registry.errors.is_empty() {
-            return Err("customization registry reload has validation errors".into());
-        }
-        cache.insert(cache_key.clone(), registry.clone());
-        return Ok(registry);
+        gcx.tool_catalog_generations
+            .customization
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    #[cfg(test)]
+    gcx.client_state_refresh.record_legacy_modes_load();
+    #[cfg(test)]
+    tests::pass_registry_load_gate(&gcx, &cache_key).await;
+    let loaded = load_merged_registry(&config_dir, project_root.as_deref()).await;
+    #[cfg(test)]
+    tests::before_registry_publication(&gcx, &cache_key, &loaded);
+    let mut cache = gcx
+        .project_registry_cache
+        .write()
+        .map_err(|_| "customization cache unavailable")?;
+    let current = gcx
+        .tool_catalog_generations
+        .customization
+        .load(std::sync::atomic::Ordering::Acquire)
+        == generation;
+    let registry = match cache.get(&cache_key) {
+        Some(cached) => cached.registry.clone(),
+        None => loaded,
+    };
+    if validate && !registry.errors.is_empty() {
+        return Err("customization registry reload has validation errors".into());
     }
+    if current && cache.get(&cache_key).is_none() {
+        cache.insert(cache_key, registry.clone());
+    }
+    Ok(registry)
 }
 
 #[allow(dead_code)]
@@ -730,12 +807,39 @@ pub(crate) fn invalidate_customization_caches(gcx: &GlobalContext, modes_changed
     crate::event_bus::metadata::changed(gcx);
 }
 
+tokio::task_local! {
+    static COMMITTED_MODES: (Arc<GlobalContext>, Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>);
+}
+
+pub(crate) async fn with_committed_modes<F: std::future::Future>(
+    gcx: &Arc<GlobalContext>,
+    modes: Option<Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>>,
+    future: F,
+) -> F::Output {
+    if let Some(modes) = modes {
+        COMMITTED_MODES.scope((gcx.clone(), modes), future).await
+    } else {
+        future.await
+    }
+}
+
+pub(crate) fn committed_modes_in_scope(
+    gcx: &Arc<GlobalContext>,
+) -> Option<Arc<crate::http::routers::v1::client_state::refresh::FreshChatModes>> {
+    COMMITTED_MODES.try_with(|(owner, modes)| Arc::ptr_eq(owner, gcx).then(|| modes.clone()))
+        .ok().flatten()
+        .or_else(|| crate::chat::provider_committed_modes(gcx))
+}
+
 pub async fn get_mode_config(
     gcx: Arc<GlobalContext>,
     mode_id: &str,
     model_id: Option<&str>,
 ) -> Option<ModeConfig> {
-    let registry = get_project_registry(gcx.clone()).await?;
+    let registry = match committed_modes_in_scope(&gcx) {
+        Some(modes) => modes.registry.clone(),
+        None => Arc::new(get_project_registry(gcx.clone()).await?),
+    };
     if let Some((overlay_id, dropped)) = mode_override_tool_drift(&registry, mode_id, model_id) {
         crate::yaml_configs::mode_validation::warn_override_tool_drift(
             gcx,
@@ -781,7 +885,7 @@ pub fn map_legacy_mode_to_id(mode_str: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -800,6 +904,62 @@ mod tests {
             assert!(!registry.modes.is_empty());
             hook(gcx, root);
         }
+    }
+
+    type LoadGates = std::sync::Mutex<HashMap<(PathBuf, PathBuf), Arc<tokio::sync::Semaphore>>>;
+    static LOAD_GATES: std::sync::OnceLock<LoadGates> = std::sync::OnceLock::new();
+
+    /// Holds every later disk load of `root`'s registry in this context until the gate closes.
+    pub(crate) fn hold_registry_loads(
+        gcx: &GlobalContext,
+        root: &Path,
+    ) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        LOAD_GATES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert((gcx.config_dir.clone(), root.to_path_buf()), gate.clone());
+        gate
+    }
+
+    pub(super) async fn pass_registry_load_gate(gcx: &GlobalContext, root: &Path) {
+        let key = (gcx.config_dir.clone(), root.to_path_buf());
+        let gate = LOAD_GATES
+            .get()
+            .and_then(|gates| gates.lock().unwrap().get(&key).cloned());
+        if let Some(gate) = gate {
+            let _ = gate.acquire().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn registry_load_returns_once_while_generations_keep_advancing() {
+        fn rearm() {
+            PUBLICATION_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|gcx, _| {
+                    gcx.tool_catalog_generations.advance_customization();
+                    rearm();
+                }));
+            });
+        }
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        rearm();
+        let registry = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            get_project_registry_for_root(gcx.clone(), None, false),
+        )
+        .await
+        .expect("a registry load repeated while generations advanced")
+        .unwrap();
+        PUBLICATION_HOOK.with(|slot| slot.borrow_mut().take());
+        assert!(registry.modes.contains_key("agent"));
+        assert!(gcx
+            .project_registry_cache
+            .read()
+            .unwrap()
+            .get(&gcx.config_dir)
+            .is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

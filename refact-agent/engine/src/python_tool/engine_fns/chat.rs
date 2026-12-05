@@ -603,12 +603,13 @@ fn tools<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let session = this_session(ctx).await?;
-        let (thread, catalog, model_override) = {
+        let (thread, catalog, model_override, binding) = {
             let s = session.lock().await;
             (
                 s.thread.clone(),
                 s.tool_catalog.clone(),
                 s.active_command.model_override.clone(),
+                crate::yaml_configs::mode_scope::ScopeBinding::of(&s),
             )
         };
         let Some(catalog) = catalog else {
@@ -650,8 +651,10 @@ fn tools<'a>(
                 format!("{} tools in mode {}", names.len(), thread.mode),
             ));
         }
-        let mode = crate::yaml_configs::customization_registry::get_mode_config(
-            ctx.app.gcx.clone(),
+        let scope = binding.resolve(&ctx.app.gcx);
+        let mode = crate::yaml_configs::mode_scope::committed_mode_config(
+            &ctx.app.gcx,
+            &scope,
             &thread.mode,
             Some(model),
         )

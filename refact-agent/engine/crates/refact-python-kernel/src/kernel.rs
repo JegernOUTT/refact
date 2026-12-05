@@ -352,6 +352,8 @@ impl Kernel {
         io: &mut dyn KernelIo,
     ) -> io::Result<()> {
         let mut repl = self.session();
+        // HostFs supports write/append, not positional writes. Reapply after restore.
+        repl.set_legacy_binary_writes(true);
         // Replace tracker per feed: execution budgets do not include host suspension.
         *repl.tracker_mut() = ResourceTracker::new(
             ResourceLimits {

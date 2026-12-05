@@ -1,7 +1,8 @@
 use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
-    BuddyThreadMeta, ClaudeCodeIdentity, FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot,
-    SentProviderHistory, StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
+    AdmissionScope, BuddyThreadMeta, ClaudeCodeIdentity, EmptyPromptGovernance,
+    FrozenRequestPrefix, GenerationBaseline, GoalLedgerEntry, GoalSnapshot, SentProviderHistory,
+    StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
 use refact_core::chat_types::{ChatMessage, DeliveryStatusRecord, PendingDelivery};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,11 @@ pub struct TrajectorySnapshot {
     pub pending_browser_decision: Option<PendingBrowserDecisionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_workspace: Option<StoredAppWorkspace>,
+    /// See `AdmissionScope`; only chats bound to no project root or worktree carry one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_scope: Option<AdmissionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_prompt_governance: Option<EmptyPromptGovernance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence: Option<SnapshotPersistence>,
 }
@@ -202,6 +208,8 @@ impl TrajectorySnapshot {
             goal_verification_blocked_until_ms: None,
             pending_browser_decision: None,
             app_workspace: thread.app_workspace.clone(),
+            admission_scope: None,
+            empty_prompt_governance: None,
             persistence: None,
         }
     }

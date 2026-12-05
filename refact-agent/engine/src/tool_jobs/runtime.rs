@@ -11,8 +11,30 @@ use tokio_util::sync::CancellationToken;
 
 use crate::call_validation::{ChatMessage, ContextFile};
 
+#[derive(Clone, Debug)]
+pub(crate) struct ScopedJobAuthorization {
+    pub(crate) owner: std::sync::Weak<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+    pub(crate) binding: crate::yaml_configs::mode_scope::ScopeBinding,
+    pub(crate) scope: crate::yaml_configs::mode_scope::ModeScope,
+    pub(crate) publication: u64,
+    pub(crate) mode: String,
+}
+
+impl PartialEq for ScopedJobAuthorization {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner.ptr_eq(&other.owner) && self.binding == other.binding
+            && self.scope == other.scope && self.publication == other.publication
+            && self.mode == other.mode
+    }
+}
+
+impl Eq for ScopedJobAuthorization {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobBinding {
+    /// Backend-only authority captured before execution. Never accepted from a receipt.
+    #[serde(skip)]
+    pub(crate) scoped_authorization: Option<ScopedJobAuthorization>,
     /// Backend-only canonical domains; never serialize execution roots to clients.
     #[serde(skip)]
     pub scope_keys: Vec<super::ScopeKey>,
@@ -1245,6 +1267,7 @@ mod tests {
 
     fn binding() -> JobBinding {
         JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![super::super::ScopeKey::Chat {
                 project: "/project".into(),
                 chat_id: "chat".into(),
@@ -1256,6 +1279,23 @@ mod tests {
             turn_id: "turn".into(),
         }
     }
+    #[test]
+    fn scoped_job_authorization_cannot_be_read_or_written_on_the_wire() {
+        let mut binding = binding();
+        binding.scoped_authorization = Some(ScopedJobAuthorization {
+            owner: std::sync::Weak::new(),
+            binding: crate::yaml_configs::mode_scope::ScopeBinding::default(),
+            scope: crate::yaml_configs::mode_scope::ModeScope::Global,
+            publication: 9,
+            mode: "agent".into(),
+        });
+        let mut wire = serde_json::to_value(&binding).unwrap();
+        assert!(wire.get("scoped_authorization").is_none());
+        wire["scoped_authorization"] = serde_json::json!({"mode":"agent", "publication":9});
+        let decoded: JobBinding = serde_json::from_value(wire).unwrap();
+        assert!(decoded.scoped_authorization.is_none());
+    }
+
     fn result() -> JobResult {
         JobResult {
             had_corrections: false,
@@ -1308,6 +1348,7 @@ mod tests {
     async fn completion_before_a_timed_out_claim_detaches_only_the_notice() {
         let runtime = JobRuntime::new(4, 65536);
         let binding = JobBinding {
+            scoped_authorization: None,
             tool_name: "mcp_call".into(),
             ..binding()
         };
@@ -1350,6 +1391,7 @@ mod tests {
     async fn completion_before_a_dropped_claim_detaches_only_the_notice() {
         let runtime = JobRuntime::new(4, 65536);
         let binding = JobBinding {
+            scoped_authorization: None,
             tool_name: "mcp_call".into(),
             ..binding()
         };
@@ -2335,6 +2377,7 @@ mod python_scope_tests {
         let receipt = runtime
             .submit_background(
                 JobBinding {
+                    scoped_authorization: None,
                     chat_id: "python-chat".into(),
                     tool_call_id: "python-call".into(),
                     tool_name: "python".into(),

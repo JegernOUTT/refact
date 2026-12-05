@@ -651,6 +651,7 @@ async fn processes_kill_reaches_a_process_in_a_workspace_folder_opened_through_a
 
 fn job_binding(chat: &str, tool: &str) -> crate::tool_jobs::JobBinding {
     crate::tool_jobs::JobBinding {
+        scoped_authorization: None,
         scope_keys: vec![],
         chat_id: chat.into(),
         tool_call_id: format!("call-{chat}-{tool}"),

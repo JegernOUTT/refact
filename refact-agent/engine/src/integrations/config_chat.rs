@@ -2,16 +2,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::fs;
 
-use crate::files_correction::{get_active_project_path, canonical_path};
+use crate::files_correction::canonical_path;
 use crate::global_context::GlobalContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextFile, ChatMeta};
 use crate::scratchpads::scratchpad_utils::HasRagResults;
 use crate::integrations::yaml_schema::ISchema;
-use crate::tools::tools_list::get_tools_for_mode;
+use crate::yaml_configs::mode_scope::ModeScope;
 
-pub async fn mix_config_messages(
+pub(crate) async fn mix_config_messages(
     gcx: Arc<GlobalContext>,
     chat_meta: &ChatMeta,
+    sp_text: String,
+    scope: &ModeScope,
     messages: &mut Vec<ChatMessage>,
     stream_back_to_user: &mut HasRagResults,
 ) {
@@ -25,7 +27,10 @@ pub async fn mix_config_messages(
     let all_integrations =
         crate::integrations::setting_up_integrations::integrations_all(gcx.clone(), false).await;
     for ig in all_integrations.integrations {
-        if !ig.integr_config_exists {
+        let in_scope = ig.project_path.is_empty() || scope.root().is_some_and(|root| {
+            canonical_path(&ig.project_path) == root
+        });
+        if !in_scope || !ig.integr_config_exists {
             continue;
         }
         let file_content = match fs::read_to_string(&ig.integr_config_path) {
@@ -55,28 +60,9 @@ pub async fn mix_config_messages(
 
     let global_config_dir = gcx.config_dir.clone();
     let current_config_path = canonical_path(&chat_meta.current_config_file);
-    let mut active_project_path = if current_config_path.starts_with(&global_config_dir) {
-        Some(PathBuf::new()) // If it's global config, it shouldn't use specific project info
-    } else {
-        current_config_path.parent().and_then(|p| {
-            p.parent()
-                .filter(|gp| {
-                    p.file_name() == Some("integrations.d".as_ref())
-                        && gp.file_name() == Some(".refact".as_ref())
-                })
-                .and_then(|gp| gp.parent().map(|gpp| gpp.to_path_buf()))
-        })
-    };
-    if active_project_path.is_none() {
-        active_project_path = get_active_project_path(gcx.clone()).await;
-    }
-
-    let (config_dirs, global_config_dir) =
-        crate::integrations::setting_up_integrations::get_config_dirs(
-            gcx.clone(),
-            &active_project_path,
-        )
-        .await;
+    let scoped_root = scope.root().filter(|root| !current_config_path.starts_with(&global_config_dir)
+        && (chat_meta.current_config_file.is_empty() || current_config_path.starts_with(root)));
+    let config_dirs: Vec<_> = scoped_root.iter().map(|root| root.join(".refact")).collect();
     let mut variables_yaml_instruction = String::new();
     for dir in config_dirs
         .iter()
@@ -179,20 +165,6 @@ pub async fn mix_config_messages(
         }
     };
 
-    let sp_text = match crate::yaml_configs::customization_registry::get_mode_config(
-        gcx.clone(),
-        "configurator",
-        None,
-    )
-    .await
-    {
-        Some(mode_config) => mode_config.prompt,
-        None => {
-            tracing::error!("Mode 'configurator' not found");
-            String::new()
-        }
-    };
-
     let context_file_message = ChatMessage {
         role: "context_file".to_string(),
         content: ChatContent::SimpleText(serde_json::to_string(&context_file_vec).unwrap()),
@@ -200,21 +172,7 @@ pub async fn mix_config_messages(
     };
     let system_message = ChatMessage {
         role: "system".to_string(),
-        content: ChatContent::SimpleText(
-            crate::scratchpads::chat_utils_prompts::system_prompt_add_extra_instructions(
-                crate::app_state::AppState::from_gcx(gcx.clone()).await,
-                sp_text,
-                get_tools_for_mode(gcx.clone(), "configurator", None)
-                    .await
-                    .into_iter()
-                    .map(|t| t.tool_description().name)
-                    .collect(),
-                chat_meta,
-                &None,
-                "configurator",
-            )
-            .await,
-        ),
+        content: ChatContent::SimpleText(sp_text),
         ..Default::default()
     };
 

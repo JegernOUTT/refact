@@ -287,6 +287,9 @@ pub struct ToolCatalogGenerations {
     pub privacy: AtomicU64,
     pub capabilities: AtomicU64,
     result_authority_changes: tokio::sync::watch::Sender<()>,
+    /// Advances whenever a customization registry or fresh-chat modes are committed, after they
+    /// are readable: a catalog built from an older registry is never served under a later key.
+    pub registry_publication: AtomicU64,
 }
 
 impl ToolCatalogGenerations {
@@ -322,6 +325,10 @@ impl ToolCatalogGenerations {
     pub fn advance_capabilities(&self) {
         self.capabilities.fetch_add(1, Ordering::SeqCst);
         self.notify_result_authority_changed();
+    }
+
+    pub fn advance_registry_publication(&self) {
+        self.registry_publication.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -604,6 +611,7 @@ pub struct GlobalContext {
     pub scheduler_config: SchedulerConfig,
     pub hooks_config: HooksConfig,
     pub(crate) preamble_cache: crate::chat::preamble_cache::PreambleCache,
+    pub(crate) committed_registries: crate::yaml_configs::mode_scope::CommittedRegistries,
     pub(crate) prompt_hook_metadata: Arc<crate::ext::hooks_runner::PromptHookMetadataCache>,
     pub terminal_security_config: TerminalSecurityConfig,
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
@@ -1610,6 +1618,13 @@ pub async fn create_global_context(
         .unwrap();
     let (scheduler_config, hooks_config, terminal_security_config) =
         load_engine_global_config(&config_dir, &cmdline).await;
+    // Request paths only read customization; shipped defaults are installed here.
+    if let Err(error) =
+        crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(&config_dir)
+            .await
+    {
+        tracing::warn!("{error}");
+    }
     let trajectory_settings_path = crate::runtime_settings::settings_path(&config_dir);
     let trajectory_settings = crate::runtime_settings::load_from_path(&trajectory_settings_path)
         .await
@@ -1765,6 +1780,7 @@ pub async fn create_global_context(
         scheduler_config,
         hooks_config,
         preamble_cache: Default::default(),
+        committed_registries: Default::default(),
         prompt_hook_metadata: Default::default(),
         terminal_security_config,
         workspace_leases: Arc::new(StdMutex::new(Default::default())),
@@ -2169,6 +2185,7 @@ pub mod tests {
             let receipt = jobs
                 .submit_background(
                     crate::tool_jobs::JobBinding {
+                        scoped_authorization: None,
                         scope_keys: vec![],
                         chat_id: "shared-chat".into(),
                         tool_call_id: "same-call".into(),
@@ -2567,6 +2584,7 @@ pub mod tests {
             scheduler_config: SchedulerConfig::default(),
             hooks_config: HooksConfig::default(),
             preamble_cache: Default::default(),
+            committed_registries: Default::default(),
             prompt_hook_metadata: Default::default(),
             terminal_security_config: TerminalSecurityConfig::default(),
             workspace_leases: Arc::new(StdMutex::new(Default::default())),

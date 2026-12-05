@@ -95,6 +95,16 @@ pub struct TaskBoard {
     pub card_attempt_generations: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pre_session_failures: std::collections::BTreeMap<String, PreSessionFailure>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub retired_workers: std::collections::BTreeMap<String, RetiredWorker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredWorker {
+    pub card_id: String,
+    pub agent_id: String,
+    pub retired_at_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -793,6 +803,7 @@ impl Default for TaskBoard {
             planner_replies: std::collections::BTreeMap::new(),
             card_attempt_generations: std::collections::BTreeMap::new(),
             pre_session_failures: std::collections::BTreeMap::new(),
+            retired_workers: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -947,6 +958,8 @@ impl AbVariants {
 pub struct TeamMember {
     pub role: String,
     pub agent_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub agent_branch: Option<String>,
     pub status: Option<String>,
 }

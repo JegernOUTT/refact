@@ -616,6 +616,7 @@ fn goal_verifier_prepare_inputs_from_parts(
     let sampling_parameters = verifier_sampling_parameters(&thread);
     let options = ChatPrepareOptions {
         prepend_system_prompt: false,
+        pinned_mode_scope: None,
         allow_at_commands: false,
         allow_tool_prerun: false,
         supports_tools: true,

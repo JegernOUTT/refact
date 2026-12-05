@@ -54,9 +54,9 @@ resolver = "2"
 [workspace.dependencies]
 sysinfo = { version = "0.35.2", default-features = false, features = ["system"] }
 schemars = { version = "1.2", features = ["derive"] }
-monty = "=1.6.0"
-monty-types = { version = "=1.6.0", features = ["tzdb"] }
-monty-type-checking = "=1.6.0"
+monty = "=1.7.0"
+monty-types = { version = "=1.7.0", features = ["tzdb"] }
+monty-type-checking = "=1.7.0"
 hmac = "0.13"
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }

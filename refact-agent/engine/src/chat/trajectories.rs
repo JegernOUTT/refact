@@ -83,6 +83,26 @@ pub(crate) async fn lock_trajectory_backing(path: &Path) -> Result<std::fs::File
         .map_err(|reason| format!("Trajectory backing is unavailable: {reason:?}"))
 }
 
+/// Revalidate the staged source bytes under the same lock used by all
+/// cooperating writers. Keep the returned guard until publication completes.
+pub(super) async fn lock_restore_backing_for_publication(
+    path: &Path,
+    staged: super::persistence::FilePin,
+    expected: Option<&TrajectoryDiskPin>,
+) -> Result<Option<std::fs::File>, String> {
+    let guard = wait_trajectory_backing(path).await?;
+    if let Some(expected) = expected {
+        if expected.path() != Some(path) || expected.refreshed().await != *expected {
+            return Ok(None);
+        }
+    }
+    let path = path.to_path_buf();
+    let current = tokio::task::spawn_blocking(move || super::persistence::file_pin(&path))
+        .await.map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok((staged.is_some() && current == staged).then_some(guard))
+}
+
 /// Like `lock_trajectory_backing`, but rides out a save that briefly holds the backing.
 pub(crate) async fn wait_trajectory_backing(path: &Path) -> Result<std::fs::File, String> {
     use refact_runtime_api::event_bus::payload::ChatPersistenceFailure;
@@ -851,6 +871,8 @@ pub struct LoadedTrajectory {
     pub auto_approve_editing_tools_present: bool,
     pub auto_approve_dangerous_commands_present: bool,
     pub transition_identity_repaired: bool,
+    pub admission_scope: Option<refact_chat_api::AdmissionScope>,
+    pub empty_prompt_governance: Option<refact_chat_api::EmptyPromptGovernance>,
 }
 
 #[derive(Clone)]
@@ -910,6 +932,11 @@ impl LoadedTrajectory {
             auto_approve_editing_tools_present: true,
             auto_approve_dangerous_commands_present: true,
             transition_identity_repaired: false,
+            admission_scope: session
+                .admission_scope
+                .as_ref()
+                .map(crate::yaml_configs::mode_scope::ModeScope::to_admission),
+            empty_prompt_governance: session.empty_prompt_governance.clone(),
         }
     }
 
@@ -999,6 +1026,11 @@ pub(crate) fn trajectory_snapshot_with(
     });
     snapshot.pending_deliveries = session.pending_deliveries_for_snapshot();
     snapshot.dropped_deliveries = session.dropped_deliveries_for_snapshot();
+    snapshot.admission_scope = session
+        .admission_scope
+        .as_ref()
+        .map(crate::yaml_configs::mode_scope::ModeScope::to_admission);
+    snapshot.empty_prompt_governance = session.empty_prompt_governance.clone();
     span.finish(
         PerfOutcome::Success,
         None,
@@ -1071,8 +1103,31 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Mode defaults from the chat's own scope, resolved without waiting; a chat whose scope cannot
+/// be known now keeps its thread unchanged.
 pub async fn apply_mode_defaults_to_thread(
     gcx: Arc<GlobalContext>,
+    thread: &mut ThreadParams,
+    auto_approve_editing_present: bool,
+    auto_approve_dangerous_present: bool,
+) {
+    let Some(scope) = crate::yaml_configs::mode_scope::chat_mode_scope(&gcx, thread) else {
+        return;
+    };
+    apply_mode_defaults_in_scope(
+        gcx,
+        &scope,
+        thread,
+        auto_approve_editing_present,
+        auto_approve_dangerous_present,
+    )
+    .await;
+}
+
+/// Mode defaults resolved in `scope`, for a caller that knows the chat's scope.
+pub(crate) async fn apply_mode_defaults_in_scope(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
     thread: &mut ThreadParams,
     auto_approve_editing_present: bool,
     auto_approve_dangerous_present: bool,
@@ -1080,12 +1135,9 @@ pub async fn apply_mode_defaults_to_thread(
     if auto_approve_editing_present && auto_approve_dangerous_present {
         return;
     }
-    if let Some(mode_config) = crate::yaml_configs::customization_registry::get_mode_config(
-        gcx.clone(),
-        &thread.mode,
-        None,
-    )
-    .await
+    if let Some(mode_config) =
+        crate::yaml_configs::mode_scope::committed_mode_config(&gcx, scope, &thread.mode, None)
+            .await
     {
         let defaults = &mode_config.thread_defaults;
         if !auto_approve_editing_present {
@@ -2381,7 +2433,7 @@ async fn nested_chat_folder_candidate_paths(
     existing_trajectory_paths_in_dirs(list_chat_folder_dirs(&gcx).await, chat_id).await
 }
 
-struct ValidTrajectoryCandidate {
+pub(super) struct ValidTrajectoryCandidate {
     path: PathBuf,
     content: String,
     json: serde_json::Value,
@@ -2860,21 +2912,44 @@ async fn find_trajectory_or_buddy_file(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
 ) -> Option<ValidTrajectoryCandidate> {
-    validate_trajectory_id(chat_id).ok()?;
+    find_trajectory_candidate_with_worker_refusal(gcx, chat_id, false).await.ok().flatten()
+}
+
+async fn find_trajectory_candidate_with_worker_refusal(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+    refuse_invalid_worker: bool,
+) -> Result<Option<ValidTrajectoryCandidate>, InvalidWorkerBacking> {
+    if validate_trajectory_id(chat_id).is_err() {
+        return Ok(None);
+    }
     if let Some(found) = first_normal_trajectory_candidate(gcx.clone(), chat_id).await {
-        return Some(found);
+        return Ok(Some(found));
     }
     let mut candidates = task_trajectory_candidate_paths(gcx.clone(), chat_id).await;
+    let task_count = candidates.len();
     if let Ok(buddy_dir) = get_buddy_conversations_dir(gcx.clone()).await {
         if let Some(buddy_path) = safe_trajectory_file_in_dir(&buddy_dir, chat_id).await {
             candidates.push(buddy_path);
         }
     }
-    if let Some(found) = first_valid_trajectory_candidate(candidates, chat_id).await {
-        return Some(found);
+    let mut invalid_worker = false;
+    for (index, path) in candidates.into_iter().enumerate() {
+        if let Some(found) = read_valid_trajectory_candidate(path.clone(), chat_id).await {
+            return Ok(Some(found));
+        }
+        if refuse_invalid_worker && !invalid_worker && index < task_count {
+            invalid_worker = is_worker_backing(gcx.clone(), &path).await;
+        }
     }
-    let nested = nested_chat_folder_candidate_paths(gcx, chat_id).await;
-    first_valid_trajectory_candidate(nested, chat_id).await
+    let nested = nested_chat_folder_candidate_paths(gcx.clone(), chat_id).await;
+    let found = first_valid_trajectory_candidate(nested, chat_id).await;
+    if found.is_none() && refuse_invalid_worker
+        && (invalid_worker || has_unsafe_worker_leaf(gcx, chat_id).await)
+    {
+        return Err(InvalidWorkerBacking);
+    }
+    Ok(found)
 }
 
 async fn read_existing_trajectory_object(
@@ -3085,6 +3160,8 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "goal_verification_blocked_until_ms"
             | "browser_meta"
             | "app_workspace"
+            | "admission_scope"
+            | "empty_prompt_governance"
             | "persistence"
             | INITIAL_PLANNER_CREATION_KEY
     )
@@ -3679,7 +3756,7 @@ pub(crate) async fn normalize_legacy_planner_copy(
     }
 }
 
-async fn load_trajectory_candidate(
+pub(super) async fn load_trajectory_candidate(
     gcx: Arc<GlobalContext>,
     chat_id: &str,
     candidate: ValidTrajectoryCandidate,
@@ -3981,6 +4058,7 @@ async fn load_pinned_trajectory(
     };
 
     let thread = ThreadParams {
+        admission_scope: None,
         id: chat_id.to_string(),
         title: t
             .get("title")
@@ -4187,6 +4265,12 @@ async fn load_pinned_trajectory(
         auto_approve_editing_tools_present,
         auto_approve_dangerous_commands_present,
         transition_identity_repaired: transition_prefix_repaired,
+        admission_scope: t
+            .get("admission_scope")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        empty_prompt_governance: t
+            .get("empty_prompt_governance")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
     })
 }
 
@@ -4215,6 +4299,60 @@ pub(crate) async fn snapshot_target_path(
         return Ok(existing.path);
     }
     safe_new_nested_trajectory_file(gcx, chat_id, root_chat_id, link_type).await
+}
+
+pub(super) struct InvalidWorkerBacking;
+
+pub(super) async fn find_session_restore_candidate(
+    gcx: Arc<GlobalContext>,
+    chat_id: &str,
+) -> Result<Option<ValidTrajectoryCandidate>, InvalidWorkerBacking> {
+    READ_ONLY_WORKSPACE_LOOKUP
+        .scope((), find_trajectory_candidate_with_worker_refusal(gcx, chat_id, true))
+        .await
+}
+
+async fn has_unsafe_worker_leaf(gcx: Arc<GlobalContext>, chat_id: &str) -> bool {
+    let roots = get_all_task_roots(gcx).await;
+    let name = format!("{chat_id}.json");
+    tokio::task::spawn_blocking(move || {
+        task_trajectory_containers_sync(&roots).into_iter().any(|container| {
+            let agents = container.join("agents");
+            task_trajectory_dirs_in_container_sync(&container).into_iter()
+                .filter(|dir| dir.starts_with(&agents))
+                .any(|dir| match std::fs::symlink_metadata(dir.join(&name)) {
+                    Ok(meta) => !meta.is_file() || meta.file_type().is_symlink(),
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                })
+        })
+    }).await.unwrap_or(true)
+}
+
+async fn is_worker_backing(gcx: Arc<GlobalContext>, path: &Path) -> bool {
+    let roots = get_all_task_roots(gcx).await;
+    task_trajectory_context_from_path(path, &roots).is_some_and(|(_, role, _)| role == "agents")
+}
+
+impl ValidTrajectoryCandidate {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) async fn is_worker_backing(&self, gcx: Arc<GlobalContext>) -> bool {
+        is_worker_backing(gcx, &self.path).await
+    }
+
+    pub(super) fn task_meta(&self) -> Option<TaskMeta> {
+        self.json.get("task_meta").and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    pub(super) fn parent_id(&self) -> Option<&str> {
+        self.json.get("parent_id").and_then(serde_json::Value::as_str)
+    }
+
+    pub(super) fn link_type(&self) -> Option<&str> {
+        self.json.get("link_type").and_then(serde_json::Value::as_str)
+    }
 }
 
 pub async fn load_trajectory_for_chat(
@@ -4344,6 +4482,8 @@ pub(crate) async fn rebind_persisted_task_agent(
         if gcx.chat_sessions.read().await.contains_key(chat_id) {
             return Ok(false);
         }
+        // The board is already held: try the shared backing lock, never wait.
+        let _backing = lock_trajectory_backing(&path).await?;
         crate::tasks::storage::require_regular_task_file(&path).await?;
         let body = fs::read_to_string(&path)
             .await
@@ -4788,6 +4928,8 @@ pub(crate) async fn save_initial_task_chat(
         pending_questions: Vec::new(),
         native_decision_receipts: Vec::new(),
         app_workspace: None,
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
 
     match persist_trajectory_snapshot(gcx, snapshot, None, false, None, creation, None).await? {
@@ -4892,6 +5034,8 @@ pub async fn save_trajectory_as_checked(
         pending_questions,
         native_decision_receipts,
         app_workspace: thread.app_workspace.clone(),
+        admission_scope: None,
+        empty_prompt_governance: None,
     };
     save_trajectory_snapshot(gcx, snapshot).await
 }
@@ -6416,22 +6560,41 @@ async fn persist_trajectory_snapshot(
     }))
 }
 
-pub(super) async fn bind_live_writer(
+pub(super) struct PreparedLiveWriter {
+    key: super::persistence::SourceKey,
+    relative: PathBuf,
+    path: PathBuf,
+    pin: super::persistence::FilePin,
+    existing_metadata: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+}
+
+impl PreparedLiveWriter {
+    pub(super) fn revoke_previous(self, app: &AppState) {
+        app.chat.sessions.3.revoke_current(&self.key);
+    }
+
+    pub(super) fn bind(
+        self,
+        app: &AppState,
+        session: &mut ChatSession,
+        owner: std::sync::Weak<AMutex<ChatSession>>,
+    ) -> Result<(), String> {
+        register_live_writer(
+            app, session, owner, self.key, self.relative, self.path, self.pin, self.existing_metadata,
+        )
+    }
+}
+
+pub(super) async fn prepare_live_writer(
     app: &AppState,
-    session_arc: &Arc<AMutex<ChatSession>>,
-) -> Result<(), String> {
+    thread: &refact_chat_api::ThreadParams,
+    open_binding: Option<(PathBuf, super::persistence::FilePin)>,
+) -> Result<Option<PreparedLiveWriter>, String> {
     use super::persistence::{SourceKey, SourceKind};
-    if session_arc.lock().await.persistence_source.is_some() {
-        return Ok(());
-    }
-    let (thread, open_binding) = {
-        let session = session_arc.lock().await;
-        (session.thread.clone(), session.persistence_binding.clone())
-    };
     if is_internal_trace_link_type(thread.link_type.as_deref()) {
-        return Ok(());
+        return Ok(None);
     }
-    let (path, pin) = match open_binding.clone() {
+    let (path, pin) = match open_binding {
         Some(open) => open,
         None => (
             snapshot_target_path(
@@ -6468,24 +6631,63 @@ pub(super) async fn bind_live_writer(
         kind,
         chat_id: thread.id.clone(),
     };
-    let weak = Arc::downgrade(session_arc);
+    Ok(Some(PreparedLiveWriter { key, relative, path, pin, existing_metadata }))
+}
+
+/// Copy visible prose, never the source's active prompt, tools, attachments,
+/// incomplete tool exchanges, worktree, task metadata, or goal state.
+pub(super) fn detached_worker_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut history: Vec<_> = messages.iter().filter_map(|message| {
+        if !matches!(message.role.as_str(), "user" | "assistant")
+            || matches!(&message.content, crate::call_validation::ChatContent::ContextFiles(_))
+        {
+            return None;
+        }
+        let text = message.content.content_text_only();
+        (!text.trim().is_empty()).then(|| ChatMessage::new(message.role.clone(), text))
+    }).collect();
+    history.push(ChatMessage::new("cd_instruction".into(),
+        "Task custody transferred. This is an ordinary conversation with copied text for reference only. Do not resume the old task, operate on its checkout or board, replay its tools, or claim its work. For task work, ask the active planner to assign a new worker. You can discuss the history or yield.".into(),
+    ));
+    history
+}
+
+/// Drop only this attempt's trajectory writer. History remains available in
+/// memory and on disk; no task/worktree state is modified here.
+pub(super) fn retire_worker_writer(session: &mut ChatSession) {
+    if let Some(source) = session.persistence_source.take() {
+        source.revoke();
+    }
+    session.worker_restore_authority = super::types::WorkerRestoreAuthority::RetiredHistorical;
+    session.persistence_binding = None;
+    session.trajectory_dirty = false;
+}
+
+pub(super) async fn bind_live_writer(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+) -> Result<(), String> {
+    let (thread, open_binding) = {
+        let session = session_arc.lock().await;
+        if session.persistence_source.is_some()
+            || session.worker_restore_authority == super::types::WorkerRestoreAuthority::RetiredHistorical
+        {
+            return Ok(());
+        }
+        (session.thread.clone(), session.persistence_binding.clone())
+    };
+    let Some(writer) = prepare_live_writer(app, &thread, open_binding.clone()).await? else {
+        return Ok(());
+    };
     let mut session = session_arc.lock().await;
     if session.closed
         || session.persistence_binding != open_binding
         || session.persistence_source.is_some()
+        || session.worker_restore_authority == super::types::WorkerRestoreAuthority::RetiredHistorical
     {
         return Ok(());
     }
-    register_live_writer(
-        app,
-        &mut session,
-        weak,
-        key,
-        relative,
-        path,
-        pin,
-        existing_metadata,
-    )
+    writer.bind(app, &mut session, Arc::downgrade(session_arc))
 }
 
 pub(super) fn bind_fresh_writer(
@@ -7856,20 +8058,63 @@ pub async fn check_external_reload_pending(
     gcx: Arc<GlobalContext>,
     session_arc: Arc<AMutex<ChatSession>>,
 ) {
-    drain_external_reload_pending(gcx, session_arc, false).await;
+    drain_external_reload_pending(gcx, session_arc).await;
 }
 
-pub(super) async fn reconcile_own_pending_update(
+pub(super) struct PreparedOwnReload {
+    expected: ExternalReloadPending,
+    source: TrajectorySourceIdentity,
+    pin: super::persistence::FilePin,
+}
+
+impl PreparedOwnReload {
+    pub(super) fn reconcile(self, session: &mut ChatSession) {
+        if !session.closed && can_apply_external_reload(session) {
+            ignore_own_trajectory_update(session, &self.source, self.pin, Some(&self.expected));
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static OWN_RELOAD_LOAD_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+pub(super) async fn prepare_own_pending_update(
     gcx: Arc<GlobalContext>,
-    session_arc: Arc<AMutex<ChatSession>>,
-) {
-    drain_external_reload_pending(gcx, session_arc, true).await;
+    session_arc: &Arc<AMutex<ChatSession>>,
+) -> Option<PreparedOwnReload> {
+    let (chat_id, source) = {
+        let session = session_arc.lock().await;
+        if session.closed || session.persistence_source.is_none() || is_active_buddy_session(&session)
+            || !can_apply_external_reload(&session)
+        {
+            return None;
+        }
+        let Some(ExternalReloadPending::Update { source }) = &session.external_reload_pending else {
+            return None;
+        };
+        if !source.matches_session(&session) {
+            return None;
+        }
+        (session.chat_id.clone(), source.clone())
+    };
+    #[cfg(test)]
+    if let Ok((entered, resume)) = OWN_RELOAD_LOAD_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        resume.notified().await;
+    }
+    let loaded = load_generic_trajectory_for_chat_matching_source(gcx, &chat_id, &source).await?;
+    Some(PreparedOwnReload {
+        expected: ExternalReloadPending::update(source),
+        source: TrajectorySourceIdentity::from_session_parts(&loaded.thread),
+        pin: loaded.source_pin,
+    })
 }
 
 async fn drain_external_reload_pending(
     gcx: Arc<GlobalContext>,
     session_arc: Arc<AMutex<ChatSession>>,
-    own_update_only: bool,
 ) {
     let (chat_id, pending) = {
         let mut session = session_arc.lock().await;
@@ -7881,13 +8126,6 @@ async fn drain_external_reload_pending(
         } else {
             None
         };
-        if own_update_only
-            && (session.closed
-                || session.persistence_source.is_none()
-                || !matches!(pending.as_ref(), Some(ExternalReloadPending::Update { source }) if source.matches_session(&session)))
-        {
-            return;
-        }
         if let Some(pending) = pending.as_ref() {
             if !pending_reload_source_matches_session(pending, &session) {
                 warn!(
@@ -7922,23 +8160,6 @@ async fn drain_external_reload_pending(
                 load_generic_trajectory_for_chat_matching_source(gcx.clone(), &chat_id, &source)
                     .await
             {
-                if own_update_only {
-                    let Ok(_transition) =
-                        super::worktree_lifecycle::try_transition_lock(&session_arc)
-                    else {
-                        return;
-                    };
-                    let mut session = session_arc.lock().await;
-                    if !session.closed && can_apply_external_reload(&session) {
-                        ignore_own_trajectory_update(
-                            &mut session,
-                            &TrajectorySourceIdentity::from_session_parts(&loaded.thread),
-                            loaded.source_pin,
-                            Some(&expected_pending),
-                        );
-                    }
-                    return;
-                }
                 apply_loaded_external_update_with_repair(
                     gcx.clone(),
                     session_arc.clone(),
@@ -7949,7 +8170,7 @@ async fn drain_external_reload_pending(
                     &format!("Applying pending external reload for {}", chat_id),
                 )
                 .await;
-            } else if !own_update_only {
+            } else {
                 let mut session = session_arc.lock().await;
                 if can_apply_external_reload(&session)
                     && session.external_reload_pending == Some(expected_pending)
@@ -9155,27 +9376,43 @@ pub(crate) fn task_context_from_task_meta(
         .unwrap_or((None, None, None, None))
 }
 
+type TitleRegistry = crate::yaml_configs::customization_types::ProjectRegistry;
+
+enum TitleLookup {
+    Legacy,
+    Committed(Option<TitleRegistry>),
+}
+
+impl TitleLookup {
+    async fn config(&self, gcx: &Arc<GlobalContext>) -> Option<crate::yaml_configs::customization_types::SubagentConfig> {
+        match self {
+            Self::Committed(registry) => registry.as_ref().and_then(|registry| {
+                crate::yaml_configs::customization_registry::resolve_subagent_for_model(
+                    registry, TITLE_GENERATION_SUBAGENT_ID, None,
+                )
+            }),
+            Self::Legacy => get_subagent_config(gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, None).await,
+        }
+    }
+}
+
 async fn generate_title_llm(
     gcx: Arc<GlobalContext>,
     messages: &[serde_json::Value],
     parent_chat_id: Option<&str>,
+    lookup: TitleLookup,
 ) -> Option<String> {
+    use crate::yaml_configs::customization_registry::COMMITTED_ANCILLARY;
+
     let context = build_title_generation_context(messages);
     if context.trim().is_empty() {
         return None;
     }
 
-    let subagent_config =
-        match get_subagent_config(gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, None).await {
-            Some(config) => config,
-            None => {
-                warn!(
-                    "subagent config '{}' not found",
-                    TITLE_GENERATION_SUBAGENT_ID
-                );
-                return None;
-            }
-        };
+    let Some(subagent_config) = lookup.config(&gcx).await else {
+        warn!("subagent config '{}' not found", TITLE_GENERATION_SUBAGENT_ID);
+        return None;
+    };
 
     let title_prompt = match subagent_config.messages.user_template.as_ref() {
         Some(prompt) => prompt,
@@ -9191,14 +9428,25 @@ async fn generate_title_llm(
     let prompt = format!("Chat conversation:\n{}\n\n{}", context, title_prompt);
     let chat_messages = vec![ChatMessage::new("user".to_string(), prompt)];
 
-    match run_subchat_once(
-        gcx,
-        TITLE_GENERATION_SUBAGENT_ID,
-        chat_messages,
-        crate::subchat::TraceParent::from_parts(parent_chat_id, None),
-    )
-    .await
-    {
+    let trace_parent = crate::subchat::TraceParent::from_parts(parent_chat_id, None);
+    let result = if let TitleLookup::Committed(Some(registry)) = lookup {
+        let config = COMMITTED_ANCILLARY.scope(
+            (gcx.clone(), registry), crate::subchat::resolve_subchat_config_with_parent(
+                gcx.clone(), TITLE_GENERATION_SUBAGENT_ID, false, None, None, None, None, None,
+                Some(vec![]), 1, false, None, "agent".into(), None, None, None, None, None, 0,
+            ),
+        ).await;
+        match config {
+            Ok(mut config) => {
+                config.trace_parent = trace_parent;
+                crate::subchat::run_subchat(gcx, chat_messages, config).await
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        run_subchat_once(gcx, TITLE_GENERATION_SUBAGENT_ID, chat_messages, trace_parent).await
+    };
+    match result {
         Ok(result) => {
             if let Some(last_msg) = result.messages.last() {
                 let raw_title = last_msg.content.content_text_only();
@@ -9277,10 +9525,17 @@ async fn apply_live_generated_title(
     maybe_save_trajectory_background(app.clone(), owner);
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static LIVE_TITLE_GATE: StdMutex<Option<(
+        tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>,
+    )>>;
+}
+
 pub(super) fn start_live_title(
     app: &AppState,
     owner: &Arc<AMutex<ChatSession>>,
-    live: &ChatSession,
+    live: &mut ChatSession,
 ) {
     if app.gcx.shutdown.is_cancelled()
         || live.closed
@@ -9326,9 +9581,19 @@ pub(super) fn start_live_title(
     let expected_title = live.thread.title.clone();
     let owner = Arc::downgrade(owner);
     let app = app.clone();
-    tokio::spawn(async move {
+    let lookup = live.committed_dispatch_modes().map_or(TitleLookup::Legacy, |modes| {
+        TitleLookup::Committed(crate::yaml_configs::customization_registry::committed_registry(&app.gcx, &modes))
+    });
+    #[cfg(test)]
+    let gate = LIVE_TITLE_GATE.try_with(|gate| gate.lock().unwrap().take()).ok().flatten();
+    live.track_post_turn_task(tokio::spawn(async move {
+        #[cfg(test)]
+        if let Some((started, release)) = gate {
+            started.send(()).unwrap();
+            let _ = release.await;
+        }
         let messages = [json!({"role":"user", "content": text})];
-        if let Some(title) = choose_generated_title(&app.gcx, &id, &messages).await {
+        if let Some(title) = choose_generated_title(&app.gcx, &id, &messages, lookup).await {
             apply_live_generated_title(
                 &app,
                 owner,
@@ -9340,20 +9605,21 @@ pub(super) fn start_live_title(
             )
             .await;
         }
-    });
+    }));
 }
 
 async fn choose_generated_title(
     gcx: &Arc<GlobalContext>,
     id: &str,
     messages: &[Value],
+    lookup: TitleLookup,
 ) -> Option<String> {
     let result = tokio::select! {
         biased;
         _ = gcx.shutdown.cancelled() => return None,
         result = tokio::time::timeout(
             TITLE_GENERATION_LLM_TIMEOUT,
-            generate_title_llm(gcx.clone(), messages, Some(id)),
+            generate_title_llm(gcx.clone(), messages, Some(id), lookup),
         ) => result,
     };
     match result {
@@ -9436,7 +9702,7 @@ async fn run_title_generation_task(
     if already_generated || !is_placeholder_title(&data.title) {
         return;
     }
-    let Some(title) = choose_generated_title(&gcx, &id, &messages).await else {
+    let Some(title) = choose_generated_title(&gcx, &id, &messages, TitleLookup::Legacy).await else {
         return;
     };
     if has_open_title_source(&app, &id, &source).await {
@@ -9543,7 +9809,7 @@ fn spawn_task_name_generation_task(
             return;
         }
 
-        let generated_name = generate_title_llm(gcx.clone(), &messages, None).await;
+        let generated_name = generate_title_llm(gcx.clone(), &messages, None, TitleLookup::Legacy).await;
         let name = match generated_name {
             Some(n) => n,
             None => match extract_first_user_message(&messages) {
@@ -14731,6 +14997,8 @@ mod tests {
             wake_up_at: None,
             waiting_for_card_ids: Vec::new(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         }
     }
 
@@ -17551,6 +17819,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn g_live_title_is_cancelled_on_session_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, app) = make_app_with_workspace(dir.path()).await;
+        let session = Arc::new(AMutex::new(ChatSession::new("g-close-title".into())));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (mut release_tx, release_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut live = session.lock().await;
+            live.add_message(ChatMessage::new("user".into(), "G title question".into()));
+            LIVE_TITLE_GATE.sync_scope(StdMutex::new(Some((started_tx, release_rx))), || {
+                start_live_title(&app, &session, &mut live);
+            });
+            assert_eq!(live.post_turn_task_handles.len(), 1);
+        }
+        started_rx.await.unwrap();
+        {
+            let mut live = session.lock().await;
+            assert!(!live.post_turn_task_handles[0].is_finished());
+            live.close_event_channel();
+            assert!(live.post_turn_task_handles.is_empty());
+        }
+        release_tx.closed().await;
+        assert!(release_tx.send(()).is_err(), "session close must drop the held title future");
+    }
+
+    #[tokio::test]
+    async fn g_title_lookup_uses_only_its_committed_scope_snapshot() {
+        use crate::http::routers::v1::client_state::refresh;
+        use crate::yaml_configs::customization_registry::committed_registry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut snapshots = Vec::new();
+        for (name, template) in [("first", "Title template A"), ("second", "Title template B")] {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let root = dunce::canonicalize(root).unwrap();
+            *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+            gcx.client_state_refresh.modes_changed();
+            refresh::publish_current_modes_for_test(&gcx).await;
+            let modes = gcx.client_state_refresh.committed_chat_modes(Some(&root)).unwrap();
+            let config = serde_yaml::from_str(&format!(
+                "schema_version: 1\nid: title_generation\nmessages:\n  user_template: {template}\n",
+            )).unwrap();
+            let mut ancillary = TitleRegistry::default();
+            ancillary.subagents.insert(TITLE_GENERATION_SUBAGENT_ID.into(), config);
+            gcx.project_registry_cache.write().unwrap().insert(root, ancillary);
+            snapshots.push(TitleLookup::Committed(committed_registry(&gcx, &modes)));
+        }
+        for (lookup, expected) in snapshots.iter().zip(["Title template A", "Title template B"]) {
+            let config = lookup.config(&gcx).await.unwrap();
+            assert_eq!(config.messages.user_template.as_deref(), Some(expected));
+        }
+        assert_eq!(gcx.client_state_refresh.legacy_modes_load_count(), 0);
+    }
+
+    #[tokio::test]
     async fn live_title_updates_while_writer_and_claimed_send_are_held() {
         let dir = tempfile::tempdir().unwrap();
         let (_, app) = make_app_with_workspace(dir.path()).await;
@@ -17572,7 +17897,7 @@ mod tests {
                 "Generic active request".into(),
             ));
             live.trajectory_events_tx = Some(app.chat.trajectory_events_tx.clone());
-            start_live_title(&app, &session_arc, &live);
+            start_live_title(&app, &session_arc, &mut live);
         }
         let event = wait_for_trajectory_event(&mut rx, chat_id).await;
         let title = event.title.unwrap();
@@ -17676,8 +18001,8 @@ mod tests {
             .insert(chat_id.to_string(), session_arc.clone());
 
         {
-            let live = session_arc.lock().await;
-            start_live_title(&app, &session_arc, &live);
+            let mut live = session_arc.lock().await;
+            start_live_title(&app, &session_arc, &mut live);
         }
         wait_for_session_title(&session_arc, expected_title).await;
         {
@@ -20749,6 +21074,7 @@ mod tests {
             thread: ThreadParams {
                 recovery_policy: None,
                 generation_baseline: None,
+                admission_scope: None,
                 id: "test-123".to_string(),
                 title: "Test Thread".to_string(),
                 model: "gpt-4".to_string(),
@@ -20824,6 +21150,7 @@ mod tests {
             recent_request_ids_set: std::collections::HashSet::new(),
             persistence_history: Default::default(),
             persistence_source: None,
+            worker_restore_authority: crate::chat::types::WorkerRestoreAuthority::Current,
             persistence_binding: None,
             abort_flag: Arc::new(AtomicBool::new(false)),
             delivery_capacity: Arc::new(Notify::new()),
@@ -20840,6 +21167,10 @@ mod tests {
             task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
+            memories_deferred: false,
+            admission_scope: None,
+            empty_prompt_governance: None,
+            scope_binding: Default::default(),
             work_capsule_state: Default::default(),
             work_catalog_publisher: Default::default(),
             work_catalog_signature: Default::default(),
@@ -21021,6 +21352,7 @@ mod tests {
             recent_request_ids_set: std::collections::HashSet::new(),
             persistence_history: Default::default(),
             persistence_source: None,
+            worker_restore_authority: crate::chat::types::WorkerRestoreAuthority::Current,
             persistence_binding: None,
             abort_flag: Arc::new(AtomicBool::new(false)),
             delivery_capacity: Arc::new(Notify::new()),
@@ -21037,6 +21369,10 @@ mod tests {
             task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
+            memories_deferred: false,
+            admission_scope: None,
+            empty_prompt_governance: None,
+            scope_binding: Default::default(),
             work_capsule_state: Default::default(),
             work_catalog_publisher: Default::default(),
             work_catalog_signature: Default::default(),
@@ -21929,6 +22265,8 @@ mod tests {
             wake_up_at: None,
             waiting_for_card_ids: Vec::new(),
             app_workspace: None,
+            admission_scope: None,
+            empty_prompt_governance: None,
         };
 
         save_trajectory_snapshot(gcx.clone(), snapshot)

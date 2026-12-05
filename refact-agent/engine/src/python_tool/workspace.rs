@@ -736,7 +736,7 @@ impl PythonWorkspace {
             schema: 1,
             generation: name.clone(),
             previous: previous.clone(),
-            dump_version: "monty-1.6.0".into(),
+            dump_version: "monty-1.7.0".into(),
             saved_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()

@@ -12,15 +12,16 @@ use crate::files_correction::{
 };
 use crate::scratchpads::scratchpad_utils::HasRagResults;
 use super::system_context::{
-    self, create_instruction_files_message, create_memories_message,
-    generate_git_info_prompt, gather_git_info, PROJECT_CONTEXT_MARKER,
+    self, create_instruction_files_message_with, create_memories_message, generate_git_info_prompt,
+    gather_git_info, PROJECT_CONTEXT_MARKER,
 };
 use crate::ext::skills_context::SkillsTrackingInfo;
 use crate::tools::tool_task_memory::{MemoryKind, MemoryNamespace, MemoryStatus, TaskMemoryFrontmatter};
 use crate::yaml_configs::project_information::load_project_information_config;
 use crate::call_validation::{ChatMessage, ChatContent, ContextFile, canonical_mode_id};
 use crate::tasks::storage::infer_task_id_from_chat_id;
-use crate::yaml_configs::customization_registry::{get_mode_config, map_legacy_mode_to_id};
+use crate::yaml_configs::customization_registry::map_legacy_mode_to_id;
+use crate::yaml_configs::mode_scope::{committed_mode_config, ModeScope};
 
 const BUDDY_PERSONALITY_MARKER: &str = "%BUDDY_PERSONALITY%";
 const BUDDY_PULSE_MARKER: &str = "buddy_project_memory_pulse";
@@ -32,27 +33,49 @@ struct BuddyPersonaCacheEntry {
     rendered: Arc<str>,
 }
 
-static BUDDY_PERSONA_CACHE: OnceLock<AMutex<HashMap<(String, String), BuddyPersonaCacheEntry>>> =
+static BUDDY_PERSONA_CACHE: OnceLock<AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>>> =
     OnceLock::new();
 
-fn buddy_persona_cache() -> &'static AMutex<HashMap<(String, String), BuddyPersonaCacheEntry>> {
+fn buddy_persona_cache() -> &'static AMutex<HashMap<(Option<PathBuf>, String, String), BuddyPersonaCacheEntry>> {
     BUDDY_PERSONA_CACHE.get_or_init(|| AMutex::new(HashMap::new()))
 }
 
+pub(crate) fn mode_unavailable_reason(mode_id: &str) -> String {
+    format!(
+        "Mode '{mode_id}' is unavailable: its definition was removed or cannot be loaded. \
+         Choose another mode for this chat and try again."
+    )
+}
+
+/// The mode's own prompt in the chat's scope (a new chat's scope when unknown), or the reason a
+/// turn in this mode must be refused.
+pub(crate) async fn resolve_mode_system_prompt(
+    app: AppState,
+    scope: Option<&ModeScope>,
+    mode_id: &str,
+    model_id: Option<&str>,
+) -> Result<String, String> {
+    let scope = scope
+        .cloned()
+        .unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
+    committed_mode_config(&app.gcx, &scope, mode_id, model_id)
+        .await
+        .map(|mode_config| mode_config.prompt)
+        .ok_or_else(|| mode_unavailable_reason(map_legacy_mode_to_id(mode_id)))
+}
+
+/// Estimates only; a request must use `resolve_mode_system_prompt`.
 pub async fn get_mode_system_prompt(
     app: AppState,
     mode_id: &str,
     model_id: Option<&str>,
 ) -> String {
-    let mode_id = map_legacy_mode_to_id(mode_id);
-
-    match get_mode_config(app.gcx.clone(), mode_id, model_id).await {
-        Some(mode_config) => mode_config.prompt,
-        None => {
-            tracing::warn!("Mode '{}' not found, using empty prompt", mode_id);
+    resolve_mode_system_prompt(app, None, mode_id, model_id)
+        .await
+        .unwrap_or_else(|reason| {
+            tracing::warn!("{reason} Using an empty prompt.");
             String::new()
-        }
-    }
+        })
 }
 
 pub async fn render_mode_plan_template(
@@ -495,6 +518,53 @@ pub async fn system_prompt_add_extra_instructions(
     task_meta: &Option<crate::chat::types::TaskMeta>,
     mode_id: &str,
 ) -> String {
+    system_prompt_add_extra_instructions_for(
+        app,
+        system_prompt,
+        tool_names,
+        chat_meta,
+        task_meta,
+        mode_id,
+        None,
+    )
+    .await
+}
+
+/// The project a prompt describes: the turn's scope when pinned, else the workspace's.
+async fn prompt_project_dirs(app: &AppState, pinned: Option<&PinnedPrompt<'_>>) -> Vec<std::path::PathBuf> {
+    match pinned {
+        Some(pinned) => pinned
+            .scope
+            .root()
+            .map(|root| vec![root.to_path_buf()])
+            .unwrap_or_default(),
+        None => get_unscoped_project_dirs(app.gcx.clone()).await,
+    }
+}
+
+/// A turn's pinned inputs to its prompt: its settings, its chat's mode scope and its command's
+/// tool allowance. With them, preparation reads nothing the chat may change meanwhile and never
+/// waits for the chat's lock.
+pub(crate) struct PinnedPrompt<'a> {
+    pub(crate) thread: &'a refact_chat_api::ThreadParams,
+    pub(crate) scope: &'a ModeScope,
+    pub(crate) allowed_tools: &'a [String],
+    /// The mode's prompt template the turn's policy was decided on: preparation renders it
+    /// instead of resolving the mode again.
+    pub(crate) template: Option<&'a str>,
+}
+
+/// `pinned` carries the turn's inputs when the caller holds them, as turn preparation does;
+/// otherwise they are read from the chat without waiting.
+pub(crate) async fn system_prompt_add_extra_instructions_for(
+    app: AppState,
+    system_prompt: String,
+    tool_names: HashSet<String>,
+    chat_meta: &call_validation::ChatMeta,
+    task_meta: &Option<crate::chat::types::TaskMeta>,
+    mode_id: &str,
+    pinned: Option<&PinnedPrompt<'_>>,
+) -> String {
     let include_project_info = chat_meta.include_project_info;
 
     // Load project information config to respect user settings
@@ -512,7 +582,14 @@ pub async fn system_prompt_add_extra_instructions(
     .await;
 
     if system_prompt.contains(BUDDY_PERSONALITY_MARKER) {
-        let buddy_block = buddy_persona_block(app.clone(), mode_id).await;
+        let persona_only = system_prompt.trim() == BUDDY_PERSONALITY_MARKER;
+        let buddy_block = buddy_persona_block(
+            app.clone(),
+            mode_id,
+            pinned.map(|pinned| pinned.scope),
+            persona_only,
+        )
+        .await;
         system_prompt = system_prompt.replace(BUDDY_PERSONALITY_MARKER, &buddy_block);
     }
 
@@ -531,9 +608,25 @@ pub async fn system_prompt_add_extra_instructions(
         }
     }
 
-    let thread = crate::tools::tool_python::prompt_thread(&app, &chat_meta.chat_id, mode_id).await;
-    let python_instructions =
-        python_instructions_for_tools(&app, &thread, &tool_names, None, false, false).await;
+    let thread = match pinned {
+        Some(pinned) => refact_chat_api::ThreadParams {
+            mode: mode_id.into(),
+            ..pinned.thread.clone()
+        },
+        None => crate::tools::tool_python::prompt_thread(&app, &chat_meta.chat_id, mode_id).await,
+    };
+    let python_instructions = python_instructions_for_tools(
+        &app,
+        &thread,
+        &tool_names,
+        None,
+        false,
+        false,
+        pinned.map_or(PromptAuthority::Live, |pinned| {
+            PromptAuthority::Allowance(pinned.allowed_tools, pinned.scope)
+        }),
+    )
+    .await;
     system_prompt = system_prompt.replace("%CODE_MODE%", &python_instructions);
 
     if system_prompt.contains("%MODELS_INFO%") {
@@ -552,7 +645,7 @@ pub async fn system_prompt_add_extra_instructions(
     // Respects config.sections.environment_instructions.enabled and max_chars
     if system_prompt.contains("%ENVIRONMENT_INFO%") {
         if include_project_info && config.sections.environment_instructions.enabled {
-            let project_dirs = get_unscoped_project_dirs(app.gcx.clone()).await;
+            let project_dirs = prompt_project_dirs(&app, pinned).await;
             let environments = system_context::detect_environments(&project_dirs).await;
             let mut env_instructions =
                 system_context::generate_environment_instructions(&environments);
@@ -569,7 +662,7 @@ pub async fn system_prompt_add_extra_instructions(
     // Respects config.sections.project_configs.enabled and max_items
     if system_prompt.contains("%PROJECT_CONFIGS%") {
         if include_project_info && config.sections.project_configs.enabled {
-            let project_dirs = get_unscoped_project_dirs(app.gcx.clone()).await;
+            let project_dirs = prompt_project_dirs(&app, pinned).await;
             let configs = system_context::find_project_configs(&project_dirs).await;
             let max_items = config.sections.project_configs.max_items.unwrap_or(30);
             let configs_to_show: Vec<_> = configs.into_iter().take(max_items).collect();
@@ -758,20 +851,40 @@ pub async fn system_prompt_add_extra_instructions(
     system_prompt
 }
 
-async fn buddy_persona_block(app: AppState, mode_id: &str) -> Arc<str> {
-    let Some(snapshot) = app.buddy_event_sink.snapshot().await else {
-        return Arc::from("");
-    };
+/// The persona is a project-bound snapshot. Never wait for a live Buddy writer: use the latest
+/// rendered snapshot committed for this project and refresh opportunistically when available.
+async fn buddy_persona_block(
+    app: AppState,
+    mode_id: &str,
+    scope: Option<&ModeScope>,
+    _persona_only: bool,
+) -> Arc<str> {
     let mode_id = map_legacy_mode_to_id(mode_id).to_string();
+    let project = scope.and_then(ModeScope::root).map(std::path::Path::to_path_buf);
+    let known = &app.gcx.preamble_cache;
+    let last = known.last_persona(&project, &mode_id);
+    let Some(snapshot) = app.buddy_event_sink.snapshot_nowait() else {
+        return last.unwrap_or_else(|| Arc::from(""));
+    };
+    let snapshot_project = snapshot.storage.as_ref().map(|storage| {
+        let root = std::path::Path::new(&storage.project_root);
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+    });
+    let foreign = snapshot_project != project;
+    if foreign {
+        return last.unwrap_or_else(|| Arc::from(""));
+    }
     let archetype_id = snapshot.state.personality.archetype_id.clone();
     let identity_name = snapshot.state.identity.name.clone();
     let version = refact_buddy_core::state::persona_cache_version();
-    let cache_key = (archetype_id, mode_id);
+    let cache_key = (project.clone(), archetype_id, mode_id.clone());
     let cache = buddy_persona_cache();
     let mut cache = cache.lock().await;
     if let Some(entry) = cache.get(&cache_key) {
         if entry.version == version && entry.identity_name == identity_name {
-            return Arc::clone(&entry.rendered);
+            let rendered = Arc::clone(&entry.rendered);
+            known.commit_persona(project, mode_id, Arc::clone(&rendered));
+            return rendered;
         }
     }
     let rendered: Arc<str> = refact_buddy_core::state::render_persona_block_with_style(
@@ -779,6 +892,7 @@ async fn buddy_persona_block(app: AppState, mode_id: &str) -> Arc<str> {
         snapshot.settings.personality_prompt.as_deref(),
     )
     .into();
+    known.commit_persona(project, mode_id, Arc::clone(&rendered));
     cache.insert(
         cache_key,
         BuddyPersonaCacheEntry {
@@ -791,7 +905,7 @@ async fn buddy_persona_block(app: AppState, mode_id: &str) -> Arc<str> {
 }
 
 #[cfg(test)]
-fn clear_buddy_persona_cache_for_tests() {
+pub(crate) fn clear_buddy_persona_cache_for_tests() {
     if let Some(cache) = BUDDY_PERSONA_CACHE.get() {
         if let Ok(mut cache) = cache.try_lock() {
             cache.clear();
@@ -904,6 +1018,38 @@ mod tests {
         app
     }
 
+    #[tokio::test]
+    async fn same_named_persona_snapshots_do_not_cross_project_cache() {
+        let _lock = prompt_test_lock().lock().await;
+        clear_buddy_persona_cache_for_tests();
+        let (_temp_a, app_a, project_a) = task_memory_test_app("persona-scope-a").await;
+        let (_temp_b, app_b, project_b) = task_memory_test_app("persona-scope-b").await;
+        async fn install_buddy(app: &AppState, root: &Path, name: &str) {
+            let mut state = refact_buddy_core::state::default_buddy_state();
+            state.identity.name = name.to_string();
+            state.personality.archetype_id = "helper_sprite".to_string();
+            state.personality.archetype_label = "Helper Sprite".to_string();
+            state.personality.vibe = "Playful, quirky, helpful".to_string();
+            state.personality.summary = "An energetic helper.".to_string();
+            state.personality.prompt = "Use warm humor.".to_string();
+            let (tx, _) = broadcast::channel(16);
+            let service = crate::buddy::actor::BuddyService::new(
+                root.canonicalize().unwrap(), state, BuddySettings::default(), Vec::new(),
+                RuntimeQueue::new(), tx, None,
+            );
+            *app.buddy.buddy.lock().await = Some(service);
+        }
+        install_buddy(&app_a, &project_a, "Project A Persona").await;
+        install_buddy(&app_b, &project_b, "Project B Persona").await;
+        let scope_a = ModeScope::Project(project_a.canonicalize().unwrap());
+        let scope_b = ModeScope::Project(project_b.canonicalize().unwrap());
+        let a = buddy_persona_block(app_a, "agent", Some(&scope_a), false).await;
+        let b = buddy_persona_block(app_b, "agent", Some(&scope_b), false).await;
+        assert!(a.contains("Project A Persona"), "{a}");
+        assert!(b.contains("Project B Persona"), "{b}");
+        assert!(!b.contains("Project A Persona"), "cross-project persona leak: {b}");
+    }
+
     async fn set_buddy_name(app: &AppState, name: &str) {
         let buddy_arc = app.buddy.buddy.clone();
         let mut lock = buddy_arc.lock().await;
@@ -950,8 +1096,10 @@ mod tests {
                 HashSet::new(),
                 "agent",
                 "model",
+                None,
             )
-            .await;
+            .await
+            .unwrap();
             if text == "no marker" {
                 assert_eq!(serde_json::to_vec(&messages[0]).unwrap(), before);
             } else {
@@ -1531,6 +1679,15 @@ mod tests {
 
 }
 
+use crate::tools::tools_list::ProviderToolCeiling;
+
+#[derive(Clone, Copy)]
+pub(super) enum PromptAuthority<'a> {
+    Live,
+    Allowance(&'a [String], &'a ModeScope),
+    Projected(&'a ProviderToolCeiling, &'a ModeScope),
+}
+
 async fn python_instructions_for_tools(
     app: &AppState,
     thread: &refact_chat_api::ThreadParams,
@@ -1538,22 +1695,39 @@ async fn python_instructions_for_tools(
     controls: Option<&[String]>,
     mcp_lazy: bool,
     restricted: bool,
+    authority: PromptAuthority<'_>,
 ) -> String {
+    use crate::tools::tools_list::{
+        provider_tool_ceiling, provider_tool_ceiling_with, provider_tools_restricted,
+    };
     if !tool_names.contains("python") {
         return String::new();
     }
-    let options =
-        crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
-    let engine = options.engine
-        && !restricted
-        && !crate::tools::tools_list::python_engine_hidden(app, &thread.id).await;
-    let authority = crate::tools::tools_list::provider_tool_ceiling(app, &thread.id).await;
+    let owned;
+    let owned_scope;
+    let (authority, scope) = match authority {
+        PromptAuthority::Projected(authority, scope) => (authority, scope),
+        PromptAuthority::Allowance(allowed, scope) => {
+            owned = provider_tool_ceiling_with(app, &thread.id, allowed.to_vec()).await;
+            (&owned, scope)
+        }
+        PromptAuthority::Live => {
+            let Ok(Some(binding)) = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread) else {
+                return String::new();
+            };
+            owned_scope = binding.resolve(&app.gcx);
+            owned = provider_tool_ceiling(app, &thread.id).await;
+            (&owned, &owned_scope)
+        }
+    };
+    let options = crate::python_tool::catalog_binding::BindOptions::for_bound_project(scope.root()).await;
+    let engine = options.engine && !restricted && !provider_tools_restricted(authority);
     let names = tool_names
         .iter()
-        .filter(|name| crate::tools::tools_list::provider_tool_allowed(&authority, name))
+        .filter(|name| crate::tools::tools_list::provider_tool_allowed(authority, name))
         .cloned()
         .collect();
-    let names = crate::tools::tool_python::prompt_tool_names(app, &names, thread).await;
+    let names = crate::tools::tool_python::prompt_tool_names_in_scope(app, &names, thread, Some(scope)).await;
     if !names.contains("python") {
         return String::new();
     }
@@ -1578,6 +1752,24 @@ pub(crate) async fn refresh_code_mode_prompt(
     active: bool,
     mcp_lazy: bool,
     restricted: bool,
+) {
+    refresh_code_mode_prompt_with(
+        app, messages, thread, execution_tools, provider_tools, active, mcp_lazy, restricted,
+        PromptAuthority::Live,
+    )
+    .await;
+}
+
+pub(super) async fn refresh_code_mode_prompt_with(
+    app: &AppState,
+    messages: &mut [ChatMessage],
+    thread: &refact_chat_api::ThreadParams,
+    execution_tools: &[refact_tool_api::ToolDesc],
+    provider_tools: &[refact_tool_api::ToolDesc],
+    active: bool,
+    mcp_lazy: bool,
+    restricted: bool,
+    authority: PromptAuthority<'_>,
 ) {
     let Some(system) = messages
         .first_mut()
@@ -1608,6 +1800,7 @@ pub(crate) async fn refresh_code_mode_prompt(
         active.then_some(controls.as_slice()),
         mcp_lazy,
         restricted,
+        authority,
     )
     .await;
     if let Some(range) = range {
@@ -1626,10 +1819,62 @@ pub async fn prepend_the_right_system_prompt_and_maybe_more_initial_messages(
     tool_names: HashSet<String>,
     mode_id: &str,
     model_id: &str,
-) -> (Vec<call_validation::ChatMessage>, SkillsTrackingInfo) {
-    prepend_with_workspace_discovery(app, messages, chat_meta, task_meta, stream_back_to_user, tool_names, mode_id, model_id, None).await
+    scope: Option<&ModeScope>,
+) -> Result<(Vec<call_validation::ChatMessage>, SkillsTrackingInfo), String> {
+    prepend_with_workspace_discovery(
+        app,
+        messages,
+        chat_meta,
+        task_meta,
+        stream_back_to_user,
+        tool_names,
+        mode_id,
+        model_id,
+        None,
+        scope,
+        None,
+    )
+    .await
+    .map(|prepared| (prepared.messages, prepared.skills))
 }
 
+pub(super) struct PreparedPreamble {
+    pub(super) messages: Vec<call_validation::ChatMessage>,
+    pub(super) skills: SkillsTrackingInfo,
+    /// Project memories were skipped: the index was busy and had no committed read.
+    pub(super) memories_deferred: bool,
+}
+
+/// The special-mode mixer consumes the turn's already scoped template and tool names.
+pub(super) async fn mix_special_mode_messages(
+    app: &AppState,
+    meta: &call_validation::ChatMeta,
+    messages: &mut Vec<ChatMessage>,
+    stream: &mut HasRagResults,
+    mut template: String,
+    tool_names: HashSet<String>,
+    scope: &ModeScope,
+    task_meta: &Option<crate::chat::types::TaskMeta>,
+    pinned: Option<&PinnedPrompt<'_>>,
+) {
+    let setup = canonical_mode_id(&meta.chat_mode).as_deref() == Ok("setup");
+    if setup {
+        template = crate::integrations::setup_chat::expand_setup_prompt(app.gcx.clone(), template).await;
+    }
+    let prompt = system_prompt_add_extra_instructions_for(
+        app.clone(), template, tool_names, meta, task_meta, &meta.chat_mode, pinned,
+    ).await;
+    if setup {
+        crate::integrations::setup_chat::mix_setup_messages(prompt, messages, stream);
+    } else {
+        crate::integrations::config_chat::mix_config_messages(
+            app.gcx.clone(), meta, prompt, scope, messages, stream,
+        ).await;
+    }
+}
+
+/// Err refuses the request: a missing system prompt would come from a mode that cannot be
+/// resolved, and is never replaced with an empty one. Project instructions follow `scope`.
 pub(super) async fn prepend_with_workspace_discovery(
     app: AppState,
     mut messages: Vec<call_validation::ChatMessage>,
@@ -1640,10 +1885,16 @@ pub(super) async fn prepend_with_workspace_discovery(
     mode_id: &str,
     model_id: &str,
     discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
-) -> (Vec<call_validation::ChatMessage>, SkillsTrackingInfo) {
+    scope: Option<&ModeScope>,
+    pinned: Option<&PinnedPrompt<'_>>,
+) -> Result<PreparedPreamble, String> {
     if messages.is_empty() {
         tracing::error!("What's that? Messages list is empty");
-        return (messages, SkillsTrackingInfo::default());
+        return Ok(PreparedPreamble {
+            messages,
+            skills: SkillsTrackingInfo::default(),
+            memories_deferred: false,
+        });
     }
 
     let have_system = messages
@@ -1673,39 +1924,31 @@ pub(super) async fn prepend_with_workspace_discovery(
     if !have_system {
         let canonical_mode =
             canonical_mode_id(&chat_meta.chat_mode).unwrap_or_else(|_| "agent".to_string());
+        let base_prompt = match pinned.and_then(|pinned| pinned.template) {
+            Some(template) => template.to_owned(),
+            None => resolve_mode_system_prompt(app.clone(), scope, mode_id, Some(model_id)).await?,
+        };
         match canonical_mode.as_str() {
-            "configurator" => {
-                crate::integrations::config_chat::mix_config_messages(
-                    app.gcx.clone(),
-                    &chat_meta,
-                    &mut messages,
-                    stream_back_to_user,
-                )
-                .await;
-            }
-            "setup" => {
-                crate::integrations::setup_chat::mix_setup_messages(
-                    app.gcx.clone(),
-                    &chat_meta,
-                    &mut messages,
-                    stream_back_to_user,
-                )
-                .await;
+            "configurator" | "setup" => {
+                let effective_scope = scope.cloned().unwrap_or_else(|| ModeScope::for_new_chat(&app.gcx));
+                mix_special_mode_messages(
+                    &app, chat_meta, &mut messages, stream_back_to_user, base_prompt, tool_names,
+                    &effective_scope, task_meta, pinned,
+                ).await;
             }
             _ => {
-                let base_prompt =
-                    get_mode_system_prompt(app.clone(), mode_id, Some(model_id)).await;
                 let startup = crate::ext::skill_activation::StartupWorkflow::for_prompt(
                     &canonical_mode,
                     &base_prompt,
                 );
-                let system_message_content = system_prompt_add_extra_instructions(
+                let system_message_content = system_prompt_add_extra_instructions_for(
                     app.clone(),
                     base_prompt,
                     tool_names,
                     chat_meta,
                     task_meta,
                     mode_id,
+                    pinned,
                 )
                 .await;
                 let mut msg = ChatMessage {
@@ -1723,9 +1966,30 @@ pub(super) async fn prepend_with_workspace_discovery(
     }
 
     let skills_tracking = SkillsTrackingInfo::default();
+    let mut memories_deferred = false;
     if chat_meta.include_project_info && !have_project_context {
-        if let Err(error) = gather_and_inject_system_context(&app, &mut messages, stream_back_to_user, discovery).await {
-            tracing::warn!("Failed to gather system context: {}", error);
+        let roots = match scope {
+            Some(scope) => scope
+                .root()
+                .map(|root| vec![root.to_path_buf()])
+                .unwrap_or_default(),
+            None => get_unscoped_project_dirs(app.gcx.clone()).await,
+        };
+        match gather_and_inject_system_context(
+            &app,
+            &mut messages,
+            stream_back_to_user,
+            &roots,
+            discovery,
+        )
+        .await
+        {
+            Ok(deferred) => {
+                memories_deferred = deferred;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to gather system context: {}", e);
+            }
         }
     } else if !chat_meta.include_project_info {
         tracing::info!("Skipping project/system context injection (include_project_info=false)");
@@ -1758,7 +2022,11 @@ pub(super) async fn prepend_with_workspace_discovery(
         "\n\nSYSTEM PROMPT MIXER chat_mode={:?}",
         chat_meta.chat_mode
     );
-    (messages, skills_tracking)
+    Ok(PreparedPreamble {
+        messages,
+        skills: skills_tracking,
+        memories_deferred,
+    })
 }
 
 const TASK_MEMORIES_CONTEXT_MARKER: &str = "task_memories_context";
@@ -2446,6 +2714,7 @@ async fn run_task_briefing_subchat(
                     buddy_meta: None,
                     step_progress: None,
                     trace_parent: crate::subchat::TraceParent::unattributed(),
+                    bound_scope: None,
                 };
                 let result = crate::subchat::run_subchat(app.gcx.clone(), messages, config).await?;
                 let briefing = result
@@ -2526,16 +2795,22 @@ fn insert_task_context_message(
     insert_pos
 }
 
+/// Also reports whether project memories were deferred because the index was busy.
 async fn gather_and_inject_system_context(
     app: &AppState,
     messages: &mut Vec<ChatMessage>,
     stream_back_to_user: &mut HasRagResults,
+    roots: &[PathBuf],
     discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
-) -> Result<(), String> {
-    let (instruction_files, memories) = system_context::gather_preamble_context(app.gcx.clone(), discovery).await;
+) -> Result<bool, String> {
+    let (instruction_files, memories) =
+        system_context::gather_preamble_context(app.gcx.clone(), roots, discovery).await;
+    let memories_deferred = memories.is_none();
+    let memories = memories.unwrap_or_default();
 
     if !instruction_files.is_empty() {
-        match create_instruction_files_message(&instruction_files).await {
+        let committed = discovery.map(system_context::WorkspaceInstructionDiscovery::contents);
+        match create_instruction_files_message_with(&instruction_files, committed).await {
             Ok(instr_msg) => {
                 let insert_pos = messages
                     .iter()
@@ -2591,7 +2866,17 @@ async fn gather_and_inject_system_context(
         .iter()
         .any(|m| m.role == "context_file" && m.tool_call_id == BUDDY_PULSE_MARKER);
     if !have_buddy_pulse {
-        if let Some(pulse_msg) = app.buddy_event_sink.build_pulse_message().await {
+        let pulse = app.buddy_event_sink.build_pulse_message().await;
+        // A pulse from another project's Buddy never informs this chat's scope.
+        let pulse = pulse.filter(|message| {
+            crate::buddy::pulse_inject::pulse_project(message).is_none_or(|project| {
+                let project = std::fs::canonicalize(&project).unwrap_or(project);
+                roots
+                    .iter()
+                    .any(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()) == project)
+            })
+        });
+        if let Some(pulse_msg) = pulse {
             let insert_pos = messages
                 .iter()
                 .position(|m| {
@@ -2606,7 +2891,8 @@ async fn gather_and_inject_system_context(
         }
     }
 
-    Ok(())
+    // Skill activation is refreshed at dispatch, not inserted into the preamble.
+    Ok(memories_deferred)
 }
 
 pub async fn inject_task_memories(

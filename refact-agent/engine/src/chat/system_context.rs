@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use git2::Repository;
 use crate::at_commands::at_tree::TreeNode;
 use crate::call_validation::{ChatMessage, ChatContent, ContextFile};
 use crate::files_correction::{get_unscoped_project_dirs, paths_from_anywhere};
-use crate::memories::{load_memories_by_tags_from_index, MemoRecord};
+use crate::memories::MemoRecord;
 use crate::yaml_configs::project_information::{load_project_information_config, override_key};
 
 pub const PROJECT_CONTEXT_MARKER: &str = "project_context";
@@ -787,15 +787,34 @@ fn find_instruction_files_recursive(
 pub(crate) struct WorkspaceInstructionDiscovery {
     roots: Vec<PathBuf>,
     files: Vec<InstructionFile>,
+    /// Committed bytes of the discovered files, used when a file vanishes before a newer
+    /// discovery replaces this one.
+    contents: HashMap<String, String>,
 }
 
 impl WorkspaceInstructionDiscovery {
-    pub(crate) async fn collect(cache_dir: PathBuf, workspace: Vec<PathBuf>) -> Result<Self, String> {
+    pub(crate) async fn collect(roots: Vec<PathBuf>) -> Result<Self, String> {
         tokio::task::spawn_blocking(move || {
-            let roots = crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &workspace);
             let files = discover_workspace_instruction_files(&roots);
-            Self { roots, files }
-        }).await.map_err(|error| error.to_string())
+            let contents = files
+                .iter()
+                .filter_map(|file| {
+                    let content = std::fs::read_to_string(&file.file_path).ok()?;
+                    Some((file.file_path.clone(), content))
+                })
+                .collect();
+            Self {
+                roots,
+                files,
+                contents,
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn contents(&self) -> &HashMap<String, String> {
+        &self.contents
     }
 }
 
@@ -1640,22 +1659,38 @@ pub async fn gather_system_context(
     })
 }
 
+/// Instruction files of the chat's `project_dirs` and its project memories; memories are `None`
+/// when the index is busy without a committed read.
 pub(crate) async fn gather_preamble_context(
     gcx: Arc<GlobalContext>,
+    project_dirs: &[PathBuf],
     discovery: Option<&WorkspaceInstructionDiscovery>,
-) -> (Vec<InstructionFile>, Vec<MemoRecord>) {
+) -> (Vec<InstructionFile>, Option<Vec<MemoRecord>>) {
     let config = load_project_information_config(gcx.clone()).await;
     if !config.enabled {
-        return (vec![], vec![]);
+        return (vec![], Some(vec![]));
     }
     let project_dirs = match discovery {
         Some(discovery) => discovery.roots.clone(),
-        None => get_unscoped_project_dirs(gcx.clone()).await,
+        None => project_dirs.to_vec(),
     };
-    tokio::join!(
-        gather_context_instruction_files(&config, &project_dirs, discovery),
-        gather_context_memories(gcx, &config, &project_dirs),
+    let memories = committed_context_memories(&gcx, &config, &project_dirs);
+    (
+        gather_context_instruction_files(&config, &project_dirs, discovery).await,
+        memories,
     )
+}
+
+/// Project memories for a later preparation; `None` while they are still unavailable.
+pub(crate) async fn committed_preamble_memories(
+    gcx: Arc<GlobalContext>,
+    project_dirs: &[PathBuf],
+) -> Option<Vec<MemoRecord>> {
+    let config = load_project_information_config(gcx.clone()).await;
+    if !config.enabled {
+        return Some(vec![]);
+    }
+    committed_context_memories(&gcx, &config, project_dirs)
 }
 
 async fn gather_context_instruction_files(
@@ -1700,40 +1735,88 @@ async fn gather_context_memories(
     config: &crate::yaml_configs::project_information::ProjectInformationConfig,
     project_dirs: &[PathBuf],
 ) -> Vec<MemoRecord> {
-    if config.sections.memories.enabled {
-        let max_items = config
-            .sections
-            .memories
-            .max_items
-            .unwrap_or(MAX_MEMORIES_IN_CONTEXT);
-        let overrides = &config.sections.memories.overrides;
-        let default_max_chars = config.sections.memories.max_chars_per_item.unwrap_or(2000);
-
-        load_memories_by_tags_from_index(gcx.clone(), MEMORY_TAGS_FOR_CONTEXT, max_items)
-            .await
-            .into_iter()
-            .filter_map(|mut m| {
-                let file_override = m
-                    .file_path
-                    .as_ref()
-                    .map(|p| override_key(&p.display().to_string(), &project_dirs))
-                    .and_then(|key| overrides.get(&key));
-                let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-                if !enabled {
-                    return None;
-                }
-                let max_chars = file_override
-                    .and_then(|o| o.max_chars)
-                    .unwrap_or(default_max_chars);
-                if m.content.chars().count() > max_chars {
-                    m.content = truncate_to_chars(&m.content, max_chars);
-                }
-                Some(m)
-            })
-            .collect()
-    } else {
-        vec![]
+    if !config.sections.memories.enabled {
+        return vec![];
     }
+    let max_items = context_memory_limit(config);
+    let memories = crate::memories::load_context_memories_by_tags_from_index(
+        gcx,
+        MEMORY_TAGS_FOR_CONTEXT,
+        project_dirs,
+        max_items,
+    )
+    .await;
+    context_memories(config, project_dirs, memories)
+}
+
+/// Turn preparation never waits for an index writer; see `PreambleCache::memories`.
+fn committed_context_memories(
+    gcx: &GlobalContext,
+    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
+    project_dirs: &[PathBuf],
+) -> Option<Vec<MemoRecord>> {
+    if !config.sections.memories.enabled {
+        return Some(vec![]);
+    }
+    let max_items = context_memory_limit(config);
+    // A read carries the generation sampled under the index's guard, so it is never labelled
+    // with a generation its records do not reflect.
+    let scope_key = crate::memories::context_memory_roots(gcx, project_dirs);
+    let (generation, read) = match crate::memories::try_load_context_memories_by_tags_from_index(
+        gcx,
+        MEMORY_TAGS_FOR_CONTEXT,
+        &scope_key,
+        max_items,
+    ) {
+        Some((generation, read)) => (generation, Some(read)),
+        None => (
+            gcx.knowledge_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            None,
+        ),
+    };
+    let memories = gcx.preamble_cache.memories(&scope_key, generation, read)?;
+    Some(context_memories(config, project_dirs, memories))
+}
+
+fn context_memory_limit(
+    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
+) -> usize {
+    config
+        .sections
+        .memories
+        .max_items
+        .unwrap_or(MAX_MEMORIES_IN_CONTEXT)
+}
+
+fn context_memories(
+    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
+    project_dirs: &[PathBuf],
+    memories: Vec<MemoRecord>,
+) -> Vec<MemoRecord> {
+    let overrides = &config.sections.memories.overrides;
+    let default_max_chars = config.sections.memories.max_chars_per_item.unwrap_or(2000);
+    memories
+        .into_iter()
+        .filter_map(|mut m| {
+            let file_override = m
+                .file_path
+                .as_ref()
+                .map(|p| override_key(&p.display().to_string(), project_dirs))
+                .and_then(|key| overrides.get(&key));
+            let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
+            if !enabled {
+                return None;
+            }
+            let max_chars = file_override
+                .and_then(|o| o.max_chars)
+                .unwrap_or(default_max_chars);
+            if m.content.chars().count() > max_chars {
+                m.content = truncate_to_chars(&m.content, max_chars);
+            }
+            Some(m)
+        })
+        .collect()
 }
 
 pub const MEMORIES_CONTEXT_MARKER: &str = "memories_context";
@@ -1784,6 +1867,14 @@ pub fn create_memories_message(memories: &[MemoRecord]) -> Option<ChatMessage> {
 pub async fn create_instruction_files_message(
     instruction_files: &[InstructionFile],
 ) -> Result<ChatMessage, String> {
+    create_instruction_files_message_with(instruction_files, None).await
+}
+
+/// Reads each file live; a file that vanished falls back to its `committed` bytes.
+pub(crate) async fn create_instruction_files_message_with(
+    instruction_files: &[InstructionFile],
+    committed: Option<&HashMap<String, String>>,
+) -> Result<ChatMessage, String> {
     let mut context_files = Vec::new();
 
     for instr_file in instruction_files.iter() {
@@ -1792,14 +1883,17 @@ pub async fn create_instruction_files_message(
         } else {
             match tokio::fs::read_to_string(&instr_file.file_path).await {
                 Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to read instruction file {}: {}",
-                        instr_file.file_path,
-                        e
-                    );
-                    continue;
-                }
+                Err(e) => match committed.and_then(|files| files.get(&instr_file.file_path)) {
+                    Some(content) => content.clone(),
+                    None => {
+                        tracing::warn!(
+                            "Failed to read instruction file {}: {}",
+                            instr_file.file_path,
+                            e
+                        );
+                        continue;
+                    }
+                },
             }
         };
 

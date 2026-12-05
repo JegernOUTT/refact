@@ -436,6 +436,11 @@ async fn run_summary_subchat(
         ));
     }
 
+    let bound_scope = crate::yaml_configs::mode_scope::mode_scope_of_chats(
+        &gcx,
+        [parent_chat_id.as_str(), root_chat_id.as_str()],
+        worktree.as_ref(),
+    );
     let trace_parent = TraceParent::rooted(&parent_chat_id, &root_chat_id);
 
     let config = SubchatConfig {
@@ -480,6 +485,7 @@ async fn run_summary_subchat(
         buddy_meta: None,
         step_progress: None,
         trace_parent,
+        bound_scope,
     };
 
     let messages = vec![ChatMessage::new("user".to_string(), prompt)];

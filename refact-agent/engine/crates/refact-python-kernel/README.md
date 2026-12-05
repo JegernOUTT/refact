@@ -1,4 +1,4 @@
-# Python kernel: Monty 1.6.0 gate
+# Python kernel
 
 This crate implements the Monty worker used by the engine's `python` tool. The gate notes below describe the original interpreter API probes; the worker sections describe the implemented protocol and backend. `tests/monty_smoke.rs` exercises the published interpreter on the repository's pinned `nightly-2026-11-04` (rustc 1.101.0-nightly). The interpreter requires Rust 1.98. Type checking is optional and off by default.
 
@@ -68,9 +68,7 @@ Both crates are workspace members, internal version 0.1.0. `tests/monty_smoke.rs
 
 ## Optional static type checking: lock compatibility
 
-`typecheck = ["dep:monty-type-checking"]` is retained and builds with Monty 1.6.0. Fresh resolution selected `ruff_python_ast` 0.0.14 and Salsa 0.28.5, failing with E0407 (`hash` is not a member of `salsa::HashEqLike`) at `name.rs:176,219,232`. Ruff declares Salsa 0.28.2. Pinning only `salsa`/`salsa-macros` left `salsa-macro-rules` 0.28.5 and failed in `ruff_db` with E0046/E0061. The lockfile pins **all three Salsa packages to 0.28.2**, after which feature compilation passes. These packages are only in the optional typechecking dependency graph; default Monty remains 1.6.0. Avoid blindly updating these pins until upstream compatibility is fixed.
-
-Available crates.io versions observed: Monty, monty-types and monty-type-checking 1.6.0, 1.5.0, 1.4.0, 1.3.0, 1.2.0, 1.1.0, 1.0.0 (all unyanked); Salsa 0.28.5/0.28.4/0.28.2/0.28.1/0.28.0 (0.28.3 yanked). No interpreter version substitution was made.
+The workspace uses Monty 1.7.0. For the optional `typecheck` feature, the lockfile keeps `salsa`, `salsa-macros`, and `salsa-macro-rules` at 0.28.5, matching the published Monty typechecker lockfile. Cargo can otherwise resolve 0.28.7, which fails to compile `ty_python_core` 0.0.21 because the Salsa macro supplies an additional closure argument.
 
 ## Machine/build facts
 
@@ -271,7 +269,7 @@ unit tested on Unix. `virtual_path` drops the verbatim prefix of drive and UNC p
 Paths in audit events are absolute host spellings, retaining
 symlink components (the filesystem follows them, without canonical-path confinement).
 
-### Complete Monty 1.6.0 dispatch table
+### Monty 1.7.0 filesystem dispatch table
 
 | OsFunctionCall variant | HostFs service |
 | --- | --- |
@@ -290,6 +288,7 @@ symlink components (the filesystem follows them, without canonical-path confinem
 | AppendText | capture then create/append UTF-8; character count |
 | WriteBytes | capture then create/truncate/write; byte count |
 | AppendBytes | capture then create/append; byte count |
+| WriteBytesAt | rejected; the kernel uses write/append-only compatibility mode |
 | Open | native open-time read/check/create/truncate, return MontyFileHandle |
 | CreateExclusive | validate args, atomic create_new, Unix permissions subject to umask |
 | Mkdir | create_dir/create_dir_all; parents/exist_ok checked separately |

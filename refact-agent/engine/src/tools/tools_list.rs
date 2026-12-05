@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -8,9 +8,7 @@ use crate::custom_error::YamlError;
 use crate::global_context::{try_load_caps_quickly_if_not_present, GlobalContext};
 use crate::integrations::integr_abstract::IntegrationTrait;
 use crate::integrations::running_integrations::load_integrations;
-use crate::yaml_configs::customization_registry::{
-    get_project_registry, should_expose_subagent_as_config_tool,
-};
+use crate::yaml_configs::customization_registry::should_expose_subagent_as_config_tool;
 
 use super::tool_config_subagent::ToolConfigSubagent;
 use super::tools_description::{Tool, ToolDesc, ToolGroup, ToolGroupCategory, ToolSourceType};
@@ -452,7 +450,15 @@ async fn get_builtin_tools(
     availability: &ToolAvailability,
     gated_tools: Option<&mut HashMap<String, ToolGating>>,
 ) -> Vec<ToolGroup> {
-    let config_dir = gcx.config_dir.clone();
+    builtin_tool_groups(&gcx, availability, gated_tools)
+}
+
+fn builtin_tool_groups(
+    gcx: &GlobalContext,
+    availability: &ToolAvailability,
+    gated_tools: Option<&mut HashMap<String, ToolGating>>,
+) -> Vec<ToolGroup> {
+    let config_dir = &gcx.config_dir;
     let config_path = config_dir
         .join("builtin_tools.yaml")
         .to_string_lossy()
@@ -1045,11 +1051,18 @@ async fn build_integration_tool_groups(
     tool_groups
 }
 
-async fn get_config_subagent_tools(gcx: Arc<GlobalContext>) -> ToolGroup {
+/// Config subagents from the same committed registry the catalog's mode comes from; a catalog never
+/// waits for a registry rebuild.
+async fn get_config_subagent_tools(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> ToolGroup {
     let mut subagent_tools: Vec<Box<dyn Tool + Send>> = vec![];
 
-    if let Some(registry) = get_project_registry(gcx.clone()).await {
-        let mut subagents: Vec<(String, _)> = registry.subagents.into_iter().collect();
+    let registry =
+        crate::yaml_configs::mode_scope::committed_registry_for_catalog(&gcx, scope).await;
+    if let Some(registry) = registry {
+        let mut subagents: Vec<(String, _)> = registry.subagents.clone().into_iter().collect();
         subagents.sort_by(|(a, _), (b, _)| a.cmp(b));
         for (_, subagent_config) in subagents {
             if should_expose_subagent_as_config_tool(&subagent_config) {
@@ -2760,7 +2773,8 @@ pub(crate) mod tests {
 
 pub async fn get_available_tool_groups(gcx: Arc<GlobalContext>) -> Vec<ToolGroup> {
     let availability = ToolAvailability::from_gcx(gcx.clone()).await;
-    get_available_tool_groups_with_availability(gcx, &availability, None).await
+    let scope = crate::yaml_configs::mode_scope::ModeScope::for_catalog(&gcx, None);
+    get_available_tool_groups_with_availability(gcx, &scope, &availability, None).await
 }
 
 /// Registered tool groups and, for tools left out, why they are gated.
@@ -2768,14 +2782,17 @@ pub(crate) async fn tool_groups_with_gating(
     gcx: Arc<GlobalContext>,
 ) -> (Vec<ToolGroup>, HashMap<String, ToolGating>) {
     let availability = ToolAvailability::from_gcx(gcx.clone()).await;
+    let scope = crate::yaml_configs::mode_scope::ModeScope::for_catalog(&gcx, None);
     let mut gated = HashMap::new();
     let groups =
-        get_available_tool_groups_with_availability(gcx, &availability, Some(&mut gated)).await;
+        get_available_tool_groups_with_availability(gcx, &scope, &availability, Some(&mut gated))
+            .await;
     (groups, gated)
 }
 
 async fn get_available_tool_groups_with_availability(
     gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
     availability: &ToolAvailability,
     gated_tools: Option<&mut HashMap<String, ToolGating>>,
 ) -> Vec<ToolGroup> {
@@ -2786,12 +2803,24 @@ async fn get_available_tool_groups_with_availability(
         build_integration_tool_groups(gcx.clone(), availability, gated_tools.as_deref_mut()).await;
     tools_all.extend(integration_tools);
 
-    let config_subagent_group = get_config_subagent_tools(gcx).await;
+    let config_subagent_group = get_config_subagent_tools(gcx, scope).await;
     if !config_subagent_group.tools.is_empty() {
         tools_all.push(config_subagent_group);
     }
 
     tools_all
+}
+
+pub(crate) async fn get_available_tools_in_scope(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Vec<Box<dyn Tool + Send>> {
+    let availability = ToolAvailability::from_gcx(gcx.clone()).await;
+    get_available_tool_groups_with_availability(gcx, scope, &availability, None)
+        .await
+        .into_iter()
+        .flat_map(|group| group.tools)
+        .collect()
 }
 
 pub async fn get_available_tools(gcx: Arc<GlobalContext>) -> Vec<Box<dyn Tool + Send>> {
@@ -2805,11 +2834,21 @@ pub async fn get_available_tools(gcx: Arc<GlobalContext>) -> Vec<Box<dyn Tool + 
 type DescribedTool = (ToolGroupCategory, ToolDesc, Box<dyn Tool + Send>);
 
 pub(crate) async fn chat_has_parent_agent(app: &crate::app_state::AppState, chat_id: &str) -> bool {
-    let session = app.chat.sessions.committed_session(chat_id);
-    let Some(session) = session else {
+    // The chat's cached answer is read without waiting for its lock; a busy chat asks the
+    // agents registry, which the cache only memoizes.
+    let cached = app
+        .chat
+        .sessions
+        .committed_session(chat_id)
+        .and_then(|session| {
+            session
+                .try_lock()
+                .ok()
+                .map(|session| session.tool_exposure_has_parent.clone())
+        });
+    let Some(has_parent) = cached else {
         return app.agents.child_chat_status(chat_id).await.is_some();
     };
-    let has_parent = session.lock().await.tool_exposure_has_parent.clone();
     *has_parent
         .get_or_init(|| async { app.agents.child_chat_status(chat_id).await.is_some() })
         .await
@@ -2822,11 +2861,22 @@ pub(crate) fn filter_chat_tools(tools: &mut Vec<ToolDesc>, has_parent: bool) {
 /// A chat whose tool list is restricted (a command's `allowed_tools`, or a background agent
 /// whose tools are not all tools) gets no engine functions: not bound, not described.
 pub(crate) async fn python_engine_hidden(app: &crate::app_state::AppState, chat_id: &str) -> bool {
-    let session = app.chat.sessions.committed_session(chat_id);
-    if let Some(session) = session {
-        if !session.lock().await.active_command.allowed_tools.is_empty() {
-            return true;
-        }
+    let allowed = match app.chat.sessions.committed_session(chat_id) {
+        Some(session) => session.lock().await.active_command.allowed_tools.clone(),
+        None => Vec::new(),
+    };
+    python_engine_hidden_with(app, chat_id, &allowed).await
+}
+
+/// `python_engine_hidden` for a turn whose command allowance is pinned: never takes the chat's
+/// lock.
+pub(crate) async fn python_engine_hidden_with(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    allowed_tools: &[String],
+) -> bool {
+    if !allowed_tools.is_empty() {
+        return true;
     }
     match app.agents.find_agent_id_by_child_chat_id(chat_id).await {
         Some(agent_id) => app
@@ -2842,8 +2892,23 @@ pub(crate) async fn filter_tool_catalog_for_chat(
     chat_id: &str,
     catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
 ) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
+    let allowed = match app.chat.sessions.committed_session(chat_id) {
+        Some(session) => session.lock().await.active_command.allowed_tools.clone(),
+        None => Vec::new(),
+    };
+    filter_tool_catalog_for_chat_with(app, chat_id, &allowed, catalog).await
+}
+
+/// `filter_tool_catalog_for_chat` for a turn whose command allowance is pinned: never takes the
+/// chat's lock.
+pub(crate) async fn filter_tool_catalog_for_chat_with(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    allowed_tools: &[String],
+    catalog: Arc<refact_runtime_api::ToolCatalogSnapshot>,
+) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
     let has_parent = chat_has_parent_agent(app, chat_id).await;
-    let hide_engine = python_engine_hidden(app, chat_id).await
+    let hide_engine = python_engine_hidden_with(app, chat_id, allowed_tools).await
         && catalog.index.tools.iter().any(|tool| tool.name == "python");
     let drop_progress = !has_parent
         && catalog
@@ -2866,8 +2931,12 @@ pub(crate) async fn filter_tool_catalog_for_chat(
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
     filtered.aliases = refact_tool_api::build_registry_from_names(&names);
-    let mut options =
-        crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
+    let mut options = crate::python_tool::catalog_binding::BindOptions::for_bound_project(
+        catalog.mode_scope.as_ref().and_then(|scope| match scope {
+            refact_runtime_api::CatalogModeScope::Global => None,
+            refact_runtime_api::CatalogModeScope::Project(root) => Some(root.as_path()),
+        }),
+    ).await;
     options.engine &= !hide_engine;
     let description = format!(
         "{}{}",
@@ -2888,8 +2957,13 @@ pub(crate) async fn filter_tool_catalog_for_chat(
 }
 
 pub(crate) async fn python_enabled_for_project(gcx: Arc<GlobalContext>) -> bool {
-    match crate::files_correction::get_active_project_path(gcx).await {
-        Some(root) => crate::runtime_settings::coordination_for_project(&root)
+    let root = crate::files_correction::get_active_project_path(gcx.clone()).await;
+    python_enabled_for_root(root.as_deref()).await
+}
+
+pub(crate) async fn python_enabled_for_root(root: Option<&Path>) -> bool {
+    match root {
+        Some(root) => crate::runtime_settings::coordination_for_project(root)
             .await
             .map_or(true, |settings| settings.python_tool_enabled),
         None => true,
@@ -2918,6 +2992,17 @@ pub(crate) async fn chat_execution_catalog(
     chat_execution_catalog_with_intent(app, thread, model, scope.as_deref(), intent).await
 }
 
+/// A provider request must already have an owner or an explicit binding.
+fn provider_mode_scope(
+    app: &crate::app_state::AppState,
+    thread: &refact_chat_api::ThreadParams,
+) -> Option<crate::yaml_configs::mode_scope::ModeScope> {
+    crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread)
+        .ok().flatten().map(|binding| binding.resolve(&app.gcx))
+}
+
+/// The chat's catalog in its verified mode scope, resolved without waiting. A live chat whose
+/// scope cannot be known without waiting is offered no tools: another scope's are never borrowed.
 pub(crate) async fn chat_execution_catalog_with_intent(
     app: &crate::app_state::AppState,
     thread: &refact_chat_api::ThreadParams,
@@ -2925,9 +3010,50 @@ pub(crate) async fn chat_execution_catalog_with_intent(
     scope: Option<&str>,
     intent: refact_runtime_api::ToolCatalogIntent,
 ) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
+    match provider_mode_scope(app, thread) {
+        Some(mode_scope) => {
+            chat_execution_catalog_in_scope(app, thread, model, scope, intent, &mode_scope).await
+        }
+        None => {
+            tracing::warn!(
+                "chat {}: {}",
+                thread.id,
+                crate::yaml_configs::mode_scope::CHAT_SCOPE_UNAVAILABLE
+            );
+            Arc::new(refact_runtime_api::ToolCatalogSnapshot {
+                intent,
+                index: refact_runtime_api::ToolRegistryIndex {
+                    tools: Vec::new(),
+                    mcp_lazy_mode: false,
+                    mcp_total_count: 0,
+                    mcp_tool_index: Vec::new(),
+                },
+                policy: Vec::new(),
+                aliases: refact_tool_api::build_registry_from_names(&Vec::<String>::new()),
+                mode_scope: None,
+            })
+        }
+    }
+}
+
+/// The chat's catalog in `mode_scope`, the scope its own binding resolved to.
+pub(crate) async fn chat_execution_catalog_in_scope(
+    app: &crate::app_state::AppState,
+    thread: &refact_chat_api::ThreadParams,
+    model: Option<&str>,
+    scope: Option<&str>,
+    intent: refact_runtime_api::ToolCatalogIntent,
+    mode_scope: &crate::yaml_configs::mode_scope::ModeScope,
+) -> Arc<refact_runtime_api::ToolCatalogSnapshot> {
     let catalog = app
         .tool_registry
-        .acquire_tool_catalog_with_intent(&thread.mode, model, scope, intent)
+        .acquire_tool_catalog_in_scope(
+            &thread.mode,
+            model,
+            scope,
+            intent,
+            Some(&mode_scope.to_catalog()),
+        )
         .await;
     filter_tool_catalog_for_chat(app, &thread.id, catalog).await
 }
@@ -2963,10 +3089,7 @@ pub(crate) fn code_mode_python_authority(
     authority: &(Vec<String>, Option<crate::subchat::ToolsPolicy>),
 ) -> (bool, bool) {
     let (commands, child) = authority;
-    let restricted = !commands.is_empty()
-        || child
-            .as_ref()
-            .is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All));
+    let restricted = provider_tools_restricted(authority);
     let lazy = catalog.mcp_lazy_mode
         && ["mcp_tool_search", "mcp_call"].into_iter().all(|name| {
             catalog.tools.iter().any(|tool| tool.name == name)
@@ -2982,8 +3105,7 @@ pub(crate) fn code_mode_python_authority(
 }
 
 pub(crate) async fn render_code_mode_authority<'a>(
-    app: &crate::app_state::AppState,
-    chat_id: &str,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
     catalog: &'a refact_runtime_api::ToolRegistryIndex,
     authority: &(Vec<String>, Option<crate::subchat::ToolsPolicy>),
     projected: &mut [ToolDesc],
@@ -3002,8 +3124,8 @@ pub(crate) async fn render_code_mode_authority<'a>(
         .filter(|tool| provider_tool_allowed(authority, &tool.name))
         .cloned()
         .collect::<Vec<_>>();
-    describe_code_mode_for_authority(app, chat_id, projected, &authorized, mcp_lazy, restricted)
-        .await;
+    // `authority` already includes the chat's command and child ceilings.
+    describe_code_mode(projected, &authorized, mcp_lazy, restricted, Some(scope)).await;
     (std::borrow::Cow::Owned(authorized), mcp_lazy, restricted)
 }
 
@@ -3015,12 +3137,36 @@ pub(crate) async fn describe_code_mode_for_authority(
     mcp_lazy: bool,
     restricted: bool,
 ) {
+    let thread = refact_chat_api::ThreadParams { id: chat_id.to_string(), ..Default::default() };
+    describe_code_mode_for_thread(app, &thread, projected, authorized, mcp_lazy, restricted).await;
+}
+
+pub(crate) async fn describe_code_mode_for_thread(
+    app: &crate::app_state::AppState,
+    thread: &refact_chat_api::ThreadParams,
+    projected: &mut [ToolDesc],
+    authorized: &[ToolDesc],
+    mcp_lazy: bool,
+    restricted: bool,
+) {
+    let scope = provider_mode_scope(app, thread);
+    let hide_engine = restricted || python_engine_hidden(app, &thread.id).await;
+    describe_code_mode(projected, authorized, mcp_lazy, hide_engine, scope.as_ref()).await;
+}
+
+async fn describe_code_mode(
+    projected: &mut [ToolDesc],
+    authorized: &[ToolDesc],
+    mcp_lazy: bool,
+    hide_engine: bool,
+    scope: Option<&crate::yaml_configs::mode_scope::ModeScope>,
+) {
     use crate::python_tool::catalog_binding as binding;
     let Some(python) = projected.iter_mut().find(|tool| tool.name == "python") else {
         return;
     };
-    let mut options = binding::BindOptions::for_project(app.gcx.clone()).await;
-    options.engine &= !restricted && !python_engine_hidden(app, chat_id).await;
+    let mut options = binding::BindOptions::for_bound_project(scope.and_then(crate::yaml_configs::mode_scope::ModeScope::root)).await;
+    options.engine &= !hide_engine;
     python.description = format!(
         "{}{}",
         binding::INTRO,
@@ -3052,13 +3198,14 @@ pub(crate) async fn code_mode_status(
     let unavailable = if !supports_tools {
         Some("This model doesn't support tool calls.")
     } else {
-        let root = match crate::worktrees::scope::ExecutionScope::from_thread(thread) {
-            Some(scope) if scope.ensure_active_root().is_ok() => {
-                Some(scope.effective_root().to_owned())
-            }
-            Some(_) => None,
-            None => crate::files_correction::get_active_project_path(app.gcx.clone()).await,
-        };
+        let root = crate::yaml_configs::mode_scope::provider_scope_binding(&app.gcx, thread)
+            .ok().flatten().and_then(|binding| match binding.worktree.as_ref() {
+                Some(worktree) => {
+                    let scope = crate::worktrees::scope::ExecutionScope::from_worktree(worktree);
+                    scope.ensure_active_root().ok().map(|()| scope.effective_root().to_owned())
+                }
+                None => binding.resolve(&app.gcx).root().map(Path::to_path_buf),
+            });
         match root {
             None => Some("Python requires an active project."),
             Some(root) => match crate::runtime_settings::coordination_for_project(&root).await {
@@ -3159,7 +3306,17 @@ pub(crate) async fn provider_tool_ceiling(
         Some(session) => session.lock().await.active_command.allowed_tools.clone(),
         None => Vec::new(),
     };
-    (allowed, provider_child_tool_ceiling(app, chat_id).await)
+    provider_tool_ceiling_with(app, chat_id, allowed).await
+}
+
+/// `provider_tool_ceiling` for a turn whose command allowance is pinned: never takes the chat's
+/// lock.
+pub(crate) async fn provider_tool_ceiling_with(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+    allowed_tools: Vec<String>,
+) -> (Vec<String>, Option<crate::subchat::ToolsPolicy>) {
+    (allowed_tools, provider_child_tool_ceiling(app, chat_id).await)
 }
 
 pub(crate) async fn provider_child_tool_ceiling(
@@ -3174,6 +3331,13 @@ pub(crate) async fn provider_child_tool_ceiling(
                 config.tools.clone()
             })
     })
+}
+
+pub(crate) type ProviderToolCeiling = (Vec<String>, Option<crate::subchat::ToolsPolicy>);
+
+pub(crate) fn provider_tools_restricted(authority: &ProviderToolCeiling) -> bool {
+    !authority.0.is_empty()
+        || authority.1.as_ref().is_some_and(|policy| !matches!(policy, crate::subchat::ToolsPolicy::All))
 }
 
 pub(crate) fn provider_tool_allowed(
@@ -3505,6 +3669,55 @@ fn select_and_order_mode_tools(
     selected.into_iter().map(|(_, tool)| tool).collect()
 }
 
+/// The shipped `agent` selection for stateless recovery. Never discovers integrations, MCP
+/// servers, or config-subagent tools. Do not expose the generic launcher either: it can
+/// resolve project profiles, which are not authority for a cold stateless call.
+pub(crate) struct StatelessRecoveryTools {
+    availability: ToolAvailability,
+    names: Vec<String>,
+}
+
+impl StatelessRecoveryTools {
+    pub(crate) fn capture(gcx: &GlobalContext, shipped_mode: Option<&str>, python_enabled: bool) -> Self {
+        let availability = ToolAvailability {
+            codegraph_on: gcx.codegraph.try_lock().is_ok_and(|graph| graph.is_some()),
+            is_there_a_thinking_model: gcx.caps_state.try_read().is_ok_and(|state| {
+                state.caps.as_ref().is_some_and(|caps| {
+                    caps.chat_models.contains_key(&caps.defaults.chat_thinking_model)
+                })
+            }),
+            allow_knowledge: true,
+            allow_experimental: gcx.cmdline.experimental,
+        };
+        let shipped = crate::yaml_configs::customization_registry::shipped_modes();
+        let names = shipped_mode
+            .and_then(|mode| shipped.modes.get(mode))
+            .map(|mode| mode.tools.iter()
+                .filter(|name| !matches!(name.as_str(), "subagent" | "manage_mcp")
+                    && (python_enabled || name.as_str() != "python"))
+                .cloned()
+                .collect())
+            // Minimal, chat-scoped job diagnostics for a mode we cannot authorize yet.
+            .unwrap_or_else(|| vec!["tool_job".into()]);
+        let mut recovery = Self { availability, names };
+        // Pin the actual enabled/available builtins, not just the mode's declared names.
+        recovery.names = recovery.instantiate(gcx).iter()
+            .map(|tool| tool.tool_description().name)
+            .collect();
+        recovery
+    }
+
+    pub(crate) fn instantiate(&self, gcx: &GlobalContext) -> Vec<Box<dyn Tool + Send>> {
+        let builtins = builtin_tool_groups(gcx, &self.availability, None)
+            .into_iter()
+            .flat_map(|group| group.tools.into_iter().map(move |tool| {
+                (group.category, tool.tool_description(), tool)
+            }))
+            .collect();
+        select_and_order_mode_tools(builtins, &self.names, false, false, false, false, None)
+    }
+}
+
 pub async fn get_tools_for_mode(
     gcx: Arc<GlobalContext>,
     mode_id: &str,
@@ -3528,15 +3741,29 @@ pub(crate) async fn get_tools_for_mode_with_intent(
     model_id: Option<&str>,
     intent: ToolCatalogIntent,
 ) -> Vec<Box<dyn Tool + Send>> {
+    // These catalogs carry no execution scope: they resolve in a new chat's scope.
+    let scope = crate::yaml_configs::mode_scope::ModeScope::for_catalog(&gcx, None);
+    get_tools_for_mode_in_scope(gcx, &scope, mode_id, model_id, intent).await
+}
+
+/// The mode's tools in `scope`: its committed definition and that scope's config subagents.
+pub(crate) async fn get_tools_for_mode_in_scope(
+    gcx: Arc<GlobalContext>,
+    scope: &crate::yaml_configs::mode_scope::ModeScope,
+    mode_id: &str,
+    model_id: Option<&str>,
+    intent: ToolCatalogIntent,
+) -> Vec<Box<dyn Tool + Send>> {
     let user_facing = intent == ToolCatalogIntent::UserFacing;
-    use crate::yaml_configs::customization_registry::{get_mode_config, map_legacy_mode_to_id};
+    use crate::yaml_configs::customization_registry::map_legacy_mode_to_id;
+    use crate::yaml_configs::mode_scope::committed_mode_config;
     use std::collections::HashSet;
 
     let raw_no_tools = mode_id.eq_ignore_ascii_case("NO_TOOLS");
     let mode_id = map_legacy_mode_to_id(mode_id);
 
     let span = perf_diagnostics::span(PerfComponent::ToolModeConfig, None, None);
-    let mode_config = get_mode_config(gcx.clone(), mode_id, model_id).await;
+    let mode_config = committed_mode_config(&gcx, scope, mode_id, model_id).await;
     span.finish_tool(PerfOutcome::Success, 1, 1, None);
     let mode_config = match mode_config {
         Some(config) => config,
@@ -3554,6 +3781,7 @@ pub(crate) async fn get_tools_for_mode_with_intent(
     let mut gated_tools = HashMap::new();
     let mut described_tools: Vec<DescribedTool> = get_available_tool_groups_with_availability(
         gcx.clone(),
+        scope,
         &availability,
         Some(&mut gated_tools),
     )

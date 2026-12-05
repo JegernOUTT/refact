@@ -1683,6 +1683,43 @@ async fn read_board_from_dir(gcx: &GlobalContext, task_dir: &Path) -> Result<Tas
         .map(|(board, _)| board)
 }
 
+/// Check durable worker reservations even when their trajectory vanished.
+/// These are atomic board snapshots; do not acquire a board lock while the
+/// caller is in the trajectory mutation scope.
+pub(crate) async fn worker_chat_reserved(gcx: Arc<GlobalContext>, chat_id: &str) -> Result<bool, String> {
+    for root in get_all_tasks_dirs(gcx.clone()).await {
+        check_regular_directory(&root).await.map_err(|e| e.to_string())?;
+        let mut entries = fs::read_dir(&root).await.map_err(|e| e.to_string())?;
+        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+            let Some(task) = entry.file_name().into_string().ok() else { continue; };
+            if validate_task_id(&task).is_err() || !entry.file_type().await.map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            match check_regular_task_file(&dir.join("board.yaml")).await {
+                Ok(()) => {},
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+            let board = read_board_from_dir(&gcx, &dir).await?;
+            if board.retired_workers.contains_key(chat_id)
+                || board.card_claims.values().any(|claim| claim.claimant_chat_id == chat_id)
+                || board.pre_session_failures.values().any(|failure| failure.chat_id == chat_id)
+                || board.cards.iter().any(|card| {
+                    card.agent_chat_id.as_deref() == Some(chat_id)
+                        || card.team_members.iter().any(|member| member.agent_chat_id.as_deref() == Some(chat_id))
+                        || card.ab_variants.as_ref().is_some_and(|variants| {
+                            [&variants.a, &variants.b].iter().any(|variant| variant.chat_id == chat_id)
+                        })
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) async fn execution_refresh_candidates(
     gcx: &GlobalContext,
     tasks_root: &Path,
@@ -2632,6 +2669,7 @@ fn require_reply_metadata_unchanged(existing: &TaskBoard, board: &TaskBoard) -> 
     if existing.planner_replies != board.planner_replies
         || existing.card_attempt_generations != board.card_attempt_generations
         || existing.pre_session_failures != board.pre_session_failures
+        || existing.retired_workers != board.retired_workers
     {
         return Err("Planner reply metadata is coordinator-owned".into());
     }
@@ -2655,6 +2693,49 @@ fn demote_untrusted_reply_statuses(existing: &TaskBoard, board: &mut TaskBoard) 
             }
         }
     }
+}
+
+// Only coordinator-owned atomic board transitions may derive retirement
+// records from a previously committed binding. The bounded index drops the
+// oldest proof; evicted histories fail closed rather than self-authenticating.
+fn record_retired_workers(existing: &TaskBoard, board: &mut TaskBoard) -> Result<(), String> {
+    const MAX_RETIRED_WORKERS: usize = 4096;
+    for old in &existing.cards {
+        let (Some(chat_id), Some(agent_id)) = (&old.agent_chat_id, &old.assignee) else { continue; };
+        if let Some(current) = board.get_card(&old.id).filter(|current| current.agent_chat_id.as_ref() == Some(chat_id)) {
+            if current.assignee.as_ref() != Some(agent_id) {
+                return Err("A worker chat cannot be reused with a different agent identity".into());
+            }
+            continue;
+        }
+        let identity = super::types::RetiredWorker {
+            card_id: old.id.clone(), agent_id: agent_id.clone(), retired_at_revision: existing.rev,
+        };
+        match board.retired_workers.entry(chat_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(identity); }
+            std::collections::btree_map::Entry::Occupied(entry)
+                if entry.get().card_id == identity.card_id && entry.get().agent_id == identity.agent_id => {}
+            std::collections::btree_map::Entry::Occupied(_) => return Err("Retired worker identity conflicts with its committed board binding".into()),
+        }
+    }
+    for card in &board.cards {
+        if let Some(chat) = &card.agent_chat_id {
+            if board.retired_workers.get(chat).is_some_and(|prior| {
+                prior.card_id != card.id || card.assignee.as_deref() != Some(prior.agent_id.as_str())
+            }) {
+                return Err("A retired worker chat cannot be reused with a different card or agent identity".into());
+            }
+        }
+    }
+    if board.retired_workers.len() > MAX_RETIRED_WORKERS {
+        let mut oldest: Vec<_> = board.retired_workers.iter()
+            .map(|(chat, record)| (record.retired_at_revision, chat.clone())).collect();
+        oldest.sort_unstable();
+        for (_, chat) in oldest.into_iter().take(board.retired_workers.len() - MAX_RETIRED_WORKERS) {
+            board.retired_workers.remove(&chat);
+        }
+    }
+    Ok(())
 }
 
 fn advance_card_attempt_generations(
@@ -2893,6 +2974,7 @@ pub async fn save_board_checked(
     require_reply_metadata_unchanged(&existing, board)?;
     let mut board = board.clone();
     demote_untrusted_reply_statuses(&existing, &mut board);
+    record_retired_workers(&existing, &mut board)?;
     advance_card_attempt_generations(&existing, &mut board)?;
     validate_board(&board, &settings)?;
     let withdrawals = record_board_withdrawals(&gcx, task_id, &existing, &mut board);
@@ -3187,6 +3269,7 @@ where
         }
     }
     if board.card_attempt_generations != existing.card_attempt_generations
+        || board.retired_workers != existing.retired_workers
         || (!reconciling && board.pre_session_failures != existing.pre_session_failures)
         || (!matches!(&writer, BoardWriter::BoundPlanner(_))
             && board.planner_replies != existing.planner_replies)
@@ -3196,6 +3279,7 @@ where
     if !matches!(&writer, BoardWriter::BoundPlanner(_)) {
         demote_untrusted_reply_statuses(&existing, &mut board);
     }
+    record_retired_workers(&existing, &mut board)?;
     advance_card_attempt_generations(&existing, &mut board)?;
     for card in &mut board.cards {
         if card.column != "doing"
@@ -4125,6 +4209,41 @@ pub fn infer_task_id_from_chat_id(chat_id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retired_worker_index_is_bounded_and_never_accepts_conflicting_history() {
+        let legacy = TaskBoard::default();
+        let encoded = serde_yaml::to_string(&legacy).unwrap();
+        assert!(!encoded.contains("retired_workers:"));
+        let mut before: TaskBoard = serde_yaml::from_str(&encoded).unwrap();
+        for index in 0..4096 {
+            before.retired_workers.insert(format!("retired-{index:04}"), super::super::types::RetiredWorker {
+                card_id: "T-old".into(), agent_id: format!("agent-{index}"), retired_at_revision: index + 1,
+            });
+        }
+        before.rev = 4097;
+        let mut card = crate::tools::tool_spawn_ab::tests::test_card();
+        card.agent_chat_id = Some("latest".into());
+        card.assignee = Some("latest-agent".into());
+        before.cards.push(card);
+        let mut after = before.clone();
+        after.cards[0].agent_chat_id = None;
+        record_retired_workers(&before, &mut after).unwrap();
+        assert_eq!(after.retired_workers.len(), 4096);
+        assert!(!after.retired_workers.contains_key("retired-0000"));
+        assert!(after.retired_workers.contains_key("retired-0001"));
+        assert_eq!(after.retired_workers["latest"].agent_id, "latest-agent");
+        let mut conflicting = before.clone();
+        conflicting.retired_workers.insert("latest".into(), super::super::types::RetiredWorker {
+            card_id: before.cards[0].id.clone(), agent_id: "wrong-agent".into(), retired_at_revision: 1,
+        });
+        let mut proposed = conflicting.clone();
+        proposed.cards[0].agent_chat_id = None;
+        assert!(record_retired_workers(&conflicting, &mut proposed).is_err());
+        let mut reused = before.clone();
+        reused.cards[0].assignee = Some("replacement-agent".into());
+        assert!(record_retired_workers(&before, &mut reused).is_err());
+    }
+
     #[tokio::test]
     async fn reply_ack_binding_follows_custody_without_granting_old_owner_writes() {
         let temp = tempfile::tempdir().unwrap();

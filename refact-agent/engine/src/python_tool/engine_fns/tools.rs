@@ -151,13 +151,14 @@ fn check<'a>(
         let tool = args["tool"].as_str().unwrap_or_default().to_string();
         let call_args = args["args"].clone();
         let session = super::chat::this_session(ctx).await?;
-        let (mut thread, catalog, pool, allowed_tools) = {
+        let (mut thread, catalog, pool, allowed_tools, binding) = {
             let s = session.lock().await;
             (
                 s.thread.clone(),
                 s.tool_catalog.clone(),
                 s.turn_tool_pool.clone(),
                 s.active_command.allowed_tools.clone(),
+                crate::yaml_configs::mode_scope::ScopeBinding::of(&s),
             )
         };
         let catalog = catalog
@@ -171,17 +172,32 @@ fn check<'a>(
             .or_else(|| catalog.index.tools.iter().find(|t| t.name == resolved))
             .map(|found| found.name.clone())
             .ok_or_else(|| EngineError::Type(format!("{tool} is not in this chat's tools")))?;
-        let mode = crate::yaml_configs::customization_registry::get_mode_config(
-            ctx.app.gcx.clone(),
+        let scope = binding.resolve(&ctx.app.gcx);
+        let mode = crate::yaml_configs::mode_scope::committed_mode_config(
+            &ctx.app.gcx,
+            &scope,
             &thread.mode,
             Some(&thread.model),
         )
         .await;
-        let rules = mode.map(|m| m.tool_confirm.rules).unwrap_or_default();
+        // Without its mode's rules nothing would run: the preview says so instead of guessing.
+        let Some(mode) = mode else {
+            let rule = crate::chat::prompts::mode_unavailable_reason(
+                crate::yaml_configs::customization_registry::map_legacy_mode_to_id(&thread.mode),
+            );
+            let text = format!("{tool} -> deny ({rule})");
+            return Ok(EngineOutput::new(
+                json!({"tool": tool, "decision": "deny", "rule": rule, "layers": {"auto_approved_by_flag": false}}),
+                text,
+            ));
+        };
+        let rules = mode.tool_confirm.rules;
         let mode_rule =
             crate::yaml_configs::customization_registry::match_tool_confirm_action(&rules, &tool);
-        thread.auto_approve_dangerous_commands &=
-            crate::agents::approval::dangerous_confirmation_enabled(&ctx.app, &thread.id).await;
+        if thread.auto_approve_dangerous_commands {
+            thread.auto_approve_dangerous_commands =
+                crate::agents::approval::dangerous_confirmation_enabled(&ctx.app, &thread.id).await;
+        }
         let mut layers = json!({});
         if let Some(rule) = &mode_rule {
             layers["mode_rule"] = json!(rule);
@@ -271,6 +287,7 @@ fn check<'a>(
                     &allowed_tools,
                     "python",
                     pool.as_ref(),
+                    Some(&scope),
                 )
                 .await;
             let (decision, reason) = match (denials.first(), asks.first()) {

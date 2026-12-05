@@ -1186,6 +1186,7 @@ mod tests {
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: "first".into(),
                     tool_call_id: "call".into(),

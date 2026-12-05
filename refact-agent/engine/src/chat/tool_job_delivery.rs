@@ -247,6 +247,7 @@ pub(crate) mod tests {
         let receipt = JobReceipt {
             job_id: "job-1".into(),
             binding: crate::tool_jobs::JobBinding {
+                scoped_authorization: None,
                 scope_keys: vec![],
                 chat_id: "chat".into(),
                 tool_call_id: "call-1".into(),
@@ -342,6 +343,12 @@ pub(crate) mod tests {
             )
             .await;
         }
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&gcx).await;
+        crate::yaml_configs::customization_registry::get_project_registry_for_root(
+            gcx.clone(), Some(root.clone()), false,
+        ).await.unwrap();
+        let scope = crate::yaml_configs::mode_scope::ModeScope::Project(root);
+        assert!(crate::yaml_configs::mode_scope::committed_registry(&gcx, &scope).await.is_some());
         AppState::from_gcx(gcx).await
     }
 
@@ -415,11 +422,18 @@ pub(crate) mod tests {
             .write()
             .await
             .insert(chat_id.into(), session.clone());
+        let scope = {
+            let live = session.lock().await;
+            crate::yaml_configs::mode_scope::ScopeBinding::of(&live).resolve(&app.gcx)
+        };
+        let catalog = app.tool_registry.acquire_tool_catalog_for_mode_scope("agent", Some("model"), &scope.to_catalog()).await;
+        let scoped_authorization = capture_scoped_job_authorization(&app, chat_id, "agent", &catalog).await.unwrap();
         let receipt = app
             .runtime
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: Some(scoped_authorization),
                     scope_keys,
                     chat_id: chat_id.into(),
                     tool_call_id: "call".into(),
@@ -477,6 +491,50 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!initial.pending && initial.snapshot.result.is_some());
         (temp, app, session, receipt)
+    }
+
+    #[tokio::test]
+    async fn scoped_job_authorization_uses_current_owner_policy_not_active_project() {
+        use crate::yaml_configs::mode_scope::ModeScope;
+        let (temp, app, session, receipt) = policy_fixture("scoped-job-authority").await;
+        let b = temp.path().join("workspace");
+        let a = temp.path().join("active-a");
+        std::fs::create_dir(&a).unwrap();
+        *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![a.clone(), b.clone()];
+        crate::http::routers::v1::client_state::refresh::publish_startup_modes(&app.gcx).await;
+        let b_scope = ModeScope::Project(b.clone());
+        let pin = receipt.binding.scoped_authorization.as_ref().unwrap();
+        assert_eq!(pin.scope, b_scope);
+        assert_eq!(pin.binding.project_root.as_deref(), Some(b.as_path()));
+        assert!(pin.owner.ptr_eq(&Arc::downgrade(&session)));
+        let mut previous = pin.publication;
+        assert_eq!(app.gcx.committed_registries.publication(&b_scope), Some(previous));
+        let thread = session.lock().await.thread.clone();
+        let check = |owner, job| CatalogRevision::audit(&app, owner, &thread, "model", "cat", Some(job));
+        assert!(check(&session, &receipt.binding).await.1.is_some(), "A's publication must not revoke B");
+        let mode_file = b.join(".refact/modes/agent.yaml");
+        std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
+        for (tools, present) in [("[cat]", true), ("[]", false)] {
+            std::fs::write(&mode_file, format!("schema_version: 1\nid: agent\ntools: {tools}\n")).unwrap();
+            crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone()).await;
+            crate::yaml_configs::customization_registry::get_project_registry_for_root(
+                app.gcx.clone(), Some(b.clone()), true,
+            ).await.unwrap();
+            crate::yaml_configs::mode_scope::committed_registry(&app.gcx, &b_scope).await.unwrap();
+            let published = app.gcx.committed_registries.publication(&b_scope).unwrap();
+            assert!(published > previous, "B policy was not republished");
+            previous = published;
+            assert_eq!(check(&session, &receipt.binding).await.1.is_some(), present);
+        }
+        let mut replacement = super::super::types::ChatSession::new(thread.id.clone());
+        replacement.thread = thread.clone();
+        replacement.work_project_root = Some(b);
+        let replacement = Arc::new(tokio::sync::Mutex::new(replacement));
+        app.chat.sessions.write().await.insert(thread.id.clone(), replacement.clone());
+        assert!(check(&replacement, &receipt.binding).await.1.is_none());
+        let unbound = Arc::new(tokio::sync::Mutex::new(super::super::types::ChatSession::new(thread.id.clone())));
+        app.chat.sessions.write().await.insert(thread.id.clone(), unbound.clone());
+        assert!(check(&unbound, &receipt.binding).await.1.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -698,6 +756,7 @@ pub(crate) mod tests {
         app.chat.sessions.write().await.insert(chat.into(), session.clone());
         let receipt = app.runtime.tool_jobs.submit_background(
             crate::tool_jobs::JobBinding {
+                scoped_authorization: None,
                 scope_keys: vec![],
                 chat_id: chat.into(),
                 tool_call_id: "call".into(),
@@ -891,6 +950,7 @@ pub(crate) mod tests {
         let (started, started_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
         let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![], chat_id: chat.into(), tool_call_id: "running".into(),
             tool_name: "cat".into(), model: "model".into(), turn_id: "turn".into(),
         }, |_| async move {
@@ -968,6 +1028,7 @@ pub(crate) mod tests {
         live.thread.mode = "agent".into();
         live.thread.model = "model".into();
         let receipt = app.runtime.tool_jobs.submit_background(crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![], chat_id: chat.into(), tool_call_id: "call".into(),
             tool_name: "mcp_fixture_read".into(), model: "model".into(), turn_id: "turn".into(),
         }, |_| async {
@@ -1102,6 +1163,7 @@ pub(crate) mod tests {
                 ).await,
             ));
             let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+                scoped_authorization: None,
                 scope_keys: vec![], chat_id: chat.into(), tool_call_id: target.into(),
                 tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
             }, |_| async move {
@@ -1375,6 +1437,7 @@ pub(crate) mod tests {
         let (waiting, waiting_rx) = tokio::sync::oneshot::channel();
         let (dispatch, dispatch_rx) = tokio::sync::oneshot::channel();
         let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
             tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
         }, |abort| async move {
@@ -1445,6 +1508,7 @@ pub(crate) mod tests {
         crate::tools::tools_list::tests::install_proxy_job_fixture(&app.gcx).await;
         app.gcx.tool_catalog_generations.advance_integrations();
         let receipt = runtime.submit_background(crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![], chat_id: chat.into(), tool_call_id: "proxy-call".into(),
             tool_name: "mcp_call".into(), model: "model".into(), turn_id: "turn".into(),
         }, |_| async {
@@ -1775,6 +1839,7 @@ pub(crate) mod tests {
         let receipt = runtime
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![crate::tool_jobs::ScopeKey::Worktree {
                         project: second.clone(),
                         root: second.clone(),
@@ -2043,6 +2108,7 @@ pub(crate) mod tests {
         let receipt = runtime
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat.into(),
                     tool_call_id: "proxy-call".into(),
@@ -2190,6 +2256,7 @@ pub(crate) mod tests {
         let second = runtime
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat.into(),
                     tool_call_id: "second-call".into(),
@@ -2427,6 +2494,7 @@ pub(crate) mod tests {
         let receipt = runtime
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat.into(),
                     tool_call_id: "edited-call".into(),
@@ -2620,6 +2688,7 @@ pub(crate) mod tests {
     /// A job bound to the turn `add_open_call` creates for the same call.
     fn cat_binding(chat: &str, call_id: &str) -> crate::tool_jobs::JobBinding {
         crate::tool_jobs::JobBinding {
+            scoped_authorization: None,
             scope_keys: vec![],
             chat_id: chat.into(),
             tool_call_id: call_id.into(),
@@ -3757,6 +3826,7 @@ pub(crate) mod tests {
         for call in 0..retained {
             let job = app.runtime.tool_jobs.submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     chat_id: blocked_id.into(),
                     tool_call_id: call.to_string(),
                     ..receipt.binding.clone()
@@ -4098,6 +4168,7 @@ pub(crate) mod tests {
             .tool_jobs
             .submit_readiness_with_token(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat.into(),
                     tool_call_id: "private".into(),
@@ -4903,6 +4974,7 @@ pub(crate) mod tests {
             .tool_jobs
             .submit_background(
                 crate::tool_jobs::JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: chat_id.into(),
                     tool_call_id: "call".into(),
@@ -4993,6 +5065,7 @@ pub(crate) mod tests {
             let receipt = runtime
                 .submit_background(
                     crate::tool_jobs::JobBinding {
+                        scoped_authorization: None,
                         scope_keys: vec![],
                         chat_id: "owner".into(),
                         tool_call_id: format!("call-{index}"),
@@ -5256,7 +5329,7 @@ async fn audit_checked_snapshot(
     };
     let model = destination.as_ref().map_or(thread.model.as_str(), |dest| dest.model.id.as_str());
     let tool = &snapshot.receipt.binding.tool_name;
-    let (catalog, descriptor) = CatalogRevision::audit(app, thread, model, tool).await;
+    let (catalog, descriptor) = CatalogRevision::audit(app, session_arc, thread, model, tool, Some(&snapshot.receipt.binding)).await;
     let (proxy, undispatched_notice) = if tool == "mcp_call" && snapshot.result.is_some() {
         match app.runtime.tool_jobs.mcp_dispatch(chat_id, &snapshot.receipt.job_id, snapshot.revision) {
             Some(crate::tool_jobs::McpJobDispatch::Dispatched(Some(target))) => {
@@ -5308,9 +5381,11 @@ async fn audit_checked_snapshot(
         }
         let _customization = app.gcx.project_registry_cache.try_read()
             .map_err(|_| InspectionError::Changed("customization publication is busy".into()))?;
-        if catalog != CatalogRevision::current(app) {
+        if !catalog.matches_for_landing(app, &session) {
             return Err(InspectionError::Changed("result authority changed during audit".into()));
         }
+        let _publication = catalog.pin_publication(app)
+            .ok_or_else(|| InspectionError::Changed("mode policy publication changed during audit".into()))?;
         let _destination = destination.as_ref().map(|destination| destination.try_pin(app))
             .transpose()?;
         let _privacy = stamp.try_commit_scope(&app.gcx).ok_or_else(|| {
@@ -5526,15 +5601,43 @@ fn destination_thread(session: &super::types::ChatSession) -> super::types::Thre
     thread
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CatalogRevision([u64; 7]);
+pub(super) async fn capture_scoped_job_authorization(
+    app: &AppState,
+    chat: &str,
+    mode: &str,
+    catalog: &refact_runtime_api::ToolCatalogSnapshot,
+) -> Option<crate::tool_jobs::ScopedJobAuthorization> {
+    use crate::yaml_configs::mode_scope::{ModeScope, ScopeBinding};
+    let owner = app.chat.sessions.committed_session(chat)?;
+    let binding = {
+        let (_registered, live) = lock_current_session(app, chat, &owner).await?;
+        if live.closed || destination_thread(&live).mode != mode { return None; }
+        ScopeBinding::of(&live)
+    };
+    if !binding.is_bound() { return None; }
+    let scope = binding.resolve(&app.gcx);
+    if catalog.mode_scope.as_ref().map(ModeScope::from_catalog).as_ref() != Some(&scope) {
+        return None;
+    }
+    let publication = app.gcx.committed_registries.publication(&scope)?;
+    let (_registered, live) = lock_current_session(app, chat, &owner).await?;
+    if live.closed || destination_thread(&live).mode != mode || ScopeBinding::of(&live) != binding { return None; }
+    Some(crate::tool_jobs::ScopedJobAuthorization {
+        owner: Arc::downgrade(&owner), binding, scope, publication, mode: mode.to_owned(),
+    })
+}
+
+struct CatalogRevision {
+    generations: [u64; 7],
+    scoped: Option<(crate::yaml_configs::mode_scope::ScopeBinding, crate::yaml_configs::mode_scope::ModeScope, u64)>,
+}
 
 impl CatalogRevision {
-    fn current(app: &AppState) -> Self {
+    fn generations(app: &AppState) -> [u64; 7] {
         use std::sync::atomic::Ordering::Acquire;
         let gcx = &app.gcx;
         let generations = &gcx.tool_catalog_generations;
-        Self([
+        [
             generations.customization.load(Acquire),
             generations.integrations.load(Acquire),
             generations.mcp.load(Acquire),
@@ -5542,28 +5645,68 @@ impl CatalogRevision {
             generations.capabilities.load(Acquire),
             gcx.ext_cache_generation.load(Acquire),
             gcx.client_state.workspace_generation(),
-        ])
+        ]
     }
 
-    fn matches_for_landing(self, app: &AppState) -> bool {
-        self == Self::current(app)
+    fn matches_for_landing(&self, app: &AppState, session: &super::types::ChatSession) -> bool {
+        use crate::yaml_configs::mode_scope::ScopeBinding;
+        self.generations == Self::generations(app) && self.scoped.as_ref().is_none_or(|(binding, _, _)| {
+            ScopeBinding::of(session) == *binding
+        })
+    }
+
+    fn pin_publication<'a>(&self, app: &'a AppState) -> Option<Option<impl Drop + 'a>> {
+        match &self.scoped {
+            Some((_, scope, publication)) => app.gcx.committed_registries.pin_publication(scope, *publication).map(Some),
+            None => Some(None),
+        }
     }
 
     async fn audit(
         app: &AppState,
+        owner: &Arc<tokio::sync::Mutex<super::types::ChatSession>>,
         thread: &super::types::ThreadParams,
         model: &str,
         name: &str,
+        job: Option<&crate::tool_jobs::JobBinding>,
     ) -> (Self, Option<refact_tool_api::ToolDesc>) {
-        let revision = Self::current(app);
-        let scope = thread.worktree.as_ref().map(|worktree| worktree.root.to_string_lossy());
+        use crate::yaml_configs::mode_scope::ScopeBinding;
+        let mut revision = Self { generations: Self::generations(app), scoped: None };
+        let binding = {
+            let Some((_registered, live)) = lock_current_session(app, &thread.id, owner).await else {
+                return (revision, None);
+            };
+            if live.closed || destination_thread(&live).mode != thread.mode {
+                return (revision, None);
+            }
+            ScopeBinding::of(&live)
+        };
+        if !binding.is_bound() { return (revision, None); }
+        let scope = binding.resolve(&app.gcx);
+        if let Some(job) = job {
+            if let Some(pin) = &job.scoped_authorization {
+                if !pin.owner.ptr_eq(&Arc::downgrade(owner)) || pin.binding != binding
+                    || pin.scope != scope || pin.mode != thread.mode || job.model != model
+                {
+                    return (revision, None);
+                }
+            } else if uuid::Uuid::parse_str(&job.turn_id).is_ok() {
+                // Persisted assistant turns are stamped at launch. A direct or old
+                // ID-less invocation may only use its live owner's bound policy.
+                return (revision, None);
+            }
+        }
+        let Some(publication) = app.gcx.committed_registries.publication(&scope) else {
+            return (revision, None);
+        };
+        revision.scoped = Some((binding, scope.clone(), publication));
         let intent = super::generation::tool_catalog_intent_for_thread(app, thread).await;
-        let catalog = super::handlers::instant_settings::with_cache_only_caps(
-            app.tool_registry.acquire_tool_catalog_with_intent(
-                &thread.mode, Some(model), scope.as_deref(), intent,
+        let descriptor = super::handlers::instant_settings::with_cache_only_caps(
+            app.tool_registry.current_tool_descriptor_in_scope(
+                &thread.mode, Some(model), intent, &scope.to_catalog(), publication, name,
             ),
         ).await;
-        (revision, catalog.index.tools.iter().find(|tool| tool.name == name).cloned())
+        (revision, descriptor)
     }
 }
 
@@ -6529,8 +6672,6 @@ async fn land_deferred_job(
         Err(InspectionError::Denied(_)) => return Reconcile::Publication,
     };
     let model = destination.model.clone();
-    let (catalog, descriptor) =
-        CatalogRevision::audit(app, &thread, &destination.model.id, &reference.tool_name).await;
     let snapshot = app
         .runtime
         .tool_jobs
@@ -6579,6 +6720,9 @@ async fn land_deferred_job(
             )
         }
     };
+    let (catalog, descriptor) = CatalogRevision::audit(
+        app, session_arc, &thread, &destination.model.id, &reference.tool_name, binding.as_ref(),
+    ).await;
     let (proxy, undispatched_notice) = if reference.tool_name == "mcp_call" && !released {
         match app.runtime.tool_jobs.mcp_dispatch(
             &reference.chat_id,
@@ -6701,10 +6845,14 @@ async fn land_deferred_job(
                 return false;
             }
         };
-        if !catalog.matches_for_landing(app) {
+        if !catalog.matches_for_landing(app, &session) {
             outcome = Reconcile::Timed;
             return false;
         }
+        let Some(_publication) = catalog.pin_publication(app) else {
+            outcome = Reconcile::Timed;
+            return false;
+        };
         let _destination = match destination.try_pin(app) {
             Ok(guard) => guard,
             // A caps writer holding its fence is contention, not a change.

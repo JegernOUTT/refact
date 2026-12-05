@@ -621,16 +621,40 @@ impl KnowledgeIndex {
         clusters
     }
 
+    /// Context memories are scoped to the selected project roots and the explicitly supplied
+    /// global root. Apply that authority filter before ranking/truncation so a newer memory from
+    /// another open project cannot crowd an eligible result out of the context budget.
+    pub fn memos_by_tag_or_kind_substring_in_roots(
+        &self,
+        allowed_tags: &[&str],
+        allowed_roots: &[PathBuf],
+        max_items: usize,
+    ) -> Vec<(KnowledgeCard, String)> {
+        self.memos_matching_path(allowed_tags, max_items, |path| {
+            allowed_roots.iter().any(|root| path.starts_with(root))
+        })
+    }
+
     pub fn memos_by_tag_or_kind_substring(
         &self,
         allowed_tags: &[&str],
         max_items: usize,
     ) -> Vec<(KnowledgeCard, String)> {
+        self.memos_matching_path(allowed_tags, max_items, |_| true)
+    }
+
+    /// Restrict eligible paths before ranking or spending the item budget.
+    pub fn memos_matching_path(
+        &self,
+        allowed_tags: &[&str],
+        max_items: usize,
+        allows_path: impl Fn(&Path) -> bool,
+    ) -> Vec<(KnowledgeCard, String)> {
         let allowed_lower: Vec<String> =
             allowed_tags.iter().map(|tag| tag.to_lowercase()).collect();
         let mut matched: Vec<&KnowledgeCard> = Vec::new();
         for card in self.by_path.values() {
-            if card_is_task_scoped(card) {
+            if card_is_task_scoped(card) || !allows_path(&card.file_path) {
                 continue;
             }
             let tag_match = card.tags.iter().any(|tag| {
@@ -834,6 +858,55 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].card.id, "card-1");
         assert!(hits[0].snippet.contains("content token"));
+    }
+
+    #[test]
+    fn memo_path_predicate_excludes_newer_foreign_cards_before_limit() {
+        let mut index = KnowledgeIndex::empty();
+        for (path, date, body) in [
+            ("/a/lesson.md", "2026-01-01", "local"),
+            ("/ab/lesson.md", "2026-01-02", "foreign"),
+        ] {
+            index.add_from_frontmatter(
+                PathBuf::from(path),
+                &lesson_frontmatter(body, &["lesson"], None, date, None),
+                Some(body),
+            );
+        }
+        let unrestricted = index.memos_by_tag_or_kind_substring(&["lesson"], 1);
+        assert_eq!(unrestricted[0].1, "foreign");
+        let scoped = index.memos_matching_path(&["lesson"], 1, |path| path.starts_with("/a"));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].1, "local");
+    }
+
+    #[test]
+    fn scoped_memory_filter_precedes_limit_and_includes_only_requested_roots() {
+        let mut index = KnowledgeIndex::empty();
+        for (path, title, created) in [
+            ("/a/knowledge/a.md", "A", "2026-01-01"),
+            ("/b/knowledge/b.md", "B newer", "2026-02-01"),
+            ("/global/knowledge/g.md", "Global", "2025-01-01"),
+        ] {
+            index.add_from_frontmatter(
+                PathBuf::from(path),
+                &lesson_frontmatter(title, &["lesson"], None, created, None),
+                Some(title),
+            );
+        }
+        let got = index.memos_by_tag_or_kind_substring_in_roots(
+            &["lesson"],
+            &[PathBuf::from("/a/knowledge"), PathBuf::from("/global/knowledge")],
+            1,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0.title, "A", "excluded B must not occupy the limit");
+        let got = index.memos_by_tag_or_kind_substring_in_roots(
+            &["lesson"],
+            &[PathBuf::from("/global/knowledge")],
+            5,
+        );
+        assert_eq!(got.iter().map(|(card, _)| card.title.as_str()).collect::<Vec<_>>(), vec!["Global"]);
     }
 
     #[test]

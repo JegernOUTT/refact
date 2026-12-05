@@ -468,6 +468,7 @@ pub async fn prepare_readiness(
     };
     let (reply, received) = tokio::sync::oneshot::channel();
     let job_binding = JobBinding {
+        scoped_authorization: None,
         scope_keys: keys.clone(),
         chat_id: chat_id.into(),
         tool_call_id: format!("review-readiness-{}", uuid::Uuid::new_v4()),
@@ -1113,6 +1114,7 @@ mod tests {
             receipt: Some(JobReceipt {
                 job_id: nonce.into(),
                 binding: JobBinding {
+                    scoped_authorization: None,
                     scope_keys: vec![],
                     chat_id: "failed".into(),
                     tool_call_id: nonce.into(),

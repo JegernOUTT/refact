@@ -1,4 +1,5 @@
 use chrono::DateTime;
+use super::stream_core::LlmStreamError;
 use refact_core::llm_types::WireFormat;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::multipart::{Form, Part};
@@ -65,37 +66,40 @@ impl ImageFiles {
     }
 
     // The caller supplies a dedicated client with redirects disabled and no default headers.
-    pub(super) async fn upload(
+    pub(super) async fn upload<F, Fut>(
         self,
         client: &Client,
         headers: &HeaderMap,
         mime: &str,
         bytes: Vec<u8>,
-    ) -> Result<UploadedImage, String> {
-        let filename = image_filename(mime).ok_or("unsupported image upload MIME type")?;
+        authorize: &F,
+    ) -> Result<UploadedImage, LlmStreamError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
+    {
+        let filename = image_filename(mime).ok_or_else(|| "unsupported image upload MIME type".to_owned())?;
         if bytes.is_empty() {
-            return Err("empty image upload".to_string());
+            return Err("empty image upload".to_owned().into());
         }
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| "image upload clock is invalid")?
+            .map_err(|_| "image upload clock is invalid".to_owned())?
             .as_secs();
         let response = match self {
             Self::OpenAi | Self::Anthropic => {
-                send(self.multipart_request(client, headers, mime, filename, bytes)?).await?
+                send(self.multipart_request(client, headers, mime, filename, bytes)?, authorize).await?
             }
             Self::Gemini => {
-                let response =
-                    send(gemini_start(client, headers, mime, filename, bytes.len())?).await?;
-                let session = gemini_session(response.headers())?;
-                send(gemini_finalize(client, session, bytes)).await?
+                let start = gemini_start(client, headers, mime, filename, bytes.len())?;
+                send_gemini(start, |session| gemini_finalize(client, session, bytes), authorize).await?
             }
         };
         let body = response
             .json()
             .await
-            .map_err(|_| "invalid image upload response")?;
-        self.parse_response(body, started)
+            .map_err(|_| "invalid image upload response".to_owned())?;
+        Ok(self.parse_response(body, started)?)
     }
 
     fn multipart_request(
@@ -336,9 +340,30 @@ fn gemini_finalize(client: &Client, session: Url, bytes: Vec<u8>) -> RequestBuil
         .body(bytes)
 }
 
-async fn send(request: RequestBuilder) -> Result<Response, String> {
-    let response = request
-        .send()
+async fn send_gemini<F, Fut>(
+    start: RequestBuilder,
+    finalize: impl FnOnce(Url) -> RequestBuilder,
+    authorize: &F,
+) -> Result<Response, LlmStreamError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
+{
+    let response = send(start, authorize).await?;
+    let session = gemini_session(response.headers())?;
+    send(finalize(session), authorize).await
+}
+
+async fn send<F, Fut>(request: RequestBuilder, authorize: &F) -> Result<Response, LlmStreamError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
+{
+    let (client, request) = request.build_split();
+    let request = request.map_err(|_| "image upload request failed".to_owned())?;
+    authorize().await?;
+    let response = client
+        .execute(request)
         .await
         .map_err(|_| "image upload request failed".to_string())?;
     if response.status().is_success() {
@@ -347,7 +372,7 @@ async fn send(request: RequestBuilder) -> Result<Response, String> {
         Err(format!(
             "image upload returned HTTP {}",
             response.status().as_u16()
-        ))
+        ).into())
     }
 }
 
@@ -406,6 +431,53 @@ mod tests {
             headers.insert("x-goog-upload-url", HeaderValue::from_static(url));
             assert_eq!(gemini_session(&headers).is_ok(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_refuses_changed_authority_between_physical_upload_requests() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let start_url = format!("http://{}/start", listener.local_addr().unwrap());
+        let final_url = format!("http://{}/finalize", listener.local_addr().unwrap());
+        let current = Arc::new(AtomicBool::new(true));
+        let server_current = current.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"POST /start HTTP/1.1\r\n"));
+            server_current.store(false, Ordering::Release);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\nx-goog-upload-url: https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=fixture\r\n\r\n").await.unwrap();
+            drop(socket);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err(), "finalize or retry connected");
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let checks = AtomicUsize::new(0);
+        let authorize = || async {
+            checks.fetch_add(1, Ordering::Relaxed);
+            if current.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(LlmStreamError::scoped_refusal(super::super::generation::SENT_HEAD_CHANGED.into()))
+            }
+        };
+        let error = send_gemini(
+            client.post(start_url),
+            |session| {
+                assert_eq!(session.query(), Some("upload_id=fixture"));
+                client.post(final_url).body("image body must not be uploaded")
+            },
+            &authorize,
+        ).await.unwrap_err();
+        assert_eq!(error.message, super::super::generation::SENT_HEAD_CHANGED);
+        assert!(!error.permits_automatic_retry());
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        server.await.unwrap();
     }
 
     #[test]

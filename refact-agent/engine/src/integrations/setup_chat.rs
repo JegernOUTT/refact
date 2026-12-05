@@ -1,34 +1,11 @@
 use std::sync::Arc;
 
-use crate::call_validation::{ChatContent, ChatMessage, ChatMeta};
+use crate::call_validation::{ChatContent, ChatMessage};
 use crate::global_context::GlobalContext;
 use crate::integrations::setting_up_integrations::integrations_all;
-use crate::scratchpads::chat_utils_prompts::system_prompt_add_extra_instructions;
 use crate::scratchpads::scratchpad_utils::HasRagResults;
-use crate::tools::tools_list::get_tools_for_mode;
 
-pub async fn mix_setup_messages(
-    gcx: Arc<GlobalContext>,
-    chat_meta: &ChatMeta,
-    messages: &mut Vec<ChatMessage>,
-    stream_back_to_user: &mut HasRagResults,
-) {
-    assert!(messages[0].role != "system");
-
-    let mut sp_text = match crate::yaml_configs::customization_registry::get_mode_config(
-        gcx.clone(),
-        "setup",
-        None,
-    )
-    .await
-    {
-        Some(mode_config) => mode_config.prompt,
-        None => {
-            tracing::error!("Mode 'setup' not found");
-            String::new()
-        }
-    };
-
+pub(crate) async fn expand_setup_prompt(gcx: Arc<GlobalContext>, mut sp_text: String) -> String {
     if sp_text.contains("%ALL_INTEGRATIONS%") {
         let allow_experimental = gcx.cmdline.experimental;
         let all_integrations = crate::integrations::integrations_list(allow_experimental);
@@ -51,33 +28,24 @@ pub async fn mix_setup_messages(
         );
     }
 
-    sp_text = system_prompt_add_extra_instructions(
-        crate::app_state::AppState::from_gcx(gcx.clone()).await,
-        sp_text,
-        get_tools_for_mode(gcx.clone(), "setup", None)
-            .await
-            .into_iter()
-            .map(|t| t.tool_description().name)
-            .collect(),
-        chat_meta,
-        &None,
-        "setup",
-    )
-    .await;
+    sp_text
+}
 
+pub(crate) fn mix_setup_messages(
+    sp_text: String,
+    messages: &mut Vec<ChatMessage>,
+    stream_back_to_user: &mut HasRagResults,
+) {
+    assert!(messages[0].role != "system");
     let system_message = ChatMessage {
         role: "system".to_string(),
         content: ChatContent::SimpleText(sp_text),
         ..Default::default()
     };
-
     if messages.len() == 1 {
         stream_back_to_user.push_in_json(serde_json::json!(system_message));
     } else {
-        tracing::error!(
-            "more than 1 message when mixing setup chat context, bad things might happen!"
-        );
+        tracing::error!("more than 1 message when mixing setup chat context, bad things might happen!");
     }
-
-    messages.splice(0..0, vec![system_message]);
+    messages.insert(0, system_message);
 }

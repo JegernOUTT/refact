@@ -15,6 +15,7 @@ use crate::llm::adapter::HttpParts;
 use crate::python_tool::workspace::{atomic_write, PythonWorkspace};
 
 use super::image_files::ImageFiles;
+use super::stream_core::LlmStreamError;
 
 static UPLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
@@ -206,10 +207,10 @@ async fn file_reference<F, Fut>(
     bytes: &[u8],
     previously_sent: bool,
     authorize: &F,
-) -> Result<String, String>
+) -> Result<String, LlmStreamError>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
 {
     let _lock = UPLOAD_LOCK.lock().await;
     let dir = workspace.dir().join("image-file-refs");
@@ -221,14 +222,14 @@ where
         .as_secs();
     if let Some(cached) = read_reference(&entry).await? {
         if !kind.valid_reference(&cached.reference) {
-            return Err("Invalid cached image file reference".into());
+            return Err("Invalid cached image file reference".to_owned().into());
         }
         if cached.expires_at_unix.is_some_and(|expiry| expiry > now) {
             return Ok(cached.reference);
         }
     }
     if previously_sent {
-        return Err("A previously sent image file reference expired or is missing. Rebuild the chat context or start a new chat before continuing.".into());
+        return Err("A previously sent image file reference expired or is missing. Rebuild the chat context or start a new chat before continuing.".to_owned().into());
     }
     let client = CLIENT
         .get_or_init(|| {
@@ -238,9 +239,8 @@ where
                 .build()
         })
         .as_ref()
-        .map_err(|_| "Unable to initialize the image file upload client")?;
-    authorize().await?;
-    let uploaded = kind.upload(client, headers, mime, bytes.to_vec()).await?;
+        .map_err(|_| "Unable to initialize the image file upload client".to_owned())?;
+    let uploaded = kind.upload(client, headers, mime, bytes.to_vec(), authorize).await?;
     let value = FileReference {
         reference: uploaded.reference,
         expires_at_unix: uploaded.expires_at_unix,
@@ -262,10 +262,10 @@ pub(super) async fn project<F, Fut>(
     previous_len: usize,
     direct_transport: bool,
     authorize: F,
-) -> Result<bool, String>
+) -> Result<bool, LlmStreamError>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<(), LlmStreamError>>,
 {
     let Some(items) = item_list(&mut http.body, wire) else {
         return Ok(false);
@@ -282,16 +282,16 @@ where
         for image in image_parts(item, wire) {
             let bytes = STANDARD
                 .decode(&image.base64)
-                .map_err(|_| "Invalid outbound image encoding")?;
+                .map_err(|_| "Invalid outbound image encoding".to_owned())?;
             let mime = if image.mime.is_empty() {
                 match image::guess_format(&bytes)
-                    .map_err(|_| "Unsupported outbound image format")?
+                    .map_err(|_| "Unsupported outbound image format".to_owned())?
                 {
                     image::ImageFormat::Jpeg => "image/jpeg",
                     image::ImageFormat::Png => "image/png",
                     image::ImageFormat::Gif => "image/gif",
                     image::ImageFormat::WebP => "image/webp",
-                    _ => return Err("Unsupported outbound image format".into()),
+                    _ => return Err("Unsupported outbound image format".to_owned().into()),
                 }
             } else if image.mime == "image/jpg" {
                 "image/jpeg"
@@ -349,7 +349,7 @@ where
             .headers
             .get_all("anthropic-beta")
             .iter()
-            .map(|header| header.to_str().map_err(|_| "Invalid Anthropic beta header"))
+            .map(|header| header.to_str().map_err(|_| "Invalid Anthropic beta header".to_owned()))
             .collect::<Result<Vec<_>, _>>()?
             .join(",");
         if !enabled
@@ -364,7 +364,7 @@ where
                 "anthropic-beta",
                 enabled
                     .parse()
-                    .map_err(|_| "Invalid Anthropic beta header")?,
+                    .map_err(|_| "Invalid Anthropic beta header".to_owned())?,
             );
         }
     }

@@ -534,12 +534,14 @@ pub async fn parent_command_policy(
         .get(&pending.parent_chat_id)
         .cloned()
         .ok_or("parent session unavailable")?;
-    let allowed_tools = {
+    let (allowed_tools, parent_scope) = {
         let session = session.lock().await;
         if session.closed || session.thread.id != parent.id || parent.id != pending.parent_chat_id {
             return Err("parent approval authority unavailable".into());
         }
-        session.active_command.allowed_tools.clone()
+        let mut binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&session);
+        binding.worktree = parent.worktree.clone();
+        (session.active_command.allowed_tools.clone(), binding)
     };
     let target =
         super::approval_target::ApprovalTarget::resolve(app, &pending.child_work_id).await?;
@@ -575,8 +577,10 @@ pub async fn parent_command_policy(
     {
         return Err("child approval execution scope no longer matches the request".into());
     }
-    let mode = crate::yaml_configs::customization_registry::get_mode_config(
-        app.gcx.clone(),
+    let scope = parent_scope.resolve(&app.gcx);
+    let mode = crate::yaml_configs::mode_scope::committed_mode_config(
+        &app.gcx,
+        &scope,
         &parent.mode,
         Some(&parent.model),
     )
@@ -648,7 +652,7 @@ pub async fn parent_command_policy(
     if binding != pending.execution {
         return Err("child approval execution binding changed".into());
     }
-    Ok(crate::chat::tools::check_tools_confirmation(
+    Ok(crate::chat::tools::check_tools_confirmation_with_pool(
         app.clone(),
         &[call],
         &[],
@@ -658,6 +662,8 @@ pub async fn parent_command_policy(
         Some(&parent.model),
         &allowed_tools,
         "agent_approval",
+        None,
+        Some(&scope),
     )
     .await)
 }
@@ -848,6 +854,7 @@ pub(crate) mod tests {
                 step_progress: None,
                 activity_stamp: None,
                 trace_parent: crate::subchat::TraceParent::rooted("parent", "parent"),
+                bound_scope: None,
             },
         );
         let mut child = crate::chat::types::ChatSession::new(child_id.into());

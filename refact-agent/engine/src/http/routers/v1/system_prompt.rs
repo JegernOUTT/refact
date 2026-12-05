@@ -4,7 +4,7 @@ use hyper::Body;
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
-use crate::call_validation::{ChatContent, ChatMessage, ChatMeta, validate_mode_for_request};
+use crate::call_validation::{canonical_mode_id, ChatContent, ChatMessage, ChatMeta};
 use crate::chat::get_or_create_session_with_trajectory;
 use crate::chat::prepare::build_canonical_openai_tools;
 use crate::chat::trajectories::{ensure_frozen_prefix_for_exposure, new_frozen_request_prefix};
@@ -361,14 +361,13 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
     })?;
     let mut has_rag_results = HasRagResults::new();
 
-    let mode_id = validate_mode_for_request(gcx.clone(), &post.chat_meta.chat_mode)
-        .await
-        .map_err(|e| {
-            ScratchError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("Invalid chat mode: {}", e),
-            )
-        })?;
+    let invalid_mode = |e: String| {
+        ScratchError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Invalid chat mode: {}", e),
+        )
+    };
+    let mode_id = canonical_mode_id(&post.chat_meta.chat_mode).map_err(invalid_mode)?;
 
     let session = if post.chat_meta.chat_id.is_empty() {
         None
@@ -383,6 +382,18 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error.to_string()))?,
         )
     };
+    // The preview validates against the same committed scope a Send in this chat resolves in,
+    // known once the chat is open (a restore binds it).
+    let scope = match session.as_ref() {
+        Some(session) => {
+            let binding = crate::yaml_configs::mode_scope::ScopeBinding::of(&*session.lock().await);
+            binding.resolve(&gcx)
+        }
+        None => crate::yaml_configs::mode_scope::ModeScope::for_new_chat(&gcx),
+    };
+    crate::yaml_configs::mode_scope::committed_mode_config(&gcx, &scope, &mode_id, None)
+        .await
+        .ok_or_else(|| invalid_mode(format!("Mode '{mode_id}' does not exist in registry")))?;
     let (mut thread, model_override) = match session.as_ref() {
         Some(session) => {
             let session = session.lock().await;
@@ -424,8 +435,7 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
             let mut tools = tools.into_owned();
             let (authorized, mcp_lazy, restricted) =
                 crate::tools::tools_list::render_code_mode_authority(
-                    &app,
-                    &thread.id,
+                    &scope,
                     &catalog.index,
                     &authority,
                     &mut tools,
@@ -476,8 +486,10 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
         authorized.iter().map(|tool| tool.name.clone()).collect(),
         &mode_id,
         "",
+        Some(&scope),
     )
-    .await;
+    .await
+    .map_err(|reason| ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, reason))?;
     if active {
         crate::chat::prompts::refresh_code_mode_prompt(
             &app,
