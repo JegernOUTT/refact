@@ -40,6 +40,8 @@ struct CommandCompletionPost {
     query: String,
     cursor: i64,
     top_n: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_id: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CompletionDetail {
@@ -98,13 +100,22 @@ pub async fn invalidate_slash_cache() {
     }
 }
 
-async fn load_slash_commands_and_skills(app: AppState, chat_id: Option<&str>) -> (Vec<SlashCommand>, Vec<SkillIndex>) {
-    let scope = match chat_id {
+async fn load_slash_commands_and_skills(
+    app: AppState,
+    chat_id: Option<&str>,
+) -> (Vec<SlashCommand>, Vec<SkillIndex>) {
+    let scope = match chat_id.filter(|id| !id.is_empty()) {
         Some(chat_id) => skill_execution_scope(&app, chat_id).await,
         None => None,
     };
+    // Only the legacy workspace-wide command catalog is cached. Skill indices and
+    // resolver diagnostics stay local to the request's server-resolved scope.
     let roots = get_skill_roots(app.clone(), scope.as_ref()).await;
     let skills = resolve_skills(&roots).await.indices();
+    (load_cached_slash_commands(app).await, skills)
+}
+
+async fn load_cached_slash_commands(app: AppState) -> Vec<SlashCommand> {
     let current_gen = app
         .integrations
         .ext_cache_generation
@@ -114,7 +125,7 @@ async fn load_slash_commands_and_skills(app: AppState, chat_id: Option<&str>) ->
         let read = lock.read().await;
         if let Some(entry) = &*read {
             if entry.loaded_at.elapsed() < SLASH_CACHE_TTL && entry.generation == current_gen {
-                return (entry.commands.clone(), skills);
+                return entry.commands.clone();
             }
         }
     }
@@ -128,7 +139,7 @@ async fn load_slash_commands_and_skills(app: AppState, chat_id: Option<&str>) ->
         loaded_at: Instant::now(),
         generation: current_gen,
     });
-    (commands, skills)
+    commands
 }
 
 fn source_label(source: &CommandSource) -> String {
@@ -290,7 +301,8 @@ pub async fn handle_v1_command_completion(
         info!("args: {:?}", args);
         let focused_slash = args.iter().find(|a| a.focused && a.value.starts_with('/'));
         if let Some(focused) = focused_slash {
-            let (slash_cmds, skills) = load_slash_commands_and_skills(app.clone(), Some(&post.meta.chat_id)).await;
+            let (slash_cmds, skills) =
+                load_slash_commands_and_skills(app, post.chat_id.as_deref()).await;
             let (raw_completions, details) =
                 slash_completions_for_prefix(&slash_cmds, &skills, &focused.value);
             is_cmd_executable = raw_completions.iter().any(|c| c == &focused.value);
@@ -799,6 +811,22 @@ mod tests {
     use crate::ext::config_dirs::CommandSource;
     use crate::ext::skills::SkillIndex;
     use crate::ext::slash_commands::SlashCommand;
+
+    #[test]
+    fn command_completion_post_accepts_legacy_unscoped_requests() {
+        let body = json!({"query": "/rev", "cursor": 4, "top_n": 5});
+        let post: CommandCompletionPost = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(post.chat_id, None);
+        assert_eq!(serde_json::to_value(post).unwrap(), body);
+    }
+
+    #[test]
+    fn command_completion_post_accepts_top_level_chat_id() {
+        let body = json!({"query": "/rev", "cursor": 4, "top_n": 5, "chat_id": "chat-42"});
+        let post: CommandCompletionPost = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(post.chat_id.as_deref(), Some("chat-42"));
+        assert_eq!(serde_json::to_value(post).unwrap(), body);
+    }
 
     fn make_slash_command(name: &str, desc: &str, arg_hint: &str) -> SlashCommand {
         SlashCommand {

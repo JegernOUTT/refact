@@ -11,6 +11,7 @@ export type CompletionArgs = {
   query: string;
   cursor: number;
   top_n?: number;
+  chat_id?: string;
 };
 
 export const commandsApi = createApi({
@@ -43,6 +44,7 @@ export const commandsApi = createApi({
             query: args.query,
             cursor: args.cursor,
             top_n: args.top_n ?? 5,
+            chat_id: args.chat_id,
           },
         });
 
