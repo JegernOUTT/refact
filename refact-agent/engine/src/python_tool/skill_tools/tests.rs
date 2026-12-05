@@ -408,9 +408,14 @@ async fn skill_source_discovery_without_active_skill_tools() {
     for subdir in [".refact/skills/notes", "sibling/notes"] {
         let dir = root.join(subdir);
         fs::create_dir_all(&dir).unwrap();
+        let fields = if subdir == "sibling/notes" {
+            "context: fork\nagent: Explore\nbackground: true\nallowed-tools: [shell]\nmodel: other/model\neffort: high\nhooks: {Stop: []}\n"
+        } else {
+            ""
+        };
         fs::write(
             dir.join("SKILL.md"),
-            "---\nname: notes\ndescription: Format meeting notes\n---\nPRIVATE_BODY",
+            format!("---\nname: notes\ndescription: Format meeting notes\n{fields}---\nPRIVATE_BODY ${{REFACT_SKILL_DIR}}\n@include fixture.txt\n!`inert text`"),
         )
         .unwrap();
     }
@@ -439,10 +444,19 @@ assert a['data']['scope'] == 'chat' and not a['data']['installed']
     decision(&app, "skill_activate_source", Decision::AllowOnce).await;
     payload(&handle.await.unwrap(), "activation-ok");
     skill_activation::refresh_chat_skills(&app, &session).await;
-    assert!(session
-        .lock()
-        .await
-        .active_skill_instances
-        .iter()
-        .any(|entry| entry.pin.id == "temporary:notes"));
+    let live = session.lock().await;
+    let activation = live.active_skill_instances.iter()
+        .find(|entry| entry.pin.id == "temporary:notes").unwrap();
+    assert!(!activation.requires_invocation());
+    assert!(activation.fork_agent.is_none() && !activation.background);
+    assert!(activation.base_dir.is_none() && activation.companion_dir.is_none());
+    assert!(activation.context_paths.is_empty());
+    assert!(activation.settings.allows("cat"));
+    assert!(activation.instructions.contains("${REFACT_SKILL_DIR}"));
+    assert!(activation.instructions.contains("@include fixture.txt"));
+    assert!(activation.instructions.contains("!`inert text`"));
+    assert!(live.pending_skill_invocation.is_none());
+    let snapshot = skill_activation::next_skill_update(&[], &live.active_skill_instances, None).unwrap();
+    assert!(snapshot.content.content_text_only().contains("Temporary skill"));
+    assert!(!snapshot.content.content_text_only().contains("Shipped with Refact"));
 }
